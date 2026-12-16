@@ -7,6 +7,7 @@ import '@xterm/xterm/css/xterm.css';
 
 import type {
   AppSettings,
+  ConnectionLogEntry,
   PasteConfirmation,
   SessionInfo,
   ThemeDefinition,
@@ -38,6 +39,7 @@ interface TerminalPaneProps {
   paneId: string;
   sessionId: string;
   sessionInfo?: SessionInfo;
+  connectionLogs?: ConnectionLogEntry[];
   isTabActive: boolean;
   isPaneFocused: boolean;
   searchOpen: boolean;
@@ -48,6 +50,7 @@ interface TerminalPaneProps {
   onCloseSearch: () => void;
   onRequestPasteConfirm: (req: PasteConfirmation) => void;
   onReopenPane: (paneId: string) => void;
+  onReconnectSsh: (sessionId: string) => void;
   onClosePane: (paneId: string) => void;
   onRegisterHandle?: (sessionId: string, handle: TerminalPaneHandle | null) => void;
   onFirstOutput?: (sessionId: string) => void;
@@ -60,6 +63,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   paneId,
   sessionId,
   sessionInfo,
+  connectionLogs = [],
   isTabActive,
   isPaneFocused,
   searchOpen,
@@ -70,6 +74,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   onCloseSearch,
   onRequestPasteConfirm,
   onReopenPane,
+  onReconnectSsh,
   onClosePane,
   onRegisterHandle,
   onFirstOutput,
@@ -93,6 +98,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   );
   const rendererModeRef = useRef<'webgl' | 'dom'>(settings.terminal.renderer);
   const [truncatedBanner, setTruncatedBanner] = useState(false);
+  const [logsOpen, setLogsOpen] = useState(false);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [searchRegex, setSearchRegex] = useState(false);
@@ -171,7 +177,6 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     setActiveRenderer('dom');
   }, []);
 
-  // Initialize xterm instance + attach binary PTY output channel for this sessionId.
   useEffect(() => {
     const host = containerRef.current;
     if (!host) return;
@@ -211,7 +216,6 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
     applyRenderer(term, curSettings.terminal.renderer);
 
-    // Safe http/https-only link provider requiring Cmd/Ctrl+Click (§7.8)
     const linkDisposable = term.registerLinkProvider({
       provideLinks(bufferLineNumber, callback) {
         const line = term.buffer.active.getLine(bufferLineNumber - 1);
@@ -244,12 +248,10 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       },
     });
 
-    // Global app shortcut pass-through + Cmd+C / Cmd+V safe handling
     term.attachCustomKeyEventHandler((ev: KeyboardEvent) => {
       const isMod = ev.metaKey;
       if (isMod && ev.type === 'keydown') {
         const lower = ev.key.toLowerCase();
-        // Let window global shortcut handler own tab/pane/search/palette/settings bindings
         if (
           lower === 't' ||
           lower === 'w' ||
@@ -314,16 +316,13 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     });
     resizeObserver.observe(host);
 
-    // Initial fit before attaching so PTY immediately receives accurate dimensions
     requestAnimationFrame(syncFit);
 
-    // Attach to Rust session binary stream with 64 KiB ack-driven backpressure
     void sessionAttach(sessionId, (chunk: Uint8Array) => {
       if (disposed || chunk.byteLength === 0) return;
       const len = chunk.byteLength;
       receivedBytesRef.current += len;
 
-      // Maintain rolling tail text for smoke/diagnostics inspection (capped at 16 KiB)
       const decoded = decoder.decode(chunk, { stream: true });
       if (decoded) {
         const next = recentTextRef.current + decoded;
@@ -354,10 +353,9 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         }
       })
       .catch(() => {
-        // Session may already be closed during fast teardown
+        // Session may already be closed
       });
 
-    // Periodically flush residual <64 KiB ack so backpressure counter drains to 0 at idle
     const ackFlushTimer = window.setInterval(() => {
       if (!disposed && unackedBytes > 0) {
         const toAck = unackedBytes;
@@ -408,7 +406,6 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId]);
 
-  // Live settings & theme updates without restarting the PTY session
   useEffect(() => {
     const term = termRef.current;
     if (!term) return;
@@ -431,7 +428,6 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     }
   }, [settings, theme, sessionId]);
 
-  // Hot-switch renderer (WebGL <-> DOM) when toggled in Settings
   useEffect(() => {
     const term = termRef.current;
     if (!term) return;
@@ -440,7 +436,6 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     }
   }, [settings.terminal.renderer, applyRenderer]);
 
-  // Re-fit and focus when becoming active/visible
   useEffect(() => {
     if (!isTabActive) return;
     const term = termRef.current;
@@ -460,7 +455,6 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     }
   }, [isTabActive, isPaneFocused, searchOpen, sessionId]);
 
-  // Focus search input when Cmd+F opens
   useEffect(() => {
     if (searchOpen && isPaneFocused && isTabActive) {
       requestAnimationFrame(() => {
@@ -506,7 +500,21 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   };
 
   const sessionState = sessionInfo?.state ?? 'running';
+  const isSsh = sessionInfo?.kind === 'ssh';
+  const isStarting = sessionState === 'starting';
   const isEnded = sessionState === 'exited' || sessionState === 'failed';
+
+  const copyLogsAndError = () => {
+    const lines = connectionLogs.map(
+      (l) => `[${l.stage}] (${l.level}) ${l.message}`,
+    );
+    if (sessionInfo?.errorPayload) {
+      lines.push(
+        `ERROR: code=${sessionInfo.errorPayload.code} stage=${sessionInfo.errorPayload.stage} retryable=${sessionInfo.errorPayload.retryable} detail=${sessionInfo.errorPayload.detail}`,
+      );
+    }
+    void clipboardWriteText(lines.join('\n'));
+  };
 
   return (
     <div
@@ -523,6 +531,30 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           >
             {t('pane.close')}
           </button>
+        </div>
+      )}
+
+      {isSsh && isStarting && (
+        <div className="pane-banner pane-banner-info">
+          <span>
+            {sessionInfo?.connectionStage === 'reconnecting'
+              ? `${t('pane.reconnecting')} (#${sessionInfo.reconnectAttempt}/5)…`
+              : `${t('pane.connecting')} ${sessionInfo?.shell ?? ''} (${sessionInfo?.connectionStage ?? 'resolving'})…`}
+          </span>
+          <div className="pane-ended-actions">
+            <button
+              className="pane-banner-btn"
+              onClick={() => setLogsOpen((v) => !v)}
+            >
+              {t('pane.logs')} ({connectionLogs.length})
+            </button>
+            <button
+              className="pane-banner-btn"
+              onClick={() => onClosePane(paneId)}
+            >
+              {t('pane.cancelConnect')}
+            </button>
+          </div>
         </div>
       )}
 
@@ -600,26 +632,87 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         className="terminal-host"
         ref={containerRef}
         onPaste={(e) => {
-          // Block default DOM paste because Cmd+V routes through our safe confirmation pipeline
           e.preventDefault();
         }}
       />
 
-      <div className="pane-corner-badge" title={`Renderer: ${activeRenderer}`}>
-        {activeRenderer === 'webgl' ? t('pane.rendererWebgl') : t('pane.rendererDom')}
+      <div className="pane-corner-badges">
+        {isSsh && sessionInfo?.negotiatedKex && (
+          <span className="pane-kex-badge" title={`KEX: ${sessionInfo.negotiatedKex}`}>
+            {sessionInfo.negotiatedKex.includes('mlkem') ? 'PQC' : 'SSH'}
+          </span>
+        )}
+        {isSsh && (
+          <button
+            className="pane-log-toggle"
+            onClick={(e) => {
+              e.stopPropagation();
+              setLogsOpen((v) => !v);
+            }}
+          >
+            {t('pane.logs')}
+          </button>
+        )}
+        <span className="pane-renderer-tag" title={`Renderer: ${activeRenderer}`}>
+          {activeRenderer === 'webgl' ? t('pane.rendererWebgl') : t('pane.rendererDom')}
+        </span>
       </div>
+
+      {isSsh && logsOpen && (
+        <div className="conn-log-drawer" onMouseDown={(e) => e.stopPropagation()}>
+          <div className="conn-log-header">
+            <strong>
+              {t('pane.logs')} — {sessionInfo?.title}
+            </strong>
+            <div className="pane-ended-actions">
+              <button className="btn-ghost btn-xs" onClick={copyLogsAndError}>
+                {t('pane.copyDetails')}
+              </button>
+              <button className="btn-ghost btn-xs" onClick={() => setLogsOpen(false)}>
+                ✕
+              </button>
+            </div>
+          </div>
+          <div className="conn-log-list">
+            {connectionLogs.map((entry, i) => (
+              <div key={i} className={`conn-log-row level-${entry.level}`}>
+                <span className="conn-log-stage">{entry.stage}</span>
+                <span className="conn-log-msg">{entry.message}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {isEnded && (
         <div className="pane-ended-bar">
-          <span>
+          <span className="pane-ended-text">
             {sessionState === 'failed'
-              ? `${t('pane.failed')}: ${sessionInfo?.error ?? ''}`
+              ? `[${sessionInfo?.errorPayload?.code ?? 'FAILED'} · ${sessionInfo?.errorPayload?.stage ?? ''}] ${sessionInfo?.error ?? t('pane.failed')}`
               : `${t('pane.exited')} (code ${sessionInfo?.exitCode ?? 0})`}
           </span>
           <div className="pane-ended-actions">
-            <button className="btn-primary btn-xs" onClick={() => onReopenPane(paneId)}>
-              {t('pane.reopen')}
-            </button>
+            {isSsh && (
+              <>
+                <button className="btn-ghost btn-xs" onClick={() => setLogsOpen((v) => !v)}>
+                  {t('pane.logs')}
+                </button>
+                <button className="btn-ghost btn-xs" onClick={copyLogsAndError}>
+                  {t('pane.copyDetails')}
+                </button>
+                <button
+                  className="btn-primary btn-xs"
+                  onClick={() => onReconnectSsh(sessionId)}
+                >
+                  {t('pane.reconnect')}
+                </button>
+              </>
+            )}
+            {!isSsh && (
+              <button className="btn-primary btn-xs" onClick={() => onReopenPane(paneId)}>
+                {t('pane.reopen')}
+              </button>
+            )}
             <button className="btn-ghost btn-xs" onClick={() => onClosePane(paneId)}>
               {t('pane.closePane')}
             </button>

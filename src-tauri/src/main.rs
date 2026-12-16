@@ -59,7 +59,11 @@ fn main() {
         .ensure_dirs()
         .expect("failed to initialize flip data directories");
     init_logging(&paths);
-    tracing::info!(version = env!("CARGO_PKG_VERSION"), data_dir = %paths.data_dir.display(), "flip GUI starting");
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        data_dir = %paths.data_dir.display(),
+        "flip GUI starting"
+    );
 
     let lock = match AdvisoryLock::try_acquire(&paths.lock_path) {
         Ok(l) => Some(l),
@@ -85,13 +89,33 @@ fn main() {
     let app = tauri::Builder::default()
         .manage(state)
         .setup(move |app| {
-            let handle = app.handle().clone();
-            let mut rx = sessions.subscribe_events();
+            // 1. Forward session state transitions
+            let handle_ev = app.handle().clone();
+            let mut rx_ev = sessions.subscribe_events();
             tauri::async_runtime::spawn(async move {
-                while let Ok(ev) = rx.recv().await {
-                    let _ = handle.emit("session_state_changed", ev);
+                while let Ok(ev) = rx_ev.recv().await {
+                    let _ = handle_ev.emit("session_state_changed", ev);
                 }
             });
+
+            // 2. Forward live connection logs (already redacted in core)
+            let handle_log = app.handle().clone();
+            let mut rx_log = sessions.subscribe_logs();
+            tauri::async_runtime::spawn(async move {
+                while let Ok(ev) = rx_log.recv().await {
+                    let _ = handle_log.emit("connection_log", ev);
+                }
+            });
+
+            // 3. Forward interactive HostKey / Auth prompt requests
+            let handle_pm = app.handle().clone();
+            let mut rx_pm = sessions.subscribe_prompts();
+            tauri::async_runtime::spawn(async move {
+                while let Ok(req) = rx_pm.recv().await {
+                    let _ = handle_pm.emit("auth_prompt_requested", req);
+                }
+            });
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -100,7 +124,33 @@ fn main() {
             commands::save_workspace,
             commands::unlock_vault_passphrase,
             commands::rotate_vault_kek,
+            commands::list_groups,
+            commands::save_group,
+            commands::delete_group,
+            commands::list_hosts,
+            commands::save_host,
+            commands::delete_host,
+            commands::resolve_host_config,
+            commands::list_identities,
+            commands::save_identity,
+            commands::delete_identity,
+            commands::list_ssh_keys,
+            commands::import_ssh_key,
+            commands::generate_ssh_key,
+            commands::delete_ssh_key,
+            commands::list_known_hosts,
+            commands::delete_known_host,
+            commands::list_host_chains,
+            commands::list_snippets,
+            commands::save_snippet,
+            commands::delete_snippet,
+            commands::preview_ssh_config_import,
+            commands::apply_ssh_config_import_cmd,
             commands::create_local_session,
+            commands::connect_ssh_session,
+            commands::reconnect_ssh_session,
+            commands::respond_auth_prompt,
+            commands::get_connection_logs,
             commands::session_attach,
             commands::session_detach,
             commands::ack_terminal_output,

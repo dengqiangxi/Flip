@@ -1,0 +1,1391 @@
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use russh::client::{self, AuthResult, ChannelOpenHandle, KeyboardInteractiveAuthResponse, Msg};
+use russh::keys::agent::client::AgentClient;
+use russh::keys::{PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
+use russh::{Channel, MethodKind};
+use ssh_key::{Certificate, HashAlg, PublicKey};
+use tokio::net::UnixStream;
+use tokio::sync::{Notify, oneshot};
+use zeroize::Zeroizing;
+
+use crate::error::{FlipError, FlipResult};
+use crate::ssh::known_hosts::{
+    LayeredHostKeyDecision, default_system_known_hosts_path, persist_accepted_host_key,
+    verify_host_key_layered,
+};
+use crate::ssh::proxy::connect_tcp_or_proxy;
+use crate::ssh::types::{
+    AuthPromptKind, AuthPromptRequest, AuthPromptResponse, ConnectionLogEntry, ConnectionStage,
+    KbdIntPromptItem, SshConnectRequest, parse_quick_connect, redact_sensitive,
+};
+use crate::store::entities::{ProxyConfig, SshKeyRecord};
+use crate::store::{Store, new_uuid_v7, now_iso_utc};
+
+/// Safe upper bound on blind `ssh-agent` public-key attempts when `identities_only=false`
+/// so excessive agent keys do not prematurely trigger OpenSSH `MaxAuthTries` (default 6).
+const MAX_BLIND_AGENT_ATTEMPTS: usize = 4;
+const CONNECT_TIMEOUT_SECS: u64 = 15;
+
+/// Terminal reset sequence emitted on SSH disconnect so mouse/alt-screen/bracketed-paste
+/// never leave the local xterm pane in a corrupted mode (§6.4).
+pub const DISCONNECT_RESET_SEQ: &[u8] = b"\x1b[?47l\x1b[?1000l\x1b[?25h\x1b[39m\x1b[49m\x1b[?2004l";
+
+#[derive(Clone)]
+pub struct ResolvedConnectTarget {
+    pub host_id: Option<String>,
+    pub label: String,
+    pub address: String,
+    pub port: u16,
+    pub host_key_alias: Option<String>,
+    pub username: Option<String>,
+    pub stored_password: Option<Zeroizing<String>>,
+    pub explicit_key_id: Option<String>,
+    pub identities_only: bool,
+    pub agent_forwarding: bool,
+    pub strict_host_key_checking: bool,
+    pub sync_system_known_hosts: bool,
+    pub proxy: Option<ProxyConfig>,
+    pub proxy_password: Option<Zeroizing<String>>,
+    pub keepalive_interval_secs: u32,
+    pub keepalive_count_max: u32,
+    pub auto_reconnect: bool,
+    pub env_variables: Vec<(String, String)>,
+    pub system_known_hosts_path: Option<PathBuf>,
+    pub agent_sock_path: Option<PathBuf>,
+}
+
+pub type PromptRequester = Arc<
+    dyn Fn(AuthPromptRequest, oneshot::Sender<AuthPromptResponse>) -> FlipResult<()> + Send + Sync,
+>;
+pub type LogSink = Arc<dyn Fn(ConnectionLogEntry) + Send + Sync>;
+pub type StageSink = Arc<dyn Fn(ConnectionStage) + Send + Sync>;
+
+pub struct SshConnectContext {
+    pub session_id: String,
+    pub store: Arc<Store>,
+    pub request_prompt: PromptRequester,
+    pub emit_log: LogSink,
+    pub emit_stage: StageSink,
+    pub cancel: Arc<Notify>,
+}
+
+impl SshConnectContext {
+    pub fn log(&self, stage: ConnectionStage, level: &str, message: impl AsRef<str>) {
+        (self.emit_log)(ConnectionLogEntry {
+            ts: now_iso_utc(),
+            stage,
+            level: level.to_string(),
+            message: redact_sensitive(message.as_ref()),
+        });
+    }
+
+    pub fn stage(&self, stage: ConnectionStage) {
+        (self.emit_stage)(stage);
+    }
+
+    pub async fn prompt(&self, kind: AuthPromptKind) -> FlipResult<AuthPromptResponse> {
+        let request_id = new_uuid_v7();
+        let (tx, rx) = oneshot::channel();
+        (self.request_prompt)(
+            AuthPromptRequest {
+                request_id,
+                session_id: self.session_id.clone(),
+                kind,
+            },
+            tx,
+        )?;
+        tokio::select! {
+            res = rx => res.map_err(|_| FlipError::Cancelled("prompt cancelled".into())),
+            _ = self.cancel.notified() => Err(FlipError::Cancelled("connection cancelled by user".into())),
+        }
+    }
+}
+
+pub struct ConnectedSshShell {
+    pub handle: client::Handle<FlipSshHandler>,
+    pub channel: Channel<Msg>,
+    pub target: ResolvedConnectTarget,
+    pub negotiated_kex: Option<String>,
+    pub negotiated_cipher: Option<String>,
+    pub negotiated_host_key: Option<String>,
+}
+
+/// Resolve an `SshConnectRequest` (saved `host_id` OR Quick Connect) into full runtime parameters.
+pub fn resolve_connect_target(
+    store: &Store,
+    req: &SshConnectRequest,
+) -> FlipResult<ResolvedConnectTarget> {
+    let global = store.get_settings()?.ssh;
+    let system_kh = req
+        .system_known_hosts_override
+        .as_deref()
+        .map(PathBuf::from)
+        .or_else(default_system_known_hosts_path);
+    let agent_sock = req
+        .agent_sock_override
+        .as_deref()
+        .map(PathBuf::from)
+        .or_else(|| std::env::var("SSH_AUTH_SOCK").ok().filter(|s| !s.is_empty()).map(PathBuf::from));
+
+    // Check saved host by ID or by quick_connect matching a Host label
+    let matched_host_id = if let Some(ref hid) = req.host_id {
+        Some(hid.clone())
+    } else if let Some(ref qc) = req.quick_connect {
+        let trimmed = qc.trim();
+        store
+            .list_hosts()?
+            .into_iter()
+            .find(|h| h.label.eq_ignore_ascii_case(trimmed))
+            .map(|h| h.id)
+    } else {
+        None
+    };
+
+    if let Some(hid) = matched_host_id {
+        let merged = store.resolve_merged_host_config(&hid)?;
+        let mut username = req.username.clone().or(merged.username.clone());
+        let mut stored_password = req.password.as_ref().map(|p| Zeroizing::new(p.clone()));
+        let mut explicit_key_id = req.ssh_key_id.clone().or(merged.ssh_key_id.clone());
+
+        if let Some(ref ident_id) = merged.identity_id
+            && let Ok(ident) = store.get_identity(ident_id)
+        {
+            if username.is_none() {
+                username = Some(ident.username.clone());
+            }
+            if explicit_key_id.is_none() {
+                explicit_key_id = ident.ssh_key_id.clone();
+            }
+            if stored_password.is_none() && ident.has_password {
+                stored_password = store.decrypt_identity_password(ident_id)?;
+            }
+        }
+
+        let proxy_password = if let Some(ref pw) = req.proxy_password {
+            Some(Zeroizing::new(pw.clone()))
+        } else if let Some((ref tbl, ref rid)) = merged.proxy_password_source_table {
+            store.decrypt_proxy_password(tbl, rid)?
+        } else {
+            None
+        };
+
+        return Ok(ResolvedConnectTarget {
+            host_id: Some(hid),
+            label: merged.label,
+            address: req.address.clone().unwrap_or(merged.address),
+            port: req.port.unwrap_or(merged.port),
+            host_key_alias: req.host_key_alias.clone().or(merged.host_key_alias),
+            username,
+            stored_password,
+            explicit_key_id,
+            identities_only: req.identities_only.unwrap_or(merged.identities_only),
+            agent_forwarding: req.agent_forwarding.unwrap_or(merged.agent_forwarding),
+            strict_host_key_checking: req
+                .strict_host_key_checking
+                .unwrap_or(merged.strict_host_key_checking),
+            sync_system_known_hosts: global.sync_system_known_hosts,
+            proxy: req.proxy.clone().or(merged.proxy),
+            proxy_password,
+            keepalive_interval_secs: req
+                .keepalive_interval_secs
+                .unwrap_or(merged.keepalive_interval_secs),
+            keepalive_count_max: req.keepalive_count_max.unwrap_or(merged.keepalive_count_max),
+            auto_reconnect: req.auto_reconnect.unwrap_or(merged.auto_reconnect),
+            env_variables: merged.env_variables,
+            system_known_hosts_path: system_kh,
+            agent_sock_path: agent_sock,
+        });
+    }
+
+    // Ad-hoc quick connect
+    let parsed_qc = req
+        .quick_connect
+        .as_deref()
+        .and_then(parse_quick_connect);
+
+    let address = req
+        .address
+        .clone()
+        .or_else(|| parsed_qc.as_ref().map(|q| q.host.clone()))
+        .unwrap_or_default();
+    let port = req
+        .port
+        .or_else(|| parsed_qc.as_ref().map(|q| q.port))
+        .unwrap_or(22);
+    let username = req
+        .username
+        .clone()
+        .or_else(|| parsed_qc.as_ref().and_then(|q| q.username.clone()));
+
+    let label = if let Some(ref u) = username {
+        format!("{u}@{address}")
+    } else if !address.is_empty() {
+        address.clone()
+    } else {
+        "ssh".to_string()
+    };
+
+    let explicit_key_id = req.ssh_key_id.clone();
+    let identities_only = req
+        .identities_only
+        .unwrap_or(explicit_key_id.is_some());
+
+    Ok(ResolvedConnectTarget {
+        host_id: None,
+        label,
+        address,
+        port,
+        host_key_alias: req.host_key_alias.clone(),
+        username,
+        stored_password: req.password.as_ref().map(|p| Zeroizing::new(p.clone())),
+        explicit_key_id,
+        identities_only,
+        agent_forwarding: req.agent_forwarding.unwrap_or(false),
+        strict_host_key_checking: req
+            .strict_host_key_checking
+            .unwrap_or(global.strict_host_key_checking),
+        sync_system_known_hosts: global.sync_system_known_hosts,
+        proxy: req.proxy.clone(),
+        proxy_password: req.proxy_password.as_ref().map(|p| Zeroizing::new(p.clone())),
+        keepalive_interval_secs: req
+            .keepalive_interval_secs
+            .unwrap_or(global.keepalive_interval_secs),
+        keepalive_count_max: req.keepalive_count_max.unwrap_or(global.keepalive_count_max),
+        auto_reconnect: req.auto_reconnect.unwrap_or(global.auto_reconnect),
+        env_variables: Vec::new(),
+        system_known_hosts_path: system_kh,
+        agent_sock_path: agent_sock,
+    })
+}
+
+pub struct FlipSshHandler {
+    ctx: Arc<SshConnectContext>,
+    logical_host: String,
+    logical_port: u16,
+    strict_host_key_checking: bool,
+    sync_system_known_hosts: bool,
+    system_known_hosts_path: Option<PathBuf>,
+    agent_forwarding: bool,
+    agent_sock_path: Option<PathBuf>,
+    host_key_error: Arc<Mutex<Option<FlipError>>>,
+    negotiated_kex: Arc<Mutex<Option<String>>>,
+    negotiated_cipher: Arc<Mutex<Option<String>>>,
+    negotiated_host_key: Arc<Mutex<Option<String>>>,
+}
+
+impl client::Handler for FlipSshHandler {
+    type Error = russh::Error;
+
+    async fn check_server_key(
+        &mut self,
+        server_public_key: &PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        self.ctx.stage(ConnectionStage::HostKeyVerify);
+        let pk: PublicKey = match server_public_key {
+            PublicKeyOrCertificate::PublicKey { key, .. } => key.clone(),
+            PublicKeyOrCertificate::Certificate(cert) => cert.public_key().clone().into(),
+        };
+        let key_type = pk.algorithm().as_str().to_string();
+        let fingerprint = pk.fingerprint(HashAlg::Sha256).to_string();
+
+        let decision = match verify_host_key_layered(
+            &self.ctx.store,
+            self.system_known_hosts_path.as_deref(),
+            &self.logical_host,
+            self.logical_port,
+            &pk,
+        ) {
+            Ok(d) => d,
+            Err(e) => {
+                self.ctx.log(
+                    ConnectionStage::HostKeyVerify,
+                    "error",
+                    format!("Host key lookup error: {e}"),
+                );
+                *self.host_key_error.lock().unwrap() = Some(e);
+                return Ok(false);
+            }
+        };
+
+        match decision {
+            LayeredHostKeyDecision::Revoked { source } => {
+                let msg = format!(
+                    "Host key for {}:{} ({fingerprint}) is marked @revoked in {source} known_hosts",
+                    self.logical_host, self.logical_port
+                );
+                self.ctx.log(ConnectionStage::HostKeyVerify, "error", &msg);
+                *self.host_key_error.lock().unwrap() = Some(FlipError::HostKeyRevoked(msg));
+                Ok(false)
+            }
+            LayeredHostKeyDecision::Match {
+                source,
+                overrides_system,
+            } => {
+                if overrides_system {
+                    self.ctx.log(
+                        ConnectionStage::HostKeyVerify,
+                        "warn",
+                        format!(
+                            "Host key matched app known_hosts ({fingerprint}); overrides differing system ~/.ssh/known_hosts entry"
+                        ),
+                    );
+                } else {
+                    self.ctx.log(
+                        ConnectionStage::HostKeyVerify,
+                        "info",
+                        format!("Host key verified via {source} known_hosts ({key_type} {fingerprint})"),
+                    );
+                }
+                Ok(true)
+            }
+            LayeredHostKeyDecision::CertAuthorityMatch { source } => {
+                self.ctx.log(
+                    ConnectionStage::HostKeyVerify,
+                    "info",
+                    format!("Host key matched @cert-authority in {source} ({fingerprint})"),
+                );
+                Ok(true)
+            }
+            LayeredHostKeyDecision::NotFound {
+                imported_candidate_match,
+            } => {
+                if !self.strict_host_key_checking {
+                    self.ctx.log(
+                        ConnectionStage::HostKeyVerify,
+                        "warn",
+                        format!(
+                            "StrictHostKeyChecking disabled — accepting unknown host key ({key_type} {fingerprint})"
+                        ),
+                    );
+                    let _ = persist_accepted_host_key(
+                        &self.ctx.store,
+                        self.sync_system_known_hosts,
+                        self.system_known_hosts_path.as_deref(),
+                        &self.logical_host,
+                        self.logical_port,
+                        &pk,
+                        false,
+                    );
+                    return Ok(true);
+                }
+
+                self.ctx.log(
+                    ConnectionStage::HostKeyVerify,
+                    "warn",
+                    format!(
+                        "Unknown host key for {}:{} ({key_type} {fingerprint}) — awaiting user confirmation",
+                        self.logical_host, self.logical_port
+                    ),
+                );
+                match self
+                    .ctx
+                    .prompt(AuthPromptKind::Fingerprint {
+                        host: self.logical_host.clone(),
+                        port: self.logical_port,
+                        key_type,
+                        fingerprint: fingerprint.clone(),
+                        imported_candidate_match,
+                    })
+                    .await
+                {
+                    Ok(AuthPromptResponse::HostKeyDecision { accept: true, .. }) => {
+                        if let Err(e) = persist_accepted_host_key(
+                            &self.ctx.store,
+                            self.sync_system_known_hosts,
+                            self.system_known_hosts_path.as_deref(),
+                            &self.logical_host,
+                            self.logical_port,
+                            &pk,
+                            false,
+                        ) {
+                            *self.host_key_error.lock().unwrap() = Some(e);
+                            return Ok(false);
+                        }
+                        self.ctx.log(
+                            ConnectionStage::HostKeyVerify,
+                            "info",
+                            format!("User trusted host key {fingerprint} (saved to known_hosts)"),
+                        );
+                        Ok(true)
+                    }
+                    Ok(_) => {
+                        *self.host_key_error.lock().unwrap() = Some(FlipError::HostKeyRejected(
+                            format!("User rejected unknown host key {fingerprint}"),
+                        ));
+                        Ok(false)
+                    }
+                    Err(e) => {
+                        *self.host_key_error.lock().unwrap() = Some(e);
+                        Ok(false)
+                    }
+                }
+            }
+            LayeredHostKeyDecision::Changed {
+                old_fingerprint,
+                source,
+            } => {
+                self.ctx.log(
+                    ConnectionStage::HostKeyVerify,
+                    "error",
+                    format!(
+                        "HOST KEY CHANGED for {}:{}! old({source})={old_fingerprint} new={fingerprint}",
+                        self.logical_host, self.logical_port
+                    ),
+                );
+                match self
+                    .ctx
+                    .prompt(AuthPromptKind::FingerprintChanged {
+                        host: self.logical_host.clone(),
+                        port: self.logical_port,
+                        key_type,
+                        old_fingerprint: old_fingerprint.clone(),
+                        new_fingerprint: fingerprint.clone(),
+                        source,
+                    })
+                    .await
+                {
+                    Ok(AuthPromptResponse::HostKeyDecision {
+                        accept: true,
+                        replace_existing: true,
+                    }) => {
+                        if let Err(e) = persist_accepted_host_key(
+                            &self.ctx.store,
+                            self.sync_system_known_hosts,
+                            self.system_known_hosts_path.as_deref(),
+                            &self.logical_host,
+                            self.logical_port,
+                            &pk,
+                            true,
+                        ) {
+                            *self.host_key_error.lock().unwrap() = Some(e);
+                            return Ok(false);
+                        }
+                        self.ctx.log(
+                            ConnectionStage::HostKeyVerify,
+                            "warn",
+                            format!("User explicitly replaced changed host key with {fingerprint}"),
+                        );
+                        Ok(true)
+                    }
+                    Ok(_) => {
+                        *self.host_key_error.lock().unwrap() = Some(FlipError::HostKeyMismatch(
+                            format!(
+                                "Host key changed for {}:{} (old={old_fingerprint}, new={fingerprint})",
+                                self.logical_host, self.logical_port
+                            ),
+                        ));
+                        Ok(false)
+                    }
+                    Err(e) => {
+                        *self.host_key_error.lock().unwrap() = Some(e);
+                        Ok(false)
+                    }
+                }
+            }
+        }
+    }
+
+    async fn kex_done(
+        &mut self,
+        _shared_secret: Option<&[u8]>,
+        names: &russh::Names,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        let kex = names.kex.as_ref().to_string();
+        let cipher = names.client_cipher.as_ref().to_string();
+        let key = names.key.as_str().to_string();
+        *self.negotiated_kex.lock().unwrap() = Some(kex.clone());
+        *self.negotiated_cipher.lock().unwrap() = Some(cipher.clone());
+        *self.negotiated_host_key.lock().unwrap() = Some(key.clone());
+        self.ctx.log(
+            ConnectionStage::Handshaking,
+            "info",
+            format!("SSH handshake complete (kex={kex}, hostkey={key}, cipher={cipher})"),
+        );
+        Ok(())
+    }
+
+    async fn server_channel_open_agent_forward(
+        &mut self,
+        channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        if !self.agent_forwarding {
+            self.ctx.log(
+                ConnectionStage::Connected,
+                "warn",
+                "Rejected unexpected agent-forward channel (agent forwarding is disabled)",
+            );
+            return Ok(());
+        }
+        if let Some(ref sock_path) = self.agent_sock_path {
+            let sock = sock_path.clone();
+            reply.accept().await;
+            tokio::spawn(async move {
+                if let Ok(mut uds) = UnixStream::connect(&sock).await {
+                    let mut ch = channel.into_stream();
+                    let _ = tokio::io::copy_bidirectional(&mut ch, &mut uds).await;
+                }
+            });
+        }
+        Ok(())
+    }
+}
+
+fn format_remaining_methods(res: &AuthResult) -> Vec<String> {
+    let mut out = Vec::new();
+    if let AuthResult::Failure {
+        remaining_methods, ..
+    } = res
+    {
+        for m in remaining_methods.iter() {
+            let s = match m {
+                MethodKind::PublicKey => "publickey",
+                MethodKind::Password => "password",
+                MethodKind::KeyboardInteractive => "keyboard-interactive",
+                MethodKind::HostBased => "hostbased",
+                MethodKind::None => "none",
+                MethodKind::GssapiWithMic => "gssapi-with-mic",
+            };
+            if !out.iter().any(|x| x == s) {
+                out.push(s.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Complete §6.3 SSH connection & authentication orchestrator.
+pub async fn open_ssh_shell_connection(
+    ctx: Arc<SshConnectContext>,
+    mut target: ResolvedConnectTarget,
+    cols: u16,
+    rows: u16,
+) -> FlipResult<ConnectedSshShell> {
+    // 0. Ensure address & username are present (interactive `identity` step if missing)
+    if target.address.trim().is_empty() || target.username.as_deref().unwrap_or("").trim().is_empty() {
+        ctx.stage(ConnectionStage::Idle);
+        let resp = ctx
+            .prompt(AuthPromptKind::Identity {
+                current_host: target.address.clone(),
+                current_port: target.port,
+                current_user: target.username.clone().unwrap_or_default(),
+            })
+            .await?;
+        match resp {
+            AuthPromptResponse::Identity {
+                host,
+                port,
+                username,
+            } => {
+                target.address = host.trim().to_string();
+                target.port = if port == 0 { 22 } else { port };
+                target.username = Some(username.trim().to_string());
+                if target.label == "ssh" || target.label.is_empty() {
+                    target.label = format!("{}@{}", username.trim(), target.address);
+                }
+            }
+            _ => return Err(FlipError::Cancelled("identity input cancelled".into())),
+        }
+    }
+
+    let username = target
+        .username
+        .clone()
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| FlipError::InvalidArgument("SSH username is required".into()))?;
+
+    // 1. TCP / Pre-tunnel Proxy
+    if target.proxy.is_some() {
+        ctx.stage(ConnectionStage::ProxyTunnel);
+        let px = target.proxy.as_ref().unwrap();
+        ctx.log(
+            ConnectionStage::ProxyTunnel,
+            "info",
+            format!(
+                "Opening {:?} proxy tunnel via {}:{} to {}:{}",
+                px.proxy_type, px.host, px.port, target.address, target.port
+            ),
+        );
+    } else {
+        ctx.stage(ConnectionStage::TcpConnecting);
+        ctx.log(
+            ConnectionStage::TcpConnecting,
+            "info",
+            format!("Connecting to {}:{}…", target.address, target.port),
+        );
+    }
+
+    let stream = tokio::select! {
+        res = connect_tcp_or_proxy(
+            &target.address,
+            target.port,
+            target.proxy.as_ref(),
+            target.proxy_password.as_deref().map(|z| z.as_str()),
+            Duration::from_secs(CONNECT_TIMEOUT_SECS),
+        ) => res?,
+        _ = ctx.cancel.notified() => {
+            return Err(FlipError::Cancelled("connection cancelled during TCP connect".into()));
+        }
+    };
+
+    // 2. SSH Handshake + Host Key Verify
+    ctx.stage(ConnectionStage::Handshaking);
+    let mut cfg = client::Config::default();
+    if target.keepalive_interval_secs > 0 {
+        cfg.keepalive_interval = Some(Duration::from_secs(target.keepalive_interval_secs as u64));
+        cfg.keepalive_max = target.keepalive_count_max.max(1) as usize;
+    }
+
+    let logical_host = target
+        .host_key_alias
+        .clone()
+        .unwrap_or_else(|| target.address.clone());
+    let host_key_error = Arc::new(Mutex::new(None));
+    let negotiated_kex = Arc::new(Mutex::new(None));
+    let negotiated_cipher = Arc::new(Mutex::new(None));
+    let negotiated_host_key = Arc::new(Mutex::new(None));
+
+    let handler = FlipSshHandler {
+        ctx: Arc::clone(&ctx),
+        logical_host,
+        logical_port: target.port,
+        strict_host_key_checking: target.strict_host_key_checking,
+        sync_system_known_hosts: target.sync_system_known_hosts,
+        system_known_hosts_path: target.system_known_hosts_path.clone(),
+        agent_forwarding: target.agent_forwarding,
+        agent_sock_path: target.agent_sock_path.clone(),
+        host_key_error: Arc::clone(&host_key_error),
+        negotiated_kex: Arc::clone(&negotiated_kex),
+        negotiated_cipher: Arc::clone(&negotiated_cipher),
+        negotiated_host_key: Arc::clone(&negotiated_host_key),
+    };
+
+    let mut handle = match tokio::select! {
+        res = client::connect_stream(Arc::new(cfg), stream, handler) => res,
+        _ = ctx.cancel.notified() => {
+            return Err(FlipError::Cancelled("connection cancelled during handshake".into()));
+        }
+    } {
+        Ok(h) => h,
+        Err(e) => {
+            if let Some(hk_err) = host_key_error.lock().unwrap().take() {
+                return Err(hk_err);
+            }
+            return Err(FlipError::SshNetwork {
+                stage: "handshaking".into(),
+                message: format!("SSH handshake failed: {e}"),
+            });
+        }
+    };
+
+    // 3. Authentication Orchestration (§6.3)
+    ctx.stage(ConnectionStage::Authenticating);
+    authenticate_session(&ctx, &mut handle, &username, &target).await?;
+
+    // 4. Open interactive PTY shell
+    ctx.stage(ConnectionStage::OpeningShell);
+    ctx.log(
+        ConnectionStage::OpeningShell,
+        "info",
+        format!("Opening interactive shell ({cols}x{rows})…"),
+    );
+
+    let channel = handle
+        .channel_open_session()
+        .await
+        .map_err(|e| FlipError::SshProtocol {
+            stage: "opening_shell".into(),
+            message: format!("channel_open_session failed: {e}"),
+        })?;
+
+    channel
+        .request_pty(true, "xterm-256color", cols as u32, rows as u32, 0, 0, &[])
+        .await
+        .map_err(|e| FlipError::SshProtocol {
+            stage: "opening_shell".into(),
+            message: format!("request_pty failed: {e}"),
+        })?;
+
+    if target.agent_forwarding {
+        ctx.log(
+            ConnectionStage::OpeningShell,
+            "warn",
+            "Requesting SSH agent forwarding (enabled explicitly on host)",
+        );
+        if let Err(e) = channel.agent_forward(true).await {
+            ctx.log(
+                ConnectionStage::OpeningShell,
+                "warn",
+                format!("Agent forwarding request declined by server: {e}"),
+            );
+        }
+    }
+
+    for (k, v) in &target.env_variables {
+        let _ = channel.set_env(false, k, v).await;
+    }
+
+    channel
+        .request_shell(true)
+        .await
+        .map_err(|e| FlipError::SshProtocol {
+            stage: "opening_shell".into(),
+            message: format!("request_shell failed: {e}"),
+        })?;
+
+    if let Some(ref hid) = target.host_id {
+        let _ = ctx.store.touch_host_last_used(hid);
+    }
+
+    ctx.stage(ConnectionStage::Connected);
+    ctx.log(
+        ConnectionStage::Connected,
+        "info",
+        format!("Connected to {}@{}:{}", username, target.address, target.port),
+    );
+
+    Ok(ConnectedSshShell {
+        handle,
+        channel,
+        target,
+        negotiated_kex: negotiated_kex.lock().unwrap().clone(),
+        negotiated_cipher: negotiated_cipher.lock().unwrap().clone(),
+        negotiated_host_key: negotiated_host_key.lock().unwrap().clone(),
+    })
+}
+
+async fn authenticate_session(
+    ctx: &SshConnectContext,
+    handle: &mut client::Handle<FlipSshHandler>,
+    username: &str,
+    target: &ResolvedConnectTarget,
+) -> FlipResult<()> {
+    // Probe server-allowed methods via `none`
+    let none_res = handle
+        .authenticate_none(username)
+        .await
+        .map_err(|e| FlipError::SshNetwork {
+            stage: "authenticating".into(),
+            message: format!("SSH auth probe disconnected: {e}"),
+        })?;
+    if none_res.success() {
+        ctx.log(ConnectionStage::Authenticating, "info", "Authenticated via `none`");
+        return Ok(());
+    }
+
+    let mut allowed = format_remaining_methods(&none_res);
+    if allowed.is_empty() {
+        allowed = vec![
+            "publickey".into(),
+            "keyboard-interactive".into(),
+            "password".into(),
+        ];
+    }
+    ctx.log(
+        ConnectionStage::Authenticating,
+        "info",
+        format!("Server accepts authentication methods: {}", allowed.join(", ")),
+    );
+
+    let mut last_error: Option<String> = None;
+    let mut tried_key_ids: Vec<String> = Vec::new();
+    let mut auto_password_tried = false;
+
+    // Step 1: Public Key (explicit configured key first, then ssh-agent honoring `identities_only`)
+    if allowed.iter().any(|m| m == "publickey") {
+        let mut explicit_pub_key: Option<PublicKey> = None;
+
+        if let Some(ref key_id) = target.explicit_key_id {
+            tried_key_ids.push(key_id.clone());
+            match try_auth_with_stored_key(ctx, handle, username, key_id).await {
+                Ok((true, _)) => return Ok(()),
+                Ok((false, pk)) => {
+                    explicit_pub_key = pk;
+                    last_error = Some("Configured SSH key was rejected by server".into());
+                }
+                Err(FlipError::Cancelled(m)) => return Err(FlipError::Cancelled(m)),
+                Err(e) => {
+                    last_error = Some(e.to_string());
+                }
+            }
+        }
+
+        // Try ssh-agent if socket exists:
+        // - If `identities_only` AND explicit key configured -> ONLY match that explicit public key in agent!
+        // - If `!identities_only` -> try agent keys up to `MAX_BLIND_AGENT_ATTEMPTS` to avoid MaxAuthTries!
+        if let Some(ref sock_path) = target.agent_sock_path
+            && sock_path.exists()
+        {
+            if !target.identities_only || explicit_pub_key.is_some() {
+                match try_auth_with_agent(
+                    ctx,
+                    handle,
+                    username,
+                    sock_path,
+                    if target.identities_only {
+                        explicit_pub_key.as_ref()
+                    } else {
+                        None
+                    },
+                )
+                .await
+                {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {
+                        if last_error.is_none() {
+                            last_error = Some("ssh-agent keys were not accepted".into());
+                        }
+                    }
+                    Err(e) => {
+                        ctx.log(
+                            ConnectionStage::Authenticating,
+                            "warn",
+                            format!("ssh-agent auth skipped/failed: {e}"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Step 2: Keyboard-Interactive (auto-answers single password prompt ONCE if stored password exists)
+    if allowed.iter().any(|m| m == "keyboard-interactive") {
+        let auto_pw = if !auto_password_tried {
+            target.stored_password.as_deref().map(|z| z.as_str())
+        } else {
+            None
+        };
+        match try_auth_kbd_int(ctx, handle, username, auto_pw, &mut auto_password_tried).await {
+            Ok(true) => return Ok(()),
+            Ok(false) => {
+                last_error = Some("keyboard-interactive authentication failed".into());
+            }
+            Err(FlipError::Cancelled(m)) => return Err(FlipError::Cancelled(m)),
+            Err(e) => {
+                last_error = Some(e.to_string());
+            }
+        }
+    }
+
+    // Step 3: Password (auto-try stored password ONCE if available)
+    if allowed.iter().any(|m| m == "password")
+        && !auto_password_tried
+        && let Some(ref pw) = target.stored_password
+    {
+        ctx.log(
+            ConnectionStage::Authenticating,
+            "info",
+            "Trying stored password authentication…",
+        );
+        match handle.authenticate_password(username, pw.as_str()).await {
+            Ok(res) if res.success() => {
+                ctx.log(
+                    ConnectionStage::Authenticating,
+                    "info",
+                    "Authenticated via stored password",
+                );
+                return Ok(());
+            }
+            Ok(res) => {
+                let rem = format_remaining_methods(&res);
+                if !rem.is_empty() {
+                    allowed = rem;
+                }
+                last_error = Some("Stored password was rejected by server".into());
+                ctx.log(
+                    ConnectionStage::Authenticating,
+                    "warn",
+                    "Stored password rejected",
+                );
+            }
+            Err(e) => {
+                return Err(FlipError::SshAuthFailed {
+                    stage: "authenticating".into(),
+                    message: format!("Password authentication disconnected: {e}"),
+                });
+            }
+        }
+    }
+
+    // Step 4: Interactive authentication loop (up to 3 user attempts: direct Password / ChooseKey / AuthInteractive)
+    let stored_keys: Vec<SshKeyRecord> = ctx.store.list_ssh_keys().unwrap_or_default();
+    let mut interactive_methods: Vec<String> = allowed
+        .iter()
+        .filter(|m| {
+            *m == "password"
+                || *m == "keyboard-interactive"
+                || (*m == "publickey" && !stored_keys.is_empty())
+        })
+        .cloned()
+        .collect();
+    if interactive_methods.is_empty() {
+        interactive_methods = allowed.clone();
+    }
+
+    for _round in 0..3 {
+        let chosen_method = if interactive_methods.len() == 1 {
+            interactive_methods[0].clone()
+        } else {
+            match ctx
+                .prompt(AuthPromptKind::AuthInteractive {
+                    host: target.address.clone(),
+                    username: username.to_string(),
+                    methods: interactive_methods.clone(),
+                    last_error: last_error.clone(),
+                })
+                .await?
+            {
+                AuthPromptResponse::AuthMethodSelected { method } => method,
+                AuthPromptResponse::Cancel => {
+                    return Err(FlipError::Cancelled(
+                        "authentication cancelled by user".into(),
+                    ));
+                }
+                _ => {
+                    return Err(FlipError::SshAuthMethodsExhausted(
+                        last_error.unwrap_or_else(|| "authentication failed".into()),
+                    ));
+                }
+            }
+        };
+
+        match chosen_method.as_str() {
+            "password" => {
+                let resp = ctx
+                    .prompt(AuthPromptKind::Password {
+                        host: target.address.clone(),
+                        username: username.to_string(),
+                        retry_reason: last_error.clone(),
+                    })
+                    .await?;
+                match resp {
+                    AuthPromptResponse::Password { password } => {
+                        let pw = Zeroizing::new(password);
+                        match handle.authenticate_password(username, pw.as_str()).await {
+                            Ok(r) if r.success() => {
+                                ctx.log(
+                                    ConnectionStage::Authenticating,
+                                    "info",
+                                    "Authenticated via interactive password",
+                                );
+                                return Ok(());
+                            }
+                            Ok(_) => {
+                                last_error = Some("Invalid password".into());
+                                ctx.log(
+                                    ConnectionStage::Authenticating,
+                                    "warn",
+                                    "Interactive password rejected",
+                                );
+                            }
+                            Err(e) => {
+                                return Err(FlipError::SshAuthFailed {
+                                    stage: "authenticating".into(),
+                                    message: format!("Server closed connection after auth failure: {e}"),
+                                });
+                            }
+                        }
+                    }
+                    _ => return Err(FlipError::Cancelled("password prompt cancelled".into())),
+                }
+            }
+            "keyboard-interactive" => {
+                let mut dummy = true;
+                match try_auth_kbd_int(ctx, handle, username, None, &mut dummy).await {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => last_error = Some("keyboard-interactive rejected".into()),
+                    Err(FlipError::Cancelled(m)) => return Err(FlipError::Cancelled(m)),
+                    Err(e) => {
+                        return Err(FlipError::SshAuthFailed {
+                            stage: "authenticating".into(),
+                            message: e.to_string(),
+                        });
+                    }
+                }
+            }
+            "publickey" => {
+                let remaining_keys: Vec<SshKeyRecord> = stored_keys
+                    .iter()
+                    .filter(|k| !tried_key_ids.contains(&k.id))
+                    .cloned()
+                    .collect();
+                let candidates = if remaining_keys.is_empty() {
+                    stored_keys.clone()
+                } else {
+                    remaining_keys
+                };
+                if candidates.is_empty() {
+                    last_error = Some("No SSH keys available in keychain".into());
+                    continue;
+                }
+                let resp = ctx
+                    .prompt(AuthPromptKind::ChooseKey {
+                        keys: candidates,
+                        last_error: last_error.clone(),
+                    })
+                    .await?;
+                match resp {
+                    AuthPromptResponse::KeySelected { key_id } => {
+                        tried_key_ids.push(key_id.clone());
+                        match try_auth_with_stored_key(ctx, handle, username, &key_id).await {
+                            Ok((true, _)) => return Ok(()),
+                            Ok((false, _)) => {
+                                last_error = Some("Selected SSH key was rejected by server".into());
+                            }
+                            Err(FlipError::Cancelled(m)) => return Err(FlipError::Cancelled(m)),
+                            Err(e) => last_error = Some(e.to_string()),
+                        }
+                    }
+                    _ => return Err(FlipError::Cancelled("key selection cancelled".into())),
+                }
+            }
+            _ => {
+                break;
+            }
+        }
+    }
+
+    Err(FlipError::SshAuthMethodsExhausted(
+        last_error.unwrap_or_else(|| "All SSH authentication methods failed".into()),
+    ))
+}
+
+async fn try_auth_with_stored_key(
+    ctx: &SshConnectContext,
+    handle: &mut client::Handle<FlipSshHandler>,
+    username: &str,
+    key_id: &str,
+) -> FlipResult<(bool, Option<PublicKey>)> {
+    let (rec, pem, stored_passphrase) = ctx.store.load_ssh_key_material(key_id)?;
+    let parsed_raw = PrivateKey::from_openssh(pem.as_str())
+        .map_err(|e| FlipError::Crypto(format!("failed to parse SSH key '{}': {e}", rec.label)))?;
+    let pub_key = parsed_raw.public_key().clone();
+
+    let unlocked_key = if parsed_raw.is_encrypted() {
+        let mut maybe_pw = stored_passphrase;
+        let mut retry_reason: Option<String> = None;
+        let mut decrypted: Option<PrivateKey> = None;
+
+        for _attempt in 0..3 {
+            if let Some(ref pw) = maybe_pw {
+                match parsed_raw.decrypt(pw.as_str()) {
+                    Ok(k) => {
+                        decrypted = Some(k);
+                        break;
+                    }
+                    Err(_) => {
+                        retry_reason = Some("Passphrase did not unlock key".into());
+                        maybe_pw = None;
+                    }
+                }
+            }
+            let resp = ctx
+                .prompt(AuthPromptKind::RequestPassphrase {
+                    key_id: Some(rec.id.clone()),
+                    key_label: rec.label.clone(),
+                    key_path: rec.private_key_path.clone(),
+                    retry_reason: retry_reason.clone(),
+                })
+                .await?;
+            match resp {
+                AuthPromptResponse::Passphrase { passphrase, save } => {
+                    let pw = Zeroizing::new(passphrase);
+                    match parsed_raw.decrypt(pw.as_str()) {
+                        Ok(k) => {
+                            if save {
+                                let _ = ctx.store.save_ssh_key_passphrase(&rec.id, pw.as_str());
+                            }
+                            decrypted = Some(k);
+                            break;
+                        }
+                        Err(_) => {
+                            retry_reason = Some("Wrong passphrase, try again".into());
+                        }
+                    }
+                }
+                _ => return Err(FlipError::Cancelled("passphrase prompt cancelled".into())),
+            }
+        }
+
+        match decrypted {
+            Some(k) => k,
+            None => {
+                return Err(FlipError::SshAuthFailed {
+                    stage: "authenticating".into(),
+                    message: format!("Failed to decrypt SSH key '{}'", rec.label),
+                });
+            }
+        }
+    } else {
+        parsed_raw
+    };
+
+    let rsa_hash = if unlocked_key.algorithm().is_rsa() {
+        handle.best_supported_rsa_hash().await.ok().flatten().flatten()
+    } else {
+        None
+    };
+    let key_arc = Arc::new(unlocked_key);
+
+    // Try attached OpenSSH user certificates first if present
+    if let Ok(certs) = ctx.store.list_certificates_for_key(key_id) {
+        for c in certs {
+            if let Ok(cert) = c.certificate.parse::<Certificate>() {
+                ctx.log(
+                    ConnectionStage::Authenticating,
+                    "info",
+                    format!("Trying OpenSSH certificate '{}'…", c.label),
+                );
+                if let Ok(res) = handle
+                    .authenticate_openssh_cert(
+                        username,
+                        PrivateKeyWithHashAlg::new(Arc::clone(&key_arc), rsa_hash),
+                        cert,
+                    )
+                    .await
+                    && res.success()
+                {
+                    ctx.log(
+                        ConnectionStage::Authenticating,
+                        "info",
+                        format!("Authenticated via OpenSSH certificate '{}'", c.label),
+                    );
+                    return Ok((true, Some(pub_key)));
+                }
+            }
+        }
+    }
+
+    ctx.log(
+        ConnectionStage::Authenticating,
+        "info",
+        format!("Trying SSH key '{}' ({})…", rec.label, rec.key_type),
+    );
+    let res = handle
+        .authenticate_publickey(username, PrivateKeyWithHashAlg::new(key_arc, rsa_hash))
+        .await
+        .map_err(|e| FlipError::SshAuthFailed {
+            stage: "authenticating".into(),
+            message: format!("Public key authentication failed: {e}"),
+        })?;
+    if res.success() {
+        ctx.log(
+            ConnectionStage::Authenticating,
+            "info",
+            format!("Authenticated via SSH key '{}'", rec.label),
+        );
+        Ok((true, Some(pub_key)))
+    } else {
+        ctx.log(
+            ConnectionStage::Authenticating,
+            "warn",
+            format!("SSH key '{}' rejected by server", rec.label),
+        );
+        Ok((false, Some(pub_key)))
+    }
+}
+
+async fn try_auth_with_agent(
+    ctx: &SshConnectContext,
+    handle: &mut client::Handle<FlipSshHandler>,
+    username: &str,
+    sock_path: &Path,
+    filter_pubkey: Option<&PublicKey>,
+) -> FlipResult<bool> {
+    let mut agent = AgentClient::connect_uds(sock_path)
+        .await
+        .map_err(|e| FlipError::SshAuthFailed {
+            stage: "authenticating".into(),
+            message: format!("failed to connect to ssh-agent: {e}"),
+        })?;
+    let identities = agent
+        .request_identities()
+        .await
+        .map_err(|e| FlipError::SshAuthFailed {
+            stage: "authenticating".into(),
+            message: format!("ssh-agent request_identities failed: {e}"),
+        })?;
+
+    if identities.is_empty() {
+        return Ok(false);
+    }
+
+    let mut attempts = 0usize;
+    for id in identities {
+        let pk: PublicKey = match id {
+            russh::keys::agent::AgentIdentity::PublicKey { key, .. } => key,
+            russh::keys::agent::AgentIdentity::Certificate { certificate, .. } => {
+                certificate.public_key().clone().into()
+            }
+        };
+
+        if let Some(expected) = filter_pubkey
+            && pk.key_data() != expected.key_data()
+        {
+            continue;
+        }
+
+        if filter_pubkey.is_none() && attempts >= MAX_BLIND_AGENT_ATTEMPTS {
+            ctx.log(
+                ConnectionStage::Authenticating,
+                "warn",
+                format!(
+                    "Stopped blind ssh-agent attempts at {MAX_BLIND_AGENT_ATTEMPTS} keys to avoid server MaxAuthTries disconnect"
+                ),
+            );
+            break;
+        }
+        attempts += 1;
+
+        let rsa_hash = if pk.algorithm().is_rsa() {
+            handle.best_supported_rsa_hash().await.ok().flatten().flatten()
+        } else {
+            None
+        };
+
+        let fp = pk.fingerprint(HashAlg::Sha256).to_string();
+        ctx.log(
+            ConnectionStage::Authenticating,
+            "info",
+            format!("Trying ssh-agent key ({fp})…"),
+        );
+        match handle
+            .authenticate_publickey_with(username, pk, rsa_hash, &mut agent)
+            .await
+        {
+            Ok(res) if res.success() => {
+                ctx.log(
+                    ConnectionStage::Authenticating,
+                    "info",
+                    format!("Authenticated via ssh-agent key ({fp})"),
+                );
+                return Ok(true);
+            }
+            Ok(_) => continue,
+            Err(e) => {
+                return Err(FlipError::SshAuthFailed {
+                    stage: "authenticating".into(),
+                    message: format!("ssh-agent authentication interrupted: {e}"),
+                });
+            }
+        }
+    }
+    Ok(false)
+}
+
+async fn try_auth_kbd_int(
+    ctx: &SshConnectContext,
+    handle: &mut client::Handle<FlipSshHandler>,
+    username: &str,
+    auto_password: Option<&str>,
+    auto_password_used: &mut bool,
+) -> FlipResult<bool> {
+    ctx.log(
+        ConnectionStage::Authenticating,
+        "info",
+        "Trying keyboard-interactive authentication…",
+    );
+    let mut state = handle
+        .authenticate_keyboard_interactive_start(username, None)
+        .await
+        .map_err(|e| FlipError::SshAuthFailed {
+            stage: "authenticating".into(),
+            message: format!("keyboard-interactive start failed: {e}"),
+        })?;
+
+    for _step in 0..6 {
+        match state {
+            KeyboardInteractiveAuthResponse::Success => {
+                ctx.log(
+                    ConnectionStage::Authenticating,
+                    "info",
+                    "Authenticated via keyboard-interactive",
+                );
+                return Ok(true);
+            }
+            KeyboardInteractiveAuthResponse::Failure { .. } => {
+                return Ok(false);
+            }
+            KeyboardInteractiveAuthResponse::InfoRequest {
+                name,
+                instructions,
+                prompts,
+            } => {
+                if prompts.is_empty() {
+                    state = handle
+                        .authenticate_keyboard_interactive_respond(Vec::new())
+                        .await
+                        .map_err(|e| FlipError::SshAuthFailed {
+                            stage: "authenticating".into(),
+                            message: format!("keyboard-interactive respond failed: {e}"),
+                        })?;
+                    continue;
+                }
+
+                // §6.3 auto-answer rule: single non-echo password prompt + stored password -> auto-answer ONCE
+                let is_single_pw_prompt = prompts.len() == 1
+                    && !prompts[0].echo
+                    && (prompts[0].prompt.trim().is_empty()
+                        || prompts[0].prompt.to_ascii_lowercase().contains("password"));
+
+                if is_single_pw_prompt
+                    && !*auto_password_used
+                    && let Some(pw) = auto_password
+                {
+                    *auto_password_used = true;
+                    ctx.log(
+                        ConnectionStage::Authenticating,
+                        "info",
+                        "Auto-answering single keyboard-interactive password prompt with stored password",
+                    );
+                    state = handle
+                        .authenticate_keyboard_interactive_respond(vec![pw.to_string()])
+                        .await
+                        .map_err(|e| FlipError::SshAuthFailed {
+                            stage: "authenticating".into(),
+                            message: format!("keyboard-interactive respond failed: {e}"),
+                        })?;
+                    continue;
+                }
+
+                let ui_prompts: Vec<KbdIntPromptItem> = prompts
+                    .into_iter()
+                    .map(|p| KbdIntPromptItem {
+                        prompt: p.prompt,
+                        echo: p.echo,
+                    })
+                    .collect();
+
+                let resp = ctx
+                    .prompt(AuthPromptKind::KeyboardInteractive {
+                        name,
+                        instructions,
+                        prompts: ui_prompts,
+                    })
+                    .await?;
+                match resp {
+                    AuthPromptResponse::KeyboardInteractive { responses } => {
+                        state = handle
+                            .authenticate_keyboard_interactive_respond(responses)
+                            .await
+                            .map_err(|e| FlipError::SshAuthFailed {
+                                stage: "authenticating".into(),
+                                message: format!("keyboard-interactive respond failed: {e}"),
+                            })?;
+                    }
+                    _ => {
+                        return Err(FlipError::Cancelled(
+                            "keyboard-interactive cancelled by user".into(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(false)
+}

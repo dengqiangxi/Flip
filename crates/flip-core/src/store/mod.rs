@@ -1,3 +1,4 @@
+pub mod entities;
 pub mod settings;
 
 use std::sync::{Arc, Mutex};

@@ -20,9 +20,18 @@ export interface AppearanceSettings {
   sidebarCollapsed: boolean;
 }
 
+export interface SshGlobalSettings {
+  strictHostKeyChecking: boolean;
+  syncSystemKnownHosts: boolean;
+  keepaliveIntervalSecs: number;
+  keepaliveCountMax: number;
+  autoReconnect: boolean;
+}
+
 export interface AppSettings {
   terminal: TerminalSettings;
   appearance: AppearanceSettings;
+  ssh: SshGlobalSettings;
 }
 
 export interface ThemeColors {
@@ -71,15 +80,45 @@ export interface BootstrapState {
 export type SessionKind = 'local' | 'ssh';
 export type SessionState = 'starting' | 'running' | 'exited' | 'failed' | 'closed';
 
+export type ConnectionStage =
+  | 'idle'
+  | 'resolving'
+  | 'tcp_connecting'
+  | 'proxy_tunnel'
+  | 'handshaking'
+  | 'host_key_verify'
+  | 'authenticating'
+  | 'opening_shell'
+  | 'connected'
+  | 'reconnecting'
+  | 'disconnecting'
+  | 'disconnected'
+  | 'failed';
+
+export interface FlipErrorPayload {
+  code: string;
+  stage: string;
+  messageKey: string;
+  params: Record<string, string>;
+  retryable: boolean;
+  detail: string;
+}
+
 export interface SessionInfo {
   sessionId: string;
   kind: SessionKind;
   title: string;
   shell: string;
   cwd: string | null;
+  hostId: string | null;
   state: SessionState;
+  connectionStage: ConnectionStage | null;
   exitCode: number | null;
   error: string | null;
+  errorPayload: FlipErrorPayload | null;
+  negotiatedKex: string | null;
+  autoReconnect: boolean;
+  reconnectAttempt: number;
   cols: number;
   rows: number;
   pid: number | null;
@@ -90,8 +129,24 @@ export interface SessionEvent {
   sessionId: string;
   eventSeq: number;
   state: SessionState;
+  connectionStage: ConnectionStage | null;
   exitCode: number | null;
   error: string | null;
+  errorPayload: FlipErrorPayload | null;
+  negotiatedKex: string | null;
+  reconnectAttempt: number;
+}
+
+export interface ConnectionLogEntry {
+  ts: string;
+  stage: ConnectionStage;
+  level: 'info' | 'warn' | 'error' | string;
+  message: string;
+}
+
+export interface SessionLogEvent {
+  sessionId: string;
+  entry: ConnectionLogEntry;
 }
 
 export interface AttachSnapshotMeta {
@@ -117,14 +172,342 @@ export interface RuntimeMetrics {
   totalRssMib: number;
 }
 
-export interface FlipErrorPayload {
-  code: string;
-  stage: string;
-  messageKey: string;
-  params: Record<string, string>;
-  retryable: boolean;
-  detail: string;
+// =========================================================================
+// M2 SSH Entities
+// =========================================================================
+
+export type ProxyType = 'http' | 'socks5' | 'socks4';
+
+export interface ProxyConfig {
+  proxyType: ProxyType;
+  host: string;
+  port: number;
+  username?: string | null;
 }
+
+export interface SshConfigData {
+  username?: string | null;
+  identityId?: string | null;
+  sshKeyId?: string | null;
+  identitiesOnly?: boolean | null;
+  agentForwarding?: boolean | null;
+  strictHostKeyChecking?: boolean | null;
+  hostKeyAlias?: string | null;
+  hostChainId?: string | null;
+  proxy?: ProxyConfig | null;
+  keepaliveIntervalSecs?: number | null;
+  keepaliveCountMax?: number | null;
+  autoReconnect?: boolean | null;
+  envVariables?: Array<[string, string]>;
+  charset?: string | null;
+  startupSnippetId?: string | null;
+}
+
+export interface GroupRecord {
+  id: string;
+  label: string;
+  parentGroupId: string | null;
+  sshConfig: SshConfigData;
+  hasProxyPassword: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface GroupInput {
+  id?: string | null;
+  label: string;
+  parentGroupId?: string | null;
+  sshConfig: SshConfigData;
+  proxyPassword?: string | null;
+  clearProxyPassword?: boolean;
+}
+
+export interface HostRecord {
+  id: string;
+  label: string;
+  address: string;
+  port: number;
+  groupId: string | null;
+  ipVersion: string | null;
+  osName: string | null;
+  sshConfig: SshConfigData;
+  hasProxyPassword: boolean;
+  tags: string[];
+  createdAt: string;
+  updatedAt: string;
+  lastUsedAt: string | null;
+}
+
+export interface HostInput {
+  id?: string | null;
+  label: string;
+  address: string;
+  port: number;
+  groupId?: string | null;
+  ipVersion?: string | null;
+  osName?: string | null;
+  sshConfig: SshConfigData;
+  proxyPassword?: string | null;
+  clearProxyPassword?: boolean;
+  tags: string[];
+}
+
+export interface MergedHostConfig {
+  hostId: string;
+  label: string;
+  address: string;
+  port: number;
+  username: string | null;
+  identityId: string | null;
+  sshKeyId: string | null;
+  identitiesOnly: boolean;
+  agentForwarding: boolean;
+  strictHostKeyChecking: boolean;
+  hostKeyAlias: string | null;
+  hostChainId: string | null;
+  proxy: ProxyConfig | null;
+  hasProxyPassword: boolean;
+  keepaliveIntervalSecs: number;
+  keepaliveCountMax: number;
+  autoReconnect: boolean;
+  envVariables: Array<[string, string]>;
+  charset: string | null;
+  startupSnippetId: string | null;
+  fieldSources: Record<string, string>;
+}
+
+export interface IdentityRecord {
+  id: string;
+  label: string;
+  username: string;
+  hasPassword: boolean;
+  sshKeyId: string | null;
+  hardwareKeyId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface IdentityInput {
+  id?: string | null;
+  label: string;
+  username: string;
+  password?: string | null;
+  clearPassword?: boolean;
+  sshKeyId?: string | null;
+}
+
+export type KeyStorageMode = 'embedded' | 'file_ref';
+
+export interface SshKeyRecord {
+  id: string;
+  label: string;
+  keyType: string;
+  storageMode: KeyStorageMode;
+  publicKey: string;
+  fingerprint: string;
+  privateKeyPath: string | null;
+  hasPrivateKey: boolean;
+  hasPassphrase: boolean;
+  isEncrypted: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SshKeyImportInput {
+  label: string;
+  storageMode: KeyStorageMode;
+  privateKeyPath?: string | null;
+  privateKeyPem?: string | null;
+  passphrase?: string | null;
+}
+
+export interface SshKeyGenerateInput {
+  label: string;
+  keyType: 'ed25519' | 'ecdsa256' | 'rsa4096';
+  passphrase?: string | null;
+}
+
+export interface KnownHostRecord {
+  id: string;
+  hostnames: string;
+  marker: string;
+  keyType: string;
+  publicKey: string;
+  fingerprint: string;
+  addedAt: string;
+  source: 'app' | 'system' | 'import' | string;
+  overridesSystem: boolean;
+}
+
+export interface HostChainRecord {
+  id: string;
+  label: string;
+  hopHostIds: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SnippetRecord {
+  id: string;
+  label: string;
+  script: string;
+  tags: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SnippetInput {
+  id?: string | null;
+  label: string;
+  script: string;
+  tags: string[];
+}
+
+export interface ImportForwardCandidate {
+  ruleType: string;
+  bindAddress: string;
+  bindPort: number;
+  targetHost: string;
+  targetPort: number;
+}
+
+export interface ImportHostCandidate {
+  alias: string;
+  address: string;
+  port: number;
+  username: string | null;
+  identityFiles: string[];
+  identitiesOnly: boolean;
+  agentForwarding: boolean;
+  strictHostKeyChecking: boolean | null;
+  keepaliveIntervalSecs: number | null;
+  proxyJump: string[];
+  forwards: ImportForwardCandidate[];
+  skippedProxyCommand: string | null;
+}
+
+export interface ImportWarning {
+  host: string | null;
+  directive: string;
+  message: string;
+}
+
+export interface SshConfigImportPreview {
+  sourcePath: string;
+  hosts: ImportHostCandidate[];
+  detectedKeyPaths: string[];
+  warnings: ImportWarning[];
+}
+
+export interface SshConfigImportResult {
+  hostsImported: number;
+  keysImported: number;
+  chainsCreated: number;
+  forwardsCreated: number;
+  warnings: ImportWarning[];
+}
+
+export interface KbdIntPromptItem {
+  prompt: string;
+  echo: boolean;
+}
+
+export type AuthPromptKind =
+  | {
+      step: 'fingerprint';
+      host: string;
+      port: number;
+      keyType: string;
+      fingerprint: string;
+      importedCandidateMatch: boolean;
+    }
+  | {
+      step: 'fingerprintChanged';
+      host: string;
+      port: number;
+      keyType: string;
+      oldFingerprint: string;
+      newFingerprint: string;
+      source: string;
+    }
+  | {
+      step: 'identity';
+      currentHost: string;
+      currentPort: number;
+      currentUser: string;
+    }
+  | {
+      step: 'chooseKey';
+      keys: SshKeyRecord[];
+      lastError: string | null;
+    }
+  | {
+      step: 'requestPassphrase';
+      keyId: string | null;
+      keyLabel: string;
+      keyPath: string | null;
+      retryReason: string | null;
+    }
+  | {
+      step: 'keyboardInteractive';
+      name: string;
+      instructions: string;
+      prompts: KbdIntPromptItem[];
+    }
+  | {
+      step: 'password';
+      host: string;
+      username: string;
+      retryReason: string | null;
+    }
+  | {
+      step: 'authInteractive';
+      host: string;
+      username: string;
+      methods: string[];
+      lastError: string | null;
+    };
+
+export interface AuthPromptRequest {
+  requestId: string;
+  sessionId: string;
+  kind: AuthPromptKind;
+}
+
+export type AuthPromptResponse =
+  | { action: 'cancel' }
+  | { action: 'hostKeyDecision'; accept: boolean; replaceExisting?: boolean }
+  | { action: 'identity'; host: string; port: number; username: string }
+  | { action: 'keySelected'; keyId: string }
+  | { action: 'passphrase'; passphrase: string; save?: boolean }
+  | { action: 'keyboardInteractive'; responses: string[] }
+  | { action: 'password'; password: string }
+  | { action: 'authMethodSelected'; method: string };
+
+export interface SshConnectRequest {
+  hostId?: string | null;
+  quickConnect?: string | null;
+  address?: string | null;
+  port?: number | null;
+  username?: string | null;
+  password?: string | null;
+  sshKeyId?: string | null;
+  identitiesOnly?: boolean | null;
+  agentForwarding?: boolean | null;
+  strictHostKeyChecking?: boolean | null;
+  hostKeyAlias?: string | null;
+  proxy?: ProxyConfig | null;
+  proxyPassword?: string | null;
+  keepaliveIntervalSecs?: number | null;
+  keepaliveCountMax?: number | null;
+  autoReconnect?: boolean | null;
+  cols?: number;
+  rows?: number;
+}
+
+// =========================================================================
+// Workspace & UI
+// =========================================================================
 
 export type SplitDirection = 'horizontal' | 'vertical';
 

@@ -1,0 +1,460 @@
+import React, { useState } from 'react';
+import type {
+  FlipErrorPayload,
+  IdentityInput,
+  IdentityRecord,
+  KeyStorageMode,
+  SshKeyRecord,
+} from '../types';
+import type { I18nKey } from '../lib/i18n';
+import {
+  clipboardWriteText,
+  deleteIdentity,
+  deleteSshKey,
+  generateSshKey,
+  importSshKey,
+  saveIdentity,
+} from '../lib/ipc';
+
+interface KeychainViewProps {
+  sshKeys: SshKeyRecord[];
+  identities: IdentityRecord[];
+  t: (key: I18nKey) => string;
+  onRefresh: () => Promise<void>;
+}
+
+export const KeychainView: React.FC<KeychainViewProps> = ({
+  sshKeys,
+  identities,
+  t,
+  onRefresh,
+}) => {
+  const [subTab, setSubTab] = useState<'keys' | 'identities'>('keys');
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  // Generate Key Modal
+  const [genOpen, setGenOpen] = useState(false);
+  const [genLabel, setGenLabel] = useState('');
+  const [genType, setGenType] = useState<'ed25519' | 'ecdsa256' | 'rsa4096'>('ed25519');
+  const [genPassphrase, setGenPassphrase] = useState('');
+
+  // Import Key Modal
+  const [impOpen, setImpOpen] = useState(false);
+  const [impLabel, setImpLabel] = useState('');
+  const [impMode, setImpMode] = useState<KeyStorageMode>('file_ref');
+  const [impPath, setImpPath] = useState('~/.ssh/id_ed25519');
+  const [impPem, setImpPem] = useState('');
+  const [impPassphrase, setImpPassphrase] = useState('');
+
+  // Identity Modal
+  const [idOpen, setIdOpen] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [idLabel, setIdLabel] = useState('');
+  const [idUsername, setIdUsername] = useState('');
+  const [idPassword, setIdPassword] = useState('');
+  const [idKeyId, setIdKeyId] = useState('');
+
+  const [busy, setBusy] = useState(false);
+
+  const handleGenerateKey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      await generateSshKey({
+        label: genLabel.trim(),
+        keyType: genType,
+        passphrase: genPassphrase || null,
+      });
+      setGenOpen(false);
+      setGenLabel('');
+      setGenPassphrase('');
+      await onRefresh();
+    } catch (err) {
+      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleImportKey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      await importSshKey({
+        label: impLabel.trim(),
+        storageMode: impMode,
+        privateKeyPath: impMode === 'file_ref' || !impPem.trim() ? impPath.trim() : null,
+        privateKeyPem: impMode === 'embedded' && impPem.trim() ? impPem.trim() : null,
+        passphrase: impPassphrase || null,
+      });
+      setImpOpen(false);
+      setImpLabel('');
+      setImpPem('');
+      setImpPassphrase('');
+      await onRefresh();
+    } catch (err) {
+      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveIdentity = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setErrorMsg(null);
+    const input: IdentityInput = {
+      id: editingId,
+      label: idLabel.trim(),
+      username: idUsername.trim(),
+      password: idPassword || null,
+      sshKeyId: idKeyId || null,
+    };
+    try {
+      await saveIdentity(input);
+      setIdOpen(false);
+      setEditingId(null);
+      setIdLabel('');
+      setIdUsername('');
+      setIdPassword('');
+      setIdKeyId('');
+      await onRefresh();
+    } catch (err) {
+      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="page-shell">
+      <div className="page-header">
+        <h2>{t('keychain.title')}</h2>
+        <div className="page-header-actions">
+          {subTab === 'keys' ? (
+            <>
+              <button className="btn-secondary" onClick={() => setImpOpen(true)}>
+                {t('keychain.importKey')}
+              </button>
+              <button className="btn-primary" onClick={() => setGenOpen(true)}>
+                + {t('keychain.generateKey')}
+              </button>
+            </>
+          ) : (
+            <button
+              className="btn-primary"
+              onClick={() => {
+                setEditingId(null);
+                setIdLabel('');
+                setIdUsername('');
+                setIdPassword('');
+                setIdKeyId('');
+                setIdOpen(true);
+              }}
+            >
+              + {t('keychain.newIdentity')}
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="settings-tabs page-tabs">
+        <button
+          className={`settings-tab ${subTab === 'keys' ? 'active' : ''}`}
+          onClick={() => setSubTab('keys')}
+        >
+          {t('keychain.keysTab')} ({sshKeys.length})
+        </button>
+        <button
+          className={`settings-tab ${subTab === 'identities' ? 'active' : ''}`}
+          onClick={() => setSubTab('identities')}
+        >
+          {t('keychain.identitiesTab')} ({identities.length})
+        </button>
+      </div>
+
+      {errorMsg && <div className="err-box">{errorMsg}</div>}
+
+      {subTab === 'keys' ? (
+        sshKeys.length === 0 ? (
+          <div className="empty-state muted-text">{t('keychain.emptyKeys')}</div>
+        ) : (
+          <div className="entity-grid">
+            {sshKeys.map((k) => (
+              <div key={k.id} className="entity-card">
+                <div className="entity-card-main">
+                  <div className="entity-card-title">
+                    <strong>{k.label}</strong>
+                    <span className="tag-pill">{k.keyType}</span>
+                    <span className="mini-tag">{k.storageMode}</span>
+                    {k.isEncrypted && <span className="mini-tag">encrypted</span>}
+                  </div>
+                  <div className="mono-xs muted-text">{k.fingerprint}</div>
+                  {k.privateKeyPath && (
+                    <div className="mono-xs muted-text">{k.privateKeyPath}</div>
+                  )}
+                </div>
+                <div className="entity-card-actions">
+                  <button
+                    className="btn-secondary btn-xs"
+                    onClick={() => {
+                      void clipboardWriteText(k.publicKey);
+                      setCopiedId(k.id);
+                      window.setTimeout(() => setCopiedId(null), 1500);
+                    }}
+                  >
+                    {copiedId === k.id ? t('keychain.copied') : t('keychain.copyPub')}
+                  </button>
+                  <button
+                    className="btn-ghost btn-xs text-danger"
+                    onClick={() => void deleteSshKey(k.id).then(onRefresh)}
+                  >
+                    {t('hosts.delete')}
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )
+      ) : identities.length === 0 ? (
+        <div className="empty-state muted-text">{t('keychain.emptyIdentities')}</div>
+      ) : (
+        <div className="entity-grid">
+          {identities.map((id) => (
+            <div key={id.id} className="entity-card">
+              <div className="entity-card-main">
+                <div className="entity-card-title">
+                  <strong>{id.label}</strong>
+                  {id.hasPassword && <span className="tag-pill">password</span>}
+                  {id.sshKeyId && <span className="mini-tag">ssh-key</span>}
+                </div>
+                <div className="mono-xs muted-text">user: {id.username}</div>
+              </div>
+              <div className="entity-card-actions">
+                <button
+                  className="btn-ghost btn-xs"
+                  onClick={() => {
+                    setEditingId(id.id);
+                    setIdLabel(id.label);
+                    setIdUsername(id.username);
+                    setIdPassword('');
+                    setIdKeyId(id.sshKeyId ?? '');
+                    setIdOpen(true);
+                  }}
+                >
+                  {t('hosts.edit')}
+                </button>
+                <button
+                  className="btn-ghost btn-xs text-danger"
+                  onClick={() => void deleteIdentity(id.id).then(onRefresh)}
+                >
+                  {t('hosts.delete')}
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Generate Key Modal */}
+      {genOpen && (
+        <div className="modal-backdrop" onMouseDown={() => setGenOpen(false)}>
+          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+            <form onSubmit={(e) => void handleGenerateKey(e)}>
+              <div className="modal-header">
+                <h3>{t('keychain.generateKey')}</h3>
+              </div>
+              <div className="modal-body form-grid">
+                <label className="form-row">
+                  <span>{t('hosts.label')}</span>
+                  <input
+                    required
+                    autoFocus
+                    value={genLabel}
+                    onChange={(e) => setGenLabel(e.target.value)}
+                  />
+                </label>
+                <label className="form-row">
+                  <span>{t('keychain.keyType')}</span>
+                  <select
+                    value={genType}
+                    onChange={(e) =>
+                      setGenType(e.target.value as 'ed25519' | 'ecdsa256' | 'rsa4096')
+                    }
+                  >
+                    <option value="ed25519">Ed25519 (Recommended)</option>
+                    <option value="ecdsa256">ECDSA P-256</option>
+                    <option value="rsa4096">RSA 4096</option>
+                  </select>
+                </label>
+                <label className="form-row">
+                  <span>{t('keychain.passphrase')}</span>
+                  <input
+                    type="password"
+                    value={genPassphrase}
+                    onChange={(e) => setGenPassphrase(e.target.value)}
+                  />
+                </label>
+              </div>
+              <div className="modal-footer">
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  onClick={() => setGenOpen(false)}
+                >
+                  {t('auth.cancel')}
+                </button>
+                <button type="submit" className="btn-primary" disabled={busy}>
+                  {t('keychain.generateKey')}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Import Key Modal */}
+      {impOpen && (
+        <div className="modal-backdrop" onMouseDown={() => setImpOpen(false)}>
+          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+            <form onSubmit={(e) => void handleImportKey(e)}>
+              <div className="modal-header">
+                <h3>{t('keychain.importKey')}</h3>
+              </div>
+              <div className="modal-body form-grid">
+                <label className="form-row">
+                  <span>{t('hosts.label')}</span>
+                  <input
+                    required
+                    autoFocus
+                    value={impLabel}
+                    onChange={(e) => setImpLabel(e.target.value)}
+                  />
+                </label>
+                <label className="checkbox-row">
+                  <input
+                    type="radio"
+                    name="imp-mode"
+                    checked={impMode === 'file_ref'}
+                    onChange={() => setImpMode('file_ref')}
+                  />
+                  <span>{t('import.keyFileRef')}</span>
+                </label>
+                <label className="checkbox-row">
+                  <input
+                    type="radio"
+                    name="imp-mode"
+                    checked={impMode === 'embedded'}
+                    onChange={() => setImpMode('embedded')}
+                  />
+                  <span>{t('import.keyEmbedded')}</span>
+                </label>
+                <label className="form-row">
+                  <span>File Path</span>
+                  <input value={impPath} onChange={(e) => setImpPath(e.target.value)} />
+                </label>
+                {impMode === 'embedded' && (
+                  <label className="form-row">
+                    <span>{t('keychain.pemOrPath')}</span>
+                    <textarea
+                      rows={4}
+                      value={impPem}
+                      placeholder="-----BEGIN OPENSSH PRIVATE KEY----- (optional if path set)"
+                      onChange={(e) => setImpPem(e.target.value)}
+                    />
+                  </label>
+                )}
+                <label className="form-row">
+                  <span>{t('keychain.passphrase')}</span>
+                  <input
+                    type="password"
+                    value={impPassphrase}
+                    onChange={(e) => setImpPassphrase(e.target.value)}
+                  />
+                </label>
+              </div>
+              <div className="modal-footer">
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  onClick={() => setImpOpen(false)}
+                >
+                  {t('auth.cancel')}
+                </button>
+                <button type="submit" className="btn-primary" disabled={busy}>
+                  {t('keychain.importKey')}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Identity Modal */}
+      {idOpen && (
+        <div className="modal-backdrop" onMouseDown={() => setIdOpen(false)}>
+          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+            <form onSubmit={(e) => void handleSaveIdentity(e)}>
+              <div className="modal-header">
+                <h3>{editingId ? t('hosts.edit') : t('keychain.newIdentity')}</h3>
+              </div>
+              <div className="modal-body form-grid">
+                <label className="form-row">
+                  <span>{t('hosts.label')}</span>
+                  <input
+                    required
+                    autoFocus
+                    value={idLabel}
+                    onChange={(e) => setIdLabel(e.target.value)}
+                  />
+                </label>
+                <label className="form-row">
+                  <span>{t('hosts.username')}</span>
+                  <input
+                    required
+                    value={idUsername}
+                    onChange={(e) => setIdUsername(e.target.value)}
+                  />
+                </label>
+                <label className="form-row">
+                  <span>{t('keychain.password')}</span>
+                  <input
+                    type="password"
+                    value={idPassword}
+                    onChange={(e) => setIdPassword(e.target.value)}
+                  />
+                </label>
+                <label className="form-row">
+                  <span>{t('hosts.sshKey')}</span>
+                  <select value={idKeyId} onChange={(e) => setIdKeyId(e.target.value)}>
+                    <option value="">{t('hosts.noneOption')}</option>
+                    {sshKeys.map((k) => (
+                      <option key={k.id} value={k.id}>
+                        {k.label} ({k.keyType})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              <div className="modal-footer">
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  onClick={() => setIdOpen(false)}
+                >
+                  {t('auth.cancel')}
+                </button>
+                <button type="submit" className="btn-primary" disabled={busy}>
+                  {t('settings.save')}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

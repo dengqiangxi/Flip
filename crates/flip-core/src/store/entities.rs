@@ -1,0 +1,1928 @@
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use ssh_key::{HashAlg, PrivateKey, PublicKey};
+use zeroize::Zeroizing;
+
+use crate::crypto::{decrypt_db_field, encrypt_db_field};
+use crate::error::{FlipError, FlipResult};
+use crate::paths::set_mode_0700;
+use crate::store::{Store, new_uuid_v7, now_iso_utc};
+
+pub const MAX_GROUP_DEPTH: usize = 16;
+pub const MAX_CHAIN_HOPS: usize = 8;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyType {
+    Http,
+    Socks5,
+    Socks4,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyConfig {
+    pub proxy_type: ProxyType,
+    pub host: String,
+    pub port: u16,
+    #[serde(default)]
+    pub username: Option<String>,
+}
+
+/// Non-sensitive SSH config stored in `hosts.ssh_config_json` / `groups.ssh_config_json` (§7.5).
+/// Proxy password is NEVER placed here — it lives in `proxy_password_enc`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshConfigData {
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub identity_id: Option<String>,
+    #[serde(default)]
+    pub ssh_key_id: Option<String>,
+    #[serde(default)]
+    pub identities_only: Option<bool>,
+    #[serde(default)]
+    pub agent_forwarding: Option<bool>,
+    #[serde(default)]
+    pub strict_host_key_checking: Option<bool>,
+    #[serde(default)]
+    pub host_key_alias: Option<String>,
+    #[serde(default)]
+    pub host_chain_id: Option<String>,
+    #[serde(default)]
+    pub proxy: Option<ProxyConfig>,
+    #[serde(default)]
+    pub keepalive_interval_secs: Option<u32>,
+    #[serde(default)]
+    pub keepalive_count_max: Option<u32>,
+    #[serde(default)]
+    pub auto_reconnect: Option<bool>,
+    #[serde(default)]
+    pub env_variables: Vec<(String, String)>,
+    #[serde(default)]
+    pub charset: Option<String>,
+    #[serde(default)]
+    pub startup_snippet_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupRecord {
+    pub id: String,
+    pub label: String,
+    pub parent_group_id: Option<String>,
+    pub ssh_config: SshConfigData,
+    pub has_proxy_password: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupInput {
+    pub id: Option<String>,
+    pub label: String,
+    pub parent_group_id: Option<String>,
+    #[serde(default)]
+    pub ssh_config: SshConfigData,
+    #[serde(default)]
+    pub proxy_password: Option<String>,
+    #[serde(default)]
+    pub clear_proxy_password: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostRecord {
+    pub id: String,
+    pub label: String,
+    pub address: String,
+    pub port: u16,
+    pub group_id: Option<String>,
+    pub ip_version: Option<String>,
+    pub os_name: Option<String>,
+    pub ssh_config: SshConfigData,
+    pub has_proxy_password: bool,
+    pub tags: Vec<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub last_used_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostInput {
+    pub id: Option<String>,
+    pub label: String,
+    pub address: String,
+    #[serde(default = "default_ssh_port")]
+    pub port: u16,
+    pub group_id: Option<String>,
+    #[serde(default)]
+    pub ip_version: Option<String>,
+    #[serde(default)]
+    pub os_name: Option<String>,
+    #[serde(default)]
+    pub ssh_config: SshConfigData,
+    #[serde(default)]
+    pub proxy_password: Option<String>,
+    #[serde(default)]
+    pub clear_proxy_password: bool,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+fn default_ssh_port() -> u16 {
+    22
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergedHostConfig {
+    pub host_id: String,
+    pub label: String,
+    pub address: String,
+    pub port: u16,
+    pub username: Option<String>,
+    pub identity_id: Option<String>,
+    pub ssh_key_id: Option<String>,
+    pub identities_only: bool,
+    pub agent_forwarding: bool,
+    pub strict_host_key_checking: bool,
+    pub host_key_alias: Option<String>,
+    pub host_chain_id: Option<String>,
+    pub proxy: Option<ProxyConfig>,
+    pub has_proxy_password: bool,
+    pub proxy_password_source_table: Option<(String, String)>, // (table, row_id)
+    pub keepalive_interval_secs: u32,
+    pub keepalive_count_max: u32,
+    pub auto_reconnect: bool,
+    pub env_variables: Vec<(String, String)>,
+    pub charset: Option<String>,
+    pub startup_snippet_id: Option<String>,
+    /// Maps field name -> provenance ("host", "group:<label>", "default").
+    pub field_sources: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdentityRecord {
+    pub id: String,
+    pub label: String,
+    pub username: String,
+    pub has_password: bool,
+    pub ssh_key_id: Option<String>,
+    pub hardware_key_id: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdentityInput {
+    pub id: Option<String>,
+    pub label: String,
+    pub username: String,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub clear_password: bool,
+    #[serde(default)]
+    pub ssh_key_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyStorageMode {
+    Embedded,
+    FileRef,
+}
+
+impl KeyStorageMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            KeyStorageMode::Embedded => "embedded",
+            KeyStorageMode::FileRef => "file_ref",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "file_ref" => KeyStorageMode::FileRef,
+            _ => KeyStorageMode::Embedded,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshKeyRecord {
+    pub id: String,
+    pub label: String,
+    pub key_type: String,
+    pub storage_mode: KeyStorageMode,
+    pub public_key: String,
+    pub fingerprint: String,
+    pub private_key_path: Option<String>,
+    pub has_private_key: bool,
+    pub has_passphrase: bool,
+    pub is_encrypted: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshKeyImportInput {
+    pub label: String,
+    pub storage_mode: KeyStorageMode,
+    pub private_key_path: Option<String>,
+    pub private_key_pem: Option<String>,
+    pub passphrase: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshKeyGenerateInput {
+    pub label: String,
+    /// `"ed25519"` | `"ecdsa256"` | `"rsa4096"`
+    pub key_type: String,
+    pub passphrase: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshCertificateRecord {
+    pub id: String,
+    pub ssh_key_id: String,
+    pub certificate: String,
+    pub label: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnownHostRecord {
+    pub id: String,
+    pub hostnames: String,
+    pub marker: String,
+    pub key_type: String,
+    pub public_key: String,
+    pub fingerprint: String,
+    pub added_at: String,
+    pub source: String, // "app" | "system" | "import"
+    #[serde(default)]
+    pub overrides_system: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostChainRecord {
+    pub id: String,
+    pub label: String,
+    pub hop_host_ids: Vec<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnippetRecord {
+    pub id: String,
+    pub label: String,
+    pub script: String,
+    pub tags: Vec<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnippetInput {
+    pub id: Option<String>,
+    pub label: String,
+    pub script: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortForwardRuleRecord {
+    pub id: String,
+    pub host_id: String,
+    pub rule_type: String, // "local" | "remote" | "dynamic"
+    pub bind_address: String,
+    pub local_port: u16,
+    pub target_host: Option<String>,
+    pub target_port: Option<u16>,
+    pub enabled: bool,
+    pub auto_start: bool,
+}
+
+pub fn compute_pubkey_fingerprint(pubkey_str: &str) -> String {
+    pubkey_str
+        .trim()
+        .parse::<PublicKey>()
+        .map(|pk| pk.fingerprint(HashAlg::Sha256).to_string())
+        .unwrap_or_else(|_| "invalid-key".to_string())
+}
+
+fn expand_tilde(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest).display().to_string();
+    }
+    path.to_string()
+}
+
+fn parse_key_metadata(
+    pem_bytes: &[u8],
+    path_hint: Option<&Path>,
+    passphrase: Option<&str>,
+) -> FlipResult<(String, String, bool)> {
+    let raw_str = std::str::from_utf8(pem_bytes)
+        .map_err(|_| FlipError::InvalidArgument("private key file is not valid UTF-8 PEM".into()))?;
+    let priv_key = PrivateKey::from_openssh(raw_str)
+        .map_err(|e| FlipError::InvalidArgument(format!("failed to parse SSH private key: {e}")))?;
+    let is_encrypted = priv_key.is_encrypted();
+
+    let pub_key = if is_encrypted {
+        if let Some(pw) = passphrase.filter(|s| !s.is_empty()) {
+            let dec = priv_key
+                .decrypt(pw)
+                .map_err(|e| FlipError::InvalidArgument(format!("wrong key passphrase: {e}")))?;
+            dec.public_key().clone()
+        } else if let Some(p) = path_hint
+            && let Some(pub_str) = fs::read_to_string(format!("{}.pub", p.display())).ok()
+            && let Ok(pk) = pub_str.trim().parse::<PublicKey>()
+        {
+            pk
+        } else {
+            // OpenSSH format embeds public key in cleartext even when private key is encrypted!
+            priv_key.public_key().clone()
+        }
+    } else {
+        priv_key.public_key().clone()
+    };
+
+    let key_type = pub_key.algorithm().as_str().to_string();
+    let pub_openssh = pub_key
+        .to_openssh()
+        .map_err(|e| FlipError::Crypto(format!("failed to format public key: {e}")))?;
+    Ok((key_type, pub_openssh, is_encrypted))
+}
+
+impl Store {
+    // =========================================================================
+    // Groups (with cycle detection & depth <= 16, §7.5)
+    // =========================================================================
+
+    pub fn list_groups(&self) -> FlipResult<Vec<GroupRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, label, parent_group_id, ssh_config_json, proxy_password_enc IS NOT NULL, created_at, updated_at
+                 FROM groups ORDER BY label ASC",
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                let cfg_str: String = r.get(3)?;
+                let ssh_config: SshConfigData =
+                    serde_json::from_str(&cfg_str).unwrap_or_default();
+                Ok(GroupRecord {
+                    id: r.get(0)?,
+                    label: r.get(1)?,
+                    parent_group_id: r.get(2)?,
+                    ssh_config,
+                    has_proxy_password: r.get::<_, i64>(4)? != 0,
+                    created_at: r.get(5)?,
+                    updated_at: r.get(6)?,
+                })
+            })
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| FlipError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn save_group(&self, input: &GroupInput) -> FlipResult<GroupRecord> {
+        let label = input.label.trim();
+        if label.is_empty() {
+            return Err(FlipError::InvalidArgument("group label cannot be empty".into()));
+        }
+        let id = input.id.clone().unwrap_or_else(new_uuid_v7);
+        let parent_id = input
+            .parent_group_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        // Enforce cycle detection & max hierarchy depth <= 16 (§7.5)
+        if let Some(ref pid) = parent_id {
+            if pid == &id {
+                return Err(FlipError::Constraint("group cannot be its own parent".into()));
+            }
+            let conn = self.conn.lock().unwrap();
+            let mut cursor = Some(pid.clone());
+            let mut visited = HashSet::new();
+            visited.insert(id.clone());
+            let mut depth = 1usize;
+
+            while let Some(cur) = cursor {
+                if !visited.insert(cur.clone()) {
+                    return Err(FlipError::Constraint(
+                        "group hierarchy cycle detected".into(),
+                    ));
+                }
+                if depth > MAX_GROUP_DEPTH {
+                    return Err(FlipError::Constraint(format!(
+                        "group hierarchy exceeds maximum depth of {MAX_GROUP_DEPTH}"
+                    )));
+                }
+                let next_parent: Option<Option<String>> = conn
+                    .query_row(
+                        "SELECT parent_group_id FROM groups WHERE id = ?1",
+                        params![cur],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| FlipError::Storage(e.to_string()))?;
+                match next_parent {
+                    Some(p) => {
+                        cursor = p;
+                        depth += 1;
+                    }
+                    None => {
+                        return Err(FlipError::NotFound(format!("parent group not found: {cur}")));
+                    }
+                }
+            }
+        }
+
+        let cfg_json = serde_json::to_string(&input.ssh_config)
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let now = now_iso_utc();
+
+        let new_pw_enc: Option<Option<Vec<u8>>> = if input.clear_proxy_password {
+            Some(None)
+        } else if let Some(ref pw) = input.proxy_password {
+            let dek = self.require_dek()?;
+            Some(Some(encrypt_db_field(
+                &dek,
+                "groups",
+                &id,
+                "proxy_password_enc",
+                pw.as_bytes(),
+            )?))
+        } else {
+            None
+        };
+
+        {
+            let conn = self.conn.lock().unwrap();
+            let exists: bool = conn
+                .query_row("SELECT 1 FROM groups WHERE id = ?1", params![id], |_| Ok(true))
+                .optional()
+                .map_err(|e| FlipError::Storage(e.to_string()))?
+                .unwrap_or(false);
+
+            if exists {
+                match new_pw_enc {
+                    Some(pw_opt) => {
+                        conn.execute(
+                            "UPDATE groups SET label = ?1, parent_group_id = ?2, ssh_config_json = ?3, proxy_password_enc = ?4, updated_at = ?5 WHERE id = ?6",
+                            params![label, parent_id, cfg_json, pw_opt, now, id],
+                        )
+                        .map_err(|e| FlipError::Storage(e.to_string()))?;
+                    }
+                    None => {
+                        conn.execute(
+                            "UPDATE groups SET label = ?1, parent_group_id = ?2, ssh_config_json = ?3, updated_at = ?4 WHERE id = ?5",
+                            params![label, parent_id, cfg_json, now, id],
+                        )
+                        .map_err(|e| FlipError::Storage(e.to_string()))?;
+                    }
+                }
+            } else {
+                let pw_opt = new_pw_enc.flatten();
+                conn.execute(
+                    "INSERT INTO groups (id, label, parent_group_id, ssh_config_json, proxy_password_enc, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+                    params![id, label, parent_id, cfg_json, pw_opt, now],
+                )
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            }
+        }
+
+        self.list_groups()?
+            .into_iter()
+            .find(|g| g.id == id)
+            .ok_or_else(|| FlipError::Storage("failed to reload saved group".into()))
+    }
+
+    pub fn delete_group(&self, group_id: &str) -> FlipResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM groups WHERE id = ?1", params![group_id])
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    // =========================================================================
+    // Hosts + Tags + Inheritance Merge (Host -> Group -> Global Defaults)
+    // =========================================================================
+
+    pub fn list_hosts(&self) -> FlipResult<Vec<HostRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, label, address, port, group_id, ip_version, os_name, ssh_config_json,
+                        proxy_password_enc IS NOT NULL, created_at, updated_at, last_used_at
+                 FROM hosts ORDER BY COALESCE(last_used_at, '') DESC, label ASC",
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+
+        let mut hosts = Vec::new();
+        let rows = stmt
+            .query_map([], |r| {
+                let cfg_str: String = r.get(7)?;
+                let ssh_config: SshConfigData =
+                    serde_json::from_str(&cfg_str).unwrap_or_default();
+                Ok(HostRecord {
+                    id: r.get(0)?,
+                    label: r.get(1)?,
+                    address: r.get(2)?,
+                    port: r.get::<_, i64>(3)? as u16,
+                    group_id: r.get(4)?,
+                    ip_version: r.get(5)?,
+                    os_name: r.get(6)?,
+                    ssh_config,
+                    has_proxy_password: r.get::<_, i64>(8)? != 0,
+                    tags: Vec::new(),
+                    created_at: r.get(9)?,
+                    updated_at: r.get(10)?,
+                    last_used_at: r.get(11)?,
+                })
+            })
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+
+        for row in rows {
+            hosts.push(row.map_err(|e| FlipError::Storage(e.to_string()))?);
+        }
+
+        let mut tag_stmt = conn
+            .prepare(
+                "SELECT t.name FROM tags t
+                 INNER JOIN host_tags ht ON ht.tag_id = t.id
+                 WHERE ht.host_id = ?1 ORDER BY t.name ASC",
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        for host in &mut hosts {
+            let trows = tag_stmt
+                .query_map(params![host.id], |r| r.get::<_, String>(0))
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            for tr in trows {
+                host.tags.push(tr.map_err(|e| FlipError::Storage(e.to_string()))?);
+            }
+        }
+        Ok(hosts)
+    }
+
+    pub fn get_host(&self, host_id: &str) -> FlipResult<HostRecord> {
+        self.list_hosts()?
+            .into_iter()
+            .find(|h| h.id == host_id)
+            .ok_or_else(|| FlipError::NotFound(format!("host not found: {host_id}")))
+    }
+
+    pub fn save_host(&self, input: &HostInput) -> FlipResult<HostRecord> {
+        let label = input.label.trim();
+        let address = input.address.trim();
+        if label.is_empty() || address.is_empty() {
+            return Err(FlipError::InvalidArgument(
+                "host label and address cannot be empty".into(),
+            ));
+        }
+        let port = if input.port == 0 { 22 } else { input.port };
+        let id = input.id.clone().unwrap_or_else(new_uuid_v7);
+        let group_id = input
+            .group_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let cfg_json = serde_json::to_string(&input.ssh_config)
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let now = now_iso_utc();
+
+        let new_pw_enc: Option<Option<Vec<u8>>> = if input.clear_proxy_password {
+            Some(None)
+        } else if let Some(ref pw) = input.proxy_password {
+            let dek = self.require_dek()?;
+            Some(Some(encrypt_db_field(
+                &dek,
+                "hosts",
+                &id,
+                "proxy_password_enc",
+                pw.as_bytes(),
+            )?))
+        } else {
+            None
+        };
+
+        {
+            let conn = self.conn.lock().unwrap();
+            let exists: bool = conn
+                .query_row("SELECT 1 FROM hosts WHERE id = ?1", params![id], |_| Ok(true))
+                .optional()
+                .map_err(|e| FlipError::Storage(e.to_string()))?
+                .unwrap_or(false);
+
+            if exists {
+                match new_pw_enc {
+                    Some(pw_opt) => {
+                        conn.execute(
+                            "UPDATE hosts SET label = ?1, address = ?2, port = ?3, group_id = ?4, ip_version = ?5,
+                                    os_name = ?6, ssh_config_json = ?7, proxy_password_enc = ?8, updated_at = ?9
+                             WHERE id = ?10",
+                            params![
+                                label,
+                                address,
+                                port as i64,
+                                group_id,
+                                input.ip_version,
+                                input.os_name,
+                                cfg_json,
+                                pw_opt,
+                                now,
+                                id
+                            ],
+                        )
+                        .map_err(|e| FlipError::Storage(e.to_string()))?;
+                    }
+                    None => {
+                        conn.execute(
+                            "UPDATE hosts SET label = ?1, address = ?2, port = ?3, group_id = ?4, ip_version = ?5,
+                                    os_name = ?6, ssh_config_json = ?7, updated_at = ?8
+                             WHERE id = ?9",
+                            params![
+                                label,
+                                address,
+                                port as i64,
+                                group_id,
+                                input.ip_version,
+                                input.os_name,
+                                cfg_json,
+                                now,
+                                id
+                            ],
+                        )
+                        .map_err(|e| FlipError::Storage(e.to_string()))?;
+                    }
+                }
+            } else {
+                let pw_opt = new_pw_enc.flatten();
+                conn.execute(
+                    "INSERT INTO hosts (id, label, address, port, group_id, ip_version, os_name, ssh_config_json, proxy_password_enc, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+                    params![
+                        id,
+                        label,
+                        address,
+                        port as i64,
+                        group_id,
+                        input.ip_version,
+                        input.os_name,
+                        cfg_json,
+                        pw_opt,
+                        now
+                    ],
+                )
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            }
+
+            // Replace host tags cleanly
+            conn.execute("DELETE FROM host_tags WHERE host_id = ?1", params![id])
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            for raw_tag in &input.tags {
+                let tag_name = raw_tag.trim();
+                if tag_name.is_empty() {
+                    continue;
+                }
+                let tag_id: String = match conn
+                    .query_row(
+                        "SELECT id FROM tags WHERE name = ?1",
+                        params![tag_name],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| FlipError::Storage(e.to_string()))?
+                {
+                    Some(tid) => tid,
+                    None => {
+                        let tid = new_uuid_v7();
+                        conn.execute(
+                            "INSERT INTO tags (id, name) VALUES (?1, ?2)",
+                            params![tid, tag_name],
+                        )
+                        .map_err(|e| FlipError::Storage(e.to_string()))?;
+                        tid
+                    }
+                };
+                conn.execute(
+                    "INSERT OR IGNORE INTO host_tags (host_id, tag_id) VALUES (?1, ?2)",
+                    params![id, tag_id],
+                )
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            }
+        }
+
+        self.get_host(&id)
+    }
+
+    pub fn touch_host_last_used(&self, host_id: &str) -> FlipResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE hosts SET last_used_at = ?1 WHERE id = ?2",
+            params![now_iso_utc(), host_id],
+        )
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn delete_host(&self, host_id: &str) -> FlipResult<()> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT hc.label FROM host_chains hc
+                 INNER JOIN host_chain_hops hch ON hch.chain_id = hc.id
+                 WHERE hch.host_id = ?1",
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let chains: Vec<String> = stmt
+            .query_map(params![host_id], |r| r.get(0))
+            .map_err(|e| FlipError::Storage(e.to_string()))?
+            .filter_map(Result::ok)
+            .collect();
+        if !chains.is_empty() {
+            return Err(FlipError::Constraint(format!(
+                "cannot delete host while referenced by jump chain(s): {}",
+                chains.join(", ")
+            )));
+        }
+        conn.execute("DELETE FROM hosts WHERE id = ?1", params![host_id])
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Resolve Host -> Group -> Parent Group ... -> Global Defaults with per-field provenance (§6.2/§7.5).
+    pub fn resolve_merged_host_config(&self, host_id: &str) -> FlipResult<MergedHostConfig> {
+        let host = self.get_host(host_id)?;
+        let global = self.get_settings()?.ssh;
+        let groups: BTreeMap<String, GroupRecord> = self
+            .list_groups()?
+            .into_iter()
+            .map(|g| (g.id.clone(), g))
+            .collect();
+
+        // Build ancestor chain: nearest group first
+        let mut chain: Vec<&GroupRecord> = Vec::new();
+        let mut seen = HashSet::new();
+        let mut cur_gid = host.group_id.clone();
+        while let Some(gid) = cur_gid {
+            if !seen.insert(gid.clone()) || chain.len() >= MAX_GROUP_DEPTH {
+                break;
+            }
+            if let Some(g) = groups.get(&gid) {
+                chain.push(g);
+                cur_gid = g.parent_group_id.clone();
+            } else {
+                break;
+            }
+        }
+
+        let mut sources = BTreeMap::new();
+
+        macro_rules! merge_opt {
+            ($field:ident, $name:expr) => {{
+                if host.ssh_config.$field.is_some() {
+                    sources.insert($name.to_string(), "host".to_string());
+                    host.ssh_config.$field.clone()
+                } else {
+                    let mut found = None;
+                    for g in &chain {
+                        if g.ssh_config.$field.is_some() {
+                            sources.insert($name.to_string(), format!("group:{}", g.label));
+                            found = g.ssh_config.$field.clone();
+                            break;
+                        }
+                    }
+                    if found.is_none() {
+                        sources.insert($name.to_string(), "default".to_string());
+                    }
+                    found
+                }
+            }};
+        }
+
+        let username = merge_opt!(username, "username");
+        let identity_id = merge_opt!(identity_id, "identityId");
+        let ssh_key_id = merge_opt!(ssh_key_id, "sshKeyId");
+        let host_key_alias = merge_opt!(host_key_alias, "hostKeyAlias");
+        let host_chain_id = merge_opt!(host_chain_id, "hostChainId");
+        let proxy = merge_opt!(proxy, "proxy");
+        let charset = merge_opt!(charset, "charset");
+        let startup_snippet_id = merge_opt!(startup_snippet_id, "startupSnippetId");
+
+        // IdentitiesOnly defaults to true when an explicit key/identity is configured (§6.2)
+        let has_explicit_key = ssh_key_id.is_some() || identity_id.is_some();
+        let identities_only = merge_opt!(identities_only, "identitiesOnly").unwrap_or(has_explicit_key);
+        let agent_forwarding = merge_opt!(agent_forwarding, "agentForwarding").unwrap_or(false);
+        let strict_host_key_checking = merge_opt!(strict_host_key_checking, "strictHostKeyChecking")
+            .unwrap_or(global.strict_host_key_checking);
+        let keepalive_interval_secs = merge_opt!(keepalive_interval_secs, "keepaliveIntervalSecs")
+            .unwrap_or(global.keepalive_interval_secs);
+        let keepalive_count_max = merge_opt!(keepalive_count_max, "keepaliveCountMax")
+            .unwrap_or(global.keepalive_count_max);
+        let auto_reconnect = merge_opt!(auto_reconnect, "autoReconnect").unwrap_or(global.auto_reconnect);
+
+        let (has_proxy_password, proxy_password_source_table) = if host.has_proxy_password {
+            sources.insert("proxyPassword".into(), "host".into());
+            (true, Some(("hosts".to_string(), host.id.clone())))
+        } else {
+            let mut found = (false, None);
+            for g in &chain {
+                if g.has_proxy_password {
+                    sources.insert("proxyPassword".into(), format!("group:{}", g.label));
+                    found = (true, Some(("groups".to_string(), g.id.clone())));
+                    break;
+                }
+            }
+            found
+        };
+
+        // Merge env_variables: ancestor group first, host overrides duplicate keys
+        let mut env_map = BTreeMap::new();
+        for g in chain.iter().rev() {
+            for (k, v) in &g.ssh_config.env_variables {
+                env_map.insert(k.clone(), v.clone());
+            }
+        }
+        for (k, v) in &host.ssh_config.env_variables {
+            env_map.insert(k.clone(), v.clone());
+        }
+
+        Ok(MergedHostConfig {
+            host_id: host.id,
+            label: host.label,
+            address: host.address,
+            port: host.port,
+            username,
+            identity_id,
+            ssh_key_id,
+            identities_only,
+            agent_forwarding,
+            strict_host_key_checking,
+            host_key_alias,
+            host_chain_id,
+            proxy,
+            has_proxy_password,
+            proxy_password_source_table,
+            keepalive_interval_secs,
+            keepalive_count_max,
+            auto_reconnect,
+            env_variables: env_map.into_iter().collect(),
+            charset,
+            startup_snippet_id,
+            field_sources: sources,
+        })
+    }
+
+    pub fn decrypt_proxy_password(
+        &self,
+        table: &str,
+        row_id: &str,
+    ) -> FlipResult<Option<Zeroizing<String>>> {
+        if table != "hosts" && table != "groups" {
+            return Err(FlipError::InvalidArgument("invalid proxy password table".into()));
+        }
+        let dek = self.require_dek()?;
+        let sql = format!("SELECT proxy_password_enc FROM {table} WHERE id = ?1");
+        let conn = self.conn.lock().unwrap();
+        let blob: Option<Option<Vec<u8>>> = conn
+            .query_row(&sql, params![row_id], |r| r.get(0))
+            .optional()
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        match blob.flatten() {
+            Some(ct) => {
+                let pt = decrypt_db_field(&dek, table, row_id, "proxy_password_enc", &ct)?;
+                let s = String::from_utf8(pt.to_vec())
+                    .map_err(|_| FlipError::Crypto("invalid UTF-8 proxy password".into()))?;
+                Ok(Some(Zeroizing::new(s)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    // =========================================================================
+    // Identities
+    // =========================================================================
+
+    pub fn list_identities(&self) -> FlipResult<Vec<IdentityRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, label, username, password_enc IS NOT NULL, ssh_key_id, hardware_key_id, created_at, updated_at
+                 FROM identities ORDER BY label ASC",
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(IdentityRecord {
+                    id: r.get(0)?,
+                    label: r.get(1)?,
+                    username: r.get(2)?,
+                    has_password: r.get::<_, i64>(3)? != 0,
+                    ssh_key_id: r.get(4)?,
+                    hardware_key_id: r.get(5)?,
+                    created_at: r.get(6)?,
+                    updated_at: r.get(7)?,
+                })
+            })
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| FlipError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_identity(&self, id: &str) -> FlipResult<IdentityRecord> {
+        self.list_identities()?
+            .into_iter()
+            .find(|i| i.id == id)
+            .ok_or_else(|| FlipError::NotFound(format!("identity not found: {id}")))
+    }
+
+    pub fn save_identity(&self, input: &IdentityInput) -> FlipResult<IdentityRecord> {
+        let label = input.label.trim();
+        let username = input.username.trim();
+        if label.is_empty() || username.is_empty() {
+            return Err(FlipError::InvalidArgument(
+                "identity label and username cannot be empty".into(),
+            ));
+        }
+        let id = input.id.clone().unwrap_or_else(new_uuid_v7);
+        let ssh_key_id = input
+            .ssh_key_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let now = now_iso_utc();
+
+        let new_pw_enc: Option<Option<Vec<u8>>> = if input.clear_password {
+            Some(None)
+        } else if let Some(ref pw) = input.password {
+            let dek = self.require_dek()?;
+            Some(Some(encrypt_db_field(
+                &dek,
+                "identities",
+                &id,
+                "password_enc",
+                pw.as_bytes(),
+            )?))
+        } else {
+            None
+        };
+
+        {
+            let conn = self.conn.lock().unwrap();
+            let exists: bool = conn
+                .query_row("SELECT 1 FROM identities WHERE id = ?1", params![id], |_| Ok(true))
+                .optional()
+                .map_err(|e| FlipError::Storage(e.to_string()))?
+                .unwrap_or(false);
+            if exists {
+                match new_pw_enc {
+                    Some(pw_opt) => {
+                        conn.execute(
+                            "UPDATE identities SET label = ?1, username = ?2, password_enc = ?3, ssh_key_id = ?4, updated_at = ?5 WHERE id = ?6",
+                            params![label, username, pw_opt, ssh_key_id, now, id],
+                        )
+                        .map_err(|e| FlipError::Storage(e.to_string()))?;
+                    }
+                    None => {
+                        conn.execute(
+                            "UPDATE identities SET label = ?1, username = ?2, ssh_key_id = ?3, updated_at = ?4 WHERE id = ?5",
+                            params![label, username, ssh_key_id, now, id],
+                        )
+                        .map_err(|e| FlipError::Storage(e.to_string()))?;
+                    }
+                }
+            } else {
+                let pw_opt = new_pw_enc.flatten();
+                conn.execute(
+                    "INSERT INTO identities (id, label, username, password_enc, ssh_key_id, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+                    params![id, label, username, pw_opt, ssh_key_id, now],
+                )
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            }
+        }
+        self.get_identity(&id)
+    }
+
+    pub fn delete_identity(&self, id: &str) -> FlipResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM identities WHERE id = ?1", params![id])
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn decrypt_identity_password(&self, id: &str) -> FlipResult<Option<Zeroizing<String>>> {
+        let dek = self.require_dek()?;
+        let conn = self.conn.lock().unwrap();
+        let blob: Option<Option<Vec<u8>>> = conn
+            .query_row(
+                "SELECT password_enc FROM identities WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        match blob.flatten() {
+            Some(ct) => {
+                let pt = decrypt_db_field(&dek, "identities", id, "password_enc", &ct)?;
+                let s = String::from_utf8(pt.to_vec())
+                    .map_err(|_| FlipError::Crypto("invalid UTF-8 identity password".into()))?;
+                Ok(Some(Zeroizing::new(s)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    // =========================================================================
+    // SSH Keys (embedded vs file_ref) & Key Generation + Certificates
+    // =========================================================================
+
+    pub fn list_ssh_keys(&self) -> FlipResult<Vec<SshKeyRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, label, key_type, storage_mode, public_key, private_key_path,
+                        private_key_enc IS NOT NULL, passphrase_enc IS NOT NULL, is_encrypted,
+                        created_at, updated_at
+                 FROM ssh_keys ORDER BY label ASC",
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                let pub_key: String = r.get(4)?;
+                let mode_str: String = r.get(3)?;
+                Ok(SshKeyRecord {
+                    id: r.get(0)?,
+                    label: r.get(1)?,
+                    key_type: r.get(2)?,
+                    storage_mode: KeyStorageMode::from_db(&mode_str),
+                    fingerprint: compute_pubkey_fingerprint(&pub_key),
+                    public_key: pub_key,
+                    private_key_path: r.get(5)?,
+                    has_private_key: r.get::<_, i64>(6)? != 0,
+                    has_passphrase: r.get::<_, i64>(7)? != 0,
+                    is_encrypted: r.get::<_, i64>(8)? != 0,
+                    created_at: r.get(9)?,
+                    updated_at: r.get(10)?,
+                })
+            })
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| FlipError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_ssh_key(&self, id: &str) -> FlipResult<SshKeyRecord> {
+        self.list_ssh_keys()?
+            .into_iter()
+            .find(|k| k.id == id)
+            .ok_or_else(|| FlipError::NotFound(format!("ssh key not found: {id}")))
+    }
+
+    pub fn import_ssh_key(&self, input: &SshKeyImportInput) -> FlipResult<SshKeyRecord> {
+        let label = input.label.trim();
+        if label.is_empty() {
+            return Err(FlipError::InvalidArgument("key label cannot be empty".into()));
+        }
+        let id = new_uuid_v7();
+        let now = now_iso_utc();
+
+        let (pem_bytes, stored_path) = match input.storage_mode {
+            KeyStorageMode::FileRef => {
+                let raw_path = input
+                    .private_key_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        FlipError::InvalidArgument("privateKeyPath is required for file_ref mode".into())
+                    })?;
+                let expanded = expand_tilde(raw_path);
+                let bytes = Zeroizing::new(fs::read(&expanded).map_err(|e| {
+                    FlipError::Io(std::io::Error::new(
+                        e.kind(),
+                        format!("cannot read key file {expanded}: {e}"),
+                    ))
+                })?);
+                (bytes, Some(expanded))
+            }
+            KeyStorageMode::Embedded => {
+                if let Some(ref pem) = input.private_key_pem
+                    && !pem.trim().is_empty()
+                {
+                    (Zeroizing::new(pem.as_bytes().to_vec()), None)
+                } else if let Some(ref raw_path) = input.private_key_path
+                    && !raw_path.trim().is_empty()
+                {
+                    let expanded = expand_tilde(raw_path.trim());
+                    let bytes = Zeroizing::new(fs::read(&expanded)?);
+                    (bytes, None)
+                } else {
+                    return Err(FlipError::InvalidArgument(
+                        "privateKeyPem or privateKeyPath is required for embedded mode".into(),
+                    ));
+                }
+            }
+        };
+
+        let path_hint = stored_path.as_deref().map(Path::new);
+        let (key_type, public_key, is_encrypted) =
+            parse_key_metadata(&pem_bytes, path_hint, input.passphrase.as_deref())?;
+
+        let private_key_enc = if input.storage_mode == KeyStorageMode::Embedded {
+            let dek = self.require_dek()?;
+            Some(encrypt_db_field(
+                &dek,
+                "ssh_keys",
+                &id,
+                "private_key_enc",
+                &pem_bytes,
+            )?)
+        } else {
+            None
+        };
+
+        let passphrase_enc = if let Some(ref pw) = input.passphrase
+            && !pw.is_empty()
+        {
+            let dek = self.require_dek()?;
+            Some(encrypt_db_field(
+                &dek,
+                "ssh_keys",
+                &id,
+                "passphrase_enc",
+                pw.as_bytes(),
+            )?)
+        } else {
+            None
+        };
+
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO ssh_keys (id, label, key_type, storage_mode, public_key, private_key_enc, private_key_path, passphrase_enc, is_encrypted, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+                params![
+                    id,
+                    label,
+                    key_type,
+                    input.storage_mode.as_str(),
+                    public_key,
+                    private_key_enc,
+                    stored_path,
+                    passphrase_enc,
+                    if is_encrypted { 1i64 } else { 0i64 },
+                    now
+                ],
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        }
+        self.get_ssh_key(&id)
+    }
+
+    /// Generate a fresh OpenSSH keypair in an isolated 0700 temp dir, immediately store encrypted
+    /// in SQLite (`embedded`), and scrub the temp directory (§6.1/M2).
+    pub fn generate_ssh_key(&self, input: &SshKeyGenerateInput) -> FlipResult<SshKeyRecord> {
+        let label = input.label.trim();
+        if label.is_empty() {
+            return Err(FlipError::InvalidArgument("key label cannot be empty".into()));
+        }
+        let (alg_arg, bits_arg): (&str, Option<&str>) = match input.key_type.as_str() {
+            "ed25519" => ("ed25519", None),
+            "ecdsa256" => ("ecdsa", Some("256")),
+            "rsa4096" => ("rsa", Some("4096")),
+            other => {
+                return Err(FlipError::InvalidArgument(format!(
+                    "unsupported key type: {other} (expected ed25519, ecdsa256, or rsa4096)"
+                )));
+            }
+        };
+
+        let tmp_dir = std::env::temp_dir().join(format!("flip-keygen-{}", new_uuid_v7()));
+        fs::create_dir_all(&tmp_dir)?;
+        set_mode_0700(&tmp_dir)?;
+        let key_file = tmp_dir.join("id_flip");
+
+        let passphrase = input.passphrase.as_deref().unwrap_or("");
+        let mut cmd = Command::new("/usr/bin/ssh-keygen");
+        cmd.args(["-q", "-t", alg_arg]);
+        if let Some(b) = bits_arg {
+            cmd.args(["-b", b]);
+        }
+        cmd.args(["-C", label, "-N", passphrase, "-f"])
+            .arg(&key_file);
+
+        let output = cmd.output().map_err(FlipError::Io);
+        let result = match output {
+            Ok(out) if out.status.success() => {
+                let pem = Zeroizing::new(fs::read_to_string(&key_file)?);
+                self.import_ssh_key(&SshKeyImportInput {
+                    label: label.to_string(),
+                    storage_mode: KeyStorageMode::Embedded,
+                    private_key_path: None,
+                    private_key_pem: Some(pem.to_string()),
+                    passphrase: if passphrase.is_empty() {
+                        None
+                    } else {
+                        Some(passphrase.to_string())
+                    },
+                })
+            }
+            Ok(out) => Err(FlipError::Crypto(format!(
+                "ssh-keygen failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))),
+            Err(e) => Err(e),
+        };
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+        result
+    }
+
+    pub fn save_ssh_key_passphrase(&self, key_id: &str, passphrase: &str) -> FlipResult<()> {
+        let dek = self.require_dek()?;
+        let ct = encrypt_db_field(
+            &dek,
+            "ssh_keys",
+            key_id,
+            "passphrase_enc",
+            passphrase.as_bytes(),
+        )?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE ssh_keys SET passphrase_enc = ?1, updated_at = ?2 WHERE id = ?3",
+            params![ct, now_iso_utc(), key_id],
+        )
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn delete_ssh_key(&self, id: &str) -> FlipResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM ssh_keys WHERE id = ?1", params![id])
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Load private key PEM bytes (from encrypted DB blob OR `file_ref` disk path) + optional stored passphrase.
+    /// Returns sensitive buffers wrapped in `Zeroizing` — core memory ONLY!
+    pub fn load_ssh_key_material(
+        &self,
+        key_id: &str,
+    ) -> FlipResult<(SshKeyRecord, Zeroizing<String>, Option<Zeroizing<String>>)> {
+        let rec = self.get_ssh_key(key_id)?;
+        let (priv_blob, pass_blob): (Option<Vec<u8>>, Option<Vec<u8>>) = {
+            let conn = self.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT private_key_enc, passphrase_enc FROM ssh_keys WHERE id = ?1",
+                params![key_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?
+        };
+
+        let pem = match rec.storage_mode {
+            KeyStorageMode::Embedded => {
+                let dek = self.require_dek()?;
+                let ct = priv_blob.ok_or_else(|| {
+                    FlipError::Storage(format!("embedded key {key_id} missing encrypted blob"))
+                })?;
+                let pt = decrypt_db_field(&dek, "ssh_keys", key_id, "private_key_enc", &ct)?;
+                let s = String::from_utf8(pt.to_vec())
+                    .map_err(|_| FlipError::Crypto("invalid UTF-8 private key".into()))?;
+                Zeroizing::new(s)
+            }
+            KeyStorageMode::FileRef => {
+                let p = rec.private_key_path.as_deref().ok_or_else(|| {
+                    FlipError::Storage(format!("file_ref key {key_id} missing private_key_path"))
+                })?;
+                let expanded = expand_tilde(p);
+                let s = fs::read_to_string(&expanded).map_err(|e| {
+                    FlipError::Io(std::io::Error::new(
+                        e.kind(),
+                        format!("cannot read key file {expanded}: {e}"),
+                    ))
+                })?;
+                Zeroizing::new(s)
+            }
+        };
+
+        let passphrase = match pass_blob {
+            Some(ct) => {
+                let dek = self.require_dek()?;
+                let pt = decrypt_db_field(&dek, "ssh_keys", key_id, "passphrase_enc", &ct)?;
+                let s = String::from_utf8(pt.to_vec())
+                    .map_err(|_| FlipError::Crypto("invalid UTF-8 key passphrase".into()))?;
+                Some(Zeroizing::new(s))
+            }
+            None => None,
+        };
+
+        Ok((rec, pem, passphrase))
+    }
+
+    pub fn list_certificates_for_key(&self, ssh_key_id: &str) -> FlipResult<Vec<SshCertificateRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, ssh_key_id, certificate, label, created_at, updated_at
+                 FROM ssh_certificates WHERE ssh_key_id = ?1 ORDER BY created_at DESC",
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![ssh_key_id], |r| {
+                Ok(SshCertificateRecord {
+                    id: r.get(0)?,
+                    ssh_key_id: r.get(1)?,
+                    certificate: r.get(2)?,
+                    label: r.get(3)?,
+                    created_at: r.get(4)?,
+                    updated_at: r.get(5)?,
+                })
+            })
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| FlipError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn save_ssh_certificate(
+        &self,
+        ssh_key_id: &str,
+        label: &str,
+        certificate: &str,
+    ) -> FlipResult<SshCertificateRecord> {
+        let id = new_uuid_v7();
+        let now = now_iso_utc();
+        let trimmed = certificate.trim();
+        let _: ssh_key::Certificate = trimmed
+            .parse()
+            .map_err(|e| FlipError::InvalidArgument(format!("invalid OpenSSH certificate: {e}")))?;
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO ssh_certificates (id, ssh_key_id, certificate, label, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                params![id, ssh_key_id, trimmed, label.trim(), now],
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        }
+        Ok(SshCertificateRecord {
+            id,
+            ssh_key_id: ssh_key_id.to_string(),
+            certificate: trimmed.to_string(),
+            label: label.trim().to_string(),
+            created_at: now.clone(),
+            updated_at: now,
+        })
+    }
+
+    // =========================================================================
+    // Known Hosts (SQLite app/import records)
+    // =========================================================================
+
+    pub fn list_app_known_hosts(&self) -> FlipResult<Vec<KnownHostRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, hostnames, marker, key_type, public_key, added_at, source
+                 FROM known_hosts ORDER BY added_at DESC, hostnames ASC",
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                let pub_key: String = r.get(4)?;
+                Ok(KnownHostRecord {
+                    id: r.get(0)?,
+                    hostnames: r.get(1)?,
+                    marker: r.get(2)?,
+                    key_type: r.get(3)?,
+                    fingerprint: compute_pubkey_fingerprint(&pub_key),
+                    public_key: pub_key,
+                    added_at: r.get(5)?,
+                    source: r.get(6)?,
+                    overrides_system: false,
+                })
+            })
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| FlipError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_app_known_host(
+        &self,
+        hostnames: &str,
+        marker: &str,
+        key_type: &str,
+        public_key: &str,
+        source: &str,
+        replace_same_host_type: bool,
+    ) -> FlipResult<KnownHostRecord> {
+        let id = new_uuid_v7();
+        let now = now_iso_utc();
+        let hostnames = hostnames.trim();
+        let public_key = public_key.trim();
+        let conn = self.conn.lock().unwrap();
+        if replace_same_host_type {
+            conn.execute(
+                "DELETE FROM known_hosts WHERE hostnames = ?1 AND key_type = ?2 AND marker = ?3 AND source = ?4",
+                params![hostnames, key_type, marker, source],
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        }
+        conn.execute(
+            "INSERT INTO known_hosts (id, hostnames, marker, key_type, public_key, added_at, source)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![id, hostnames, marker, key_type, public_key, now, source],
+        )
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+
+        Ok(KnownHostRecord {
+            id,
+            hostnames: hostnames.to_string(),
+            marker: marker.to_string(),
+            key_type: key_type.to_string(),
+            fingerprint: compute_pubkey_fingerprint(public_key),
+            public_key: public_key.to_string(),
+            added_at: now,
+            source: source.to_string(),
+            overrides_system: false,
+        })
+    }
+
+    pub fn delete_known_host(&self, id: &str) -> FlipResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM known_hosts WHERE id = ?1", params![id])
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    // =========================================================================
+    // Host Chains (with duplicate/max-8-hop validation)
+    // =========================================================================
+
+    pub fn list_host_chains(&self) -> FlipResult<Vec<HostChainRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT id, label, created_at, updated_at FROM host_chains ORDER BY label ASC")
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let mut chains: Vec<HostChainRecord> = stmt
+            .query_map([], |r| {
+                Ok(HostChainRecord {
+                    id: r.get(0)?,
+                    label: r.get(1)?,
+                    hop_host_ids: Vec::new(),
+                    created_at: r.get(2)?,
+                    updated_at: r.get(3)?,
+                })
+            })
+            .map_err(|e| FlipError::Storage(e.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+
+        let mut hop_stmt = conn
+            .prepare("SELECT host_id FROM host_chain_hops WHERE chain_id = ?1 ORDER BY seq ASC")
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        for c in &mut chains {
+            c.hop_host_ids = hop_stmt
+                .query_map(params![c.id], |r| r.get(0))
+                .map_err(|e| FlipError::Storage(e.to_string()))?
+                .collect::<Result<Vec<String>, _>>()
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+        }
+        Ok(chains)
+    }
+
+    pub fn save_host_chain(
+        &self,
+        id: Option<String>,
+        label: &str,
+        hop_host_ids: &[String],
+    ) -> FlipResult<HostChainRecord> {
+        let label = label.trim();
+        if label.is_empty() || hop_host_ids.is_empty() {
+            return Err(FlipError::InvalidArgument(
+                "host chain requires label and at least one hop".into(),
+            ));
+        }
+        if hop_host_ids.len() > MAX_CHAIN_HOPS {
+            return Err(FlipError::Constraint(format!(
+                "jump chain exceeds maximum of {MAX_CHAIN_HOPS} hops"
+            )));
+        }
+        let mut unique = HashSet::new();
+        for hid in hop_host_ids {
+            if !unique.insert(hid) {
+                return Err(FlipError::Constraint(
+                    "jump chain contains duplicate hop host".into(),
+                ));
+            }
+        }
+
+        let chain_id = id.unwrap_or_else(new_uuid_v7);
+        let now = now_iso_utc();
+        {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn
+                .transaction()
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            tx.execute(
+                "INSERT INTO host_chains (id, label, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)
+                 ON CONFLICT(id) DO UPDATE SET label = excluded.label, updated_at = excluded.updated_at",
+                params![chain_id, label, now],
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+            tx.execute(
+                "DELETE FROM host_chain_hops WHERE chain_id = ?1",
+                params![chain_id],
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+            for (idx, hid) in hop_host_ids.iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO host_chain_hops (chain_id, seq, host_id) VALUES (?1, ?2, ?3)",
+                    params![chain_id, idx as i64, hid],
+                )
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            }
+            tx.commit()
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+        }
+        self.list_host_chains()?
+            .into_iter()
+            .find(|c| c.id == chain_id)
+            .ok_or_else(|| FlipError::Storage("failed to reload host chain".into()))
+    }
+
+    pub fn delete_host_chain(&self, id: &str) -> FlipResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM host_chains WHERE id = ?1", params![id])
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    // =========================================================================
+    // Port Forward Rules (written by ssh_config import in M2; executed in M3)
+    // =========================================================================
+
+    pub fn save_port_forward_rule(&self, rule: &PortForwardRuleRecord) -> FlipResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO port_forward_rules (id, host_id, type, bind_address, local_port, target_host, target_port, enabled, auto_start)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+               type = excluded.type,
+               bind_address = excluded.bind_address,
+               local_port = excluded.local_port,
+               target_host = excluded.target_host,
+               target_port = excluded.target_port,
+               enabled = excluded.enabled,
+               auto_start = excluded.auto_start",
+            params![
+                rule.id,
+                rule.host_id,
+                rule.rule_type,
+                rule.bind_address,
+                rule.local_port as i64,
+                rule.target_host,
+                rule.target_port.map(|p| p as i64),
+                if rule.enabled { 1i64 } else { 0i64 },
+                if rule.auto_start { 1i64 } else { 0i64 }
+            ],
+        )
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn list_port_forward_rules(&self) -> FlipResult<Vec<PortForwardRuleRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, host_id, type, bind_address, local_port, target_host, target_port, enabled, auto_start
+                 FROM port_forward_rules ORDER BY id ASC",
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(PortForwardRuleRecord {
+                    id: r.get(0)?,
+                    host_id: r.get(1)?,
+                    rule_type: r.get(2)?,
+                    bind_address: r.get(3)?,
+                    local_port: r.get::<_, i64>(4)? as u16,
+                    target_host: r.get(5)?,
+                    target_port: r.get::<_, Option<i64>>(6)?.map(|p| p as u16),
+                    enabled: r.get::<_, i64>(7)? != 0,
+                    auto_start: r.get::<_, i64>(8)? != 0,
+                })
+            })
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| FlipError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    // =========================================================================
+    // Snippets (CRUD + Tags, M2 scope)
+    // =========================================================================
+
+    pub fn list_snippets(&self) -> FlipResult<Vec<SnippetRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT id, label, script, created_at, updated_at FROM snippets ORDER BY label ASC")
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let mut out: Vec<SnippetRecord> = stmt
+            .query_map([], |r| {
+                Ok(SnippetRecord {
+                    id: r.get(0)?,
+                    label: r.get(1)?,
+                    script: r.get(2)?,
+                    tags: Vec::new(),
+                    created_at: r.get(3)?,
+                    updated_at: r.get(4)?,
+                })
+            })
+            .map_err(|e| FlipError::Storage(e.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+
+        let mut tag_stmt = conn
+            .prepare(
+                "SELECT t.name FROM tags t
+                 INNER JOIN snippet_tags st ON st.tag_id = t.id
+                 WHERE st.snippet_id = ?1 ORDER BY t.name ASC",
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        for snip in &mut out {
+            snip.tags = tag_stmt
+                .query_map(params![snip.id], |r| r.get(0))
+                .map_err(|e| FlipError::Storage(e.to_string()))?
+                .collect::<Result<Vec<String>, _>>()
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+        }
+        Ok(out)
+    }
+
+    pub fn save_snippet(&self, input: &SnippetInput) -> FlipResult<SnippetRecord> {
+        let label = input.label.trim();
+        if label.is_empty() || input.script.trim().is_empty() {
+            return Err(FlipError::InvalidArgument(
+                "snippet label and script cannot be empty".into(),
+            ));
+        }
+        let id = input.id.clone().unwrap_or_else(new_uuid_v7);
+        let now = now_iso_utc();
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO snippets (id, label, script, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)
+                 ON CONFLICT(id) DO UPDATE SET label = excluded.label, script = excluded.script, updated_at = excluded.updated_at",
+                params![id, label, input.script, now],
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+            conn.execute("DELETE FROM snippet_tags WHERE snippet_id = ?1", params![id])
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            for raw_tag in &input.tags {
+                let tag_name = raw_tag.trim();
+                if tag_name.is_empty() {
+                    continue;
+                }
+                let tag_id: String = match conn
+                    .query_row("SELECT id FROM tags WHERE name = ?1", params![tag_name], |r| r.get(0))
+                    .optional()
+                    .map_err(|e| FlipError::Storage(e.to_string()))?
+                {
+                    Some(tid) => tid,
+                    None => {
+                        let tid = new_uuid_v7();
+                        conn.execute(
+                            "INSERT INTO tags (id, name) VALUES (?1, ?2)",
+                            params![tid, tag_name],
+                        )
+                        .map_err(|e| FlipError::Storage(e.to_string()))?;
+                        tid
+                    }
+                };
+                conn.execute(
+                    "INSERT OR IGNORE INTO snippet_tags (snippet_id, tag_id) VALUES (?1, ?2)",
+                    params![id, tag_id],
+                )
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            }
+        }
+        self.list_snippets()?
+            .into_iter()
+            .find(|s| s.id == id)
+            .ok_or_else(|| FlipError::Storage("failed to reload saved snippet".into()))
+    }
+
+    pub fn delete_snippet(&self, id: &str) -> FlipResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM snippets WHERE id = ?1", params![id])
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::keychain::InMemoryKeychain;
+    use crate::paths::FlipPaths;
+
+    fn temp_store() -> (Store, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("flip-entities-test-{}", new_uuid_v7()));
+        let paths = FlipPaths::from_data_dir(dir.clone());
+        let store = Store::open(&paths, Arc::new(InMemoryKeychain::default())).unwrap();
+        (store, dir)
+    }
+
+    #[test]
+    fn group_cycle_host_inheritance_encrypted_credentials_and_chain_restrict() {
+        let (store, dir) = temp_store();
+
+        let g_root = store
+            .save_group(&GroupInput {
+                id: None,
+                label: "Prod".into(),
+                parent_group_id: None,
+                ssh_config: SshConfigData {
+                    username: Some("deploy".into()),
+                    proxy: Some(ProxyConfig {
+                        proxy_type: ProxyType::Socks5,
+                        host: "127.0.0.1".into(),
+                        port: 1080,
+                        username: Some("pxuser".into()),
+                    }),
+                    keepalive_interval_secs: Some(15),
+                    ..Default::default()
+                },
+                proxy_password: Some("GROUP_PROXY_SECRET_42".into()),
+                clear_proxy_password: false,
+            })
+            .unwrap();
+
+        let g_child = store
+            .save_group(&GroupInput {
+                id: None,
+                label: "Prod-US".into(),
+                parent_group_id: Some(g_root.id.clone()),
+                ssh_config: SshConfigData {
+                    keepalive_interval_secs: Some(20),
+                    ..Default::default()
+                },
+                proxy_password: None,
+                clear_proxy_password: false,
+            })
+            .unwrap();
+
+        // Cycle attempt: g_root -> g_child MUST fail!
+        let cycle_err = store.save_group(&GroupInput {
+            id: Some(g_root.id.clone()),
+            label: "Prod".into(),
+            parent_group_id: Some(g_child.id.clone()),
+            ssh_config: g_root.ssh_config.clone(),
+            proxy_password: None,
+            clear_proxy_password: false,
+        });
+        assert!(matches!(cycle_err, Err(FlipError::Constraint(_))));
+
+        // Key generation & Identity with encrypted password
+        let key = store
+            .generate_ssh_key(&SshKeyGenerateInput {
+                label: "prod-ed25519".into(),
+                key_type: "ed25519".into(),
+                passphrase: Some("KEY_PASS_99".into()),
+            })
+            .unwrap();
+        assert_eq!(key.storage_mode, KeyStorageMode::Embedded);
+        assert!(key.is_encrypted);
+        assert!(key.has_private_key);
+        assert!(key.has_passphrase);
+        assert!(key.fingerprint.starts_with("SHA256:"));
+
+        let ident = store
+            .save_identity(&IdentityInput {
+                id: None,
+                label: "Deploy Identity".into(),
+                username: "ops".into(),
+                password: Some("IDENT_PASS_88".into()),
+                clear_password: false,
+                ssh_key_id: Some(key.id.clone()),
+            })
+            .unwrap();
+        assert!(ident.has_password);
+        assert_eq!(
+            store.decrypt_identity_password(&ident.id).unwrap().unwrap().as_str(),
+            "IDENT_PASS_88"
+        );
+
+        let host = store
+            .save_host(&HostInput {
+                id: None,
+                label: "web-01".into(),
+                address: "10.0.1.10".into(),
+                port: 2222,
+                group_id: Some(g_child.id.clone()),
+                ip_version: None,
+                os_name: Some("linux".into()),
+                ssh_config: SshConfigData {
+                    identity_id: Some(ident.id.clone()),
+                    ..Default::default()
+                },
+                proxy_password: None,
+                clear_proxy_password: false,
+                tags: vec!["web".into(), "us".into()],
+            })
+            .unwrap();
+        assert_eq!(host.tags, vec!["us", "web"]);
+
+        // Verify inheritance merge & provenance
+        let merged = store.resolve_merged_host_config(&host.id).unwrap();
+        assert_eq!(merged.username.as_deref(), Some("deploy"));
+        assert_eq!(merged.field_sources.get("username").map(String::as_str), Some("group:Prod"));
+        assert_eq!(merged.keepalive_interval_secs, 20);
+        assert_eq!(
+            merged.field_sources.get("keepaliveIntervalSecs").map(String::as_str),
+            Some("group:Prod-US")
+        );
+        assert!(merged.has_proxy_password);
+        let (tbl, rid) = merged.proxy_password_source_table.unwrap();
+        assert_eq!(
+            store.decrypt_proxy_password(&tbl, &rid).unwrap().unwrap().as_str(),
+            "GROUP_PROXY_SECRET_42"
+        );
+
+        // Verify host chain ON DELETE RESTRICT
+        let chain = store
+            .save_host_chain(None, "Prod Bastion", &[host.id.clone()])
+            .unwrap();
+        assert!(matches!(store.delete_host(&host.id), Err(FlipError::Constraint(_))));
+        store.delete_host_chain(&chain.id).unwrap();
+        store.delete_host(&host.id).unwrap();
+
+        // Security check: zero plaintext secrets anywhere in SQLite DB
+        let db_bytes = fs::read(dir.join("flip.db")).unwrap();
+        for secret in ["GROUP_PROXY_SECRET_42", "KEY_PASS_99", "IDENT_PASS_88"] {
+            assert!(
+                !db_bytes.windows(secret.len()).any(|w| w == secret.as_bytes()),
+                "plaintext secret {secret} leaked in SQLite!"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

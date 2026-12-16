@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -6,13 +6,20 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use portable_pty::{ChildKiller, MasterPty, PtySize};
+use russh::ChannelMsg;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Notify, broadcast, mpsc};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
-use crate::error::{FlipError, FlipResult};
+use crate::error::{FlipError, FlipErrorPayload, FlipResult};
 use crate::pty::buffer::{AttachSnapshot, DEFAULT_RING_CAPACITY, OutputChunk, SessionBuffer};
 use crate::pty::{LocalPtyOptions, is_password_prompt_fd, spawn_local_pty};
-use crate::store::{new_uuid_v7, now_iso_utc};
+use crate::ssh::client::{
+    DISCONNECT_RESET_SEQ, SshConnectContext, open_ssh_shell_connection, resolve_connect_target,
+};
+use crate::ssh::types::{
+    AuthPromptRequest, AuthPromptResponse, ConnectionLogEntry, ConnectionStage, SshConnectRequest,
+};
+use crate::store::{Store, new_uuid_v7, now_iso_utc};
 
 /// E4-calibrated backpressure & streaming constants (§6.2 / §6.4 v1.6).
 pub const MAX_FRAME_BYTES: usize = 128 * 1024;
@@ -22,6 +29,11 @@ pub const BACKPRESSURE_LOW_WATER: usize = 128 * 1024;
 pub const FRAME_FLUSH_INTERVAL_MS: u64 = 8;
 pub const MAX_INPUT_QUEUE_BYTES: usize = 1024 * 1024;
 pub const INPUT_WRITE_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Auto-reconnect policy (§6.3): exponential backoff 1s -> 2s -> 4s -> 8s -> 16s (cap 30s), max 5 tries.
+pub const MAX_AUTO_RECONNECT_ATTEMPTS: u32 = 5;
+pub const MAX_RECONNECT_BACKOFF_MS: u64 = 30_000;
+const MAX_CONNECTION_LOGS: usize = 500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -48,9 +60,15 @@ pub struct SessionInfo {
     pub title: String,
     pub shell: String,
     pub cwd: Option<String>,
+    pub host_id: Option<String>,
     pub state: SessionState,
+    pub connection_stage: Option<ConnectionStage>,
     pub exit_code: Option<i32>,
     pub error: Option<String>,
+    pub error_payload: Option<FlipErrorPayload>,
+    pub negotiated_kex: Option<String>,
+    pub auto_reconnect: bool,
+    pub reconnect_attempt: u32,
     pub cols: u16,
     pub rows: u16,
     pub pid: Option<u32>,
@@ -63,8 +81,19 @@ pub struct SessionEvent {
     pub session_id: String,
     pub event_seq: u64,
     pub state: SessionState,
+    pub connection_stage: Option<ConnectionStage>,
     pub exit_code: Option<i32>,
     pub error: Option<String>,
+    pub error_payload: Option<FlipErrorPayload>,
+    pub negotiated_kex: Option<String>,
+    pub reconnect_attempt: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionLogEvent {
+    pub session_id: String,
+    pub entry: ConnectionLogEntry,
 }
 
 #[derive(Debug, Default)]
@@ -80,26 +109,43 @@ pub struct AttachHandle {
     pub receiver: mpsc::UnboundedReceiver<OutputChunk>,
 }
 
+enum SessionTransport {
+    Local {
+        master: Mutex<Box<dyn MasterPty + Send>>,
+        master_fd: Option<i32>,
+        killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
+    },
+    Ssh {
+        resize_tx: Mutex<mpsc::UnboundedSender<(u16, u16)>>,
+        cancel: Arc<Notify>,
+        request: Mutex<SshConnectRequest>,
+    },
+}
+
 struct SessionRuntime {
     info: Mutex<SessionInfo>,
     buffer: Arc<SessionBuffer>,
-    master: Mutex<Box<dyn MasterPty + Send>>,
-    master_fd: Option<i32>,
-    input_tx: mpsc::UnboundedSender<Vec<u8>>,
+    transport: SessionTransport,
+    input_tx: Mutex<mpsc::UnboundedSender<Vec<u8>>>,
     input_queued_bytes: Arc<AtomicUsize>,
     inflight_bytes: Arc<AtomicUsize>,
     ack_notify: Arc<Notify>,
     attached_flag: Arc<AtomicBool>,
     shutdown: Arc<Notify>,
-    killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
+    logs: Mutex<VecDeque<ConnectionLogEntry>>,
     metrics: Arc<SessionMetrics>,
 }
 
-/// Manages local (M1) and SSH (M2) terminal sessions with per-session panic isolation,
-/// 2 MiB atomic-attach ring buffers, ack-driven backpressure, and 1 MiB bounded input queues.
+/// Manages local PTY and SSH sessions with per-session panic isolation,
+/// 2 MiB atomic-attach ring buffers, ack-driven backpressure, 1 MiB bounded input queues,
+/// async interactive auth prompts, connection logs, and configurable exponential auto-reconnect.
 pub struct SessionManager {
     sessions: Mutex<HashMap<String, Arc<SessionRuntime>>>,
+    pending_prompts: Arc<Mutex<HashMap<String, (String, oneshot::Sender<AuthPromptResponse>)>>>,
     events_tx: broadcast::Sender<SessionEvent>,
+    logs_tx: broadcast::Sender<SessionLogEvent>,
+    prompts_tx: broadcast::Sender<AuthPromptRequest>,
+    reconnect_base_delay_ms: AtomicU64,
 }
 
 impl Default for SessionManager {
@@ -110,16 +156,61 @@ impl Default for SessionManager {
 
 impl SessionManager {
     pub fn new() -> Self {
-        let (events_tx, _) = broadcast::channel(256);
+        let (events_tx, _) = broadcast::channel(512);
+        let (logs_tx, _) = broadcast::channel(512);
+        let (prompts_tx, _) = broadcast::channel(128);
         Self {
             sessions: Mutex::new(HashMap::new()),
+            pending_prompts: Arc::new(Mutex::new(HashMap::new())),
             events_tx,
+            logs_tx,
+            prompts_tx,
+            reconnect_base_delay_ms: AtomicU64::new(1000),
         }
+    }
+
+    /// Override base backoff delay (used by automated reconnect tests for sub-second verification).
+    pub fn set_reconnect_base_delay_ms(&self, ms: u64) {
+        self.reconnect_base_delay_ms.store(ms.max(1), Ordering::Release);
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<SessionEvent> {
         self.events_tx.subscribe()
     }
+
+    pub fn subscribe_logs(&self) -> broadcast::Receiver<SessionLogEvent> {
+        self.logs_tx.subscribe()
+    }
+
+    pub fn subscribe_prompts(&self) -> broadcast::Receiver<AuthPromptRequest> {
+        self.prompts_tx.subscribe()
+    }
+
+    pub fn respond_auth_prompt(
+        &self,
+        request_id: &str,
+        response: AuthPromptResponse,
+    ) -> FlipResult<()> {
+        let entry = self.pending_prompts.lock().unwrap().remove(request_id);
+        match entry {
+            Some((_sid, tx)) => {
+                let _ = tx.send(response);
+                Ok(())
+            }
+            None => Err(FlipError::NotFound(format!(
+                "auth prompt not found or already resolved: {request_id}"
+            ))),
+        }
+    }
+
+    pub fn get_connection_logs(&self, session_id: &str) -> FlipResult<Vec<ConnectionLogEntry>> {
+        let rt = self.get_runtime(session_id)?;
+        Ok(rt.logs.lock().unwrap().iter().cloned().collect())
+    }
+
+    // =========================================================================
+    // Local PTY Session
+    // =========================================================================
 
     pub fn create_local_session(&self, opts: LocalPtyOptions) -> FlipResult<SessionInfo> {
         let spawned = spawn_local_pty(&opts)?;
@@ -136,9 +227,15 @@ impl SessionManager {
             title: shell_name,
             shell: spawned.shell_path.clone(),
             cwd: opts.cwd.clone(),
+            host_id: None,
             state: SessionState::Running,
+            connection_stage: None,
             exit_code: None,
             error: None,
+            error_payload: None,
+            negotiated_kex: None,
+            auto_reconnect: false,
+            reconnect_attempt: 0,
             cols: opts.cols.clamp(2, 1000),
             rows: opts.rows.clamp(1, 500),
             pid: spawned.pid,
@@ -158,15 +255,18 @@ impl SessionManager {
         let rt = Arc::new(SessionRuntime {
             info: Mutex::new(info.clone()),
             buffer: Arc::clone(&buffer),
-            master: Mutex::new(spawned.master),
-            master_fd: spawned.master_fd,
-            input_tx,
+            transport: SessionTransport::Local {
+                master: Mutex::new(spawned.master),
+                master_fd: spawned.master_fd,
+                killer: Mutex::new(Some(killer)),
+            },
+            input_tx: Mutex::new(input_tx),
             input_queued_bytes: Arc::clone(&input_queued_bytes),
             inflight_bytes: Arc::clone(&inflight_bytes),
             ack_notify: Arc::clone(&ack_notify),
             attached_flag: Arc::clone(&attached_flag),
             shutdown: Arc::clone(&shutdown),
-            killer: Mutex::new(Some(killer)),
+            logs: Mutex::new(VecDeque::new()),
             metrics: Arc::clone(&metrics),
         });
 
@@ -176,7 +276,7 @@ impl SessionManager {
             .insert(session_id.clone(), Arc::clone(&rt));
 
         let events_tx = self.events_tx.clone();
-        emit_state_event(&events_tx, &rt, SessionState::Running, None, None);
+        emit_state_event(&events_tx, &rt, SessionState::Running, None, None, None, None);
 
         // 1. Writer task: chunked 64 KiB writes from the 1 MiB bounded input queue.
         let mut pty_writer = spawned.writer;
@@ -202,7 +302,7 @@ impl SessionManager {
             }
         });
 
-        // 2. OS PTY blocking reader -> bounded staging channel (natural kernel backpressure).
+        // 2. OS PTY blocking reader -> bounded staging channel.
         let (raw_tx, mut raw_rx) = mpsc::channel::<Vec<u8>>(16);
         let mut pty_reader = spawned.reader;
         let reader_io_handle = tokio::task::spawn_blocking(move || {
@@ -231,7 +331,6 @@ impl SessionManager {
                 batch.clear();
                 batch.extend_from_slice(&first);
 
-                // Drain immediately queued chunks without sleeping (keeps interactive echo ~0-1ms).
                 while batch.len() < MAX_FRAME_BYTES {
                     match raw_rx.try_recv() {
                         Ok(more) => batch.extend_from_slice(&more),
@@ -239,7 +338,6 @@ impl SessionManager {
                     }
                 }
 
-                // Under burst load, coalesce up to 8ms / 128 KiB to smooth WebView rendering.
                 if batch.len() < MAX_FRAME_BYTES
                     && last_flush.elapsed() < Duration::from_millis(FRAME_FLUSH_INTERVAL_MS)
                 {
@@ -254,46 +352,15 @@ impl SessionManager {
                     }
                 }
 
-                // Backpressure pause only while UI is attached; detached sessions keep draining to ring.
-                while pump_rt.attached_flag.load(Ordering::Acquire)
-                    && pump_rt.inflight_bytes.load(Ordering::Acquire) >= BACKPRESSURE_HIGH_WATER
-                {
-                    pump_rt
-                        .metrics
-                        .backpressure_pauses
-                        .fetch_add(1, Ordering::Relaxed);
-                    tokio::select! {
-                        _ = pump_rt.ack_notify.notified() => {}
-                        _ = pump_rt.shutdown.notified() => return,
-                    }
-                    if !pump_rt.attached_flag.load(Ordering::Acquire)
-                        || pump_rt.inflight_bytes.load(Ordering::Acquire) <= BACKPRESSURE_LOW_WATER
-                    {
-                        break;
-                    }
+                if wait_for_backpressure(&pump_rt).await {
+                    return;
                 }
-
-                let mut offset = 0;
-                while offset < batch.len() {
-                    let end = (offset + MAX_FRAME_BYTES).min(batch.len());
-                    let slice = &batch[offset..end];
-                    let (_seq, delivered) = pump_rt.buffer.push_output(slice, false);
-                    if delivered {
-                        pump_rt
-                            .inflight_bytes
-                            .fetch_add(slice.len(), Ordering::AcqRel);
-                    }
-                    pump_rt
-                        .metrics
-                        .bytes_out
-                        .fetch_add(slice.len() as u64, Ordering::Relaxed);
-                    offset = end;
-                }
+                push_batched_output(&pump_rt, &batch);
                 last_flush = Instant::now();
             }
         });
 
-        // 4. Child exit waiter + panic-isolating supervisor (E2.4).
+        // 4. Child exit waiter + panic-isolating supervisor.
         let mut child = spawned.child;
         let exit_handle = tokio::task::spawn_blocking(move || match child.wait() {
             Ok(status) => Some(status.exit_code() as i32),
@@ -316,28 +383,535 @@ impl SessionManager {
                         .map(|e| format!("session exit monitor failed: {e}"))
                 });
 
-            let current_state = sup_rt.info.lock().unwrap().state;
-            if current_state == SessionState::Closed {
+            if sup_rt.info.lock().unwrap().state == SessionState::Closed {
                 return;
             }
 
             if let Some(err_str) = panic_msg {
                 tracing::error!(session_id = %sup_rt.info.lock().unwrap().session_id, error = %err_str, "isolated session task failure");
+                let payload = FlipError::Pty(err_str.clone()).to_payload();
                 emit_state_event(
                     &sup_events,
                     &sup_rt,
                     SessionState::Failed,
                     None,
+                    None,
                     Some(err_str),
+                    Some(payload),
                 );
             } else {
                 let code = exit_res.ok().flatten();
-                emit_state_event(&sup_events, &sup_rt, SessionState::Exited, code, None);
+                emit_state_event(&sup_events, &sup_rt, SessionState::Exited, None, code, None, None);
             }
         });
 
         Ok(info)
     }
+
+    // =========================================================================
+    // SSH Session (with interactive prompts, connection logs, and auto-reconnect)
+    // =========================================================================
+
+    pub fn create_ssh_session(
+        &self,
+        store: Arc<Store>,
+        req: SshConnectRequest,
+    ) -> FlipResult<SessionInfo> {
+        let resolved = resolve_connect_target(&store, &req)?;
+        let session_id = new_uuid_v7();
+        let cols = req.cols.clamp(2, 1000);
+        let rows = req.rows.clamp(1, 500);
+
+        let info = SessionInfo {
+            session_id: session_id.clone(),
+            kind: SessionKind::Ssh,
+            title: resolved.label.clone(),
+            shell: format!("{}:{}", resolved.address, resolved.port),
+            cwd: None,
+            host_id: resolved.host_id.clone(),
+            state: SessionState::Starting,
+            connection_stage: Some(ConnectionStage::Resolving),
+            exit_code: None,
+            error: None,
+            error_payload: None,
+            negotiated_kex: None,
+            auto_reconnect: resolved.auto_reconnect,
+            reconnect_attempt: 0,
+            cols,
+            rows,
+            pid: None,
+            created_at: now_iso_utc(),
+        };
+
+        let buffer = Arc::new(SessionBuffer::new(DEFAULT_RING_CAPACITY));
+        let (input_tx, input_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (resize_tx, resize_rx) = mpsc::unbounded_channel::<(u16, u16)>();
+        let cancel = Arc::new(Notify::new());
+
+        let rt = Arc::new(SessionRuntime {
+            info: Mutex::new(info.clone()),
+            buffer,
+            transport: SessionTransport::Ssh {
+                resize_tx: Mutex::new(resize_tx),
+                cancel: Arc::clone(&cancel),
+                request: Mutex::new(req),
+            },
+            input_tx: Mutex::new(input_tx),
+            input_queued_bytes: Arc::new(AtomicUsize::new(0)),
+            inflight_bytes: Arc::new(AtomicUsize::new(0)),
+            ack_notify: Arc::new(Notify::new()),
+            attached_flag: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(Notify::new()),
+            logs: Mutex::new(VecDeque::new()),
+            metrics: Arc::new(SessionMetrics::default()),
+        });
+
+        self.sessions
+            .lock()
+            .unwrap()
+            .insert(session_id.clone(), Arc::clone(&rt));
+
+        self.spawn_ssh_task(store, rt, input_rx, resize_rx);
+        Ok(info)
+    }
+
+    pub fn reconnect_ssh_session(
+        &self,
+        store: Arc<Store>,
+        session_id: &str,
+    ) -> FlipResult<SessionInfo> {
+        let rt = self.get_runtime(session_id)?;
+        let (input_rx, resize_rx) = {
+            let (new_in_tx, new_in_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+            *rt.input_tx.lock().unwrap() = new_in_tx;
+            rt.input_queued_bytes.store(0, Ordering::Release);
+
+            match &rt.transport {
+                SessionTransport::Ssh {
+                    resize_tx,
+                    cancel,
+                    request,
+                } => {
+                    cancel.notify_waiters();
+                    let (new_resize_tx, new_resize_rx) = mpsc::unbounded_channel::<(u16, u16)>();
+                    *resize_tx.lock().unwrap() = new_resize_tx;
+                    let (cols, rows) = {
+                        let mut info = rt.info.lock().unwrap();
+                        info.state = SessionState::Starting;
+                        info.connection_stage = Some(ConnectionStage::Resolving);
+                        info.error = None;
+                        info.error_payload = None;
+                        info.exit_code = None;
+                        info.reconnect_attempt = 0;
+                        (info.cols, info.rows)
+                    };
+                    {
+                        let mut req = request.lock().unwrap();
+                        req.cols = cols;
+                        req.rows = rows;
+                    }
+                    (new_in_rx, new_resize_rx)
+                }
+                SessionTransport::Local { .. } => {
+                    return Err(FlipError::InvalidArgument(
+                        "reconnect_ssh_session only applies to SSH sessions".into(),
+                    ));
+                }
+            }
+        };
+
+        self.spawn_ssh_task(store, Arc::clone(&rt), input_rx, resize_rx);
+        Ok(rt.info.lock().unwrap().clone())
+    }
+
+    fn spawn_ssh_task(
+        &self,
+        store: Arc<Store>,
+        rt: Arc<SessionRuntime>,
+        mut input_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+        mut resize_rx: mpsc::UnboundedReceiver<(u16, u16)>,
+    ) {
+        let events_tx = self.events_tx.clone();
+        let logs_tx = self.logs_tx.clone();
+        let prompts_tx = self.prompts_tx.clone();
+        let pending_prompts = Arc::clone(&self.pending_prompts);
+        let base_delay_ms = self.reconnect_base_delay_ms.load(Ordering::Acquire);
+
+        let sup_rt = Arc::clone(&rt);
+        let sup_events = events_tx.clone();
+
+        tokio::spawn(async move {
+            let worker = tokio::spawn(async move {
+                let session_id = rt.info.lock().unwrap().session_id.clone();
+                let cancel = match &rt.transport {
+                    SessionTransport::Ssh { cancel, .. } => Arc::clone(cancel),
+                    _ => return,
+                };
+
+                let mut attempt: u32 = 0;
+
+                loop {
+                    if rt.info.lock().unwrap().state == SessionState::Closed {
+                        return;
+                    }
+
+                    // Drain any stale queued input before establishing a fresh SSH connection (§6.3)
+                    while let Ok(stale) = input_rx.try_recv() {
+                        rt.input_queued_bytes
+                            .fetch_sub(stale.len(), Ordering::AcqRel);
+                    }
+
+                    let req = match &rt.transport {
+                        SessionTransport::Ssh { request, .. } => request.lock().unwrap().clone(),
+                        _ => return,
+                    };
+                    let (cols, rows) = {
+                        let info = rt.info.lock().unwrap();
+                        (info.cols, info.rows)
+                    };
+
+                    let target = match resolve_connect_target(&store, &req) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            let payload = e.to_payload();
+                            emit_state_event(
+                                &events_tx,
+                                &rt,
+                                SessionState::Failed,
+                                Some(ConnectionStage::Failed),
+                                None,
+                                Some(e.to_string()),
+                                Some(payload),
+                            );
+                            return;
+                        }
+                    };
+                    let auto_reconnect = target.auto_reconnect;
+
+                    let log_rt = Arc::clone(&rt);
+                    let log_tx = logs_tx.clone();
+                    let sid_log = session_id.clone();
+                    let emit_log = Arc::new(move |entry: ConnectionLogEntry| {
+                        {
+                            let mut q = log_rt.logs.lock().unwrap();
+                            if q.len() >= MAX_CONNECTION_LOGS {
+                                q.pop_front();
+                            }
+                            q.push_back(entry.clone());
+                        }
+                        let _ = log_tx.send(SessionLogEvent {
+                            session_id: sid_log.clone(),
+                            entry,
+                        });
+                    });
+
+                    let st_rt = Arc::clone(&rt);
+                    let st_events = events_tx.clone();
+                    let emit_stage = Arc::new(move |stage: ConnectionStage| {
+                        let cur_state = st_rt.info.lock().unwrap().state;
+                        if cur_state != SessionState::Closed {
+                            emit_state_event(
+                                &st_events,
+                                &st_rt,
+                                cur_state,
+                                Some(stage),
+                                None,
+                                None,
+                                None,
+                            );
+                        }
+                    });
+
+                    let pm_map = Arc::clone(&pending_prompts);
+                    let pm_tx = prompts_tx.clone();
+                    let sid_pm = session_id.clone();
+                    let request_prompt = Arc::new(
+                        move |prompt_req: AuthPromptRequest,
+                              responder: oneshot::Sender<AuthPromptResponse>| {
+                            pm_map
+                                .lock()
+                                .unwrap()
+                                .insert(prompt_req.request_id.clone(), (sid_pm.clone(), responder));
+                            let _ = pm_tx.send(prompt_req);
+                            Ok(())
+                        },
+                    );
+
+                    let ctx = Arc::new(SshConnectContext {
+                        session_id: session_id.clone(),
+                        store: Arc::clone(&store),
+                        request_prompt,
+                        emit_log: emit_log.clone(),
+                        emit_stage,
+                        cancel: Arc::clone(&cancel),
+                    });
+
+                    match open_ssh_shell_connection(ctx, target, cols, rows).await {
+                        Ok(connected) => {
+                            attempt = 0;
+                            {
+                                let mut info = rt.info.lock().unwrap();
+                                info.title = connected.target.label.clone();
+                                info.shell = format!(
+                                    "{}:{}",
+                                    connected.target.address, connected.target.port
+                                );
+                                info.negotiated_kex = connected.negotiated_kex.clone();
+                                info.reconnect_attempt = 0;
+                                info.error = None;
+                                info.error_payload = None;
+                            }
+                            emit_state_event(
+                                &events_tx,
+                                &rt,
+                                SessionState::Running,
+                                Some(ConnectionStage::Connected),
+                                None,
+                                None,
+                                None,
+                            );
+
+                            let mut channel = connected.channel;
+                            let handle = connected.handle;
+                            let mut remote_exit_code: Option<i32> = None;
+                            let mut unexpected_drop = false;
+
+                            loop {
+                                tokio::select! {
+                                    _ = rt.shutdown.notified() => {
+                                        let _ = channel.close().await;
+                                        let _ = handle.disconnect(russh::Disconnect::ByApplication, "closed by user", "en").await;
+                                        return;
+                                    }
+                                    Some(in_bytes) = input_rx.recv() => {
+                                        let len = in_bytes.len();
+                                        let mut offset = 0;
+                                        let mut write_err = false;
+                                        while offset < len {
+                                            let end = (offset + INPUT_WRITE_CHUNK_BYTES).min(len);
+                                            if channel.data(&in_bytes[offset..end]).await.is_err() {
+                                                write_err = true;
+                                                break;
+                                            }
+                                            offset = end;
+                                        }
+                                        rt.input_queued_bytes.fetch_sub(len, Ordering::AcqRel);
+                                        rt.metrics.bytes_in.fetch_add(len as u64, Ordering::Relaxed);
+                                        if write_err {
+                                            unexpected_drop = true;
+                                            break;
+                                        }
+                                    }
+                                    Some((new_cols, new_rows)) = resize_rx.recv() => {
+                                        let _ = channel.window_change(new_cols as u32, new_rows as u32, 0, 0).await;
+                                    }
+                                    msg = channel.wait() => {
+                                        match msg {
+                                            Some(ChannelMsg::Data { data }) => {
+                                                if wait_for_backpressure(&rt).await {
+                                                    return;
+                                                }
+                                                push_batched_output(&rt, data.as_ref());
+                                            }
+                                            Some(ChannelMsg::ExtendedData { data, .. }) => {
+                                                if wait_for_backpressure(&rt).await {
+                                                    return;
+                                                }
+                                                push_batched_output(&rt, data.as_ref());
+                                            }
+                                            Some(ChannelMsg::ExitStatus { exit_status }) => {
+                                                remote_exit_code = Some(exit_status as i32);
+                                            }
+                                            Some(ChannelMsg::Eof | ChannelMsg::Close) => {
+                                                break;
+                                            }
+                                            None => {
+                                                if remote_exit_code.is_none() {
+                                                    unexpected_drop = true;
+                                                }
+                                                break;
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Emit terminal state reset sequence on disconnect (§6.4)
+                            push_batched_output(&rt, DISCONNECT_RESET_SEQ);
+                            let _ = handle
+                                .disconnect(russh::Disconnect::ByApplication, "session ended", "en")
+                                .await;
+
+                            if rt.info.lock().unwrap().state == SessionState::Closed {
+                                return;
+                            }
+
+                            if !unexpected_drop {
+                                emit_log(ConnectionLogEntry {
+                                    ts: now_iso_utc(),
+                                    stage: ConnectionStage::Disconnected,
+                                    level: "info".into(),
+                                    message: format!(
+                                        "Remote shell exited (code={})",
+                                        remote_exit_code.unwrap_or(0)
+                                    ),
+                                });
+                                emit_state_event(
+                                    &events_tx,
+                                    &rt,
+                                    SessionState::Exited,
+                                    Some(ConnectionStage::Disconnected),
+                                    remote_exit_code,
+                                    None,
+                                    None,
+                                );
+                                return;
+                            }
+
+                            // Unexpected network drop -> check auto-reconnect policy (§6.3)
+                            let net_err = FlipError::SshNetwork {
+                                stage: "connected".into(),
+                                message: "SSH connection dropped unexpectedly".into(),
+                            };
+                            if !auto_reconnect || attempt >= MAX_AUTO_RECONNECT_ATTEMPTS {
+                                let payload = net_err.to_payload();
+                                emit_log(ConnectionLogEntry {
+                                    ts: now_iso_utc(),
+                                    stage: ConnectionStage::Failed,
+                                    level: "error".into(),
+                                    message: net_err.to_string(),
+                                });
+                                emit_state_event(
+                                    &events_tx,
+                                    &rt,
+                                    SessionState::Failed,
+                                    Some(ConnectionStage::Failed),
+                                    None,
+                                    Some(net_err.to_string()),
+                                    Some(payload),
+                                );
+                                return;
+                            }
+
+                            attempt += 1;
+                            let delay_ms = (base_delay_ms.saturating_mul(1u64 << (attempt - 1)))
+                                .min(MAX_RECONNECT_BACKOFF_MS);
+                            rt.info.lock().unwrap().reconnect_attempt = attempt;
+                            emit_log(ConnectionLogEntry {
+                                ts: now_iso_utc(),
+                                stage: ConnectionStage::Reconnecting,
+                                level: "warn".into(),
+                                message: format!(
+                                    "Connection dropped — reconnecting in {}ms (attempt {attempt}/{MAX_AUTO_RECONNECT_ATTEMPTS})",
+                                    delay_ms
+                                ),
+                            });
+                            emit_state_event(
+                                &events_tx,
+                                &rt,
+                                SessionState::Starting,
+                                Some(ConnectionStage::Reconnecting),
+                                None,
+                                None,
+                                None,
+                            );
+
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                                _ = rt.shutdown.notified() => return,
+                                _ = cancel.notified() => return,
+                            }
+                        }
+                        Err(err) => {
+                            if rt.info.lock().unwrap().state == SessionState::Closed {
+                                return;
+                            }
+
+                            // Auto-reconnect ONLY on `Network` errors when configured (§6.3)!
+                            if auto_reconnect
+                                && err.is_auto_reconnectable()
+                                && attempt < MAX_AUTO_RECONNECT_ATTEMPTS
+                            {
+                                attempt += 1;
+                                let delay_ms = (base_delay_ms
+                                    .saturating_mul(1u64 << (attempt - 1)))
+                                .min(MAX_RECONNECT_BACKOFF_MS);
+                                rt.info.lock().unwrap().reconnect_attempt = attempt;
+                                emit_log(ConnectionLogEntry {
+                                    ts: now_iso_utc(),
+                                    stage: ConnectionStage::Reconnecting,
+                                    level: "warn".into(),
+                                    message: format!(
+                                        "{err} — retrying in {}ms (attempt {attempt}/{MAX_AUTO_RECONNECT_ATTEMPTS})",
+                                        delay_ms
+                                    ),
+                                });
+                                emit_state_event(
+                                    &events_tx,
+                                    &rt,
+                                    SessionState::Starting,
+                                    Some(ConnectionStage::Reconnecting),
+                                    None,
+                                    Some(err.to_string()),
+                                    Some(err.to_payload()),
+                                );
+                                tokio::select! {
+                                    _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => continue,
+                                    _ = rt.shutdown.notified() => return,
+                                    _ = cancel.notified() => return,
+                                }
+                            }
+
+                            let payload = err.to_payload();
+                            emit_log(ConnectionLogEntry {
+                                ts: now_iso_utc(),
+                                stage: ConnectionStage::Failed,
+                                level: "error".into(),
+                                message: err.to_string(),
+                            });
+                            emit_state_event(
+                                &events_tx,
+                                &rt,
+                                SessionState::Failed,
+                                Some(ConnectionStage::Failed),
+                                None,
+                                Some(err.to_string()),
+                                Some(payload),
+                            );
+                            return;
+                        }
+                    }
+                }
+            });
+
+            // Panic isolation supervisor (§7.2)
+            if let Err(join_err) = worker.await
+                && sup_rt.info.lock().unwrap().state != SessionState::Closed
+            {
+                let msg = format!("isolated SSH session task failure: {join_err}");
+                tracing::error!(session_id = %sup_rt.info.lock().unwrap().session_id, error = %msg);
+                let payload = FlipError::SshProtocol {
+                    stage: "supervisor".into(),
+                    message: msg.clone(),
+                }
+                .to_payload();
+                emit_state_event(
+                    &sup_events,
+                    &sup_rt,
+                    SessionState::Failed,
+                    Some(ConnectionStage::Failed),
+                    None,
+                    Some(msg),
+                    Some(payload),
+                );
+            }
+        });
+    }
+
+    // =========================================================================
+    // Unified Session Control (Local + SSH)
+    // =========================================================================
 
     pub fn list_sessions(&self) -> Vec<SessionInfo> {
         let guard = self.sessions.lock().unwrap();
@@ -355,7 +929,6 @@ impl SessionManager {
         Ok(info)
     }
 
-    /// Atomically attach to a session's output stream (returns ring snapshot + live delta receiver).
     pub fn attach_session(&self, session_id: &str) -> FlipResult<AttachHandle> {
         let rt = self.get_runtime(session_id)?;
         let (snapshot, receiver) = rt.buffer.attach();
@@ -363,18 +936,12 @@ impl SessionManager {
         rt.attached_flag.store(true, Ordering::Release);
         rt.ack_notify.notify_waiters();
 
-        // If full-screen alt-screen output was truncated while detached, trigger SIGWINCH redraw (§6.2).
         if snapshot.meta.needs_sigwinch {
             let (cols, rows) = {
                 let info = rt.info.lock().unwrap();
                 (info.cols, info.rows)
             };
-            let _ = rt.master.lock().unwrap().resize(PtySize {
-                rows,
-                cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            });
+            let _ = self.resize_session(session_id, cols, rows);
         }
 
         let info = rt.info.lock().unwrap().clone();
@@ -394,7 +961,6 @@ impl SessionManager {
         Ok(())
     }
 
-    /// Acknowledge bytes rendered by the frontend to release backpressure window.
     pub fn ack_output(&self, session_id: &str, ack_bytes: usize) -> FlipResult<()> {
         let rt = self.get_runtime(session_id)?;
         let prev = rt
@@ -403,14 +969,12 @@ impl SessionManager {
                 Some(cur.saturating_sub(ack_bytes))
             })
             .unwrap_or(0);
-        let new_val = prev.saturating_sub(ack_bytes);
-        if new_val <= BACKPRESSURE_LOW_WATER {
+        if prev.saturating_sub(ack_bytes) <= BACKPRESSURE_LOW_WATER {
             rt.ack_notify.notify_waiters();
         }
         Ok(())
     }
 
-    /// Enqueue terminal input into the 1 MiB bounded queue (returns `InputQueueFull` if exceeded).
     pub fn send_input(&self, session_id: &str, data: Vec<u8>) -> FlipResult<()> {
         if data.is_empty() {
             return Ok(());
@@ -432,7 +996,8 @@ impl SessionManager {
             )));
         }
 
-        if rt.input_tx.send(data).is_err() {
+        let send_ok = rt.input_tx.lock().unwrap().send(data).is_ok();
+        if !send_ok {
             rt.input_queued_bytes.fetch_sub(len, Ordering::AcqRel);
             return Err(FlipError::Pty(format!(
                 "session {session_id} input channel closed"
@@ -445,16 +1010,23 @@ impl SessionManager {
         let rt = self.get_runtime(session_id)?;
         let c = cols.clamp(2, 1000);
         let r = rows.clamp(1, 500);
-        rt.master
-            .lock()
-            .unwrap()
-            .resize(PtySize {
-                rows: r,
-                cols: c,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .map_err(|e| FlipError::Pty(format!("resize failed: {e}")))?;
+        match &rt.transport {
+            SessionTransport::Local { master, .. } => {
+                master
+                    .lock()
+                    .unwrap()
+                    .resize(PtySize {
+                        rows: r,
+                        cols: c,
+                        pixel_width: 0,
+                        pixel_height: 0,
+                    })
+                    .map_err(|e| FlipError::Pty(format!("resize failed: {e}")))?;
+            }
+            SessionTransport::Ssh { resize_tx, .. } => {
+                let _ = resize_tx.lock().unwrap().send((c, r));
+            }
+        }
         let mut info = rt.info.lock().unwrap();
         info.cols = c;
         info.rows = r;
@@ -463,7 +1035,12 @@ impl SessionManager {
 
     pub fn is_password_prompt(&self, session_id: &str) -> FlipResult<bool> {
         let rt = self.get_runtime(session_id)?;
-        Ok(rt.master_fd.is_some_and(is_password_prompt_fd))
+        match &rt.transport {
+            SessionTransport::Local { master_fd, .. } => {
+                Ok(master_fd.is_some_and(is_password_prompt_fd))
+            }
+            SessionTransport::Ssh { .. } => Ok(false),
+        }
     }
 
     pub fn close_session(&self, session_id: &str) -> FlipResult<()> {
@@ -474,14 +1051,35 @@ impl SessionManager {
             .remove(session_id)
             .ok_or_else(|| FlipError::SessionNotFound(session_id.to_string()))?;
 
-        emit_state_event(&self.events_tx, &rt, SessionState::Closed, None, None);
+        // Drop any pending auth prompts for this session so blocked tasks exit immediately
+        {
+            let mut prompts = self.pending_prompts.lock().unwrap();
+            prompts.retain(|_, (sid, _)| sid != session_id);
+        }
+
+        emit_state_event(
+            &self.events_tx,
+            &rt,
+            SessionState::Closed,
+            Some(ConnectionStage::Disconnected),
+            None,
+            None,
+            None,
+        );
         rt.attached_flag.store(false, Ordering::Release);
         rt.buffer.detach();
         rt.shutdown.notify_waiters();
         rt.ack_notify.notify_waiters();
 
-        if let Some(mut killer) = rt.killer.lock().unwrap().take() {
-            let _ = killer.kill();
+        match &rt.transport {
+            SessionTransport::Local { killer, .. } => {
+                if let Some(mut k) = killer.lock().unwrap().take() {
+                    let _ = k.kill();
+                }
+            }
+            SessionTransport::Ssh { cancel, .. } => {
+                cancel.notify_waiters();
+            }
         }
         Ok(())
     }
@@ -503,31 +1101,83 @@ impl SessionManager {
     }
 }
 
+async fn wait_for_backpressure(rt: &SessionRuntime) -> bool {
+    while rt.attached_flag.load(Ordering::Acquire)
+        && rt.inflight_bytes.load(Ordering::Acquire) >= BACKPRESSURE_HIGH_WATER
+    {
+        rt.metrics
+            .backpressure_pauses
+            .fetch_add(1, Ordering::Relaxed);
+        tokio::select! {
+            _ = rt.ack_notify.notified() => {}
+            _ = rt.shutdown.notified() => return true,
+        }
+        if !rt.attached_flag.load(Ordering::Acquire)
+            || rt.inflight_bytes.load(Ordering::Acquire) <= BACKPRESSURE_LOW_WATER
+        {
+            break;
+        }
+    }
+    false
+}
+
+fn push_batched_output(rt: &SessionRuntime, batch: &[u8]) {
+    let mut offset = 0;
+    while offset < batch.len() {
+        let end = (offset + MAX_FRAME_BYTES).min(batch.len());
+        let slice = &batch[offset..end];
+        let (_seq, delivered) = rt.buffer.push_output(slice, false);
+        if delivered {
+            rt.inflight_bytes.fetch_add(slice.len(), Ordering::AcqRel);
+        }
+        rt.metrics
+            .bytes_out
+            .fetch_add(slice.len() as u64, Ordering::Relaxed);
+        offset = end;
+    }
+}
+
 fn emit_state_event(
     tx: &broadcast::Sender<SessionEvent>,
     rt: &SessionRuntime,
     state: SessionState,
+    connection_stage: Option<ConnectionStage>,
     exit_code: Option<i32>,
     error: Option<String>,
+    error_payload: Option<FlipErrorPayload>,
 ) {
-    let session_id = {
+    let (session_id, negotiated_kex, reconnect_attempt) = {
         let mut info = rt.info.lock().unwrap();
         info.state = state;
+        if connection_stage.is_some() {
+            info.connection_stage = connection_stage;
+        }
         if exit_code.is_some() {
             info.exit_code = exit_code;
         }
         if error.is_some() {
             info.error = error.clone();
         }
-        info.session_id.clone()
+        if error_payload.is_some() {
+            info.error_payload = error_payload.clone();
+        }
+        (
+            info.session_id.clone(),
+            info.negotiated_kex.clone(),
+            info.reconnect_attempt,
+        )
     };
     let event_seq = rt.buffer.next_event_seq();
     let _ = tx.send(SessionEvent {
         session_id,
         event_seq,
         state,
+        connection_stage,
         exit_code,
         error,
+        error_payload,
+        negotiated_kex,
+        reconnect_attempt,
     });
 }
 
@@ -549,14 +1199,12 @@ mod tests {
 
         let mut handle = mgr.attach_session(&info.session_id).unwrap();
 
-        // Reject input exceeding 1 MiB queue cap
         let oversized = vec![b'x'; MAX_INPUT_QUEUE_BYTES + 1];
         assert!(matches!(
             mgr.send_input(&info.session_id, oversized),
             Err(FlipError::InputQueueFull(_))
         ));
 
-        // Stream exact 10 MiB between start/end sentinels (excluding echoed command line) and verify 0 loss
         let cmd = b"printf '__S_%s__\\n' GO; dd if=/dev/zero bs=65536 count=160 2>/dev/null | tr '\\0' 'Z'; printf '\\n__FLIP_10M_%s__\\n' OK\n";
         mgr.send_input(&info.session_id, cmd.to_vec()).unwrap();
 
@@ -626,14 +1274,12 @@ mod tests {
             })
             .unwrap();
 
-        // Spawn a deliberately panicking supervised task to prove runtime isolation
         let panic_handle = tokio::spawn(async {
             panic!("simulated session decoder panic");
         });
         let join_err = panic_handle.await.unwrap_err();
         assert!(join_err.is_panic());
 
-        // Healthy session must continue working completely unaffected
         let mut h = mgr.attach_session(&healthy.session_id).unwrap();
         mgr.send_input(&healthy.session_id, b"printf 'ALIVE_%s\\n' YES\n".to_vec())
             .unwrap();

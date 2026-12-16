@@ -1,13 +1,23 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AppSettings,
+  AuthPromptRequest,
+  AuthPromptResponse,
   BootstrapState,
+  ConnectionLogEntry,
+  GroupRecord,
+  HostRecord,
+  IdentityRecord,
+  KnownHostRecord,
   NavSection,
   PaneNode,
   PasteConfirmation,
   SessionInfo,
+  SnippetRecord,
   SplitDirection,
   SplitNode,
+  SshConnectRequest,
+  SshKeyRecord,
   TabState,
   ThemeDefinition,
   VaultStatus,
@@ -15,12 +25,23 @@ import type {
 import { createTranslator } from './lib/i18n';
 import {
   closeSession,
+  connectSshSession,
   createLocalSession,
   finishSmokeTest,
   getBootstrapState,
   getRuntimeMetrics,
   getUptimeMs,
+  listGroups,
+  listHosts,
+  listIdentities,
+  listKnownHosts,
+  listSnippets,
+  listSshKeys,
+  onAuthPromptRequested,
+  onConnectionLog,
   onSessionStateChanged,
+  reconnectSshSession,
+  respondAuthPrompt,
   saveSettings,
   saveWorkspace,
   sendTerminalInput,
@@ -45,6 +66,11 @@ import { SplitView } from './components/SplitView';
 import { CommandPalette, type PaletteCommand } from './components/CommandPalette';
 import { SettingsModal } from './components/SettingsModal';
 import { PasteConfirmModal } from './components/PasteConfirmModal';
+import { AuthPromptModal } from './components/AuthPromptModal';
+import { HostsView } from './components/HostsView';
+import { KeychainView } from './components/KeychainView';
+import { KnownHostsView } from './components/KnownHostsView';
+import { SnippetsView } from './components/SnippetsView';
 import type { TerminalPaneHandle } from './components/TerminalPane';
 
 // Prefetch bootstrap state in parallel with React initial tree creation
@@ -66,12 +92,25 @@ export const App: React.FC = () => {
   const [tabs, setTabs] = useState<TabState[]>([]);
   const [activeTabId, setActiveTabId] = useState<string>('');
   const [sessions, setSessions] = useState<Record<string, SessionInfo>>({});
+  const [connectionLogs, setConnectionLogs] = useState<Record<string, ConnectionLogEntry[]>>({});
   const [activeSection, setActiveSection] = useState<NavSection>('terminals');
+
+  // M2 entities
+  const [hosts, setHosts] = useState<HostRecord[]>([]);
+  const [groups, setGroups] = useState<GroupRecord[]>([]);
+  const [identities, setIdentities] = useState<IdentityRecord[]>([]);
+  const [sshKeys, setSshKeys] = useState<SshKeyRecord[]>([]);
+  const [knownHosts, setKnownHosts] = useState<KnownHostRecord[]>([]);
+  const [snippets, setSnippets] = useState<SnippetRecord[]>([]);
+  const [lastQuickConnect, setLastQuickConnect] = useState<string | null>(null);
+
+  // Interactive prompt queue (HostKey / Passphrase / Password / KbdInt / AuthMethod)
+  const [promptQueue, setPromptQueue] = useState<AuthPromptRequest[]>([]);
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<'terminal' | 'appearance' | 'security'>(
+  const [settingsTab, setSettingsTab] = useState<'terminal' | 'ssh' | 'appearance' | 'security'>(
     'terminal',
   );
   const [pasteRequest, setPasteRequest] = useState<PasteConfirmation | null>(null);
@@ -94,12 +133,32 @@ export const App: React.FC = () => {
     [settings?.appearance.language],
   );
 
-  // Apply theme CSS variables whenever theme changes
   useEffect(() => {
     if (activeTheme) {
       applyThemeCssVars(activeTheme);
     }
   }, [activeTheme]);
+
+  const refreshEntities = useCallback(async () => {
+    try {
+      const [h, g, id, k, kh, sn] = await Promise.all([
+        listHosts(),
+        listGroups(),
+        listIdentities(),
+        listSshKeys(),
+        listKnownHosts(),
+        listSnippets(),
+      ]);
+      setHosts(h);
+      setGroups(g);
+      setIdentities(id);
+      setSshKeys(k);
+      setKnownHosts(kh);
+      setSnippets(sn);
+    } catch {
+      // ignore transient errors during boot
+    }
+  }, []);
 
   const spawnLocalPane = useCallback(async (): Promise<{
     pane: PaneNode;
@@ -114,6 +173,27 @@ export const App: React.FC = () => {
       title: info.title,
     };
     return { pane, info };
+  }, []);
+
+  const openSshTab = useCallback(async (request: SshConnectRequest) => {
+    const info = await connectSshSession(request);
+    setSessions((prev) => ({ ...prev, [info.sessionId]: info }));
+    setConnectionLogs((prev) => ({ ...prev, [info.sessionId]: [] }));
+    const pane: PaneNode = {
+      kind: 'pane',
+      id: nextUiId('pane'),
+      sessionId: info.sessionId,
+      title: info.title,
+    };
+    const tab: TabState = {
+      id: nextUiId('tab'),
+      title: info.title,
+      root: pane,
+      activePaneId: pane.id,
+    };
+    setTabs((prev) => [...prev, tab]);
+    setActiveTabId(tab.id);
+    setActiveSection('terminals');
   }, []);
 
   const hydratePersistedNode = useCallback(
@@ -138,10 +218,12 @@ export const App: React.FC = () => {
     [spawnLocalPane],
   );
 
-  // Initial bootstrap: load settings/themes/vault/layout and open initial local terminal(s)
+  // Initial bootstrap + event listeners
   useEffect(() => {
     let cancelled = false;
-    let unlisten: (() => void) | null = null;
+    let unlistenState: (() => void) | null = null;
+    let unlistenLog: (() => void) | null = null;
+    let unlistenPrompt: (() => void) | null = null;
 
     const init = async () => {
       try {
@@ -166,7 +248,7 @@ export const App: React.FC = () => {
           });
         });
 
-        unlisten = await onSessionStateChanged((ev) => {
+        unlistenState = await onSessionStateChanged((ev) => {
           const prevSeq = sessionEventSeqRef.current.get(ev.sessionId) ?? 0;
           if (ev.eventSeq <= prevSeq) return;
           sessionEventSeqRef.current.set(ev.sessionId, ev.eventSeq);
@@ -178,14 +260,32 @@ export const App: React.FC = () => {
               [ev.sessionId]: {
                 ...cur,
                 state: ev.state,
+                connectionStage: ev.connectionStage ?? cur.connectionStage,
                 exitCode: ev.exitCode ?? cur.exitCode,
                 error: ev.error ?? cur.error,
+                errorPayload: ev.errorPayload ?? cur.errorPayload,
+                negotiatedKex: ev.negotiatedKex ?? cur.negotiatedKex,
+                reconnectAttempt: ev.reconnectAttempt,
               },
             };
           });
+          if (ev.connectionStage === 'connected') {
+            void refreshEntities();
+          }
         });
 
-        // In smoke mode, always open a single clean local terminal for calibrated benchmarks
+        unlistenLog = await onConnectionLog((ev) => {
+          setConnectionLogs((prev) => {
+            const list = prev[ev.sessionId] ?? [];
+            const next = list.length >= 400 ? [...list.slice(-399), ev.entry] : [...list, ev.entry];
+            return { ...prev, [ev.sessionId]: next };
+          });
+        });
+
+        unlistenPrompt = await onAuthPromptRequested((req) => {
+          setPromptQueue((prev) => [...prev, req]);
+        });
+
         const persisted = boot.smokeMode
           ? null
           : parseWorkspaceLayout(boot.workspaceLayout);
@@ -220,6 +320,11 @@ export const App: React.FC = () => {
             setActiveTabId(firstTab.id);
           }
         }
+
+        // Load M2 entities lazily AFTER first terminal is mounted so cold start stays <400ms
+        if (!boot.smokeMode) {
+          void refreshEntities();
+        }
       } catch (err) {
         if (!cancelled) {
           setBootError(String(err));
@@ -230,11 +335,13 @@ export const App: React.FC = () => {
     void init();
     return () => {
       cancelled = true;
-      unlisten?.();
+      unlistenState?.();
+      unlistenLog?.();
+      unlistenPrompt?.();
     };
-  }, [hydratePersistedNode, spawnLocalPane]);
+  }, [hydratePersistedNode, spawnLocalPane, refreshEntities]);
 
-  // Persist workspace topology to SQLite on change (debounced 400ms; skipped in smoke mode)
+  // Persist workspace layout (debounced 400ms; skipped in smoke mode)
   useEffect(() => {
     if (!bootstrap || bootstrap.smokeMode || tabs.length === 0) return;
     const timer = window.setTimeout(() => {
@@ -244,7 +351,7 @@ export const App: React.FC = () => {
     return () => window.clearTimeout(timer);
   }, [tabs, activeTabId, bootstrap]);
 
-  // Automated end-to-end M1 smoke & performance verification when FLIP_M1_SMOKE=1
+  // Automated M1/M2 release GUI smoke benchmark when FLIP_M1_SMOKE=1
   useEffect(() => {
     if (!bootstrap?.smokeMode || smokeStartedRef.current || tabs.length === 0) return;
     const firstPane = collectPanes(tabs[0].root)[0];
@@ -254,11 +361,9 @@ export const App: React.FC = () => {
     const runSmoke = async () => {
       try {
         const sid = firstPane.sessionId;
-        // 1) Measure terminal ready-to-input (xterm + WebGL mounted & PTY attached)
         const terminalReadyMs = await getUptimeMs();
         const handle = paneHandlesRef.current.get(sid);
 
-        // 2) Wait for login shell first prompt byte (depends on user ~/.zshrc)
         await new Promise<void>((resolve) => {
           const check = () => {
             const h = paneHandlesRef.current.get(sid);
@@ -274,11 +379,9 @@ export const App: React.FC = () => {
         });
         const shellFirstPromptMs = await getUptimeMs();
 
-        // Measure 1-terminal idle RSS after brief settle
         await new Promise((r) => window.setTimeout(r, 400));
         const idleMetrics = await getRuntimeMetrics();
 
-        // Event-driven single-keystroke echo latency (20 chars, 25ms apart, zero polling jitter)
         const echoLatencies: number[] = [];
         if (handle) {
           const chars = 'abcdefghijklmnopqrst';
@@ -310,12 +413,9 @@ export const App: React.FC = () => {
                 }
               });
             });
-            if (latency !== null) {
-              echoLatencies.push(latency);
-            }
+            if (latency !== null) echoLatencies.push(latency);
             await new Promise((r) => window.setTimeout(r, 20));
           }
-          // Clear typed characters with Ctrl+U
           await sendTerminalInput(sid, '\x15');
           await new Promise((r) => window.setTimeout(r, 80));
         }
@@ -346,7 +446,6 @@ export const App: React.FC = () => {
           });
         };
 
-        // Track rAF long frames (>100ms) during 10 MiB real PTY throughput test
         let longTasksOver100ms = 0;
         let maxRafGapMs = 0;
         let trackingRaf = true;
@@ -372,7 +471,7 @@ export const App: React.FC = () => {
         const bytesReceived10M = (handle?.getTotalReceivedBytes() ?? 0) - bytesBefore10M;
         const post10mMetrics = await getRuntimeMetrics();
 
-        const report = {
+        await finishSmokeTest({
           version: bootstrap.version,
           renderer: handle?.getRendererMode() ?? 'unknown',
           coldStartVisibleMs: visibleMsRef.current || terminalReadyMs,
@@ -393,9 +492,7 @@ export const App: React.FC = () => {
           longTasksOver100ms,
           themesCount: bootstrap.themes.length,
           vault: bootstrap.vault,
-        };
-
-        await finishSmokeTest(report);
+        });
       } catch (err) {
         await finishSmokeTest({ error: String(err) });
       }
@@ -476,9 +573,7 @@ export const App: React.FC = () => {
           void closeSession(found.sessionId);
           const nextRoot = removePane(tb.root, paneId);
           if (!nextRoot) {
-            if (activeTabId === tb.id) {
-              nextActive = '';
-            }
+            if (activeTabId === tb.id) nextActive = '';
             continue;
           }
           const sibling =
@@ -521,6 +616,23 @@ export const App: React.FC = () => {
     [spawnLocalPane],
   );
 
+  const handleReconnectSsh = useCallback(async (sessionId: string) => {
+    try {
+      const info = await reconnectSshSession(sessionId);
+      setSessions((prev) => ({ ...prev, [sessionId]: info }));
+    } catch {
+      // handled by session events
+    }
+  }, []);
+
+  const handleRespondPrompt = useCallback(
+    (requestId: string, response: AuthPromptResponse) => {
+      setPromptQueue((prev) => prev.filter((p) => p.requestId !== requestId));
+      void respondAuthPrompt(requestId, response);
+    },
+    [],
+  );
+
   const handleSaveSettings = useCallback(async (next: AppSettings) => {
     const saved = await saveSettings(next);
     setSettings(saved);
@@ -548,7 +660,25 @@ export const App: React.FC = () => {
     [tabs, activeTabId],
   );
 
-  // Global keyboard shortcuts (§5.1)
+  const activeSessionId = useMemo(() => {
+    const curTab = tabs.find((tb) => tb.id === activeTabId);
+    if (!curTab) return null;
+    const p = findPane(curTab.root, curTab.activePaneId) ?? collectPanes(curTab.root)[0];
+    return p?.sessionId ?? null;
+  }, [tabs, activeTabId]);
+
+  const handleRunSnippet = useCallback(
+    (script: string) => {
+      if (!activeSessionId) return;
+      const payload = script.endsWith('\n') ? script : `${script}\n`;
+      void sendTerminalInput(activeSessionId, payload);
+      setActiveSection('terminals');
+      paneHandlesRef.current.get(activeSessionId)?.focus();
+    },
+    [activeSessionId],
+  );
+
+  // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!e.metaKey) return;
@@ -567,9 +697,7 @@ export const App: React.FC = () => {
       } else if (lower === 'w' && !e.shiftKey && !e.altKey) {
         e.preventDefault();
         const cur = tabs.find((tb) => tb.id === activeTabId);
-        if (cur) {
-          handleClosePane(cur.activePaneId);
-        }
+        if (cur) handleClosePane(cur.activePaneId);
       } else if (lower === 'd' && !e.altKey) {
         e.preventDefault();
         void handleSplitActivePane(e.shiftKey ? 'vertical' : 'horizontal');
@@ -612,6 +740,12 @@ export const App: React.FC = () => {
         shortcut: '⌘T',
         keywords: 'new tab local shell terminal',
         run: () => void handleNewTab(),
+      },
+      {
+        id: 'open-hosts',
+        label: t('palette.openHosts'),
+        keywords: 'hosts ssh connect quick',
+        run: () => setActiveSection('hosts'),
       },
       {
         id: 'split-right',
@@ -671,7 +805,7 @@ export const App: React.FC = () => {
         id: 'settings',
         label: t('palette.openSettings'),
         shortcut: '⌘,',
-        keywords: 'settings preferences font shell vault',
+        keywords: 'settings preferences font shell vault ssh',
         run: () => {
           setSettingsTab('terminal');
           setSettingsOpen(true);
@@ -694,6 +828,15 @@ export const App: React.FC = () => {
       },
     ];
 
+    for (const h of hosts) {
+      cmds.push({
+        id: `host-${h.id}`,
+        label: `${t('palette.connectHost')}: ${h.label} (${h.address}:${h.port})`,
+        keywords: `ssh host ${h.label} ${h.address} ${h.tags.join(' ')}`,
+        run: () => void openSshTab({ hostId: h.id }),
+      });
+    }
+
     for (const th of themes) {
       cmds.push({
         id: `theme-${th.id}`,
@@ -711,11 +854,13 @@ export const App: React.FC = () => {
     return cmds;
   }, [
     t,
+    hosts,
     themes,
     settings,
     tabs,
     activeTabId,
     handleNewTab,
+    openSshTab,
     handleSplitActivePane,
     handleClosePane,
     handleSwitchTabDelta,
@@ -762,7 +907,12 @@ export const App: React.FC = () => {
         vault={vault}
         version={bootstrap.version}
         t={t}
-        onSelectSection={setActiveSection}
+        onSelectSection={(sec) => {
+          setActiveSection(sec);
+          if (sec === 'hosts' || sec === 'keychain' || sec === 'knownHosts' || sec === 'snippets') {
+            void refreshEntities();
+          }
+        }}
         onNewLocalTerminal={() => void handleNewTab()}
         onOpenSettings={(tab = 'terminal') => {
           setSettingsTab(tab);
@@ -790,17 +940,58 @@ export const App: React.FC = () => {
         />
 
         <div className="workspace-stage">
-          {activeSection !== 'terminals' && (
+          {activeSection === 'hosts' && (
+            <HostsView
+              hosts={hosts}
+              groups={groups}
+              identities={identities}
+              sshKeys={sshKeys}
+              lastQuickConnect={lastQuickConnect}
+              t={t}
+              onRefresh={refreshEntities}
+              onConnectHost={(h) => void openSshTab({ hostId: h.id })}
+              onQuickConnect={(raw) => {
+                setLastQuickConnect(raw);
+                void openSshTab({ quickConnect: raw });
+              }}
+              onDismissQuickBanner={() => setLastQuickConnect(null)}
+            />
+          )}
+
+          {activeSection === 'keychain' && (
+            <KeychainView
+              sshKeys={sshKeys}
+              identities={identities}
+              t={t}
+              onRefresh={refreshEntities}
+            />
+          )}
+
+          {activeSection === 'knownHosts' && (
+            <KnownHostsView
+              records={knownHosts}
+              t={t}
+              onRefresh={refreshEntities}
+            />
+          )}
+
+          {activeSection === 'snippets' && (
+            <SnippetsView
+              snippets={snippets}
+              hasActiveTerminal={Boolean(activeSessionId)}
+              t={t}
+              onRefresh={refreshEntities}
+              onRunSnippet={handleRunSnippet}
+            />
+          )}
+
+          {(activeSection === 'portForwarding' ||
+            activeSection === 'sftp' ||
+            activeSection === 'logs') && (
             <div className="placeholder-view">
               <div className="placeholder-card">
                 <h2>{t(`nav.${activeSection}` as const)}</h2>
-                <p className="muted-text">
-                  {activeSection === 'hosts' ||
-                  activeSection === 'knownHosts' ||
-                  activeSection === 'keychain'
-                    ? t('nav.plannedM2')
-                    : t('nav.plannedM3')}
-                </p>
+                <p className="muted-text">{t('nav.plannedM3')}</p>
                 <button
                   className="btn-primary"
                   onClick={() => setActiveSection('terminals')}
@@ -815,9 +1006,17 @@ export const App: React.FC = () => {
             <div className="placeholder-view">
               <div className="placeholder-card">
                 <h2>flip</h2>
-                <button className="btn-primary" onClick={() => void handleNewTab()}>
-                  + {t('nav.newLocal')} (⌘T)
-                </button>
+                <div className="pane-ended-actions">
+                  <button className="btn-primary" onClick={() => void handleNewTab()}>
+                    + {t('nav.newLocal')} (⌘T)
+                  </button>
+                  <button
+                    className="btn-secondary"
+                    onClick={() => setActiveSection('hosts')}
+                  >
+                    {t('nav.hosts')}
+                  </button>
+                </div>
               </div>
             </div>
           )}
@@ -836,6 +1035,7 @@ export const App: React.FC = () => {
                   isTabActive={visible}
                   searchOpen={searchOpen}
                   sessions={sessions}
+                  connectionLogs={connectionLogs}
                   settings={settings}
                   theme={activeTheme}
                   t={t}
@@ -858,6 +1058,7 @@ export const App: React.FC = () => {
                   onCloseSearch={() => setSearchOpen(false)}
                   onRequestPasteConfirm={setPasteRequest}
                   onReopenPane={(paneId) => void handleReopenPane(paneId)}
+                  onReconnectSsh={(sid) => void handleReconnectSsh(sid)}
                   onClosePane={handleClosePane}
                   onRegisterHandle={registerHandle}
                   onFirstOutput={handleFirstOutput}
@@ -906,6 +1107,12 @@ export const App: React.FC = () => {
           }
           setPasteRequest(null);
         }}
+      />
+
+      <AuthPromptModal
+        prompt={promptQueue[0] ?? null}
+        t={t}
+        onRespond={handleRespondPrompt}
       />
     </div>
   );

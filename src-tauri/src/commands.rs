@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Instant;
@@ -10,7 +11,17 @@ use flip_core::paths::{AdvisoryLock, FlipPaths};
 use flip_core::pty::buffer::AttachSnapshotMeta;
 use flip_core::pty::{LocalPtyOptions, detect_default_shell, list_available_shells};
 use flip_core::session::{MAX_FRAME_BYTES, SessionInfo, SessionManager};
+use flip_core::ssh::config_import::{
+    SshConfigImportPreview, SshConfigImportResult, apply_ssh_config_import, preview_ssh_config,
+};
+use flip_core::ssh::known_hosts::{default_system_known_hosts_path, list_combined_known_hosts};
+use flip_core::ssh::types::{AuthPromptResponse, ConnectionLogEntry, SshConnectRequest};
 use flip_core::store::Store;
+use flip_core::store::entities::{
+    GroupInput, GroupRecord, HostChainRecord, HostInput, HostRecord, IdentityInput,
+    IdentityRecord, KeyStorageMode, KnownHostRecord, MergedHostConfig, SnippetInput, SnippetRecord,
+    SshKeyGenerateInput, SshKeyImportInput, SshKeyRecord,
+};
 use flip_core::store::settings::{AppSettings, ThemeDefinition};
 use serde::Serialize;
 use tauri::ipc::{Channel, InvokeResponseBody};
@@ -92,6 +103,10 @@ fn self_rss_mib() -> f64 {
     out.trim().parse::<f64>().unwrap_or(0.0) / 1024.0
 }
 
+// =========================================================================
+// Bootstrap, Settings, Vault & Workspace
+// =========================================================================
+
 #[tauri::command]
 pub fn get_bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapState, FlipErrorPayload> {
     tracing::info!("ipc: get_bootstrap_state");
@@ -124,6 +139,8 @@ pub fn save_settings(
     normalized.terminal.scrollback = normalized.terminal.scrollback.clamp(500, 100_000);
     normalized.terminal.paste_confirm_bytes =
         normalized.terminal.paste_confirm_bytes.clamp(256, 1_048_576);
+    normalized.ssh.keepalive_interval_secs = normalized.ssh.keepalive_interval_secs.min(600);
+    normalized.ssh.keepalive_count_max = normalized.ssh.keepalive_count_max.clamp(1, 30);
     state.store.save_settings(&normalized).map_err(map_err)?;
     Ok(normalized)
 }
@@ -160,6 +177,201 @@ pub async fn rotate_vault_kek(state: State<'_, AppState>) -> Result<VaultStatus,
         .map_err(map_err)
 }
 
+// =========================================================================
+// M2 CRUD: Hosts, Groups, Identities, SSH Keys, Known Hosts, Chains, Snippets
+// =========================================================================
+
+#[tauri::command]
+pub fn list_groups(state: State<'_, AppState>) -> Result<Vec<GroupRecord>, FlipErrorPayload> {
+    state.store.list_groups().map_err(map_err)
+}
+
+#[tauri::command]
+pub fn save_group(
+    input: GroupInput,
+    state: State<'_, AppState>,
+) -> Result<GroupRecord, FlipErrorPayload> {
+    state.store.save_group(&input).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn delete_group(id: String, state: State<'_, AppState>) -> Result<(), FlipErrorPayload> {
+    state.store.delete_group(&id).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn list_hosts(state: State<'_, AppState>) -> Result<Vec<HostRecord>, FlipErrorPayload> {
+    state.store.list_hosts().map_err(map_err)
+}
+
+#[tauri::command]
+pub fn save_host(
+    input: HostInput,
+    state: State<'_, AppState>,
+) -> Result<HostRecord, FlipErrorPayload> {
+    state.store.save_host(&input).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn delete_host(id: String, state: State<'_, AppState>) -> Result<(), FlipErrorPayload> {
+    state.store.delete_host(&id).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn resolve_host_config(
+    host_id: String,
+    state: State<'_, AppState>,
+) -> Result<MergedHostConfig, FlipErrorPayload> {
+    state
+        .store
+        .resolve_merged_host_config(&host_id)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn list_identities(state: State<'_, AppState>) -> Result<Vec<IdentityRecord>, FlipErrorPayload> {
+    state.store.list_identities().map_err(map_err)
+}
+
+#[tauri::command]
+pub fn save_identity(
+    input: IdentityInput,
+    state: State<'_, AppState>,
+) -> Result<IdentityRecord, FlipErrorPayload> {
+    state.store.save_identity(&input).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn delete_identity(id: String, state: State<'_, AppState>) -> Result<(), FlipErrorPayload> {
+    state.store.delete_identity(&id).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn list_ssh_keys(state: State<'_, AppState>) -> Result<Vec<SshKeyRecord>, FlipErrorPayload> {
+    state.store.list_ssh_keys().map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn import_ssh_key(
+    input: SshKeyImportInput,
+    state: State<'_, AppState>,
+) -> Result<SshKeyRecord, FlipErrorPayload> {
+    let store = Arc::clone(&state.store);
+    tauri::async_runtime::spawn_blocking(move || store.import_ssh_key(&input))
+        .await
+        .map_err(|e| FlipError::Crypto(format!("task join error: {e}")).to_payload())?
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn generate_ssh_key(
+    input: SshKeyGenerateInput,
+    state: State<'_, AppState>,
+) -> Result<SshKeyRecord, FlipErrorPayload> {
+    let store = Arc::clone(&state.store);
+    tauri::async_runtime::spawn_blocking(move || store.generate_ssh_key(&input))
+        .await
+        .map_err(|e| FlipError::Crypto(format!("task join error: {e}")).to_payload())?
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn delete_ssh_key(id: String, state: State<'_, AppState>) -> Result<(), FlipErrorPayload> {
+    state.store.delete_ssh_key(&id).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn list_known_hosts(state: State<'_, AppState>) -> Result<Vec<KnownHostRecord>, FlipErrorPayload> {
+    let sys_path = default_system_known_hosts_path();
+    list_combined_known_hosts(&state.store, sys_path.as_deref()).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn delete_known_host(id: String, state: State<'_, AppState>) -> Result<(), FlipErrorPayload> {
+    if id.starts_with("system-") {
+        return Err(FlipError::InvalidArgument(
+            "system ~/.ssh/known_hosts entries are read-only".into(),
+        )
+        .to_payload());
+    }
+    state.store.delete_known_host(&id).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn list_host_chains(state: State<'_, AppState>) -> Result<Vec<HostChainRecord>, FlipErrorPayload> {
+    state.store.list_host_chains().map_err(map_err)
+}
+
+#[tauri::command]
+pub fn list_snippets(state: State<'_, AppState>) -> Result<Vec<SnippetRecord>, FlipErrorPayload> {
+    state.store.list_snippets().map_err(map_err)
+}
+
+#[tauri::command]
+pub fn save_snippet(
+    input: SnippetInput,
+    state: State<'_, AppState>,
+) -> Result<SnippetRecord, FlipErrorPayload> {
+    state.store.save_snippet(&input).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn delete_snippet(id: String, state: State<'_, AppState>) -> Result<(), FlipErrorPayload> {
+    state.store.delete_snippet(&id).map_err(map_err)
+}
+
+// =========================================================================
+// ~/.ssh/config Importer
+// =========================================================================
+
+#[tauri::command]
+pub async fn preview_ssh_config_import(
+    path: Option<String>,
+) -> Result<SshConfigImportPreview, FlipErrorPayload> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let pb = path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        preview_ssh_config(pb.as_deref(), None)
+    })
+    .await
+    .map_err(|e| FlipError::Io(std::io::Error::other(e.to_string())).to_payload())?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn apply_ssh_config_import_cmd(
+    path: Option<String>,
+    selected_aliases: Option<Vec<String>>,
+    key_storage_mode: KeyStorageMode,
+    state: State<'_, AppState>,
+) -> Result<SshConfigImportResult, FlipErrorPayload> {
+    let store = Arc::clone(&state.store);
+    tauri::async_runtime::spawn_blocking(move || {
+        let pb = path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        apply_ssh_config_import(
+            &store,
+            pb.as_deref(),
+            None,
+            selected_aliases.as_deref(),
+            key_storage_mode,
+        )
+    })
+    .await
+    .map_err(|e| FlipError::Io(std::io::Error::other(e.to_string())).to_payload())?
+    .map_err(map_err)
+}
+
+// =========================================================================
+// Sessions: Local PTY & SSH Connect / Reconnect / Auth Prompts / Logs
+// =========================================================================
+
 #[tauri::command]
 pub async fn create_local_session(
     shell: Option<String>,
@@ -191,6 +403,53 @@ pub async fn create_local_session(
 }
 
 #[tauri::command]
+pub async fn connect_ssh_session(
+    request: SshConnectRequest,
+    state: State<'_, AppState>,
+) -> Result<SessionInfo, FlipErrorPayload> {
+    let info = state
+        .sessions
+        .create_ssh_session(Arc::clone(&state.store), request)
+        .map_err(map_err)?;
+    tracing::info!(session_id = %info.session_id, target = %info.shell, "ipc: connect_ssh_session");
+    Ok(info)
+}
+
+#[tauri::command]
+pub async fn reconnect_ssh_session(
+    session_id: String,
+    state: State<'_, AppState>,
+) -> Result<SessionInfo, FlipErrorPayload> {
+    state
+        .sessions
+        .reconnect_ssh_session(Arc::clone(&state.store), &session_id)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn respond_auth_prompt(
+    request_id: String,
+    response: AuthPromptResponse,
+    state: State<'_, AppState>,
+) -> Result<(), FlipErrorPayload> {
+    state
+        .sessions
+        .respond_auth_prompt(&request_id, response)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn get_connection_logs(
+    session_id: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<ConnectionLogEntry>, FlipErrorPayload> {
+    state
+        .sessions
+        .get_connection_logs(&session_id)
+        .map_err(map_err)
+}
+
+#[tauri::command]
 pub async fn session_attach(
     session_id: String,
     on_output: Channel<InvokeResponseBody>,
@@ -202,7 +461,6 @@ pub async fn session_attach(
     let snapshot_bytes = handle.snapshot.bytes;
     let mut rx = handle.receiver;
 
-    // Deliver ring snapshot synchronously BEFORE starting delta forwarder (zero gap/duplicate).
     if !snapshot_bytes.is_empty() {
         let mut offset = 0;
         while offset < snapshot_bytes.len() {
@@ -293,7 +551,10 @@ pub fn list_sessions(state: State<'_, AppState>) -> Vec<SessionInfo> {
     state.sessions.list_sessions()
 }
 
-/// Open http/https URL safely in system browser; strictly rejects non-http(s) schemes (§7.8).
+// =========================================================================
+// Safe OS Utilities & Runtime Metrics
+// =========================================================================
+
 #[tauri::command]
 pub fn open_external_url(url: String) -> Result<(), FlipErrorPayload> {
     let trimmed = url.trim();
@@ -379,7 +640,6 @@ pub async fn get_runtime_metrics(state: State<'_, AppState>) -> Result<RuntimeMe
     })
 }
 
-/// Only active when launched with `FLIP_M1_SMOKE=1` for automated release verification.
 #[tauri::command]
 pub fn finish_smoke_test(
     report: serde_json::Value,

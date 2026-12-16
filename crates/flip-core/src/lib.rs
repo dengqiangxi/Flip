@@ -5,4 +5,5 @@ pub mod keychain;
 pub mod paths;
 pub mod pty;
 pub mod session;
+pub mod ssh;
 pub mod store;

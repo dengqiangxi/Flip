@@ -57,11 +57,54 @@ impl Default for AppearanceSettings {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshGlobalSettings {
+    #[serde(default = "default_true")]
+    pub strict_host_key_checking: bool,
+    #[serde(default)]
+    pub sync_system_known_hosts: bool,
+    #[serde(default = "default_keepalive")]
+    pub keepalive_interval_secs: u32,
+    #[serde(default = "default_keepalive_max")]
+    pub keepalive_count_max: u32,
+    #[serde(default)]
+    pub auto_reconnect: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_keepalive() -> u32 {
+    30
+}
+
+fn default_keepalive_max() -> u32 {
+    3
+}
+
+impl Default for SshGlobalSettings {
+    fn default() -> Self {
+        Self {
+            strict_host_key_checking: true,
+            sync_system_known_hosts: false,
+            keepalive_interval_secs: 30,
+            keepalive_count_max: 3,
+            auto_reconnect: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    #[serde(default)]
     pub terminal: TerminalSettings,
+    #[serde(default)]
     pub appearance: AppearanceSettings,
+    #[serde(default)]
+    pub ssh: SshGlobalSettings,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

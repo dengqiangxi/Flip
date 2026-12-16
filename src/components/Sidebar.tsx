@@ -15,12 +15,12 @@ interface SidebarProps {
 
 const NAV_ITEMS: Array<{ id: NavSection; icon: string; labelKey: I18nKey; badge?: string }> = [
   { id: 'terminals', icon: '>_', labelKey: 'nav.terminals' },
-  { id: 'hosts', icon: '◈', labelKey: 'nav.hosts', badge: 'M2' },
+  { id: 'hosts', icon: '◈', labelKey: 'nav.hosts' },
+  { id: 'keychain', icon: '⚿', labelKey: 'nav.keychain' },
+  { id: 'knownHosts', icon: '✓', labelKey: 'nav.knownHosts' },
+  { id: 'snippets', icon: '⌘', labelKey: 'nav.snippets' },
   { id: 'portForwarding', icon: '⇄', labelKey: 'nav.portForwarding', badge: 'M3' },
   { id: 'sftp', icon: '▤', labelKey: 'nav.sftp', badge: 'M3' },
-  { id: 'snippets', icon: '⌘', labelKey: 'nav.snippets', badge: 'M3' },
-  { id: 'knownHosts', icon: '✓', labelKey: 'nav.knownHosts', badge: 'M2' },
-  { id: 'keychain', icon: '⚿', labelKey: 'nav.keychain', badge: 'M2' },
   { id: 'logs', icon: '≡', labelKey: 'nav.logs', badge: 'M3' },
 ];
 
