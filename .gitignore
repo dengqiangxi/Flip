@@ -1,0 +1,21 @@
+# OS
+.DS_Store
+
+# Rust
+target/
+**/*.rs.bk
+
+# Node / Frontend
+node_modules/
+dist/
+*.log
+
+# Local env / secrets / temp probe data
+.env
+.env.*
+*.flip
+*.flipcast
+*.db
+*.db-wal
+*.db-shm
+probes/**/tmp/
