@@ -1,0 +1,9 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/flip-core",
+    "src-tauri",
+]
+exclude = [
+    "probes",
+]

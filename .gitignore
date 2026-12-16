@@ -3,6 +3,7 @@
 
 # Rust
 target/
+src-tauri/gen/
 **/*.rs.bk
 
 # Node / Frontend

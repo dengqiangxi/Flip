@@ -1,0 +1,197 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalSettings {
+    pub font_family: String,
+    pub font_size: u16,
+    pub line_height: f32,
+    /// Default 10,000 lines per E4 benchmark (~40 MiB/tab); max 100,000 (§6.4 v1.6).
+    pub scrollback: u32,
+    pub cursor_style: String,
+    pub cursor_blink: bool,
+    pub bell: bool,
+    pub renderer: String, // "webgl" | "dom"
+    pub custom_shell: Option<String>,
+    pub right_click_paste: bool,
+    pub mac_option_is_meta: bool,
+    pub osc52_clipboard: bool,
+    pub paste_confirm_bytes: usize,
+}
+
+impl Default for TerminalSettings {
+    fn default() -> Self {
+        Self {
+            font_family: "SF Mono, Menlo, Monaco, monospace".into(),
+            font_size: 13,
+            line_height: 1.25,
+            scrollback: 10_000,
+            cursor_style: "bar".into(),
+            cursor_blink: true,
+            bell: false,
+            renderer: "webgl".into(),
+            custom_shell: None,
+            right_click_paste: false,
+            mac_option_is_meta: false,
+            osc52_clipboard: false,
+            paste_confirm_bytes: 4096,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppearanceSettings {
+    pub theme_id: String,
+    pub language: String, // "zh-CN" | "en"
+    pub sidebar_collapsed: bool,
+}
+
+impl Default for AppearanceSettings {
+    fn default() -> Self {
+        Self {
+            theme_id: "flip-dark".into(),
+            language: "zh-CN".into(),
+            sidebar_collapsed: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub terminal: TerminalSettings,
+    pub appearance: AppearanceSettings,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeColors {
+    pub ui_bg: String,
+    pub ui_surface: String,
+    pub ui_surface_alt: String,
+    pub ui_border: String,
+    pub ui_text: String,
+    pub ui_text_muted: String,
+    pub ui_accent: String,
+    pub ui_danger: String,
+    pub term_background: String,
+    pub term_foreground: String,
+    pub term_cursor: String,
+    pub term_selection: String,
+    pub ansi: [String; 16],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeDefinition {
+    pub id: String,
+    pub name: String,
+    pub is_builtin: bool,
+    pub colors: ThemeColors,
+}
+
+pub fn builtin_themes() -> Vec<ThemeDefinition> {
+    vec![
+        ThemeDefinition {
+            id: "flip-dark".into(),
+            name: "flip Dark".into(),
+            is_builtin: true,
+            colors: ThemeColors {
+                ui_bg: "#0b0d12".into(),
+                ui_surface: "#12151e".into(),
+                ui_surface_alt: "#181c28".into(),
+                ui_border: "#252b3b".into(),
+                ui_text: "#e6eaf2".into(),
+                ui_text_muted: "#8a94a8".into(),
+                ui_accent: "#58a6ff".into(),
+                ui_danger: "#f85149".into(),
+                term_background: "#0d1017".into(),
+                term_foreground: "#e6edf3".into(),
+                term_cursor: "#58a6ff".into(),
+                term_selection: "rgba(88, 166, 255, 0.28)".into(),
+                ansi: [
+                    "#1b1f2a".into(), "#ff7b72".into(), "#3fb950".into(), "#d29922".into(),
+                    "#58a6ff".into(), "#bc8cff".into(), "#39c5cf".into(), "#b1bac4".into(),
+                    "#6e7681".into(), "#ffa198".into(), "#56d364".into(), "#e3b341".into(),
+                    "#79c0ff".into(), "#d2a8ff".into(), "#56d4dd".into(), "#f0f6fc".into(),
+                ],
+            },
+        },
+        ThemeDefinition {
+            id: "flip-light".into(),
+            name: "flip Light".into(),
+            is_builtin: true,
+            colors: ThemeColors {
+                ui_bg: "#f5f7fa".into(),
+                ui_surface: "#ffffff".into(),
+                ui_surface_alt: "#eef1f6".into(),
+                ui_border: "#d8dee9".into(),
+                ui_text: "#1f2430".into(),
+                ui_text_muted: "#5f6b7d".into(),
+                ui_accent: "#0969da".into(),
+                ui_danger: "#cf222e".into(),
+                term_background: "#ffffff".into(),
+                term_foreground: "#1f2328".into(),
+                term_cursor: "#0969da".into(),
+                term_selection: "rgba(9, 105, 218, 0.22)".into(),
+                ansi: [
+                    "#24292f".into(), "#cf222e".into(), "#116329".into(), "#9a6700".into(),
+                    "#0969da".into(), "#8250df".into(), "#1b7c83".into(), "#6e7781".into(),
+                    "#57606a".into(), "#a40e26".into(), "#1a7f37".into(), "#bf8700".into(),
+                    "#218bff".into(), "#a475f9".into(), "#3192aa".into(), "#8c959f".into(),
+                ],
+            },
+        },
+        ThemeDefinition {
+            id: "solarized-dark".into(),
+            name: "Solarized Dark".into(),
+            is_builtin: true,
+            colors: ThemeColors {
+                ui_bg: "#00212b".into(),
+                ui_surface: "#002b36".into(),
+                ui_surface_alt: "#073642".into(),
+                ui_border: "#164652".into(),
+                ui_text: "#eee8d5".into(),
+                ui_text_muted: "#839496".into(),
+                ui_accent: "#2aa198".into(),
+                ui_danger: "#dc322f".into(),
+                term_background: "#002b36".into(),
+                term_foreground: "#93a1a1".into(),
+                term_cursor: "#2aa198".into(),
+                term_selection: "rgba(42, 161, 152, 0.28)".into(),
+                ansi: [
+                    "#073642".into(), "#dc322f".into(), "#859900".into(), "#b58900".into(),
+                    "#268bd2".into(), "#d33682".into(), "#2aa198".into(), "#eee8d5".into(),
+                    "#586e75".into(), "#cb4b16".into(), "#586e75".into(), "#657b83".into(),
+                    "#839496".into(), "#6c71c4".into(), "#93a1a1".into(), "#fdf6e3".into(),
+                ],
+            },
+        },
+        ThemeDefinition {
+            id: "tokyo-night".into(),
+            name: "Tokyo Night".into(),
+            is_builtin: true,
+            colors: ThemeColors {
+                ui_bg: "#16161e".into(),
+                ui_surface: "#1a1b26".into(),
+                ui_surface_alt: "#24283b".into(),
+                ui_border: "#2f354d".into(),
+                ui_text: "#c0caf5".into(),
+                ui_text_muted: "#7aa2f7".into(),
+                ui_accent: "#7aa2f7".into(),
+                ui_danger: "#f7768e".into(),
+                term_background: "#1a1b26".into(),
+                term_foreground: "#c0caf5".into(),
+                term_cursor: "#c0caf5".into(),
+                term_selection: "rgba(122, 162, 247, 0.28)".into(),
+                ansi: [
+                    "#15161e".into(), "#f7768e".into(), "#9ece6a".into(), "#e0af68".into(),
+                    "#7aa2f7".into(), "#bb9af7".into(), "#7dcfff".into(), "#a9b1d6".into(),
+                    "#414868".into(), "#f7768e".into(), "#9ece6a".into(), "#e0af68".into(),
+                    "#7aa2f7".into(), "#bb9af7".into(), "#7dcfff".into(), "#c0caf5".into(),
+                ],
+            },
+        },
+    ]
+}

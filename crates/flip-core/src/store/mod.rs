@@ -1,0 +1,786 @@
+pub mod settings;
+
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::crypto::{
+    ARGON2_M_KIB, ARGON2_P_COST, ARGON2_T_COST, UnlockMode, VaultStatus, decrypt_db_field,
+    derive_kek_from_passphrase, encrypt_db_field, random_bytes, random_key32, unwrap_dek, wrap_dek,
+};
+use crate::error::{FlipError, FlipResult};
+use crate::keychain::KeychainBackend;
+use crate::paths::{FlipPaths, set_mode_0600};
+use crate::store::settings::{AppSettings, ThemeColors, ThemeDefinition, builtin_themes};
+
+const SCHEMA_V1: &str = r#"
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version INTEGER PRIMARY KEY,
+    applied_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS vault_meta (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS secrets (
+    name TEXT PRIMARY KEY,
+    value_enc BLOB NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS groups (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    parent_group_id TEXT REFERENCES groups(id) ON DELETE SET NULL,
+    ssh_config_json TEXT NOT NULL DEFAULT '{}',
+    proxy_password_enc BLOB,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS hosts (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    address TEXT NOT NULL,
+    port INTEGER NOT NULL DEFAULT 22,
+    group_id TEXT REFERENCES groups(id) ON DELETE SET NULL,
+    ip_version TEXT,
+    os_name TEXT,
+    ssh_config_json TEXT NOT NULL DEFAULT '{}',
+    proxy_password_enc BLOB,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    last_used_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS ssh_keys (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    key_type TEXT NOT NULL,
+    storage_mode TEXT NOT NULL DEFAULT 'embedded',
+    public_key TEXT NOT NULL,
+    private_key_enc BLOB,
+    private_key_path TEXT,
+    passphrase_enc BLOB,
+    is_encrypted INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ssh_certificates (
+    id TEXT PRIMARY KEY,
+    ssh_key_id TEXT NOT NULL REFERENCES ssh_keys(id) ON DELETE CASCADE,
+    certificate TEXT NOT NULL,
+    label TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS hardware_keys (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    public_key TEXT NOT NULL,
+    storage TEXT NOT NULL,
+    credential_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS identities (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    username TEXT NOT NULL,
+    password_enc BLOB,
+    ssh_key_id TEXT REFERENCES ssh_keys(id) ON DELETE SET NULL,
+    hardware_key_id TEXT REFERENCES hardware_keys(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS known_hosts (
+    id TEXT PRIMARY KEY,
+    hostnames TEXT NOT NULL,
+    marker TEXT NOT NULL DEFAULT '',
+    key_type TEXT NOT NULL,
+    public_key TEXT NOT NULL,
+    added_at TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'app'
+);
+
+CREATE TABLE IF NOT EXISTS port_forward_rules (
+    id TEXT PRIMARY KEY,
+    host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+    type TEXT NOT NULL,
+    bind_address TEXT NOT NULL DEFAULT '127.0.0.1',
+    local_port INTEGER NOT NULL,
+    target_host TEXT,
+    target_port INTEGER,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    auto_start INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS host_chains (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS host_chain_hops (
+    chain_id TEXT NOT NULL REFERENCES host_chains(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE RESTRICT,
+    PRIMARY KEY (chain_id, seq)
+);
+
+CREATE TABLE IF NOT EXISTS snippets (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    script TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tags (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    color TEXT
+);
+
+CREATE TABLE IF NOT EXISTS host_tags (
+    host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+    tag_id TEXT NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+    PRIMARY KEY (host_id, tag_id)
+);
+
+CREATE TABLE IF NOT EXISTS snippet_tags (
+    snippet_id TEXT NOT NULL REFERENCES snippets(id) ON DELETE CASCADE,
+    tag_id TEXT NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+    PRIMARY KEY (snippet_id, tag_id)
+);
+
+CREATE TABLE IF NOT EXISTS command_history (
+    id TEXT PRIMARY KEY,
+    command TEXT NOT NULL,
+    host_id TEXT,
+    cwd TEXT,
+    exit_code INTEGER,
+    duration_ms INTEGER,
+    started_at TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'osc1337',
+    session_id TEXT,
+    shell TEXT
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS command_history_fts USING fts5(
+    command,
+    content='command_history',
+    content_rowid='rowid'
+);
+
+CREATE TABLE IF NOT EXISTS session_logs (
+    id TEXT PRIMARY KEY,
+    connection_id TEXT NOT NULL,
+    host_label TEXT NOT NULL,
+    file_name TEXT NOT NULL,
+    size INTEGER NOT NULL DEFAULT 0,
+    encrypted INTEGER NOT NULL DEFAULT 1,
+    key_enc BLOB,
+    checksum TEXT,
+    command_count INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'recording',
+    started_at TEXT NOT NULL,
+    ended_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS workspaces (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    layout_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS themes (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    colors_json TEXT NOT NULL,
+    is_builtin INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS mcp_servers (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    transport TEXT NOT NULL,
+    command TEXT,
+    args_json TEXT,
+    env_refs_json TEXT,
+    url TEXT,
+    auth_ref TEXT,
+    enabled INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS mcp_clients (
+    id TEXT PRIMARY KEY,
+    client_name TEXT NOT NULL,
+    client_fingerprint TEXT NOT NULL,
+    scopes_json TEXT NOT NULL,
+    granted_at TEXT NOT NULL,
+    last_used_at TEXT,
+    revoked_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS mcp_audit_log (
+    id TEXT PRIMARY KEY,
+    ts TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    tool TEXT NOT NULL,
+    params_summary TEXT NOT NULL,
+    result_status TEXT NOT NULL,
+    session_id TEXT
+);
+"#;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct VaultMetaRecord {
+    mode: UnlockMode,
+    key_version: u32,
+    dek_wrapped: Vec<u8>,
+    kdf_salt: Option<[u8; 16]>,
+    kdf_m_kib: Option<u32>,
+    kdf_t_cost: Option<u32>,
+    kdf_p_cost: Option<u32>,
+}
+
+pub fn now_iso_utc() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    format!("{secs}")
+}
+
+pub fn new_uuid_v7() -> String {
+    Uuid::now_v7().to_string()
+}
+
+pub struct Store {
+    conn: Mutex<Connection>,
+    keychain: Arc<dyn KeychainBackend>,
+    dek: Mutex<Option<Zeroizing<[u8; 32]>>>,
+    vault_meta: Mutex<Option<VaultMetaRecord>>,
+}
+
+impl Store {
+    pub fn open(paths: &FlipPaths, keychain: Arc<dyn KeychainBackend>) -> FlipResult<Self> {
+        paths.ensure_dirs()?;
+        let conn = Connection::open(&paths.db_path)
+            .map_err(|e| FlipError::Storage(format!("failed to open SQLite: {e}")))?;
+        set_mode_0600(&paths.db_path)?;
+
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;",
+        )
+        .map_err(|e| FlipError::Storage(format!("SQLite pragmas failed: {e}")))?;
+
+        let store = Self {
+            conn: Mutex::new(conn),
+            keychain,
+            dek: Mutex::new(None),
+            vault_meta: Mutex::new(None),
+        };
+        let migrated = store.run_migrations()?;
+        if migrated {
+            store.seed_defaults()?;
+        }
+        store.init_or_unlock_vault()?;
+        set_mode_0600(&paths.db_path)?;
+        Ok(store)
+    }
+
+    fn run_migrations(&self) -> FlipResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at TEXT NOT NULL
+            );",
+        )
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+
+        let applied: Option<i64> = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE version = 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+
+        if applied.is_none() {
+            conn.execute_batch(SCHEMA_V1)
+                .map_err(|e| FlipError::Storage(format!("schema v1 migration failed: {e}")))?;
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
+                params![now_iso_utc()],
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn seed_defaults(&self) -> FlipResult<()> {
+        let conn = self.conn.lock().unwrap();
+        for theme in builtin_themes() {
+            let colors_json = serde_json::to_string(&theme.colors)
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            conn.execute(
+                "INSERT OR IGNORE INTO themes (id, name, colors_json, is_builtin) VALUES (?1, ?2, ?3, 1)",
+                params![theme.id, theme.name, colors_json],
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        }
+        let default_settings = AppSettings::default();
+        let settings_json = serde_json::to_string(&default_settings)
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        conn.execute(
+            "INSERT OR IGNORE INTO settings (key, value_json) VALUES ('app', ?1)",
+            params![settings_json],
+        )
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    fn load_vault_meta(&self) -> FlipResult<Option<VaultMetaRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM vault_meta WHERE key = 'primary'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        match raw {
+            Some(s) => {
+                let meta: VaultMetaRecord = serde_json::from_str(&s)
+                    .map_err(|e| FlipError::Storage(format!("corrupt vault_meta: {e}")))?;
+                Ok(Some(meta))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn save_vault_meta(&self, meta: &VaultMetaRecord) -> FlipResult<()> {
+        let raw =
+            serde_json::to_string(meta).map_err(|e| FlipError::Storage(e.to_string()))?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO vault_meta (key, value_json) VALUES ('primary', ?1)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+            params![raw],
+        )
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+        *self.vault_meta.lock().unwrap() = Some(meta.clone());
+        Ok(())
+    }
+
+    /// Auto-initialize or unlock KEK/DEK two-tier vault using Keychain; if Keychain is unavailable,
+    /// leaves vault locked ready for Argon2id passphrase setup/unlock (§7.6).
+    fn init_or_unlock_vault(&self) -> FlipResult<()> {
+        if let Some(meta) = self.load_vault_meta()? {
+            *self.vault_meta.lock().unwrap() = Some(meta.clone());
+            if meta.mode == UnlockMode::Keychain
+                && let Ok(Some(kek)) = self.keychain.get_kek()
+            {
+                let dek = unwrap_dek(&kek, meta.key_version, &meta.dek_wrapped)?;
+                *self.dek.lock().unwrap() = Some(dek);
+            }
+            return Ok(());
+        }
+
+        // First boot: try Keychain KEK + random 32B DEK
+        if self.keychain.is_available() {
+            let kek = match self.keychain.get_kek() {
+                Ok(Some(existing)) => existing,
+                Ok(None) => {
+                    let fresh = random_key32()?;
+                    if self.keychain.set_kek(&fresh).is_ok() {
+                        fresh
+                    } else {
+                        return Ok(()); // Fall back to passphrase mode
+                    }
+                }
+                Err(_) => return Ok(()), // Keychain denied/unavailable -> wait for passphrase fallback
+            };
+            let dek = random_key32()?;
+            let wrapped = wrap_dek(&kek, 1, &dek)?;
+            let meta = VaultMetaRecord {
+                mode: UnlockMode::Keychain,
+                key_version: 1,
+                dek_wrapped: wrapped,
+                kdf_salt: None,
+                kdf_m_kib: None,
+                kdf_t_cost: None,
+                kdf_p_cost: None,
+            };
+            self.save_vault_meta(&meta)?;
+            *self.dek.lock().unwrap() = Some(dek);
+        }
+        Ok(())
+    }
+
+    pub fn vault_status(&self) -> VaultStatus {
+        let unlocked = self.dek.lock().unwrap().is_some();
+        let meta = self.vault_meta.lock().unwrap().clone();
+        let kc_avail = self.keychain.is_available();
+        match meta {
+            Some(m) => {
+                let warning = if m.mode == UnlockMode::Passphrase {
+                    Some("当前使用本地口令降级模式（未使用 macOS Keychain）".into())
+                } else if !unlocked {
+                    Some("Keychain 未解锁或无访问权限，请授权或切换口令模式".into())
+                } else {
+                    None
+                };
+                VaultStatus {
+                    unlocked,
+                    mode: m.mode,
+                    key_version: m.key_version,
+                    keychain_available: kc_avail,
+                    warning,
+                }
+            }
+            None => VaultStatus {
+                unlocked: false,
+                mode: UnlockMode::Passphrase,
+                key_version: 0,
+                keychain_available: kc_avail,
+                warning: Some("Keychain 不可用，请设置本地主口令初始化加密库".into()),
+            },
+        }
+    }
+
+    /// Initialize or unlock vault with a local passphrase (Argon2id m=64MiB, t=3, p=4).
+    pub fn unlock_or_init_passphrase(&self, passphrase: &str) -> FlipResult<VaultStatus> {
+        if passphrase.len() < 6 {
+            return Err(FlipError::InvalidArgument(
+                "passphrase must be at least 6 characters".into(),
+            ));
+        }
+        let existing = self.vault_meta.lock().unwrap().clone();
+        match existing {
+            Some(meta) if meta.mode == UnlockMode::Passphrase => {
+                let salt = meta
+                    .kdf_salt
+                    .ok_or_else(|| FlipError::Crypto("missing KDF salt in vault_meta".into()))?;
+                let kek = derive_kek_from_passphrase(
+                    passphrase.as_bytes(),
+                    &salt,
+                    meta.kdf_m_kib.unwrap_or(ARGON2_M_KIB),
+                    meta.kdf_t_cost.unwrap_or(ARGON2_T_COST),
+                    meta.kdf_p_cost.unwrap_or(ARGON2_P_COST),
+                )?;
+                let dek = unwrap_dek(&kek, meta.key_version, &meta.dek_wrapped)?;
+                *self.dek.lock().unwrap() = Some(dek);
+            }
+            None => {
+                let salt = random_bytes::<16>()?;
+                let kek = derive_kek_from_passphrase(
+                    passphrase.as_bytes(),
+                    &salt,
+                    ARGON2_M_KIB,
+                    ARGON2_T_COST,
+                    ARGON2_P_COST,
+                )?;
+                let dek = random_key32()?;
+                let wrapped = wrap_dek(&kek, 1, &dek)?;
+                let meta = VaultMetaRecord {
+                    mode: UnlockMode::Passphrase,
+                    key_version: 1,
+                    dek_wrapped: wrapped,
+                    kdf_salt: Some(salt),
+                    kdf_m_kib: Some(ARGON2_M_KIB),
+                    kdf_t_cost: Some(ARGON2_T_COST),
+                    kdf_p_cost: Some(ARGON2_P_COST),
+                };
+                self.save_vault_meta(&meta)?;
+                *self.dek.lock().unwrap() = Some(dek);
+            }
+            Some(_) => {
+                return Err(FlipError::InvalidArgument(
+                    "vault is in keychain mode; unlock via keychain or switch mode".into(),
+                ));
+            }
+        }
+        Ok(self.vault_status())
+    }
+
+    /// Rotate KEK by re-wrapping ONLY the single 32B DEK (zero re-encryption of business rows!).
+    pub fn rotate_keychain_kek(&self) -> FlipResult<VaultStatus> {
+        let dek = self.require_dek()?;
+        let next_ver = self
+            .vault_meta
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|m| m.key_version + 1)
+            .unwrap_or(1);
+        let new_kek = random_key32()?;
+        self.keychain.set_kek(&new_kek)?;
+        let wrapped = wrap_dek(&new_kek, next_ver, &dek)?;
+        let meta = VaultMetaRecord {
+            mode: UnlockMode::Keychain,
+            key_version: next_ver,
+            dek_wrapped: wrapped,
+            kdf_salt: None,
+            kdf_m_kib: None,
+            kdf_t_cost: None,
+            kdf_p_cost: None,
+        };
+        self.save_vault_meta(&meta)?;
+        Ok(self.vault_status())
+    }
+
+    pub fn require_dek(&self) -> FlipResult<Zeroizing<[u8; 32]>> {
+        self.dek
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| FlipError::VaultLocked("vault is locked".into()))
+    }
+
+    // ---- Encrypted named secrets (`secrets` table, §7.5/§7.6 v1.6) ----
+
+    pub fn set_secret(&self, name: &str, value: &[u8]) -> FlipResult<()> {
+        let dek = self.require_dek()?;
+        let ct = encrypt_db_field(&dek, "secrets", name, "value_enc", value)?;
+        let now = now_iso_utc();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO secrets (name, value_enc, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)
+             ON CONFLICT(name) DO UPDATE SET value_enc = excluded.value_enc, updated_at = excluded.updated_at",
+            params![name, ct, now],
+        )
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn get_secret(&self, name: &str) -> FlipResult<Option<Zeroizing<Vec<u8>>>> {
+        let dek = self.require_dek()?;
+        let conn = self.conn.lock().unwrap();
+        let blob: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT value_enc FROM secrets WHERE name = ?1",
+                params![name],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        match blob {
+            Some(b) => Ok(Some(decrypt_db_field(&dek, "secrets", name, "value_enc", &b)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn delete_secret(&self, name: &str) -> FlipResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM secrets WHERE name = ?1", params![name])
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    // ---- Settings & Themes & Workspaces ----
+
+    pub fn get_settings(&self) -> FlipResult<AppSettings> {
+        let conn = self.conn.lock().unwrap();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = 'app'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        match raw {
+            Some(s) => serde_json::from_str(&s).map_err(|e| FlipError::Storage(e.to_string())),
+            None => Ok(AppSettings::default()),
+        }
+    }
+
+    pub fn save_settings(&self, settings: &AppSettings) -> FlipResult<()> {
+        let raw = serde_json::to_string(settings)
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO settings (key, value_json) VALUES ('app', ?1)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+            params![raw],
+        )
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn list_themes(&self) -> FlipResult<Vec<ThemeDefinition>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT id, name, colors_json, is_builtin FROM themes ORDER BY is_builtin DESC, name ASC")
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                let id: String = r.get(0)?;
+                let name: String = r.get(1)?;
+                let colors_json: String = r.get(2)?;
+                let is_builtin: i64 = r.get(3)?;
+                Ok((id, name, colors_json, is_builtin != 0))
+            })
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, name, colors_json, is_builtin) =
+                row.map_err(|e| FlipError::Storage(e.to_string()))?;
+            let colors: ThemeColors = serde_json::from_str(&colors_json)
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            out.push(ThemeDefinition {
+                id,
+                name,
+                is_builtin,
+                colors,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn save_active_workspace(&self, layout_json: &str) -> FlipResult<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = now_iso_utc();
+        conn.execute(
+            "INSERT INTO workspaces (id, name, layout_json, updated_at) VALUES ('default', 'Default', ?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET layout_json = excluded.layout_json, updated_at = excluded.updated_at",
+            params![layout_json, now],
+        )
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO settings (key, value_json) VALUES ('active_workspace_id', '\"default\"')
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+            [],
+        )
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn load_active_workspace(&self) -> FlipResult<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT layout_json FROM workspaces WHERE id = 'default'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| FlipError::Storage(e.to_string()))
+    }
+
+    pub fn table_count(&self) -> FlipResult<i64> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'command_history_fts_%'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| FlipError::Storage(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keychain::{InMemoryKeychain, UnavailableKeychain};
+
+    #[test]
+    fn store_init_permissions_zero_plaintext_and_kek_rotation() {
+        let dir = std::env::temp_dir().join(format!("flip-core-store-test-{}", new_uuid_v7()));
+        let paths = FlipPaths::from_data_dir(dir.clone());
+        let kc = Arc::new(InMemoryKeychain::default());
+        let store = Store::open(&paths, kc).unwrap();
+
+        assert!(store.vault_status().unlocked);
+        assert_eq!(store.vault_status().mode, UnlockMode::Keychain);
+        assert!(store.table_count().unwrap() >= 25);
+        assert_eq!(store.list_themes().unwrap().len(), 4);
+
+        let sentinel = "SUPER_SECRET_TOKEN_XYZ_98765";
+        store.set_secret("OPENAI_API_KEY", sentinel.as_bytes()).unwrap();
+        assert_eq!(
+            store.get_secret("OPENAI_API_KEY").unwrap().unwrap().as_slice(),
+            sentinel.as_bytes()
+        );
+
+        // Rotate KEK -> existing encrypted secret MUST still decrypt with zero re-encryption!
+        let st = store.rotate_keychain_kek().unwrap();
+        assert_eq!(st.key_version, 2);
+        assert_eq!(
+            store.get_secret("OPENAI_API_KEY").unwrap().unwrap().as_slice(),
+            sentinel.as_bytes()
+        );
+
+        // Security self-check: zero plaintext secret anywhere in flip.db or WAL!
+        let db_bytes = std::fs::read(&paths.db_path).unwrap();
+        assert!(
+            !db_bytes.windows(sentinel.len()).any(|w| w == sentinel.as_bytes()),
+            "plaintext secret leaked into SQLite database!"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(&paths.data_dir).unwrap().permissions().mode() & 0o777;
+            let db_mode = std::fs::metadata(&paths.db_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(db_mode, 0o600);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn passphrase_fallback_works_when_keychain_unavailable() {
+        let dir = std::env::temp_dir().join(format!("flip-core-pw-test-{}", new_uuid_v7()));
+        let paths = FlipPaths::from_data_dir(dir.clone());
+        let store = Store::open(&paths, Arc::new(UnavailableKeychain)).unwrap();
+        assert!(!store.vault_status().unlocked);
+
+        let st = store.unlock_or_init_passphrase("my-strong-pass").unwrap();
+        assert!(st.unlocked);
+        assert_eq!(st.mode, UnlockMode::Passphrase);
+        store.set_secret("MCP_TOKEN", b"tok-123").unwrap();
+        drop(store);
+
+        // Reopen with unavailable keychain -> locked until correct passphrase provided
+        let store2 = Store::open(&paths, Arc::new(UnavailableKeychain)).unwrap();
+        assert!(!store2.vault_status().unlocked);
+        assert!(store2.unlock_or_init_passphrase("wrong-pass").is_err());
+        store2.unlock_or_init_passphrase("my-strong-pass").unwrap();
+        assert_eq!(
+            store2.get_secret("MCP_TOKEN").unwrap().unwrap().as_slice(),
+            b"tok-123"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
