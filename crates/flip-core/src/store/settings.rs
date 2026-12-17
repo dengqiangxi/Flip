@@ -21,10 +21,16 @@ pub struct TerminalSettings {
     pub shell_integration_enabled: bool,
     #[serde(default)]
     pub skip_runtime_shells: bool,
+    #[serde(default = "default_term_padding")]
+    pub padding_px: u16,
 }
 
 fn default_true_term() -> bool {
     true
+}
+
+fn default_term_padding() -> u16 {
+    12
 }
 
 impl Default for TerminalSettings {
@@ -32,7 +38,7 @@ impl Default for TerminalSettings {
         Self {
             font_family: "SF Mono, Menlo, Monaco, monospace".into(),
             font_size: 13,
-            line_height: 1.25,
+            line_height: 1.32,
             scrollback: 10_000,
             cursor_style: "bar".into(),
             cursor_blink: true,
@@ -45,6 +51,7 @@ impl Default for TerminalSettings {
             paste_confirm_bytes: 4096,
             shell_integration_enabled: true,
             skip_runtime_shells: false,
+            padding_px: default_term_padding(),
         }
     }
 }
@@ -54,7 +61,46 @@ impl Default for TerminalSettings {
 pub struct AppearanceSettings {
     pub theme_id: String,
     pub language: String, // "zh-CN" | "en"
+    /// Startup defaults to minimalist 52px icon rail (`true`), persisted across reloads.
+    #[serde(default = "default_true")]
     pub sidebar_collapsed: bool,
+    /// Orthogonal UI aesthetic skeleton: "obsidian" | "quartz" | "braun" | "zen"
+    #[serde(default = "default_ui_style")]
+    pub ui_style: String,
+    /// Layout density: "compact" | "comfortable" | "spacious"
+    #[serde(default = "default_ui_density")]
+    pub ui_density: String,
+    /// UI font family preset ("system" | "mono") or custom CSS font-family name
+    #[serde(default = "default_ui_font_family")]
+    pub ui_font_family: String,
+    /// Base UI font size in px (12..=16)
+    #[serde(default = "default_ui_font_size")]
+    pub ui_font_size: u16,
+    /// Tab chrome style override: "auto" | "pill" | "underline" | "machined"
+    #[serde(default = "default_tab_style")]
+    pub tab_style: String,
+    /// Quiet 26px bottom telemetry status bar
+    #[serde(default = "default_true")]
+    pub show_status_bar: bool,
+    /// Explicit reduced motion override (in addition to OS prefers-reduced-motion)
+    #[serde(default)]
+    pub reduce_motion: bool,
+}
+
+fn default_ui_style() -> String {
+    "obsidian".into()
+}
+fn default_ui_density() -> String {
+    "comfortable".into()
+}
+fn default_ui_font_family() -> String {
+    "system".into()
+}
+fn default_ui_font_size() -> u16 {
+    13
+}
+fn default_tab_style() -> String {
+    "auto".into()
 }
 
 impl Default for AppearanceSettings {
@@ -62,7 +108,14 @@ impl Default for AppearanceSettings {
         Self {
             theme_id: "flip-dark".into(),
             language: "zh-CN".into(),
-            sidebar_collapsed: false,
+            sidebar_collapsed: true,
+            ui_style: default_ui_style(),
+            ui_density: default_ui_density(),
+            ui_font_family: default_ui_font_family(),
+            ui_font_size: default_ui_font_size(),
+            tab_style: default_tab_style(),
+            show_status_bar: true,
+            reduce_motion: false,
         }
     }
 }
@@ -358,80 +411,140 @@ pub struct ThemeDefinition {
     pub colors: ThemeColors,
 }
 
+pub const BUILTIN_THEME_IDS: &[&str] = &[
+    "flip-dark",
+    "flip-light",
+    "quartz-dark",
+    "braun-dark",
+    "braun-light",
+    "solarized-dark",
+    "tokyo-night",
+];
+
 pub fn builtin_themes() -> Vec<ThemeDefinition> {
     vec![
         ThemeDefinition {
             id: "flip-dark".into(),
-            name: "flip Dark".into(),
+            name: "Obsidian Dark".into(),
             is_builtin: true,
             colors: ThemeColors {
-                ui_bg: "#0b0d12".into(),
-                ui_surface: "#12151e".into(),
-                ui_surface_alt: "#181c28".into(),
-                ui_border: "#252b3b".into(),
-                ui_text: "#e6eaf2".into(),
-                ui_text_muted: "#8a94a8".into(),
-                ui_accent: "#58a6ff".into(),
-                ui_danger: "#f85149".into(),
-                term_background: "#0d1017".into(),
-                term_foreground: "#e6edf3".into(),
-                term_cursor: "#58a6ff".into(),
-                term_selection: "rgba(88, 166, 255, 0.28)".into(),
+                ui_bg: "#0c0d10".into(),
+                ui_surface: "#14151a".into(),
+                ui_surface_alt: "#1b1d24".into(),
+                ui_border: "#262830".into(),
+                ui_text: "#ededf0".into(),
+                ui_text_muted: "#989aa6".into(),
+                ui_accent: "#38bdf8".into(),
+                ui_danger: "#f43f5e".into(),
+                term_background: "#09090b".into(),
+                term_foreground: "#ededf0".into(),
+                term_cursor: "#38bdf8".into(),
+                term_selection: "rgba(56, 189, 248, 0.24)".into(),
                 ansi: [
-                    "#1b1f2a".into(), "#ff7b72".into(), "#3fb950".into(), "#d29922".into(),
-                    "#58a6ff".into(), "#bc8cff".into(), "#39c5cf".into(), "#b1bac4".into(),
-                    "#6e7681".into(), "#ffa198".into(), "#56d364".into(), "#e3b341".into(),
-                    "#79c0ff".into(), "#d2a8ff".into(), "#56d4dd".into(), "#f0f6fc".into(),
+                    "#18181b".into(), "#f43f5e".into(), "#34d399".into(), "#f59e0b".into(),
+                    "#38bdf8".into(), "#a78bfa".into(), "#2dd4bf".into(), "#d4d4d8".into(),
+                    "#52525b".into(), "#fb7185".into(), "#6ee7b7".into(), "#fbbf24".into(),
+                    "#7dd3fc".into(), "#c4b5fd".into(), "#5eead4".into(), "#fafafa".into(),
                 ],
             },
         },
         ThemeDefinition {
             id: "flip-light".into(),
-            name: "flip Light".into(),
+            name: "Alabaster Light".into(),
             is_builtin: true,
             colors: ThemeColors {
-                ui_bg: "#f5f7fa".into(),
+                ui_bg: "#f6f6f4".into(),
                 ui_surface: "#ffffff".into(),
-                ui_surface_alt: "#eef1f6".into(),
-                ui_border: "#d8dee9".into(),
-                ui_text: "#1f2430".into(),
-                ui_text_muted: "#5f6b7d".into(),
-                ui_accent: "#0969da".into(),
-                ui_danger: "#cf222e".into(),
+                ui_surface_alt: "#ecece8".into(),
+                ui_border: "#deded8".into(),
+                ui_text: "#141413".into(),
+                ui_text_muted: "#5c5c58".into(),
+                ui_accent: "#0284c7".into(),
+                ui_danger: "#e11d48".into(),
                 term_background: "#ffffff".into(),
-                term_foreground: "#1f2328".into(),
-                term_cursor: "#0969da".into(),
-                term_selection: "rgba(9, 105, 218, 0.22)".into(),
+                term_foreground: "#141413".into(),
+                term_cursor: "#0284c7".into(),
+                term_selection: "rgba(2, 132, 199, 0.18)".into(),
                 ansi: [
-                    "#24292f".into(), "#cf222e".into(), "#116329".into(), "#9a6700".into(),
-                    "#0969da".into(), "#8250df".into(), "#1b7c83".into(), "#6e7781".into(),
-                    "#57606a".into(), "#a40e26".into(), "#1a7f37".into(), "#bf8700".into(),
-                    "#218bff".into(), "#a475f9".into(), "#3192aa".into(), "#8c959f".into(),
+                    "#18181b".into(), "#e11d48".into(), "#059669".into(), "#d97706".into(),
+                    "#0284c7".into(), "#7c3aed".into(), "#0d9488".into(), "#52525b".into(),
+                    "#71717a".into(), "#f43f5e".into(), "#10b981".into(), "#f59e0b".into(),
+                    "#0ea5e9".into(), "#8b5cf6".into(), "#14b8a6".into(), "#27272a".into(),
                 ],
             },
         },
         ThemeDefinition {
-            id: "solarized-dark".into(),
-            name: "Solarized Dark".into(),
+            id: "quartz-dark".into(),
+            name: "Quartz Slate".into(),
             is_builtin: true,
             colors: ThemeColors {
-                ui_bg: "#00212b".into(),
-                ui_surface: "#002b36".into(),
-                ui_surface_alt: "#073642".into(),
-                ui_border: "#164652".into(),
-                ui_text: "#eee8d5".into(),
-                ui_text_muted: "#839496".into(),
-                ui_accent: "#2aa198".into(),
-                ui_danger: "#dc322f".into(),
-                term_background: "#002b36".into(),
-                term_foreground: "#93a1a1".into(),
-                term_cursor: "#2aa198".into(),
-                term_selection: "rgba(42, 161, 152, 0.28)".into(),
+                ui_bg: "#0e121b".into(),
+                ui_surface: "#151b28".into(),
+                ui_surface_alt: "#1d2536".into(),
+                ui_border: "#2a3449".into(),
+                ui_text: "#f1f5f9".into(),
+                ui_text_muted: "#94a3b8".into(),
+                ui_accent: "#7dd3fc".into(),
+                ui_danger: "#fb7185".into(),
+                term_background: "#0b0d13".into(),
+                term_foreground: "#f1f5f9".into(),
+                term_cursor: "#7dd3fc".into(),
+                term_selection: "rgba(125, 211, 252, 0.24)".into(),
                 ansi: [
-                    "#073642".into(), "#dc322f".into(), "#859900".into(), "#b58900".into(),
-                    "#268bd2".into(), "#d33682".into(), "#2aa198".into(), "#eee8d5".into(),
-                    "#586e75".into(), "#cb4b16".into(), "#586e75".into(), "#657b83".into(),
-                    "#839496".into(), "#6c71c4".into(), "#93a1a1".into(), "#fdf6e3".into(),
+                    "#1e293b".into(), "#fb7185".into(), "#34d399".into(), "#fbbf24".into(),
+                    "#7dd3fc".into(), "#c4b5fd".into(), "#5eead4".into(), "#cbd5e1".into(),
+                    "#64748b".into(), "#fda4af".into(), "#6ee7b7".into(), "#fde68a".into(),
+                    "#bae6fd".into(), "#ddd6fe".into(), "#99f6e4".into(), "#f8fafc".into(),
+                ],
+            },
+        },
+        ThemeDefinition {
+            id: "braun-dark".into(),
+            name: "Braun Graphite".into(),
+            is_builtin: true,
+            colors: ThemeColors {
+                ui_bg: "#141412".into(),
+                ui_surface: "#1c1c19".into(),
+                ui_surface_alt: "#252521".into(),
+                ui_border: "#32322d".into(),
+                ui_text: "#ecebe4".into(),
+                ui_text_muted: "#9d9b90".into(),
+                ui_accent: "#ff5a1f".into(),
+                ui_danger: "#ef4444".into(),
+                term_background: "#0f0f0d".into(),
+                term_foreground: "#ecebe4".into(),
+                term_cursor: "#ff5a1f".into(),
+                term_selection: "rgba(255, 90, 31, 0.25)".into(),
+                ansi: [
+                    "#20201d".into(), "#ef4444".into(), "#4ade80".into(), "#facc15".into(),
+                    "#60a5fa".into(), "#c084fc".into(), "#2dd4bf".into(), "#d6d4cb".into(),
+                    "#636259".into(), "#f87171".into(), "#86efac".into(), "#fde047".into(),
+                    "#93c5fd".into(), "#d8b4fe".into(), "#5eead4".into(), "#faf9f5".into(),
+                ],
+            },
+        },
+        ThemeDefinition {
+            id: "braun-light".into(),
+            name: "Braun Bone".into(),
+            is_builtin: true,
+            colors: ThemeColors {
+                ui_bg: "#eeece4".into(),
+                ui_surface: "#f5f3ec".into(),
+                ui_surface_alt: "#e3e0d5".into(),
+                ui_border: "#cfcbc0".into(),
+                ui_text: "#181714".into(),
+                ui_text_muted: "#5b5951".into(),
+                ui_accent: "#e5430b".into(),
+                ui_danger: "#dc2626".into(),
+                term_background: "#faf9f5".into(),
+                term_foreground: "#181714".into(),
+                term_cursor: "#e5430b".into(),
+                term_selection: "rgba(229, 67, 11, 0.18)".into(),
+                ansi: [
+                    "#181714".into(), "#dc2626".into(), "#15803d".into(), "#b45309".into(),
+                    "#1d4ed8".into(), "#7e22ce".into(), "#0f766e".into(), "#5b5951".into(),
+                    "#8c897f".into(), "#ef4444".into(), "#16a34a".into(), "#d97706".into(),
+                    "#2563eb".into(), "#9333ea".into(), "#0d9488".into(), "#2c2b26".into(),
                 ],
             },
         },
@@ -457,6 +570,31 @@ pub fn builtin_themes() -> Vec<ThemeDefinition> {
                     "#7aa2f7".into(), "#bb9af7".into(), "#7dcfff".into(), "#a9b1d6".into(),
                     "#414868".into(), "#f7768e".into(), "#9ece6a".into(), "#e0af68".into(),
                     "#7aa2f7".into(), "#bb9af7".into(), "#7dcfff".into(), "#c0caf5".into(),
+                ],
+            },
+        },
+        ThemeDefinition {
+            id: "solarized-dark".into(),
+            name: "Solarized Dark".into(),
+            is_builtin: true,
+            colors: ThemeColors {
+                ui_bg: "#00212b".into(),
+                ui_surface: "#002b36".into(),
+                ui_surface_alt: "#073642".into(),
+                ui_border: "#164652".into(),
+                ui_text: "#eee8d5".into(),
+                ui_text_muted: "#839496".into(),
+                ui_accent: "#2aa198".into(),
+                ui_danger: "#dc322f".into(),
+                term_background: "#002b36".into(),
+                term_foreground: "#93a1a1".into(),
+                term_cursor: "#2aa198".into(),
+                term_selection: "rgba(42, 161, 152, 0.28)".into(),
+                ansi: [
+                    "#073642".into(), "#dc322f".into(), "#859900".into(), "#b58900".into(),
+                    "#268bd2".into(), "#d33682".into(), "#2aa198".into(), "#eee8d5".into(),
+                    "#586e75".into(), "#cb4b16".into(), "#586e75".into(), "#657b83".into(),
+                    "#839496".into(), "#6c71c4".into(), "#93a1a1".into(), "#fdf6e3".into(),
                 ],
             },
         },
@@ -581,8 +719,7 @@ pub fn parse_external_theme_json(raw: &str) -> crate::error::FlipResult<ThemeDef
             crate::error::FlipError::InvalidArgument(format!("invalid Flip theme schema: {e}"))
         })?;
         def.is_builtin = false;
-        let builtins = ["flip-dark", "flip-light", "solarized-dark", "tokyo-night"];
-        if def.id.trim().is_empty() || builtins.contains(&def.id.as_str()) {
+        if def.id.trim().is_empty() || BUILTIN_THEME_IDS.contains(&def.id.as_str()) {
             def.id = sanitize_theme_id(&def.name);
         }
         validate_theme_colors(&def.colors)?;
@@ -682,4 +819,46 @@ pub fn parse_external_theme_json(raw: &str) -> crate::error::FlipResult<ThemeDef
         is_builtin: false,
         colors,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn appearance_defaults_and_legacy_deserialization_preserve_minimal_rail() {
+        let def = AppSettings::default();
+        assert!(def.appearance.sidebar_collapsed);
+        assert_eq!(def.appearance.ui_style, "obsidian");
+        assert_eq!(def.appearance.ui_density, "comfortable");
+        assert_eq!(def.appearance.ui_font_size, 13);
+        assert_eq!(def.appearance.tab_style, "auto");
+        assert!(def.appearance.show_status_bar);
+        assert_eq!(def.terminal.padding_px, 12);
+
+        // Legacy M5 JSON missing new UI/UE fields deserializes cleanly with defaults
+        let legacy = r#"{"themeId":"flip-dark","language":"zh-CN","sidebarCollapsed":false}"#;
+        let parsed: AppearanceSettings = serde_json::from_str(legacy).unwrap();
+        assert!(!parsed.sidebar_collapsed);
+        assert_eq!(parsed.ui_style, "obsidian");
+        assert_eq!(parsed.ui_density, "comfortable");
+        assert_eq!(parsed.ui_font_size, 13);
+        assert!(parsed.show_status_bar);
+    }
+
+    #[test]
+    fn reimporting_any_builtin_theme_renames_id_away_from_builtin() {
+        for builtin in builtin_themes() {
+            assert!(BUILTIN_THEME_IDS.contains(&builtin.id.as_str()));
+            let raw = serde_json::to_string(&builtin).unwrap();
+            let imported = parse_external_theme_json(&raw).unwrap();
+            assert!(!imported.is_builtin);
+            assert!(
+                !BUILTIN_THEME_IDS.contains(&imported.id.as_str()),
+                "imported theme '{}' retained builtin id '{}'",
+                builtin.name,
+                imported.id
+            );
+        }
+    }
 }

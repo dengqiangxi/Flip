@@ -1,4 +1,13 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Cpu,
+  FolderOpen,
+  Layers,
+  Maximize2,
+  Minimize2,
+  ScrollText,
+  X,
+} from 'lucide-react';
 import { Terminal, type ILink } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { SearchAddon } from '@xterm/addon-search';
@@ -9,6 +18,7 @@ import type {
   AppSettings,
   CommandBlock,
   ConnectionLogEntry,
+  EnvTag,
   PasteConfirmation,
   SessionInfo,
   ThemeDefinition,
@@ -45,11 +55,16 @@ interface TerminalPaneProps {
   commandBlocks?: CommandBlock[];
   isTabActive: boolean;
   isPaneFocused: boolean;
+  isSplitPane?: boolean;
+  isZoomed?: boolean;
+  envTag?: EnvTag | null;
+  mcpClientName?: string | null;
   searchOpen: boolean;
   settings: AppSettings;
   theme: ThemeDefinition;
   t: (key: I18nKey) => string;
   onFocusPane: (paneId: string) => void;
+  onToggleZoom?: () => void;
   onCloseSearch: () => void;
   onRequestPasteConfirm: (req: PasteConfirmation) => void;
   onReopenPane: (paneId: string) => void;
@@ -57,6 +72,7 @@ interface TerminalPaneProps {
   onClosePane: (paneId: string) => void;
   onOpenSftp?: (hostId: string, sessionId: string, cwd?: string | null) => void;
   onToggleRecording?: (sessionId: string) => void;
+  onNotify?: (text: string, tone?: 'ok' | 'info' | 'warn' | 'danger') => void;
   onRegisterHandle?: (sessionId: string, handle: TerminalPaneHandle | null) => void;
   onFirstOutput?: (sessionId: string) => void;
 }
@@ -72,11 +88,16 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   commandBlocks = [],
   isTabActive,
   isPaneFocused,
+  isSplitPane = false,
+  isZoomed = false,
+  envTag = null,
+  mcpClientName = null,
   searchOpen,
   settings,
   theme,
   t,
   onFocusPane,
+  onToggleZoom,
   onCloseSearch,
   onRequestPasteConfirm,
   onReopenPane,
@@ -84,6 +105,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   onClosePane,
   onOpenSftp,
   onToggleRecording,
+  onNotify,
   onRegisterHandle,
   onFirstOutput,
 }) => {
@@ -109,6 +131,10 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   const [logsOpen, setLogsOpen] = useState(false);
   const [timelineOpen, setTimelineOpen] = useState(false);
   const [hydratedBlocks, setHydratedBlocks] = useState<CommandBlock[] | null>(null);
+  const [termDims, setTermDims] = useState<{ cols: number; rows: number }>(() => ({
+    cols: sessionInfo?.cols ?? 0,
+    rows: sessionInfo?.rows ?? 0,
+  }));
 
   useEffect(() => {
     if (!timelineOpen) return;
@@ -286,9 +312,12 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           lower === 'd' ||
           lower === 'f' ||
           lower === 'k' ||
+          lower === 'b' ||
+          lower === 'r' ||
           lower === ',' ||
           ev.key === '[' ||
           ev.key === ']' ||
+          (ev.shiftKey && ev.key === 'Enter') ||
           (ev.key >= '1' && ev.key <= '9')
         ) {
           return false;
@@ -331,6 +360,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         if (term.cols !== lastCols || term.rows !== lastRows) {
           lastCols = term.cols;
           lastRows = term.rows;
+          setTermDims({ cols: term.cols, rows: term.rows });
           void resizeSession(sessionId, term.cols, term.rows);
         }
       } catch {
@@ -447,12 +477,18 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     term.options.theme = buildXtermTheme(theme);
 
     if (fitRef.current && containerRef.current?.offsetWidth) {
-      try {
-        fitRef.current.fit();
-        void resizeSession(sessionId, term.cols, term.rows);
-      } catch {
-        // ignore
-      }
+      const raf = requestAnimationFrame(() => {
+        try {
+          fitRef.current?.fit();
+          if (termRef.current) {
+            setTermDims({ cols: termRef.current.cols, rows: termRef.current.rows });
+            void resizeSession(sessionId, termRef.current.cols, termRef.current.rows);
+          }
+        } catch {
+          // ignore
+        }
+      });
+      return () => cancelAnimationFrame(raf);
     }
   }, [settings, theme, sessionId]);
 
@@ -472,6 +508,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       requestAnimationFrame(() => {
         try {
           fit.fit();
+          setTermDims({ cols: term.cols, rows: term.rows });
           void resizeSession(sessionId, term.cols, term.rows);
         } catch {
           // ignore
@@ -481,7 +518,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         }
       });
     }
-  }, [isTabActive, isPaneFocused, searchOpen, sessionId]);
+  }, [isTabActive, isPaneFocused, isZoomed, searchOpen, sessionId]);
 
   useEffect(() => {
     if (searchOpen && isPaneFocused && isTabActive) {
@@ -544,12 +581,59 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     void clipboardWriteText(lines.join('\n'));
   };
 
+  const showStatusBar = settings.appearance.showStatusBar !== false;
+  const cols = termDims.cols || termRef.current?.cols || sessionInfo?.cols || 0;
+  const rows = termDims.rows || termRef.current?.rows || sessionInfo?.rows || 0;
+  const siStatus = sessionInfo?.shellIntegrationStatus;
+  const siDotColor =
+    siStatus === 'active'
+      ? 'var(--ui-ok)'
+      : siStatus === 'injecting'
+        ? 'var(--ui-warn)'
+        : 'var(--ui-text-muted)';
+
   return (
     <div
-      className={`terminal-pane ${isPaneFocused ? 'is-focused' : ''}`}
+      className={`terminal-pane ${isPaneFocused ? 'is-focused' : isSplitPane ? 'is-unfocused-split' : ''}`}
       onMouseDown={() => onFocusPane(paneId)}
       onContextMenu={handleContextMenu}
     >
+      {(isSplitPane || isZoomed) && (
+        <div className={`pane-micro-hdr ${isPaneFocused ? 'is-focused' : ''}`}>
+          <div className="pane-micro-left">
+            <span className={envTag ? `env-dot env-dot-${envTag}` : `status-dot status-${sessionState}`} />
+            <span>{sessionInfo?.title ?? 'terminal'}</span>
+            {sessionInfo?.cwd && <span className="pane-micro-cwd">{sessionInfo.cwd}</span>}
+          </div>
+          <div className="pane-micro-right">
+            {onToggleZoom && (
+              <button
+                type="button"
+                className="micro-action-btn"
+                title={isZoomed ? t('tab.unzoomPane') : t('tab.zoomPane')}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleZoom();
+                }}
+              >
+                {isZoomed ? <Minimize2 size={11} /> : <Maximize2 size={11} />}
+                <span>{isZoomed ? t('pane.unzoom') : '⌘⇧↵'}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="micro-action-btn"
+              title={t('pane.closePane')}
+              onClick={(e) => {
+                e.stopPropagation();
+                onClosePane(paneId);
+              }}
+            >
+              <X size={12} />
+            </button>
+          </div>
+        </div>
+      )}
       {truncatedBanner && (
         <div className="pane-banner pane-banner-warn">
           <span>{t('pane.truncated')}</span>
@@ -651,7 +735,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
             ↓
           </button>
           <button className="search-nav-btn" title={t('pane.close')} onClick={handleCloseSearch}>
-            ✕
+            <X size={12} />
           </button>
         </div>
       )}
@@ -664,92 +748,18 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         }}
       />
 
-      <div className="pane-corner-badges">
-        {sessionInfo?.cwd && (
-          <span className="pane-cwd-pill" title={sessionInfo.cwd}>
-            {sessionInfo.cwd}
-          </span>
-        )}
-        {sessionInfo?.shellIntegrationStatus && (
-          <span
-            className={`pane-si-badge si-${sessionInfo.shellIntegrationStatus}`}
-            title={
-              sessionInfo.shellIntegrationStatus === 'active'
-                ? t('pane.siActive')
-                : sessionInfo.shellIntegrationStatus === 'injecting'
-                  ? t('pane.siInjecting')
-                  : sessionInfo.shellIntegrationStatus === 'disabled'
-                    ? t('pane.siDisabled')
-                    : t('pane.siUnsupported')
-            }
-          >
-            {sessionInfo.shellIntegrationStatus === 'active'
-              ? 'SI'
-              : sessionInfo.shellIntegrationStatus === 'injecting'
-                ? 'SI…'
-                : 'STD'}
-          </span>
-        )}
-        <button
-          className={`pane-log-toggle ${timelineOpen ? 'active' : ''}`}
-          onClick={(e) => {
-            e.stopPropagation();
-            setTimelineOpen((v) => !v);
-          }}
-        >
-          {t('pane.timeline')} ({effectiveBlocks.length})
-        </button>
-        {onToggleRecording && !isEnded && (
-          <button
-            className={`pane-log-toggle ${sessionInfo?.recordingLogId ? 'rec-active' : ''}`}
-            onClick={(e) => {
-              e.stopPropagation();
-              onToggleRecording(sessionId);
-            }}
-          >
-            {sessionInfo?.recordingLogId ? `● ${t('pane.recordStop')}` : `○ ${t('pane.recordStart')}`}
-          </button>
-        )}
-        {isSsh && sessionInfo?.hostId && onOpenSftp && (
-          <button
-            className="pane-log-toggle"
-            onClick={(e) => {
-              e.stopPropagation();
-              onOpenSftp(sessionInfo.hostId!, sessionId, sessionInfo.cwd);
-            }}
-          >
-            {t('pane.openSftpHere')}
-          </button>
-        )}
-        {isSsh && sessionInfo?.negotiatedKex && (
-          <span className="pane-kex-badge" title={`KEX: ${sessionInfo.negotiatedKex}`}>
-            {sessionInfo.negotiatedKex.includes('mlkem') ? 'PQC' : 'SSH'}
-          </span>
-        )}
-        {isSsh && (
-          <button
-            className="pane-log-toggle"
-            onClick={(e) => {
-              e.stopPropagation();
-              setLogsOpen((v) => !v);
-            }}
-          >
-            {t('pane.logs')}
-          </button>
-        )}
-        <span className="pane-renderer-tag" title={`Renderer: ${activeRenderer}`}>
-          {activeRenderer === 'webgl' ? t('pane.rendererWebgl') : t('pane.rendererDom')}
-        </span>
-      </div>
-
       {timelineOpen && (
-        <div className="conn-log-drawer" onMouseDown={(e) => e.stopPropagation()}>
+        <div className="pane-blocks-drawer" onMouseDown={(e) => e.stopPropagation()}>
           <div className="conn-log-header">
             <strong>
               {t('pane.timeline')} — {sessionInfo?.title} ({effectiveBlocks.length})
             </strong>
-            <button className="btn-ghost btn-xs" onClick={() => setTimelineOpen(false)}>
-              ✕
+            <button
+              type="button"
+              className="btn-ghost btn-xs"
+              onClick={() => setTimelineOpen(false)}
+            >
+              <X size={13} />
             </button>
           </div>
           <div className="conn-log-list">
@@ -770,12 +780,17 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                   {!blk.secretFiltered && blk.command && (
                     <div className="sftp-row-actions">
                       <button
+                        type="button"
                         className="btn-ghost btn-xs"
-                        onClick={() => void clipboardWriteText(blk.command)}
+                        onClick={() => {
+                          void clipboardWriteText(blk.command);
+                          onNotify?.(`${t('pane.copy')}: ${blk.command.slice(0, 42)}`, 'ok');
+                        }}
                       >
                         {t('pane.copy')}
                       </button>
                       <button
+                        type="button"
                         className="btn-secondary btn-xs"
                         onClick={() => {
                           void sendTerminalInput(sessionId, `${blk.command}\n`);
@@ -794,17 +809,21 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       )}
 
       {isSsh && logsOpen && (
-        <div className="conn-log-drawer" onMouseDown={(e) => e.stopPropagation()}>
+        <div className="pane-blocks-drawer" onMouseDown={(e) => e.stopPropagation()}>
           <div className="conn-log-header">
             <strong>
               {t('pane.logs')} — {sessionInfo?.title}
             </strong>
             <div className="pane-ended-actions">
-              <button className="btn-ghost btn-xs" onClick={copyLogsAndError}>
+              <button type="button" className="btn-ghost btn-xs" onClick={copyLogsAndError}>
                 {t('pane.copyDetails')}
               </button>
-              <button className="btn-ghost btn-xs" onClick={() => setLogsOpen(false)}>
-                ✕
+              <button
+                type="button"
+                className="btn-ghost btn-xs"
+                onClick={() => setLogsOpen(false)}
+              >
+                <X size={13} />
               </button>
             </div>
           </div>
@@ -829,13 +848,14 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           <div className="pane-ended-actions">
             {isSsh && (
               <>
-                <button className="btn-ghost btn-xs" onClick={() => setLogsOpen((v) => !v)}>
+                <button type="button" className="btn-ghost btn-xs" onClick={() => setLogsOpen((v) => !v)}>
                   {t('pane.logs')}
                 </button>
-                <button className="btn-ghost btn-xs" onClick={copyLogsAndError}>
+                <button type="button" className="btn-ghost btn-xs" onClick={copyLogsAndError}>
                   {t('pane.copyDetails')}
                 </button>
                 <button
+                  type="button"
                   className="btn-primary btn-xs"
                   onClick={() => onReconnectSsh(sessionId)}
                 >
@@ -844,15 +864,114 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               </>
             )}
             {!isSsh && (
-              <button className="btn-primary btn-xs" onClick={() => onReopenPane(paneId)}>
+              <button type="button" className="btn-primary btn-xs" onClick={() => onReopenPane(paneId)}>
                 {t('pane.reopen')}
               </button>
             )}
-            <button className="btn-ghost btn-xs" onClick={() => onClosePane(paneId)}>
+            <button type="button" className="btn-ghost btn-xs" onClick={() => onClosePane(paneId)}>
               {t('pane.closePane')}
             </button>
           </div>
         </div>
+      )}
+
+      {showStatusBar && (
+        <footer className="terminal-statusbar" onMouseDown={(e) => e.stopPropagation()}>
+          <div className="statusbar-group">
+            <button
+              type="button"
+              className="statusbar-btn"
+              title={sessionInfo?.cwd ? `${t('pane.copyCwd')}: ${sessionInfo.cwd}` : sessionInfo?.title}
+              onClick={() => {
+                if (sessionInfo?.cwd) {
+                  void clipboardWriteText(sessionInfo.cwd);
+                  onNotify?.(`${t('pane.copy')}: ${sessionInfo.cwd}`, 'ok');
+                }
+              }}
+            >
+              <span className={envTag ? `env-dot env-dot-${envTag}` : `status-dot status-${sessionState}`} />
+              <span>{sessionInfo?.cwd || sessionInfo?.shell || sessionInfo?.title || 'shell'}</span>
+            </button>
+            {isSsh && sessionInfo?.negotiatedKex && (
+              <>
+                <span className="statusbar-sep" />
+                <span className="statusbar-meta" title={`KEX: ${sessionInfo.negotiatedKex}`}>
+                  {sessionInfo.negotiatedKex.includes('mlkem') ? 'PQC' : 'SSH'}
+                </span>
+              </>
+            )}
+            {isSsh && (
+              <button
+                type="button"
+                className={`statusbar-btn ${logsOpen ? 'is-active' : ''}`}
+                onClick={() => setLogsOpen((v) => !v)}
+              >
+                <ScrollText size={11} />
+                <span>{t('pane.logs')}</span>
+              </button>
+            )}
+          </div>
+
+          <div className="statusbar-group right">
+            {mcpClientName && (
+              <span className="statusbar-meta" style={{ color: 'var(--ui-mcp)', opacity: 1 }} title={`MCP: ${mcpClientName}`}>
+                <Cpu size={11} style={{ verticalAlign: -2, marginRight: 3 }} />
+                MCP
+              </span>
+            )}
+            <button
+              type="button"
+              className={`statusbar-btn ${timelineOpen ? 'is-active' : ''}`}
+              title={
+                siStatus === 'active'
+                  ? t('pane.siActive')
+                  : siStatus === 'injecting'
+                    ? t('pane.siInjecting')
+                    : siStatus === 'disabled'
+                      ? t('pane.siDisabled')
+                      : t('pane.siUnsupported')
+              }
+              onClick={() => setTimelineOpen((v) => !v)}
+            >
+              <span className="env-dot" style={{ background: siDotColor }} />
+              <Layers size={11} />
+              <span>
+                {t('pane.timeline')} ({effectiveBlocks.length})
+              </span>
+            </button>
+            {isSsh && sessionInfo?.hostId && onOpenSftp && (
+              <button
+                type="button"
+                className="statusbar-btn"
+                onClick={() => onOpenSftp(sessionInfo.hostId!, sessionId, sessionInfo.cwd)}
+              >
+                <FolderOpen size={11} />
+                <span>SFTP</span>
+              </button>
+            )}
+            {onToggleRecording && !isEnded && (
+              <button
+                type="button"
+                className={`statusbar-btn ${sessionInfo?.recordingLogId ? 'is-rec' : ''}`}
+                onClick={() => onToggleRecording(sessionId)}
+              >
+                {sessionInfo?.recordingLogId ? (
+                  <>
+                    <span className="rec-pulse-dot" />
+                    <span>{t('pane.recordStop')}</span>
+                  </>
+                ) : (
+                  <span>{t('pane.recordStart')}</span>
+                )}
+              </button>
+            )}
+            <span className="statusbar-sep" />
+            <span className="statusbar-meta">
+              {cols > 0 && rows > 0 ? `${cols}×${rows} · ` : ''}
+              {activeRenderer === 'webgl' ? t('pane.rendererWebgl') : t('pane.rendererDom')}
+            </span>
+          </div>
+        </footer>
       )}
     </div>
   );

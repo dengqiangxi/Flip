@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { X } from 'lucide-react';
 import { Terminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import type {
@@ -409,7 +410,7 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
               <div className="modal-header">
                 <h3>{t('logs.exportCast')}</h3>
                 <button type="button" className="icon-btn" onClick={() => setExportModal(null)}>
-                  ✕
+                  <X size={14} />
                 </button>
               </div>
               <div className="modal-body form-grid">

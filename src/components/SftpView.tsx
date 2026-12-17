@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import { X } from 'lucide-react';
 import type {
   AppSettings,
   FlipErrorPayload,
@@ -403,7 +404,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
                     void handleCloseSftp(s.sftpId);
                   }}
                 >
-                  ✕
+                  <X size={12} />
                 </button>
               </div>
             ))}
@@ -659,7 +660,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
                   className="icon-btn"
                   onClick={() => setActionDialog(null)}
                 >
-                  ✕
+                  <X size={14} />
                 </button>
               </div>
               <div className="modal-body form-grid">

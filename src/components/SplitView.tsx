@@ -3,19 +3,25 @@ import type {
   AppSettings,
   CommandBlock,
   ConnectionLogEntry,
+  EnvTag,
   PasteConfirmation,
   SessionInfo,
   SplitNode,
   ThemeDefinition,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import { collectPanes } from '../state/workspace';
 import { TerminalPane, type TerminalPaneHandle } from './TerminalPane';
 
 interface SplitViewProps {
   node: SplitNode;
   activePaneId: string;
+  zoomedPaneId?: string | null;
+  isSplitRoot?: boolean;
   isTabActive: boolean;
   searchOpen: boolean;
+  envTag?: EnvTag | null;
+  mcpClientName?: string | null;
   sessions: Record<string, SessionInfo>;
   connectionLogs: Record<string, ConnectionLogEntry[]>;
   commandBlocks: Record<string, CommandBlock[]>;
@@ -23,6 +29,7 @@ interface SplitViewProps {
   theme: ThemeDefinition;
   t: (key: I18nKey) => string;
   onFocusPane: (paneId: string) => void;
+  onToggleZoomPane?: (paneId: string) => void;
   onResizeSplit: (splitId: string, ratio: number) => void;
   onCloseSearch: () => void;
   onRequestPasteConfirm: (req: PasteConfirmation) => void;
@@ -31,15 +38,25 @@ interface SplitViewProps {
   onClosePane: (paneId: string) => void;
   onOpenSftp?: (hostId: string, sessionId: string, cwd?: string | null) => void;
   onToggleRecording?: (sessionId: string) => void;
+  onNotify?: (text: string, tone?: 'ok' | 'info' | 'warn' | 'danger') => void;
   onRegisterHandle?: (sessionId: string, handle: TerminalPaneHandle | null) => void;
   onFirstOutput?: (sessionId: string) => void;
+}
+
+function subtreeContainsPane(node: SplitNode, paneId: string): boolean {
+  if (node.kind === 'pane') return node.id === paneId;
+  return subtreeContainsPane(node.first, paneId) || subtreeContainsPane(node.second, paneId);
 }
 
 export const SplitView: React.FC<SplitViewProps> = ({
   node,
   activePaneId,
+  zoomedPaneId = null,
+  isSplitRoot,
   isTabActive,
   searchOpen,
+  envTag,
+  mcpClientName,
   sessions,
   connectionLogs,
   commandBlocks,
@@ -47,6 +64,7 @@ export const SplitView: React.FC<SplitViewProps> = ({
   theme,
   t,
   onFocusPane,
+  onToggleZoomPane,
   onResizeSplit,
   onCloseSearch,
   onRequestPasteConfirm,
@@ -55,10 +73,12 @@ export const SplitView: React.FC<SplitViewProps> = ({
   onClosePane,
   onOpenSftp,
   onToggleRecording,
+  onNotify,
   onRegisterHandle,
   onFirstOutput,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const splitActive = isSplitRoot ?? collectPanes(node).length > 1;
 
   if (node.kind === 'pane') {
     return (
@@ -70,11 +90,16 @@ export const SplitView: React.FC<SplitViewProps> = ({
         commandBlocks={commandBlocks[node.sessionId] ?? []}
         isTabActive={isTabActive}
         isPaneFocused={activePaneId === node.id}
+        isSplitPane={splitActive}
+        isZoomed={zoomedPaneId === node.id}
+        envTag={envTag}
+        mcpClientName={mcpClientName}
         searchOpen={searchOpen}
         settings={settings}
         theme={theme}
         t={t}
         onFocusPane={onFocusPane}
+        onToggleZoom={onToggleZoomPane ? () => onToggleZoomPane(node.id) : undefined}
         onCloseSearch={onCloseSearch}
         onRequestPasteConfirm={onRequestPasteConfirm}
         onReopenPane={onReopenPane}
@@ -82,6 +107,7 @@ export const SplitView: React.FC<SplitViewProps> = ({
         onClosePane={onClosePane}
         onOpenSftp={onOpenSftp}
         onToggleRecording={onToggleRecording}
+        onNotify={onNotify}
         onRegisterHandle={onRegisterHandle}
         onFirstOutput={onFirstOutput}
       />
@@ -89,6 +115,10 @@ export const SplitView: React.FC<SplitViewProps> = ({
   }
 
   const isHorizontal = node.direction === 'horizontal';
+  const zoomInFirst = zoomedPaneId ? subtreeContainsPane(node.first, zoomedPaneId) : false;
+  const zoomInSecond = zoomedPaneId ? subtreeContainsPane(node.second, zoomedPaneId) : false;
+  const hideFirst = Boolean(zoomedPaneId && !zoomInFirst && zoomInSecond);
+  const hideSecond = Boolean(zoomedPaneId && !zoomInSecond && zoomInFirst);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -119,12 +149,22 @@ export const SplitView: React.FC<SplitViewProps> = ({
       ref={containerRef}
       className={`split-container ${isHorizontal ? 'split-horizontal' : 'split-vertical'}`}
     >
-      <div className="split-child" style={{ flex: node.ratio }}>
+      <div
+        className="split-child"
+        style={{
+          flex: hideSecond ? 1 : node.ratio,
+          display: hideFirst ? 'none' : 'flex',
+        }}
+      >
         <SplitView
           node={node.first}
           activePaneId={activePaneId}
-          isTabActive={isTabActive}
+          zoomedPaneId={zoomedPaneId}
+          isSplitRoot={splitActive}
+          isTabActive={isTabActive && !hideFirst}
           searchOpen={searchOpen}
+          envTag={envTag}
+          mcpClientName={mcpClientName}
           sessions={sessions}
           connectionLogs={connectionLogs}
           commandBlocks={commandBlocks}
@@ -132,6 +172,7 @@ export const SplitView: React.FC<SplitViewProps> = ({
           theme={theme}
           t={t}
           onFocusPane={onFocusPane}
+          onToggleZoomPane={onToggleZoomPane}
           onResizeSplit={onResizeSplit}
           onCloseSearch={onCloseSearch}
           onRequestPasteConfirm={onRequestPasteConfirm}
@@ -140,21 +181,34 @@ export const SplitView: React.FC<SplitViewProps> = ({
           onClosePane={onClosePane}
           onOpenSftp={onOpenSftp}
           onToggleRecording={onToggleRecording}
+          onNotify={onNotify}
           onRegisterHandle={onRegisterHandle}
           onFirstOutput={onFirstOutput}
         />
       </div>
+      {!hideFirst && !hideSecond && (
+        <div
+          className={`split-divider ${isHorizontal ? 'divider-horizontal' : 'divider-vertical'}`}
+          onPointerDown={handlePointerDown}
+          onDoubleClick={() => onResizeSplit(node.id, 0.5)}
+        />
+      )}
       <div
-        className={`split-divider ${isHorizontal ? 'divider-horizontal' : 'divider-vertical'}`}
-        onPointerDown={handlePointerDown}
-        onDoubleClick={() => onResizeSplit(node.id, 0.5)}
-      />
-      <div className="split-child" style={{ flex: 1 - node.ratio }}>
+        className="split-child"
+        style={{
+          flex: hideFirst ? 1 : 1 - node.ratio,
+          display: hideSecond ? 'none' : 'flex',
+        }}
+      >
         <SplitView
           node={node.second}
           activePaneId={activePaneId}
-          isTabActive={isTabActive}
+          zoomedPaneId={zoomedPaneId}
+          isSplitRoot={splitActive}
+          isTabActive={isTabActive && !hideSecond}
           searchOpen={searchOpen}
+          envTag={envTag}
+          mcpClientName={mcpClientName}
           sessions={sessions}
           connectionLogs={connectionLogs}
           commandBlocks={commandBlocks}
@@ -162,6 +216,7 @@ export const SplitView: React.FC<SplitViewProps> = ({
           theme={theme}
           t={t}
           onFocusPane={onFocusPane}
+          onToggleZoomPane={onToggleZoomPane}
           onResizeSplit={onResizeSplit}
           onCloseSearch={onCloseSearch}
           onRequestPasteConfirm={onRequestPasteConfirm}
@@ -170,6 +225,7 @@ export const SplitView: React.FC<SplitViewProps> = ({
           onClosePane={onClosePane}
           onOpenSftp={onOpenSftp}
           onToggleRecording={onToggleRecording}
+          onNotify={onNotify}
           onRegisterHandle={onRegisterHandle}
           onFirstOutput={onFirstOutput}
         />

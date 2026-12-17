@@ -1,4 +1,14 @@
-import React from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Columns2,
+  Maximize2,
+  Minimize2,
+  PanelLeft,
+  Plus,
+  Rows2,
+  Search,
+  X,
+} from 'lucide-react';
 import type { SessionInfo, TabState } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import { collectPanes } from '../state/workspace';
@@ -8,13 +18,20 @@ interface TabBarProps {
   activeTabId: string;
   sessions: Record<string, SessionInfo>;
   sidebarCollapsed: boolean;
+  isActiveTabSplit: boolean;
+  isActivePaneZoomed: boolean;
   t: (key: I18nKey) => string;
   onSelectTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
+  onCloseOtherTabs: (tabId: string) => void;
+  onReorderTabs: (fromId: string, toId: string) => void;
+  onRenameTab: (tabId: string, nextTitle: string) => void;
   onNewTab: () => void;
-  onSplitRight: () => void;
-  onSplitDown: () => void;
+  onSplitRight: (tabId?: string) => void;
+  onSplitDown: (tabId?: string) => void;
   onToggleSidebar: () => void;
+  onToggleZoom: () => void;
+  onOpenSftpForTab?: (tabId: string) => void;
   onOpenPalette: () => void;
 }
 
@@ -23,43 +40,163 @@ export const TabBar: React.FC<TabBarProps> = ({
   activeTabId,
   sessions,
   sidebarCollapsed,
+  isActiveTabSplit,
+  isActivePaneZoomed,
   t,
   onSelectTab,
   onCloseTab,
+  onCloseOtherTabs,
+  onReorderTabs,
+  onRenameTab,
   onNewTab,
   onSplitRight,
   onSplitDown,
   onToggleSidebar,
+  onToggleZoom,
+  onOpenSftpForTab,
   onOpenPalette,
 }) => {
-  return (
-    <header className="tabbar">
-      <div className="tabbar-left">
-        <button
-          className="icon-btn"
-          title={t('palette.toggleSidebar')}
-          onClick={onToggleSidebar}
-        >
-          {sidebarCollapsed ? '◧' : '◨'}
-        </button>
+  const [dragTabId, setDragTabId] = useState<string | null>(null);
+  const [dragOverId, setDragOverId] = useState<string | null>(null);
+  const [editingTabId, setEditingTabId] = useState<string | null>(null);
+  const [editValue, setEditValue] = useState('');
+  const [ctxMenu, setCtxMenu] = useState<{ tabId: string; x: number; y: number } | null>(null);
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
+  const renameCancelledRef = useRef(false);
 
-        <div className="tabs-strip" role="tablist">
+  useEffect(() => {
+    if (!ctxMenu) return;
+    const close = () => setCtxMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setCtxMenu(null);
+    };
+    window.addEventListener('click', close);
+    window.addEventListener('blur', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('blur', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [ctxMenu]);
+
+  useEffect(() => {
+    if (editingTabId) {
+      renameCancelledRef.current = false;
+      requestAnimationFrame(() => {
+        renameInputRef.current?.focus();
+        renameInputRef.current?.select();
+      });
+    }
+  }, [editingTabId]);
+
+  const startRename = (tab: TabState) => {
+    renameCancelledRef.current = false;
+    setEditingTabId(tab.id);
+    setEditValue(tab.customTitle || tab.title);
+  };
+
+  const commitRename = (tabId: string) => {
+    if (renameCancelledRef.current) return;
+    renameCancelledRef.current = true;
+    onRenameTab(tabId, editValue.trim());
+    setEditingTabId(null);
+  };
+
+  const ctxTab = ctxMenu ? tabs.find((tb) => tb.id === ctxMenu.tabId) ?? null : null;
+  const ctxSession = ctxTab
+    ? (() => {
+        const panes = collectPanes(ctxTab.root);
+        const activePane = panes.find((p) => p.id === ctxTab.activePaneId) ?? panes[0];
+        return activePane ? sessions[activePane.sessionId] : undefined;
+      })()
+    : undefined;
+
+  return (
+    <header
+      className={`tabbar ${sidebarCollapsed ? 'with-tl-inset' : ''}`}
+      data-tauri-drag-region
+    >
+      <div className="tabbar-left" data-tauri-drag-region>
+        {sidebarCollapsed && (
+          <button
+            type="button"
+            className="icon-btn"
+            title={t('nav.expandSidebar')}
+            onClick={onToggleSidebar}
+          >
+            <PanelLeft size={15} strokeWidth={1.65} />
+          </button>
+        )}
+        <div className="tabs-strip" role="tablist" data-tauri-drag-region>
           {tabs.map((tab) => {
             const panes = collectPanes(tab.root);
             const activePane = panes.find((p) => p.id === tab.activePaneId) ?? panes[0];
             const info = activePane ? sessions[activePane.sessionId] : undefined;
             const status = info?.state ?? 'running';
             const isActive = tab.id === activeTabId;
+            const displayTitle = tab.customTitle || tab.title;
+            const envTag = tab.envTag;
+            const dotClass =
+              status === 'failed'
+                ? 'status-dot status-failed'
+                : status === 'starting'
+                  ? 'status-dot status-starting'
+                  : status === 'exited' || status === 'closed'
+                    ? 'status-dot status-exited'
+                    : envTag
+                      ? `env-dot env-dot-${envTag}`
+                      : 'status-dot status-running';
 
             return (
               <div
                 key={tab.id}
                 role="tab"
                 aria-selected={isActive}
-                className={`tab-item ${isActive ? 'active' : ''}`}
+                draggable={editingTabId !== tab.id}
+                className={`tab-item ${isActive ? 'active' : ''} ${dragOverId === tab.id ? 'drag-over' : ''}`}
+                onDragStart={() => setDragTabId(tab.id)}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  if (dragTabId && dragTabId !== tab.id) setDragOverId(tab.id);
+                }}
+                onDragLeave={() => {
+                  if (dragOverId === tab.id) setDragOverId(null);
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  if (dragTabId && dragTabId !== tab.id) {
+                    onReorderTabs(dragTabId, tab.id);
+                  }
+                  setDragTabId(null);
+                  setDragOverId(null);
+                }}
+                onDragEnd={() => {
+                  setDragTabId(null);
+                  setDragOverId(null);
+                }}
                 onClick={() => onSelectTab(tab.id)}
+                onMouseDown={(e) => {
+                  // Middle-click closes tab
+                  if (e.button === 1) {
+                    e.preventDefault();
+                    onCloseTab(tab.id);
+                  }
+                }}
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  startRename(tab);
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  setCtxMenu({
+                    tabId: tab.id,
+                    x: Math.max(8, Math.min(e.clientX, window.innerWidth - 205)),
+                    y: Math.max(8, Math.min(e.clientY + 4, window.innerHeight - 190)),
+                  });
+                }}
               >
-                <span className={`status-dot status-${status}`} />
+                <span className={dotClass} />
                 {tab.mcpClientName && (
                   <span
                     className="tab-mcp-badge"
@@ -68,11 +205,36 @@ export const TabBar: React.FC<TabBarProps> = ({
                     {t('tab.mcpBadge')}
                   </span>
                 )}
-                <span className="tab-title">{tab.title}</span>
+                {envTag === 'prod' && (
+                  <span className="tab-prod-badge">{t('tab.prodBadge')}</span>
+                )}
+                {editingTabId === tab.id ? (
+                  <input
+                    ref={renameInputRef}
+                    className="tab-rename-input"
+                    value={editValue}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={(e) => setEditValue(e.target.value)}
+                    onBlur={() => commitRename(tab.id)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        commitRename(tab.id);
+                      } else if (e.key === 'Escape') {
+                        e.preventDefault();
+                        renameCancelledRef.current = true;
+                        setEditingTabId(null);
+                      }
+                    }}
+                  />
+                ) : (
+                  <span className="tab-title">{displayTitle}</span>
+                )}
                 {panes.length > 1 && (
                   <span className="tab-pane-count">{panes.length}</span>
                 )}
                 <button
+                  type="button"
                   className="tab-close-btn"
                   title={t('tab.close')}
                   onClick={(e) => {
@@ -80,29 +242,137 @@ export const TabBar: React.FC<TabBarProps> = ({
                     onCloseTab(tab.id);
                   }}
                 >
-                  ✕
+                  <X size={11} strokeWidth={2} />
                 </button>
               </div>
             );
           })}
-          <button className="icon-btn tab-new-btn" title={t('tab.new')} onClick={onNewTab}>
-            +
+          <button
+            type="button"
+            className="icon-btn tab-new-btn"
+            title={t('tab.new')}
+            onClick={onNewTab}
+          >
+            <Plus size={14} strokeWidth={1.8} />
           </button>
         </div>
       </div>
 
       <div className="tabbar-actions">
-        <button className="icon-btn" title={t('tab.splitRight')} onClick={onSplitRight}>
-          ⫿
-        </button>
-        <button className="icon-btn" title={t('tab.splitDown')} onClick={onSplitDown}>
-          ⊟
-        </button>
-        <button className="palette-trigger" onClick={onOpenPalette}>
-          <span>{t('tab.commandPalette')}</span>
+          <button
+            type="button"
+            className="icon-btn"
+            title={t('tab.splitRight')}
+            onClick={() => onSplitRight()}
+          >
+            <Columns2 size={14} strokeWidth={1.65} />
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            title={t('tab.splitDown')}
+            onClick={() => onSplitDown()}
+          >
+            <Rows2 size={14} strokeWidth={1.65} />
+          </button>
+        {(isActiveTabSplit || isActivePaneZoomed) && (
+          <button
+            type="button"
+            className={`icon-btn ${isActivePaneZoomed ? 'is-active' : ''}`}
+            title={isActivePaneZoomed ? t('tab.unzoomPane') : t('tab.zoomPane')}
+            onClick={onToggleZoom}
+          >
+            {isActivePaneZoomed ? (
+              <Minimize2 size={14} strokeWidth={1.65} />
+            ) : (
+              <Maximize2 size={14} strokeWidth={1.65} />
+            )}
+          </button>
+        )}
+        <button type="button" className="palette-trigger" onClick={onOpenPalette}>
+          <Search size={12} strokeWidth={1.8} />
           <kbd>⌘K</kbd>
         </button>
       </div>
+
+      {ctxMenu && ctxTab && (
+        <div
+          className="ui-ctx-menu"
+          style={{ left: ctxMenu.x, top: ctxMenu.y }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            className="ui-ctx-item"
+            onClick={() => {
+              onSelectTab(ctxTab.id);
+              onSplitRight(ctxTab.id);
+              setCtxMenu(null);
+            }}
+          >
+            <span>{t('tab.splitRight')}</span>
+            <kbd>⌘D</kbd>
+          </button>
+          <button
+            type="button"
+            className="ui-ctx-item"
+            onClick={() => {
+              onSelectTab(ctxTab.id);
+              onSplitDown(ctxTab.id);
+              setCtxMenu(null);
+            }}
+          >
+            <span>{t('tab.splitDown')}</span>
+            <kbd>⌘⇧D</kbd>
+          </button>
+          <button
+            type="button"
+            className="ui-ctx-item"
+            onClick={() => {
+              startRename(ctxTab);
+              setCtxMenu(null);
+            }}
+          >
+            <span>{t('tab.rename')}</span>
+          </button>
+          {ctxSession?.kind === 'ssh' && ctxSession.hostId && onOpenSftpForTab && (
+            <button
+              type="button"
+              className="ui-ctx-item"
+              onClick={() => {
+                onOpenSftpForTab(ctxTab.id);
+                setCtxMenu(null);
+              }}
+            >
+              <span>{t('tab.openSftpHere')}</span>
+            </button>
+          )}
+          <div className="ui-ctx-sep" />
+          {tabs.length > 1 && (
+            <button
+              type="button"
+              className="ui-ctx-item"
+              onClick={() => {
+                onCloseOtherTabs(ctxTab.id);
+                setCtxMenu(null);
+              }}
+            >
+              <span>{t('tab.closeOthers')}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="ui-ctx-item is-danger"
+            onClick={() => {
+              onCloseTab(ctxTab.id);
+              setCtxMenu(null);
+            }}
+          >
+            <span>{t('tab.close')}</span>
+            <kbd>⌘W</kbd>
+          </button>
+        </div>
+      )}
     </header>
   );
 };

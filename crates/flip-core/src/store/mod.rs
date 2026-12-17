@@ -342,6 +342,8 @@ impl Store {
         let migrated = store.run_migrations()?;
         if migrated {
             store.seed_defaults()?;
+        } else {
+            store.sync_builtin_themes()?;
         }
         store.init_or_unlock_vault()?;
         set_mode_0600(&paths.db_path)?;
@@ -399,6 +401,21 @@ impl Store {
             params![settings_json],
         )
         .map_err(|e| FlipError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    fn sync_builtin_themes(&self) -> FlipResult<()> {
+        let conn = self.conn.lock().unwrap();
+        for theme in builtin_themes() {
+            let colors_json = serde_json::to_string(&theme.colors)
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            conn.execute(
+                "INSERT INTO themes (id, name, colors_json, is_builtin) VALUES (?1, ?2, ?3, 1)
+                 ON CONFLICT(id) DO UPDATE SET name = excluded.name, colors_json = excluded.colors_json WHERE is_builtin = 1",
+                params![theme.id, theme.name, colors_json],
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        }
         Ok(())
     }
 
@@ -804,8 +821,7 @@ impl Store {
                 "theme id and name cannot be empty".into(),
             ));
         }
-        let builtins = ["flip-dark", "flip-light", "solarized-dark", "tokyo-night"];
-        if builtins.contains(&id) {
+        if crate::store::settings::BUILTIN_THEME_IDS.contains(&id) {
             return Err(FlipError::Constraint(format!(
                 "cannot overwrite builtin theme '{id}'"
             )));
@@ -907,7 +923,7 @@ mod tests {
         assert!(store.vault_status().unlocked);
         assert_eq!(store.vault_status().mode, UnlockMode::Keychain);
         assert!(store.table_count().unwrap() >= 25);
-        assert_eq!(store.list_themes().unwrap().len(), 4);
+        assert_eq!(store.list_themes().unwrap().len(), 7);
 
         let sentinel = "SUPER_SECRET_TOKEN_XYZ_98765";
         store.set_secret("OPENAI_API_KEY", sentinel.as_bytes()).unwrap();

@@ -14,7 +14,12 @@ export interface TerminalSettings {
   pasteConfirmBytes: number;
   shellIntegrationEnabled: boolean;
   skipRuntimeShells: boolean;
+  paddingPx?: number;
 }
+
+export type UiStyle = 'obsidian' | 'quartz' | 'braun' | 'zen';
+export type UiDensity = 'compact' | 'comfortable' | 'spacious';
+export type TabChromeStyle = 'auto' | 'pill' | 'underline' | 'machined';
 
 export interface SftpSettings {
   defaultLocalDir: string | null;
@@ -27,6 +32,13 @@ export interface AppearanceSettings {
   themeId: string;
   language: 'zh-CN' | 'en';
   sidebarCollapsed: boolean;
+  uiStyle?: UiStyle;
+  uiDensity?: UiDensity;
+  uiFontFamily?: string;
+  uiFontSize?: number;
+  tabStyle?: TabChromeStyle;
+  showStatusBar?: boolean;
+  reduceMotion?: boolean;
 }
 
 export interface SshGlobalSettings {
@@ -793,12 +805,16 @@ export interface SplitBranchNode {
 
 export type SplitNode = PaneNode | SplitBranchNode;
 
+export type EnvTag = 'prod' | 'staging' | 'dev' | 'local';
+
 export interface TabState {
   id: string;
   title: string;
+  customTitle?: string | null;
   root: SplitNode;
   activePaneId: string;
   mcpClientName?: string | null;
+  envTag?: EnvTag | null;
 }
 
 export type NavSection =

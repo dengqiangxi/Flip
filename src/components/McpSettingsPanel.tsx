@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import { X } from 'lucide-react';
 import {
   ALL_MCP_SCOPES,
   type AppSettings,
@@ -12,6 +13,7 @@ import {
   type McpSettings,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import { Switch } from './ui/Controls';
 import {
   clipboardWriteText,
   deleteNamedSecret,
@@ -232,32 +234,29 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
           {t('mcp.serverDesc')}
         </p>
 
-        <label className="form-check">
-          <input
-            type="checkbox"
-            checked={mcp.serverEnabled}
-            onChange={(e) => void updateMcp({ serverEnabled: e.target.checked })}
-          />
+        <div className="info-kv">
           <span>{t('mcp.enableServer')}</span>
-        </label>
-
-        <label className="form-check">
-          <input
-            type="checkbox"
-            checked={mcp.autoLaunch}
-            onChange={(e) => void updateMcp({ autoLaunch: e.target.checked })}
+          <Switch
+            checked={mcp.serverEnabled}
+            onChange={(serverEnabled) => void updateMcp({ serverEnabled })}
           />
+        </div>
+
+        <div className="info-kv">
           <span>{t('mcp.autoLaunch')}</span>
-        </label>
-
-        <label className="form-check">
-          <input
-            type="checkbox"
-            checked={mcp.exposeConfigTools}
-            onChange={(e) => void updateMcp({ exposeConfigTools: e.target.checked })}
+          <Switch
+            checked={mcp.autoLaunch}
+            onChange={(autoLaunch) => void updateMcp({ autoLaunch })}
           />
+        </div>
+
+        <div className="info-kv">
           <span>{t('mcp.exposeConfig')}</span>
-        </label>
+          <Switch
+            checked={mcp.exposeConfigTools}
+            onChange={(exposeConfigTools) => void updateMcp({ exposeConfigTools })}
+          />
+        </div>
 
         <div className="mcp-num-grid">
           <label className="form-row">
@@ -734,7 +733,7 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
                       .catch((e) => setErr((e as FlipErrorPayload)?.detail || String(e)));
                   }}
                 >
-                  ✕
+                  <X size={12} />
                 </button>
               </span>
             ))}

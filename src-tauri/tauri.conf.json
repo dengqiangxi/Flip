@@ -16,10 +16,13 @@
         "title": "flip",
         "width": 1240,
         "height": 800,
-        "minWidth": 720,
-        "minHeight": 460,
+        "minWidth": 760,
+        "minHeight": 480,
         "visible": true,
-        "resizable": true
+        "resizable": true,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "acceptFirstMouse": true
       }
     ],
     "security": {

@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { X } from 'lucide-react';
 import type {
   FlipErrorPayload,
   KnownHostRecord,
@@ -174,7 +175,7 @@ export const KnownHostsView: React.FC<KnownHostsViewProps> = ({
             <div className="modal-header">
               <h3>{t('knownHosts.importTitle')}</h3>
               <button className="icon-btn" onClick={() => setImportOpen(false)}>
-                ✕
+                <X size={14} />
               </button>
             </div>
             <div className="modal-body form-grid">

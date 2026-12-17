@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { X } from 'lucide-react';
 import type { SnippetExpandPreview, SnippetRecord } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import { deleteSnippet, expandSnippetPreview, saveSnippet } from '../lib/ipc';
@@ -215,7 +216,7 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({
                 {t('snippets.previewTitle')} — {previewTarget.snippet.label}
               </h3>
               <button className="icon-btn" onClick={() => setPreviewTarget(null)}>
-                ✕
+                <X size={14} />
               </button>
             </div>
             <div className="modal-body form-grid">

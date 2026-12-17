@@ -1,4 +1,17 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Cpu,
+  Film,
+  FolderOpen,
+  HardDrive,
+  Keyboard,
+  Palette,
+  Search,
+  Server,
+  Shield,
+  Terminal,
+  X,
+} from 'lucide-react';
 import type {
   AppSettings,
   BundleValidationReport,
@@ -7,10 +20,15 @@ import type {
   ImportPreviewReport,
   ImportStrategy,
   PuttyImportPreview,
+  TabChromeStyle,
   ThemeDefinition,
+  UiDensity,
+  UiStyle,
   VaultStatus,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import { DEFAULT_APPEARANCE, isLightTheme, UI_STYLE_PRESETS } from '../lib/theme';
+import { Segmented, Switch } from './ui/Controls';
 import {
   applyPuttyImport,
   clipboardWriteText,
@@ -82,6 +100,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onDataImported,
 }) => {
   const [tab, setTab] = useState<SettingsTab>(initialTab);
+  const [settingsSearch, setSettingsSearch] = useState('');
+  const [syncStyleTheme, setSyncStyleTheme] = useState(true);
   const [draft, setDraft] = useState<AppSettings>(settings);
   const [passphrase, setPassphrase] = useState('');
   const [vaultMessage, setVaultMessage] = useState<string | null>(null);
@@ -128,11 +148,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   useEffect(() => {
     if (open) {
       setTab(initialTab);
-      setDraft({
-        ...settings,
-        shortcuts: { ...DEFAULT_SHORTCUTS, ...(settings.shortcuts ?? {}) },
-        mcp: { ...DEFAULT_MCP_SETTINGS, ...(settings.mcp ?? {}) },
-      });
+      setSettingsSearch('');
       setPassphrase('');
       setVaultMessage(null);
       setVaultError(null);
@@ -148,7 +164,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setImportPreview(null);
       setPuttyPreview(null);
     }
-  }, [open, initialTab, settings]);
+  }, [open, initialTab]);
+
+  useEffect(() => {
+    if (open) {
+      setDraft({
+        ...settings,
+        appearance: { ...DEFAULT_APPEARANCE, ...(settings.appearance ?? {}) },
+        shortcuts: { ...DEFAULT_SHORTCUTS, ...(settings.shortcuts ?? {}) },
+        mcp: { ...DEFAULT_MCP_SETTINGS, ...(settings.mcp ?? {}) },
+      });
+    }
+  }, [open, settings]);
 
   useEffect(() => {
     if (!open) return;
@@ -227,74 +254,124 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
+  const navTabs: Array<{
+    id: SettingsTab;
+    labelKey: I18nKey;
+    icon: React.ReactNode;
+    keywords: string;
+  }> = [
+    {
+      id: 'appearance',
+      labelKey: 'settings.tab.appearance',
+      icon: <Palette size={14} strokeWidth={1.7} />,
+      keywords: 'appearance theme style obsidian quartz braun zen font size density language',
+    },
+    {
+      id: 'terminal',
+      labelKey: 'settings.tab.terminal',
+      icon: <Terminal size={14} strokeWidth={1.7} />,
+      keywords: 'terminal shell font cursor webgl dom padding scrollback osc52',
+    },
+    {
+      id: 'ssh',
+      labelKey: 'settings.tab.ssh',
+      icon: <Server size={14} strokeWidth={1.7} />,
+      keywords: 'ssh host key keepalive reconnect known_hosts',
+    },
+    {
+      id: 'sftp',
+      labelKey: 'settings.tab.sftp',
+      icon: <FolderOpen size={14} strokeWidth={1.7} />,
+      keywords: 'sftp transfer cwd editor download upload',
+    },
+    {
+      id: 'logs',
+      labelKey: 'settings.tab.logs',
+      icon: <Film size={14} strokeWidth={1.7} />,
+      keywords: 'recording logs flipcast asciicast retention encrypt',
+    },
+    {
+      id: 'shortcuts',
+      labelKey: 'settings.tab.shortcuts',
+      icon: <Keyboard size={14} strokeWidth={1.7} />,
+      keywords: 'shortcuts keybindings hotkey cmd',
+    },
+    {
+      id: 'data',
+      labelKey: 'settings.tab.data',
+      icon: <HardDrive size={14} strokeWidth={1.7} />,
+      keywords: 'export import backup flip bundle putty',
+    },
+    {
+      id: 'mcp',
+      labelKey: 'settings.tab.mcp',
+      icon: <Cpu size={14} strokeWidth={1.7} />,
+      keywords: 'mcp ai claude cursor codex vscode server client audit scope token',
+    },
+    {
+      id: 'security',
+      labelKey: 'settings.tab.security',
+      icon: <Shield size={14} strokeWidth={1.7} />,
+      keywords: 'vault keychain kek passphrase security data dir',
+    },
+  ];
+
+  const qSettings = settingsSearch.trim().toLowerCase();
+  const visibleNavTabs = qSettings
+    ? navTabs.filter(
+        (n) =>
+          t(n.labelKey).toLowerCase().includes(qSettings) ||
+          n.keywords.toLowerCase().includes(qSettings),
+      )
+    : navTabs;
+
   return (
     <div className="modal-backdrop" onMouseDown={onClose}>
-      <div className="modal-card modal-lg" onMouseDown={(e) => e.stopPropagation()}>
+      <div className="modal-card modal-settings-2col" onMouseDown={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <h3>{t('settings.title')}</h3>
-          <button className="icon-btn" onClick={onClose}>
-            ✕
+          <button type="button" className="icon-btn" onClick={onClose}>
+            <X size={15} />
           </button>
         </div>
 
-        <div className="settings-tabs">
-          <button
-            className={`settings-tab ${tab === 'terminal' ? 'active' : ''}`}
-            onClick={() => setTab('terminal')}
-          >
-            {t('settings.tab.terminal')}
-          </button>
-          <button
-            className={`settings-tab ${tab === 'ssh' ? 'active' : ''}`}
-            onClick={() => setTab('ssh')}
-          >
-            {t('settings.tab.ssh')}
-          </button>
-          <button
-            className={`settings-tab ${tab === 'sftp' ? 'active' : ''}`}
-            onClick={() => setTab('sftp')}
-          >
-            {t('settings.tab.sftp')}
-          </button>
-          <button
-            className={`settings-tab ${tab === 'logs' ? 'active' : ''}`}
-            onClick={() => setTab('logs')}
-          >
-            {t('settings.tab.logs')}
-          </button>
-          <button
-            className={`settings-tab ${tab === 'shortcuts' ? 'active' : ''}`}
-            onClick={() => setTab('shortcuts')}
-          >
-            {t('settings.tab.shortcuts')}
-          </button>
-          <button
-            className={`settings-tab ${tab === 'appearance' ? 'active' : ''}`}
-            onClick={() => setTab('appearance')}
-          >
-            {t('settings.tab.appearance')}
-          </button>
-          <button
-            className={`settings-tab ${tab === 'data' ? 'active' : ''}`}
-            onClick={() => setTab('data')}
-          >
-            {t('settings.tab.data')}
-          </button>
-          <button
-            className={`settings-tab ${tab === 'mcp' ? 'active' : ''}`}
-            onClick={() => setTab('mcp')}
-          >
-            {t('settings.tab.mcp')}
-          </button>
-          <button
-            className={`settings-tab ${tab === 'security' ? 'active' : ''}`}
-            onClick={() => setTab('security')}
-          >
-            {t('settings.tab.security')}
-          </button>
-        </div>
+        <div className="settings-2col-shell">
+          <aside className="settings-2col-nav">
+            <div className="settings-search-box">
+              <Search size={13} strokeWidth={1.7} />
+              <input
+                value={settingsSearch}
+                placeholder={draft.appearance.language === 'zh-CN' ? '筛选设置项…' : 'Filter settings…'}
+                onChange={(e) => {
+                  setSettingsSearch(e.target.value);
+                  const sq = e.target.value.trim().toLowerCase();
+                  if (sq) {
+                    const first = navTabs.find(
+                      (n) =>
+                        t(n.labelKey).toLowerCase().includes(sq) ||
+                        n.keywords.toLowerCase().includes(sq),
+                    );
+                    if (first) setTab(first.id);
+                  }
+                }}
+              />
+            </div>
+            <div className="settings-2col-list">
+              {visibleNavTabs.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={`nav-item ${tab === item.id ? 'active' : ''}`}
+                  onClick={() => setTab(item.id)}
+                >
+                  <span className="nav-icon">{item.icon}</span>
+                  <span className="nav-label">{t(item.labelKey)}</span>
+                </button>
+              ))}
+            </div>
+          </aside>
 
-        <div className="modal-body settings-body">
+          <div className="modal-body settings-body settings-2col-content">
           {tab === 'terminal' && (
             <div className="form-grid">
               <label className="form-row">
@@ -322,7 +399,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </select>
               </label>
 
-              <label className="form-row">
+              <div className="form-row">
                 <span>{t('settings.fontFamily')}</span>
                 <input
                   type="text"
@@ -335,7 +412,30 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   }
                   onBlur={() => void commit(draft)}
                 />
-              </label>
+                <div className="tag-filter-row">
+                  {[
+                    { label: 'SF Mono', val: 'SF Mono, Menlo, Monaco, monospace' },
+                    { label: 'JetBrains Mono', val: '"JetBrains Mono", SF Mono, monospace' },
+                    { label: 'Fira Code', val: '"Fira Code", SF Mono, monospace' },
+                    { label: 'Maple Mono', val: '"Maple Mono", SF Mono, monospace' },
+                    { label: 'Menlo', val: 'Menlo, Monaco, monospace' },
+                  ].map((fp) => (
+                    <button
+                      key={fp.label}
+                      type="button"
+                      className={`tag-chip ${draft.terminal.fontFamily.startsWith(fp.val.slice(0, 8)) ? 'active' : ''}`}
+                      onClick={() =>
+                        void commit({
+                          ...draft,
+                          terminal: { ...draft.terminal, fontFamily: fp.val },
+                        })
+                      }
+                    >
+                      {fp.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
 
               <div className="form-split-2">
                 <label className="form-row">
@@ -378,66 +478,110 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </label>
               </div>
 
-              <label className="form-row">
-                <span>{t('settings.scrollback')}</span>
-                <input
-                  type="number"
-                  step={1000}
-                  min={500}
-                  max={100000}
-                  value={draft.terminal.scrollback}
-                  onChange={(e) =>
-                    void commit({
-                      ...draft,
-                      terminal: {
-                        ...draft.terminal,
-                        scrollback: Number(e.target.value) || 10000,
-                      },
-                    })
-                  }
-                />
-                <small className="muted-text">{t('settings.scrollbackHint')}</small>
-              </label>
-
               <div className="form-split-2">
                 <label className="form-row">
-                  <span>{t('settings.cursorStyle')}</span>
-                  <select
-                    value={draft.terminal.cursorStyle}
+                  <span>{t('settings.scrollback')}</span>
+                  <input
+                    type="number"
+                    step={1000}
+                    min={500}
+                    max={100000}
+                    value={draft.terminal.scrollback}
                     onChange={(e) =>
                       void commit({
                         ...draft,
                         terminal: {
                           ...draft.terminal,
-                          cursorStyle: e.target.value as 'bar' | 'block' | 'underline',
+                          scrollback: Number(e.target.value) || 10000,
                         },
                       })
                     }
-                  >
-                    <option value="bar">Bar</option>
-                    <option value="block">Block</option>
-                    <option value="underline">Underline</option>
-                  </select>
+                  />
+                  <small className="muted-text">{t('settings.scrollbackHint')}</small>
                 </label>
 
-                <label className="form-row">
-                  <span>{t('settings.renderer')}</span>
-                  <select
-                    value={draft.terminal.renderer}
-                    onChange={(e) =>
+                <div className="form-row">
+                  <span>{t('settings.termPadding')}</span>
+                  <input
+                    type="number"
+                    min={4}
+                    max={28}
+                    value={draft.terminal.paddingPx ?? 12}
+                    onChange={(e) => {
+                      const raw = Number(e.target.value);
+                      if (Number.isNaN(raw)) return;
+                      const nextDraft = {
+                        ...draft,
+                        terminal: { ...draft.terminal, paddingPx: raw },
+                      };
+                      setDraft(nextDraft);
+                      if (raw >= 4 && raw <= 28) {
+                        void commit(nextDraft);
+                      }
+                    }}
+                    onBlur={() => {
+                      const clamped = Math.min(28, Math.max(4, draft.terminal.paddingPx ?? 12));
                       void commit({
                         ...draft,
-                        terminal: {
-                          ...draft.terminal,
-                          renderer: e.target.value as 'webgl' | 'dom',
-                        },
+                        terminal: { ...draft.terminal, paddingPx: clamped },
+                      });
+                    }}
+                  />
+                  <div className="tag-filter-row">
+                    {[6, 12, 16, 20].map((px) => (
+                      <button
+                        key={px}
+                        type="button"
+                        className={`tag-chip ${(draft.terminal.paddingPx ?? 12) === px ? 'active' : ''}`}
+                        onClick={() =>
+                          void commit({
+                            ...draft,
+                            terminal: { ...draft.terminal, paddingPx: px },
+                          })
+                        }
+                      >
+                        {px}px
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              <div className="info-card form-grid">
+                <div className="info-kv">
+                  <span>{t('settings.cursorStyle')}</span>
+                  <Segmented<'bar' | 'block' | 'underline'>
+                    value={draft.terminal.cursorStyle}
+                    options={[
+                      { value: 'bar', label: 'Bar' },
+                      { value: 'block', label: 'Block' },
+                      { value: 'underline', label: 'Underline' },
+                    ]}
+                    onChange={(cursorStyle) =>
+                      void commit({
+                        ...draft,
+                        terminal: { ...draft.terminal, cursorStyle },
                       })
                     }
-                  >
-                    <option value="webgl">{t('settings.rendererWebgl')}</option>
-                    <option value="dom">{t('settings.rendererDom')}</option>
-                  </select>
-                </label>
+                  />
+                </div>
+
+                <div className="info-kv">
+                  <span>{t('settings.renderer')}</span>
+                  <Segmented<'webgl' | 'dom'>
+                    value={draft.terminal.renderer}
+                    options={[
+                      { value: 'webgl', label: t('settings.rendererWebgl') },
+                      { value: 'dom', label: t('settings.rendererDom') },
+                    ]}
+                    onChange={(renderer) =>
+                      void commit({
+                        ...draft,
+                        terminal: { ...draft.terminal, renderer },
+                      })
+                    }
+                  />
+                </div>
               </div>
 
               <label className="form-row">
@@ -460,82 +604,58 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 />
               </label>
 
-              <div className="checkbox-group">
-                <label className="checkbox-row">
-                  <input
-                    type="checkbox"
-                    checked={draft.terminal.cursorBlink}
-                    onChange={(e) =>
-                      void commit({
-                        ...draft,
-                        terminal: { ...draft.terminal, cursorBlink: e.target.checked },
-                      })
-                    }
-                  />
+              <div className="info-card form-grid">
+                <div className="info-kv">
                   <span>{t('settings.cursorBlink')}</span>
-                </label>
-
-                <label className="checkbox-row">
-                  <input
-                    type="checkbox"
-                    checked={draft.terminal.macOptionIsMeta}
-                    onChange={(e) =>
-                      void commit({
-                        ...draft,
-                        terminal: { ...draft.terminal, macOptionIsMeta: e.target.checked },
-                      })
+                  <Switch
+                    checked={draft.terminal.cursorBlink}
+                    onChange={(cursorBlink) =>
+                      void commit({ ...draft, terminal: { ...draft.terminal, cursorBlink } })
                     }
                   />
+                </div>
+                <div className="info-kv">
                   <span>{t('settings.macOptionIsMeta')}</span>
-                </label>
-
-                <label className="checkbox-row">
-                  <input
-                    type="checkbox"
-                    checked={draft.terminal.rightClickPaste}
-                    onChange={(e) =>
-                      void commit({
-                        ...draft,
-                        terminal: { ...draft.terminal, rightClickPaste: e.target.checked },
-                      })
+                  <Switch
+                    checked={draft.terminal.macOptionIsMeta}
+                    onChange={(macOptionIsMeta) =>
+                      void commit({ ...draft, terminal: { ...draft.terminal, macOptionIsMeta } })
                     }
                   />
+                </div>
+                <div className="info-kv">
                   <span>{t('settings.rightClickPaste')}</span>
-                </label>
-
-                <label className="checkbox-row">
-                  <input
-                    type="checkbox"
-                    checked={draft.terminal.shellIntegrationEnabled}
-                    onChange={(e) =>
-                      void commit({
-                        ...draft,
-                        terminal: {
-                          ...draft.terminal,
-                          shellIntegrationEnabled: e.target.checked,
-                        },
-                      })
+                  <Switch
+                    checked={draft.terminal.rightClickPaste}
+                    onChange={(rightClickPaste) =>
+                      void commit({ ...draft, terminal: { ...draft.terminal, rightClickPaste } })
                     }
                   />
+                </div>
+                <div className="info-kv">
                   <span>{t('settings.shellIntegration')}</span>
-                </label>
-
-                <label className="checkbox-row">
-                  <input
-                    type="checkbox"
-                    checked={draft.terminal.skipRuntimeShells}
-                    onChange={(e) =>
+                  <Switch
+                    checked={draft.terminal.shellIntegrationEnabled}
+                    onChange={(shellIntegrationEnabled) =>
                       void commit({
                         ...draft,
-                        terminal: {
-                          ...draft.terminal,
-                          skipRuntimeShells: e.target.checked,
-                        },
+                        terminal: { ...draft.terminal, shellIntegrationEnabled },
                       })
                     }
                   />
+                </div>
+                <div className="info-kv">
                   <span>{t('settings.skipRuntimeShells')}</span>
-                </label>
+                  <Switch
+                    checked={draft.terminal.skipRuntimeShells}
+                    onChange={(skipRuntimeShells) =>
+                      void commit({
+                        ...draft,
+                        terminal: { ...draft.terminal, skipRuntimeShells },
+                      })
+                    }
+                  />
+                </div>
               </div>
             </div>
           )}
@@ -590,75 +710,71 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 />
               </label>
 
-              <div className="checkbox-group">
-                <label className="checkbox-row">
-                  <input
-                    type="checkbox"
+              <div className="info-card">
+                <div className="info-kv">
+                  <span>{t('settings.sftpFollowCwd')}</span>
+                  <Switch
                     checked={draft.sftp.followCwd}
-                    onChange={(e) =>
+                    onChange={(followCwd) =>
                       void commit({
                         ...draft,
-                        sftp: { ...draft.sftp, followCwd: e.target.checked },
+                        sftp: { ...draft.sftp, followCwd },
                       })
                     }
                   />
-                  <span>{t('settings.sftpFollowCwd')}</span>
-                </label>
+                </div>
               </div>
             </div>
           )}
 
           {tab === 'logs' && (
             <div className="form-grid">
-              <div className="checkbox-group">
-                <label className="checkbox-row">
-                  <input
-                    type="checkbox"
+              <div className="info-card">
+                <div className="info-kv">
+                  <span>{t('settings.recEnabled')}</span>
+                  <Switch
                     checked={draft.recording.enabled}
-                    onChange={(e) =>
+                    onChange={(enabled) =>
                       void commit({
                         ...draft,
                         recording: {
                           ...draft.recording,
-                          enabled: e.target.checked,
+                          enabled,
                           confirmedFirstEnable:
-                            draft.recording.confirmedFirstEnable || e.target.checked,
+                            draft.recording.confirmedFirstEnable || enabled,
                         },
                       })
                     }
                   />
-                  <span>{t('settings.recEnabled')}</span>
-                </label>
+                </div>
 
-                <label className="checkbox-row">
-                  <input
-                    type="checkbox"
-                    checked={draft.recording.encrypt}
-                    onChange={(e) =>
-                      void commit({
-                        ...draft,
-                        recording: { ...draft.recording, encrypt: e.target.checked },
-                      })
-                    }
-                  />
+                <div className="info-kv">
                   <span>{t('settings.recEncrypt')}</span>
-                </label>
-
-                <label className="checkbox-row">
-                  <input
-                    type="checkbox"
-                    checked={draft.recording.recordInput}
-                    onChange={(e) =>
+                  <Switch
+                    checked={draft.recording.encrypt}
+                    onChange={(encrypt) =>
                       void commit({
                         ...draft,
-                        recording: { ...draft.recording, recordInput: e.target.checked },
+                        recording: { ...draft.recording, encrypt },
                       })
                     }
                   />
+                </div>
+
+                <div className="info-kv">
                   <span className={draft.recording.recordInput ? 'text-danger' : ''}>
                     {t('settings.recInput')}
                   </span>
-                </label>
+                  <Switch
+                    checked={draft.recording.recordInput}
+                    onChange={(recordInput) =>
+                      void commit({
+                        ...draft,
+                        recording: { ...draft.recording, recordInput },
+                      })
+                    }
+                  />
+                </div>
               </div>
 
               <div className="form-split-2">
@@ -742,46 +858,43 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   />
                 </label>
               </div>
-              <div className="checkbox-group">
-                <label className="checkbox-row">
-                  <input
-                    type="checkbox"
-                    checked={draft.ssh.strictHostKeyChecking}
-                    onChange={(e) =>
-                      void commit({
-                        ...draft,
-                        ssh: { ...draft.ssh, strictHostKeyChecking: e.target.checked },
-                      })
-                    }
-                  />
+              <div className="info-card">
+                <div className="info-kv">
                   <span>{t('settings.sshStrictKh')}</span>
-                </label>
-                <label className="checkbox-row">
-                  <input
-                    type="checkbox"
-                    checked={draft.ssh.syncSystemKnownHosts}
-                    onChange={(e) =>
+                  <Switch
+                    checked={draft.ssh.strictHostKeyChecking}
+                    onChange={(strictHostKeyChecking) =>
                       void commit({
                         ...draft,
-                        ssh: { ...draft.ssh, syncSystemKnownHosts: e.target.checked },
+                        ssh: { ...draft.ssh, strictHostKeyChecking },
                       })
                     }
                   />
+                </div>
+                <div className="info-kv">
                   <span>{t('settings.sshSyncKh')}</span>
-                </label>
-                <label className="checkbox-row">
-                  <input
-                    type="checkbox"
-                    checked={draft.ssh.autoReconnect}
-                    onChange={(e) =>
+                  <Switch
+                    checked={draft.ssh.syncSystemKnownHosts}
+                    onChange={(syncSystemKnownHosts) =>
                       void commit({
                         ...draft,
-                        ssh: { ...draft.ssh, autoReconnect: e.target.checked },
+                        ssh: { ...draft.ssh, syncSystemKnownHosts },
                       })
                     }
                   />
+                </div>
+                <div className="info-kv">
                   <span>{t('settings.sshAutoReconnect')}</span>
-                </label>
+                  <Switch
+                    checked={draft.ssh.autoReconnect}
+                    onChange={(autoReconnect) =>
+                      void commit({
+                        ...draft,
+                        ssh: { ...draft.ssh, autoReconnect },
+                      })
+                    }
+                  />
+                </div>
               </div>
             </div>
           )}
@@ -900,6 +1013,195 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
           {tab === 'appearance' && (
             <div className="form-grid">
+              <div className="form-row">
+                <div className="info-kv">
+                  <span>{t('appearance.uiStyle')}</span>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 11.5 }}>
+                    <span className="muted-text">
+                      {draft.appearance.language === 'zh-CN' ? '联动推荐配色' : 'Sync palette'}
+                    </span>
+                    <Switch checked={syncStyleTheme} onChange={setSyncStyleTheme} />
+                  </span>
+                </div>
+                <div className="style-preset-grid">
+                  {UI_STYLE_PRESETS.map((preset) => {
+                    const active = (draft.appearance.uiStyle ?? 'obsidian') === preset.id;
+                    const isZh = draft.appearance.language === 'zh-CN';
+                    const curTheme = themes.find((x) => x.id === draft.appearance.themeId);
+                    const lightMode = curTheme ? isLightTheme(curTheme) : false;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        className={`style-preset-card ${active ? 'active' : ''}`}
+                        onClick={() => {
+                          const recTheme = lightMode
+                            ? preset.recommendedLightTheme
+                            : preset.recommendedDarkTheme;
+                          void commit({
+                            ...draft,
+                            appearance: {
+                              ...draft.appearance,
+                              uiStyle: preset.id as UiStyle,
+                              themeId:
+                                syncStyleTheme && themes.some((x) => x.id === recTheme)
+                                  ? recTheme
+                                  : draft.appearance.themeId,
+                            },
+                          });
+                        }}
+                      >
+                        <div className="style-preset-head">
+                          <span
+                            className="style-swatch-dot"
+                            style={{ background: preset.swatch }}
+                          />
+                          <span>{isZh ? preset.nameZh : preset.nameEn}</span>
+                        </div>
+                        <div className="style-preset-desc">
+                          {isZh ? preset.taglineZh : preset.taglineEn}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="info-card form-grid">
+                <div className="info-kv">
+                  <span>{t('appearance.uiDensity')}</span>
+                  <Segmented<UiDensity>
+                    value={(draft.appearance.uiDensity as UiDensity) ?? 'comfortable'}
+                    options={[
+                      { value: 'compact', label: t('appearance.densityCompact') },
+                      { value: 'comfortable', label: t('appearance.densityComfortable') },
+                      { value: 'spacious', label: t('appearance.densitySpacious') },
+                    ]}
+                    onChange={(uiDensity) =>
+                      void commit({
+                        ...draft,
+                        appearance: { ...draft.appearance, uiDensity },
+                      })
+                    }
+                  />
+                </div>
+                <div className="info-kv">
+                  <span>{t('appearance.tabStyle')}</span>
+                  <Segmented<TabChromeStyle>
+                    value={(draft.appearance.tabStyle as TabChromeStyle) ?? 'auto'}
+                    options={[
+                      { value: 'auto', label: t('appearance.tabAuto') },
+                      { value: 'pill', label: t('appearance.tabPill') },
+                      { value: 'underline', label: t('appearance.tabUnderline') },
+                      { value: 'machined', label: t('appearance.tabMachined') },
+                    ]}
+                    onChange={(tabStyle) =>
+                      void commit({
+                        ...draft,
+                        appearance: { ...draft.appearance, tabStyle },
+                      })
+                    }
+                  />
+                </div>
+                <div className="form-split-2">
+                  <div className="form-row">
+                    <span>{t('appearance.uiFont')}</span>
+                    <input
+                      type="text"
+                      value={draft.appearance.uiFontFamily ?? 'system'}
+                      placeholder="system | mono | Inter"
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          appearance: { ...draft.appearance, uiFontFamily: e.target.value },
+                        })
+                      }
+                      onBlur={() => void commit(draft)}
+                    />
+                    <div className="tag-filter-row">
+                      {[
+                        { label: t('appearance.uiFontSystem'), val: 'system' },
+                        { label: t('appearance.uiFontMono'), val: 'mono' },
+                        { label: 'Inter', val: 'Inter' },
+                      ].map((uf) => (
+                        <button
+                          key={uf.val}
+                          type="button"
+                          className={`tag-chip ${(draft.appearance.uiFontFamily ?? 'system') === uf.val ? 'active' : ''}`}
+                          onClick={() =>
+                            void commit({
+                              ...draft,
+                              appearance: { ...draft.appearance, uiFontFamily: uf.val },
+                            })
+                          }
+                        >
+                          {uf.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="form-row">
+                    <span>{t('appearance.uiFontSize')}</span>
+                    <Segmented<'12' | '13' | '14' | '15' | '16'>
+                      value={
+                        String(
+                          Math.min(16, Math.max(12, draft.appearance.uiFontSize ?? 13)),
+                        ) as '12' | '13' | '14' | '15' | '16'
+                      }
+                      options={[
+                        { value: '12', label: '12px' },
+                        { value: '13', label: '13px' },
+                        { value: '14', label: '14px' },
+                        { value: '15', label: '15px' },
+                        { value: '16', label: '16px' },
+                      ]}
+                      onChange={(sz) =>
+                        void commit({
+                          ...draft,
+                          appearance: { ...draft.appearance, uiFontSize: Number(sz) },
+                        })
+                      }
+                    />
+                  </div>
+                </div>
+                <div className="info-kv">
+                  <span>{t('appearance.sidebarDefault')}</span>
+                  <Switch
+                    checked={draft.appearance.sidebarCollapsed}
+                    onChange={(sidebarCollapsed) =>
+                      void commit({
+                        ...draft,
+                        appearance: { ...draft.appearance, sidebarCollapsed },
+                      })
+                    }
+                  />
+                </div>
+                <div className="info-kv">
+                  <span>{t('appearance.showStatusBar')}</span>
+                  <Switch
+                    checked={draft.appearance.showStatusBar !== false}
+                    onChange={(showStatusBar) =>
+                      void commit({
+                        ...draft,
+                        appearance: { ...draft.appearance, showStatusBar },
+                      })
+                    }
+                  />
+                </div>
+                <div className="info-kv">
+                  <span>{t('appearance.reduceMotion')}</span>
+                  <Switch
+                    checked={Boolean(draft.appearance.reduceMotion)}
+                    onChange={(reduceMotion) =>
+                      void commit({
+                        ...draft,
+                        appearance: { ...draft.appearance, reduceMotion },
+                      })
+                    }
+                  />
+                </div>
+              </div>
+
               <div className="form-row">
                 <span>{t('settings.theme')}</span>
                 <div className="theme-grid">
@@ -1041,24 +1343,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               {themeMsg && <div className="ok-box">{themeMsg}</div>}
               {themeErr && <div className="err-box">{themeErr}</div>}
 
-              <label className="form-row">
-                <span>{t('settings.language')}</span>
-                <select
-                  value={draft.appearance.language}
-                  onChange={(e) =>
-                    void commit({
-                      ...draft,
-                      appearance: {
-                        ...draft.appearance,
-                        language: e.target.value as 'zh-CN' | 'en',
-                      },
-                    })
-                  }
-                >
-                  <option value="zh-CN">简体中文</option>
-                  <option value="en">English</option>
-                </select>
-              </label>
+              <div className="info-card">
+                <div className="info-kv">
+                  <span>{t('settings.language')}</span>
+                  <Segmented<'zh-CN' | 'en'>
+                    value={draft.appearance.language}
+                    options={[
+                      { value: 'zh-CN', label: '简体中文' },
+                      { value: 'en', label: 'English' },
+                    ]}
+                    onChange={(language) =>
+                      void commit({
+                        ...draft,
+                        appearance: { ...draft.appearance, language },
+                      })
+                    }
+                  />
+                </div>
+              </div>
             </div>
           )}
 
@@ -1077,63 +1379,56 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     onChange={(e) => setExportPath(e.target.value)}
                   />
                 </label>
-                <div className="checkbox-group">
-                  <label className="checkbox-row">
-                    <input
-                      type="checkbox"
-                      checked={exportPlaintext}
-                      onChange={(e) => {
-                        const checked = e.target.checked;
-                        setExportPlaintext(checked);
-                        if (checked) {
-                          setExportWithSecrets(false);
-                          if (/\.flip$/i.test(exportPath)) {
-                            setExportPath(exportPath.replace(/\.flip$/i, '.json'));
-                          }
-                        } else if (/\.json$/i.test(exportPath)) {
-                          setExportPath(exportPath.replace(/\.json$/i, '.flip'));
+                <div className="info-kv">
+                  <span>{t('data.plaintextJson')}</span>
+                  <Switch
+                    checked={exportPlaintext}
+                    onChange={(checked) => {
+                      setExportPlaintext(checked);
+                      if (checked) {
+                        setExportWithSecrets(false);
+                        if (/\.flip$/i.test(exportPath)) {
+                          setExportPath(exportPath.replace(/\.flip$/i, '.json'));
                         }
-                        setExportSummary(null);
-                      }}
-                    />
-                    <span>{t('data.plaintextJson')}</span>
-                  </label>
-                  <label className="checkbox-row">
-                    <input
-                      type="checkbox"
-                      disabled={exportPlaintext}
-                      checked={exportWithSecrets}
-                      onChange={(e) => {
-                        setExportWithSecrets(e.target.checked);
-                        setExportSummary(null);
-                      }}
-                    />
-                    <span>{t('data.withSecrets')}</span>
-                  </label>
-                  <label className="checkbox-row">
-                    <input
-                      type="checkbox"
-                      disabled={exportPlaintext}
-                      checked={exportIncludeHistory}
-                      onChange={(e) => {
-                        setExportIncludeHistory(e.target.checked);
-                        setExportSummary(null);
-                      }}
-                    />
-                    <span>{t('data.includeHistory')}</span>
-                  </label>
-                  <label className="checkbox-row">
-                    <input
-                      type="checkbox"
-                      disabled={exportPlaintext}
-                      checked={exportIncludeLogs}
-                      onChange={(e) => {
-                        setExportIncludeLogs(e.target.checked);
-                        setExportSummary(null);
-                      }}
-                    />
-                    <span>{t('data.includeLogs')}</span>
-                  </label>
+                      } else if (/\.json$/i.test(exportPath)) {
+                        setExportPath(exportPath.replace(/\.json$/i, '.flip'));
+                      }
+                      setExportSummary(null);
+                    }}
+                  />
+                </div>
+                <div className="info-kv">
+                  <span>{t('data.withSecrets')}</span>
+                  <Switch
+                    disabled={exportPlaintext}
+                    checked={exportWithSecrets}
+                    onChange={(checked) => {
+                      setExportWithSecrets(checked);
+                      setExportSummary(null);
+                    }}
+                  />
+                </div>
+                <div className="info-kv">
+                  <span>{t('data.includeHistory')}</span>
+                  <Switch
+                    disabled={exportPlaintext}
+                    checked={exportIncludeHistory}
+                    onChange={(checked) => {
+                      setExportIncludeHistory(checked);
+                      setExportSummary(null);
+                    }}
+                  />
+                </div>
+                <div className="info-kv">
+                  <span>{t('data.includeLogs')}</span>
+                  <Switch
+                    disabled={exportPlaintext}
+                    checked={exportIncludeLogs}
+                    onChange={(checked) => {
+                      setExportIncludeLogs(checked);
+                      setExportSummary(null);
+                    }}
+                  />
                 </div>
 
                 {!exportPlaintext && (exportWithSecrets || exportIncludeLogs) && (
@@ -1643,6 +1938,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               {vaultError && <div className="err-box">{vaultError}</div>}
             </div>
           )}
+          </div>
         </div>
 
         <div className="modal-footer">

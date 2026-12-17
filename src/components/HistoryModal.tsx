@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { X } from 'lucide-react';
 import type { CommandHistoryRecord } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import {
@@ -62,7 +63,7 @@ export const HistoryModal: React.FC<HistoryModalProps> = ({
         <div className="modal-header">
           <h3>{t('history.title')}</h3>
           <button className="icon-btn" onClick={onClose}>
-            ✕
+            <X size={14} />
           </button>
         </div>
         <div className="modal-body">

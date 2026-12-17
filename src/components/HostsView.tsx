@@ -1,4 +1,15 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Copy,
+  Edit3,
+  FolderOpen,
+  GitBranch,
+  Search,
+  Terminal,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { inferHostEnv } from './Sidebar';
 import type {
   FlipErrorPayload,
   GroupInput,
@@ -64,6 +75,8 @@ export const HostsView: React.FC<HostsViewProps> = ({
   const [search, setSearch] = useState('');
   const [selectedGroupId, setSelectedGroupId] = useState<string>('ALL');
   const [selectedTag, setSelectedTag] = useState<string>('');
+  const [selectedHostId, setSelectedHostId] = useState<string | null>(null);
+  const [inspectorConfig, setInspectorConfig] = useState<MergedHostConfig | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   // Host modal state
@@ -354,6 +367,68 @@ export const HostsView: React.FC<HostsViewProps> = ({
     () => new Map(groups.map((g) => [g.id, g.label])),
     [groups],
   );
+  const hostMap = useMemo(() => new Map(hosts.map((h) => [h.id, h])), [hosts]);
+  const chainMap = useMemo(() => new Map(hostChains.map((c) => [c.id, c])), [hostChains]);
+
+  const selectedHost = useMemo(
+    () => filteredHosts.find((h) => h.id === selectedHostId) ?? filteredHosts[0] ?? null,
+    [filteredHosts, selectedHostId],
+  );
+
+  useEffect(() => {
+    if (!selectedHost) {
+      setInspectorConfig(null);
+      return;
+    }
+    let cancelled = false;
+    void resolveHostConfig(selectedHost.id)
+      .then((cfg) => {
+        if (!cancelled) setInspectorConfig(cfg);
+      })
+      .catch(() => {
+        if (!cancelled) setInspectorConfig(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedHost?.id]);
+
+  // Keyboard navigation inside Hosts list (ArrowUp / ArrowDown / Enter to connect)
+  useEffect(() => {
+    if (hostModalOpen || groupModalOpen || chainsOpen || importOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (document.querySelector('.modal-backdrop')) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        tag === 'BUTTON' ||
+        tag === 'A' ||
+        target?.isContentEditable
+      ) {
+        return;
+      }
+      if (filteredHosts.length === 0) return;
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        const curIdx = filteredHosts.findIndex((h) => h.id === selectedHost?.id);
+        const delta = e.key === 'ArrowDown' ? 1 : -1;
+        const nextIdx =
+          curIdx < 0
+            ? 0
+            : (curIdx + delta + filteredHosts.length) % filteredHosts.length;
+        setSelectedHostId(filteredHosts[nextIdx].id);
+      } else if (e.key === 'Enter' && selectedHost) {
+        e.preventDefault();
+        onConnectHost(selectedHost);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [filteredHosts, selectedHost, hostModalOpen, groupModalOpen, chainsOpen, importOpen, onConnectHost]);
 
   // Suppress unused import warning on SshConnectRequest if needed
   const _unused: SshConnectRequest | null = null;
@@ -432,7 +507,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
 
       {errorMsg && <div className="err-box">{errorMsg}</div>}
 
-      <div className="hosts-layout">
+      <div className="hosts-layout hosts-master-detail">
         <div className="hosts-group-tree">
           <button
             className={`tree-item ${selectedGroupId === 'ALL' ? 'active' : ''}`}
@@ -467,7 +542,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 title={t('hosts.delete')}
                 onClick={() => void handleDeleteGroup(g.id)}
               >
-                ✕
+                <X size={12} />
               </button>
             </div>
           ))}
@@ -475,12 +550,14 @@ export const HostsView: React.FC<HostsViewProps> = ({
 
         <div className="hosts-list-panel">
           <div className="filter-bar">
-            <input
-              className="filter-input"
-              value={search}
-              placeholder={t('hosts.searchPlaceholder')}
-              onChange={(e) => setSearch(e.target.value)}
-            />
+            <div className="settings-search-box" style={{ height: 34 }}>
+              <Search size={13} strokeWidth={1.7} />
+              <input
+                value={search}
+                placeholder={t('hosts.searchPlaceholder')}
+                onChange={(e) => setSearch(e.target.value)}
+              />
+            </div>
             {allTags.length > 0 && (
               <div className="tag-filter-row">
                 <button
@@ -505,70 +582,201 @@ export const HostsView: React.FC<HostsViewProps> = ({
           {filteredHosts.length === 0 ? (
             <div className="empty-state muted-text">{t('hosts.empty')}</div>
           ) : (
-            <div className="entity-grid">
-              {filteredHosts.map((h) => (
-                <div key={h.id} className="entity-card">
-                  <div className="entity-card-main">
-                    <div className="entity-card-title">
-                      <strong>{h.label}</strong>
-                      {h.groupId && groupMap.get(h.groupId) && (
-                        <span className="tag-pill">{groupMap.get(h.groupId)}</span>
-                      )}
-                      {h.sshConfig.proxy && (
-                        <span className="tag-pill">{h.sshConfig.proxy.proxyType}</span>
-                      )}
-                    </div>
-                    <div className="mono-xs muted-text">
-                      {h.sshConfig.username ? `${h.sshConfig.username}@` : ''}
-                      {h.address}:{h.port}
-                    </div>
-                    {h.tags.length > 0 && (
-                      <div className="entity-tags">
-                        {h.tags.map((tg) => (
-                          <span key={tg} className="mini-tag">
-                            #{tg}
-                          </span>
-                        ))}
+            <div className="host-rows-list">
+              {filteredHosts.map((h) => {
+                const env = inferHostEnv(h);
+                const isSel = selectedHost?.id === h.id;
+                const chain = h.sshConfig.hostChainId
+                  ? chainMap.get(h.sshConfig.hostChainId)
+                  : undefined;
+                return (
+                  <div
+                    key={h.id}
+                    className={`host-row-item ${isSel ? 'is-selected' : ''}`}
+                    onClick={() => setSelectedHostId(h.id)}
+                    onDoubleClick={() => onConnectHost(h)}
+                  >
+                    <div className="host-row-main">
+                      <span className={`env-dot env-dot-${env}`} />
+                      <div style={{ minWidth: 0 }}>
+                        <div className="host-row-title">
+                          <strong>{h.label}</strong>
+                          {chain && (
+                            <span className="mini-tag">Jump ×{chain.hopHostIds.length}</span>
+                          )}
+                          {h.sshConfig.proxy && (
+                            <span className="mini-tag">{h.sshConfig.proxy.proxyType}</span>
+                          )}
+                        </div>
+                        <div className="mono-xs muted-text">
+                          {h.sshConfig.username ? `${h.sshConfig.username}@` : ''}
+                          {h.address}:{h.port}
+                        </div>
                       </div>
-                    )}
+                    </div>
+                    <div className="host-row-hover-actions">
+                      <button
+                        type="button"
+                        className="btn-primary btn-xs"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onConnectHost(h);
+                        }}
+                      >
+                        {t('hosts.connect')}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-secondary btn-xs"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenSftpHost(h);
+                        }}
+                      >
+                        {t('hosts.openSftp')}
+                      </button>
+                    </div>
                   </div>
-                  <div className="entity-card-actions">
-                    <button
-                      className="btn-primary btn-xs"
-                      onClick={() => onConnectHost(h)}
-                    >
-                      {t('hosts.connect')}
-                    </button>
-                    <button
-                      className="btn-secondary btn-xs"
-                      onClick={() => onOpenSftpHost(h)}
-                    >
-                      {t('hosts.openSftp')}
-                    </button>
-                    <button
-                      className="btn-ghost btn-xs"
-                      onClick={() => void openEditHostModal(h)}
-                    >
-                      {t('hosts.edit')}
-                    </button>
-                    <button
-                      className="btn-ghost btn-xs"
-                      onClick={() => void openEditHostModal(h, true)}
-                    >
-                      {t('hosts.duplicate')}
-                    </button>
-                    <button
-                      className="btn-ghost btn-xs text-danger"
-                      onClick={() => void handleDeleteHost(h.id)}
-                    >
-                      {t('hosts.delete')}
-                    </button>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
+
+        <aside className="hosts-inspector">
+          {!selectedHost ? (
+            <div className="muted-text" style={{ padding: 12 }}>
+              {t('hosts.empty')}
+            </div>
+          ) : (
+            <>
+              <div className="info-kv">
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                  <span className={`env-dot env-dot-${inferHostEnv(selectedHost)}`} />
+                  <strong style={{ fontSize: 14 }}>{selectedHost.label}</strong>
+                </div>
+                {selectedHost.groupId && groupMap.get(selectedHost.groupId) && (
+                  <span className="mini-tag">{groupMap.get(selectedHost.groupId)}</span>
+                )}
+              </div>
+
+              <div className="inspector-primary-actions">
+                <button
+                  type="button"
+                  className="btn-primary"
+                  style={{ flex: 1, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}
+                  onClick={() => onConnectHost(selectedHost)}
+                >
+                  <Terminal size={13} />
+                  <span>{t('hosts.connect')}</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                  onClick={() => onOpenSftpHost(selectedHost)}
+                >
+                  <FolderOpen size={13} />
+                  <span>SFTP</span>
+                </button>
+              </div>
+
+              {(() => {
+                const chainId = inspectorConfig?.hostChainId ?? selectedHost.sshConfig.hostChainId;
+                const chain = chainId ? chainMap.get(chainId) : undefined;
+                const hops = chain
+                  ? chain.hopHostIds.map((id) => hostMap.get(id)?.label ?? id.slice(0, 8))
+                  : [];
+                const nodes = ['Local', ...hops, selectedHost.label];
+                return (
+                  <div className="info-card">
+                    <div className="sidebar-group-title" style={{ padding: 0 }}>
+                      <GitBranch size={11} style={{ verticalAlign: -1, marginRight: 4 }} />
+                      Topology
+                    </div>
+                    <div className="hop-topology">
+                      {nodes.map((node, idx) => (
+                        <React.Fragment key={`${node}-${idx}`}>
+                          {idx > 0 && <span className="muted-text">→</span>}
+                          <span className="hop-pill">{node}</span>
+                        </React.Fragment>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
+
+              <div className="info-card">
+                <div className="sidebar-group-title" style={{ padding: 0 }}>
+                  Resolved Config
+                </div>
+                <div className="info-kv">
+                  <span className="muted-text">{t('hosts.address')}</span>
+                  <code>
+                    {(inspectorConfig?.username ?? selectedHost.sshConfig.username)
+                      ? `${inspectorConfig?.username ?? selectedHost.sshConfig.username}@`
+                      : ''}
+                    {selectedHost.address}:{selectedHost.port}
+                  </code>
+                </div>
+                {inspectorConfig && (
+                  <>
+                    <div className="info-kv">
+                      <span className="muted-text">Strict HostKey</span>
+                      <code className={inspectorConfig.strictHostKeyChecking ? 'text-ok' : ''}>
+                        {inspectorConfig.strictHostKeyChecking ? 'Strict' : 'Ask'}
+                      </code>
+                    </div>
+                    <div className="info-kv">
+                      <span className="muted-text">Keepalive</span>
+                      <code>{inspectorConfig.keepaliveIntervalSecs}s</code>
+                    </div>
+                    <div className="info-kv">
+                      <span className="muted-text">Auto Reconnect</span>
+                      <code>{inspectorConfig.autoReconnect ? 'ON' : 'OFF'}</code>
+                    </div>
+                  </>
+                )}
+                {selectedHost.tags.length > 0 && (
+                  <div className="entity-tags" style={{ marginTop: 4 }}>
+                    {selectedHost.tags.map((tg) => (
+                      <span key={tg} className="mini-tag">
+                        #{tg}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="inspector-secondary-actions">
+                <button
+                  type="button"
+                  className="btn-secondary btn-xs"
+                  onClick={() => void openEditHostModal(selectedHost)}
+                >
+                  <Edit3 size={12} style={{ verticalAlign: -2, marginRight: 4 }} />
+                  {t('hosts.edit')}
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost btn-xs"
+                  onClick={() => void openEditHostModal(selectedHost, true)}
+                >
+                  <Copy size={12} style={{ verticalAlign: -2, marginRight: 4 }} />
+                  {t('hosts.duplicate')}
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost btn-xs text-danger"
+                  onClick={() => void handleDeleteHost(selectedHost.id)}
+                >
+                  <Trash2 size={12} style={{ verticalAlign: -2, marginRight: 4 }} />
+                  {t('hosts.delete')}
+                </button>
+              </div>
+            </>
+          )}
+        </aside>
       </div>
 
       {/* Host Create / Edit Modal */}
@@ -583,7 +791,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   className="icon-btn"
                   onClick={() => setHostModalOpen(false)}
                 >
-                  ✕
+                  <X size={14} />
                 </button>
               </div>
               <div className="modal-body form-grid">
@@ -848,7 +1056,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   className="icon-btn"
                   onClick={() => setGroupModalOpen(false)}
                 >
-                  ✕
+                  <X size={14} />
                 </button>
               </div>
               <div className="modal-body form-grid">
@@ -926,7 +1134,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
             <div className="modal-header">
               <h3>{t('chains.title')}</h3>
               <button className="icon-btn" onClick={() => setChainsOpen(false)}>
-                ✕
+                <X size={14} />
               </button>
             </div>
             <div className="modal-body form-grid">
@@ -1072,7 +1280,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                           className="btn-ghost btn-xs"
                           onClick={() => setCHops(cHops.filter((x) => x !== hid))}
                         >
-                          ✕
+                          <X size={12} />
                         </button>
                       </span>
                     ))}
@@ -1114,7 +1322,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
             <div className="modal-header">
               <h3>{t('import.title')}</h3>
               <button className="icon-btn" onClick={() => setImportOpen(false)}>
-                ✕
+                <X size={14} />
               </button>
             </div>
             <div className="modal-body form-grid">

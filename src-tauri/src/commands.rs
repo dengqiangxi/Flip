@@ -179,8 +179,28 @@ pub fn save_settings(
     normalized.terminal.font_size = normalized.terminal.font_size.clamp(9, 32);
     normalized.terminal.line_height = normalized.terminal.line_height.clamp(1.0, 2.2);
     normalized.terminal.scrollback = normalized.terminal.scrollback.clamp(500, 100_000);
+    normalized.terminal.padding_px = normalized.terminal.padding_px.clamp(4, 28);
     normalized.terminal.paste_confirm_bytes =
         normalized.terminal.paste_confirm_bytes.clamp(256, 1_048_576);
+    normalized.appearance.ui_font_size = normalized.appearance.ui_font_size.clamp(12, 16);
+    if !matches!(
+        normalized.appearance.ui_style.as_str(),
+        "obsidian" | "quartz" | "braun" | "zen"
+    ) {
+        normalized.appearance.ui_style = "obsidian".into();
+    }
+    if !matches!(
+        normalized.appearance.ui_density.as_str(),
+        "compact" | "comfortable" | "spacious"
+    ) {
+        normalized.appearance.ui_density = "comfortable".into();
+    }
+    if !matches!(
+        normalized.appearance.tab_style.as_str(),
+        "auto" | "pill" | "underline" | "machined"
+    ) {
+        normalized.appearance.tab_style = "auto".into();
+    }
     normalized.ssh.keepalive_interval_secs = normalized.ssh.keepalive_interval_secs.min(600);
     normalized.ssh.keepalive_count_max = normalized.ssh.keepalive_count_max.clamp(1, 30);
     normalized.sftp.max_concurrent_transfers =

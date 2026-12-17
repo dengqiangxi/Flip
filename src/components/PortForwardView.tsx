@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import { X } from 'lucide-react';
 import type {
   FlipErrorPayload,
   HostRecord,
@@ -289,7 +290,7 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
             <div className="modal-header">
               <h3>{t('pf.newRule')}</h3>
               <button className="icon-btn" onClick={() => setModalOpen(false)}>
-                ✕
+                <X size={14} />
               </button>
             </div>
             <form onSubmit={(e) => void handleSave(e)}>

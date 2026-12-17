@@ -64,7 +64,8 @@ import {
   startSessionRecording,
   stopSessionRecording,
 } from './lib/ipc';
-import { applyThemeCssVars } from './lib/theme';
+import { applyThemeCssVars, isLightTheme, UI_STYLE_PRESETS } from './lib/theme';
+import { ToastStack, type ToastMessage } from './components/ui/Controls';
 import {
   DEFAULT_SHORTCUTS,
   formatShortcutDisplay,
@@ -83,7 +84,7 @@ import {
   updateSplitRatio,
   type PersistedLayoutNode,
 } from './state/workspace';
-import { Sidebar } from './components/Sidebar';
+import { Sidebar, inferEnvFromText, inferHostEnv } from './components/Sidebar';
 import { TabBar } from './components/TabBar';
 import { SplitView } from './components/SplitView';
 import { CommandPalette, type PaletteCommand } from './components/CommandPalette';
@@ -152,9 +153,11 @@ export const App: React.FC = () => {
   const [searchOpen, setSearchOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<SettingsTab>('terminal');
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('appearance');
   const [pasteRequest, setPasteRequest] = useState<PasteConfirmation | null>(null);
   const [bootError, setBootError] = useState<string | null>(null);
+  const [zoomedPaneByTab, setZoomedPaneByTab] = useState<Record<string, string | null>>({});
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   const paneHandlesRef = useRef<Map<string, TerminalPaneHandle>>(new Map());
   const sessionEventSeqRef = useRef<Map<string, number>>(new Map());
@@ -173,11 +176,22 @@ export const App: React.FC = () => {
     [settings?.appearance.language],
   );
 
+  const pushToast = useCallback(
+    (text: string, tone: ToastMessage['tone'] = 'info') => {
+      const id = nextUiId('toast');
+      setToasts((prev) => [...prev.slice(-3), { id, text, tone }]);
+      window.setTimeout(() => {
+        setToasts((prev) => prev.filter((item) => item.id !== id));
+      }, 2400);
+    },
+    [],
+  );
+
   useEffect(() => {
     if (activeTheme) {
-      applyThemeCssVars(activeTheme);
+      applyThemeCssVars(activeTheme, settings?.appearance, settings?.terminal);
     }
-  }, [activeTheme]);
+  }, [activeTheme, settings?.appearance, settings?.terminal]);
 
   const refreshEntities = useCallback(async () => {
     try {
@@ -217,26 +231,33 @@ export const App: React.FC = () => {
     return { pane, info };
   }, []);
 
-  const openSshTab = useCallback(async (request: SshConnectRequest) => {
-    const info = await connectSshSession(request);
-    setSessions((prev) => ({ ...prev, [info.sessionId]: info }));
-    setConnectionLogs((prev) => ({ ...prev, [info.sessionId]: [] }));
-    const pane: PaneNode = {
-      kind: 'pane',
-      id: nextUiId('pane'),
-      sessionId: info.sessionId,
-      title: info.title,
-    };
-    const tab: TabState = {
-      id: nextUiId('tab'),
-      title: info.title,
-      root: pane,
-      activePaneId: pane.id,
-    };
-    setTabs((prev) => [...prev, tab]);
-    setActiveTabId(tab.id);
-    setActiveSection('terminals');
-  }, []);
+  const openSshTab = useCallback(
+    async (request: SshConnectRequest) => {
+      const info = await connectSshSession(request);
+      setSessions((prev) => ({ ...prev, [info.sessionId]: info }));
+      setConnectionLogs((prev) => ({ ...prev, [info.sessionId]: [] }));
+      const matchedHost = request.hostId ? hosts.find((h) => h.id === request.hostId) : undefined;
+      const pane: PaneNode = {
+        kind: 'pane',
+        id: nextUiId('pane'),
+        sessionId: info.sessionId,
+        title: info.title,
+      };
+      const tab: TabState = {
+        id: nextUiId('tab'),
+        title: info.title,
+        root: pane,
+        activePaneId: pane.id,
+        envTag: matchedHost
+          ? inferHostEnv(matchedHost)
+          : inferEnvFromText(`${request.quickConnect ?? ''} ${info.title}`),
+      };
+      setTabs((prev) => [...prev, tab]);
+      setActiveTabId(tab.id);
+      setActiveSection('terminals');
+    },
+    [hosts],
+  );
 
   const hydratePersistedNode = useCallback(
     async (node: PersistedLayoutNode): Promise<SplitNode> => {
@@ -286,7 +307,7 @@ export const App: React.FC = () => {
           boot.themes.find((th) => th.id === boot.settings.appearance.themeId) ??
           boot.themes[0];
         if (initialTheme) {
-          applyThemeCssVars(initialTheme);
+          applyThemeCssVars(initialTheme, boot.settings.appearance, boot.settings.terminal);
         }
 
         requestAnimationFrame(() => {
@@ -667,13 +688,19 @@ export const App: React.FC = () => {
 
   const handleCloseTab = useCallback(
     (tabId: string) => {
-      setTabs((prev) => {
-        const target = prev.find((tb) => tb.id === tabId);
-        if (target) {
-          for (const p of collectPanes(target.root)) {
-            void closeSession(p.sessionId);
-          }
+      const target = tabs.find((tb) => tb.id === tabId);
+      if (target) {
+        for (const p of collectPanes(target.root)) {
+          void closeSession(p.sessionId);
         }
+      }
+      setZoomedPaneByTab((prev) => {
+        if (!(tabId in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[tabId];
+        return copy;
+      });
+      setTabs((prev) => {
         const next = prev.filter((tb) => tb.id !== tabId);
         if (activeTabId === tabId) {
           const idx = prev.findIndex((tb) => tb.id === tabId);
@@ -683,20 +710,22 @@ export const App: React.FC = () => {
         return next;
       });
     },
-    [activeTabId],
+    [tabs, activeTabId],
   );
 
   const handleSplitActivePane = useCallback(
-    async (direction: SplitDirection) => {
-      const activeTab = tabs.find((tb) => tb.id === activeTabId);
-      if (!activeTab) {
+    async (direction: SplitDirection, targetTabId?: string) => {
+      const tid = targetTabId ?? activeTabId;
+      const targetTab = tabs.find((tb) => tb.id === tid);
+      if (!targetTab) {
         await handleNewTab();
         return;
       }
       const { pane } = await spawnLocalPane();
+      setZoomedPaneByTab((prev) => (prev[tid] ? { ...prev, [tid]: null } : prev));
       setTabs((prev) =>
         prev.map((tb) => {
-          if (tb.id !== activeTabId) return tb;
+          if (tb.id !== tid) return tb;
           return {
             ...tb,
             root: splitPane(tb.root, tb.activePaneId, direction, pane),
@@ -704,6 +733,7 @@ export const App: React.FC = () => {
           };
         }),
       );
+      setActiveTabId(tid);
       setActiveSection('terminals');
     },
     [tabs, activeTabId, handleNewTab, spawnLocalPane],
@@ -711,6 +741,19 @@ export const App: React.FC = () => {
 
   const handleClosePane = useCallback(
     (paneId: string) => {
+      const ownerTab = tabs.find((tb) => findPane(tb.root, paneId));
+      if (ownerTab) {
+        const remaining = collectPanes(ownerTab.root).filter((p) => p.id !== paneId);
+        setZoomedPaneByTab((prev) => {
+          if (remaining.length <= 1 || prev[ownerTab.id] === paneId) {
+            if (!(ownerTab.id in prev)) return prev;
+            const copy = { ...prev };
+            delete copy[ownerTab.id];
+            return copy;
+          }
+          return prev;
+        });
+      }
       setTabs((prev) => {
         const out: TabState[] = [];
         let nextActive = activeTabId;
@@ -746,7 +789,7 @@ export const App: React.FC = () => {
         return out;
       });
     },
-    [activeTabId],
+    [tabs, activeTabId],
   );
 
   const handleReopenPane = useCallback(
@@ -822,14 +865,85 @@ export const App: React.FC = () => {
 
   const handleToggleSidebar = useCallback(() => {
     if (!settings) return;
+    const nextCollapsed = !settings.appearance.sidebarCollapsed;
     void handleSaveSettings({
       ...settings,
       appearance: {
         ...settings.appearance,
-        sidebarCollapsed: !settings.appearance.sidebarCollapsed,
+        sidebarCollapsed: nextCollapsed,
       },
     });
   }, [settings, handleSaveSettings]);
+
+  const handleReorderTabs = useCallback((fromId: string, toId: string) => {
+    setTabs((prev) => {
+      const fromIdx = prev.findIndex((tb) => tb.id === fromId);
+      const toIdx = prev.findIndex((tb) => tb.id === toId);
+      if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return prev;
+      const next = [...prev];
+      const [moved] = next.splice(fromIdx, 1);
+      next.splice(toIdx, 0, moved);
+      return next;
+    });
+  }, []);
+
+  const handleRenameTab = useCallback((tabId: string, nextTitle: string) => {
+    setTabs((prev) =>
+      prev.map((tb) => (tb.id === tabId ? { ...tb, customTitle: nextTitle || null } : tb)),
+    );
+  }, []);
+
+  const handleCloseOtherTabs = useCallback(
+    (keepTabId: string) => {
+      const toClose = tabs.filter((tb) => tb.id !== keepTabId);
+      for (const tb of toClose) {
+        for (const pane of collectPanes(tb.root)) {
+          void closeSession(pane.sessionId);
+        }
+      }
+      setZoomedPaneByTab((prev) => (prev[keepTabId] ? { [keepTabId]: prev[keepTabId] } : {}));
+      setTabs((prev) => prev.filter((tb) => tb.id === keepTabId));
+      setActiveTabId(keepTabId);
+    },
+    [tabs],
+  );
+
+  const handleToggleZoomPane = useCallback(
+    (tabId?: string, paneId?: string) => {
+      const tid = tabId ?? activeTabId;
+      const curTab = tabs.find((tb) => tb.id === tid);
+      if (!curTab) return;
+      const panes = collectPanes(curTab.root);
+      if (panes.length <= 1) {
+        setZoomedPaneByTab((prev) => (prev[tid] ? { ...prev, [tid]: null } : prev));
+        return;
+      }
+      const targetPane = paneId ?? curTab.activePaneId;
+      setZoomedPaneByTab((prev) => ({
+        ...prev,
+        [tid]: prev[tid] === targetPane ? null : targetPane,
+      }));
+    },
+    [tabs, activeTabId],
+  );
+
+  const handleOpenSftpForTab = useCallback(
+    (tabId: string) => {
+      const tb = tabs.find((x) => x.id === tabId);
+      if (!tb) return;
+      const pane = findPane(tb.root, tb.activePaneId) ?? collectPanes(tb.root)[0];
+      const sess = pane ? sessions[pane.sessionId] : undefined;
+      if (sess?.kind === 'ssh' && sess.hostId) {
+        setPendingSftpOpen({
+          hostId: sess.hostId,
+          reuseSessionId: sess.sessionId,
+          remotePath: sess.cwd ?? undefined,
+        });
+        setActiveSection('sftp');
+      }
+    },
+    [tabs, sessions],
+  );
 
   const handleSwitchTabDelta = useCallback(
     (delta: number) => {
@@ -919,7 +1033,7 @@ export const App: React.FC = () => {
         setPaletteOpen((v) => !v);
       } else if (matchesShortcut(e, sc.settings)) {
         e.preventDefault();
-        setSettingsTab('terminal');
+        setSettingsTab('appearance');
         setSettingsOpen(true);
       } else if (matchesShortcut(e, sc.newTab)) {
         e.preventDefault();
@@ -950,6 +1064,15 @@ export const App: React.FC = () => {
       } else if (matchesShortcut(e, sc.nextTab)) {
         e.preventDefault();
         handleSwitchTabDelta(1);
+      } else if (
+        !paletteOpen &&
+        !historyOpen &&
+        (e.metaKey || e.ctrlKey) &&
+        e.shiftKey &&
+        e.key === 'Enter'
+      ) {
+        e.preventDefault();
+        handleToggleZoomPane();
       } else if (e.metaKey && !e.shiftKey && !e.altKey && e.key >= '1' && e.key <= '9') {
         const idx = Number(e.key) - 1;
         if (idx < tabs.length) {
@@ -965,6 +1088,8 @@ export const App: React.FC = () => {
   }, [
     settings?.shortcuts,
     settingsOpen,
+    paletteOpen,
+    historyOpen,
     pasteRequest,
     promptQueue.length,
     mcpApprovalQueue.length,
@@ -975,6 +1100,7 @@ export const App: React.FC = () => {
     handleSplitActivePane,
     handleSwitchTabDelta,
     handleToggleSidebar,
+    handleToggleZoomPane,
   ]);
 
   const paletteCommands = useMemo<PaletteCommand[]>(() => {
@@ -1096,6 +1222,13 @@ export const App: React.FC = () => {
         },
       },
       {
+        id: 'zoom-pane',
+        label: t('tab.zoomPane'),
+        shortcut: '⌘⇧↵',
+        keywords: 'zoom maximize restore split pane focus',
+        run: () => handleToggleZoomPane(),
+      },
+      {
         id: 'toggle-language',
         label: t('palette.toggleLang'),
         keywords: 'language chinese english i18n zh en',
@@ -1115,7 +1248,10 @@ export const App: React.FC = () => {
     for (const h of hosts) {
       cmds.push({
         id: `host-${h.id}`,
-        label: `${t('palette.connectHost')}: ${h.label} (${h.address}:${h.port})`,
+        label: h.label,
+        subtitle: `${h.sshConfig.username ? `${h.sshConfig.username}@` : ''}${h.address}:${h.port}`,
+        category: 'host',
+        envTag: inferHostEnv(h),
         keywords: `ssh host ${h.label} ${h.address} ${h.tags.join(' ')}`,
         run: () => void openSshTab({ hostId: h.id }),
       });
@@ -1124,7 +1260,9 @@ export const App: React.FC = () => {
     for (const sn of snippets) {
       cmds.push({
         id: `snippet-${sn.id}`,
-        label: `${t('palette.snippet')}: ${sn.label}`,
+        label: sn.label,
+        subtitle: sn.script.split('\n')[0].slice(0, 48),
+        category: 'snippet',
         keywords: `snippet command ${sn.label} ${sn.tags.join(' ')} ${sn.script}`,
         run: () => {
           if (!activeSessionId) {
@@ -1135,6 +1273,31 @@ export const App: React.FC = () => {
           void expandSnippetPreview(sn.script, activeSnippetContext).then((res) => {
             handleSendSnippet(res.resolved, false);
           });
+        },
+      });
+    }
+
+    for (const preset of UI_STYLE_PRESETS) {
+      const isZh = (settings?.appearance.language ?? 'zh-CN') === 'zh-CN';
+      cmds.push({
+        id: `uistyle-${preset.id}`,
+        label: `UI Style: ${isZh ? preset.nameZh : preset.nameEn}`,
+        keywords: `style ui obsidian quartz braun zen ${preset.id}`,
+        run: () => {
+          if (!settings) return;
+          const lightNow = activeTheme ? isLightTheme(activeTheme) : false;
+          const recTheme = lightNow ? preset.recommendedLightTheme : preset.recommendedDarkTheme;
+          void handleSaveSettings({
+            ...settings,
+            appearance: {
+              ...settings.appearance,
+              uiStyle: preset.id,
+              themeId: themes.some((x) => x.id === recTheme)
+                ? recTheme
+                : settings.appearance.themeId,
+            },
+          });
+          pushToast(`${isZh ? preset.nameZh : preset.nameEn}`, 'ok');
         },
       });
     }
@@ -1170,7 +1333,10 @@ export const App: React.FC = () => {
     handleSplitActivePane,
     handleClosePane,
     handleSwitchTabDelta,
+    activeTheme,
+    pushToast,
     handleToggleSidebar,
+    handleToggleZoomPane,
     handleSaveSettings,
   ]);
 
@@ -1205,13 +1371,21 @@ export const App: React.FC = () => {
     return <div className="app-loading" />;
   }
 
+  const activeTabObj = tabs.find((tb) => tb.id === activeTabId) ?? null;
+  const isActiveTabSplit = activeTabObj ? collectPanes(activeTabObj.root).length > 1 : false;
+  const isActivePaneZoomed = Boolean(activeTabObj && zoomedPaneByTab[activeTabObj.id]);
+  const activeTunnelsCount = Object.values(pfStates).filter((s) => s.status === 'running').length;
+
   return (
     <div className="app-shell">
       <Sidebar
         collapsed={settings.appearance.sidebarCollapsed}
         activeSection={activeSection}
         vault={vault}
-        version={bootstrap.version}
+        mcpEnabled={Boolean(settings.mcp?.serverEnabled)}
+        tabsCount={tabs.length}
+        hosts={hosts}
+        activeTunnelsCount={activeTunnelsCount}
         t={t}
         onSelectSection={(sec) => {
           setActiveSection(sec);
@@ -1226,8 +1400,11 @@ export const App: React.FC = () => {
             void refreshEntities();
           }
         }}
+        onToggleCollapsed={handleToggleSidebar}
         onNewLocalTerminal={() => void handleNewTab()}
-        onOpenSettings={(tab = 'terminal') => {
+        onOpenPalette={() => setPaletteOpen(true)}
+        onQuickConnectHost={(h) => void openSshTab({ hostId: h.id })}
+        onOpenSettings={(tab = 'appearance') => {
           setSettingsTab(tab);
           setSettingsOpen(true);
         }}
@@ -1239,20 +1416,28 @@ export const App: React.FC = () => {
           activeTabId={activeTabId}
           sessions={sessions}
           sidebarCollapsed={settings.appearance.sidebarCollapsed}
+          isActiveTabSplit={isActiveTabSplit}
+          isActivePaneZoomed={isActivePaneZoomed}
           t={t}
           onSelectTab={(id) => {
             setActiveTabId(id);
             setActiveSection('terminals');
           }}
           onCloseTab={handleCloseTab}
+          onCloseOtherTabs={handleCloseOtherTabs}
+          onReorderTabs={handleReorderTabs}
+          onRenameTab={handleRenameTab}
           onNewTab={() => void handleNewTab()}
-          onSplitRight={() => void handleSplitActivePane('horizontal')}
-          onSplitDown={() => void handleSplitActivePane('vertical')}
+          onSplitRight={(tid) => void handleSplitActivePane('horizontal', tid)}
+          onSplitDown={(tid) => void handleSplitActivePane('vertical', tid)}
           onToggleSidebar={handleToggleSidebar}
+          onToggleZoom={() => handleToggleZoomPane()}
+          onOpenSftpForTab={handleOpenSftpForTab}
           onOpenPalette={() => setPaletteOpen(true)}
         />
 
         <div className="workspace-stage">
+          <div className="viewport-frame">
           {activeSection === 'hosts' && (
             <HostsView
               hosts={hosts}
@@ -1371,8 +1556,11 @@ export const App: React.FC = () => {
                 <SplitView
                   node={tab.root}
                   activePaneId={tab.activePaneId}
+                  zoomedPaneId={zoomedPaneByTab[tab.id] ?? null}
                   isTabActive={visible}
                   searchOpen={searchOpen}
+                  envTag={tab.envTag ?? null}
+                  mcpClientName={tab.mcpClientName ?? null}
                   sessions={sessions}
                   connectionLogs={connectionLogs}
                   commandBlocks={commandBlocks}
@@ -1386,6 +1574,7 @@ export const App: React.FC = () => {
                       ),
                     )
                   }
+                  onToggleZoomPane={(paneId) => handleToggleZoomPane(tab.id, paneId)}
                   onResizeSplit={(splitId, ratio) =>
                     setTabs((prev) =>
                       prev.map((tb) =>
@@ -1409,12 +1598,14 @@ export const App: React.FC = () => {
                     setActiveSection('sftp');
                   }}
                   onToggleRecording={(sid) => void handleToggleRecording(sid)}
+                  onNotify={pushToast}
                   onRegisterHandle={registerHandle}
                   onFirstOutput={handleFirstOutput}
                 />
               </div>
             );
           })}
+          </div>
         </div>
       </main>
 
@@ -1422,6 +1613,10 @@ export const App: React.FC = () => {
         open={paletteOpen}
         commands={paletteCommands}
         t={t}
+        onQuickConnect={(raw) => {
+          setLastQuickConnect(raw);
+          void openSshTab({ quickConnect: raw });
+        }}
         onClose={() => setPaletteOpen(false)}
       />
 
@@ -1488,6 +1683,8 @@ export const App: React.FC = () => {
         onClose={() => setHistoryOpen(false)}
         onRunCommand={handleRunSnippet}
       />
+
+      <ToastStack toasts={toasts} />
     </div>
   );
 };
