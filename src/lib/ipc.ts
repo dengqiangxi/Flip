@@ -27,6 +27,17 @@ import type {
   KnownHostRecord,
   KnownHostsImportPreview,
   KnownHostsImportResult,
+  McpApprovalDecision,
+  McpApprovalRequest,
+  McpAuditLogRecord,
+  McpClientConfigSnippet,
+  McpClientRecord,
+  McpServerHealthReport,
+  McpServerImportResult,
+  McpServerInput,
+  McpServerRecord,
+  McpServerRuntimeStatus,
+  McpSessionOpenedEvent,
   MergedHostConfig,
   PortForwardRuleRecord,
   PortForwardState,
@@ -671,4 +682,91 @@ export function expandSnippetPreview(
     hostUsername: ctx.hostUsername ?? null,
     sessionCwd: ctx.sessionCwd ?? null,
   });
+}
+
+// ---- M6 MCP Integration ----
+
+export function mcpGetStatus(): Promise<McpServerRuntimeStatus> {
+  return invoke<McpServerRuntimeStatus>('mcp_get_status_cmd');
+}
+
+export function mcpRespondApproval(
+  requestId: string,
+  decision: McpApprovalDecision,
+): Promise<boolean> {
+  return invoke<boolean>('mcp_respond_approval_cmd', { requestId, decision });
+}
+
+export function mcpListClients(): Promise<McpClientRecord[]> {
+  return invoke<McpClientRecord[]>('mcp_list_clients_cmd');
+}
+
+export function mcpUpdateClientScopes(clientId: string, scopes: string[]): Promise<void> {
+  return invoke<void>('mcp_update_client_scopes_cmd', { clientId, scopes });
+}
+
+export function mcpRevokeClient(clientId: string): Promise<void> {
+  return invoke<void>('mcp_revoke_client_cmd', { clientId });
+}
+
+export function mcpListAuditLogs(limit = 100): Promise<McpAuditLogRecord[]> {
+  return invoke<McpAuditLogRecord[]>('mcp_list_audit_logs_cmd', { limit });
+}
+
+export function mcpClearAuditLogs(): Promise<void> {
+  return invoke<void>('mcp_clear_audit_logs_cmd');
+}
+
+export function mcpGenerateClientConfig(
+  client: 'claude' | 'cursor' | 'codex' | 'vscode',
+): Promise<McpClientConfigSnippet> {
+  return invoke<McpClientConfigSnippet>('mcp_generate_client_config_cmd', { client });
+}
+
+export function mcpListServers(): Promise<McpServerRecord[]> {
+  return invoke<McpServerRecord[]>('mcp_list_servers_cmd');
+}
+
+export function mcpSaveServer(input: McpServerInput): Promise<McpServerRecord> {
+  return invoke<McpServerRecord>('mcp_save_server_cmd', { input });
+}
+
+export function mcpDeleteServer(id: string): Promise<void> {
+  return invoke<void>('mcp_delete_server_cmd', { id });
+}
+
+export function mcpHealthCheckServer(id: string): Promise<McpServerHealthReport> {
+  return invoke<McpServerHealthReport>('mcp_health_check_server_cmd', { id });
+}
+
+export function mcpExportServersJson(): Promise<string> {
+  return invoke<string>('mcp_export_servers_json_cmd');
+}
+
+export function mcpImportServersJson(rawJson: string): Promise<McpServerImportResult> {
+  return invoke<McpServerImportResult>('mcp_import_servers_json_cmd', { rawJson });
+}
+
+export function listSecretNames(): Promise<string[]> {
+  return invoke<string[]>('list_secret_names_cmd');
+}
+
+export function setNamedSecret(name: string, value: string): Promise<void> {
+  return invoke<void>('set_named_secret_cmd', { name, value });
+}
+
+export function deleteNamedSecret(name: string): Promise<void> {
+  return invoke<void>('delete_named_secret_cmd', { name });
+}
+
+export function onMcpApprovalRequested(
+  handler: (req: McpApprovalRequest) => void,
+): Promise<UnlistenFn> {
+  return listen<McpApprovalRequest>('mcp_approval_requested', (ev) => handler(ev.payload));
+}
+
+export function onMcpSessionOpened(
+  handler: (ev: McpSessionOpenedEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<McpSessionOpenedEvent>('mcp_session_opened', (ev) => handler(ev.payload));
 }

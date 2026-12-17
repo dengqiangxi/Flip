@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use flip_core::cli::{CliOutcome, default_keychain_backend, try_dispatch_early};
+use flip_core::mcp::control::McpRuntime;
 use flip_core::paths::{AdvisoryLock, FlipPaths, set_mode_0600};
 use flip_core::pf::PortForwardManager;
 use flip_core::recording::{enforce_recording_retention, recover_orphaned_recordings};
@@ -93,6 +94,13 @@ fn main() {
     }
     let sftp = Arc::new(SftpManager::new());
     let pf = Arc::new(PortForwardManager::new());
+    let mcp = McpRuntime::new(
+        Arc::clone(&store),
+        paths.data_dir.clone(),
+        Arc::clone(&sessions),
+        Arc::clone(&sftp),
+        Arc::clone(&pf),
+    );
 
     let state = AppState {
         boot_time,
@@ -103,6 +111,7 @@ fn main() {
         sessions: Arc::clone(&sessions),
         sftp: Arc::clone(&sftp),
         pf: Arc::clone(&pf),
+        mcp: Arc::clone(&mcp),
     };
 
     let app = tauri::Builder::default()
@@ -176,6 +185,36 @@ fn main() {
             tauri::async_runtime::spawn(async move {
                 while let Ok(ev) = rx_pf.recv().await {
                     let _ = handle_pf.emit("pf_state", ev);
+                }
+            });
+
+            // 7. Start MCP loopback control server (127.0.0.1:0 + atomic 0600 control.json)
+            //    and forward interactive approval & MCP-opened session events to UI (§6.16A)
+            let mcp_ctrl = Arc::clone(&mcp);
+            tauri::async_runtime::spawn(async move {
+                match mcp_ctrl.start_control_server().await {
+                    Ok(ctrl) => {
+                        tracing::info!(port = ctrl.port, "MCP loopback control server ready");
+                    }
+                    Err(e) => {
+                        tracing::warn!("failed to start MCP loopback control server: {e}");
+                    }
+                }
+            });
+
+            let handle_mcp_appr = app.handle().clone();
+            let mut rx_mcp_appr = mcp.subscribe_approvals();
+            tauri::async_runtime::spawn(async move {
+                while let Ok(req) = rx_mcp_appr.recv().await {
+                    let _ = handle_mcp_appr.emit("mcp_approval_requested", req);
+                }
+            });
+
+            let handle_mcp_sess = app.handle().clone();
+            let mut rx_mcp_sess = mcp.subscribe_mcp_sessions();
+            tauri::async_runtime::spawn(async move {
+                while let Ok(ev) = rx_mcp_sess.recv().await {
+                    let _ = handle_mcp_sess.emit("mcp_session_opened", ev);
                 }
             });
 
@@ -272,6 +311,23 @@ fn main() {
             commands::save_ssh_certificate_cmd,
             commands::delete_ssh_certificate_cmd,
             commands::expand_snippet_preview_cmd,
+            commands::mcp_get_status_cmd,
+            commands::mcp_respond_approval_cmd,
+            commands::mcp_list_clients_cmd,
+            commands::mcp_update_client_scopes_cmd,
+            commands::mcp_revoke_client_cmd,
+            commands::mcp_list_audit_logs_cmd,
+            commands::mcp_clear_audit_logs_cmd,
+            commands::mcp_generate_client_config_cmd,
+            commands::mcp_list_servers_cmd,
+            commands::mcp_save_server_cmd,
+            commands::mcp_delete_server_cmd,
+            commands::mcp_health_check_server_cmd,
+            commands::mcp_export_servers_json_cmd,
+            commands::mcp_import_servers_json_cmd,
+            commands::list_secret_names_cmd,
+            commands::set_named_secret_cmd,
+            commands::delete_named_secret_cmd,
             commands::open_external_url,
             commands::clipboard_read_text,
             commands::clipboard_write_text,
@@ -285,6 +341,7 @@ fn main() {
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
             let state = app_handle.state::<AppState>();
+            state.mcp.stop_control_server();
             state.sessions.close_all();
             state.sftp.close_all();
             let pf = Arc::clone(&state.pf);

@@ -214,6 +214,50 @@ impl SessionBuffer {
     pub fn detach(&self) {
         self.inner.lock().unwrap().attached_tx = None;
     }
+
+    pub fn total_bytes_written(&self) -> u64 {
+        self.inner.lock().unwrap().total_bytes_written
+    }
+
+    /// Read-only tail snapshot for MCP `read_terminal_output` without disturbing GUI attachment.
+    /// Returns `(bytes, total_bytes_written, truncated)`.
+    pub fn peek_recent_bytes(&self, max_bytes: usize) -> (Vec<u8>, u64, bool) {
+        let inner = self.inner.lock().unwrap();
+        let cap = max_bytes.max(1);
+        let mut all = Vec::with_capacity(inner.ring_bytes);
+        for chunk in &inner.chunks {
+            all.extend_from_slice(chunk);
+        }
+        let mut truncated = inner.truncated;
+        if all.len() > cap {
+            all = all[all.len() - cap..].to_vec();
+            truncated = true;
+        }
+        (all, inner.total_bytes_written, truncated)
+    }
+
+    /// Read-only slice of bytes written since `since_offset`.
+    /// Returns `(bytes, new_total_offset, gap_truncated)`.
+    pub fn peek_since_offset(&self, since_offset: u64) -> (Vec<u8>, u64, bool) {
+        let inner = self.inner.lock().unwrap();
+        let total = inner.total_bytes_written;
+        if since_offset >= total {
+            return (Vec::new(), total, false);
+        }
+        let ring_start = total.saturating_sub(inner.ring_bytes as u64);
+        let gap_truncated = since_offset < ring_start;
+        let skip = since_offset.saturating_sub(ring_start) as usize;
+        let mut all = Vec::with_capacity(inner.ring_bytes);
+        for chunk in &inner.chunks {
+            all.extend_from_slice(chunk);
+        }
+        let slice = if skip >= all.len() {
+            Vec::new()
+        } else {
+            all[skip..].to_vec()
+        };
+        (slice, total, gap_truncated)
+    }
 }
 
 fn update_alt_screen_state(inner: &mut BufferInner, data: &[u8]) {

@@ -11,6 +11,8 @@ import type {
   HostRecord,
   IdentityRecord,
   KnownHostRecord,
+  McpApprovalDecision,
+  McpApprovalRequest,
   NavSection,
   PaneNode,
   PasteConfirmation,
@@ -45,8 +47,11 @@ import {
   listSnippets,
   listSshKeys,
   listThemes,
+  mcpRespondApproval,
   onAuthPromptRequested,
   onConnectionLog,
+  onMcpApprovalRequested,
+  onMcpSessionOpened,
   onPfState,
   onSessionStateChanged,
   onSftpProgress,
@@ -85,6 +90,7 @@ import { CommandPalette, type PaletteCommand } from './components/CommandPalette
 import { SettingsModal, type SettingsTab } from './components/SettingsModal';
 import { PasteConfirmModal } from './components/PasteConfirmModal';
 import { AuthPromptModal } from './components/AuthPromptModal';
+import { McpApprovalModal } from './components/McpApprovalModal';
 import { HostsView } from './components/HostsView';
 import { KeychainView } from './components/KeychainView';
 import { KnownHostsView } from './components/KnownHostsView';
@@ -129,6 +135,8 @@ export const App: React.FC = () => {
 
   // Interactive prompt queue (HostKey / Passphrase / Password / KbdInt / AuthMethod)
   const [promptQueue, setPromptQueue] = useState<AuthPromptRequest[]>([]);
+  // M6 interactive MCP authorization & write-operation confirmation queue
+  const [mcpApprovalQueue, setMcpApprovalQueue] = useState<McpApprovalRequest[]>([]);
 
   // M3 state: Shell Integration blocks, SFTP transfers, PF runtime states, History modal
   const [commandBlocks, setCommandBlocks] = useState<Record<string, CommandBlock[]>>({});
@@ -261,6 +269,8 @@ export const App: React.FC = () => {
     let unlistenShell: (() => void) | null = null;
     let unlistenSftp: (() => void) | null = null;
     let unlistenPf: (() => void) | null = null;
+    let unlistenMcpApproval: (() => void) | null = null;
+    let unlistenMcpSession: (() => void) | null = null;
 
     const init = async () => {
       try {
@@ -366,6 +376,36 @@ export const App: React.FC = () => {
           setPfStates((prev) => ({ ...prev, [st.ruleId]: st }));
         });
 
+        unlistenMcpApproval = await onMcpApprovalRequested((req) => {
+          setMcpApprovalQueue((prev) => [...prev, req]);
+        });
+
+        unlistenMcpSession = await onMcpSessionOpened((ev) => {
+          setSessions((prev) => ({ ...prev, [ev.info.sessionId]: ev.info }));
+          setTabs((prev) => {
+            const exists = prev.some((tb) =>
+              collectPanes(tb.root).some((p) => p.sessionId === ev.info.sessionId),
+            );
+            if (exists) return prev;
+            const pane: PaneNode = {
+              kind: 'pane',
+              id: nextUiId('pane'),
+              sessionId: ev.info.sessionId,
+              title: ev.info.title,
+            };
+            const tab: TabState = {
+              id: nextUiId('tab'),
+              title: ev.info.title,
+              root: pane,
+              activePaneId: pane.id,
+              mcpClientName: ev.clientName,
+            };
+            setActiveTabId(tab.id);
+            setActiveSection('terminals');
+            return [...prev, tab];
+          });
+        });
+
         // M4 UI reload attach recovery (§7.7 / §10): if Rust core already has active sessions
         // (e.g. after WebView reload), re-attach to them via SessionBuffer instead of spawning duplicates!
         const existingCoreSessions = boot.smokeMode
@@ -447,6 +487,8 @@ export const App: React.FC = () => {
       unlistenShell?.();
       unlistenSftp?.();
       unlistenPf?.();
+      unlistenMcpApproval?.();
+      unlistenMcpSession?.();
     };
   }, [hydratePersistedNode, spawnLocalPane, refreshEntities]);
 
@@ -843,11 +885,25 @@ export const App: React.FC = () => {
     [handleSendSnippet],
   );
 
+  const handleRespondMcpApproval = useCallback(
+    async (requestId: string, decision: McpApprovalDecision) => {
+      setMcpApprovalQueue((prev) => prev.filter((item) => item.requestId !== requestId));
+      try {
+        await mcpRespondApproval(requestId, decision);
+      } catch {
+        // timeout or request already resolved
+      }
+    },
+    [],
+  );
+
   // Global keyboard shortcuts (driven dynamically by settings.shortcuts, §6.12)
   useEffect(() => {
     const sc = { ...DEFAULT_SHORTCUTS, ...(settings?.shortcuts ?? {}) };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (settingsOpen || pasteRequest || promptQueue.length > 0) return;
+      if (settingsOpen || pasteRequest || promptQueue.length > 0 || mcpApprovalQueue.length > 0) {
+        return;
+      }
       const target = e.target as HTMLElement | null;
       const isTextInput =
         target &&
@@ -911,6 +967,7 @@ export const App: React.FC = () => {
     settingsOpen,
     pasteRequest,
     promptQueue.length,
+    mcpApprovalQueue.length,
     tabs,
     activeTabId,
     handleNewTab,
@@ -1026,6 +1083,15 @@ export const App: React.FC = () => {
         keywords: 'export import backup flip bundle putty',
         run: () => {
           setSettingsTab('data');
+          setSettingsOpen(true);
+        },
+      },
+      {
+        id: 'open-mcp-settings',
+        label: t('palette.openMcp'),
+        keywords: 'mcp ai claude cursor codex vscode server client audit scope',
+        run: () => {
+          setSettingsTab('mcp');
           setSettingsOpen(true);
         },
       },
@@ -1406,6 +1472,13 @@ export const App: React.FC = () => {
         prompt={promptQueue[0] ?? null}
         t={t}
         onRespond={handleRespondPrompt}
+      />
+
+      <McpApprovalModal
+        request={mcpApprovalQueue[0] ?? null}
+        queueLength={mcpApprovalQueue.length}
+        t={t}
+        onRespond={handleRespondMcpApproval}
       />
 
       <HistoryModal

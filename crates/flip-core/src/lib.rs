@@ -3,6 +3,7 @@ pub mod cli;
 pub mod crypto;
 pub mod error;
 pub mod keychain;
+pub mod mcp;
 pub mod paths;
 pub mod pf;
 pub mod pty;

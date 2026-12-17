@@ -35,6 +35,7 @@ import {
   formatShortcutDisplay,
   type ShortcutAction,
 } from '../lib/shortcuts';
+import { DEFAULT_MCP_SETTINGS, McpSettingsPanel } from './McpSettingsPanel';
 
 export type SettingsTab =
   | 'terminal'
@@ -44,6 +45,7 @@ export type SettingsTab =
   | 'shortcuts'
   | 'appearance'
   | 'data'
+  | 'mcp'
   | 'security';
 
 interface SettingsModalProps {
@@ -129,6 +131,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setDraft({
         ...settings,
         shortcuts: { ...DEFAULT_SHORTCUTS, ...(settings.shortcuts ?? {}) },
+        mcp: { ...DEFAULT_MCP_SETTINGS, ...(settings.mcp ?? {}) },
       });
       setPassphrase('');
       setVaultMessage(null);
@@ -276,6 +279,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             onClick={() => setTab('data')}
           >
             {t('settings.tab.data')}
+          </button>
+          <button
+            className={`settings-tab ${tab === 'mcp' ? 'active' : ''}`}
+            onClick={() => setTab('mcp')}
+          >
+            {t('settings.tab.mcp')}
           </button>
           <button
             className={`settings-tab ${tab === 'security' ? 'active' : ''}`}
@@ -1567,6 +1576,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 )}
               </div>
             </div>
+          )}
+
+          {tab === 'mcp' && (
+            <McpSettingsPanel draft={draft} t={t} onCommitSettings={commit} />
           )}
 
           {tab === 'security' && (

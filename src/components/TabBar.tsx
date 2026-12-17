@@ -60,6 +60,14 @@ export const TabBar: React.FC<TabBarProps> = ({
                 onClick={() => onSelectTab(tab.id)}
               >
                 <span className={`status-dot status-${status}`} />
+                {tab.mcpClientName && (
+                  <span
+                    className="tab-mcp-badge"
+                    title={`MCP: ${tab.mcpClientName}`}
+                  >
+                    {t('tab.mcpBadge')}
+                  </span>
+                )}
                 <span className="tab-title">{tab.title}</span>
                 {panes.length > 1 && (
                   <span className="tab-pane-count">{panes.length}</span>

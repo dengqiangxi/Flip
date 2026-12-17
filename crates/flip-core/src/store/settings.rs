@@ -258,6 +258,60 @@ impl Default for ShortcutSettings {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpSettings {
+    /// Disabled by default for strict security (§6.16).
+    #[serde(default)]
+    pub server_enabled: bool,
+    #[serde(default)]
+    pub auto_launch: bool,
+    #[serde(default = "default_mcp_approval_timeout")]
+    pub approval_timeout_secs: u64,
+    #[serde(default = "default_mcp_max_lines")]
+    pub max_output_lines: usize,
+    #[serde(default = "default_mcp_max_bytes")]
+    pub max_output_bytes: usize,
+    #[serde(default = "default_mcp_max_sftp_bytes")]
+    pub max_sftp_read_bytes: usize,
+    #[serde(default = "default_mcp_cmd_timeout")]
+    pub command_timeout_secs: u64,
+    /// High-risk config export/import tools are NOT exposed by default (§6.16A).
+    #[serde(default)]
+    pub expose_config_tools: bool,
+}
+
+fn default_mcp_approval_timeout() -> u64 {
+    60
+}
+fn default_mcp_max_lines() -> usize {
+    2000
+}
+fn default_mcp_max_bytes() -> usize {
+    256 * 1024
+}
+fn default_mcp_max_sftp_bytes() -> usize {
+    1024 * 1024
+}
+fn default_mcp_cmd_timeout() -> u64 {
+    30
+}
+
+impl Default for McpSettings {
+    fn default() -> Self {
+        Self {
+            server_enabled: false,
+            auto_launch: false,
+            approval_timeout_secs: default_mcp_approval_timeout(),
+            max_output_lines: default_mcp_max_lines(),
+            max_output_bytes: default_mcp_max_bytes(),
+            max_sftp_read_bytes: default_mcp_max_sftp_bytes(),
+            command_timeout_secs: default_mcp_cmd_timeout(),
+            expose_config_tools: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -273,6 +327,8 @@ pub struct AppSettings {
     pub recording: RecordingSettings,
     #[serde(default)]
     pub shortcuts: ShortcutSettings,
+    #[serde(default)]
+    pub mcp: McpSettings,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

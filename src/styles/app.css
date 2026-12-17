@@ -1983,3 +1983,87 @@ button:disabled {
   white-space: pre-wrap;
   word-break: break-word;
 }
+
+/* =========================================================================
+   M6 MCP Integration (Badge, Scope Grid, Approval Modal, Server Cards)
+   ========================================================================= */
+
+.tab-mcp-badge {
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(94, 155, 255, 0.22);
+  border: 1px solid var(--ui-accent);
+  color: var(--ui-accent);
+  flex-shrink: 0;
+}
+
+.mcp-num-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.mcp-status-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--ui-border);
+  background: var(--ui-bg);
+}
+
+.mcp-client-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--ui-border);
+  background: var(--ui-bg);
+}
+
+.mcp-scope-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.mcp-scope-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--ui-border);
+  background: var(--ui-surface);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.mcp-scope-pill.active {
+  border-color: var(--ui-accent);
+  color: var(--ui-text);
+}
+
+.mcp-scope-pill.write.active {
+  border-color: var(--ui-danger);
+}
+
+.btn-danger {
+  padding: 7px 14px;
+  border-radius: 6px;
+  border: 1px solid var(--ui-danger);
+  background: var(--ui-danger);
+  color: #ffffff;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-danger:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}

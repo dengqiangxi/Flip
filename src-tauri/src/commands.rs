@@ -13,6 +13,14 @@ use flip_core::bundle::{
 };
 use flip_core::crypto::VaultStatus;
 use flip_core::error::{FlipError, FlipErrorPayload};
+use flip_core::mcp::ALL_MCP_SCOPES;
+use flip_core::mcp::client::{
+    McpServerHealthReport, export_mcp_servers_json, health_check_mcp_server,
+    import_mcp_servers_json,
+};
+use flip_core::mcp::config_gen::{McpClientConfigSnippet, generate_client_config_snippet};
+use flip_core::mcp::control::{McpApprovalDecision, McpRuntime, McpServerRuntimeStatus};
+use flip_core::mcp::store::{McpAuditLogRecord, McpClientRecord, McpServerInput};
 use flip_core::paths::{AdvisoryLock, FlipPaths};
 use flip_core::pf::{PortForwardManager, PortForwardState};
 use flip_core::pty::buffer::AttachSnapshotMeta;
@@ -46,7 +54,7 @@ use flip_core::store::entities::{
 };
 use flip_core::store::history::CommandHistoryRecord;
 use flip_core::store::settings::{AppSettings, ThemeDefinition, parse_external_theme_json};
-use flip_core::store::{Store, new_uuid_v7};
+use flip_core::store::{McpServerRecord, Store, new_uuid_v7};
 use serde::Serialize;
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, State};
@@ -60,6 +68,7 @@ pub struct AppState {
     pub sessions: Arc<SessionManager>,
     pub sftp: Arc<SftpManager>,
     pub pf: Arc<PortForwardManager>,
+    pub mcp: Arc<McpRuntime>,
 }
 
 #[derive(Debug, Serialize)]
@@ -613,7 +622,9 @@ pub fn close_session(
     session_id: String,
     state: State<'_, AppState>,
 ) -> Result<(), FlipErrorPayload> {
-    state.sessions.close_session(&session_id).map_err(map_err)
+    let res = state.sessions.close_session(&session_id).map_err(map_err);
+    state.mcp.clear_session_allowlist(&session_id);
+    res
 }
 
 #[tauri::command]
@@ -1444,7 +1455,181 @@ pub fn finish_smoke_test(
         let pretty = serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into());
         let _ = std::fs::write(&path, pretty);
     }
+    state.mcp.stop_control_server();
     state.sessions.close_all();
     app.exit(0);
     Ok(())
+}
+
+// =========================================================================
+// M6 MCP Integration (Server Management, Approvals, Audit, External Client)
+// =========================================================================
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerImportResult {
+    pub imported: usize,
+    pub warnings: Vec<String>,
+}
+
+#[tauri::command]
+pub fn mcp_get_status_cmd(state: State<'_, AppState>) -> McpServerRuntimeStatus {
+    state.mcp.status()
+}
+
+#[tauri::command]
+pub fn mcp_respond_approval_cmd(
+    request_id: String,
+    decision: McpApprovalDecision,
+    state: State<'_, AppState>,
+) -> bool {
+    state.mcp.respond_approval(&request_id, decision)
+}
+
+#[tauri::command]
+pub fn mcp_list_clients_cmd(
+    state: State<'_, AppState>,
+) -> Result<Vec<McpClientRecord>, FlipErrorPayload> {
+    state.store.list_mcp_clients().map_err(map_err)
+}
+
+#[tauri::command]
+pub fn mcp_update_client_scopes_cmd(
+    client_id: String,
+    scopes: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<(), FlipErrorPayload> {
+    let filtered: Vec<String> = scopes
+        .into_iter()
+        .filter(|s| ALL_MCP_SCOPES.contains(&s.as_str()))
+        .collect();
+    state
+        .store
+        .update_mcp_client_scopes(&client_id, &filtered)
+        .map_err(map_err)?;
+    if !filtered.iter().any(|s| s == "sessions:exec") {
+        state.mcp.clear_client_allowlist(&client_id);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn mcp_revoke_client_cmd(
+    client_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), FlipErrorPayload> {
+    state.store.revoke_mcp_client(&client_id).map_err(map_err)?;
+    state.mcp.clear_client_allowlist(&client_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn mcp_list_audit_logs_cmd(
+    limit: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<Vec<McpAuditLogRecord>, FlipErrorPayload> {
+    state
+        .store
+        .list_mcp_audit_logs(limit.unwrap_or(100))
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn mcp_clear_audit_logs_cmd(state: State<'_, AppState>) -> Result<(), FlipErrorPayload> {
+    state.store.clear_mcp_audit_logs().map_err(map_err)
+}
+
+#[tauri::command]
+pub fn mcp_generate_client_config_cmd(
+    client: String,
+) -> Result<McpClientConfigSnippet, FlipErrorPayload> {
+    generate_client_config_snippet(&client).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn mcp_list_servers_cmd(
+    state: State<'_, AppState>,
+) -> Result<Vec<McpServerRecord>, FlipErrorPayload> {
+    state.store.list_mcp_servers().map_err(map_err)
+}
+
+#[tauri::command]
+pub fn mcp_save_server_cmd(
+    input: McpServerInput,
+    state: State<'_, AppState>,
+) -> Result<McpServerRecord, FlipErrorPayload> {
+    state.store.save_mcp_server(&input).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn mcp_delete_server_cmd(
+    id: String,
+    state: State<'_, AppState>,
+) -> Result<(), FlipErrorPayload> {
+    state.store.delete_mcp_server(&id).map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn mcp_health_check_server_cmd(
+    id: String,
+    state: State<'_, AppState>,
+) -> Result<McpServerHealthReport, FlipErrorPayload> {
+    let store = Arc::clone(&state.store);
+    health_check_mcp_server(&store, &id).await.map_err(map_err)
+}
+
+#[tauri::command]
+pub fn mcp_export_servers_json_cmd(
+    state: State<'_, AppState>,
+) -> Result<String, FlipErrorPayload> {
+    export_mcp_servers_json(&state.store).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn mcp_import_servers_json_cmd(
+    raw_json: String,
+    state: State<'_, AppState>,
+) -> Result<McpServerImportResult, FlipErrorPayload> {
+    let (imported, warnings) =
+        import_mcp_servers_json(&state.store, &raw_json).map_err(map_err)?;
+    Ok(McpServerImportResult { imported, warnings })
+}
+
+#[tauri::command]
+pub fn list_secret_names_cmd(state: State<'_, AppState>) -> Result<Vec<String>, FlipErrorPayload> {
+    state.store.list_secret_names().map_err(map_err)
+}
+
+#[tauri::command]
+pub fn set_named_secret_cmd(
+    name: String,
+    value: String,
+    state: State<'_, AppState>,
+) -> Result<(), FlipErrorPayload> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+    {
+        return Err(FlipError::InvalidArgument(
+            "secret name must contain only ASCII letters, digits, '_', '-', or '.'".into(),
+        )
+        .to_payload());
+    }
+    if value.is_empty() {
+        return Err(FlipError::InvalidArgument("secret value cannot be empty".into()).to_payload());
+    }
+    state
+        .store
+        .set_secret(trimmed, value.as_bytes())
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn delete_named_secret_cmd(
+    name: String,
+    state: State<'_, AppState>,
+) -> Result<(), FlipErrorPayload> {
+    state.store.delete_secret(name.trim()).map_err(map_err)
 }

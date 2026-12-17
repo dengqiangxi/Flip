@@ -13,6 +13,9 @@ use crate::bundle::{
 };
 use crate::crypto::VaultStatus;
 use crate::keychain::{KeychainBackend, MacOsKeychain, UnavailableKeychain};
+use crate::mcp::config_gen::generate_client_config_snippet;
+use crate::mcp::proxy::{probe_running_control, run_mcp_http_proxy, run_mcp_stdio_proxy};
+use crate::mcp::ControlFile;
 use crate::paths::{AdvisoryLock, FlipPaths};
 use crate::pty::{detect_default_shell, list_available_shells};
 use crate::store::Store;
@@ -40,6 +43,39 @@ enum Commands {
     Config {
         #[command(subcommand)]
         action: ConfigAction,
+    },
+    /// Model Context Protocol (MCP) server bridge, client config generator, and status
+    Mcp {
+        #[command(subcommand)]
+        action: McpAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum McpAction {
+    /// Start flip MCP bridge (default: stdio via official rmcp SDK; optional loopback --http)
+    Serve {
+        /// Run MCP server over stdio (default; stdout strictly reserved for JSON-RPC)
+        #[arg(long)]
+        stdio: bool,
+        /// Optional loopback HTTP JSON-RPC listen address (e.g. 127.0.0.1:48321; non-loopback refused)
+        #[arg(long)]
+        http: Option<String>,
+    },
+    /// Generate a zero-secret MCP client configuration snippet (claude, cursor, codex, vscode)
+    Config {
+        /// Target MCP client: claude, cursor, codex, or vscode
+        #[arg(long, default_value = "claude")]
+        client: String,
+        /// Output machine-readable JSON metadata + snippet
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check whether flip GUI core and MCP control server are running
+    Status {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -208,6 +244,7 @@ where
             None => CliOutcome::LaunchGui,
             Some(Commands::Doctor { json }) => CliOutcome::Exit(run_doctor(json)),
             Some(Commands::Config { action }) => CliOutcome::Exit(run_config(action)),
+            Some(Commands::Mcp { action }) => CliOutcome::Exit(run_mcp(action)),
         },
         Err(err) => {
             let code = if err.use_stderr() { 2 } else { 0 };
@@ -793,6 +830,131 @@ fn run_config(action: ConfigAction) -> i32 {
     }
 }
 
+fn run_mcp(action: McpAction) -> i32 {
+    match action {
+        McpAction::Serve { stdio, http } => {
+            if stdio && http.is_some() {
+                eprintln!("flip mcp serve error: --stdio and --http cannot be used together");
+                return 2;
+            }
+            let paths = match FlipPaths::resolve() {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("flip mcp serve error: {e}");
+                    return 1;
+                }
+            };
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("flip mcp serve runtime init failed: {e}");
+                    return 1;
+                }
+            };
+            let res = if let Some(addr) = http {
+                rt.block_on(run_mcp_http_proxy(paths.data_dir, &addr))
+            } else {
+                rt.block_on(run_mcp_stdio_proxy(paths.data_dir))
+            };
+            match res {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("flip mcp serve error: {e}");
+                    1
+                }
+            }
+        }
+        McpAction::Config { client, json } => match generate_client_config_snippet(&client) {
+            Ok(cfg) => {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&cfg).unwrap_or_else(|_| "{}".into())
+                    );
+                } else {
+                    eprintln!(
+                        "# flip MCP client config for '{}' (suggested file: {})",
+                        cfg.client, cfg.target_file_hint
+                    );
+                    println!("{}", cfg.snippet);
+                }
+                0
+            }
+            Err(e) => {
+                eprintln!("flip mcp config error: {e}");
+                2
+            }
+        },
+        McpAction::Status { json } => {
+            let paths = match FlipPaths::resolve() {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("flip mcp status error: {e}");
+                    return 1;
+                }
+            };
+            let control_path = ControlFile::path_in(&paths.data_dir).display().to_string();
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("flip mcp status runtime error: {e}");
+                    return 1;
+                }
+            };
+            match rt.block_on(probe_running_control(&paths.data_dir)) {
+                Ok((ctrl, health)) => {
+                    if json {
+                        let out = serde_json::json!({
+                            "running": true,
+                            "serverEnabled": health.server_enabled,
+                            "pid": health.pid,
+                            "version": health.version,
+                            "port": ctrl.port,
+                            "controlPath": control_path,
+                        });
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into())
+                        );
+                    } else {
+                        println!(
+                            "flip running (pid={}, version={}, control=127.0.0.1:{}, mcpServerEnabled={})",
+                            health.pid,
+                            health.version,
+                            ctrl.port,
+                            health.server_enabled
+                        );
+                    }
+                    0
+                }
+                Err(e) => {
+                    if json {
+                        let out = serde_json::json!({
+                            "running": false,
+                            "serverEnabled": false,
+                            "controlPath": control_path,
+                            "error": e.to_string(),
+                        });
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into())
+                        );
+                    } else {
+                        eprintln!("flip not running: {e}");
+                    }
+                    1
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -814,6 +976,14 @@ mod tests {
         );
         assert_eq!(
             try_dispatch_early_from(["flip", "config", "--help"]),
+            CliOutcome::Exit(0)
+        );
+        assert_eq!(
+            try_dispatch_early_from(["flip", "mcp", "--help"]),
+            CliOutcome::Exit(0)
+        );
+        assert_eq!(
+            try_dispatch_early_from(["flip", "mcp", "config", "--client", "claude", "--json"]),
             CliOutcome::Exit(0)
         );
         assert_eq!(

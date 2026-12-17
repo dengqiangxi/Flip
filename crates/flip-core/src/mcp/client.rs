@@ -1,0 +1,478 @@
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+use rmcp::ServiceExt;
+use rmcp::model::{ClientCapabilities, ClientConfig, Implementation};
+use rmcp::transport::child_process::{TokioChildProcess, process_wrap::tokio::CommandWrap};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use zeroize::Zeroizing;
+
+use crate::error::{FlipError, FlipResult};
+use crate::mcp::store::McpServerInput;
+use crate::store::{McpServerRecord, Store};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalMcpToolSummary {
+    pub name: String,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerHealthReport {
+    pub server_id: String,
+    pub server_name: String,
+    pub transport: String,
+    pub ok: bool,
+    pub remote_server_name: Option<String>,
+    pub remote_server_version: Option<String>,
+    pub tools: Vec<ExternalMcpToolSummary>,
+    pub latency_ms: u64,
+    pub error: Option<String>,
+}
+
+/// Resolve `${secret:NAME}` placeholders using the DEK-encrypted `secrets` table in memory ONLY (§6.16B).
+pub fn resolve_secret_placeholders(store: &Store, raw: &str) -> FlipResult<Zeroizing<String>> {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("${secret:") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + "${secret:".len()..];
+        let Some(end) = after.find('}') else {
+            out.push_str(&rest[start..]);
+            return Ok(Zeroizing::new(out));
+        };
+        let name = after[..end].trim();
+        let val_bytes = store.get_secret(name)?.ok_or_else(|| {
+            FlipError::NotFound(format!("referenced secret '${{secret:{name}}}' not found in vault"))
+        })?;
+        let val_str = String::from_utf8(val_bytes.to_vec())
+            .map_err(|_| FlipError::Crypto(format!("secret '{name}' is not valid UTF-8")))?;
+        out.push_str(&val_str);
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(Zeroizing::new(out))
+}
+
+/// Run an MCP health check (`initialize` -> `tools/list`) against a configured external MCP server (§6.16B).
+/// Uses official `rmcp 3.15` `TokioChildProcess` for stdio servers and loopback HTTP JSON-RPC for local Streamable HTTP.
+pub async fn health_check_mcp_server(
+    store: &Store,
+    server_id: &str,
+) -> FlipResult<McpServerHealthReport> {
+    let server = store
+        .list_mcp_servers()?
+        .into_iter()
+        .find(|s| s.id == server_id)
+        .ok_or_else(|| FlipError::NotFound(format!("MCP server not found: {server_id}")))?;
+
+    let started = Instant::now();
+    let res = match server.transport.as_str() {
+        "stdio" => health_check_stdio(store, &server).await,
+        "streamable_http" => health_check_streamable_http(store, &server).await,
+        other => Err(FlipError::InvalidArgument(format!(
+            "unsupported transport '{other}'"
+        ))),
+    };
+
+    let latency_ms = started.elapsed().as_millis() as u64;
+    match res {
+        Ok((rname, rver, tools)) => Ok(McpServerHealthReport {
+            server_id: server.id,
+            server_name: server.name,
+            transport: server.transport,
+            ok: true,
+            remote_server_name: rname,
+            remote_server_version: rver,
+            tools,
+            latency_ms,
+            error: None,
+        }),
+        Err(e) => Ok(McpServerHealthReport {
+            server_id: server.id,
+            server_name: server.name,
+            transport: server.transport,
+            ok: false,
+            remote_server_name: None,
+            remote_server_version: None,
+            tools: Vec::new(),
+            latency_ms,
+            error: Some(e.to_string()),
+        }),
+    }
+}
+
+async fn health_check_stdio(
+    store: &Store,
+    server: &McpServerRecord,
+) -> FlipResult<(Option<String>, Option<String>, Vec<ExternalMcpToolSummary>)> {
+    let cmd_str = server
+        .command
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| FlipError::InvalidArgument("stdio server missing command".into()))?;
+    let args: Vec<String> = server
+        .args_json
+        .as_deref()
+        .and_then(|j| serde_json::from_str(j).ok())
+        .unwrap_or_default();
+    let env_refs: BTreeMap<String, String> = server
+        .env_refs_json
+        .as_deref()
+        .and_then(|j| serde_json::from_str(j).ok())
+        .unwrap_or_default();
+
+    let mut resolved_env: Vec<(String, Zeroizing<String>)> = Vec::new();
+    for (k, v) in env_refs {
+        let rv = resolve_secret_placeholders(store, &v)?;
+        resolved_env.push((k, rv));
+    }
+
+    let cmd_owned = cmd_str.to_string();
+    let cmd = CommandWrap::with_new(&cmd_owned, move |c| {
+        c.args(&args);
+        for (k, v) in &resolved_env {
+            c.env(k, v.as_str());
+        }
+    });
+
+    let transport = TokioChildProcess::new(cmd)
+        .map_err(|e| FlipError::Io(std::io::Error::other(format!("spawn stdio MCP server failed: {e}"))))?;
+
+    let client_cfg = ClientConfig::new(
+        ClientCapabilities::default(),
+        Implementation::new("flip", env!("CARGO_PKG_VERSION")),
+    );
+
+    let running = tokio::time::timeout(Duration::from_secs(12), client_cfg.serve(transport))
+        .await
+        .map_err(|_| FlipError::Cancelled("MCP stdio initialize timed out (12s)".into()))?
+        .map_err(|e| FlipError::Storage(format!("MCP stdio initialize failed: {e}")))?;
+
+    let peer_info = running.peer_info();
+    let rname = peer_info
+        .as_ref()
+        .and_then(|p| p.server_info.as_ref())
+        .map(|s| s.name.clone());
+    let rver = peer_info
+        .as_ref()
+        .and_then(|p| p.server_info.as_ref())
+        .map(|s| s.version.clone());
+
+    let tools_res = tokio::time::timeout(Duration::from_secs(10), running.list_tools(None))
+        .await
+        .map_err(|_| FlipError::Cancelled("MCP stdio tools/list timed out (10s)".into()))?
+        .map_err(|e| FlipError::Storage(format!("MCP stdio tools/list failed: {e}")))?;
+
+    let tools = tools_res
+        .tools
+        .into_iter()
+        .map(|t| ExternalMcpToolSummary {
+            name: t.name.to_string(),
+            description: t.description.map(|d| d.to_string()),
+        })
+        .collect();
+
+    let _ = running.cancel().await;
+    Ok((rname, rver, tools))
+}
+
+async fn health_check_streamable_http(
+    store: &Store,
+    server: &McpServerRecord,
+) -> FlipResult<(Option<String>, Option<String>, Vec<ExternalMcpToolSummary>)> {
+    let url = server
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| FlipError::InvalidArgument("streamable_http server missing url".into()))?;
+
+    let auth_header = if let Some(ref aref) = server.auth_ref {
+        Some(resolve_secret_placeholders(store, aref)?)
+    } else {
+        None
+    };
+
+    // Strictly validate loopback http://127.0.0.1[:port][/...], http://localhost[:port][/...], or http://[::1][:port][/...]
+    if crate::mcp::is_strict_loopback_http_url(url) {
+        let rest = &url["http://".len()..];
+        let (authority, path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, "/"),
+        };
+        let (connect_host, port) = if let Some(after_v6) = authority.strip_prefix("[::1]") {
+            let p = if let Some(ps) = after_v6.strip_prefix(':') {
+                ps.parse::<u16>().map_err(|_| {
+                    FlipError::InvalidArgument(format!("invalid port in loopback URL '{url}'"))
+                })?
+            } else {
+                80u16
+            };
+            ("::1", p)
+        } else if let Some((_, ps)) = authority.split_once(':') {
+            let p = ps.parse::<u16>().map_err(|_| {
+                FlipError::InvalidArgument(format!("invalid port in loopback URL '{url}'"))
+            })?;
+            ("127.0.0.1", p)
+        } else {
+            ("127.0.0.1", 80u16)
+        };
+
+        let post_rpc = |payload: serde_json::Value| {
+            let auth_c = auth_header.as_ref().map(|z| z.as_str().to_string());
+            let path_owned = path.to_string();
+            let host_hdr = authority.to_string();
+            async move {
+                let mut stream = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    TcpStream::connect((connect_host, port)),
+                )
+                .await
+                .map_err(|_| FlipError::Cancelled("HTTP MCP connect timed out".into()))??;
+
+                let body = serde_json::to_vec(&payload).unwrap_or_default();
+                let mut req = format!(
+                    "POST {path_owned} HTTP/1.1\r\nHost: {host_hdr}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    body.len()
+                );
+                if let Some(ah) = auth_c {
+                    let val = if ah.to_ascii_lowercase().starts_with("bearer ") {
+                        ah
+                    } else {
+                        format!("Bearer {ah}")
+                    };
+                    req.push_str(&format!("Authorization: {val}\r\n"));
+                }
+                req.push_str("\r\n");
+                stream.write_all(req.as_bytes()).await?;
+                stream.write_all(&body).await?;
+                stream.flush().await?;
+
+                // Bounded 10s read + 2 MiB cap so a misbehaving HTTP endpoint cannot hang or OOM flip
+                const MAX_RESP_BYTES: usize = 2 * 1024 * 1024;
+                let mut resp = Vec::with_capacity(4096);
+                let mut chunk = [0u8; 4096];
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        let n = stream.read(&mut chunk).await?;
+                        if n == 0 {
+                            break;
+                        }
+                        if resp.len().saturating_add(n) > MAX_RESP_BYTES {
+                            return Err(std::io::Error::other(
+                                "HTTP MCP health-check response exceeded 2 MiB limit",
+                            ));
+                        }
+                        resp.extend_from_slice(&chunk[..n]);
+                    }
+                    Ok::<(), std::io::Error>(())
+                })
+                .await
+                .map_err(|_| FlipError::Cancelled("HTTP MCP response read timed out (10s)".into()))??;
+
+                let split = resp
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .ok_or_else(|| FlipError::Storage("malformed HTTP response".into()))?;
+                let head = String::from_utf8_lossy(&resp[..split]);
+                let status_code: u16 = head
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                if !(200..300).contains(&status_code) {
+                    return Err(FlipError::Storage(format!(
+                        "HTTP MCP endpoint returned HTTP {status_code}"
+                    )));
+                }
+                let val: serde_json::Value = serde_json::from_slice(&resp[split + 4..])
+                    .map_err(|e| FlipError::Storage(format!("invalid MCP HTTP JSON: {e}")))?;
+                if let Some(err_obj) = val.get("error") {
+                    let emsg = err_obj
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("JSON-RPC error");
+                    return Err(FlipError::Storage(format!("MCP JSON-RPC error: {emsg}")));
+                }
+                Ok::<serde_json::Value, FlipError>(val)
+            }
+        };
+
+        let init_resp = post_rpc(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "flip", "version": env!("CARGO_PKG_VERSION") }
+            }
+        }))
+        .await?;
+        let rname = init_resp
+            .pointer("/result/serverInfo/name")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let rver = init_resp
+            .pointer("/result/serverInfo/version")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+
+        let list_resp = post_rpc(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        }))
+        .await?;
+        let tools_arr = list_resp
+            .pointer("/result/tools")
+            .and_then(|v| v.as_array())
+            .or_else(|| list_resp.pointer("/result").and_then(|v| v.as_array()));
+        let mut tools = Vec::new();
+        if let Some(arr) = tools_arr {
+            for t in arr {
+                if let Some(n) = t.get("name").and_then(|v| v.as_str()) {
+                    tools.push(ExternalMcpToolSummary {
+                        name: n.to_string(),
+                        description: t
+                            .get("description")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
+                    });
+                }
+            }
+        }
+        return Ok((rname, rver, tools));
+    }
+
+    Err(FlipError::InvalidArgument(
+        "remote HTTPS Streamable HTTP health check requires TLS client (loopback HTTP supported directly; HTTPS servers can be saved for V2 AI client)"
+            .into(),
+    ))
+}
+
+/// Export configured `mcp_servers` as Claude Desktop / Cursor compatible `mcpServers` JSON (secret refs ONLY, zero plaintext!).
+pub fn export_mcp_servers_json(store: &Store) -> FlipResult<String> {
+    let servers = store.list_mcp_servers()?;
+    let mut map = serde_json::Map::new();
+    for s in servers {
+        let mut entry = serde_json::Map::new();
+        if s.transport == "stdio" {
+            if let Some(cmd) = s.command {
+                entry.insert("command".into(), serde_json::Value::String(cmd));
+            }
+            if let Some(args_j) = s.args_json
+                && let Ok(args_v) = serde_json::from_str::<serde_json::Value>(&args_j)
+            {
+                entry.insert("args".into(), args_v);
+            }
+            if let Some(env_j) = s.env_refs_json
+                && let Ok(env_v) = serde_json::from_str::<serde_json::Value>(&env_j)
+            {
+                entry.insert("env".into(), env_v);
+            }
+        } else {
+            entry.insert("transport".into(), serde_json::Value::String(s.transport));
+            if let Some(u) = s.url {
+                entry.insert("url".into(), serde_json::Value::String(u));
+            }
+            if let Some(aref) = s.auth_ref {
+                entry.insert("authRef".into(), serde_json::Value::String(aref));
+            }
+        }
+        map.insert(s.name, serde_json::Value::Object(entry));
+    }
+    let root = serde_json::json!({ "mcpServers": map });
+    serde_json::to_string_pretty(&root).map_err(|e| FlipError::Storage(e.to_string()))
+}
+
+/// Import Claude Desktop / Cursor `{"mcpServers": {...}}` JSON into `mcp_servers` table (§6.16B).
+/// Preserves `${secret:NAME}` references; warns if any raw env value looks like a plaintext secret!
+pub fn import_mcp_servers_json(store: &Store, raw_json: &str) -> FlipResult<(usize, Vec<String>)> {
+    let val: serde_json::Value = serde_json::from_str(raw_json)
+        .map_err(|e| FlipError::InvalidArgument(format!("invalid mcpServers JSON: {e}")))?;
+    let servers_obj = val
+        .get("mcpServers")
+        .or_else(|| val.get("servers"))
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| {
+            FlipError::InvalidArgument("JSON must contain an 'mcpServers' or 'servers' object".into())
+        })?;
+
+    let mut count = 0usize;
+    let mut warnings = Vec::new();
+    for (name, cfg) in servers_obj {
+        let Some(obj) = cfg.as_object() else {
+            continue;
+        };
+        let url = obj
+            .get("url")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let command = obj
+            .get("command")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let transport = if url.is_some() {
+            "streamable_http".to_string()
+        } else {
+            "stdio".to_string()
+        };
+        let args: Vec<String> = obj
+            .get("args")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut env_refs = BTreeMap::new();
+        if let Some(env_obj) = obj.get("env").and_then(|v| v.as_object()) {
+            for (k, v) in env_obj {
+                if let Some(vs) = v.as_str() {
+                    let upper = k.to_ascii_uppercase();
+                    if !vs.starts_with("${secret:")
+                        && (upper.contains("KEY")
+                            || upper.contains("TOKEN")
+                            || upper.contains("SECRET")
+                            || upper.contains("PASS"))
+                    {
+                        warnings.push(format!(
+                            "Server '{name}' env '{k}' was NOT stored as plaintext; replaced with '${{secret:{k}}}' — save its value in Vault Secrets."
+                        ));
+                        env_refs.insert(k.clone(), format!("${{secret:{k}}}"));
+                    } else {
+                        env_refs.insert(k.clone(), vs.to_string());
+                    }
+                }
+            }
+        }
+        let auth_ref = obj
+            .get("authRef")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+
+        store.save_mcp_server(&McpServerInput {
+            id: None,
+            name: name.clone(),
+            transport,
+            command,
+            args,
+            env_refs,
+            url,
+            auth_ref,
+            enabled: false,
+        })?;
+        count += 1;
+    }
+
+    Ok((count, warnings))
+}

@@ -523,6 +523,41 @@ impl SftpManager {
         result
     }
 
+    /// Stream at most `max_bytes` from a remote file directly in memory (zero temp file on disk; never downloads oversized files).
+    pub async fn read_remote_bytes_bounded(
+        &self,
+        sftp_id: &str,
+        remote_path: &str,
+        max_bytes: usize,
+    ) -> FlipResult<(Vec<u8>, bool)> {
+        let sftp = self.get_sftp(sftp_id)?;
+        let mut remote_f = sftp
+            .open(remote_path)
+            .await
+            .map_err(|e| map_sftp_error("read open", e))?;
+        let cap = max_bytes.saturating_add(1);
+        let mut out = Vec::with_capacity(cap.min(64 * 1024));
+        let mut chunk = vec![0u8; 32 * 1024];
+        let mut truncated = false;
+        while out.len() < cap {
+            let want = (cap - out.len()).min(chunk.len());
+            let n = remote_f
+                .read(&mut chunk[..want])
+                .await
+                .map_err(|e| FlipError::Io(std::io::Error::other(format!("sftp read: {e}"))))?;
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&chunk[..n]);
+        }
+        let _ = remote_f.close().await;
+        if out.len() > max_bytes {
+            out.truncate(max_bytes);
+            truncated = true;
+        }
+        Ok((out, truncated))
+    }
+
     /// Stream download a remote file into `local_dir` using a sanitized filename (blocks `..` traversal!).
     pub async fn download_file_to_dir(
         &self,

@@ -1407,6 +1407,37 @@ impl SessionManager {
         Ok(info)
     }
 
+    pub fn session_output_offset(&self, session_id: &str) -> FlipResult<u64> {
+        let rt = self.get_runtime(session_id)?;
+        Ok(rt.buffer.total_bytes_written())
+    }
+
+    pub fn read_output_since(&self, session_id: &str, offset: u64) -> FlipResult<(Vec<u8>, u64, bool)> {
+        let rt = self.get_runtime(session_id)?;
+        Ok(rt.buffer.peek_since_offset(offset))
+    }
+
+    /// Read recent terminal output text bounded by BOTH `max_lines` and `max_bytes` (§6.16A).
+    pub fn read_terminal_tail(
+        &self,
+        session_id: &str,
+        max_lines: usize,
+        max_bytes: usize,
+    ) -> FlipResult<(String, bool)> {
+        let rt = self.get_runtime(session_id)?;
+        let (bytes, _total, mut truncated) = rt.buffer.peek_recent_bytes(max_bytes.max(1));
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        if max_lines > 0 {
+            let lines: Vec<&str> = text.lines().collect();
+            if lines.len() > max_lines {
+                truncated = true;
+                let kept = lines[lines.len() - max_lines..].join("\n");
+                return Ok((kept, truncated));
+            }
+        }
+        Ok((text, truncated))
+    }
+
     pub fn attach_session(&self, session_id: &str) -> FlipResult<AttachHandle> {
         let rt = self.get_runtime(session_id)?;
         let (snapshot, receiver) = rt.buffer.attach();

@@ -60,6 +60,17 @@ export interface ShortcutSettings {
   prevTab: string;
 }
 
+export interface McpSettings {
+  serverEnabled: boolean;
+  autoLaunch: boolean;
+  approvalTimeoutSecs: number;
+  maxOutputLines: number;
+  maxOutputBytes: number;
+  maxSftpReadBytes: number;
+  commandTimeoutSecs: number;
+  exposeConfigTools: boolean;
+}
+
 export interface AppSettings {
   terminal: TerminalSettings;
   appearance: AppearanceSettings;
@@ -67,6 +78,7 @@ export interface AppSettings {
   sftp: SftpSettings;
   recording: RecordingSettings;
   shortcuts: ShortcutSettings;
+  mcp: McpSettings;
 }
 
 export interface ThemeColors {
@@ -786,6 +798,7 @@ export interface TabState {
   title: string;
   root: SplitNode;
   activePaneId: string;
+  mcpClientName?: string | null;
 }
 
 export type NavSection =
@@ -973,4 +986,157 @@ export interface SnippetExpandPreview {
   resolved: string;
   unresolvedVars: string[];
   substitutedCount: number;
+}
+
+// =========================================================================
+// M6 MCP Integration (Server, Approvals, Audit, External Client)
+// =========================================================================
+
+export const ALL_MCP_SCOPES = [
+  'hosts:read',
+  'sessions:read',
+  'history:read',
+  'logs:read',
+  'sessions:write',
+  'sessions:exec',
+  'sftp:read',
+  'sftp:write',
+  'pf:write',
+  'config:write',
+] as const;
+
+export type McpScope = (typeof ALL_MCP_SCOPES)[number];
+
+export interface McpCallerIdentity {
+  clientName: string;
+  clientVersion: string;
+  transport: string;
+  executablePath: string | null;
+  ancestorChain: string[];
+  origin: string | null;
+  fingerprint: string;
+}
+
+export type McpApprovalDetail =
+  | {
+      kind: 'clientAuthorize';
+      caller: McpCallerIdentity;
+      requestedTool: string;
+      requiredScope: string;
+      suggestedScopes: string[];
+    }
+  | {
+      kind: 'toolConfirm';
+      clientId: string;
+      clientName: string;
+      tool: string;
+      targetLabel: string;
+      sessionId: string | null;
+      summary: string;
+      dangerous: boolean;
+      hasMetacharacters: boolean;
+      canAllowSessionPrefix: boolean;
+      suggestedPrefix: string | null;
+    };
+
+export interface McpApprovalRequest {
+  requestId: string;
+  timeoutSecs: number;
+  detail: McpApprovalDetail;
+}
+
+export interface McpApprovalDecision {
+  approved: boolean;
+  grantedScopes: string[];
+  allowSessionPrefix: string | null;
+}
+
+export interface McpSessionOpenedEvent {
+  info: SessionInfo;
+  clientName: string;
+}
+
+export interface McpServerRuntimeStatus {
+  enabled: boolean;
+  running: boolean;
+  port: number | null;
+  token: string | null;
+  controlPath: string;
+  activeClients: number;
+}
+
+export interface McpClientRecord {
+  id: string;
+  clientName: string;
+  clientFingerprint: string;
+  scopes: string[];
+  grantedAt: string;
+  lastUsedAt: string | null;
+  revokedAt: string | null;
+}
+
+export interface McpAuditLogRecord {
+  id: string;
+  ts: string;
+  clientId: string;
+  tool: string;
+  paramsSummary: string;
+  resultStatus: string;
+  sessionId: string | null;
+}
+
+export interface McpClientConfigSnippet {
+  client: string;
+  targetFileHint: string;
+  commandResolved: string;
+  snippet: string;
+  notes: string[];
+}
+
+export interface McpServerRecord {
+  id: string;
+  name: string;
+  transport: 'stdio' | 'streamable_http' | string;
+  command: string | null;
+  argsJson: string | null;
+  envRefsJson: string | null;
+  url: string | null;
+  authRef: string | null;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface McpServerInput {
+  id?: string | null;
+  name: string;
+  transport: 'stdio' | 'streamable_http';
+  command?: string | null;
+  args: string[];
+  envRefs: Record<string, string>;
+  url?: string | null;
+  authRef?: string | null;
+  enabled: boolean;
+}
+
+export interface ExternalMcpToolSummary {
+  name: string;
+  description: string | null;
+}
+
+export interface McpServerHealthReport {
+  serverId: string;
+  serverName: string;
+  transport: string;
+  ok: boolean;
+  remoteServerName: string | null;
+  remoteServerVersion: string | null;
+  tools: ExternalMcpToolSummary[];
+  latencyMs: number;
+  error: string | null;
+}
+
+export interface McpServerImportResult {
+  imported: number;
+  warnings: string[];
 }
