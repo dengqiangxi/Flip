@@ -121,7 +121,7 @@ pub fn generate_client_config_snippet(client: &str) -> FlipResult<McpClientConfi
             });
             Ok(McpClientConfigSnippet {
                 client: "antigravity".into(),
-                target_file_hint: "~/.gemini/antigravity/mcp_config.json".into(),
+                target_file_hint: "~/.gemini/config/mcp_config.json".into(),
                 command_resolved: cmd,
                 snippet: serde_json::to_string_pretty(&val).unwrap_or_default(),
                 notes,
