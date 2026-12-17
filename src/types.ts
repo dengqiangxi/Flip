@@ -77,6 +77,8 @@ export interface ShortcutSettings {
   prevTab: string;
 }
 
+export type McpApprovalPolicy = 'strict' | 'smart' | 'auto';
+
 export interface McpSettings {
   serverEnabled: boolean;
   autoLaunch: boolean;
@@ -86,6 +88,8 @@ export interface McpSettings {
   maxSftpReadBytes: number;
   commandTimeoutSecs: number;
   exposeConfigTools: boolean;
+  approvalPolicy?: McpApprovalPolicy;
+  autoSplitSameGroup?: boolean;
 }
 
 export interface HighlightRule {
@@ -931,6 +935,7 @@ export interface RecordingPlaybackSlice {
 // =========================================================================
 
 export type SplitDirection = 'horizontal' | 'vertical';
+export type SplitDropPlacement = 'left' | 'right' | 'top' | 'bottom';
 
 export interface PaneNode {
   kind: 'pane';
@@ -959,6 +964,7 @@ export interface TabState {
   root: SplitNode;
   activePaneId: string;
   mcpClientName?: string | null;
+  mcpGroupPath?: string | null;
   envTag?: EnvTag | null;
   pinned?: boolean;
   unreadActivity?: boolean;
@@ -1219,12 +1225,14 @@ export interface McpApprovalDecision {
   approved: boolean;
   grantedScopes: string[];
   allowSessionPrefix: string | null;
+  trustClientForRun?: boolean;
 }
 
 export interface McpSessionOpenedEvent {
   info: SessionInfo;
   clientName: string;
   bringToFront?: boolean;
+  groupPath?: string | null;
 }
 
 export interface McpFocusSessionEvent {
@@ -1239,6 +1247,7 @@ export interface McpSplitGroupOpenedEvent {
   direction: 'grid' | 'horizontal' | 'vertical' | string;
   clientName: string;
   bringToFront?: boolean;
+  groupPath?: string | null;
 }
 
 export interface McpServerRuntimeStatus {

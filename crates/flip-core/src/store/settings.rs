@@ -361,6 +361,15 @@ pub struct McpSettings {
     /// High-risk config export/import tools are NOT exposed by default (§6.16A).
     #[serde(default)]
     pub expose_config_tools: bool,
+    /// Approval policy for scope-authorized MCP clients:
+    /// - `"strict"`: prompt on every write/connect/exec operation
+    /// - `"smart"` (default): auto-approve connections & safe read-only commands; prompt on mutations & file writes
+    /// - `"auto"`: auto-approve all scope-authorized operations except catastrophic commands (`rm -rf /`, `mkfs`, `reboot`, etc.)
+    #[serde(default = "default_mcp_approval_policy")]
+    pub approval_policy: String,
+    /// Automatically group sequential MCP `connect_host` tabs from the same host group into one split-pane tab.
+    #[serde(default = "default_true_mcp_setting")]
+    pub auto_split_same_group: bool,
 }
 
 fn default_mcp_approval_timeout() -> u64 {
@@ -378,6 +387,12 @@ fn default_mcp_max_sftp_bytes() -> usize {
 fn default_mcp_cmd_timeout() -> u64 {
     30
 }
+fn default_mcp_approval_policy() -> String {
+    "smart".into()
+}
+fn default_true_mcp_setting() -> bool {
+    true
+}
 
 impl Default for McpSettings {
     fn default() -> Self {
@@ -390,6 +405,8 @@ impl Default for McpSettings {
             max_sftp_read_bytes: default_mcp_max_sftp_bytes(),
             command_timeout_secs: default_mcp_cmd_timeout(),
             expose_config_tools: false,
+            approval_policy: default_mcp_approval_policy(),
+            auto_split_same_group: default_true_mcp_setting(),
         }
     }
 }

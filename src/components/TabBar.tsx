@@ -49,6 +49,8 @@ interface TabBarProps {
   onDeletePreset?: (id: string) => void;
   onOpenSftpForTab?: (tabId: string) => void;
   onOpenPalette: () => void;
+  onTabDragStart?: (tabId: string) => void;
+  onTabDragEnd?: () => void;
 }
 
 export const TabBar: React.FC<TabBarProps> = ({
@@ -82,6 +84,8 @@ export const TabBar: React.FC<TabBarProps> = ({
   onDeletePreset,
   onOpenSftpForTab,
   onOpenPalette,
+  onTabDragStart,
+  onTabDragEnd,
 }) => {
   const [dragTabId, setDragTabId] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
@@ -228,7 +232,13 @@ export const TabBar: React.FC<TabBarProps> = ({
                 aria-selected={isActive}
                 draggable={editingTabId !== tab.id}
                 className={`tab-item ${isActive ? 'active' : ''} ${tab.pinned ? 'is-pinned' : ''} ${dragOverId === tab.id ? 'drag-over' : ''}`}
-                onDragStart={() => setDragTabId(tab.id)}
+                onDragStart={(e) => {
+                  setDragTabId(tab.id);
+                  e.dataTransfer.effectAllowed = 'move';
+                  e.dataTransfer.setData('application/x-flip-tab', tab.id);
+                  e.dataTransfer.setData('text/plain', tab.customTitle || tab.title);
+                  onTabDragStart?.(tab.id);
+                }}
                 onDragOver={(e) => {
                   e.preventDefault();
                   if (dragTabId && dragTabId !== tab.id) setDragOverId(tab.id);
@@ -243,10 +253,12 @@ export const TabBar: React.FC<TabBarProps> = ({
                   }
                   setDragTabId(null);
                   setDragOverId(null);
+                  onTabDragEnd?.();
                 }}
                 onDragEnd={() => {
                   setDragTabId(null);
                   setDragOverId(null);
+                  onTabDragEnd?.();
                 }}
                 onClick={() => onSelectTab(tab.id)}
                 onMouseDown={(e) => {

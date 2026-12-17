@@ -15,8 +15,8 @@ use crate::error::{FlipError, FlipResult};
 use crate::mcp::{
     ControlFile, MAX_GLOBAL_MCP_CONCURRENCY, McpCallerIdentity, TextPatchHunk, apply_text_patches,
     build_compact_diff_preview, clean_run_command_output, ct_eq, has_shell_metacharacters,
-    is_allowlist_blocked_binary, is_dangerous_command, strip_ansi_and_osc,
-    validate_loopback_http_headers,
+    is_allowlist_blocked_binary, is_catastrophic_command, is_dangerous_command,
+    is_safe_readonly_command, strip_ansi_and_osc, validate_loopback_http_headers,
 };
 use crate::pf::PortForwardManager;
 use crate::pty::LocalPtyOptions;
@@ -114,7 +114,7 @@ pub struct McpPromptRendered {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum McpApprovalKind {
     ClientAuthorize {
         caller: McpCallerIdentity,
@@ -152,6 +152,9 @@ pub struct McpApprovalDecision {
     pub granted_scopes: Vec<String>,
     #[serde(default)]
     pub allow_session_prefix: Option<String>,
+    /// Trust this MCP client for the remainder of the current flip run (auto-approve non-catastrophic ops).
+    #[serde(default)]
+    pub trust_client_for_run: bool,
 }
 
 fn default_true_mcp() -> bool {
@@ -165,6 +168,8 @@ pub struct McpSessionOpenedEvent {
     pub client_name: String,
     #[serde(default = "default_true_mcp")]
     pub bring_to_front: bool,
+    #[serde(default)]
+    pub group_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -185,6 +190,8 @@ pub struct McpSplitGroupOpenedEvent {
     pub client_name: String,
     #[serde(default = "default_true_mcp")]
     pub bring_to_front: bool,
+    #[serde(default)]
+    pub group_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -208,6 +215,8 @@ pub struct McpRuntime {
     session_write_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// `(client_id, session_id) -> allowed command prefixes` (strictly ONLY for clean `run_command`!)
     session_prefix_allowlist: Mutex<HashMap<(String, String), Vec<String>>>,
+    /// Clients explicitly trusted for the remainder of this flip run (bypass non-catastrophic prompts).
+    trusted_clients: Mutex<std::collections::HashSet<String>>,
     approvals_tx: broadcast::Sender<McpApprovalRequest>,
     pending_approvals: Mutex<HashMap<String, oneshot::Sender<McpApprovalDecision>>>,
     mcp_sessions_tx: broadcast::Sender<McpSessionOpenedEvent>,
@@ -238,6 +247,7 @@ impl McpRuntime {
             concurrency: Arc::new(Semaphore::new(MAX_GLOBAL_MCP_CONCURRENCY)),
             session_write_locks: Mutex::new(HashMap::new()),
             session_prefix_allowlist: Mutex::new(HashMap::new()),
+            trusted_clients: Mutex::new(std::collections::HashSet::new()),
             approvals_tx,
             pending_approvals: Mutex::new(HashMap::new()),
             mcp_sessions_tx,
@@ -272,12 +282,13 @@ impl McpRuntime {
         }
     }
 
-    /// Clear any cached session prefix allowlists belonging to a revoked or downgraded client.
+    /// Clear any cached session prefix allowlists and runtime trust belonging to a revoked or downgraded client.
     pub fn clear_client_allowlist(&self, client_id: &str) {
         self.session_prefix_allowlist
             .lock()
             .unwrap()
             .retain(|(cid, _), _| cid != client_id);
+        self.trusted_clients.lock().unwrap().remove(client_id);
     }
 
     /// Clear cached prefix allowlists and write lock for a closed terminal session.
@@ -368,6 +379,7 @@ impl McpRuntime {
                 approved: false,
                 granted_scopes: Vec::new(),
                 allow_session_prefix: None,
+                trust_client_for_run: false,
             });
         }
     }
@@ -1495,6 +1507,37 @@ impl McpRuntime {
         raw_command_for_allowlist: Option<&str>,
         timeout_secs: u64,
     ) -> Result<(), (&'static str, String)> {
+        let policy = self
+            .store
+            .get_settings()
+            .map(|s| s.mcp.approval_policy)
+            .unwrap_or_else(|_| "smart".into());
+        let client_trusted = self.trusted_clients.lock().unwrap().contains(client_id);
+        let catastrophic = raw_command_for_allowlist.is_some_and(is_catastrophic_command);
+
+        // Policy `auto` or explicit runtime client trust: auto-approve everything authorized by scope
+        // EXCEPT catastrophic commands and config bundle export/import.
+        if (policy == "auto" || client_trusted)
+            && !catastrophic
+            && tool != "export_config"
+            && tool != "import_config"
+        {
+            return Ok(());
+        }
+
+        // Policy `smart` (default): auto-approve non-destructive host/SFTP connections and
+        // provably read-only inspection commands (even pipelines with `|`, `;`, `&&`).
+        if policy == "smart" {
+            if matches!(tool, "connect_host" | "open_group_split" | "open_sftp") {
+                return Ok(());
+            }
+            if tool == "run_command"
+                && raw_command_for_allowlist.is_some_and(is_safe_readonly_command)
+            {
+                return Ok(());
+            }
+        }
+
         let (dangerous, has_meta, can_allow_prefix, suggested_prefix) =
             if tool == "run_command"
                 && let Some(cmd) = raw_command_for_allowlist
@@ -1547,6 +1590,13 @@ impl McpRuntime {
                 timeout_secs,
             )
             .await?;
+
+        if decision.trust_client_for_run && !catastrophic {
+            self.trusted_clients
+                .lock()
+                .unwrap()
+                .insert(client_id.to_string());
+        }
 
         if can_allow_prefix
             && let (Some(sid), Some(prefix), Some(expected)) =
@@ -1902,6 +1952,7 @@ impl McpRuntime {
                             info: info.clone(),
                             client_name: client_name.to_string(),
                             bring_to_front,
+                            group_path: None,
                         });
                         McpControlRpcResponse::success(serde_json::json!({
                             "sessionId": info.session_id,
@@ -1999,6 +2050,7 @@ impl McpRuntime {
                             info: info.clone(),
                             client_name: client_name.to_string(),
                             bring_to_front,
+                            group_path: group_path.clone(),
                         });
 
                         let mut ready = info.state == SessionState::Running;
@@ -2216,6 +2268,7 @@ impl McpRuntime {
                     direction: direction.to_string(),
                     client_name: client_name.to_string(),
                     bring_to_front,
+                    group_path: group_arg.map(str::to_string),
                 });
 
                 // Concurrently wait up to wait_ready_secs for newly created SSH sessions to reach Running
@@ -2439,10 +2492,17 @@ impl McpRuntime {
                 if cmd_exec.is_empty() {
                     return McpControlRpcResponse::err("INVALID_ARGUMENT", "command cannot be empty");
                 }
-                let marker_id = new_uuid_v7().replace('-', "");
-                let end_marker = format!("__FLIP_MCP_DONE_{marker_id}__");
+                let raw_id = new_uuid_v7().replace('-', "");
+                let marker_id = raw_id
+                    .get(raw_id.len().saturating_sub(16)..)
+                    .unwrap_or(&raw_id);
+                let start_marker = format!("__FS_{marker_id}__");
+                let end_marker = format!("__FE_{marker_id}__");
+                // Format sentinels with `%s` so the echoed command line NEVER matches literal
+                // runtime markers even under PTY right-margin wrapping or readline redraws;
+                // leading space also honors HISTCONTROL=ignorespace / HIST_IGNORE_SPACE.
                 let wrapped = format!(
-                    "{cmd_exec}; printf '\\n{end_marker}:%d\\n' $?\r"
+                    " printf '\\n__FS_%s__\\n' '{marker_id}'; {cmd_exec}; printf '\\n__FE_%s__:%d\\n' '{marker_id}' $?\r"
                 );
                 if let Err(e) = self.sessions.send_input(sid, wrapped.as_bytes().to_vec()) {
                     return McpControlRpcResponse::err("SESSION_ERROR", e.to_string());
@@ -2476,8 +2536,14 @@ impl McpRuntime {
                                     // Require a real numeric exit code so a PTY-wrapped echo containing `%d` never triggers early exit
                                     if let Ok(parsed_code) = code_str.parse::<i32>() {
                                         exit_code = Some(parsed_code);
+                                        let slice_end = if pos > 0 && text_now.as_bytes()[pos - 1] == b'\r' {
+                                            pos - 1
+                                        } else {
+                                            pos
+                                        };
                                         let mut final_out = clean_run_command_output(
-                                            &text_now[..pos],
+                                            &text_now[..slice_end],
+                                            Some(&start_marker),
                                             &end_marker,
                                             strip_ansi,
                                         );
@@ -2515,7 +2581,12 @@ impl McpRuntime {
                 }
 
                 let raw_str = String::from_utf8_lossy(&collected);
-                let mut out_str = clean_run_command_output(&raw_str, &end_marker, strip_ansi);
+                let mut out_str = clean_run_command_output(
+                    &raw_str,
+                    Some(&start_marker),
+                    &end_marker,
+                    strip_ansi,
+                );
                 if out_str.len() > max_bytes {
                     let mut cut = max_bytes;
                     while cut > 0 && !out_str.is_char_boundary(cut) {
@@ -3709,6 +3780,50 @@ mod tests {
         assert!(rendered.user_message.contains("sftp_patch_file"));
         assert!(rendered.user_message.contains("ts/gateway"));
         assert!(rendered.user_message.contains("/etc/nginx/nginx.conf"));
+
+        // Verify camelCase wire contract for McpApprovalKind struct-variant fields
+        let auth_ev = McpApprovalRequest {
+            request_id: "req-1".into(),
+            timeout_secs: 60,
+            detail: McpApprovalKind::ClientAuthorize {
+                caller: McpCallerIdentity {
+                    client_name: "codex".into(),
+                    client_version: "1.0".into(),
+                    transport: "stdio".into(),
+                    executable_path: Some("/usr/local/bin/codex".into()),
+                    ancestor_chain: vec!["zsh".into()],
+                    origin: None,
+                    fingerprint: "fp123".into(),
+                },
+                requested_tool: "list_groups".into(),
+                required_scope: "hosts:read".into(),
+                suggested_scopes: vec!["hosts:read".into(), "sessions:read".into()],
+            },
+        };
+        let v = serde_json::to_value(&auth_ev).unwrap();
+        assert_eq!(v["detail"]["kind"], "clientAuthorize");
+        assert_eq!(v["detail"]["requestedTool"], "list_groups");
+        assert_eq!(v["detail"]["requiredScope"], "hosts:read");
+        assert_eq!(v["detail"]["suggestedScopes"][0], "hosts:read");
+
+        let confirm_ev = McpApprovalKind::ToolConfirm {
+            client_id: "c1".into(),
+            client_name: "codex".into(),
+            tool: "run_command".into(),
+            target_label: "ts/gateway".into(),
+            session_id: Some("s1".into()),
+            summary: "nginx -t".into(),
+            dangerous: false,
+            has_metacharacters: false,
+            can_allow_session_prefix: true,
+            suggested_prefix: Some("nginx".into()),
+        };
+        let cv = serde_json::to_value(&confirm_ev).unwrap();
+        assert_eq!(cv["kind"], "toolConfirm");
+        assert_eq!(cv["clientName"], "codex");
+        assert_eq!(cv["targetLabel"], "ts/gateway");
+        assert_eq!(cv["canAllowSessionPrefix"], true);
+        assert_eq!(cv["suggestedPrefix"], "nginx");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

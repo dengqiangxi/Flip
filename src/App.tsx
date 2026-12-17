@@ -26,6 +26,7 @@ import type {
   SftpTransferProgress,
   SnippetRecord,
   SplitDirection,
+  SplitDropPlacement,
   SplitNode,
   SshConnectRequest,
   SshKeyRecord,
@@ -119,6 +120,7 @@ import {
   replacePaneSession,
   serializeWorkspaceLayout,
   splitPane,
+  splitPaneWithNode,
   updateSplitRatio,
   type PersistedLayoutNode,
 } from './state/workspace';
@@ -223,6 +225,9 @@ export const App: React.FC = () => {
   const [savePresetOpen, setSavePresetOpen] = useState(false);
   const [savePresetName, setSavePresetName] = useState('');
   const [isDragOverTerminal, setIsDragOverTerminal] = useState(false);
+  const [draggingTabId, setDraggingTabId] = useState<string | null>(null);
+  const draggingTabIdRef = useRef<string | null>(null);
+  const nativeFileDragRef = useRef(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [fontZoomHud, setFontZoomHud] = useState<string | null>(null);
   const [confirmCloseReq, setConfirmCloseReq] = useState<ConfirmCloseRequest | null>(null);
@@ -706,12 +711,45 @@ export const App: React.FC = () => {
                 sessionId: ev.info.sessionId,
                 title: ev.info.title,
               };
+
+              // Auto-split same-group MCP hosts into one shared multi-pane tab!
+              const gp = ev.groupPath?.trim() || null;
+              const autoSplit = settingsRef.current?.mcp?.autoSplitSameGroup !== false;
+              if (gp && autoSplit) {
+                const sameGroupTab = prev.find(
+                  (tb) =>
+                    tb.mcpGroupPath === gp &&
+                    Boolean(tb.mcpClientName) &&
+                    collectPanes(tb.root).length < 6,
+                );
+                if (sameGroupTab) {
+                  const combinedPanes = [...collectPanes(sameGroupTab.root), pane];
+                  const nextRoot = buildBalancedSplitTree(combinedPanes, 'grid');
+                  setZoomedPaneByTab((zp) =>
+                    zp[sameGroupTab.id] ? { ...zp, [sameGroupTab.id]: null } : zp,
+                  );
+                  setActiveTabId(sameGroupTab.id);
+                  setActiveSection('terminals');
+                  return prev.map((tb) =>
+                    tb.id === sameGroupTab.id
+                      ? {
+                          ...tb,
+                          title: `${gp} (${combinedPanes.length})`,
+                          root: nextRoot,
+                          activePaneId: pane.id,
+                        }
+                      : tb,
+                  );
+                }
+              }
+
               const tab: TabState = {
                 id: nextUiId('tab'),
                 title: ev.info.title,
                 root: pane,
                 activePaneId: pane.id,
                 mcpClientName: ev.clientName,
+                mcpGroupPath: gp,
               };
               setActiveTabId(tab.id);
               setActiveSection('terminals');
@@ -763,6 +801,7 @@ export const App: React.FC = () => {
               root,
               activePaneId: panes[0].id,
               mcpClientName: ev.clientName,
+              mcpGroupPath: ev.groupPath?.trim() || null,
             };
             // Ensure each sessionId is mounted in at most ONE TerminalPane across all tabs
             setTabs((prev) => {
@@ -1819,21 +1858,84 @@ export const App: React.FC = () => {
     [],
   );
 
+  const handleDropTabToSplit = useCallback(
+    (
+      targetTabId: string,
+      sourceTabId: string,
+      targetPaneId: string,
+      placement: SplitDropPlacement,
+    ) => {
+      draggingTabIdRef.current = null;
+      setDraggingTabId(null);
+      setIsDragOverTerminal(false);
+      if (!sourceTabId || sourceTabId === targetTabId) return;
+      setTabs((prev) => {
+        const sourceTab = prev.find((tb) => tb.id === sourceTabId);
+        const targetTab = prev.find((tb) => tb.id === targetTabId);
+        if (!sourceTab || !targetTab) return prev;
+        const incomingFirstPane = collectPanes(sourceTab.root)[0];
+        const mergedRoot = splitPaneWithNode(
+          targetTab.root,
+          targetPaneId,
+          sourceTab.root,
+          placement,
+        );
+        return prev
+          .filter((tb) => tb.id !== sourceTabId)
+          .map((tb) =>
+            tb.id === targetTabId
+              ? {
+                  ...tb,
+                  root: mergedRoot,
+                  activePaneId: incomingFirstPane?.id ?? tb.activePaneId,
+                  mcpClientName: tb.mcpClientName ?? sourceTab.mcpClientName ?? null,
+                }
+              : tb,
+          );
+      });
+      setZoomedPaneByTab((prev) => {
+        if (!prev[sourceTabId] && !prev[targetTabId]) return prev;
+        const next = { ...prev };
+        delete next[sourceTabId];
+        delete next[targetTabId];
+        return next;
+      });
+      setBroadcastByTab((prev) => {
+        if (!prev[sourceTabId]) return prev;
+        const next = { ...prev };
+        delete next[sourceTabId];
+        return next;
+      });
+      setActiveTabId(targetTabId);
+      setActiveSection('terminals');
+    },
+    [],
+  );
+
   // P0-2: Native Tauri Finder Drag-and-Drop directly onto active Terminal canvas
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     void getCurrentWebview()
       .onDragDropEvent((event) => {
-        if (activeSectionRef.current !== 'terminals') {
+        if (activeSectionRef.current !== 'terminals' || draggingTabIdRef.current) {
+          nativeFileDragRef.current = false;
           setIsDragOverTerminal(false);
           return;
         }
         const payload = event.payload;
-        if (payload.type === 'enter' || payload.type === 'over') {
-          setIsDragOverTerminal(true);
+        if (payload.type === 'enter') {
+          const hasPaths = Array.isArray(payload.paths) && payload.paths.length > 0;
+          nativeFileDragRef.current = hasPaths;
+          setIsDragOverTerminal(hasPaths);
+        } else if (payload.type === 'over') {
+          if (nativeFileDragRef.current) {
+            setIsDragOverTerminal(true);
+          }
         } else if (payload.type === 'leave') {
+          nativeFileDragRef.current = false;
           setIsDragOverTerminal(false);
         } else if (payload.type === 'drop') {
+          nativeFileDragRef.current = false;
           setIsDragOverTerminal(false);
           const paths = payload.paths;
           if (!paths || paths.length === 0) return;
@@ -2802,6 +2904,16 @@ export const App: React.FC = () => {
           onDeletePreset={(id) => void deleteWorkspacePreset(id).then(refreshEntities)}
           onOpenSftpForTab={handleOpenSftpForTab}
           onOpenPalette={() => setPaletteOpen(true)}
+          onTabDragStart={(tid) => {
+            draggingTabIdRef.current = tid;
+            nativeFileDragRef.current = false;
+            setIsDragOverTerminal(false);
+            setDraggingTabId(tid);
+          }}
+          onTabDragEnd={() => {
+            draggingTabIdRef.current = null;
+            setDraggingTabId(null);
+          }}
         />
 
         <div className="workspace-stage">
@@ -2967,7 +3079,11 @@ export const App: React.FC = () => {
                   envTag={tab.envTag ?? null}
                   mcpClientName={tab.mcpClientName ?? null}
                   broadcastState={broadcastByTab[tab.id]}
-                  isDragOver={visible && isDragOverTerminal}
+                  isDragOver={visible && isDragOverTerminal && !draggingTabId}
+                  draggingTabId={draggingTabId && draggingTabId !== tab.id ? draggingTabId : null}
+                  onDropTabToSplit={(sourceTabId, targetPaneId, placement) =>
+                    handleDropTabToSplit(tab.id, sourceTabId, targetPaneId, placement)
+                  }
                   sessions={sessions}
                   connectionLogs={connectionLogs}
                   commandBlocks={commandBlocks}

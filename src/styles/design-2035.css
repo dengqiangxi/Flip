@@ -2996,3 +2996,64 @@ textarea:focus-visible {
   color: var(--ui-text-muted);
   font-weight: 500;
 }
+
+/* Drag-Tab-to-Split 4-Edge Drop Overlay */
+.pane-tab-drop-zone {
+  position: absolute;
+  inset: 0;
+  z-index: 48;
+  background: transparent;
+}
+
+.pane-split-ghost {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-md);
+  border: 2px dashed var(--ui-accent);
+  background: color-mix(in srgb, var(--ui-accent) 16%, transparent);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  pointer-events: none;
+  transition: all 0.1s var(--ease);
+}
+
+.pane-split-ghost span {
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: var(--ui-surface);
+  border: 1px solid var(--ui-border-strong);
+  color: var(--ui-text);
+  font-size: 12px;
+  font-weight: 600;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+}
+
+.pane-split-ghost.is-left {
+  top: 6px;
+  bottom: 6px;
+  left: 6px;
+  width: calc(50% - 9px);
+}
+
+.pane-split-ghost.is-right {
+  top: 6px;
+  bottom: 6px;
+  right: 6px;
+  width: calc(50% - 9px);
+}
+
+.pane-split-ghost.is-top {
+  left: 6px;
+  right: 6px;
+  top: 6px;
+  height: calc(50% - 9px);
+}
+
+.pane-split-ghost.is-bottom {
+  left: 6px;
+  right: 6px;
+  bottom: 6px;
+  height: calc(50% - 9px);
+}

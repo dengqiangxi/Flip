@@ -37,7 +37,7 @@ pub struct KbdIntPromptItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "step", rename_all = "camelCase")]
+#[serde(tag = "step", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum AuthPromptKind {
     Fingerprint {
         host: String,
@@ -96,7 +96,7 @@ pub struct AuthPromptRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "camelCase")]
+#[serde(tag = "action", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum AuthPromptResponse {
     Cancel,
     HostKeyDecision {

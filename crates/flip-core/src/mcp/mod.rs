@@ -201,6 +201,193 @@ pub fn is_allowlist_blocked_binary(cmd: &str) -> bool {
     )
 }
 
+/// Catastrophic / irreversible commands that ALWAYS require interactive UI confirmation,
+/// even in `auto` policy or runtime-trusted client mode.
+pub fn is_catastrophic_command(cmd: &str) -> bool {
+    let lower = cmd.to_ascii_lowercase();
+    let trimmed = lower.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let patterns = [
+        "rm -rf",
+        "rm -fr",
+        "rm -r /",
+        "rm -f /",
+        "mkfs",
+        "dd if=",
+        "shutdown",
+        "reboot",
+        "halt",
+        "poweroff",
+        "init 0",
+        "init 6",
+        "chmod -r 777 /",
+        ":(){:|:&};:",
+        "kill -9 1",
+        "diskutil erase",
+        "fdisk",
+        "parted",
+        "wipefs",
+        "shred ",
+        "drop database",
+        "drop table",
+        "truncate table",
+    ];
+    patterns.iter().any(|p| lower.contains(p))
+}
+
+/// Heuristic read-only inspection command classifier for `smart` approval policy.
+/// Allows compound pipelines (`|`, `;`, `&&`, `||`) composed strictly of read-only commands
+/// with NO redirections (`>`), NO command substitution (`$(`, backticks), and NO dangerous flags.
+pub fn is_safe_readonly_command(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() || is_dangerous_command(trimmed) || is_catastrophic_command(trimmed) {
+        return false;
+    }
+    // Reject output redirections, command substitution, subshell writes, backgrounding, or control chars
+    if trimmed.contains('>')
+        || trimmed.contains("$(")
+        || trimmed.contains('`')
+        || trimmed.chars().any(|c| c.is_control() && c != '\n' && c != '\t')
+    {
+        return false;
+    }
+
+    // Split on compound shell separators (`;`, `&&`, `||`, `|`, `\n`) while respecting quotes
+    let mut segments: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = trimmed.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' if !in_double => {
+                in_single = !in_single;
+                cur.push(c);
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                cur.push(c);
+            }
+            '\\' if !in_single => {
+                cur.push(c);
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
+            ';' | '\n' if !in_single && !in_double => {
+                let s = cur.trim().to_string();
+                if !s.is_empty() {
+                    segments.push(s);
+                }
+                cur.clear();
+            }
+            '|' if !in_single && !in_double => {
+                if chars.peek() == Some(&'|') {
+                    chars.next();
+                }
+                let s = cur.trim().to_string();
+                if !s.is_empty() {
+                    segments.push(s);
+                }
+                cur.clear();
+            }
+            '&' if !in_single && !in_double => {
+                if chars.peek() == Some(&'&') {
+                    chars.next();
+                    let s = cur.trim().to_string();
+                    if !s.is_empty() {
+                        segments.push(s);
+                    }
+                    cur.clear();
+                } else {
+                    // Single '&' (background execution) is not auto-approved as read-only
+                    return false;
+                }
+            }
+            _ => cur.push(c),
+        }
+    }
+    if in_single || in_double {
+        return false;
+    }
+    let tail = cur.trim().to_string();
+    if !tail.is_empty() {
+        segments.push(tail);
+    }
+    if segments.is_empty() {
+        return false;
+    }
+
+    segments.iter().all(|seg| is_safe_readonly_segment(seg))
+}
+
+fn is_safe_readonly_segment(seg: &str) -> bool {
+    let tokens: Vec<&str> = seg.split_whitespace().collect();
+    // Skip leading env assignments like `LC_ALL=C`
+    let mut idx = 0usize;
+    while idx < tokens.len()
+        && tokens[idx].contains('=')
+        && !tokens[idx].starts_with('-')
+        && !tokens[idx].starts_with('=')
+    {
+        idx += 1;
+    }
+    let Some(&raw_cmd) = tokens.get(idx) else {
+        return false;
+    };
+    let args = &tokens[idx + 1..];
+    let base = Path::new(raw_cmd)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(raw_cmd)
+        .to_ascii_lowercase();
+
+    match base.as_str() {
+        "ls" | "ll" | "la" | "pwd" | "cd" | "cat" | "head" | "tail" | "wc" | "grep" | "egrep"
+        | "fgrep" | "rg" | "ag" | "awk" | "cut" | "sort" | "uniq" | "tr" | "diff" | "comm"
+        | "stat" | "file" | "readlink" | "realpath" | "du" | "df" | "free" | "uptime" | "uname"
+        | "hostname" | "whoami" | "id" | "env" | "printenv" | "date" | "ps" | "pgrep" | "lsof"
+        | "ss" | "netstat" | "ifconfig" | "dig" | "nslookup" | "host" | "which" | "whereis"
+        | "type" | "echo" | "printf" | "true" | "false" | "test" | "[" | "tree" | "journalctl"
+        | "dmesg" | "last" | "who" | "w" | "lscpu" | "lsblk" | "lsmod" | "nl" | "basename"
+        | "dirname" | "md5sum" | "sha256sum" | "shasum" | "cksum" | "jq" => true,
+        "sed" => !args.iter().any(|a| *a == "-i" || a.starts_with("-i") || *a == "--in-place"),
+        "find" => !args.iter().any(|a| {
+            matches!(
+                *a,
+                "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fls" | "-fprint" | "-fprintf"
+            )
+        }),
+        "top" => args.iter().any(|a| *a == "-b" || *a == "-n" || *a == "-l" || a.starts_with("-n") || a.starts_with("-l")),
+        "ping" => args.iter().any(|a| *a == "-c" || a.starts_with("-c")),
+        "ip" => args.first().is_some_and(|sub| {
+            matches!(*sub, "a" | "addr" | "address" | "r" | "route" | "l" | "link" | "n" | "neigh" | "-br" | "-4" | "-6")
+        }),
+        "sysctl" => !args.iter().any(|a| *a == "-w" || *a == "--write" || a.contains('=')),
+        "systemctl" => args.first().is_some_and(|sub| {
+            matches!(
+                *sub,
+                "status" | "is-active" | "is-enabled" | "is-failed" | "list-units" | "list-unit-files" | "list-timers" | "cat" | "show"
+            )
+        }),
+        "nginx" => args.iter().all(|a| matches!(*a, "-t" | "-T" | "-v" | "-V" | "-c") || !a.starts_with('-'))
+            && args.iter().any(|a| matches!(*a, "-t" | "-T" | "-v" | "-V")),
+        "docker" => args.first().is_some_and(|sub| {
+            matches!(*sub, "ps" | "images" | "logs" | "inspect" | "stats" | "info" | "version" | "top" | "port")
+        }),
+        "kubectl" => args.first().is_some_and(|sub| {
+            matches!(*sub, "get" | "describe" | "logs" | "top" | "version" | "cluster-info")
+        }),
+        "git" => args.first().is_some_and(|sub| {
+            matches!(*sub, "status" | "log" | "diff" | "branch" | "show" | "rev-parse" | "tag" | "remote")
+        }),
+        "crontab" => args == ["-l"],
+        _ => false,
+    }
+}
+
 /// Heuristic dangerous command detector — matches ALWAYS require interactive UI confirmation (§6.16A).
 pub fn is_dangerous_command(cmd: &str) -> bool {
     let lower = cmd.to_ascii_lowercase();
@@ -577,6 +764,23 @@ pub fn strip_ansi_and_osc(raw: &str) -> String {
             }
             continue;
         }
+        // Handle Backspace (0x08): erase previous UTF-8 character on the current line
+        // so PTY/Readline right-margin redraws (e.g. `M\bM`) do not duplicate glyphs.
+        if b == 0x08 {
+            if out.last().is_some_and(|&prev| prev != b'\n') {
+                while let Some(&last) = out.last() {
+                    if last == b'\n' {
+                        break;
+                    }
+                    out.pop();
+                    if (last & 0b1100_0000) != 0b1000_0000 {
+                        break;
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
         // Normalize CRLF -> LF and drop bare CR / NUL / BEL / other C0 controls (keep LF & TAB)
         if b == b'\r' {
             if i + 1 < n && bytes[i + 1] == b'\n' {
@@ -598,23 +802,58 @@ pub fn strip_ansi_and_osc(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Clean `run_command` PTY output: optionally strip ANSI/OSC control codes and drop
-/// the echoed wrapper command line containing `end_marker`.
-pub fn clean_run_command_output(raw: &str, end_marker: &str, strip_ansi: bool) -> String {
-    let text = if strip_ansi {
-        strip_ansi_and_osc(raw)
+/// Clean `run_command` PTY output: slice strictly after `start_marker` (if captured) so
+/// wrapped multi-line echoed wrapper commands and shell prompts never leak into `output`,
+/// optionally strip ANSI/OSC control codes, and trim surrounding blank lines.
+pub fn clean_run_command_output(
+    raw: &str,
+    start_marker: Option<&str>,
+    end_marker: &str,
+    strip_ansi: bool,
+) -> String {
+    let (sliced, found_start) = if let Some(sm) = start_marker {
+        if let Some(pos) = raw.find(sm) {
+            let after = &raw[pos + sm.len()..];
+            let body = if let Some(rest) = after.strip_prefix("\r\n") {
+                rest
+            } else if let Some(rest) = after.strip_prefix('\n') {
+                rest
+            } else if let Some(rest) = after.strip_prefix('\r') {
+                rest
+            } else {
+                after
+            };
+            (body, true)
+        } else {
+            (raw, false)
+        }
     } else {
-        raw.to_string()
+        (raw, false)
+    };
+
+    let text = if strip_ansi {
+        strip_ansi_and_osc(sliced)
+    } else {
+        sliced.to_string()
     };
     if !strip_ansi {
         return text;
     }
+
     let mut lines: Vec<&str> = text.lines().collect();
-    // Drop leading echoed wrapper command line(s) that contain our synthetic end_marker
-    if let Some(first) = lines.first()
-        && first.contains(end_marker)
-    {
-        lines.remove(0);
+    // Fallback when start_marker wasn't captured (e.g. timeout before execution or legacy callers):
+    // drop leading echoed wrapper line(s) containing our unique end_marker / sentinel token.
+    if !found_start {
+        let marker_token = end_marker
+            .strip_prefix("__FE_")
+            .and_then(|s| s.strip_suffix("__"))
+            .filter(|t| !t.is_empty());
+        if let Some(idx) = lines.iter().take(6).rposition(|l| {
+            l.contains(end_marker)
+                || (l.contains("__FE_%s__") && marker_token.is_some_and(|t| l.contains(t)))
+        }) {
+            lines.drain(..=idx);
+        }
     }
     while lines.first().is_some_and(|l| l.trim().is_empty()) {
         lines.remove(0);
@@ -807,16 +1046,58 @@ mod tests {
 
     #[test]
     fn strip_ansi_and_osc_removes_colors_osc133_and_echo_wrapper() {
-        let marker = "__FLIP_MCP_DONE_abc123__";
+        let start_marker = "__FS_019a2b3c4d5e6f70__";
+        let end_marker = "__FE_019a2b3c4d5e6f70__";
         let raw = format!(
-            "nginx -t; printf '\\n{marker}:%d\\n' $?\r\n\
-             \x1b]133;C\x07\x1b[32mnginx: the configuration file /etc/nginx/nginx.conf syntax is ok\x1b[0m\r\n\
+            "[root@gateway ~]#  printf '\\n__FS_%s__\\n' '019a2b3c4d5e6f70'; nginx -t; printf '\\n__FE_%s__:%d\\n' '019a2b3c4d5e6f70' $?\r\n\
+             \x1b]133;C\x07\r\n{start_marker}\r\n\
+             \x1b[32mnginx: the configuration file /etc/nginx/nginx.conf syntax is ok\x1b[0m\r\n\
              \x1b]7;file://gateway/etc/nginx\x1b\\nginx: configuration file /etc/nginx/nginx.conf test is successful\r\n"
         );
-        let cleaned = clean_run_command_output(&raw, marker, true);
+        let cleaned = clean_run_command_output(&raw, Some(start_marker), end_marker, true);
         assert_eq!(
             cleaned,
             "nginx: the configuration file /etc/nginx/nginx.conf syntax is ok\nnginx: configuration file /etc/nginx/nginx.conf test is successful"
+        );
+    }
+
+    #[test]
+    fn strip_ansi_handles_readline_backspace_redraws_and_wrapped_wrapper_echo() {
+        // Simulate PTY right-margin backspace redraws (`M\bM`, ` \b `, UTF-8 `中\b中`)
+        assert_eq!(
+            strip_ansi_and_osc("__FLIP_M\x08MCP_DONE_ pm2-root \x08 clash 中\x08文\r\n"),
+            "__FLIP_MCP_DONE_ pm2-root clash 文\n"
+        );
+        // Backspace at line start must never erase across a newline
+        assert_eq!(strip_ansi_and_osc("line1\n\x08line2"), "line1\nline2");
+
+        // Simulate a long wrapped command with readline wrap redraws in the echoed wrapper
+        let start_marker = "__FS_a1b2c3d4e5f60708__";
+        let end_marker = "__FE_a1b2c3d4e5f60708__";
+        let raw = format!(
+            "[root@ts-prod ~]#  printf '\\n__FS_%s__\\n' 'a1b2c3d4e5f60708'; ss -tlnp | grep -E '8080|9999|3000|10001|7890'; pm2-root \x08 clash\r\n\
+             ; printf '\\n__F\x08FE_%s__:%d\\n' 'a1b2c3d4e5f60708' $?\r\n\
+             \r\n{start_marker}\r\n\
+             LISTEN 0 4096 *:8080 *:* users:((\"tool-sprite\",pid=1234,fd=7))\r\n\
+             LISTEN 0 511 127.0.0.1:7890 *:* users:((\"clash\",pid=567,fd=9))\r\n"
+        );
+        let cleaned_stripped = clean_run_command_output(&raw, Some(start_marker), end_marker, true);
+        assert_eq!(
+            cleaned_stripped,
+            "LISTEN 0 4096 *:8080 *:* users:((\"tool-sprite\",pid=1234,fd=7))\nLISTEN 0 511 127.0.0.1:7890 *:* users:((\"clash\",pid=567,fd=9))"
+        );
+        // Even with strip_ansi=false, the echoed wrapper & start sentinel must NOT leak
+        let cleaned_raw = clean_run_command_output(&raw, Some(start_marker), end_marker, false);
+        assert!(!cleaned_raw.contains("__FS_"));
+        assert!(!cleaned_raw.contains("__FE_"));
+        assert!(cleaned_raw.starts_with("LISTEN 0 4096 *:8080"));
+
+        // Timeout fallback before start_marker is printed must still strip wrapped echoed lines
+        let timed_out_raw = "[root@ts-prod ~]#  printf '\\n__FS_%s__\\n' 'a1b2c3d4e5f60708'; sleep 60\r\n\
+             ; printf '\\n__F\x08FE_%s__:%d\\n' 'a1b2c3d4e5f60708' $?\r\n";
+        assert_eq!(
+            clean_run_command_output(timed_out_raw, Some(start_marker), end_marker, true),
+            ""
         );
     }
 
@@ -876,5 +1157,25 @@ mod tests {
         assert_eq!(count, 3);
         assert!(patched.contains("worker_processes auto;"));
         assert!(!patched.contains("keepalive_timeout 30;"));
+    }
+
+    #[test]
+    fn smart_readonly_and_catastrophic_classifiers_behave_safely() {
+        assert!(is_safe_readonly_command(
+            r#"ls -la /data/project/public-service-hub /data/project/tool-sprite-ops-staging; grep -rn "1000" /etc/nginx | head -n 10"#
+        ));
+        assert!(is_safe_readonly_command("nginx -t && systemctl status nginx"));
+        assert!(is_safe_readonly_command("df -h && free -h && ps aux | grep nginx"));
+        // Redirection, sed -i, systemctl restart, rm must NOT be read-only
+        assert!(!is_safe_readonly_command("echo hi > /tmp/x"));
+        assert!(!is_safe_readonly_command("sed -i 's/a/b/' /etc/nginx/nginx.conf"));
+        assert!(!is_safe_readonly_command("nginx -s reload"));
+        assert!(!is_safe_readonly_command("systemctl restart nginx"));
+        assert!(!is_safe_readonly_command("find /tmp -delete"));
+        // Catastrophic guard
+        assert!(is_catastrophic_command("rm -rf /tmp/foo"));
+        assert!(is_catastrophic_command("reboot"));
+        assert!(!is_catastrophic_command("nginx -t && nginx -s reload"));
+        assert!(!is_catastrophic_command("curl -sI http://127.0.0.1"));
     }
 }

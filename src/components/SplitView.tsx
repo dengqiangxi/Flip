@@ -7,6 +7,7 @@ import type {
   EnvTag,
   PasteConfirmation,
   SessionInfo,
+  SplitDropPlacement,
   SplitNode,
   ThemeDefinition,
 } from '../types';
@@ -25,6 +26,8 @@ interface SplitViewProps {
   mcpClientName?: string | null;
   broadcastState?: BroadcastTabState;
   isDragOver?: boolean;
+  draggingTabId?: string | null;
+  onDropTabToSplit?: (sourceTabId: string, targetPaneId: string, placement: SplitDropPlacement) => void;
   sessions: Record<string, SessionInfo>;
   connectionLogs: Record<string, ConnectionLogEntry[]>;
   commandBlocks: Record<string, CommandBlock[]>;
@@ -69,6 +72,8 @@ export const SplitView: React.FC<SplitViewProps> = ({
   mcpClientName,
   broadcastState,
   isDragOver = false,
+  draggingTabId = null,
+  onDropTabToSplit,
   sessions,
   connectionLogs,
   commandBlocks,
@@ -119,6 +124,8 @@ export const SplitView: React.FC<SplitViewProps> = ({
         broadcastMode={bcMode}
         isBroadcastTarget={isBroadcastTarget}
         isDragOver={isDragOver && activePaneId === node.id}
+        draggingTabId={draggingTabId}
+        onDropTabToSplit={onDropTabToSplit}
         envTag={envTag}
         mcpClientName={mcpClientName}
         searchOpen={searchOpen}
@@ -208,6 +215,8 @@ export const SplitView: React.FC<SplitViewProps> = ({
           mcpClientName={mcpClientName}
           broadcastState={broadcastState}
           isDragOver={isDragOver}
+          draggingTabId={draggingTabId}
+          onDropTabToSplit={onDropTabToSplit}
           sessions={sessions}
           connectionLogs={connectionLogs}
           commandBlocks={commandBlocks}
@@ -267,6 +276,8 @@ export const SplitView: React.FC<SplitViewProps> = ({
           mcpClientName={mcpClientName}
           broadcastState={broadcastState}
           isDragOver={isDragOver}
+          draggingTabId={draggingTabId}
+          onDropTabToSplit={onDropTabToSplit}
           sessions={sessions}
           connectionLogs={connectionLogs}
           commandBlocks={commandBlocks}

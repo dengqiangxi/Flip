@@ -163,7 +163,7 @@ impl ServerHandler for FlipMcpProxy {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "flip local-first terminal & SSH MCP server. Credentials are never exposed; write operations require interactive UI confirmation. Prefer sftp_patch_file (with backup=true) for config edits and open_group_split for multi-host live demos.",
+                "flip local-first terminal & SSH MCP server. Credentials are never exposed. Prefer sftp_patch_file (with backup=true) for remote config edits. When operating on multiple hosts in the same group, prefer open_group_split (or sequential connect_host calls, which flip auto-splits into one shared tab).",
             )
     }
 

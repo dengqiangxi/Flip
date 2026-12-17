@@ -94,7 +94,7 @@ pub struct RemoteEditHandle {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "outcome", rename_all = "camelCase")]
+#[serde(tag = "outcome", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum SaveRemoteEditResult {
     Saved,
     Conflict {
@@ -128,7 +128,7 @@ pub struct RemoteTextFile {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "outcome", rename_all = "camelCase")]
+#[serde(tag = "outcome", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum WriteRemoteTextResult {
     Saved {
         new_mtime: Option<u64>,

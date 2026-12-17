@@ -188,6 +188,7 @@ async fn m6_rmcp_duplex_e2e_auth_scopes_read_exec_truncation_danger_and_audit() 
     // 4. Enable MCP Server with short approval timeout (1s) to test timeout deterministically
     let mut cfg = store.get_settings().unwrap();
     cfg.mcp.server_enabled = true;
+    cfg.mcp.approval_policy = "strict".into();
     cfg.mcp.approval_timeout_secs = 1;
     store.save_settings(&cfg).unwrap();
 
@@ -252,6 +253,7 @@ async fn m6_rmcp_duplex_e2e_auth_scopes_read_exec_truncation_danger_and_audit() 
                         approved: true,
                         granted_scopes: suggested_scopes,
                         allow_session_prefix: None,
+                        trust_client_for_run: false,
                     },
                 ));
             }
@@ -356,6 +358,7 @@ async fn m6_rmcp_duplex_e2e_auth_scopes_read_exec_truncation_danger_and_audit() 
                         approved: true,
                         granted_scopes: vec![],
                         allow_session_prefix: Some("echo".into()),
+                        trust_client_for_run: false,
                     },
                 );
             }
@@ -377,21 +380,22 @@ async fn m6_rmcp_duplex_e2e_auth_scopes_read_exec_truncation_danger_and_audit() 
     run1_confirm.await.unwrap();
     let (is_err, run1_val) = extract_tool_json(&run1_res);
     assert!(!is_err, "run_command #1 failed: {run1_val}");
-    assert!(
-        run1_val["output"]
-            .as_str()
-            .unwrap_or("")
-            .contains("FLIP_MCP_MARKER_ALPHA"),
-        "expected marker in output: {run1_val}"
+    let run1_out = run1_val["output"].as_str().unwrap_or("");
+    assert_eq!(
+        run1_out, "FLIP_MCP_MARKER_ALPHA",
+        "expected pure command output without wrapper echo or sentinels: {run1_val}"
     );
+    assert!(!run1_out.contains("__FS_") && !run1_out.contains("__FE_"));
 
-    // 13. Second clean `echo` command runs WITHOUT re-prompting (prefix allowlisted in session)
+    // 13. Second clean `echo` command (long line exceeding default PTY width) runs WITHOUT re-prompting
+    // and must return clean output with zero wrapped echo/sentinel leakage
+    let long_payload = "FLIP_MCP_MARKER_BETA_".to_string() + &"x".repeat(120);
     let run2_res = client
         .call_tool(tool_params(
             "run_command",
             serde_json::json!({
                 "sessionId": session_id,
-                "command": "echo FLIP_MCP_MARKER_BETA",
+                "command": format!("echo {long_payload}"),
                 "timeoutSecs": 8
             }),
         ))
@@ -399,13 +403,12 @@ async fn m6_rmcp_duplex_e2e_auth_scopes_read_exec_truncation_danger_and_audit() 
         .unwrap();
     let (is_err, run2_val) = extract_tool_json(&run2_res);
     assert!(!is_err, "run_command #2 failed: {run2_val}");
-    assert!(
-        run2_val["output"]
-            .as_str()
-            .unwrap_or("")
-            .contains("FLIP_MCP_MARKER_BETA"),
-        "expected second marker: {run2_val}"
+    let run2_out = run2_val["output"].as_str().unwrap_or("");
+    assert_eq!(
+        run2_out, long_payload,
+        "expected clean wrapped long-command output without sentinel echo: {run2_val}"
     );
+    assert!(!run2_out.contains("printf") && !run2_out.contains("__FS_") && !run2_out.contains("__FE_"));
 
     // 14. Shell metacharacter command MUST ignore prefix allowlist & force confirmation -> Decline -> USER_DECLINED
     let mut rx_appr4 = mcp.subscribe_approvals();
@@ -432,6 +435,7 @@ async fn m6_rmcp_duplex_e2e_auth_scopes_read_exec_truncation_danger_and_audit() 
                         approved: false,
                         granted_scopes: vec![],
                         allow_session_prefix: None,
+                        trust_client_for_run: false,
                     },
                 );
             }
@@ -475,6 +479,7 @@ async fn m6_rmcp_duplex_e2e_auth_scopes_read_exec_truncation_danger_and_audit() 
                         approved: false,
                         granted_scopes: vec![],
                         allow_session_prefix: None,
+                        trust_client_for_run: false,
                     },
                 );
             }
@@ -519,6 +524,7 @@ async fn m6_rmcp_duplex_e2e_auth_scopes_read_exec_truncation_danger_and_audit() 
                         approved: false,
                         granted_scopes: vec![],
                         allow_session_prefix: Some("bash".into()),
+                        trust_client_for_run: false,
                     },
                 );
             }
@@ -562,6 +568,7 @@ async fn m6_rmcp_duplex_e2e_auth_scopes_read_exec_truncation_danger_and_audit() 
                         approved: false,
                         granted_scopes: vec![],
                         allow_session_prefix: None,
+                        trust_client_for_run: false,
                     },
                 );
             }
@@ -605,6 +612,7 @@ async fn m6_rmcp_duplex_e2e_auth_scopes_read_exec_truncation_danger_and_audit() 
                         approved: false,
                         granted_scopes: vec![],
                         allow_session_prefix: None,
+                        trust_client_for_run: false,
                     },
                 );
             }
@@ -678,6 +686,7 @@ async fn m6_rmcp_duplex_e2e_auth_scopes_read_exec_truncation_danger_and_audit() 
                 approved: false,
                 granted_scopes: vec![],
                 allow_session_prefix: None,
+                trust_client_for_run: false,
             },
         );
     });

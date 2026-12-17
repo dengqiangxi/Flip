@@ -1,4 +1,4 @@
-import type { PaneNode, SplitDirection, SplitNode, TabState } from '../types';
+import type { PaneNode, SplitDirection, SplitDropPlacement, SplitNode, TabState } from '../types';
 
 let idCounter = 1;
 
@@ -228,6 +228,34 @@ export function buildBalancedSplitTree(
     ratio: 0.5,
     first: topRow,
     second: bottomRow,
+  };
+}
+
+/** Merge an incoming dragged SplitNode beside `targetPaneId` in the requested edge placement. */
+export function splitPaneWithNode(
+  node: SplitNode,
+  targetPaneId: string,
+  incoming: SplitNode,
+  placement: SplitDropPlacement,
+): SplitNode {
+  if (node.kind === 'pane') {
+    if (node.id !== targetPaneId) return node;
+    const direction: SplitDirection =
+      placement === 'left' || placement === 'right' ? 'horizontal' : 'vertical';
+    const incomingFirst = placement === 'left' || placement === 'top';
+    return {
+      kind: 'split',
+      id: nextUiId('split'),
+      direction,
+      ratio: 0.5,
+      first: incomingFirst ? incoming : node,
+      second: incomingFirst ? node : incoming,
+    };
+  }
+  return {
+    ...node,
+    first: splitPaneWithNode(node.first, targetPaneId, incoming, placement),
+    second: splitPaneWithNode(node.second, targetPaneId, incoming, placement),
   };
 }
 

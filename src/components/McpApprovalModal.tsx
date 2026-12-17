@@ -31,7 +31,7 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
     setRemainingSecs(request.timeoutSecs);
     if (request.detail.kind === 'clientAuthorize') {
       // Minimal default scopes from backend (`hosts:read`, `sessions:read`)
-      setSelectedScopes([...request.detail.suggestedScopes]);
+      setSelectedScopes([...(request.detail.suggestedScopes ?? [])]);
     } else {
       setSelectedScopes([]);
     }
@@ -137,7 +137,7 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
                   <code className="mono-xs">{d.caller.executablePath}</code>
                 </div>
               )}
-              {d.caller.ancestorChain.length > 0 && (
+              {(d.caller.ancestorChain?.length ?? 0) > 0 && (
                 <div className="info-kv">
                   <span>{t('mcp.ancestors')}</span>
                   <code className="mono-xs">{d.caller.ancestorChain.join(' -> ')}</code>
@@ -223,13 +223,14 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
   const d = request.detail;
   const allowPrefixChecked = d.canAllowSessionPrefix && Boolean(d.suggestedPrefix) && rememberPrefix;
 
-  const handleConfirmTool = () => {
+  const handleConfirmTool = (trustClientForRun = false) => {
     if (submitting) return;
     setSubmitting(true);
     void onRespond(request.requestId, {
       approved: true,
       grantedScopes: [],
       allowSessionPrefix: allowPrefixChecked ? d.suggestedPrefix : null,
+      trustClientForRun,
     });
   };
 
@@ -318,11 +319,21 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
           >
             {t('mcp.deny')}
           </button>
+          {!d.dangerous && (
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={submitting}
+              onClick={() => handleConfirmTool(true)}
+            >
+              {t('mcp.trustClientForRun')}
+            </button>
+          )}
           <button
             type="button"
             className={d.dangerous || d.hasMetacharacters ? 'btn-danger' : 'btn-primary'}
             disabled={submitting}
-            onClick={handleConfirmTool}
+            onClick={() => handleConfirmTool(false)}
           >
             {allowPrefixChecked ? t('mcp.allowWithPrefix') : t('mcp.allowOnce')}
           </button>

@@ -34,6 +34,7 @@ import type {
   PasteConfirmation,
   RemoteHostStats,
   SessionInfo,
+  SplitDropPlacement,
   ThemeDefinition,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
@@ -91,6 +92,8 @@ interface TerminalPaneProps {
   broadcastMode?: 'off' | 'all' | 'selected';
   isBroadcastTarget?: boolean;
   isDragOver?: boolean;
+  draggingTabId?: string | null;
+  onDropTabToSplit?: (sourceTabId: string, targetPaneId: string, placement: SplitDropPlacement) => void;
   envTag?: EnvTag | null;
   mcpClientName?: string | null;
   searchOpen: boolean;
@@ -168,6 +171,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   broadcastMode = 'off',
   isBroadcastTarget = false,
   isDragOver = false,
+  draggingTabId = null,
+  onDropTabToSplit,
   envTag = null,
   mcpClientName = null,
   searchOpen,
@@ -454,6 +459,13 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     hasSelection: boolean;
   } | null>(null);
   const [connectElapsedSec, setConnectElapsedSec] = useState(0);
+  const [tabDropPlacement, setTabDropPlacement] = useState<SplitDropPlacement | null>(null);
+
+  useEffect(() => {
+    if (!draggingTabId) {
+      setTabDropPlacement(null);
+    }
+  }, [draggingTabId]);
 
   const scrolledUpRef = useRef(false);
   const lastSentDimsRef = useRef<{ cols: number; rows: number }>({ cols: 0, rows: 0 });
@@ -1691,13 +1703,61 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         />
       )}
 
-      {isDragOver && (
+      {isDragOver && !draggingTabId && (
         <div className="pane-drop-overlay">
           <Upload size={26} />
           <strong>
             {isSsh && sessionInfo?.hostId ? t('sftp.dropUpload') : t('sftp.dropInsertPath')}
           </strong>
           {isSsh && sessionInfo?.cwd && <code className="mono-xs">{sessionInfo.cwd}</code>}
+        </div>
+      )}
+
+      {draggingTabId && onDropTabToSplit && (
+        <div
+          className="pane-tab-drop-zone"
+          onDragOver={(e) => {
+            e.preventDefault();
+            e.dataTransfer.dropEffect = 'move';
+            const rect = e.currentTarget.getBoundingClientRect();
+            const rx = (e.clientX - rect.left) / Math.max(1, rect.width);
+            const ry = (e.clientY - rect.top) / Math.max(1, rect.height);
+            let next: SplitDropPlacement = 'right';
+            if (rx < 0.3) next = 'left';
+            else if (rx > 0.7) next = 'right';
+            else if (ry < 0.3) next = 'top';
+            else if (ry > 0.7) next = 'bottom';
+            if (next !== tabDropPlacement) setTabDropPlacement(next);
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setTabDropPlacement(null);
+            }
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            const srcId = e.dataTransfer.getData('application/x-flip-tab') || draggingTabId;
+            const placement = tabDropPlacement ?? 'right';
+            setTabDropPlacement(null);
+            if (srcId) {
+              onDropTabToSplit(srcId, paneId, placement);
+            }
+          }}
+        >
+          {tabDropPlacement && (
+            <div className={`pane-split-ghost is-${tabDropPlacement}`}>
+              <span>
+                {tabDropPlacement === 'left'
+                  ? t('split.dropLeft')
+                  : tabDropPlacement === 'right'
+                    ? t('split.dropRight')
+                    : tabDropPlacement === 'top'
+                      ? t('split.dropTop')
+                      : t('split.dropBottom')}
+              </span>
+            </div>
+          )}
         </div>
       )}
 

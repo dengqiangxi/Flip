@@ -43,6 +43,8 @@ export const DEFAULT_MCP_SETTINGS: McpSettings = {
   maxSftpReadBytes: 1048576,
   commandTimeoutSecs: 30,
   exposeConfigTools: false,
+  approvalPolicy: 'smart',
+  autoSplitSameGroup: true,
 };
 
 interface McpSettingsPanelProps {
@@ -256,6 +258,39 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
             checked={mcp.exposeConfigTools}
             onChange={(exposeConfigTools) => void updateMcp({ exposeConfigTools })}
           />
+        </div>
+
+        <div className="info-kv">
+          <span>{t('mcp.autoSplitSameGroup')}</span>
+          <Switch
+            checked={mcp.autoSplitSameGroup !== false}
+            onChange={(autoSplitSameGroup) => void updateMcp({ autoSplitSameGroup })}
+          />
+        </div>
+
+        <div className="form-row">
+          <span>{t('mcp.approvalPolicy')}</span>
+          <div className="page-header-actions" style={{ flexWrap: 'wrap', marginTop: 4 }}>
+            {(
+              [
+                ['strict', t('mcp.policyStrict')],
+                ['smart', t('mcp.policySmart')],
+                ['auto', t('mcp.policyAuto')],
+              ] as const
+            ).map(([pol, label]) => (
+              <button
+                key={pol}
+                type="button"
+                className={`btn-xs ${(mcp.approvalPolicy ?? 'smart') === pol ? 'btn-primary' : 'btn-secondary'}`}
+                onClick={() => void updateMcp({ approvalPolicy: pol })}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <p className="muted-text" style={{ margin: '4px 0 0', fontSize: 11.5 }}>
+            {t('mcp.policyDesc')}
+          </p>
         </div>
 
         <div className="mcp-num-grid">
