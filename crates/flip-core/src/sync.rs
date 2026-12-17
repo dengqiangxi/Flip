@@ -350,6 +350,7 @@ mod tests {
                 proxy_password: None,
                 clear_proxy_password: false,
                 tags: vec!["prod".into()],
+                ..Default::default()
             })
             .unwrap();
         store_a
@@ -382,6 +383,7 @@ mod tests {
                 proxy_password: None,
                 clear_proxy_password: false,
                 tags: vec!["staging".into()],
+                ..Default::default()
             })
             .unwrap();
 

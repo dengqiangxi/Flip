@@ -840,6 +840,8 @@ async fn m2_full_openssh_and_mock_auth_known_hosts_proxy_reconnect_and_100x_stre
                 strict_host_key_checking: Some(false),
                 ..Default::default()
             },
+            password: None,
+            clear_password: false,
             proxy_password: None,
             clear_proxy_password: false,
             tags: vec![],

@@ -1131,27 +1131,41 @@ button:disabled {
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
 }
 
 .tree-item-row {
   display: flex;
   align-items: center;
   gap: 2px;
+  flex-shrink: 0;
+  min-width: 0;
+  position: relative;
 }
 
 .tree-item {
-  flex: 1;
+  flex: 0 0 auto;
+  height: 32px;
+  min-height: 32px;
+  width: 100%;
+  min-width: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 7px 10px;
+  gap: 6px;
+  padding: 0 9px;
   border-radius: 6px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--ui-text-muted);
+  font-size: 12.5px;
   cursor: pointer;
   text-align: left;
+}
+
+.tree-item-row > .tree-item {
+  flex: 1 1 0;
+  width: auto;
 }
 
 .tree-item:hover {

@@ -215,6 +215,8 @@ async fn m3_sftp_full_matrix_concurrency_10mib_editor_conflict_and_max_sessions_
                 strict_host_key_checking: Some(false),
                 ..Default::default()
             },
+            password: None,
+            clear_password: false,
             proxy_password: None,
             clear_proxy_password: false,
             tags: vec![],
@@ -237,6 +239,8 @@ async fn m3_sftp_full_matrix_concurrency_10mib_editor_conflict_and_max_sessions_
                 strict_host_key_checking: Some(false),
                 ..Default::default()
             },
+            password: None,
+            clear_password: false,
             proxy_password: None,
             clear_proxy_password: false,
             tags: vec![],
@@ -825,6 +829,8 @@ async fn m3_remote_ssh_shell_integration_maxsessions1_startup_snippet_and_bastio
                 startup_snippet_id: Some(snippet.id.clone()),
                 ..Default::default()
             },
+            password: None,
+            clear_password: false,
             proxy_password: None,
             clear_proxy_password: false,
             tags: vec![],
@@ -1035,6 +1041,8 @@ async fn m3_port_forwarding_local_remote_dynamic_socks5_auth_bind_reject_and_cas
                 strict_host_key_checking: Some(false),
                 ..Default::default()
             },
+            password: None,
+            clear_password: false,
             proxy_password: None,
             clear_proxy_password: false,
             tags: vec![],

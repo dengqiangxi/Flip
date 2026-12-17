@@ -421,6 +421,7 @@ pub fn apply_putty_reg_import(store: &Store, reg_path: &str) -> FlipResult<Putty
             proxy_password: None,
             clear_proxy_password: false,
             tags: vec!["putty-import".into()],
+            ..Default::default()
         })?;
         imported_hosts += 1;
         for pf in s.port_forwards {

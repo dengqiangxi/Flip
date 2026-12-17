@@ -65,6 +65,8 @@ fn m5_full_bundle_roundtrip_secrets_logs_history_remap_and_candidate_known_hosts
                 }),
                 ..Default::default()
             },
+            password: None,
+            clear_password: false,
             proxy_password: Some("GRP_PROXY_SECRET_M5".into()),
             clear_proxy_password: false,
         })
@@ -79,6 +81,8 @@ fn m5_full_bundle_roundtrip_secrets_logs_history_remap_and_candidate_known_hosts
                 keepalive_interval_secs: Some(15),
                 ..Default::default()
             },
+            password: None,
+            clear_password: false,
             proxy_password: None,
             clear_proxy_password: false,
         })
@@ -160,6 +164,8 @@ fn m5_full_bundle_roundtrip_secrets_logs_history_remap_and_candidate_known_hosts
                 identity_id: Some(ident.id.clone()),
                 ..Default::default()
             },
+            password: None,
+            clear_password: false,
             proxy_password: Some("HOST_PROXY_SECRET_M5".into()),
             clear_proxy_password: false,
             tags: vec!["bastion".into()],
@@ -185,6 +191,8 @@ fn m5_full_bundle_roundtrip_secrets_logs_history_remap_and_candidate_known_hosts
                 startup_snippet_id: Some(snippet.id.clone()),
                 ..Default::default()
             },
+            password: None,
+            clear_password: false,
             proxy_password: None,
             clear_proxy_password: false,
             tags: vec!["web".into(), "eu".into()],
@@ -603,6 +611,8 @@ fn m5_conflict_strategies_tamper_rejection_malicious_zip_and_rollback() {
                 username: Some("ops".into()),
                 ..Default::default()
             },
+            password: None,
+            clear_password: false,
             proxy_password: None,
             clear_proxy_password: false,
             tags: vec![],
@@ -621,6 +631,8 @@ fn m5_conflict_strategies_tamper_rejection_malicious_zip_and_rollback() {
                 username: Some("ops".into()),
                 ..Default::default()
             },
+            password: None,
+            clear_password: false,
             proxy_password: None,
             clear_proxy_password: false,
             tags: vec![],
@@ -659,6 +671,8 @@ fn m5_conflict_strategies_tamper_rejection_malicious_zip_and_rollback() {
                 username: Some("ops".into()),
                 ..Default::default()
             },
+            password: None,
+            clear_password: false,
             proxy_password: None,
             clear_proxy_password: false,
             tags: vec![],
@@ -674,6 +688,8 @@ fn m5_conflict_strategies_tamper_rejection_malicious_zip_and_rollback() {
             ip_version: None,
             os_name: None,
             ssh_config: SshConfigData::default(),
+            password: None,
+            clear_password: false,
             proxy_password: None,
             clear_proxy_password: false,
             tags: vec![],

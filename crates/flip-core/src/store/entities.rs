@@ -101,12 +101,14 @@ pub struct GroupRecord {
     pub label: String,
     pub parent_group_id: Option<String>,
     pub ssh_config: SshConfigData,
+    #[serde(default)]
+    pub has_password: bool,
     pub has_proxy_password: bool,
     pub created_at: String,
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupInput {
     pub id: Option<String>,
@@ -114,6 +116,10 @@ pub struct GroupInput {
     pub parent_group_id: Option<String>,
     #[serde(default)]
     pub ssh_config: SshConfigData,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub clear_password: bool,
     #[serde(default)]
     pub proxy_password: Option<String>,
     #[serde(default)]
@@ -131,6 +137,8 @@ pub struct HostRecord {
     pub ip_version: Option<String>,
     pub os_name: Option<String>,
     pub ssh_config: SshConfigData,
+    #[serde(default)]
+    pub has_password: bool,
     pub has_proxy_password: bool,
     pub tags: Vec<String>,
     pub created_at: String,
@@ -138,7 +146,7 @@ pub struct HostRecord {
     pub last_used_at: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostInput {
     pub id: Option<String>,
@@ -153,6 +161,10 @@ pub struct HostInput {
     pub os_name: Option<String>,
     #[serde(default)]
     pub ssh_config: SshConfigData,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub clear_password: bool,
     #[serde(default)]
     pub proxy_password: Option<String>,
     #[serde(default)]
@@ -175,6 +187,10 @@ pub struct MergedHostConfig {
     pub username: Option<String>,
     pub identity_id: Option<String>,
     pub ssh_key_id: Option<String>,
+    #[serde(default)]
+    pub has_password: bool,
+    #[serde(skip)]
+    pub password_source_table: Option<(String, String)>, // ("hosts"|"groups"|"identities", row_id)
     pub identities_only: bool,
     pub agent_forwarding: bool,
     pub strict_host_key_checking: bool,
@@ -389,6 +405,45 @@ fn expand_tilde(path: &str) -> String {
     path.to_string()
 }
 
+/// Detect whether a private key file (OpenSSH, PKCS#1 PEM, PKCS#8 PEM, EC PEM, or PuTTY PPK) is encrypted.
+pub fn is_private_key_encrypted(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if let Ok(pk) = PrivateKey::from_openssh(trimmed) {
+        return pk.is_encrypted();
+    }
+    if trimmed.contains("-----BEGIN ENCRYPTED PRIVATE KEY-----") {
+        return true;
+    }
+    if trimmed.contains("Proc-Type: 4,ENCRYPTED") || trimmed.contains("DEK-Info:") {
+        return true;
+    }
+    if trimmed.starts_with("PuTTY-User-Key-File-") {
+        return trimmed
+            .lines()
+            .find_map(|l| l.strip_prefix("Encryption:"))
+            .is_some_and(|enc| !enc.trim().eq_ignore_ascii_case("none"));
+    }
+    false
+}
+
+/// Decode an SSH private key in ANY standard format:
+/// - OpenSSH (`-----BEGIN OPENSSH PRIVATE KEY-----`)
+/// - Traditional PEM PKCS#1 RSA (`-----BEGIN RSA PRIVATE KEY-----`)
+/// - PKCS#8 (`-----BEGIN PRIVATE KEY-----` / `-----BEGIN ENCRYPTED PRIVATE KEY-----`)
+/// - SEC1 EC (`-----BEGIN EC PRIVATE KEY-----`)
+/// - PuTTY PPK (`PuTTY-User-Key-File-*`)
+pub fn decode_any_private_key(raw: &str, passphrase: Option<&str>) -> FlipResult<PrivateKey> {
+    let trimmed = raw.trim();
+    let pw = passphrase.filter(|s| !s.is_empty());
+    russh::keys::decode_secret_key(trimmed, pw).map_err(|e| {
+        if is_private_key_encrypted(trimmed) && pw.is_some() {
+            FlipError::InvalidArgument(format!("wrong key passphrase: {e}"))
+        } else {
+            FlipError::InvalidArgument(format!("failed to parse SSH private key: {e}"))
+        }
+    })
+}
+
 fn parse_key_metadata(
     pem_bytes: &[u8],
     path_hint: Option<&Path>,
@@ -396,27 +451,24 @@ fn parse_key_metadata(
 ) -> FlipResult<(String, String, bool)> {
     let raw_str = std::str::from_utf8(pem_bytes)
         .map_err(|_| FlipError::InvalidArgument("private key file is not valid UTF-8 PEM".into()))?;
-    let priv_key = PrivateKey::from_openssh(raw_str)
-        .map_err(|e| FlipError::InvalidArgument(format!("failed to parse SSH private key: {e}")))?;
-    let is_encrypted = priv_key.is_encrypted();
+    let is_encrypted = is_private_key_encrypted(raw_str);
+    let pw = passphrase.filter(|s| !s.is_empty());
 
-    let pub_key = if is_encrypted {
-        if let Some(pw) = passphrase.filter(|s| !s.is_empty()) {
-            let dec = priv_key
-                .decrypt(pw)
-                .map_err(|e| FlipError::InvalidArgument(format!("wrong key passphrase: {e}")))?;
-            dec.public_key().clone()
-        } else if let Some(p) = path_hint
-            && let Some(pub_str) = fs::read_to_string(format!("{}.pub", p.display())).ok()
-            && let Ok(pk) = pub_str.trim().parse::<PublicKey>()
-        {
-            pk
-        } else {
-            // OpenSSH format embeds public key in cleartext even when private key is encrypted!
-            priv_key.public_key().clone()
-        }
+    let pub_key = if !is_encrypted || pw.is_some() {
+        let dec = decode_any_private_key(raw_str, pw)?;
+        dec.public_key().clone()
+    } else if let Ok(openssh_enc) = PrivateKey::from_openssh(raw_str.trim()) {
+        // OpenSSH encrypted keys still carry their unencrypted public key header.
+        openssh_enc.public_key().clone()
+    } else if let Some(p) = path_hint
+        && let Ok(pub_str) = fs::read_to_string(format!("{}.pub", p.display()))
+        && let Ok(pk) = pub_str.trim().parse::<PublicKey>()
+    {
+        pk
     } else {
-        priv_key.public_key().clone()
+        return Err(FlipError::InvalidArgument(
+            "encrypted private key requires a passphrase (or adjacent .pub file)".into(),
+        ));
     };
 
     let key_type = pub_key.algorithm().as_str().to_string();
@@ -435,7 +487,8 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(
-                "SELECT id, label, parent_group_id, ssh_config_json, proxy_password_enc IS NOT NULL, created_at, updated_at
+                "SELECT id, label, parent_group_id, ssh_config_json,
+                        password_enc IS NOT NULL, proxy_password_enc IS NOT NULL, created_at, updated_at
                  FROM groups ORDER BY label ASC",
             )
             .map_err(|e| FlipError::Storage(e.to_string()))?;
@@ -449,9 +502,10 @@ impl Store {
                     label: r.get(1)?,
                     parent_group_id: r.get(2)?,
                     ssh_config,
-                    has_proxy_password: r.get::<_, i64>(4)? != 0,
-                    created_at: r.get(5)?,
-                    updated_at: r.get(6)?,
+                    has_password: r.get::<_, i64>(4)? != 0,
+                    has_proxy_password: r.get::<_, i64>(5)? != 0,
+                    created_at: r.get(6)?,
+                    updated_at: r.get(7)?,
                 })
             })
             .map_err(|e| FlipError::Storage(e.to_string()))?;
@@ -522,6 +576,21 @@ impl Store {
             .map_err(|e| FlipError::Storage(e.to_string()))?;
         let now = now_iso_utc();
 
+        let new_login_pw_enc: Option<Option<Vec<u8>>> = if input.clear_password {
+            Some(None)
+        } else if let Some(ref pw) = input.password {
+            let dek = self.require_dek()?;
+            Some(Some(encrypt_db_field(
+                &dek,
+                "groups",
+                &id,
+                "password_enc",
+                pw.as_bytes(),
+            )?))
+        } else {
+            None
+        };
+
         let new_pw_enc: Option<Option<Vec<u8>>> = if input.clear_proxy_password {
             Some(None)
         } else if let Some(ref pw) = input.proxy_password {
@@ -562,12 +631,20 @@ impl Store {
                         .map_err(|e| FlipError::Storage(e.to_string()))?;
                     }
                 }
+                if let Some(login_pw_opt) = new_login_pw_enc {
+                    conn.execute(
+                        "UPDATE groups SET password_enc = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![login_pw_opt, now, id],
+                    )
+                    .map_err(|e| FlipError::Storage(e.to_string()))?;
+                }
             } else {
                 let pw_opt = new_pw_enc.flatten();
+                let login_pw_opt = new_login_pw_enc.flatten();
                 conn.execute(
-                    "INSERT INTO groups (id, label, parent_group_id, ssh_config_json, proxy_password_enc, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
-                    params![id, label, parent_id, cfg_json, pw_opt, now],
+                    "INSERT INTO groups (id, label, parent_group_id, ssh_config_json, password_enc, proxy_password_enc, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                    params![id, label, parent_id, cfg_json, login_pw_opt, pw_opt, now],
                 )
                 .map_err(|e| FlipError::Storage(e.to_string()))?;
             }
@@ -586,6 +663,86 @@ impl Store {
         Ok(())
     }
 
+    /// Clear selected host-level credential overrides for all member hosts of `group_id`
+    /// (and optionally descendant subgroups) so they uniformly inherit group-level settings.
+    pub fn apply_group_defaults_to_members(
+        &self,
+        group_id: &str,
+        include_subgroups: bool,
+        clear_username: bool,
+        clear_ssh_key: bool,
+        clear_identity: bool,
+        clear_password: bool,
+    ) -> FlipResult<usize> {
+        if !clear_username && !clear_ssh_key && !clear_identity && !clear_password {
+            return Ok(0);
+        }
+        let all_groups = self.list_groups()?;
+        let mut target_gids = HashSet::new();
+        target_gids.insert(group_id.to_string());
+        if include_subgroups {
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for g in &all_groups {
+                    if let Some(ref pid) = g.parent_group_id
+                        && target_gids.contains(pid)
+                        && target_gids.insert(g.id.clone())
+                    {
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        let all_hosts = self.list_hosts()?;
+        let now = now_iso_utc();
+        let mut updated = 0usize;
+        let conn = self.conn.lock().unwrap();
+        for h in all_hosts {
+            let Some(ref gid) = h.group_id else {
+                continue;
+            };
+            if !target_gids.contains(gid) {
+                continue;
+            }
+            let mut cfg = h.ssh_config.clone();
+            let mut dirty = false;
+            if clear_username && cfg.username.is_some() {
+                cfg.username = None;
+                dirty = true;
+            }
+            if clear_ssh_key && cfg.ssh_key_id.is_some() {
+                cfg.ssh_key_id = None;
+                dirty = true;
+            }
+            if clear_identity && cfg.identity_id.is_some() {
+                cfg.identity_id = None;
+                dirty = true;
+            }
+            let wipe_pw = clear_password && h.has_password;
+            if dirty || wipe_pw {
+                let cfg_json =
+                    serde_json::to_string(&cfg).map_err(|e| FlipError::Storage(e.to_string()))?;
+                if wipe_pw {
+                    conn.execute(
+                        "UPDATE hosts SET ssh_config_json = ?1, password_enc = NULL, updated_at = ?2 WHERE id = ?3",
+                        params![cfg_json, now, h.id],
+                    )
+                    .map_err(|e| FlipError::Storage(e.to_string()))?;
+                } else {
+                    conn.execute(
+                        "UPDATE hosts SET ssh_config_json = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![cfg_json, now, h.id],
+                    )
+                    .map_err(|e| FlipError::Storage(e.to_string()))?;
+                }
+                updated += 1;
+            }
+        }
+        Ok(updated)
+    }
+
     // =========================================================================
     // Hosts + Tags + Inheritance Merge (Host -> Group -> Global Defaults)
     // =========================================================================
@@ -595,7 +752,7 @@ impl Store {
         let mut stmt = conn
             .prepare(
                 "SELECT id, label, address, port, group_id, ip_version, os_name, ssh_config_json,
-                        proxy_password_enc IS NOT NULL, created_at, updated_at, last_used_at
+                        password_enc IS NOT NULL, proxy_password_enc IS NOT NULL, created_at, updated_at, last_used_at
                  FROM hosts ORDER BY COALESCE(last_used_at, '') DESC, label ASC",
             )
             .map_err(|e| FlipError::Storage(e.to_string()))?;
@@ -615,11 +772,12 @@ impl Store {
                     ip_version: r.get(5)?,
                     os_name: r.get(6)?,
                     ssh_config,
-                    has_proxy_password: r.get::<_, i64>(8)? != 0,
+                    has_password: r.get::<_, i64>(8)? != 0,
+                    has_proxy_password: r.get::<_, i64>(9)? != 0,
                     tags: Vec::new(),
-                    created_at: r.get(9)?,
-                    updated_at: r.get(10)?,
-                    last_used_at: r.get(11)?,
+                    created_at: r.get(10)?,
+                    updated_at: r.get(11)?,
+                    last_used_at: r.get(12)?,
                 })
             })
             .map_err(|e| FlipError::Storage(e.to_string()))?;
@@ -673,6 +831,21 @@ impl Store {
         let cfg_json = serde_json::to_string(&input.ssh_config)
             .map_err(|e| FlipError::Storage(e.to_string()))?;
         let now = now_iso_utc();
+
+        let new_login_pw_enc: Option<Option<Vec<u8>>> = if input.clear_password {
+            Some(None)
+        } else if let Some(ref pw) = input.password {
+            let dek = self.require_dek()?;
+            Some(Some(encrypt_db_field(
+                &dek,
+                "hosts",
+                &id,
+                "password_enc",
+                pw.as_bytes(),
+            )?))
+        } else {
+            None
+        };
 
         let new_pw_enc: Option<Option<Vec<u8>>> = if input.clear_proxy_password {
             Some(None)
@@ -739,11 +912,19 @@ impl Store {
                         .map_err(|e| FlipError::Storage(e.to_string()))?;
                     }
                 }
+                if let Some(login_pw_opt) = new_login_pw_enc {
+                    conn.execute(
+                        "UPDATE hosts SET password_enc = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![login_pw_opt, now, id],
+                    )
+                    .map_err(|e| FlipError::Storage(e.to_string()))?;
+                }
             } else {
                 let pw_opt = new_pw_enc.flatten();
+                let login_pw_opt = new_login_pw_enc.flatten();
                 conn.execute(
-                    "INSERT INTO hosts (id, label, address, port, group_id, ip_version, os_name, ssh_config_json, proxy_password_enc, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+                    "INSERT INTO hosts (id, label, address, port, group_id, ip_version, os_name, ssh_config_json, password_enc, proxy_password_enc, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
                     params![
                         id,
                         label,
@@ -753,6 +934,7 @@ impl Store {
                         input.ip_version,
                         input.os_name,
                         cfg_json,
+                        login_pw_opt,
                         pw_opt,
                         now
                     ],
@@ -884,9 +1066,9 @@ impl Store {
             }};
         }
 
-        let username = merge_opt!(username, "username");
+        let mut username = merge_opt!(username, "username");
         let identity_id = merge_opt!(identity_id, "identityId");
-        let ssh_key_id = merge_opt!(ssh_key_id, "sshKeyId");
+        let mut ssh_key_id = merge_opt!(ssh_key_id, "sshKeyId");
         let host_key_alias = merge_opt!(host_key_alias, "hostKeyAlias");
         let host_chain_id = merge_opt!(host_chain_id, "hostChainId");
         let proxy = merge_opt!(proxy, "proxy");
@@ -894,6 +1076,62 @@ impl Store {
         let startup_snippet_id = merge_opt!(startup_snippet_id, "startupSnippetId");
         let identity_agent = merge_opt!(identity_agent, "identityAgent");
         let mosh = merge_opt!(mosh, "mosh");
+
+        // Resolve direct login password inheritance: Host -> Host Identity -> Group -> Group Identity -> Ancestors
+        let identities_by_id: BTreeMap<String, IdentityRecord> = self
+            .list_identities()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|i| (i.id.clone(), i))
+            .collect();
+
+        if let Some(ref iid) = identity_id
+            && let Some(ident) = identities_by_id.get(iid)
+        {
+            if username.is_none() && !ident.username.is_empty() {
+                username = Some(ident.username.clone());
+                let origin = sources
+                    .get("identityId")
+                    .cloned()
+                    .unwrap_or_else(|| "identity".to_string());
+                sources.insert("username".into(), format!("{origin}:identity"));
+            }
+            if ssh_key_id.is_none() && ident.ssh_key_id.is_some() {
+                ssh_key_id = ident.ssh_key_id.clone();
+                let origin = sources
+                    .get("identityId")
+                    .cloned()
+                    .unwrap_or_else(|| "identity".to_string());
+                sources.insert("sshKeyId".into(), format!("{origin}:identity"));
+            }
+        }
+
+        let (has_password, password_source_table) = if host.has_password {
+            sources.insert("password".into(), "host".into());
+            (true, Some(("hosts".to_string(), host.id.clone())))
+        } else if let Some(ref iid) = host.ssh_config.identity_id
+            && identities_by_id.get(iid).is_some_and(|i| i.has_password)
+        {
+            sources.insert("password".into(), "host:identity".into());
+            (true, Some(("identities".to_string(), iid.clone())))
+        } else {
+            let mut found = (false, None);
+            for g in &chain {
+                if g.has_password {
+                    sources.insert("password".into(), format!("group:{}", g.label));
+                    found = (true, Some(("groups".to_string(), g.id.clone())));
+                    break;
+                }
+                if let Some(ref iid) = g.ssh_config.identity_id
+                    && identities_by_id.get(iid).is_some_and(|i| i.has_password)
+                {
+                    sources.insert("password".into(), format!("group:{}:identity", g.label));
+                    found = (true, Some(("identities".to_string(), iid.clone())));
+                    break;
+                }
+            }
+            found
+        };
 
         // IdentitiesOnly defaults to true when an explicit key/identity is configured (§6.2)
         let has_explicit_key = ssh_key_id.is_some() || identity_id.is_some();
@@ -941,6 +1179,8 @@ impl Store {
             username,
             identity_id,
             ssh_key_id,
+            has_password,
+            password_source_table,
             identities_only,
             agent_forwarding,
             strict_host_key_checking,
@@ -959,6 +1199,32 @@ impl Store {
             mosh,
             field_sources: sources,
         })
+    }
+
+    pub fn decrypt_entity_password(
+        &self,
+        table: &str,
+        row_id: &str,
+    ) -> FlipResult<Option<Zeroizing<String>>> {
+        if table != "hosts" && table != "groups" {
+            return Err(FlipError::InvalidArgument("invalid login password table".into()));
+        }
+        let dek = self.require_dek()?;
+        let sql = format!("SELECT password_enc FROM {table} WHERE id = ?1");
+        let conn = self.conn.lock().unwrap();
+        let blob: Option<Option<Vec<u8>>> = conn
+            .query_row(&sql, params![row_id], |r| r.get(0))
+            .optional()
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        match blob.flatten() {
+            Some(ct) => {
+                let pt = decrypt_db_field(&dek, table, row_id, "password_enc", &ct)?;
+                let s = String::from_utf8(pt.to_vec())
+                    .map_err(|_| FlipError::Crypto("invalid UTF-8 login password".into()))?;
+                Ok(Some(Zeroizing::new(s)))
+            }
+            None => Ok(None),
+        }
     }
 
     pub fn decrypt_proxy_password(
@@ -2013,6 +2279,7 @@ mod tests {
                 },
                 proxy_password: Some("GROUP_PROXY_SECRET_42".into()),
                 clear_proxy_password: false,
+                ..Default::default()
             })
             .unwrap();
 
@@ -2027,6 +2294,7 @@ mod tests {
                 },
                 proxy_password: None,
                 clear_proxy_password: false,
+                ..Default::default()
             })
             .unwrap();
 
@@ -2038,6 +2306,7 @@ mod tests {
             ssh_config: g_root.ssh_config.clone(),
             proxy_password: None,
             clear_proxy_password: false,
+            ..Default::default()
         });
         assert!(matches!(cycle_err, Err(FlipError::Constraint(_))));
 
@@ -2087,6 +2356,7 @@ mod tests {
                 proxy_password: None,
                 clear_proxy_password: false,
                 tags: vec!["web".into(), "us".into()],
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(host.tags, vec!["us", "web"]);
@@ -2128,6 +2398,7 @@ mod tests {
                 proxy_password: None,
                 clear_proxy_password: false,
                 tags: vec![],
+                ..Default::default()
             })
             .unwrap();
         assert!(matches!(
@@ -2146,6 +2417,137 @@ mod tests {
                 "plaintext secret {secret} leaked in SQLite!"
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn group_unified_password_key_inheritance_and_member_override_reset() {
+        let (store, dir) = temp_store();
+        let key = store
+            .generate_ssh_key(&SshKeyGenerateInput {
+                label: "ts-shared-key".into(),
+                key_type: "ed25519".into(),
+                passphrase: None,
+            })
+            .unwrap();
+
+        let g_ts = store
+            .save_group(&GroupInput {
+                label: "ts".into(),
+                ssh_config: SshConfigData {
+                    username: Some("ops-unified".into()),
+                    ssh_key_id: Some(key.id.clone()),
+                    ..Default::default()
+                },
+                password: Some("GROUP_UNIFIED_PASS_777".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(g_ts.has_password);
+
+        let g_es = store
+            .save_group(&GroupInput {
+                label: "es".into(),
+                parent_group_id: Some(g_ts.id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let h_es = store
+            .save_host(&HostInput {
+                label: "elasticsearch001".into(),
+                address: "47.115.138.30".into(),
+                port: 22,
+                group_id: Some(g_es.id.clone()),
+                ssh_config: SshConfigData {
+                    username: Some("root".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Initially host overrides username=root, while inheriting key & password from ancestor group `ts`
+        let merged = store.resolve_merged_host_config(&h_es.id).unwrap();
+        assert_eq!(merged.username.as_deref(), Some("root"));
+        assert_eq!(merged.ssh_key_id.as_deref(), Some(key.id.as_str()));
+        assert!(merged.has_password);
+        assert_eq!(
+            merged.field_sources.get("password").map(String::as_str),
+            Some("group:ts")
+        );
+        let (tbl, rid) = merged.password_source_table.unwrap();
+        assert_eq!(tbl, "groups");
+        assert_eq!(
+            store.decrypt_entity_password(&tbl, &rid).unwrap().unwrap().as_str(),
+            "GROUP_UNIFIED_PASS_777"
+        );
+
+        // Apply group defaults to members (including subgroups): clears host-level username override
+        let affected = store
+            .apply_group_defaults_to_members(&g_ts.id, true, true, false, false, false)
+            .unwrap();
+        assert_eq!(affected, 1);
+
+        let merged_after = store.resolve_merged_host_config(&h_es.id).unwrap();
+        assert_eq!(merged_after.username.as_deref(), Some("ops-unified"));
+        assert_eq!(
+            merged_after.field_sources.get("username").map(String::as_str),
+            Some("group:ts")
+        );
+
+        // Verify zero plaintext secret in SQLite file
+        let db_bytes = fs::read(dir.join("flip.db")).unwrap();
+        assert!(!db_bytes
+            .windows(b"GROUP_UNIFIED_PASS_777".len())
+            .any(|w| w == b"GROUP_UNIFIED_PASS_777"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_legacy_pkcs1_rsa_pem_key_succeeds() {
+        let (store, dir) = temp_store();
+        let pem_path = dir.join("legacy_id_rsa");
+        let status = Command::new("ssh-keygen")
+            .args([
+                "-m",
+                "PEM",
+                "-t",
+                "rsa",
+                "-b",
+                "2048",
+                "-N",
+                "",
+                "-f",
+                pem_path.to_str().unwrap(),
+                "-q",
+            ])
+            .status()
+            .expect("ssh-keygen should run");
+        assert!(status.success());
+
+        let raw = fs::read_to_string(&pem_path).unwrap();
+        assert!(raw.starts_with("-----BEGIN RSA PRIVATE KEY-----"));
+
+        let imported = store
+            .import_ssh_key(&SshKeyImportInput {
+                label: "legacy-rsa".into(),
+                storage_mode: KeyStorageMode::Embedded,
+                private_key_path: Some(pem_path.display().to_string()),
+                private_key_pem: None,
+                passphrase: None,
+            })
+            .unwrap();
+        assert_eq!(imported.key_type, "ssh-rsa");
+        assert!(imported.has_private_key);
+        assert!(!imported.is_encrypted);
+        assert!(imported.fingerprint.starts_with("SHA256:"));
+
+        let (_rec, loaded_pem, _pass) = store.load_ssh_key_material(&imported.id).unwrap();
+        let decoded = decode_any_private_key(loaded_pem.as_str(), None).unwrap();
+        assert!(decoded.algorithm().is_rsa());
 
         let _ = fs::remove_dir_all(&dir);
     }

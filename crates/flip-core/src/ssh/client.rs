@@ -234,9 +234,16 @@ pub fn resolve_connect_target(
             if explicit_key_id.is_none() {
                 explicit_key_id = ident.ssh_key_id.clone();
             }
-            if stored_password.is_none() && ident.has_password {
-                stored_password = store.decrypt_identity_password(ident_id)?;
-            }
+        }
+
+        if stored_password.is_none()
+            && let Some((ref tbl, ref rid)) = merged.password_source_table
+        {
+            stored_password = match tbl.as_str() {
+                "hosts" | "groups" => store.decrypt_entity_password(tbl, rid)?,
+                "identities" => store.decrypt_identity_password(rid)?,
+                _ => None,
+            };
         }
 
         let proxy_password = if let Some(ref pw) = req.proxy_password {
@@ -281,7 +288,7 @@ pub fn resolve_connect_target(
             startup_snippet_id: merged.startup_snippet_id,
             host_chain_id: merged.host_chain_id,
             dial_endpoint: None,
-            enable_shell_integration: req.enable_shell_integration,
+            enable_shell_integration: req.enable_shell_integration && global.remote_shell_integration,
             system_known_hosts_path: system_kh,
             agent_sock_path: host_agent_sock,
         });
@@ -346,7 +353,7 @@ pub fn resolve_connect_target(
         startup_snippet_id: None,
         host_chain_id: None,
         dial_endpoint: None,
-        enable_shell_integration: req.enable_shell_integration,
+        enable_shell_integration: req.enable_shell_integration && global.remote_shell_integration,
         system_known_hosts_path: system_kh,
         agent_sock_path: agent_sock,
     })
@@ -1524,19 +1531,19 @@ async fn try_auth_with_stored_key(
     username: &str,
     key_id: &str,
 ) -> FlipResult<(bool, Option<PublicKey>)> {
-    let (rec, pem, stored_passphrase) = ctx.store.load_ssh_key_material(key_id)?;
-    let parsed_raw = PrivateKey::from_openssh(pem.as_str())
-        .map_err(|e| FlipError::Crypto(format!("failed to parse SSH key '{}': {e}", rec.label)))?;
-    let pub_key = parsed_raw.public_key().clone();
+    use crate::store::entities::{decode_any_private_key, is_private_key_encrypted};
 
-    let unlocked_key = if parsed_raw.is_encrypted() {
+    let (rec, pem, stored_passphrase) = ctx.store.load_ssh_key_material(key_id)?;
+    let encrypted = is_private_key_encrypted(pem.as_str());
+
+    let unlocked_key = if encrypted {
         let mut maybe_pw = stored_passphrase;
         let mut retry_reason: Option<String> = None;
         let mut decrypted: Option<PrivateKey> = None;
 
         for _attempt in 0..3 {
             if let Some(ref pw) = maybe_pw {
-                match parsed_raw.decrypt(pw.as_str()) {
+                match decode_any_private_key(pem.as_str(), Some(pw.as_str())) {
                     Ok(k) => {
                         decrypted = Some(k);
                         break;
@@ -1558,7 +1565,7 @@ async fn try_auth_with_stored_key(
             match resp {
                 AuthPromptResponse::Passphrase { passphrase, save } => {
                     let pw = Zeroizing::new(passphrase);
-                    match parsed_raw.decrypt(pw.as_str()) {
+                    match decode_any_private_key(pem.as_str(), Some(pw.as_str())) {
                         Ok(k) => {
                             if save {
                                 let _ = ctx.store.save_ssh_key_passphrase(&rec.id, pw.as_str());
@@ -1585,8 +1592,11 @@ async fn try_auth_with_stored_key(
             }
         }
     } else {
-        parsed_raw
+        decode_any_private_key(pem.as_str(), None)
+            .map_err(|e| FlipError::Crypto(format!("failed to parse SSH key '{}': {e}", rec.label)))?
     };
+
+    let pub_key = unlocked_key.public_key().clone();
 
     let rsa_hash = if unlocked_key.algorithm().is_rsa() {
         handle.best_supported_rsa_hash().await.ok().flatten().flatten()

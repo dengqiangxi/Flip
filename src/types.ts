@@ -47,6 +47,7 @@ export interface SshGlobalSettings {
   keepaliveIntervalSecs: number;
   keepaliveCountMax: number;
   autoReconnect: boolean;
+  remoteShellIntegration?: boolean;
 }
 
 export interface RecordingSettings {
@@ -308,6 +309,7 @@ export interface GroupRecord {
   label: string;
   parentGroupId: string | null;
   sshConfig: SshConfigData;
+  hasPassword?: boolean;
   hasProxyPassword: boolean;
   createdAt: string;
   updatedAt: string;
@@ -318,6 +320,8 @@ export interface GroupInput {
   label: string;
   parentGroupId?: string | null;
   sshConfig: SshConfigData;
+  password?: string | null;
+  clearPassword?: boolean;
   proxyPassword?: string | null;
   clearProxyPassword?: boolean;
 }
@@ -331,6 +335,7 @@ export interface HostRecord {
   ipVersion: string | null;
   osName: string | null;
   sshConfig: SshConfigData;
+  hasPassword?: boolean;
   hasProxyPassword: boolean;
   tags: string[];
   createdAt: string;
@@ -347,6 +352,8 @@ export interface HostInput {
   ipVersion?: string | null;
   osName?: string | null;
   sshConfig: SshConfigData;
+  password?: string | null;
+  clearPassword?: boolean;
   proxyPassword?: string | null;
   clearProxyPassword?: boolean;
   tags: string[];
@@ -360,6 +367,7 @@ export interface MergedHostConfig {
   username: string | null;
   identityId: string | null;
   sshKeyId: string | null;
+  hasPassword?: boolean;
   identitiesOnly: boolean;
   agentForwarding: boolean;
   strictHostKeyChecking: boolean;

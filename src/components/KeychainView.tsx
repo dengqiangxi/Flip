@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ShieldCheck } from 'lucide-react';
+import { FolderOpen, ShieldCheck } from 'lucide-react';
 import type {
   FlipErrorPayload,
   IdentityInput,
@@ -19,6 +19,7 @@ import {
   importSshKey,
   listSshAgents,
   listSshCertificateSummaries,
+  pickLocalPath,
   saveIdentity,
   saveSshCertificate,
 } from '../lib/ipc';
@@ -183,10 +184,22 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
         <div className="page-header-actions">
           {subTab === 'keys' ? (
             <>
-              <button className="btn-secondary" onClick={() => setImpOpen(true)}>
+              <button
+                className="btn-secondary"
+                onClick={() => {
+                  setErrorMsg(null);
+                  setImpOpen(true);
+                }}
+              >
                 {t('keychain.importKey')}
               </button>
-              <button className="btn-primary" onClick={() => setGenOpen(true)}>
+              <button
+                className="btn-primary"
+                onClick={() => {
+                  setErrorMsg(null);
+                  setGenOpen(true);
+                }}
+              >
                 + {t('keychain.generateKey')}
               </button>
             </>
@@ -195,6 +208,7 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
               className="btn-primary"
               disabled={sshKeys.length === 0}
               onClick={() => {
+                setErrorMsg(null);
                 setCertKeyId(sshKeys[0]?.id ?? '');
                 setCertLabel('');
                 setCertBody('');
@@ -207,6 +221,7 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
             <button
               className="btn-primary"
               onClick={() => {
+                setErrorMsg(null);
                 setEditingId(null);
                 setIdLabel('');
                 setIdUsername('');
@@ -419,6 +434,7 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 <h3>{t('keychain.generateKey')}</h3>
               </div>
               <div className="modal-body form-grid">
+                {errorMsg && <div className="err-box">{errorMsg}</div>}
                 <label className="form-row">
                   <span>{t('hosts.label')}</span>
                   <input
@@ -476,6 +492,7 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 <h3>{t('keychain.importKey')}</h3>
               </div>
               <div className="modal-body form-grid">
+                {errorMsg && <div className="err-box">{errorMsg}</div>}
                 <label className="form-row">
                   <span>{t('hosts.label')}</span>
                   <input
@@ -505,7 +522,35 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 </label>
                 <label className="form-row">
                   <span>File Path</span>
-                  <input value={impPath} onChange={(e) => setImpPath(e.target.value)} />
+                  <div className="vault-form-row">
+                    <input value={impPath} onChange={(e) => setImpPath(e.target.value)} />
+                    <button
+                      type="button"
+                      className="btn-secondary btn-xs"
+                      onClick={() => {
+                        void pickLocalPath({
+                          title: t('keychain.importKey'),
+                          defaultDir: impPath.trim() || '~/.ssh',
+                          directoryOnly: false,
+                          showHidden: true,
+                        })
+                          .then((picked) => {
+                            if (!picked) return;
+                            setImpPath(picked);
+                            if (!impLabel.trim()) {
+                              const fname = picked.split('/').filter(Boolean).pop() ?? '';
+                              if (fname) setImpLabel(fname.replace(/\.(pem|key)$/i, ''));
+                            }
+                          })
+                          .catch((err) =>
+                            setErrorMsg((err as FlipErrorPayload)?.detail || String(err)),
+                          );
+                      }}
+                    >
+                      <FolderOpen size={12} />
+                      <span>{t('common.browse')}</span>
+                    </button>
+                  </div>
                 </label>
                 {impMode === 'embedded' && (
                   <label className="form-row">
@@ -553,6 +598,7 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 <h3>{editingId ? t('hosts.edit') : t('keychain.newIdentity')}</h3>
               </div>
               <div className="modal-body form-grid">
+                {errorMsg && <div className="err-box">{errorMsg}</div>}
                 <label className="form-row">
                   <span>{t('hosts.label')}</span>
                   <input
@@ -615,6 +661,7 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 <h3>{t('keychain.addCert')}</h3>
               </div>
               <div className="modal-body form-grid">
+                {errorMsg && <div className="err-box">{errorMsg}</div>}
                 <label className="form-row">
                   <span>{t('hosts.label')}</span>
                   <input

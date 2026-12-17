@@ -419,6 +419,41 @@ impl Store {
             .map_err(|e| FlipError::Storage(e.to_string()))?;
         }
 
+        let applied_v3: Option<i64> = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE version = 3",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+
+        if applied_v3.is_none() {
+            for table in ["groups", "hosts"] {
+                let pragma = format!("PRAGMA table_info({table})");
+                let mut stmt = conn
+                    .prepare(&pragma)
+                    .map_err(|e| FlipError::Storage(e.to_string()))?;
+                let cols: Vec<String> = stmt
+                    .query_map([], |r| r.get::<_, String>(1))
+                    .map_err(|e| FlipError::Storage(e.to_string()))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| FlipError::Storage(e.to_string()))?;
+                drop(stmt);
+                if !cols.iter().any(|c| c == "password_enc") {
+                    let sql = format!("ALTER TABLE {table} ADD COLUMN password_enc BLOB");
+                    conn.execute(&sql, []).map_err(|e| {
+                        FlipError::Storage(format!("schema v3 {table}.password_enc failed: {e}"))
+                    })?;
+                }
+            }
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (3, ?1)",
+                params![now_iso_utc()],
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        }
+
         Ok(fresh_install)
     }
 

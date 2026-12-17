@@ -21,6 +21,7 @@ import type {
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import {
+  pickLocalPath,
   sftpClose,
   sftpDelete,
   sftpDiscardEdit,
@@ -321,6 +322,25 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
             value={uploadPath}
             onChange={(e) => setUploadPath(e.target.value)}
           />
+          <button
+            type="button"
+            className="btn-secondary btn-xs"
+            title={t('common.browse')}
+            onClick={() => {
+              void pickLocalPath({
+                title: t('sftp.uploadFile'),
+                defaultDir: '~',
+                directoryOnly: false,
+                showHidden: true,
+              })
+                .then((picked) => {
+                  if (picked) setUploadPath(picked);
+                })
+                .catch(() => {});
+            }}
+          >
+            <Folder size={11} />
+          </button>
           <button type="submit" className="btn-primary btn-xs">
             <Upload size={11} />
           </button>

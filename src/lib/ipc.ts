@@ -870,3 +870,37 @@ export function icloudSyncPull(passphrase?: string | null): Promise<IcloudSyncRe
 export function icloudSyncNow(passphrase?: string | null): Promise<IcloudSyncReport> {
   return invoke<IcloudSyncReport>('icloud_sync_now_cmd', { passphrase: passphrase ?? null });
 }
+
+export function applyGroupDefaultsToMembers(
+  groupId: string,
+  opts: {
+    includeSubgroups?: boolean;
+    clearUsername?: boolean;
+    clearSshKey?: boolean;
+    clearIdentity?: boolean;
+    clearPassword?: boolean;
+  },
+): Promise<number> {
+  return invoke<number>('apply_group_defaults_to_members_cmd', {
+    groupId,
+    includeSubgroups: opts.includeSubgroups ?? true,
+    clearUsername: opts.clearUsername ?? false,
+    clearSshKey: opts.clearSshKey ?? false,
+    clearIdentity: opts.clearIdentity ?? false,
+    clearPassword: opts.clearPassword ?? false,
+  });
+}
+
+export function pickLocalPath(opts?: {
+  title?: string;
+  defaultDir?: string;
+  directoryOnly?: boolean;
+  showHidden?: boolean;
+}): Promise<string | null> {
+  return invoke<string | null>('pick_local_path_cmd', {
+    title: opts?.title ?? null,
+    defaultDir: opts?.defaultDir ?? null,
+    directoryOnly: opts?.directoryOnly ?? false,
+    showHidden: opts?.showHidden ?? true,
+  });
+}

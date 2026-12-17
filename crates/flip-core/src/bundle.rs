@@ -238,6 +238,10 @@ pub struct BundleDataSnapshot {
 #[serde(rename_all = "camelCase")]
 struct BundleSecretsPayload {
     #[serde(default)]
+    group_passwords: BTreeMap<String, String>,
+    #[serde(default)]
+    host_passwords: BTreeMap<String, String>,
+    #[serde(default)]
     group_proxy_passwords: BTreeMap<String, String>,
     #[serde(default)]
     host_proxy_passwords: BTreeMap<String, String>,
@@ -255,6 +259,12 @@ struct BundleSecretsPayload {
 
 impl Drop for BundleSecretsPayload {
     fn drop(&mut self) {
+        for v in self.group_passwords.values_mut() {
+            v.zeroize();
+        }
+        for v in self.host_passwords.values_mut() {
+            v.zeroize();
+        }
         for v in self.group_proxy_passwords.values_mut() {
             v.zeroize();
         }
@@ -508,7 +518,9 @@ pub fn preview_export_summary(
         .filter(|t| !t.is_builtin)
         .count();
 
-    let identity_passwords = identities.iter().filter(|i| i.has_password).count();
+    let identity_passwords = identities.iter().filter(|i| i.has_password).count()
+        + groups.iter().filter(|g| g.has_password).count()
+        + hosts.iter().filter(|h| h.has_password).count();
     let proxy_passwords = groups.iter().filter(|g| g.has_proxy_password).count()
         + hosts.iter().filter(|h| h.has_proxy_password).count();
     let embedded_private_keys = ssh_keys
@@ -572,10 +584,12 @@ pub fn preview_export_summary(
 fn collect_sanitized_snapshot(store: &Store) -> FlipResult<BundleDataSnapshot> {
     let mut groups = store.list_groups()?;
     for g in &mut groups {
+        g.has_password = false;
         g.has_proxy_password = false;
     }
     let mut hosts = store.list_hosts()?;
     for h in &mut hosts {
+        h.has_password = false;
         h.has_proxy_password = false;
     }
     let mut ssh_keys = store.list_ssh_keys()?;
@@ -700,11 +714,17 @@ pub fn export_bundle(
             // Require unlocked vault so we never silently omit secrets!
             let _ = store.require_dek()?;
             for g in &snapshot.groups {
+                if let Some(pw) = store.decrypt_entity_password("groups", &g.id)? {
+                    sec.group_passwords.insert(g.id.clone(), pw.to_string());
+                }
                 if let Some(pw) = store.decrypt_proxy_password("groups", &g.id)? {
                     sec.group_proxy_passwords.insert(g.id.clone(), pw.to_string());
                 }
             }
             for h in &snapshot.hosts {
+                if let Some(pw) = store.decrypt_entity_password("hosts", &h.id)? {
+                    sec.host_passwords.insert(h.id.clone(), pw.to_string());
+                }
                 if let Some(pw) = store.decrypt_proxy_password("hosts", &h.id)? {
                     sec.host_proxy_passwords.insert(h.id.clone(), pw.to_string());
                 }
@@ -2942,13 +2962,27 @@ pub fn import_bundle(
             }
         }
 
-        // 8. Groups (topological parent-first order + proxy_password_enc re-encryption)
+        // 8. Groups (topological parent-first order + password_enc & proxy_password_enc re-encryption)
         for pg in &plan.groups {
             if pg.action == PlanAction::KeepLocal {
                 continue;
             }
             let cfg_json = serde_json::to_string(&pg.item.ssh_config)
                 .map_err(|e| FlipError::Storage(e.to_string()))?;
+            let login_pw_enc: Option<Vec<u8>> = if let Some(ref sec) = plan.parsed.secrets
+                && let Some(pw) = sec.group_passwords.get(&pg.old_id)
+            {
+                let d = dek.as_ref().ok_or_else(|| FlipError::VaultLocked("vault locked".into()))?;
+                Some(encrypt_db_field(
+                    d,
+                    "groups",
+                    &pg.target_id,
+                    "password_enc",
+                    pw.as_bytes(),
+                )?)
+            } else {
+                None
+            };
             let proxy_enc: Option<Vec<u8>> = if let Some(ref sec) = plan.parsed.secrets
                 && let Some(pw) = sec.group_proxy_passwords.get(&pg.old_id)
             {
@@ -2966,13 +3000,14 @@ pub fn import_bundle(
             match pg.action {
                 PlanAction::Insert => {
                     tx.execute(
-                        "INSERT INTO groups (id, label, parent_group_id, ssh_config_json, proxy_password_enc, created_at, updated_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        "INSERT INTO groups (id, label, parent_group_id, ssh_config_json, password_enc, proxy_password_enc, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                         params![
                             pg.target_id,
                             pg.item.label,
                             pg.item.parent_group_id,
                             cfg_json,
+                            login_pw_enc,
                             proxy_enc,
                             pg.item.created_at,
                             now,
@@ -2983,12 +3018,14 @@ pub fn import_bundle(
                 PlanAction::Update => {
                     tx.execute(
                         "UPDATE groups SET label = ?1, parent_group_id = ?2, ssh_config_json = ?3,
-                           proxy_password_enc = COALESCE(?4, proxy_password_enc), updated_at = ?5
-                         WHERE id = ?6",
+                           password_enc = COALESCE(?4, password_enc),
+                           proxy_password_enc = COALESCE(?5, proxy_password_enc), updated_at = ?6
+                         WHERE id = ?7",
                         params![
                             pg.item.label,
                             pg.item.parent_group_id,
                             cfg_json,
+                            login_pw_enc,
                             proxy_enc,
                             now,
                             pg.target_id,
@@ -3000,13 +3037,27 @@ pub fn import_bundle(
             }
         }
 
-        // 9. Hosts + host_tags + proxy_password_enc re-encryption
+        // 9. Hosts + host_tags + password_enc & proxy_password_enc re-encryption
         for ph in &plan.hosts {
             if ph.action == PlanAction::KeepLocal {
                 continue;
             }
             let cfg_json = serde_json::to_string(&ph.item.ssh_config)
                 .map_err(|e| FlipError::Storage(e.to_string()))?;
+            let login_pw_enc: Option<Vec<u8>> = if let Some(ref sec) = plan.parsed.secrets
+                && let Some(pw) = sec.host_passwords.get(&ph.old_id)
+            {
+                let d = dek.as_ref().ok_or_else(|| FlipError::VaultLocked("vault locked".into()))?;
+                Some(encrypt_db_field(
+                    d,
+                    "hosts",
+                    &ph.target_id,
+                    "password_enc",
+                    pw.as_bytes(),
+                )?)
+            } else {
+                None
+            };
             let proxy_enc: Option<Vec<u8>> = if let Some(ref sec) = plan.parsed.secrets
                 && let Some(pw) = sec.host_proxy_passwords.get(&ph.old_id)
             {
@@ -3024,8 +3075,8 @@ pub fn import_bundle(
             match ph.action {
                 PlanAction::Insert => {
                     tx.execute(
-                        "INSERT INTO hosts (id, label, address, port, group_id, ip_version, os_name, ssh_config_json, proxy_password_enc, created_at, updated_at, last_used_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                        "INSERT INTO hosts (id, label, address, port, group_id, ip_version, os_name, ssh_config_json, password_enc, proxy_password_enc, created_at, updated_at, last_used_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                         params![
                             ph.target_id,
                             ph.item.label,
@@ -3035,6 +3086,7 @@ pub fn import_bundle(
                             ph.item.ip_version,
                             ph.item.os_name,
                             cfg_json,
+                            login_pw_enc,
                             proxy_enc,
                             ph.item.created_at,
                             now,
@@ -3047,8 +3099,9 @@ pub fn import_bundle(
                     tx.execute(
                         "UPDATE hosts SET label = ?1, address = ?2, port = ?3, group_id = ?4,
                            ip_version = ?5, os_name = ?6, ssh_config_json = ?7,
-                           proxy_password_enc = COALESCE(?8, proxy_password_enc), updated_at = ?9
-                         WHERE id = ?10",
+                           password_enc = COALESCE(?8, password_enc),
+                           proxy_password_enc = COALESCE(?9, proxy_password_enc), updated_at = ?10
+                         WHERE id = ?11",
                         params![
                             ph.item.label,
                             ph.item.address,
@@ -3057,6 +3110,7 @@ pub fn import_bundle(
                             ph.item.ip_version,
                             ph.item.os_name,
                             cfg_json,
+                            login_pw_enc,
                             proxy_enc,
                             now,
                             ph.target_id,

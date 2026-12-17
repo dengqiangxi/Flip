@@ -53,6 +53,7 @@ import {
   icloudSyncStatus,
   importBundle,
   importThemeJson,
+  pickLocalPath,
   previewExportBundle,
   previewImportBundle,
   previewPuttyImport,
@@ -973,6 +974,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       void commit({
                         ...draft,
                         ssh: { ...draft.ssh, autoReconnect },
+                      })
+                    }
+                  />
+                </div>
+                <div className="info-kv">
+                  <span>{t('settings.sshRemoteShellIntegration')}</span>
+                  <Switch
+                    checked={draft.ssh.remoteShellIntegration !== false}
+                    onChange={(remoteShellIntegration) =>
+                      void commit({
+                        ...draft,
+                        ssh: { ...draft.ssh, remoteShellIntegration },
                       })
                     }
                   />
@@ -2239,28 +2252,68 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="info-card form-grid">
                 <label className="form-row">
                   <span>{t('sync.folder')}</span>
-                  <input
-                    value={draft.icloudSync?.folderPath ?? ''}
-                    onChange={(e) =>
-                      setDraft({
-                        ...draft,
-                        icloudSync: {
-                          ...(draft.icloudSync ?? {
-                            enabled: false,
-                            folderPath: '',
-                            autoSync: false,
-                            includeSecrets: true,
-                            includeHistory: false,
-                            lastSyncAt: null,
-                            lastSyncStatus: null,
-                            lastBundleSha256: null,
-                          }),
-                          folderPath: e.target.value,
-                        },
-                      })
-                    }
-                    onBlur={() => void commit(draft).then(refreshSyncStatus)}
-                  />
+                  <div className="vault-form-row">
+                    <input
+                      value={draft.icloudSync?.folderPath ?? ''}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          icloudSync: {
+                            ...(draft.icloudSync ?? {
+                              enabled: false,
+                              folderPath: '',
+                              autoSync: false,
+                              includeSecrets: true,
+                              includeHistory: false,
+                              lastSyncAt: null,
+                              lastSyncStatus: null,
+                              lastBundleSha256: null,
+                            }),
+                            folderPath: e.target.value,
+                          },
+                        })
+                      }
+                      onBlur={() => void commit(draft).then(refreshSyncStatus)}
+                    />
+                    <button
+                      type="button"
+                      className="btn-secondary btn-xs"
+                      onClick={() => {
+                        void pickLocalPath({
+                          title: t('sync.folder'),
+                          defaultDir: draft.icloudSync?.folderPath || '~/Library/Mobile Documents/com~apple~CloudDocs',
+                          directoryOnly: true,
+                          showHidden: true,
+                        })
+                          .then((picked) => {
+                            if (!picked) return;
+                            const next: AppSettings = {
+                              ...draft,
+                              icloudSync: {
+                                ...(draft.icloudSync ?? {
+                                  enabled: false,
+                                  folderPath: picked,
+                                  autoSync: false,
+                                  includeSecrets: true,
+                                  includeHistory: false,
+                                  lastSyncAt: null,
+                                  lastSyncStatus: null,
+                                  lastBundleSha256: null,
+                                }),
+                                folderPath: picked,
+                              },
+                            };
+                            void commit(next).then(refreshSyncStatus);
+                          })
+                          .catch((err) =>
+                            setSyncErr((err as FlipErrorPayload)?.detail || String(err)),
+                          );
+                      }}
+                    >
+                      <FolderOpen size={12} />
+                      <span>{t('common.browse')}</span>
+                    </button>
+                  </div>
                 </label>
                 <div className="info-kv">
                   <span>{t('sync.enable')}</span>

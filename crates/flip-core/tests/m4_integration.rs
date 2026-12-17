@@ -278,6 +278,8 @@ async fn m4_3hop_jump_chain_logical_known_hosts_sftp_pf_error_attribution_and_ca
                 strict_host_key_checking: Some(false),
                 ..Default::default()
             },
+            password: None,
+            clear_password: false,
             proxy_password: None,
             clear_proxy_password: false,
             tags: vec![],
@@ -300,6 +302,8 @@ async fn m4_3hop_jump_chain_logical_known_hosts_sftp_pf_error_attribution_and_ca
                 strict_host_key_checking: Some(false),
                 ..Default::default()
             },
+            password: None,
+            clear_password: false,
             proxy_password: None,
             clear_proxy_password: false,
             tags: vec![],
@@ -343,6 +347,8 @@ async fn m4_3hop_jump_chain_logical_known_hosts_sftp_pf_error_attribution_and_ca
                 host_chain_id: Some(chain.id.clone()),
                 ..Default::default()
             },
+            password: None,
+            clear_password: false,
             proxy_password: None,
             clear_proxy_password: false,
             tags: vec![],
@@ -511,6 +517,8 @@ async fn m4_3hop_jump_chain_logical_known_hosts_sftp_pf_error_attribution_and_ca
                 strict_host_key_checking: Some(false),
                 ..Default::default()
             },
+            password: None,
+            clear_password: false,
             proxy_password: None,
             clear_proxy_password: false,
             tags: vec![],
@@ -563,6 +571,8 @@ async fn m4_3hop_jump_chain_logical_known_hosts_sftp_pf_error_attribution_and_ca
                 host_chain_id: Some(cycle_chain.id.clone()),
                 ..Default::default()
             },
+            password: None,
+            clear_password: false,
             proxy_password: None,
             clear_proxy_password: false,
             tags: vec![],

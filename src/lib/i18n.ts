@@ -537,6 +537,16 @@ const zhCN = {
   'pf.autoStart': '连接主机时自动启动此隧道',
   'pf.openBrowser': '浏览器打开',
   'pf.copyAddr': '复制地址',
+  'common.browse': '浏览…',
+  'common.pickKeyFile': '选密钥文件…',
+  'hosts.editGroup': '编辑分组',
+  'hosts.password': '登录密码（Vault 加密）',
+  'hosts.passwordSet': '已保存加密密码（留空则保持不变）',
+  'hosts.clearPassword': '清除已保存密码',
+  'hosts.groupAuthHint': '组内主机（及子分组）默认自动继承本组的用户名、密码、密钥与 Agent 配置。',
+  'hosts.groupApplyMembers': '同步覆盖组内主机的独立账号/密钥/密码设置（让全部成员统一继承本组）',
+  'hosts.keyPassphrasePrompt': '该私钥已加密，请输入私钥口令（可选记住）',
+  'settings.sshRemoteShellIntegration': '远端 SSH 静默注入 Shell 集成（自动同步目录 / 命令块，不回显）',
 } as const;
 
 export type I18nKey = keyof typeof zhCN;
@@ -1078,6 +1088,16 @@ const en: Record<I18nKey, string> = {
   'pf.autoStart': 'Auto-start when host connects',
   'pf.openBrowser': 'Open in Browser',
   'pf.copyAddr': 'Copy Address',
+  'common.browse': 'Browse…',
+  'common.pickKeyFile': 'Pick Key File…',
+  'hosts.editGroup': 'Edit Group',
+  'hosts.password': 'Login Password (Vault Encrypted)',
+  'hosts.passwordSet': 'Encrypted password saved (leave blank to keep)',
+  'hosts.clearPassword': 'Clear saved password',
+  'hosts.groupAuthHint': 'Hosts in this group (and subgroups) automatically inherit username, password, SSH key, and agent settings.',
+  'hosts.groupApplyMembers': 'Clear member hosts’ own username/key/password overrides so all inherit this group',
+  'hosts.keyPassphrasePrompt': 'This private key is encrypted; enter passphrase to import',
+  'settings.sshRemoteShellIntegration': 'Silent remote SSH Shell Integration (CWD tracking & Command Blocks)',
 };
 
 const dict: Record<Locale, Record<I18nKey, string>> = {

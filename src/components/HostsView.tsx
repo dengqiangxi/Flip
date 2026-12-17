@@ -40,14 +40,17 @@ import type {
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import {
+  applyGroupDefaultsToMembers,
   applySshConfigImport,
   checkMoshAvailability,
   deleteGroup,
   deleteHost,
   deleteHostChain,
   discoverContainers,
+  importSshKey,
   listSerialPorts,
   listSshAgents,
+  pickLocalPath,
   previewSshConfigImport,
   resolveHostConfig,
   saveGroup,
@@ -127,6 +130,9 @@ export const HostsView: React.FC<HostsViewProps> = ({
   const [hPort, setHPort] = useState(22);
   const [hGroupId, setHGroupId] = useState('');
   const [hUsername, setHUsername] = useState('');
+  const [hPassword, setHPassword] = useState('');
+  const [hHasPassword, setHHasPassword] = useState(false);
+  const [hClearPassword, setHClearPassword] = useState(false);
   const [hIdentityId, setHIdentityId] = useState('');
   const [hKeyId, setHKeyId] = useState('');
   const [hIdentityAgent, setHIdentityAgent] = useState('');
@@ -155,13 +161,28 @@ export const HostsView: React.FC<HostsViewProps> = ({
   const [cHops, setCHops] = useState<string[]>([]);
   const [cNextHop, setCNextHop] = useState('');
 
-  // Group modal state
+  // Group modal state (create & edit with unified credentials)
   const [groupModalOpen, setGroupModalOpen] = useState(false);
+  const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
   const [gLabel, setGLabel] = useState('');
   const [gParentId, setGParentId] = useState('');
   const [gUsername, setGUsername] = useState('');
+  const [gPassword, setGPassword] = useState('');
+  const [gHasPassword, setGHasPassword] = useState(false);
+  const [gClearPassword, setGClearPassword] = useState(false);
   const [gIdentityId, setGIdentityId] = useState('');
+  const [gKeyId, setGKeyId] = useState('');
+  const [gIdentityAgent, setGIdentityAgent] = useState('');
   const [gKeepalive, setGKeepalive] = useState('');
+  const [gApplyToMembers, setGApplyToMembers] = useState(false);
+
+  // Quick-pick encrypted key passphrase inline state (used inside Group/Host modals)
+  const [pendingKeyPick, setPendingKeyPick] = useState<{
+    path: string;
+    target: 'group' | 'host';
+  } | null>(null);
+  const [pendingKeyPass, setPendingKeyPass] = useState('');
+  const [keyPickErr, setKeyPickErr] = useState<string | null>(null);
 
   // ~/.ssh/config Import wizard state
   const [importOpen, setImportOpen] = useState(false);
@@ -241,8 +262,14 @@ export const HostsView: React.FC<HostsViewProps> = ({
     setHPort(prefill?.port ?? 22);
     setHGroupId(selectedGroupId !== 'ALL' && selectedGroupId !== 'UNGROUPED' ? selectedGroupId : '');
     setHUsername(prefill?.username ?? '');
+    setHPassword('');
+    setHHasPassword(false);
+    setHClearPassword(false);
     setHIdentityId('');
     setHKeyId('');
+    setPendingKeyPick(null);
+    setPendingKeyPass('');
+    setKeyPickErr(null);
     setHIdentityAgent('');
     setHMoshEnabled(false);
     setHMoshPredict('adaptive');
@@ -272,8 +299,14 @@ export const HostsView: React.FC<HostsViewProps> = ({
     setHPort(host.port);
     setHGroupId(host.groupId ?? '');
     setHUsername(host.sshConfig.username ?? '');
+    setHPassword('');
+    setHHasPassword(Boolean(!duplicate && host.hasPassword));
+    setHClearPassword(false);
     setHIdentityId(host.sshConfig.identityId ?? '');
     setHKeyId(host.sshConfig.sshKeyId ?? '');
+    setPendingKeyPick(null);
+    setPendingKeyPass('');
+    setKeyPickErr(null);
     setHIdentityAgent(host.sshConfig.identityAgent ?? '');
     setHMoshEnabled(Boolean(host.sshConfig.mosh?.enabled));
     setHMoshPredict(host.sshConfig.mosh?.predictMode ?? 'adaptive');
@@ -342,6 +375,8 @@ export const HostsView: React.FC<HostsViewProps> = ({
             }
           : null,
       },
+      password: hPassword ? hPassword : null,
+      clearPassword: hClearPassword,
       proxyPassword: hProxyPass ? hProxyPass : null,
       tags: hTags
         .split(',')
@@ -357,26 +392,146 @@ export const HostsView: React.FC<HostsViewProps> = ({
     }
   };
 
+  const openNewGroupModal = (parentId = '') => {
+    setErrorMsg(null);
+    setKeyPickErr(null);
+    setPendingKeyPick(null);
+    setPendingKeyPass('');
+    setEditingGroupId(null);
+    setGLabel('');
+    setGParentId(parentId);
+    setGUsername('');
+    setGPassword('');
+    setGHasPassword(false);
+    setGClearPassword(false);
+    setGIdentityId('');
+    setGKeyId('');
+    setGIdentityAgent('');
+    setGKeepalive('');
+    setGApplyToMembers(false);
+    setGroupModalOpen(true);
+  };
+
+  const openEditGroupModal = (g: GroupRecord) => {
+    setErrorMsg(null);
+    setKeyPickErr(null);
+    setPendingKeyPick(null);
+    setPendingKeyPass('');
+    setEditingGroupId(g.id);
+    setGLabel(g.label);
+    setGParentId(g.parentGroupId ?? '');
+    setGUsername(g.sshConfig.username ?? '');
+    setGPassword('');
+    setGHasPassword(Boolean(g.hasPassword));
+    setGClearPassword(false);
+    setGIdentityId(g.sshConfig.identityId ?? '');
+    setGKeyId(g.sshConfig.sshKeyId ?? '');
+    setGIdentityAgent(g.sshConfig.identityAgent ?? '');
+    setGKeepalive(
+      g.sshConfig.keepaliveIntervalSecs != null ? String(g.sshConfig.keepaliveIntervalSecs) : '',
+    );
+    setGApplyToMembers(false);
+    setGroupModalOpen(true);
+  };
+
+  const importAndBindPickedKey = async (
+    filePath: string,
+    target: 'group' | 'host',
+    passphrase: string | null,
+  ) => {
+    setKeyPickErr(null);
+    const existing = sshKeys.find((k) => k.privateKeyPath === filePath);
+    if (existing) {
+      if (target === 'group') setGKeyId(existing.id);
+      else setHKeyId(existing.id);
+      setPendingKeyPick(null);
+      setPendingKeyPass('');
+      return;
+    }
+    const baseName = filePath.split('/').filter(Boolean).pop() ?? 'ssh-key';
+    const label = baseName.replace(/\.(pem|key)$/i, '') || baseName;
+    try {
+      const created = await importSshKey({
+        label,
+        storageMode: 'file_ref',
+        privateKeyPath: filePath,
+        privateKeyPem: null,
+        passphrase,
+      });
+      await onRefresh();
+      if (target === 'group') setGKeyId(created.id);
+      else setHKeyId(created.id);
+      setPendingKeyPick(null);
+      setPendingKeyPass('');
+    } catch (err) {
+      const msg = (err as FlipErrorPayload)?.detail || String(err);
+      if (!passphrase && /passphrase|encrypt|decrypt|locked/i.test(msg)) {
+        setPendingKeyPick({ path: filePath, target });
+        setPendingKeyPass('');
+        setKeyPickErr(t('hosts.keyPassphrasePrompt'));
+      } else {
+        setKeyPickErr(msg);
+      }
+    }
+  };
+
+  const handleQuickPickKeyFile = async (target: 'group' | 'host') => {
+    setKeyPickErr(null);
+    try {
+      const picked = await pickLocalPath({
+        title: t('keychain.importKey'),
+        defaultDir: '~/.ssh',
+        directoryOnly: false,
+        showHidden: true,
+      });
+      if (!picked) return;
+      await importAndBindPickedKey(picked, target, null);
+    } catch (err) {
+      setKeyPickErr((err as FlipErrorPayload)?.detail || String(err));
+    }
+  };
+
   const handleSaveGroup = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
     const input: GroupInput = {
+      id: editingGroupId,
       label: gLabel.trim(),
       parentGroupId: gParentId || null,
       sshConfig: {
         username: gUsername.trim() || null,
         identityId: gIdentityId || null,
+        sshKeyId: gKeyId || null,
+        identityAgent: gIdentityAgent.trim() || null,
         keepaliveIntervalSecs: gKeepalive ? Number(gKeepalive) : null,
       },
+      password: gPassword ? gPassword : null,
+      clearPassword: gClearPassword,
     };
     try {
-      await saveGroup(input);
+      const saved = await saveGroup(input);
+      if (editingGroupId && gApplyToMembers) {
+        await applyGroupDefaultsToMembers(saved.id, {
+          includeSubgroups: true,
+          clearUsername: Boolean(gUsername.trim()),
+          clearSshKey: Boolean(gKeyId),
+          clearIdentity: Boolean(gIdentityId),
+          clearPassword: Boolean(gPassword) || (gHasPassword && !gClearPassword),
+        });
+      }
       setGroupModalOpen(false);
+      setEditingGroupId(null);
       setGLabel('');
       setGParentId('');
       setGUsername('');
+      setGPassword('');
+      setGHasPassword(false);
+      setGClearPassword(false);
       setGIdentityId('');
+      setGKeyId('');
+      setGIdentityAgent('');
       setGKeepalive('');
+      setGApplyToMembers(false);
       await onRefresh();
     } catch (err) {
       setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
@@ -465,8 +620,39 @@ export const HostsView: React.FC<HostsViewProps> = ({
     () => new Map(groups.map((g) => [g.id, g.label])),
     [groups],
   );
+  const orderedGroups = useMemo(() => {
+    const byParent = new Map<string | null, GroupRecord[]>();
+    for (const g of groups) {
+      const key = g.parentGroupId && groups.some((x) => x.id === g.parentGroupId) ? g.parentGroupId : null;
+      const list = byParent.get(key) ?? [];
+      list.push(g);
+      byParent.set(key, list);
+    }
+    const result: Array<{ group: GroupRecord; depth: number }> = [];
+    const visited = new Set<string>();
+    const walk = (parentId: string | null, depth: number) => {
+      const children = (byParent.get(parentId) ?? []).sort((a, b) => a.label.localeCompare(b.label));
+      for (const child of children) {
+        if (visited.has(child.id)) continue;
+        visited.add(child.id);
+        result.push({ group: child, depth });
+        walk(child.id, depth + 1);
+      }
+    };
+    walk(null, 0);
+    for (const g of groups) {
+      if (!visited.has(g.id)) result.push({ group: g, depth: 0 });
+    }
+    return result;
+  }, [groups]);
+  const selectedGroupObj = useMemo(
+    () => groups.find((g) => g.id === selectedGroupId) ?? null,
+    [groups, selectedGroupId],
+  );
   const hostMap = useMemo(() => new Map(hosts.map((h) => [h.id, h])), [hosts]);
   const chainMap = useMemo(() => new Map(hostChains.map((c) => [c.id, c])), [hostChains]);
+  const keyMap = useMemo(() => new Map(sshKeys.map((k) => [k.id, k])), [sshKeys]);
+  const identMap = useMemo(() => new Map(identities.map((i) => [i.id, i])), [identities]);
 
   const selectedHost = useMemo(
     () => filteredHosts.find((h) => h.id === selectedHostId) ?? filteredHosts[0] ?? null,
@@ -489,7 +675,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [selectedHost?.id]);
+  }, [selectedHost?.id, groups, hosts, sshKeys, identities]);
 
   // Keyboard navigation inside Hosts list (ArrowUp / ArrowDown / Enter to connect)
   useEffect(() => {
@@ -571,7 +757,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
             <button className="btn-secondary" onClick={() => setChainsOpen(true)}>
               ⇄ {t('hosts.manageChains')} ({hostChains.length})
             </button>
-            <button className="btn-secondary" onClick={() => setGroupModalOpen(true)}>
+            <button className="btn-secondary" onClick={() => openNewGroupModal()}>
               + {t('hosts.newGroup')}
             </button>
             <button className="btn-primary" onClick={() => openNewHostModal()}>
@@ -837,50 +1023,112 @@ export const HostsView: React.FC<HostsViewProps> = ({
             className={`tree-item ${selectedGroupId === 'ALL' ? 'active' : ''}`}
             onClick={() => setSelectedGroupId('ALL')}
           >
-            <span>{t('hosts.allGroups')}</span>
+            <span className="truncate">{t('hosts.allGroups')}</span>
             <span className="count-pill">{hosts.length}</span>
           </button>
           <button
             className={`tree-item ${selectedGroupId === 'UNGROUPED' ? 'active' : ''}`}
             onClick={() => setSelectedGroupId('UNGROUPED')}
           >
-            <span>{t('hosts.ungrouped')}</span>
+            <span className="truncate">{t('hosts.ungrouped')}</span>
             <span className="count-pill">{hosts.filter((h) => !h.groupId).length}</span>
           </button>
-          {groups.map((g) => (
-            <div key={g.id} className="tree-item-row">
-              <button
-                className={`tree-item ${selectedGroupId === g.id ? 'active' : ''}`}
-                onClick={() => setSelectedGroupId(g.id)}
-              >
-                <span>
-                  {g.parentGroupId ? '↳ ' : ''}
-                  {g.label}
-                </span>
-                <span className="count-pill">
-                  {hosts.filter((h) => h.groupId === g.id).length}
-                </span>
-              </button>
-              <button
-                className="icon-btn"
-                title={t('hosts.delete')}
-                onClick={() => void handleDeleteGroup(g.id)}
-              >
-                <X size={12} />
-              </button>
-            </div>
-          ))}
+
+          <div className="tree-divider" />
+          <div className="tree-section-head">
+            <span>{t('hosts.group')}</span>
+            <button
+              type="button"
+              className="icon-btn"
+              style={{ width: 20, height: 20, fontSize: 13 }}
+              title={t('hosts.newGroup')}
+              onClick={() => openNewGroupModal()}
+            >
+              +
+            </button>
+          </div>
+
+          {orderedGroups.map(({ group: g, depth }) => {
+            const hasAuth = Boolean(
+              g.sshConfig.username || g.hasPassword || g.sshConfig.sshKeyId || g.sshConfig.identityId,
+            );
+            const isActiveGroup = selectedGroupId === g.id;
+            return (
+              <div key={g.id} className={`tree-item-row ${isActiveGroup ? 'is-active' : ''}`}>
+                <button
+                  className={`tree-item ${isActiveGroup ? 'active' : ''}`}
+                  style={{ paddingLeft: 9 + depth * 12 }}
+                  onClick={() => setSelectedGroupId(g.id)}
+                  onDoubleClick={() => openEditGroupModal(g)}
+                >
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
+                    <span className="truncate">
+                      {depth > 0 ? '↳ ' : ''}
+                      {g.label}
+                    </span>
+                    {hasAuth && (
+                      <span
+                        className="status-dot status-running"
+                        title={[
+                          g.sshConfig.username ? `user=${g.sshConfig.username}` : '',
+                          g.hasPassword ? 'password' : '',
+                          g.sshConfig.sshKeyId ? 'key' : '',
+                          g.sshConfig.identityId ? 'identity' : '',
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
+                      />
+                    )}
+                  </span>
+                  <span className="count-pill">
+                    {hosts.filter((h) => h.groupId === g.id).length}
+                  </span>
+                </button>
+                <div className="tree-row-actions">
+                  <button
+                    className="icon-btn"
+                    title={t('hosts.editGroup')}
+                    onClick={() => openEditGroupModal(g)}
+                  >
+                    <Edit3 size={11} />
+                  </button>
+                  <button
+                    className="icon-btn"
+                    title={t('hosts.delete')}
+                    onClick={() => void handleDeleteGroup(g.id)}
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+              </div>
+            );
+          })}
         </div>
 
         <div className="hosts-list-panel">
           <div className="filter-bar">
-            <div className="settings-search-box" style={{ height: 34 }}>
-              <Search size={13} strokeWidth={1.7} />
-              <input
-                value={search}
-                placeholder={t('hosts.searchPlaceholder')}
-                onChange={(e) => setSearch(e.target.value)}
-              />
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <div className="settings-search-box" style={{ height: 34, flex: 1 }}>
+                <Search size={13} strokeWidth={1.7} />
+                <input
+                  value={search}
+                  placeholder={t('hosts.searchPlaceholder')}
+                  onChange={(e) => setSearch(e.target.value)}
+                />
+              </div>
+              {selectedGroupObj && (
+                <button
+                  type="button"
+                  className="btn-secondary btn-xs"
+                  style={{ height: 34, whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                  onClick={() => openEditGroupModal(selectedGroupObj)}
+                >
+                  <Edit3 size={12} />
+                  <span>
+                    {t('hosts.editGroup')}: {selectedGroupObj.label}
+                  </span>
+                </button>
+              )}
             </div>
             {allTags.length > 0 && (
               <div className="tag-filter-row">
@@ -922,9 +1170,12 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   >
                     <div className="host-row-main">
                       <span className={`env-dot env-dot-${env}`} />
-                      <div style={{ minWidth: 0 }}>
+                      <div className="host-row-text">
                         <div className="host-row-title">
-                          <strong>{h.label}</strong>
+                          <strong className="truncate">{h.label}</strong>
+                          {selectedGroupId === 'ALL' && h.groupId && groupMap.get(h.groupId) && (
+                            <span className="mini-tag">{groupMap.get(h.groupId)}</span>
+                          )}
                           {chain && (
                             <span className="mini-tag">Jump ×{chain.hopHostIds.length}</span>
                           )}
@@ -932,7 +1183,10 @@ export const HostsView: React.FC<HostsViewProps> = ({
                             <span className="mini-tag">{h.sshConfig.proxy.proxyType}</span>
                           )}
                         </div>
-                        <div className="mono-xs muted-text">
+                        <div
+                          className="mono-xs muted-text host-row-addr"
+                          title={`${h.sshConfig.username ? `${h.sshConfig.username}@` : ''}${h.address}:${h.port}`}
+                        >
                           {h.sshConfig.username ? `${h.sshConfig.username}@` : ''}
                           {h.address}:{h.port}
                         </div>
@@ -1047,8 +1301,10 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   Resolved Config
                 </div>
                 <div className="info-kv">
-                  <span className="muted-text">{t('hosts.address')}</span>
-                  <code>
+                  <span className="muted-text">Address</span>
+                  <code
+                    title={`${(inspectorConfig?.username ?? selectedHost.sshConfig.username) ? `${inspectorConfig?.username ?? selectedHost.sshConfig.username}@` : ''}${selectedHost.address}:${selectedHost.port}`}
+                  >
                     {(inspectorConfig?.username ?? selectedHost.sshConfig.username)
                       ? `${inspectorConfig?.username ?? selectedHost.sshConfig.username}@`
                       : ''}
@@ -1057,6 +1313,41 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 </div>
                 {inspectorConfig && (
                   <>
+                    {inspectorConfig.hasPassword && (
+                      <div className="info-kv">
+                        <span className="muted-text">{t('keychain.password')}</span>
+                        <code
+                          className="text-ok"
+                          title={`Password (${inspectorConfig.fieldSources.password ?? 'set'})`}
+                        >
+                          ••••••
+                          {inspectorConfig.fieldSources.password
+                            ? ` (${inspectorConfig.fieldSources.password})`
+                            : ''}
+                        </code>
+                      </div>
+                    )}
+                    {inspectorConfig.sshKeyId && (
+                      <div className="info-kv">
+                        <span className="muted-text">{t('hosts.sshKey')}</span>
+                        <code
+                          title={`${keyMap.get(inspectorConfig.sshKeyId)?.label ?? inspectorConfig.sshKeyId}${inspectorConfig.fieldSources.sshKeyId ? ` (${inspectorConfig.fieldSources.sshKeyId})` : ''}`}
+                        >
+                          {keyMap.get(inspectorConfig.sshKeyId)?.label ?? inspectorConfig.sshKeyId.slice(0, 8)}
+                          {inspectorConfig.fieldSources.sshKeyId
+                            ? ` (${inspectorConfig.fieldSources.sshKeyId})`
+                            : ''}
+                        </code>
+                      </div>
+                    )}
+                    {inspectorConfig.identityId && (
+                      <div className="info-kv">
+                        <span className="muted-text">{t('hosts.identity')}</span>
+                        <code>
+                          {identMap.get(inspectorConfig.identityId)?.label ?? inspectorConfig.identityId.slice(0, 8)}
+                        </code>
+                      </div>
+                    )}
                     <div className="info-kv">
                       <span className="muted-text">Strict HostKey</span>
                       <code className={inspectorConfig.strictHostKeyChecking ? 'text-ok' : ''}>
@@ -1148,6 +1439,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 </button>
               </div>
               <div className="modal-body form-grid">
+                {errorMsg && <div className="err-box">{errorMsg}</div>}
                 <div className="form-split-2">
                   <label className="form-row">
                     <span>{t('hosts.label')}</span>
@@ -1225,16 +1517,121 @@ export const HostsView: React.FC<HostsViewProps> = ({
 
                 <div className="form-split-2">
                   <label className="form-row">
-                    <span>{t('hosts.sshKey')}</span>
-                    <select value={hKeyId} onChange={(e) => setHKeyId(e.target.value)}>
-                      <option value="">{t('hosts.noneOption')}</option>
-                      {sshKeys.map((k) => (
-                        <option key={k.id} value={k.id}>
-                          {k.label} ({k.keyType})
-                        </option>
-                      ))}
-                    </select>
+                    <span>
+                      {t('hosts.password')}
+                      {mergedPreview?.fieldSources.password && (
+                        <small className="provenance-badge">
+                          {mergedPreview.fieldSources.password}
+                        </small>
+                      )}
+                    </span>
+                    <input
+                      type="password"
+                      value={hPassword}
+                      placeholder={
+                        hHasPassword && !hClearPassword
+                          ? t('hosts.passwordSet')
+                          : mergedPreview?.hasPassword
+                            ? `Inherited (${mergedPreview.fieldSources.password ?? 'group'})`
+                            : ''
+                      }
+                      onChange={(e) => {
+                        setHPassword(e.target.value);
+                        if (e.target.value) setHClearPassword(false);
+                      }}
+                    />
+                    {hHasPassword && (
+                      <label className="checkbox-row" style={{ marginTop: 4 }}>
+                        <input
+                          type="checkbox"
+                          checked={hClearPassword}
+                          onChange={(e) => {
+                            setHClearPassword(e.target.checked);
+                            if (e.target.checked) setHPassword('');
+                          }}
+                        />
+                        <span className="muted-text" style={{ fontSize: 11.5 }}>
+                          {t('hosts.clearPassword')}
+                        </span>
+                      </label>
+                    )}
                   </label>
+                  <label className="form-row">
+                    <span>
+                      {t('hosts.sshKey')}
+                      {mergedPreview?.fieldSources.sshKeyId && (
+                        <small className="provenance-badge">
+                          {mergedPreview.fieldSources.sshKeyId}
+                        </small>
+                      )}
+                    </span>
+                    <div className="vault-form-row">
+                      <select
+                        style={{ flex: 1 }}
+                        value={hKeyId}
+                        onChange={(e) => setHKeyId(e.target.value)}
+                      >
+                        <option value="">{t('hosts.noneOption')}</option>
+                        {sshKeys.map((k) => (
+                          <option key={k.id} value={k.id}>
+                            {k.label} ({k.keyType})
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        className="btn-secondary btn-xs"
+                        onClick={() => void handleQuickPickKeyFile('host')}
+                      >
+                        <FolderOpen size={12} />
+                        <span>{t('common.pickKeyFile')}</span>
+                      </button>
+                    </div>
+                  </label>
+                </div>
+
+                {pendingKeyPick?.target === 'host' && (
+                  <div className="info-card form-grid">
+                    <div className="mono-xs muted-text">{pendingKeyPick.path}</div>
+                    {keyPickErr && <div className="warn-box">{keyPickErr}</div>}
+                    <div className="vault-form-row">
+                      <input
+                        type="password"
+                        value={pendingKeyPass}
+                        placeholder={t('keychain.passphrase')}
+                        onChange={(e) => setPendingKeyPass(e.target.value)}
+                      />
+                      <button
+                        type="button"
+                        className="btn-primary btn-xs"
+                        onClick={() =>
+                          void importAndBindPickedKey(
+                            pendingKeyPick.path,
+                            'host',
+                            pendingKeyPass || null,
+                          )
+                        }
+                      >
+                        OK
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-ghost btn-xs"
+                        onClick={() => {
+                          setPendingKeyPick(null);
+                          setKeyPickErr(null);
+                        }}
+                      >
+                        {t('auth.cancel')}
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {!pendingKeyPick && keyPickErr && hostModalOpen && (
+                  <div className="err-box">{keyPickErr}</div>
+                )}
+
+                <div className="form-split-2">
                   <label className="form-row">
                     <span>{t('hosts.keepalive')}</span>
                     <input
@@ -1243,6 +1640,14 @@ export const HostsView: React.FC<HostsViewProps> = ({
                       max={600}
                       value={hKeepalive}
                       onChange={(e) => setHKeepalive(Number(e.target.value) || 0)}
+                    />
+                  </label>
+                  <label className="form-row">
+                    <span>{t('hosts.tags')}</span>
+                    <input
+                      value={hTags}
+                      placeholder="prod, web"
+                      onChange={(e) => setHTags(e.target.value)}
                     />
                   </label>
                 </div>
@@ -1260,14 +1665,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                       <option value="socks4">SOCKS4</option>
                     </select>
                   </label>
-                  <label className="form-row">
-                    <span>{t('hosts.tags')}</span>
-                    <input
-                      value={hTags}
-                      placeholder="prod, web"
-                      onChange={(e) => setHTags(e.target.value)}
-                    />
-                  </label>
+                  <div />
                 </div>
 
                 {hProxyType && (
@@ -1457,13 +1855,13 @@ export const HostsView: React.FC<HostsViewProps> = ({
         </div>
       )}
 
-      {/* Group Create Modal */}
+      {/* Group Create / Edit Modal with Unified Auth (Username / Password / SSH Key / Agent) */}
       {groupModalOpen && (
         <div className="modal-backdrop" onMouseDown={() => setGroupModalOpen(false)}>
-          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+          <div className="modal-card modal-md" onMouseDown={(e) => e.stopPropagation()}>
             <form onSubmit={(e) => void handleSaveGroup(e)}>
               <div className="modal-header">
-                <h3>{t('hosts.newGroup')}</h3>
+                <h3>{editingGroupId ? `${t('hosts.editGroup')} — ${gLabel}` : t('hosts.newGroup')}</h3>
                 <button
                   type="button"
                   className="icon-btn"
@@ -1473,55 +1871,195 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 </button>
               </div>
               <div className="modal-body form-grid">
+                {errorMsg && <div className="err-box">{errorMsg}</div>}
+                <div className="muted-text" style={{ fontSize: 12 }}>
+                  {t('hosts.groupAuthHint')}
+                </div>
+                <div className="form-split-2">
+                  <label className="form-row">
+                    <span>{t('hosts.label')}</span>
+                    <input
+                      required
+                      autoFocus
+                      value={gLabel}
+                      onChange={(e) => setGLabel(e.target.value)}
+                    />
+                  </label>
+                  <label className="form-row">
+                    <span>{t('hosts.parentGroup')}</span>
+                    <select value={gParentId} onChange={(e) => setGParentId(e.target.value)}>
+                      <option value="">{t('hosts.noneOption')}</option>
+                      {orderedGroups
+                        .filter(({ group: g }) => g.id !== editingGroupId)
+                        .map(({ group: g, depth }) => (
+                          <option key={g.id} value={g.id}>
+                            {'  '.repeat(depth)}
+                            {depth > 0 ? '↳ ' : ''}
+                            {g.label}
+                          </option>
+                        ))}
+                    </select>
+                  </label>
+                </div>
+
+                <div className="form-split-2">
+                  <label className="form-row">
+                    <span>{t('hosts.username')}</span>
+                    <input
+                      value={gUsername}
+                      placeholder="root / ubuntu / deploy"
+                      onChange={(e) => setGUsername(e.target.value)}
+                    />
+                  </label>
+                  <label className="form-row">
+                    <span>{t('hosts.password')}</span>
+                    <input
+                      type="password"
+                      value={gPassword}
+                      placeholder={gHasPassword && !gClearPassword ? t('hosts.passwordSet') : ''}
+                      onChange={(e) => {
+                        setGPassword(e.target.value);
+                        if (e.target.value) setGClearPassword(false);
+                      }}
+                    />
+                    {gHasPassword && (
+                      <label className="checkbox-row" style={{ marginTop: 4 }}>
+                        <input
+                          type="checkbox"
+                          checked={gClearPassword}
+                          onChange={(e) => {
+                            setGClearPassword(e.target.checked);
+                            if (e.target.checked) setGPassword('');
+                          }}
+                        />
+                        <span className="muted-text" style={{ fontSize: 11.5 }}>
+                          {t('hosts.clearPassword')}
+                        </span>
+                      </label>
+                    )}
+                  </label>
+                </div>
+
                 <label className="form-row">
-                  <span>{t('hosts.label')}</span>
-                  <input
-                    required
-                    autoFocus
-                    value={gLabel}
-                    onChange={(e) => setGLabel(e.target.value)}
-                  />
+                  <span>{t('hosts.sshKey')}</span>
+                  <div className="vault-form-row">
+                    <select
+                      style={{ flex: 1 }}
+                      value={gKeyId}
+                      onChange={(e) => setGKeyId(e.target.value)}
+                    >
+                      <option value="">{t('hosts.noneOption')}</option>
+                      {sshKeys.map((k) => (
+                        <option key={k.id} value={k.id}>
+                          {k.label} ({k.keyType})
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      className="btn-secondary btn-xs"
+                      onClick={() => void handleQuickPickKeyFile('group')}
+                    >
+                      <FolderOpen size={12} />
+                      <span>{t('common.pickKeyFile')}</span>
+                    </button>
+                  </div>
                 </label>
-                <label className="form-row">
-                  <span>{t('hosts.parentGroup')}</span>
-                  <select value={gParentId} onChange={(e) => setGParentId(e.target.value)}>
-                    <option value="">{t('hosts.noneOption')}</option>
-                    {groups.map((g) => (
-                      <option key={g.id} value={g.id}>
-                        {g.label}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label className="form-row">
-                  <span>{t('hosts.username')}</span>
-                  <input
-                    value={gUsername}
-                    onChange={(e) => setGUsername(e.target.value)}
-                  />
-                </label>
-                <label className="form-row">
-                  <span>{t('hosts.identity')}</span>
-                  <select
-                    value={gIdentityId}
-                    onChange={(e) => setGIdentityId(e.target.value)}
-                  >
-                    <option value="">{t('hosts.noneOption')}</option>
-                    {identities.map((id) => (
-                      <option key={id.id} value={id.id}>
-                        {id.label} ({id.username})
-                      </option>
-                    ))}
-                  </select>
-                </label>
+
+                {pendingKeyPick?.target === 'group' && (
+                  <div className="info-card form-grid">
+                    <div className="mono-xs muted-text">{pendingKeyPick.path}</div>
+                    {keyPickErr && <div className="warn-box">{keyPickErr}</div>}
+                    <div className="vault-form-row">
+                      <input
+                        type="password"
+                        value={pendingKeyPass}
+                        placeholder={t('keychain.passphrase')}
+                        onChange={(e) => setPendingKeyPass(e.target.value)}
+                      />
+                      <button
+                        type="button"
+                        className="btn-primary btn-xs"
+                        onClick={() =>
+                          void importAndBindPickedKey(
+                            pendingKeyPick.path,
+                            'group',
+                            pendingKeyPass || null,
+                          )
+                        }
+                      >
+                        OK
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-ghost btn-xs"
+                        onClick={() => {
+                          setPendingKeyPick(null);
+                          setKeyPickErr(null);
+                        }}
+                      >
+                        {t('auth.cancel')}
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {!pendingKeyPick && keyPickErr && (
+                  <div className="err-box">{keyPickErr}</div>
+                )}
+
+                <div className="form-split-2">
+                  <label className="form-row">
+                    <span>{t('hosts.identity')}</span>
+                    <select
+                      value={gIdentityId}
+                      onChange={(e) => setGIdentityId(e.target.value)}
+                    >
+                      <option value="">{t('hosts.noneOption')}</option>
+                      {identities.map((id) => (
+                        <option key={id.id} value={id.id}>
+                          {id.label} ({id.username})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="form-row">
+                    <span>{t('auth.identityAgent')}</span>
+                    <select
+                      value={gIdentityAgent}
+                      onChange={(e) => setGIdentityAgent(e.target.value)}
+                    >
+                      <option value="">Auto (Inherit / System)</option>
+                      {sshAgents.map((a) => (
+                        <option key={a.id} value={a.id === 'auto' ? '' : a.id}>
+                          {a.label}
+                          {a.available ? '' : ' (not detected)'}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+
                 <label className="form-row">
                   <span>{t('hosts.keepalive')}</span>
                   <input
                     type="number"
+                    min={0}
+                    max={600}
                     value={gKeepalive}
                     onChange={(e) => setGKeepalive(e.target.value)}
                   />
                 </label>
+
+                {editingGroupId && (
+                  <label className="checkbox-row info-card" style={{ padding: '8px 10px' }}>
+                    <input
+                      type="checkbox"
+                      checked={gApplyToMembers}
+                      onChange={(e) => setGApplyToMembers(e.target.checked)}
+                    />
+                    <span style={{ fontSize: 12 }}>{t('hosts.groupApplyMembers')}</span>
+                  </label>
+                )}
               </div>
               <div className="modal-footer">
                 <button
@@ -1745,6 +2283,25 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   placeholder={t('import.pathPlaceholder')}
                   onChange={(e) => setImportPath(e.target.value)}
                 />
+                <button
+                  type="button"
+                  className="btn-secondary btn-xs"
+                  onClick={() => {
+                    void pickLocalPath({
+                      title: t('import.title'),
+                      defaultDir: importPath.trim() || '~/.ssh',
+                      directoryOnly: false,
+                      showHidden: true,
+                    })
+                      .then((picked) => {
+                        if (picked) setImportPath(picked);
+                      })
+                      .catch(() => {});
+                  }}
+                >
+                  <FolderOpen size={12} />
+                  <span>{t('common.browse')}</span>
+                </button>
                 <button
                   className="btn-secondary"
                   disabled={importBusy}

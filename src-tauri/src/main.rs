@@ -347,6 +347,8 @@ fn main() {
             commands::icloud_sync_push_cmd,
             commands::icloud_sync_pull_cmd,
             commands::icloud_sync_now_cmd,
+            commands::apply_group_defaults_to_members_cmd,
+            commands::pick_local_path_cmd,
             commands::open_external_url,
             commands::clipboard_read_text,
             commands::clipboard_write_text,

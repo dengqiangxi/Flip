@@ -1904,3 +1904,123 @@ pub async fn icloud_sync_now_cmd(
     .map_err(|e| FlipError::Storage(format!("sync task error: {e}")).to_payload())?
     .map_err(map_err)
 }
+
+#[tauri::command]
+pub fn apply_group_defaults_to_members_cmd(
+    group_id: String,
+    include_subgroups: Option<bool>,
+    clear_username: Option<bool>,
+    clear_ssh_key: Option<bool>,
+    clear_identity: Option<bool>,
+    clear_password: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<usize, FlipErrorPayload> {
+    state
+        .store
+        .apply_group_defaults_to_members(
+            &group_id,
+            include_subgroups.unwrap_or(true),
+            clear_username.unwrap_or(false),
+            clear_ssh_key.unwrap_or(false),
+            clear_identity.unwrap_or(false),
+            clear_password.unwrap_or(false),
+        )
+        .map_err(map_err)
+}
+
+/// Open a native OS file/folder picker dialog with explicit hidden-files visibility (default `true`
+/// so dotfiles & `~/.ssh/` private keys are immediately selectable without `Cmd+Shift+.`).
+#[tauri::command]
+pub async fn pick_local_path_cmd(
+    app: AppHandle,
+    title: Option<String>,
+    default_dir: Option<String>,
+    directory_only: Option<bool>,
+    show_hidden: Option<bool>,
+) -> Result<Option<String>, FlipErrorPayload> {
+    let dir_only = directory_only.unwrap_or(false);
+    let hidden = show_hidden.unwrap_or(true);
+    let resolved_dir: Option<PathBuf> = default_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            if raw == "~" {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(raw))
+            } else if let Some(rest) = raw.strip_prefix("~/")
+                && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+            {
+                home.join(rest)
+            } else {
+                PathBuf::from(raw)
+            }
+        })
+        .and_then(|p| {
+            if p.is_dir() {
+                Some(p)
+            } else if p.parent().is_some_and(|parent| parent.is_dir()) {
+                p.parent().map(PathBuf::from)
+            } else {
+                std::env::var_os("HOME").map(PathBuf::from)
+            }
+        });
+
+    #[cfg(target_os = "macos")]
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<Option<String>, String>>();
+        app.run_on_main_thread(move || {
+            use objc2::MainThreadMarker;
+            use objc2_app_kit::{NSModalResponseOK, NSOpenPanel};
+            use objc2_foundation::{NSString, NSURL};
+
+            let Some(mtm) = MainThreadMarker::new() else {
+                let _ = tx.send(Err("NSOpenPanel must run on the main thread".into()));
+                return;
+            };
+            let panel = NSOpenPanel::openPanel(mtm);
+            panel.setCanChooseFiles(!dir_only);
+            panel.setCanChooseDirectories(dir_only);
+            panel.setAllowsMultipleSelection(false);
+            panel.setShowsHiddenFiles(hidden);
+            panel.setTreatsFilePackagesAsDirectories(true);
+            panel.setCanCreateDirectories(dir_only);
+            if let Some(ref t) = title
+                && !t.trim().is_empty()
+            {
+                let ns_title = NSString::from_str(t.trim());
+                panel.setTitle(Some(&ns_title));
+            }
+            if let Some(ref dir) = resolved_dir {
+                let ns_dir = NSString::from_str(&dir.to_string_lossy());
+                let url = NSURL::fileURLWithPath_isDirectory(&ns_dir, true);
+                panel.setDirectoryURL(Some(&url));
+            }
+            let response = panel.runModal();
+            if response == NSModalResponseOK {
+                let picked = panel
+                    .URL()
+                    .and_then(|u| u.path())
+                    .map(|p| p.to_string());
+                let _ = tx.send(Ok(picked));
+            } else {
+                let _ = tx.send(Ok(None));
+            }
+        })
+        .map_err(|e| FlipError::Storage(format!("failed to open file dialog: {e}")).to_payload())?;
+
+        rx.await
+            .map_err(|e| FlipError::Storage(format!("file dialog channel closed: {e}")).to_payload())?
+            .map_err(|e| FlipError::Storage(e).to_payload())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, title, resolved_dir, dir_only, hidden);
+        Err(FlipError::InvalidArgument(
+            "native file picker is currently implemented for macOS".into(),
+        )
+        .to_payload())
+    }
+}

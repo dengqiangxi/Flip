@@ -356,6 +356,7 @@ pub fn apply_ssh_config_import(
             proxy_password: None,
             clear_proxy_password: false,
             tags: vec!["ssh-config".into()],
+            ..Default::default()
         })?;
         alias_to_host_id.insert(h.alias.clone(), saved.id.clone());
         hosts_imported += 1;
@@ -410,6 +411,7 @@ pub fn apply_ssh_config_import(
                     proxy_password: None,
                     clear_proxy_password: false,
                     tags: vec!["ssh-config".into(), "jump".into()],
+                    ..Default::default()
                 })?;
                 alias_to_host_id.insert(cleaned.to_string(), created.id.clone());
                 hop_ids.push(created.id);
@@ -448,6 +450,7 @@ pub fn apply_ssh_config_import(
                         proxy_password: None,
                         clear_proxy_password: false,
                         tags: host_rec.tags,
+                        ..Default::default()
                     });
                 }
                 chains_created += 1;

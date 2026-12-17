@@ -1410,6 +1410,9 @@ impl SessionManager {
                                 };
                             let mut init_probe_buf: Vec<u8> = Vec::with_capacity(4096);
                             let mut saw_bracketed_paste = false;
+                            let mut suppress_bootstrap_echo = false;
+                            let mut suppress_bootstrap_deadline: Option<tokio::time::Instant> = None;
+                            let mut suppress_bootstrap_buf: Vec<u8> = Vec::new();
 
                             let mut channel = connected.channel;
                             let mut remote_exit_code: Option<i32> = None;
@@ -1418,6 +1421,7 @@ impl SessionManager {
                             loop {
                                 let next_timer = [
                                     bootstrap_inject_at,
+                                    suppress_bootstrap_deadline,
                                     bootstrap_verify_deadline,
                                     startup_snippet_at,
                                 ]
@@ -1454,6 +1458,12 @@ impl SessionManager {
                                             bootstrap_inject_at = None;
                                             if let Some((sh, payload)) = pending_bootstrap.take() {
                                                 bootstrap_shell_name = Some(sh.clone());
+                                                suppress_bootstrap_echo = true;
+                                                suppress_bootstrap_buf.clear();
+                                                suppress_bootstrap_deadline = Some(
+                                                    tokio::time::Instant::now()
+                                                        + Duration::from_millis(1200),
+                                                );
                                                 if saw_bracketed_paste {
                                                     let mut wrapped = Vec::with_capacity(payload.len() + 12);
                                                     wrapped.extend_from_slice(b"\x1b[200~");
@@ -1480,6 +1490,19 @@ impl SessionManager {
                                                 if pending_startup_snippet.is_some() {
                                                     startup_snippet_at =
                                                         Some(tokio::time::Instant::now() + Duration::from_millis(450));
+                                                }
+                                            }
+                                        }
+                                        if suppress_bootstrap_deadline.is_some_and(|t| now >= t) {
+                                            suppress_bootstrap_deadline = None;
+                                            if suppress_bootstrap_echo {
+                                                suppress_bootstrap_echo = false;
+                                                let buffered = std::mem::take(&mut suppress_bootstrap_buf);
+                                                let looks_like_bootstrap_echo = buffered
+                                                    .windows(16)
+                                                    .any(|w| w == b"eval \"$(printf %" || w == b"printf %s 'aWYg");
+                                                if !buffered.is_empty() && !looks_like_bootstrap_echo {
+                                                    push_batched_output(&rt, &shell_events_tx, &buffered);
                                                 }
                                             }
                                         }
@@ -1567,7 +1590,36 @@ impl SessionManager {
                                                     startup_snippet_at = Some(quick);
                                                 }
 
-                                                push_batched_output(&rt, &shell_events_tx, bytes);
+                                                if suppress_bootstrap_echo {
+                                                    if suppress_bootstrap_buf.len() < 32 * 1024 {
+                                                        let take = (32 * 1024 - suppress_bootstrap_buf.len()).min(bytes.len());
+                                                        suppress_bootstrap_buf.extend_from_slice(&bytes[..take]);
+                                                    }
+                                                    let sentinel = b"\x1b]133;A\x07";
+                                                    if let Some(pos) = suppress_bootstrap_buf
+                                                        .windows(sentinel.len())
+                                                        .position(|w| w == sentinel)
+                                                    {
+                                                        let end_pos = pos + sentinel.len();
+                                                        ingest_osc_only(
+                                                            &rt,
+                                                            &shell_events_tx,
+                                                            &suppress_bootstrap_buf[..end_pos],
+                                                        );
+                                                        let mut clean = Vec::with_capacity(
+                                                            5 + (suppress_bootstrap_buf.len() - end_pos),
+                                                        );
+                                                        // Overwrite the initial pre-bootstrap prompt cleanly in place
+                                                        clean.extend_from_slice(b"\r\x1b[2K");
+                                                        clean.extend_from_slice(&suppress_bootstrap_buf[end_pos..]);
+                                                        suppress_bootstrap_echo = false;
+                                                        suppress_bootstrap_deadline = None;
+                                                        suppress_bootstrap_buf.clear();
+                                                        push_batched_output(&rt, &shell_events_tx, &clean);
+                                                    }
+                                                } else {
+                                                    push_batched_output(&rt, &shell_events_tx, bytes);
+                                                }
 
                                                 if bootstrap_verify_deadline.is_some()
                                                     && rt.osc_tracker.lock().unwrap().is_active()
@@ -2123,6 +2175,34 @@ fn finalize_session_recorder(
         && let Ok(cfg) = store.get_settings()
     {
         let _ = enforce_recording_retention(store, dir, &cfg.recording);
+    }
+}
+
+fn ingest_osc_only(
+    rt: &SessionRuntime,
+    shell_events_tx: &broadcast::Sender<SessionShellEvent>,
+    slice: &[u8],
+) {
+    let (shell_events, _starts_block) = {
+        let mut tracker = rt.osc_tracker.lock().unwrap();
+        tracker.feed(slice)
+    };
+    for ev in shell_events {
+        match &ev {
+            ShellEvent::CwdChanged { cwd } => {
+                rt.info.lock().unwrap().cwd = Some(cwd.clone());
+            }
+            ShellEvent::IntegrationStatus { status, .. } => {
+                rt.info.lock().unwrap().shell_integration_status = *status;
+            }
+            ShellEvent::CommandFinished { block } => {
+                if let Some(ref store) = rt.store {
+                    let _ = store.record_command_block(block);
+                }
+            }
+            ShellEvent::CommandStarted { .. } => {}
+        }
+        emit_shell_event(shell_events_tx, rt, ev);
     }
 }
 

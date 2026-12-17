@@ -1516,7 +1516,7 @@ kbd {
 /* Hosts Master-Detail Workbench */
 .hosts-master-detail {
   display: grid;
-  grid-template-columns: 184px 1fr 296px;
+  grid-template-columns: 204px minmax(0, 1fr) 310px;
   gap: 0;
   flex: 1;
   min-height: 0;
@@ -1532,18 +1532,62 @@ kbd {
   padding: 10px 8px;
   background: color-mix(in srgb, var(--ui-bg) 75%, var(--ui-surface));
   overflow-y: auto;
+  gap: 2px;
+}
+
+.tree-divider {
+  height: 1px;
+  background: var(--ui-border);
+  margin: 8px 4px 6px;
+  flex-shrink: 0;
+}
+
+.tree-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 8px 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ui-text-muted);
+  opacity: 0.72;
+  flex-shrink: 0;
+}
+
+.tree-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  flex-shrink: 0;
+  opacity: 0;
+  transition: opacity 0.12s var(--ease);
+}
+
+.tree-item-row:hover .tree-row-actions,
+.tree-item-row.is-active .tree-row-actions,
+.tree-item-row:focus-within .tree-row-actions {
+  opacity: 1;
+}
+
+.tree-row-actions .icon-btn {
+  width: 22px;
+  height: 22px;
+  padding: 0;
 }
 
 .hosts-master-detail .hosts-list-panel {
   padding: 12px 14px;
   overflow-y: auto;
   background: var(--term-bg);
+  min-width: 0;
 }
 
 .host-rows-list {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 2px;
 }
 
 .host-row-item {
@@ -1551,10 +1595,11 @@ kbd {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 9px 11px;
+  padding: 7px 10px;
   border-radius: var(--radius-md);
   border: 1px solid transparent;
   cursor: pointer;
+  flex-shrink: 0;
   transition: background 0.12s var(--ease), border-color 0.12s var(--ease);
 }
 
@@ -1576,17 +1621,32 @@ kbd {
   flex: 1;
 }
 
+.host-row-text {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
 .host-row-title {
   display: flex;
   align-items: center;
   gap: 6px;
-  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.host-row-addr {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .host-row-hover-actions {
   display: flex;
   align-items: center;
   gap: 5px;
+  flex-shrink: 0;
   opacity: 0;
   transition: opacity 0.12s var(--ease);
 }
@@ -1604,6 +1664,27 @@ kbd {
   flex-direction: column;
   gap: 12px;
   overflow-y: auto;
+  min-width: 0;
+}
+
+.hosts-inspector .info-kv {
+  gap: 10px;
+  min-width: 0;
+}
+
+.hosts-inspector .info-kv > span {
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-size: 12px;
+}
+
+.hosts-inspector .info-kv > code {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  word-break: normal;
+  text-align: right;
 }
 
 .inspector-primary-actions,

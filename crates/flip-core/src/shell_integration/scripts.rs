@@ -217,17 +217,17 @@ pub fn ensure_local_integration_assets(data_dir: &Path) -> FlipResult<LocalInteg
 pub fn remote_bootstrap_oneliner(shell_kind: &str) -> Option<String> {
     let raw = match shell_kind {
         "zsh" => concat!(
-            "[[ -z $_F ]]&&{_F=1;_fc=0;printf '\\e]1337;SetUserVar=flip_shell=enNo\\a';",
+            "[[ -z $_F ]]&&{ _F=1;_fc=0;printf '\\e]1337;SetUserVar=flip_shell=enNo\\a';",
             "_fx(){ _fc=1;printf '\\e]1337;SetUserVar=flip_command=%s\\a\\e]133;C\\a' \"$(printf %s \"$1\"|base64|tr -d '\\r\\n')\";};",
             "_fp(){ local e=$?;((_fc))&&{ printf '\\e]133;D;%d\\a' $e;_fc=0;};printf '\\e]7;file://%s%s\\a\\e]133;A\\a' \"${HOST:-localhost}\" \"$PWD\";};",
-            "autoload -Uz add-zsh-hook;add-zsh-hook preexec _fx;add-zsh-hook precmd _fp;_fp;}"
+            "autoload -Uz add-zsh-hook;add-zsh-hook preexec _fx;add-zsh-hook precmd _fp;}"
         ),
         "bash" => concat!(
-            "[ -z \"$_F\" ]&&{_F=1;_fi=1;_fc=0;",
-            "_fx(){ [ $_fi = 1 ]&&return;case $BASH_COMMAND in _fp*)return;;esac;",
-            "[ $_fc = 0 ]&&{_fc=1;printf '\\e]1337;SetUserVar=flip_command=%s\\a\\e]133;C\\a' \"$(printf %s \"$BASH_COMMAND\"|base64|tr -d '\\r\\n')\";};};",
-            "_fp(){ local e=$?;_fi=1;[ $_fc = 1 ]&&{ printf '\\e]133;D;%d\\a' $e;_fc=0;};printf '\\e]7;file://%s%s\\a\\e]133;A\\a' \"$HOSTNAME\" \"$PWD\";_fi=0;};",
-            "trap _fx DEBUG;PROMPT_COMMAND=\"_fp${PROMPT_COMMAND:+;$PROMPT_COMMAND}\";_fp;}"
+            "[ -z \"$_F\" ]&&{ _F=1;_fi=1;_fc=0;",
+            "_fx(){ [ $_fi = 1 ]&&return;case $BASH_COMMAND in _fp*|_fi=0)return;;esac;",
+            "[ $_fc = 0 ]&&{ _fc=1;printf '\\e]1337;SetUserVar=flip_command=%s\\a\\e]133;C\\a' \"$(printf %s \"$BASH_COMMAND\"|base64|tr -d '\\r\\n')\";};};",
+            "_fp(){ local e=$?;_fi=1;[ $_fc = 1 ]&&{ printf '\\e]133;D;%d\\a' $e;_fc=0;};printf '\\e]7;file://%s%s\\a\\e]133;A\\a' \"$HOSTNAME\" \"$PWD\";};",
+            "trap _fx DEBUG;PROMPT_COMMAND=\"_fp;${PROMPT_COMMAND:+${PROMPT_COMMAND%;};}_fi=0\";}"
         ),
         "fish" => concat!(
             "if not set -q _F;set -g _F 1;printf '\\e]1337;SetUserVar=flip_shell=ZmlzaA==\\a';",
@@ -263,5 +263,32 @@ mod tests {
             assert!(!line.contains('\n'), "{sh} bootstrap must be single-line");
         }
         assert!(remote_bootstrap_oneliner("sh").is_none());
+    }
+
+    #[test]
+    fn remote_bootstrap_scripts_pass_bash_and_zsh_syntax_check() {
+        use std::process::Command;
+
+        for (sh, bin) in [("bash", "/bin/bash"), ("zsh", "/bin/zsh")] {
+            if !Path::new(bin).is_file() {
+                continue;
+            }
+            let line = remote_bootstrap_oneliner(sh).unwrap();
+            let start = line.find('\'').unwrap() + 1;
+            let end = line[start..].find('\'').unwrap() + start;
+            let decoded = data_encoding::BASE64
+                .decode(line[start..end].as_bytes())
+                .expect("valid base64");
+            let script = String::from_utf8(decoded).expect("valid utf8");
+            let out = Command::new(bin)
+                .args(["-n", "-c", &script])
+                .output()
+                .expect("shell syntax check runs");
+            assert!(
+                out.status.success(),
+                "{sh} syntax check failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 }

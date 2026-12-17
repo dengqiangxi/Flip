@@ -133,6 +133,8 @@ pub struct SshGlobalSettings {
     pub keepalive_count_max: u32,
     #[serde(default)]
     pub auto_reconnect: bool,
+    #[serde(default = "default_true")]
+    pub remote_shell_integration: bool,
 }
 
 fn default_true() -> bool {
@@ -155,6 +157,7 @@ impl Default for SshGlobalSettings {
             keepalive_interval_secs: 30,
             keepalive_count_max: 3,
             auto_reconnect: false,
+            remote_shell_integration: true,
         }
     }
 }
