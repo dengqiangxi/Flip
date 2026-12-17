@@ -7,6 +7,7 @@ import type {
   CommandBlock,
   ConnectionLogEntry,
   GroupRecord,
+  HostChainRecord,
   HostRecord,
   IdentityRecord,
   KnownHostRecord,
@@ -35,9 +36,11 @@ import {
   getRuntimeMetrics,
   getUptimeMs,
   listGroups,
+  listHostChains,
   listHosts,
   listIdentities,
   listKnownHosts,
+  listSessions,
   listSnippets,
   listSshKeys,
   onAuthPromptRequested,
@@ -51,6 +54,8 @@ import {
   saveSettings,
   saveWorkspace,
   sendTerminalInput,
+  startSessionRecording,
+  stopSessionRecording,
 } from './lib/ipc';
 import { applyThemeCssVars } from './lib/theme';
 import {
@@ -79,6 +84,7 @@ import { KnownHostsView } from './components/KnownHostsView';
 import { SnippetsView } from './components/SnippetsView';
 import { SftpView } from './components/SftpView';
 import { PortForwardView } from './components/PortForwardView';
+import { SessionLogsView } from './components/SessionLogsView';
 import { HistoryModal } from './components/HistoryModal';
 import type { TerminalPaneHandle } from './components/TerminalPane';
 
@@ -111,6 +117,7 @@ export const App: React.FC = () => {
   const [sshKeys, setSshKeys] = useState<SshKeyRecord[]>([]);
   const [knownHosts, setKnownHosts] = useState<KnownHostRecord[]>([]);
   const [snippets, setSnippets] = useState<SnippetRecord[]>([]);
+  const [hostChains, setHostChains] = useState<HostChainRecord[]>([]);
   const [lastQuickConnect, setLastQuickConnect] = useState<string | null>(null);
 
   // Interactive prompt queue (HostKey / Passphrase / Password / KbdInt / AuthMethod)
@@ -131,7 +138,7 @@ export const App: React.FC = () => {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<
-    'terminal' | 'ssh' | 'sftp' | 'appearance' | 'security'
+    'terminal' | 'ssh' | 'sftp' | 'logs' | 'appearance' | 'security'
   >('terminal');
   const [pasteRequest, setPasteRequest] = useState<PasteConfirmation | null>(null);
   const [bootError, setBootError] = useState<string | null>(null);
@@ -161,13 +168,14 @@ export const App: React.FC = () => {
 
   const refreshEntities = useCallback(async () => {
     try {
-      const [h, g, id, k, kh, sn] = await Promise.all([
+      const [h, g, id, k, kh, sn, ch] = await Promise.all([
         listHosts(),
         listGroups(),
         listIdentities(),
         listSshKeys(),
         listKnownHosts(),
         listSnippets(),
+        listHostChains(),
       ]);
       setHosts(h);
       setGroups(g);
@@ -175,6 +183,7 @@ export const App: React.FC = () => {
       setSshKeys(k);
       setKnownHosts(kh);
       setSnippets(sn);
+      setHostChains(ch);
     } catch {
       // ignore transient errors during boot
     }
@@ -289,6 +298,10 @@ export const App: React.FC = () => {
                 errorPayload: ev.errorPayload ?? cur.errorPayload,
                 negotiatedKex: ev.negotiatedKex ?? cur.negotiatedKex,
                 reconnectAttempt: ev.reconnectAttempt,
+                recordingLogId:
+                  ev.state === 'exited' || ev.state === 'failed' || ev.state === 'closed'
+                    ? null
+                    : cur.recordingLogId,
               },
             };
           });
@@ -348,11 +361,37 @@ export const App: React.FC = () => {
           setPfStates((prev) => ({ ...prev, [st.ruleId]: st }));
         });
 
+        // M4 UI reload attach recovery (§7.7 / §10): if Rust core already has active sessions
+        // (e.g. after WebView reload), re-attach to them via SessionBuffer instead of spawning duplicates!
+        const existingCoreSessions = boot.smokeMode
+          ? []
+          : (await listSessions()).filter((s) => s.state === 'running' || s.state === 'starting');
+
         const persisted = boot.smokeMode
           ? null
           : parseWorkspaceLayout(boot.workspaceLayout);
 
-        if (persisted && persisted.tabs.length > 0 && persisted.tabs.length <= 8) {
+        if (existingCoreSessions.length > 0 && !cancelled) {
+          const map: Record<string, SessionInfo> = {};
+          const recoveredTabs: TabState[] = existingCoreSessions.map((info) => {
+            map[info.sessionId] = info;
+            const pane: PaneNode = {
+              kind: 'pane',
+              id: nextUiId('pane'),
+              sessionId: info.sessionId,
+              title: info.title,
+            };
+            return {
+              id: nextUiId('tab'),
+              title: info.title,
+              root: pane,
+              activePaneId: pane.id,
+            };
+          });
+          setSessions(map);
+          setTabs(recoveredTabs);
+          setActiveTabId(recoveredTabs[0].id);
+        } else if (persisted && persisted.tabs.length > 0 && persisted.tabs.length <= 8) {
           const restoredTabs: TabState[] = [];
           for (const tSpec of persisted.tabs) {
             const root = await hydratePersistedNode(tSpec.root);
@@ -698,6 +737,37 @@ export const App: React.FC = () => {
     [],
   );
 
+  const handleToggleRecording = useCallback(
+    async (sessionId: string) => {
+      const cur = sessions[sessionId];
+      if (!cur) return;
+      try {
+        if (cur.recordingLogId) {
+          await stopSessionRecording(sessionId);
+          setSessions((prev) => {
+            const s = prev[sessionId];
+            if (!s) return prev;
+            return { ...prev, [sessionId]: { ...s, recordingLogId: null } };
+          });
+        } else {
+          const logId = await startSessionRecording(sessionId);
+          setSessions((prev) => {
+            const s = prev[sessionId];
+            if (!s) return prev;
+            return { ...prev, [sessionId]: { ...s, recordingLogId: logId } };
+          });
+        }
+      } catch (err) {
+        const code = (err as { code?: string })?.code;
+        if (code === 'VAULT_LOCKED') {
+          setSettingsTab('security');
+          setSettingsOpen(true);
+        }
+      }
+    },
+    [sessions],
+  );
+
   const handleSaveSettings = useCallback(async (next: AppSettings) => {
     const saved = await saveSettings(next);
     setSettings(saved);
@@ -1041,6 +1111,7 @@ export const App: React.FC = () => {
               identities={identities}
               sshKeys={sshKeys}
               snippets={snippets}
+              hostChains={hostChains}
               lastQuickConnect={lastQuickConnect}
               t={t}
               onRefresh={refreshEntities}
@@ -1113,18 +1184,11 @@ export const App: React.FC = () => {
           )}
 
           {activeSection === 'logs' && (
-            <div className="placeholder-view">
-              <div className="placeholder-card">
-                <h2>{t('nav.logs')}</h2>
-                <p className="muted-text">{t('nav.plannedM3')}</p>
-                <button
-                  className="btn-primary"
-                  onClick={() => setActiveSection('terminals')}
-                >
-                  {t('nav.backToTerminals')}
-                </button>
-              </div>
-            </div>
+            <SessionLogsView
+              dataDir={bootstrap.dataDir}
+              theme={activeTheme}
+              t={t}
+            />
           )}
 
           {tabs.length === 0 && activeSection === 'terminals' && (
@@ -1194,6 +1258,7 @@ export const App: React.FC = () => {
                     });
                     setActiveSection('sftp');
                   }}
+                  onToggleRecording={(sid) => void handleToggleRecording(sid)}
                   onRegisterHandle={registerHandle}
                   onFirstOutput={handleFirstOutput}
                 />

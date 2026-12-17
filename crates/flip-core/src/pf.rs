@@ -12,8 +12,8 @@ use tokio::task::JoinHandle;
 
 use crate::error::{FlipError, FlipResult};
 use crate::ssh::client::{
-    FlipSshHandler, PromptRequester, RemoteForwardTable, RemoteForwardTarget, SshConnectContext,
-    open_ssh_authenticated_handle, resolve_connect_target,
+    FlipSshHandler, JumpChainGuard, PromptRequester, RemoteForwardTable, RemoteForwardTarget,
+    SshConnectContext, open_ssh_authenticated_handle, resolve_connect_target,
 };
 use crate::ssh::types::{ConnectionLogEntry, SshConnectRequest};
 use crate::store::entities::PortForwardRuleRecord;
@@ -54,6 +54,7 @@ struct RunningRule {
     task: Option<JoinHandle<()>>,
     /// Dedicated SSH handle for this rule (per E1.6: avoids blocking interactive terminal).
     ssh_handle: Arc<client::Handle<FlipSshHandler>>,
+    _chain_guard: Option<Arc<JumpChainGuard>>,
     remote_forwards: RemoteForwardTable,
     remote_bound_port: Option<u32>,
     bind_address: String,
@@ -133,6 +134,7 @@ impl PortForwardManager {
         });
         let auth = open_ssh_authenticated_handle(ctx, target).await?;
         let ssh_handle = Arc::new(auth.handle);
+        let chain_guard = auth.chain_guard;
         let remote_forwards = auth.remote_forwards;
 
         let bind_addr = if rule.bind_address.trim().is_empty() {
@@ -307,6 +309,7 @@ impl PortForwardManager {
             shutdown,
             task,
             ssh_handle,
+            _chain_guard: chain_guard,
             remote_forwards,
             remote_bound_port,
             bind_address: bind_addr,

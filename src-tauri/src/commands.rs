@@ -11,6 +11,10 @@ use flip_core::paths::{AdvisoryLock, FlipPaths};
 use flip_core::pf::{PortForwardManager, PortForwardState};
 use flip_core::pty::buffer::AttachSnapshotMeta;
 use flip_core::pty::{LocalPtyOptions, detect_default_shell, list_available_shells};
+use flip_core::recording::{
+    RecordingIndexResult, RecordingPlaybackSlice, SessionLogRecord, delete_session_log,
+    export_asciicast_v3, list_session_logs, read_session_log_events, read_session_log_index,
+};
 use flip_core::session::{MAX_FRAME_BYTES, SessionInfo, SessionManager};
 use flip_core::sftp::{
     RemoteEditHandle, SaveRemoteEditResult, SftpEntry, SftpManager, SftpSessionInfo,
@@ -159,6 +163,8 @@ pub fn save_settings(
     normalized.ssh.keepalive_count_max = normalized.ssh.keepalive_count_max.clamp(1, 30);
     normalized.sftp.max_concurrent_transfers =
         normalized.sftp.max_concurrent_transfers.clamp(1, 8);
+    normalized.recording.retention_days = normalized.recording.retention_days.clamp(1, 3650);
+    normalized.recording.max_total_mib = normalized.recording.max_total_mib.clamp(64, 102_400);
     state.store.save_settings(&normalized).map_err(map_err)?;
     Ok(normalized)
 }
@@ -318,6 +324,24 @@ pub fn delete_known_host(id: String, state: State<'_, AppState>) -> Result<(), F
 #[tauri::command]
 pub fn list_host_chains(state: State<'_, AppState>) -> Result<Vec<HostChainRecord>, FlipErrorPayload> {
     state.store.list_host_chains().map_err(map_err)
+}
+
+#[tauri::command]
+pub fn save_host_chain(
+    id: Option<String>,
+    label: String,
+    hop_host_ids: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<HostChainRecord, FlipErrorPayload> {
+    state
+        .store
+        .save_host_chain(id, &label, &hop_host_ids)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn delete_host_chain(id: String, state: State<'_, AppState>) -> Result<(), FlipErrorPayload> {
+    state.store.delete_host_chain(&id).map_err(map_err)
 }
 
 #[tauri::command]
@@ -901,6 +925,104 @@ pub async fn stop_pf_rule(
     state: State<'_, AppState>,
 ) -> Result<Option<PortForwardState>, FlipErrorPayload> {
     state.pf.stop_rule(&rule_id, None).await.map_err(map_err)
+}
+
+// =========================================================================
+// M4 Encrypted Session Recording, Sidecar Index, Playback & asciicast v3 Export
+// =========================================================================
+
+#[tauri::command]
+pub fn start_session_recording(
+    session_id: String,
+    encrypted: Option<bool>,
+    record_input: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<String, FlipErrorPayload> {
+    state
+        .sessions
+        .start_recording(&session_id, encrypted, record_input)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn stop_session_recording(
+    session_id: String,
+    state: State<'_, AppState>,
+) -> Result<Option<SessionLogRecord>, FlipErrorPayload> {
+    state.sessions.stop_recording(&session_id).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn list_session_logs_cmd(
+    state: State<'_, AppState>,
+) -> Result<Vec<SessionLogRecord>, FlipErrorPayload> {
+    list_session_logs(&state.store).map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn read_session_log_index_cmd(
+    log_id: String,
+    state: State<'_, AppState>,
+) -> Result<RecordingIndexResult, FlipErrorPayload> {
+    let store = Arc::clone(&state.store);
+    let data_dir = state.paths.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || read_session_log_index(&store, &data_dir, &log_id))
+        .await
+        .map_err(|e| FlipError::Io(std::io::Error::other(e.to_string())).to_payload())?
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn read_session_log_events_cmd(
+    log_id: String,
+    seek_frame_seq: Option<u64>,
+    seek_offset: Option<u64>,
+    max_frames: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<RecordingPlaybackSlice, FlipErrorPayload> {
+    let store = Arc::clone(&state.store);
+    let data_dir = state.paths.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        read_session_log_events(
+            &store,
+            &data_dir,
+            &log_id,
+            seek_frame_seq,
+            seek_offset,
+            max_frames,
+        )
+    })
+    .await
+    .map_err(|e| FlipError::Io(std::io::Error::other(e.to_string())).to_payload())?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn export_session_log_asciicast_cmd(
+    log_id: String,
+    dest_path: String,
+    state: State<'_, AppState>,
+) -> Result<u64, FlipErrorPayload> {
+    let store = Arc::clone(&state.store);
+    let data_dir = state.paths.data_dir.clone();
+    let dest = PathBuf::from(dest_path.trim());
+    if dest_path.trim().is_empty() {
+        return Err(FlipError::InvalidArgument("destination path cannot be empty".into()).to_payload());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        export_asciicast_v3(&store, &data_dir, &log_id, &dest)
+    })
+    .await
+    .map_err(|e| FlipError::Io(std::io::Error::other(e.to_string())).to_payload())?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn delete_session_log_cmd(
+    log_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), FlipErrorPayload> {
+    delete_session_log(&state.store, &state.paths.data_dir, &log_id).map_err(map_err)
 }
 
 // =========================================================================

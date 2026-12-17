@@ -9,8 +9,9 @@ use russh::keys::agent::client::AgentClient;
 use russh::keys::{PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{Channel, ChannelMsg, MethodKind};
 use ssh_key::{Certificate, HashAlg, PublicKey};
-use tokio::net::{TcpStream, UnixStream};
+use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio::sync::{Notify, oneshot};
+use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
 use crate::error::{FlipError, FlipResult};
@@ -56,9 +57,53 @@ pub struct ResolvedConnectTarget {
     pub auto_reconnect: bool,
     pub env_variables: Vec<(String, String)>,
     pub startup_snippet_id: Option<String>,
+    pub host_chain_id: Option<String>,
+    /// Internal transport override for jump-host chaining (`127.0.0.1:ephemeral_port`).
+    /// Host key verification ALWAYS uses logical `host_key_alias` / `address:port`, never this endpoint (§6.8).
+    pub dial_endpoint: Option<(String, u16)>,
     pub enable_shell_integration: bool,
     pub system_known_hosts_path: Option<PathBuf>,
     pub agent_sock_path: Option<PathBuf>,
+}
+
+/// Active jump-host hop runtime kept alive for the lifetime of the final-hop SSH connection.
+struct JumpHopGuard {
+    handle: Arc<client::Handle<FlipSshHandler>>,
+    shutdown: Arc<Notify>,
+    task: JoinHandle<()>,
+}
+
+/// Holds all intermediate jump-host hops and tears them down cleanly in reverse order on drop (§6.8).
+pub struct JumpChainGuard {
+    hops: Mutex<Vec<JumpHopGuard>>,
+}
+
+impl JumpChainGuard {
+    pub fn hop_count(&self) -> usize {
+        self.hops.lock().unwrap().len()
+    }
+
+    pub fn teardown_now(&self) {
+        let mut hops = self.hops.lock().unwrap();
+        while let Some(hop) = hops.pop() {
+            hop.shutdown.notify_waiters();
+            hop.task.abort();
+            let h = Arc::clone(&hop.handle);
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    let _ = h
+                        .disconnect(russh::Disconnect::ByApplication, "jump chain closed", "en")
+                        .await;
+                });
+            }
+        }
+    }
+}
+
+impl Drop for JumpChainGuard {
+    fn drop(&mut self) {
+        self.teardown_now();
+    }
 }
 
 #[derive(Clone)]
@@ -78,6 +123,7 @@ pub struct AuthenticatedSshHandle {
     pub target: ResolvedConnectTarget,
     pub username: String,
     pub remote_forwards: RemoteForwardTable,
+    pub chain_guard: Option<Arc<JumpChainGuard>>,
     pub negotiated_kex: Option<String>,
     pub negotiated_cipher: Option<String>,
     pub negotiated_host_key: Option<String>,
@@ -134,6 +180,7 @@ pub struct ConnectedSshShell {
     pub handle: Arc<client::Handle<FlipSshHandler>>,
     pub channel: Channel<Msg>,
     pub target: ResolvedConnectTarget,
+    pub chain_guard: Option<Arc<JumpChainGuard>>,
     pub probed_remote_shell: Option<String>,
     pub negotiated_kex: Option<String>,
     pub negotiated_cipher: Option<String>,
@@ -223,6 +270,8 @@ pub fn resolve_connect_target(
             auto_reconnect: req.auto_reconnect.unwrap_or(merged.auto_reconnect),
             env_variables: merged.env_variables,
             startup_snippet_id: merged.startup_snippet_id,
+            host_chain_id: merged.host_chain_id,
+            dial_endpoint: None,
             enable_shell_integration: req.enable_shell_integration,
             system_known_hosts_path: system_kh,
             agent_sock_path: agent_sock,
@@ -286,6 +335,8 @@ pub fn resolve_connect_target(
         auto_reconnect: req.auto_reconnect.unwrap_or(global.auto_reconnect),
         env_variables: Vec::new(),
         startup_snippet_id: None,
+        host_chain_id: None,
+        dial_endpoint: None,
         enable_shell_integration: req.enable_shell_integration,
         system_known_hosts_path: system_kh,
         agent_sock_path: agent_sock,
@@ -627,8 +678,228 @@ fn format_remaining_methods(res: &AuthResult) -> Vec<String> {
     out
 }
 
-/// Establish an authenticated SSH transport handle (shared by interactive shells, SFTP, and Port Forwarding).
+fn tag_hop_error(err: FlipError, prefix: &str) -> FlipError {
+    match err {
+        FlipError::SshNetwork { stage, message } => FlipError::SshNetwork {
+            stage,
+            message: format!("{prefix}: {message}"),
+        },
+        FlipError::SshAuthFailed { stage, message } => FlipError::SshAuthFailed {
+            stage,
+            message: format!("{prefix}: {message}"),
+        },
+        FlipError::SshAuthMethodsExhausted(m) => {
+            FlipError::SshAuthMethodsExhausted(format!("{prefix}: {m}"))
+        }
+        FlipError::SshProtocol { stage, message } => FlipError::SshProtocol {
+            stage,
+            message: format!("{prefix}: {message}"),
+        },
+        FlipError::HostKeyMismatch(m) => FlipError::HostKeyMismatch(format!("{prefix}: {m}")),
+        FlipError::HostKeyRevoked(m) => FlipError::HostKeyRevoked(format!("{prefix}: {m}")),
+        FlipError::HostKeyQueryError(m) => FlipError::HostKeyQueryError(format!("{prefix}: {m}")),
+        FlipError::Cancelled(m) => FlipError::Cancelled(format!("{prefix}: {m}")),
+        other => FlipError::SshNetwork {
+            stage: "chain_connecting".into(),
+            message: format!("{prefix}: {other}"),
+        },
+    }
+}
+
+/// Establish an authenticated SSH transport handle, transparently traversing any configured
+/// jump-host chain (`host_chains` + `host_chain_hops`, up to 8 hops, no nesting, logical known_hosts, §6.8).
 pub async fn open_ssh_authenticated_handle(
+    ctx: Arc<SshConnectContext>,
+    mut target: ResolvedConnectTarget,
+) -> FlipResult<AuthenticatedSshHandle> {
+    if let Some(chain_id) = target.host_chain_id.clone() {
+        let chain = ctx.store.get_host_chain(&chain_id)?;
+        if chain.hop_host_ids.is_empty() {
+            return Err(FlipError::Constraint("jump chain has no hops".into()));
+        }
+        if chain.hop_host_ids.len() > crate::store::entities::MAX_CHAIN_HOPS {
+            return Err(FlipError::Constraint(format!(
+                "jump chain '{}' exceeds maximum of {} hops",
+                chain.label,
+                crate::store::entities::MAX_CHAIN_HOPS
+            )));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for hid in &chain.hop_host_ids {
+            if !seen.insert(hid.as_str()) {
+                return Err(FlipError::Constraint(format!(
+                    "jump chain '{}' contains duplicate hop host",
+                    chain.label
+                )));
+            }
+            if target.host_id.as_deref() == Some(hid.as_str()) {
+                return Err(FlipError::Constraint(format!(
+                    "jump chain '{}' contains target host itself (cycle detected)",
+                    chain.label
+                )));
+            }
+        }
+
+        // Resolve all hop targets up front so we know every hop's logical (address, port)
+        let mut hop_targets: Vec<ResolvedConnectTarget> = Vec::with_capacity(chain.hop_host_ids.len());
+        for hid in &chain.hop_host_ids {
+            let mut ht = resolve_connect_target(
+                &ctx.store,
+                &SshConnectRequest {
+                    host_id: Some(hid.clone()),
+                    enable_shell_integration: false,
+                    system_known_hosts_override: target
+                        .system_known_hosts_path
+                        .as_ref()
+                        .map(|p| p.display().to_string()),
+                    agent_sock_override: target
+                        .agent_sock_path
+                        .as_ref()
+                        .map(|p| p.display().to_string()),
+                    ..Default::default()
+                },
+            )?;
+            // §6.8: nested jump chains are forbidden — intermediate hops do not expand their own host_chain_id
+            ht.host_chain_id = None;
+            hop_targets.push(ht);
+        }
+
+        let total_hops = hop_targets.len() + 1;
+        let guard = Arc::new(JumpChainGuard {
+            hops: Mutex::new(Vec::new()),
+        });
+        let mut prev_local_port: Option<u16> = None;
+
+        for idx in 0..hop_targets.len() {
+            let mut hop_target = hop_targets[idx].clone();
+            if let Some(lport) = prev_local_port {
+                hop_target.dial_endpoint = Some(("127.0.0.1".into(), lport));
+                // Once chained through previous hop, intermediate proxy is superseded by tunnel
+                hop_target.proxy = None;
+                hop_target.proxy_password = None;
+            }
+
+            let hop_num = idx + 1;
+            let hop_user = hop_target.username.as_deref().unwrap_or("?");
+            let hop_desc = format!(
+                "Jump hop {hop_num}/{total_hops} ({} {hop_user}@{}:{})",
+                hop_target.label, hop_target.address, hop_target.port
+            );
+            ctx.log(
+                ConnectionStage::TcpConnecting,
+                "info",
+                format!("ChainConnecting {hop_desc}…"),
+            );
+
+            let hop_auth = match open_single_hop_authenticated_handle(Arc::clone(&ctx), hop_target)
+                .await
+            {
+                Ok(a) => a,
+                Err(e) => {
+                    guard.teardown_now();
+                    return Err(tag_hop_error(e, &hop_desc));
+                }
+            };
+
+            let (next_host, next_port) = if idx + 1 < hop_targets.len() {
+                (
+                    hop_targets[idx + 1].address.clone(),
+                    hop_targets[idx + 1].port,
+                )
+            } else {
+                (target.address.clone(), target.port)
+            };
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|e| {
+                guard.teardown_now();
+                FlipError::Io(e)
+            })?;
+            let bound_port = listener.local_addr()?.port();
+            let hop_handle = Arc::new(hop_auth.handle);
+            let shutdown = Arc::new(Notify::new());
+
+            let relay_handle = Arc::clone(&hop_handle);
+            let relay_sd = Arc::clone(&shutdown);
+            let relay_task = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = relay_sd.notified() => break,
+                        accepted = listener.accept() => {
+                            let Ok((downstream, peer)) = accepted else { break };
+                            let _ = downstream.set_nodelay(true);
+                            let h = Arc::clone(&relay_handle);
+                            let nh = next_host.clone();
+                            let sd_conn = Arc::clone(&relay_sd);
+                            tokio::spawn(async move {
+                                if let Ok(ch) = h.channel_open_direct_tcpip(
+                                    nh,
+                                    next_port as u32,
+                                    peer.ip().to_string(),
+                                    peer.port() as u32,
+                                ).await {
+                                    let ch_stream = ch.into_stream();
+                                    let (mut d_rd, mut d_wr) = downstream.into_split();
+                                    let (mut c_rd, mut c_wr) = tokio::io::split(ch_stream);
+                                    tokio::select! {
+                                        _ = tokio::io::copy(&mut d_rd, &mut c_wr) => {}
+                                        _ = tokio::io::copy(&mut c_rd, &mut d_wr) => {}
+                                        _ = sd_conn.notified() => {}
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+            });
+
+            guard.hops.lock().unwrap().push(JumpHopGuard {
+                handle: hop_handle,
+                shutdown,
+                task: relay_task,
+            });
+            prev_local_port = Some(bound_port);
+        }
+
+        // Dial final target through last hop's loopback tunnel while preserving logical address/port for known_hosts!
+        let final_port = prev_local_port.expect("chain had >=1 hop");
+        target.host_chain_id = None;
+        target.dial_endpoint = Some(("127.0.0.1".into(), final_port));
+        target.proxy = None;
+        target.proxy_password = None;
+
+        let final_user = target.username.as_deref().unwrap_or("?");
+        let final_desc = format!(
+            "Jump hop {total_hops}/{total_hops} (target {} {final_user}@{}:{})",
+            target.label, target.address, target.port
+        );
+        ctx.log(
+            ConnectionStage::TcpConnecting,
+            "info",
+            format!("ChainConnecting {final_desc}…"),
+        );
+
+        let mut final_auth = match open_single_hop_authenticated_handle(Arc::clone(&ctx), target)
+            .await
+        {
+            Ok(a) => a,
+            Err(e) => {
+                guard.teardown_now();
+                return Err(tag_hop_error(e, &final_desc));
+            }
+        };
+        ctx.log(
+            ConnectionStage::Connected,
+            "info",
+            format!("ChainReady ({total_hops} hops via '{}')", chain.label),
+        );
+        final_auth.chain_guard = Some(guard);
+        return Ok(final_auth);
+    }
+
+    open_single_hop_authenticated_handle(ctx, target).await
+}
+
+async fn open_single_hop_authenticated_handle(
     ctx: Arc<SshConnectContext>,
     mut target: ResolvedConnectTarget,
 ) -> FlipResult<AuthenticatedSshHandle> {
@@ -665,7 +936,12 @@ pub async fn open_ssh_authenticated_handle(
         .filter(|u| !u.is_empty())
         .ok_or_else(|| FlipError::InvalidArgument("SSH username is required".into()))?;
 
-    // 1. TCP / Pre-tunnel Proxy
+    // 1. TCP / Pre-tunnel Proxy (or jump-host local loopback tunnel if chained)
+    let (dial_host, dial_port) = target
+        .dial_endpoint
+        .clone()
+        .unwrap_or_else(|| (target.address.clone(), target.port));
+
     if target.proxy.is_some() {
         ctx.stage(ConnectionStage::ProxyTunnel);
         let px = target.proxy.as_ref().unwrap();
@@ -679,17 +955,21 @@ pub async fn open_ssh_authenticated_handle(
         );
     } else {
         ctx.stage(ConnectionStage::TcpConnecting);
-        ctx.log(
-            ConnectionStage::TcpConnecting,
-            "info",
-            format!("Connecting to {}:{}…", target.address, target.port),
-        );
+        let msg = if target.dial_endpoint.is_some() {
+            format!(
+                "Connecting to logical {}:{} via jump tunnel {}:{}…",
+                target.address, target.port, dial_host, dial_port
+            )
+        } else {
+            format!("Connecting to {}:{}…", target.address, target.port)
+        };
+        ctx.log(ConnectionStage::TcpConnecting, "info", msg);
     }
 
     let stream = tokio::select! {
         res = connect_tcp_or_proxy(
-            &target.address,
-            target.port,
+            &dial_host,
+            dial_port,
             target.proxy.as_ref(),
             target.proxy_password.as_deref().map(|z| z.as_str()),
             Duration::from_secs(CONNECT_TIMEOUT_SECS),
@@ -760,6 +1040,7 @@ pub async fn open_ssh_authenticated_handle(
         target,
         username,
         remote_forwards,
+        chain_guard: None,
         negotiated_kex: negotiated_kex.lock().unwrap().clone(),
         negotiated_cipher: negotiated_cipher.lock().unwrap().clone(),
         negotiated_host_key: negotiated_host_key.lock().unwrap().clone(),
@@ -924,6 +1205,7 @@ pub async fn open_ssh_shell_connection(
         handle,
         channel,
         target,
+        chain_guard: auth.chain_guard,
         probed_remote_shell,
         negotiated_kex: auth.negotiated_kex,
         negotiated_cipher: auth.negotiated_cipher,

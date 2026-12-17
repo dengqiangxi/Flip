@@ -21,12 +21,15 @@ import type {
   MergedHostConfig,
   PortForwardRuleRecord,
   PortForwardState,
+  RecordingIndexResult,
+  RecordingPlaybackSlice,
   RemoteEditHandle,
   RuntimeMetrics,
   SaveRemoteEditResult,
   SessionEvent,
   SessionInfo,
   SessionLogEvent,
+  SessionLogRecord,
   SessionShellEvent,
   SftpDirListing,
   SftpSessionInfo,
@@ -132,6 +135,18 @@ export function deleteKnownHost(id: string): Promise<void> {
 
 export function listHostChains(): Promise<HostChainRecord[]> {
   return invoke<HostChainRecord[]>('list_host_chains');
+}
+
+export function saveHostChain(
+  id: string | null,
+  label: string,
+  hopHostIds: string[],
+): Promise<HostChainRecord> {
+  return invoke<HostChainRecord>('save_host_chain', { id, label, hopHostIds });
+}
+
+export function deleteHostChain(id: string): Promise<void> {
+  return invoke<void>('delete_host_chain', { id });
 }
 
 export function listSnippets(): Promise<SnippetRecord[]> {
@@ -458,4 +473,52 @@ export function onPfState(
   handler: (state: PortForwardState) => void,
 ): Promise<UnlistenFn> {
   return listen<PortForwardState>('pf_state', (ev) => handler(ev.payload));
+}
+
+// ---- M4 Session Recording, Playback & asciicast v3 Export ----
+
+export function startSessionRecording(
+  sessionId: string,
+  encrypted?: boolean | null,
+  recordInput?: boolean | null,
+): Promise<string> {
+  return invoke<string>('start_session_recording', {
+    sessionId,
+    encrypted: encrypted ?? null,
+    recordInput: recordInput ?? null,
+  });
+}
+
+export function stopSessionRecording(sessionId: string): Promise<SessionLogRecord | null> {
+  return invoke<SessionLogRecord | null>('stop_session_recording', { sessionId });
+}
+
+export function listSessionLogs(): Promise<SessionLogRecord[]> {
+  return invoke<SessionLogRecord[]>('list_session_logs_cmd');
+}
+
+export function readSessionLogIndex(logId: string): Promise<RecordingIndexResult> {
+  return invoke<RecordingIndexResult>('read_session_log_index_cmd', { logId });
+}
+
+export function readSessionLogEvents(
+  logId: string,
+  seekFrameSeq?: number | null,
+  seekOffset?: number | null,
+  maxFrames?: number | null,
+): Promise<RecordingPlaybackSlice> {
+  return invoke<RecordingPlaybackSlice>('read_session_log_events_cmd', {
+    logId,
+    seekFrameSeq: seekFrameSeq ?? null,
+    seekOffset: seekOffset ?? null,
+    maxFrames: maxFrames ?? null,
+  });
+}
+
+export function exportSessionLogAsciicast(logId: string, destPath: string): Promise<number> {
+  return invoke<number>('export_session_log_asciicast_cmd', { logId, destPath });
+}
+
+export function deleteSessionLog(logId: string): Promise<void> {
+  return invoke<void>('delete_session_log_cmd', { logId });
 }

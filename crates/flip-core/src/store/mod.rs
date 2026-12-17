@@ -568,6 +568,10 @@ impl Store {
             .ok_or_else(|| FlipError::VaultLocked("vault is locked".into()))
     }
 
+    pub(crate) fn conn_lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap()
+    }
+
     // ---- Encrypted named secrets (`secrets` table, §7.5/§7.6 v1.6) ----
 
     pub fn set_secret(&self, name: &str, value: &[u8]) -> FlipResult<()> {

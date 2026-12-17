@@ -1603,7 +1603,31 @@ impl Store {
             .ok_or_else(|| FlipError::Storage("failed to reload host chain".into()))
     }
 
+    pub fn get_host_chain(&self, id: &str) -> FlipResult<HostChainRecord> {
+        self.list_host_chains()?
+            .into_iter()
+            .find(|c| c.id == id)
+            .ok_or_else(|| FlipError::NotFound(format!("host chain not found: {id}")))
+    }
+
     pub fn delete_host_chain(&self, id: &str) -> FlipResult<()> {
+        let mut refs: Vec<String> = Vec::new();
+        for h in self.list_hosts()? {
+            if h.ssh_config.host_chain_id.as_deref() == Some(id) {
+                refs.push(format!("host:{}", h.label));
+            }
+        }
+        for g in self.list_groups()? {
+            if g.ssh_config.host_chain_id.as_deref() == Some(id) {
+                refs.push(format!("group:{}", g.label));
+            }
+        }
+        if !refs.is_empty() {
+            return Err(FlipError::Constraint(format!(
+                "cannot delete jump chain while referenced by {}",
+                refs.join(", ")
+            )));
+        }
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM host_chains WHERE id = ?1", params![id])
             .map_err(|e| FlipError::Storage(e.to_string()))?;
@@ -1917,11 +1941,34 @@ mod tests {
             "GROUP_PROXY_SECRET_42"
         );
 
-        // Verify host chain ON DELETE RESTRICT
+        // Verify host chain ON DELETE RESTRICT (both hop->host and host/group->chain)
         let chain = store
             .save_host_chain(None, "Prod Bastion", &[host.id.clone()])
             .unwrap();
         assert!(matches!(store.delete_host(&host.id), Err(FlipError::Constraint(_))));
+        let bound_target = store
+            .save_host(&HostInput {
+                id: None,
+                label: "app-behind-bastion".into(),
+                address: "10.0.2.20".into(),
+                port: 22,
+                group_id: None,
+                ip_version: None,
+                os_name: None,
+                ssh_config: SshConfigData {
+                    host_chain_id: Some(chain.id.clone()),
+                    ..Default::default()
+                },
+                proxy_password: None,
+                clear_proxy_password: false,
+                tags: vec![],
+            })
+            .unwrap();
+        assert!(matches!(
+            store.delete_host_chain(&chain.id),
+            Err(FlipError::Constraint(_))
+        ));
+        store.delete_host(&bound_target.id).unwrap();
         store.delete_host_chain(&chain.id).unwrap();
         store.delete_host(&host.id).unwrap();
 

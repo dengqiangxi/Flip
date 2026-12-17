@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -13,6 +13,7 @@ use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 use crate::error::{FlipError, FlipErrorPayload, FlipResult};
 use crate::pty::buffer::{AttachSnapshot, DEFAULT_RING_CAPACITY, OutputChunk, SessionBuffer};
 use crate::pty::{LocalPtyOptions, is_password_prompt_fd, spawn_local_pty};
+use crate::recording::{SessionLogRecord, SessionRecorder, enforce_recording_retention};
 use crate::shell_integration::osc::{
     CommandBlock, CoreOscTracker, ShellEvent, ShellIntegrationStatus,
 };
@@ -20,7 +21,7 @@ use crate::shell_integration::scripts::{
     LocalIntegrationAssets, ensure_local_integration_assets, remote_bootstrap_oneliner,
 };
 use crate::ssh::client::{
-    DISCONNECT_RESET_SEQ, FlipSshHandler, PromptRequester, SshConnectContext,
+    DISCONNECT_RESET_SEQ, FlipSshHandler, JumpChainGuard, PromptRequester, SshConnectContext,
     open_ssh_shell_connection, resolve_connect_target,
 };
 use crate::ssh::types::{
@@ -80,6 +81,7 @@ pub struct SessionInfo {
     pub rows: u16,
     pub pid: Option<u32>,
     pub shell_integration_status: ShellIntegrationStatus,
+    pub recording_log_id: Option<String>,
     pub created_at: String,
 }
 
@@ -137,6 +139,7 @@ enum SessionTransport {
         cancel: Arc<Notify>,
         request: Mutex<SshConnectRequest>,
         ssh_handle: Mutex<Option<Arc<client::Handle<FlipSshHandler>>>>,
+        chain_guard: Mutex<Option<Arc<JumpChainGuard>>>,
     },
 }
 
@@ -152,6 +155,7 @@ struct SessionRuntime {
     shutdown: Arc<Notify>,
     logs: Mutex<VecDeque<ConnectionLogEntry>>,
     osc_tracker: Mutex<CoreOscTracker>,
+    recorder: Mutex<Option<SessionRecorder>>,
     store: Option<Arc<Store>>,
     metrics: Arc<SessionMetrics>,
 }
@@ -159,7 +163,7 @@ struct SessionRuntime {
 /// Manages local PTY and SSH sessions with per-session panic isolation,
 /// 2 MiB atomic-attach ring buffers, ack-driven backpressure, 1 MiB bounded input queues,
 /// async interactive auth prompts, connection logs, shell integration OSC tracking,
-/// and configurable exponential auto-reconnect.
+/// encrypted session recording, jump-host chains, and configurable exponential auto-reconnect.
 pub struct SessionManager {
     sessions: Mutex<HashMap<String, Arc<SessionRuntime>>>,
     pending_prompts: Arc<Mutex<HashMap<String, (String, oneshot::Sender<AuthPromptResponse>)>>>,
@@ -168,6 +172,7 @@ pub struct SessionManager {
     prompts_tx: broadcast::Sender<AuthPromptRequest>,
     shell_events_tx: broadcast::Sender<SessionShellEvent>,
     store: Mutex<Option<Arc<Store>>>,
+    data_dir: Mutex<Option<PathBuf>>,
     integration_assets: Mutex<Option<LocalIntegrationAssets>>,
     reconnect_base_delay_ms: AtomicU64,
 }
@@ -192,6 +197,7 @@ impl SessionManager {
             prompts_tx,
             shell_events_tx,
             store: Mutex::new(None),
+            data_dir: Mutex::new(None),
             integration_assets: Mutex::new(None),
             reconnect_base_delay_ms: AtomicU64::new(1000),
         }
@@ -205,8 +211,72 @@ impl SessionManager {
     ) -> FlipResult<LocalIntegrationAssets> {
         let assets = ensure_local_integration_assets(data_dir)?;
         *self.store.lock().unwrap() = Some(store);
+        *self.data_dir.lock().unwrap() = Some(data_dir.to_path_buf());
         *self.integration_assets.lock().unwrap() = Some(assets.clone());
         Ok(assets)
+    }
+
+    pub fn start_recording(
+        &self,
+        session_id: &str,
+        encrypted_override: Option<bool>,
+        record_input_override: Option<bool>,
+    ) -> FlipResult<String> {
+        let rt = self.get_runtime(session_id)?;
+        if let Some(existing) = rt.info.lock().unwrap().recording_log_id.clone() {
+            return Ok(existing);
+        }
+        let store = rt
+            .store
+            .clone()
+            .or_else(|| self.store.lock().unwrap().clone())
+            .ok_or_else(|| FlipError::Storage("store not configured on SessionManager".into()))?;
+        let data_dir = self
+            .data_dir
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| FlipError::Storage("data_dir not configured on SessionManager".into()))?;
+        let rec_settings = store.get_settings().map(|s| s.recording).unwrap_or_default();
+        let encrypted = encrypted_override.unwrap_or(rec_settings.encrypt);
+        let record_input = record_input_override.unwrap_or(rec_settings.record_input);
+        let (title, cols, rows) = {
+            let info = rt.info.lock().unwrap();
+            (info.title.clone(), info.cols, info.rows)
+        };
+        let recorder = SessionRecorder::start(
+            store,
+            &data_dir,
+            session_id,
+            &title,
+            cols,
+            rows,
+            encrypted,
+            record_input,
+        )?;
+        let log_id = recorder.log_id.clone();
+        *rt.recorder.lock().unwrap() = Some(recorder);
+        rt.info.lock().unwrap().recording_log_id = Some(log_id.clone());
+        Ok(log_id)
+    }
+
+    pub fn stop_recording(&self, session_id: &str) -> FlipResult<Option<SessionLogRecord>> {
+        let rt = self.get_runtime(session_id)?;
+        let maybe_rec = rt.recorder.lock().unwrap().take();
+        rt.info.lock().unwrap().recording_log_id = None;
+        if let Some(mut rec) = maybe_rec {
+            let meta = rec.finish(None)?;
+            if let (Some(store), Some(dir)) = (
+                self.store.lock().unwrap().clone(),
+                self.data_dir.lock().unwrap().clone(),
+            ) && let Ok(settings) = store.get_settings()
+            {
+                let _ = enforce_recording_retention(&store, &dir, &settings.recording);
+            }
+            Ok(Some(meta))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Override base backoff delay (used by automated reconnect tests for sub-second verification).
@@ -344,6 +414,7 @@ impl SessionManager {
             rows: opts.rows.clamp(1, 500),
             pid: spawned.pid,
             shell_integration_status: initial_si_status,
+            recording_log_id: None,
             created_at: now_iso_utc(),
         };
 
@@ -375,6 +446,7 @@ impl SessionManager {
             shutdown: Arc::clone(&shutdown),
             logs: Mutex::new(VecDeque::new()),
             osc_tracker: Mutex::new(osc_tracker),
+            recorder: Mutex::new(None),
             store,
             metrics: Arc::clone(&metrics),
         });
@@ -383,6 +455,14 @@ impl SessionManager {
             .lock()
             .unwrap()
             .insert(session_id.clone(), Arc::clone(&rt));
+
+        // Auto-start recording ONLY if explicitly enabled in settings (default OFF, §6.10)
+        if let Some(ref st) = self.store.lock().unwrap().clone()
+            && let Ok(cfg) = st.get_settings()
+            && cfg.recording.enabled
+        {
+            let _ = self.start_recording(&session_id, None, None);
+        }
 
         let events_tx = self.events_tx.clone();
         emit_state_event(&events_tx, &rt, SessionState::Running, None, None, None, None);
@@ -497,6 +577,7 @@ impl SessionManager {
 
         let sup_rt = Arc::clone(&rt);
         let sup_events = self.events_tx.clone();
+        let sup_data_dir = self.data_dir.lock().unwrap().clone();
         tokio::spawn(async move {
             let (io_res, pump_res, exit_res, writer_res) =
                 tokio::join!(reader_io_handle, pump_handle, exit_handle, writer_handle);
@@ -516,6 +597,7 @@ impl SessionManager {
             }
 
             if let Some(err_str) = panic_msg {
+                finalize_session_recorder(&sup_rt, None, sup_data_dir.as_ref(), None);
                 tracing::error!(session_id = %sup_rt.info.lock().unwrap().session_id, error = %err_str, "isolated session task failure");
                 let payload = FlipError::Pty(err_str.clone()).to_payload();
                 emit_state_event(
@@ -529,11 +611,12 @@ impl SessionManager {
                 );
             } else {
                 let code = exit_res.ok().flatten();
+                finalize_session_recorder(&sup_rt, None, sup_data_dir.as_ref(), code);
                 emit_state_event(&sup_events, &sup_rt, SessionState::Exited, None, code, None, None);
             }
         });
 
-        Ok(info)
+        Ok(rt.info.lock().unwrap().clone())
     }
 
     // =========================================================================
@@ -575,6 +658,7 @@ impl SessionManager {
             rows,
             pid: None,
             shell_integration_status: initial_si_status,
+            recording_log_id: None,
             created_at: now_iso_utc(),
         };
 
@@ -596,6 +680,7 @@ impl SessionManager {
                 cancel: Arc::clone(&cancel),
                 request: Mutex::new(req),
                 ssh_handle: Mutex::new(None),
+                chain_guard: Mutex::new(None),
             },
             input_tx: Mutex::new(input_tx),
             input_queued_bytes: Arc::new(AtomicUsize::new(0)),
@@ -605,6 +690,7 @@ impl SessionManager {
             shutdown: Arc::new(Notify::new()),
             logs: Mutex::new(VecDeque::new()),
             osc_tracker: Mutex::new(osc_tracker),
+            recorder: Mutex::new(None),
             store: Some(Arc::clone(&store)),
             metrics: Arc::new(SessionMetrics::default()),
         });
@@ -614,8 +700,15 @@ impl SessionManager {
             .unwrap()
             .insert(session_id.clone(), Arc::clone(&rt));
 
-        self.spawn_ssh_task(store, rt, input_rx, resize_rx);
-        Ok(info)
+        if let Ok(cfg) = store.get_settings()
+            && cfg.recording.enabled
+            && self.data_dir.lock().unwrap().is_some()
+        {
+            let _ = self.start_recording(&session_id, None, None);
+        }
+
+        self.spawn_ssh_task(store, Arc::clone(&rt), input_rx, resize_rx);
+        Ok(rt.info.lock().unwrap().clone())
     }
 
     pub fn reconnect_ssh_session(
@@ -635,9 +728,13 @@ impl SessionManager {
                     cancel,
                     request,
                     ssh_handle,
+                    chain_guard,
                 } => {
                     cancel.notify_waiters();
                     *ssh_handle.lock().unwrap() = None;
+                    if let Some(cg) = chain_guard.lock().unwrap().take() {
+                        cg.teardown_now();
+                    }
                     let (new_resize_tx, new_resize_rx) = mpsc::unbounded_channel::<(u16, u16)>();
                     *resize_tx.lock().unwrap() = new_resize_tx;
                     let (cols, rows) = {
@@ -682,6 +779,8 @@ impl SessionManager {
         let shell_events_tx = self.shell_events_tx.clone();
         let pending_prompts = Arc::clone(&self.pending_prompts);
         let base_delay_ms = self.reconnect_base_delay_ms.load(Ordering::Acquire);
+        let ssh_data_dir = self.data_dir.lock().unwrap().clone();
+        let sup_data_dir = ssh_data_dir.clone();
 
         let sup_rt = Arc::clone(&rt);
         let sup_events = events_tx.clone();
@@ -796,8 +895,14 @@ impl SessionManager {
                         Ok(connected) => {
                             attempt = 0;
                             let handle = connected.handle;
-                            if let SessionTransport::Ssh { ssh_handle, .. } = &rt.transport {
+                            if let SessionTransport::Ssh {
+                                ssh_handle,
+                                chain_guard,
+                                ..
+                            } = &rt.transport
+                            {
                                 *ssh_handle.lock().unwrap() = Some(Arc::clone(&handle));
+                                *chain_guard.lock().unwrap() = connected.chain_guard.clone();
                             }
 
                             // Determine remote shell integration plan (exec-probe-first, §6.5)
@@ -901,8 +1006,16 @@ impl SessionManager {
 
                                 tokio::select! {
                                     _ = rt.shutdown.notified() => {
-                                        if let SessionTransport::Ssh { ssh_handle, .. } = &rt.transport {
+                                        if let SessionTransport::Ssh {
+                                            ssh_handle,
+                                            chain_guard,
+                                            ..
+                                        } = &rt.transport
+                                        {
                                             *ssh_handle.lock().unwrap() = None;
+                                            if let Some(cg) = chain_guard.lock().unwrap().take() {
+                                                cg.teardown_now();
+                                            }
                                         }
                                         let _ = channel.close().await;
                                         let _ = handle.disconnect(russh::Disconnect::ByApplication, "closed by user", "en").await;
@@ -1071,8 +1184,16 @@ impl SessionManager {
                                 }
                             }
 
-                            if let SessionTransport::Ssh { ssh_handle, .. } = &rt.transport {
+                            if let SessionTransport::Ssh {
+                                ssh_handle,
+                                chain_guard,
+                                ..
+                            } = &rt.transport
+                            {
                                 *ssh_handle.lock().unwrap() = None;
+                                if let Some(cg) = chain_guard.lock().unwrap().take() {
+                                    cg.teardown_now();
+                                }
                             }
 
                             // Emit terminal state reset sequence on disconnect (§6.4)
@@ -1086,6 +1207,12 @@ impl SessionManager {
                             }
 
                             if !unexpected_drop {
+                                finalize_session_recorder(
+                                    &rt,
+                                    Some(&store),
+                                    ssh_data_dir.as_ref(),
+                                    remote_exit_code,
+                                );
                                 emit_log(ConnectionLogEntry {
                                     ts: now_iso_utc(),
                                     stage: ConnectionStage::Disconnected,
@@ -1113,6 +1240,12 @@ impl SessionManager {
                                 message: "SSH connection dropped unexpectedly".into(),
                             };
                             if !auto_reconnect || attempt >= MAX_AUTO_RECONNECT_ATTEMPTS {
+                                finalize_session_recorder(
+                                    &rt,
+                                    Some(&store),
+                                    ssh_data_dir.as_ref(),
+                                    None,
+                                );
                                 let payload = net_err.to_payload();
                                 emit_log(ConnectionLogEntry {
                                     ts: now_iso_utc(),
@@ -1201,6 +1334,12 @@ impl SessionManager {
                                 }
                             }
 
+                            finalize_session_recorder(
+                                &rt,
+                                Some(&store),
+                                ssh_data_dir.as_ref(),
+                                None,
+                            );
                             let payload = err.to_payload();
                             emit_log(ConnectionLogEntry {
                                 ts: now_iso_utc(),
@@ -1227,6 +1366,7 @@ impl SessionManager {
             if let Err(join_err) = worker.await
                 && sup_rt.info.lock().unwrap().state != SessionState::Closed
             {
+                finalize_session_recorder(&sup_rt, None, sup_data_dir.as_ref(), None);
                 let msg = format!("isolated SSH session task failure: {join_err}");
                 tracing::error!(session_id = %sup_rt.info.lock().unwrap().session_id, error = %msg);
                 let payload = FlipError::SshProtocol {
@@ -1334,6 +1474,19 @@ impl SessionManager {
             )));
         }
 
+        // Record user input ONLY if recording + record_input enabled, suppressing password prompts (§6.10)
+        {
+            let (local_pw, is_ssh) = match &rt.transport {
+                SessionTransport::Local { master_fd, .. } => {
+                    (master_fd.is_some_and(is_password_prompt_fd), false)
+                }
+                SessionTransport::Ssh { .. } => (false, true),
+            };
+            if let Some(ref mut rec) = *rt.recorder.lock().unwrap() {
+                let _ = rec.record_input(&data, local_pw, is_ssh);
+            }
+        }
+
         let send_ok = rt.input_tx.lock().unwrap().send(data).is_ok();
         if !send_ok {
             rt.input_queued_bytes.fetch_sub(len, Ordering::AcqRel);
@@ -1365,9 +1518,14 @@ impl SessionManager {
                 let _ = resize_tx.lock().unwrap().send((c, r));
             }
         }
-        let mut info = rt.info.lock().unwrap();
-        info.cols = c;
-        info.rows = r;
+        {
+            let mut info = rt.info.lock().unwrap();
+            info.cols = c;
+            info.rows = r;
+        }
+        if let Some(ref mut rec) = *rt.recorder.lock().unwrap() {
+            let _ = rec.record_resize(c, r);
+        }
         Ok(())
     }
 
@@ -1395,6 +1553,11 @@ impl SessionManager {
             prompts.retain(|_, (sid, _)| sid != session_id);
         }
 
+        // Finish active recording cleanly before closing session + enforce retention quota
+        let fallback_store = self.store.lock().unwrap().clone();
+        let data_dir = self.data_dir.lock().unwrap().clone();
+        finalize_session_recorder(&rt, fallback_store.as_ref(), data_dir.as_ref(), None);
+
         emit_state_event(
             &self.events_tx,
             &rt,
@@ -1418,9 +1581,13 @@ impl SessionManager {
             SessionTransport::Ssh {
                 cancel,
                 ssh_handle,
+                chain_guard,
                 ..
             } => {
                 *ssh_handle.lock().unwrap() = None;
+                if let Some(cg) = chain_guard.lock().unwrap().take() {
+                    cg.teardown_now();
+                }
                 cancel.notify_waiters();
             }
         }
@@ -1478,6 +1645,27 @@ fn emit_shell_event(
     });
 }
 
+fn finalize_session_recorder(
+    rt: &SessionRuntime,
+    fallback_store: Option<&Arc<Store>>,
+    data_dir: Option<&PathBuf>,
+    exit_code: Option<i32>,
+) {
+    let finished = if let Some(mut rec) = rt.recorder.lock().unwrap().take() {
+        let _ = rec.finish(exit_code);
+        true
+    } else {
+        false
+    };
+    rt.info.lock().unwrap().recording_log_id = None;
+    if finished
+        && let (Some(store), Some(dir)) = (rt.store.as_ref().or(fallback_store), data_dir)
+        && let Ok(cfg) = store.get_settings()
+    {
+        let _ = enforce_recording_retention(store, dir, &cfg.recording);
+    }
+}
+
 fn push_batched_output(
     rt: &SessionRuntime,
     shell_events_tx: &broadcast::Sender<SessionShellEvent>,
@@ -1499,6 +1687,11 @@ fn push_batched_output(
             .bytes_out
             .fetch_add(slice.len() as u64, Ordering::Relaxed);
 
+        let is_ssh = matches!(rt.transport, SessionTransport::Ssh { .. });
+        if let Some(ref mut rec) = *rt.recorder.lock().unwrap() {
+            let _ = rec.record_output(slice, is_ssh);
+        }
+
         for ev in shell_events {
             match &ev {
                 ShellEvent::CwdChanged { cwd } => {
@@ -1510,6 +1703,9 @@ fn push_batched_output(
                 ShellEvent::CommandFinished { block } => {
                     if let Some(ref store) = rt.store {
                         let _ = store.record_command_block(block);
+                    }
+                    if let Some(ref mut rec) = *rt.recorder.lock().unwrap() {
+                        let _ = rec.record_command_marker(block);
                     }
                 }
                 ShellEvent::CommandStarted { .. } => {}

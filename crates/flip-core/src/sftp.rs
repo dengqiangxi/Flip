@@ -15,8 +15,8 @@ use tokio::sync::{Notify, broadcast};
 use crate::error::{FlipError, FlipResult};
 use crate::paths::{set_mode_0600, set_mode_0700};
 use crate::ssh::client::{
-    FlipSshHandler, PromptRequester, SshConnectContext, open_ssh_authenticated_handle,
-    resolve_connect_target,
+    FlipSshHandler, JumpChainGuard, PromptRequester, SshConnectContext,
+    open_ssh_authenticated_handle, resolve_connect_target,
 };
 use crate::ssh::types::{ConnectionLogEntry, SshConnectRequest};
 use crate::store::{Store, new_uuid_v7};
@@ -103,8 +103,9 @@ pub enum SaveRemoteEditResult {
 struct ActiveSftp {
     info: SftpSessionInfo,
     sftp: Arc<SftpSession>,
-    /// Keep dedicated SSH transport alive for the lifetime of this SFTP session.
+    /// Keep dedicated SSH transport & any jump-host chain alive for the lifetime of this SFTP session.
     _dedicated_handle: Option<Arc<client::Handle<FlipSshHandler>>>,
+    _chain_guard: Option<Arc<JumpChainGuard>>,
 }
 
 /// Sanitize a remote filename before joining onto a local directory, blocking `..`, `/`, `\`,
@@ -199,6 +200,7 @@ impl SftpManager {
         let mut used_fallback = false;
         let mut fallback_reason: Option<String> = None;
         let mut dedicated_handle: Option<Arc<client::Handle<FlipSshHandler>>> = None;
+        let mut chain_guard: Option<Arc<JumpChainGuard>> = None;
 
         let sftp_session = if let Some(existing) = reuse_handle {
             match open_sftp_channel_on(&existing).await {
@@ -208,16 +210,19 @@ impl SftpManager {
                     fallback_reason = Some(format!(
                         "Channel reuse failed ({reuse_err}); automatically opened independent SSH connection"
                     ));
-                    let fresh = open_dedicated_ssh(&store, target.clone(), request_prompt).await?;
+                    let (fresh, cg) =
+                        open_dedicated_ssh(&store, target.clone(), request_prompt).await?;
                     let s = open_sftp_channel_on(&fresh).await?;
                     dedicated_handle = Some(fresh);
+                    chain_guard = cg;
                     s
                 }
             }
         } else {
-            let fresh = open_dedicated_ssh(&store, target.clone(), request_prompt).await?;
+            let (fresh, cg) = open_dedicated_ssh(&store, target.clone(), request_prompt).await?;
             let s = open_sftp_channel_on(&fresh).await?;
             dedicated_handle = Some(fresh);
+            chain_guard = cg;
             s
         };
 
@@ -242,6 +247,7 @@ impl SftpManager {
                 info: info.clone(),
                 sftp: Arc::new(sftp_session),
                 _dedicated_handle: dedicated_handle,
+                _chain_guard: chain_guard,
             }),
         );
         Ok(info)
@@ -750,7 +756,7 @@ async fn open_dedicated_ssh(
     store: &Arc<Store>,
     target: crate::ssh::client::ResolvedConnectTarget,
     request_prompt: PromptRequester,
-) -> FlipResult<Arc<client::Handle<FlipSshHandler>>> {
+) -> FlipResult<(Arc<client::Handle<FlipSshHandler>>, Option<Arc<JumpChainGuard>>)> {
     let ctx = Arc::new(SshConnectContext {
         session_id: format!("sftp-{}", new_uuid_v7()),
         store: Arc::clone(store),
@@ -760,7 +766,7 @@ async fn open_dedicated_ssh(
         cancel: Arc::new(Notify::new()),
     });
     let auth = open_ssh_authenticated_handle(ctx, target).await?;
-    Ok(Arc::new(auth.handle))
+    Ok((Arc::new(auth.handle), auth.chain_guard))
 }
 
 #[cfg(test)]

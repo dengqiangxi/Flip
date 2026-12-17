@@ -138,6 +138,47 @@ impl Default for SftpSettings {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingSettings {
+    /// Privacy-first default: recording is OFF until explicitly enabled (§6.10).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Input capture is OFF by default; enabling requires explicit user confirmation.
+    #[serde(default)]
+    pub record_input: bool,
+    /// Encrypted FLIPCAST1 + HKDF sidecar ON by default.
+    #[serde(default = "default_true")]
+    pub encrypt: bool,
+    #[serde(default = "default_retention_days")]
+    pub retention_days: u32,
+    #[serde(default = "default_max_total_mib")]
+    pub max_total_mib: u64,
+    #[serde(default)]
+    pub confirmed_first_enable: bool,
+}
+
+fn default_retention_days() -> u32 {
+    30
+}
+
+fn default_max_total_mib() -> u64 {
+    2048
+}
+
+impl Default for RecordingSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            record_input: false,
+            encrypt: true,
+            retention_days: 30,
+            max_total_mib: 2048,
+            confirmed_first_enable: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -149,6 +190,8 @@ pub struct AppSettings {
     pub ssh: SshGlobalSettings,
     #[serde(default)]
     pub sftp: SftpSettings,
+    #[serde(default)]
+    pub recording: RecordingSettings,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

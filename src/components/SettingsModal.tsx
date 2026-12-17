@@ -10,7 +10,7 @@ import { rotateVaultKek, unlockVaultPassphrase } from '../lib/ipc';
 
 interface SettingsModalProps {
   open: boolean;
-  initialTab: 'terminal' | 'ssh' | 'sftp' | 'appearance' | 'security';
+  initialTab: 'terminal' | 'ssh' | 'sftp' | 'logs' | 'appearance' | 'security';
   settings: AppSettings;
   themes: ThemeDefinition[];
   vault: VaultStatus;
@@ -37,7 +37,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onSaveSettings,
   onVaultUpdated,
 }) => {
-  const [tab, setTab] = useState<'terminal' | 'ssh' | 'sftp' | 'appearance' | 'security'>(
+  const [tab, setTab] = useState<'terminal' | 'ssh' | 'sftp' | 'logs' | 'appearance' | 'security'>(
     initialTab,
   );
   const [draft, setDraft] = useState<AppSettings>(settings);
@@ -137,6 +137,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             onClick={() => setTab('sftp')}
           >
             {t('settings.tab.sftp')}
+          </button>
+          <button
+            className={`settings-tab ${tab === 'logs' ? 'active' : ''}`}
+            onClick={() => setTab('logs')}
+          >
+            {t('settings.tab.logs')}
           </button>
           <button
             className={`settings-tab ${tab === 'appearance' ? 'active' : ''}`}
@@ -461,6 +467,100 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     }
                   />
                   <span>{t('settings.sftpFollowCwd')}</span>
+                </label>
+              </div>
+            </div>
+          )}
+
+          {tab === 'logs' && (
+            <div className="form-grid">
+              <div className="checkbox-group">
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={draft.recording.enabled}
+                    onChange={(e) =>
+                      void commit({
+                        ...draft,
+                        recording: {
+                          ...draft.recording,
+                          enabled: e.target.checked,
+                          confirmedFirstEnable:
+                            draft.recording.confirmedFirstEnable || e.target.checked,
+                        },
+                      })
+                    }
+                  />
+                  <span>{t('settings.recEnabled')}</span>
+                </label>
+
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={draft.recording.encrypt}
+                    onChange={(e) =>
+                      void commit({
+                        ...draft,
+                        recording: { ...draft.recording, encrypt: e.target.checked },
+                      })
+                    }
+                  />
+                  <span>{t('settings.recEncrypt')}</span>
+                </label>
+
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={draft.recording.recordInput}
+                    onChange={(e) =>
+                      void commit({
+                        ...draft,
+                        recording: { ...draft.recording, recordInput: e.target.checked },
+                      })
+                    }
+                  />
+                  <span className={draft.recording.recordInput ? 'text-danger' : ''}>
+                    {t('settings.recInput')}
+                  </span>
+                </label>
+              </div>
+
+              <div className="form-split-2">
+                <label className="form-row">
+                  <span>{t('settings.recRetentionDays')}</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={3650}
+                    value={draft.recording.retentionDays}
+                    onChange={(e) =>
+                      void commit({
+                        ...draft,
+                        recording: {
+                          ...draft.recording,
+                          retentionDays: Number(e.target.value) || 30,
+                        },
+                      })
+                    }
+                  />
+                </label>
+                <label className="form-row">
+                  <span>{t('settings.recMaxMib')}</span>
+                  <input
+                    type="number"
+                    min={64}
+                    max={102400}
+                    value={draft.recording.maxTotalMib}
+                    onChange={(e) =>
+                      void commit({
+                        ...draft,
+                        recording: {
+                          ...draft.recording,
+                          maxTotalMib: Number(e.target.value) || 2048,
+                        },
+                      })
+                    }
+                  />
                 </label>
               </div>
             </div>

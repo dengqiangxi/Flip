@@ -10,7 +10,7 @@ interface SidebarProps {
   t: (key: I18nKey) => string;
   onSelectSection: (section: NavSection) => void;
   onNewLocalTerminal: () => void;
-  onOpenSettings: (tab?: 'terminal' | 'ssh' | 'sftp' | 'appearance' | 'security') => void;
+  onOpenSettings: (tab?: 'terminal' | 'ssh' | 'sftp' | 'logs' | 'appearance' | 'security') => void;
 }
 
 const NAV_ITEMS: Array<{ id: NavSection; icon: string; labelKey: I18nKey; badge?: string }> = [
@@ -21,7 +21,7 @@ const NAV_ITEMS: Array<{ id: NavSection; icon: string; labelKey: I18nKey; badge?
   { id: 'keychain', icon: '⚿', labelKey: 'nav.keychain' },
   { id: 'knownHosts', icon: '✓', labelKey: 'nav.knownHosts' },
   { id: 'snippets', icon: '⌘', labelKey: 'nav.snippets' },
-  { id: 'logs', icon: '≡', labelKey: 'nav.logs', badge: 'M4' },
+  { id: 'logs', icon: '≡', labelKey: 'nav.logs' },
 ];
 
 export const Sidebar: React.FC<SidebarProps> = ({

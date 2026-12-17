@@ -37,11 +37,21 @@ export interface SshGlobalSettings {
   autoReconnect: boolean;
 }
 
+export interface RecordingSettings {
+  enabled: boolean;
+  recordInput: boolean;
+  encrypt: boolean;
+  retentionDays: number;
+  maxTotalMib: number;
+  confirmedFirstEnable: boolean;
+}
+
 export interface AppSettings {
   terminal: TerminalSettings;
   appearance: AppearanceSettings;
   ssh: SshGlobalSettings;
   sftp: SftpSettings;
+  recording: RecordingSettings;
 }
 
 export interface ThemeColors {
@@ -133,6 +143,7 @@ export interface SessionInfo {
   rows: number;
   pid: number | null;
   shellIntegrationStatus: ShellIntegrationStatus;
+  recordingLogId: string | null;
   createdAt: string;
 }
 
@@ -658,6 +669,77 @@ export interface PortForwardState {
   bytesTx: number;
   bytesRx: number;
   error: string | null;
+}
+
+// =========================================================================
+// M4 Encrypted Session Recording & Playback
+// =========================================================================
+
+export interface SessionLogRecord {
+  id: string;
+  connectionId: string;
+  hostLabel: string;
+  fileName: string;
+  size: number;
+  encrypted: boolean;
+  checksum: string | null;
+  commandCount: number;
+  status: string;
+  startedAt: string;
+  endedAt: string | null;
+}
+
+export interface AsciicastTerm {
+  cols: number;
+  rows: number;
+  type: string;
+}
+
+export interface AsciicastHeader {
+  version: number;
+  term: AsciicastTerm;
+  timestamp: number;
+  title?: string | null;
+  nonce_prefix?: string | null;
+}
+
+export interface RecordingEvent {
+  deltaSecs: number;
+  elapsedMs: number;
+  kind: string;
+  data: string;
+}
+
+export interface RecordingIndexEntry {
+  kind: string;
+  elapsedMs: number;
+  frameSeq: number;
+  fileOffset: number;
+  eventIndex: number;
+  cols?: number | null;
+  rows?: number | null;
+  command?: string | null;
+  cwd?: string | null;
+  exitCode?: number | null;
+  durationMs?: number | null;
+}
+
+export interface RecordingIndexResult {
+  meta: SessionLogRecord;
+  header: AsciicastHeader;
+  entries: RecordingIndexEntry[];
+  totalFrames: number;
+  incomplete: boolean;
+}
+
+export interface RecordingPlaybackSlice {
+  logId: string;
+  header: AsciicastHeader;
+  fromFrameSeq: number;
+  nextFrameSeq: number | null;
+  totalFrames: number;
+  incomplete: boolean;
+  events: RecordingEvent[];
 }
 
 // =========================================================================

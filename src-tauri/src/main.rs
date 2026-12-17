@@ -10,6 +10,7 @@ use std::time::Instant;
 use flip_core::cli::{CliOutcome, default_keychain_backend, try_dispatch_early};
 use flip_core::paths::{AdvisoryLock, FlipPaths, set_mode_0600};
 use flip_core::pf::PortForwardManager;
+use flip_core::recording::{enforce_recording_retention, recover_orphaned_recordings};
 use flip_core::session::{SessionManager, SessionState};
 use flip_core::sftp::SftpManager;
 use flip_core::store::Store;
@@ -80,6 +81,15 @@ fn main() {
     let sessions = Arc::new(SessionManager::new());
     if let Err(e) = sessions.configure_shell_integration(Arc::clone(&store), &paths.data_dir) {
         tracing::warn!("failed to initialize local shell integration scripts: {e}");
+    }
+    // Recover any crash-orphaned 'recording' rows and enforce retention policy on startup (§6.10)
+    if let Ok(rec_count) = recover_orphaned_recordings(&store, &paths.data_dir)
+        && rec_count > 0
+    {
+        tracing::info!(recovered = rec_count, "marked orphaned recordings as incomplete");
+    }
+    if let Ok(cfg) = store.get_settings() {
+        let _ = enforce_recording_retention(&store, &paths.data_dir, &cfg.recording);
     }
     let sftp = Arc::new(SftpManager::new());
     let pf = Arc::new(PortForwardManager::new());
@@ -194,6 +204,8 @@ fn main() {
             commands::list_known_hosts,
             commands::delete_known_host,
             commands::list_host_chains,
+            commands::save_host_chain,
+            commands::delete_host_chain,
             commands::list_snippets,
             commands::save_snippet,
             commands::delete_snippet,
@@ -235,6 +247,13 @@ fn main() {
             commands::list_pf_states,
             commands::start_pf_rule,
             commands::stop_pf_rule,
+            commands::start_session_recording,
+            commands::stop_session_recording,
+            commands::list_session_logs_cmd,
+            commands::read_session_log_index_cmd,
+            commands::read_session_log_events_cmd,
+            commands::export_session_log_asciicast_cmd,
+            commands::delete_session_log_cmd,
             commands::open_external_url,
             commands::clipboard_read_text,
             commands::clipboard_write_text,

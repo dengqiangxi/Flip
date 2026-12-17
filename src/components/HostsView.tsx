@@ -3,6 +3,7 @@ import type {
   FlipErrorPayload,
   GroupInput,
   GroupRecord,
+  HostChainRecord,
   HostInput,
   HostRecord,
   IdentityRecord,
@@ -20,10 +21,12 @@ import {
   applySshConfigImport,
   deleteGroup,
   deleteHost,
+  deleteHostChain,
   previewSshConfigImport,
   resolveHostConfig,
   saveGroup,
   saveHost,
+  saveHostChain,
 } from '../lib/ipc';
 
 interface HostsViewProps {
@@ -32,6 +35,7 @@ interface HostsViewProps {
   identities: IdentityRecord[];
   sshKeys: SshKeyRecord[];
   snippets: SnippetRecord[];
+  hostChains: HostChainRecord[];
   lastQuickConnect: string | null;
   t: (key: I18nKey) => string;
   onRefresh: () => Promise<void>;
@@ -47,6 +51,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
   identities,
   sshKeys,
   snippets,
+  hostChains,
   lastQuickConnect,
   t,
   onRefresh,
@@ -83,7 +88,15 @@ export const HostsView: React.FC<HostsViewProps> = ({
   const [hProxyUser, setHProxyUser] = useState('');
   const [hProxyPass, setHProxyPass] = useState('');
   const [hStartupSnippetId, setHStartupSnippetId] = useState('');
+  const [hChainId, setHChainId] = useState('');
   const [hTags, setHTags] = useState('');
+
+  // Jump Chains Manager modal state
+  const [chainsOpen, setChainsOpen] = useState(false);
+  const [cEditId, setCEditId] = useState<string | null>(null);
+  const [cLabel, setCLabel] = useState('');
+  const [cHops, setCHops] = useState<string[]>([]);
+  const [cNextHop, setCNextHop] = useState('');
 
   // Group modal state
   const [groupModalOpen, setGroupModalOpen] = useState(false);
@@ -149,6 +162,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
     setHProxyUser('');
     setHProxyPass('');
     setHStartupSnippetId('');
+    setHChainId('');
     setHTags('');
     setHostModalOpen(true);
   };
@@ -174,6 +188,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
     setHProxyUser(host.sshConfig.proxy?.username ?? '');
     setHProxyPass('');
     setHStartupSnippetId(host.sshConfig.startupSnippetId ?? '');
+    setHChainId(host.sshConfig.hostChainId ?? '');
     setHTags(host.tags.join(', '));
     setHostModalOpen(true);
     if (!duplicate) {
@@ -206,6 +221,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
         autoReconnect: hAutoReconnect,
         keepaliveIntervalSecs: Number(hKeepalive) || 0,
         startupSnippetId: hStartupSnippetId || null,
+        hostChainId: hChainId || null,
         proxy: hProxyType
           ? {
               proxyType: hProxyType,
@@ -357,6 +373,9 @@ export const HostsView: React.FC<HostsViewProps> = ({
             }}
           >
             {t('hosts.importConfig')}
+          </button>
+          <button className="btn-secondary" onClick={() => setChainsOpen(true)}>
+            ⇄ {t('hosts.manageChains')} ({hostChains.length})
           </button>
           <button className="btn-secondary" onClick={() => setGroupModalOpen(true)}>
             + {t('hosts.newGroup')}
@@ -732,20 +751,36 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   </div>
                 )}
 
-                <label className="form-row">
-                  <span>{t('hosts.startupSnippet')}</span>
-                  <select
-                    value={hStartupSnippetId}
-                    onChange={(e) => setHStartupSnippetId(e.target.value)}
-                  >
-                    <option value="">{t('hosts.noneOption')}</option>
-                    {snippets.map((sn) => (
-                      <option key={sn.id} value={sn.id}>
-                        {sn.label}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                <div className="form-split-2">
+                  <label className="form-row">
+                    <span>{t('hosts.startupSnippet')}</span>
+                    <select
+                      value={hStartupSnippetId}
+                      onChange={(e) => setHStartupSnippetId(e.target.value)}
+                    >
+                      <option value="">{t('hosts.noneOption')}</option>
+                      {snippets.map((sn) => (
+                        <option key={sn.id} value={sn.id}>
+                          {sn.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="form-row">
+                    <span>{t('hosts.jumpChain')}</span>
+                    <select
+                      value={hChainId}
+                      onChange={(e) => setHChainId(e.target.value)}
+                    >
+                      <option value="">{t('hosts.noneOption')}</option>
+                      {hostChains.map((ch) => (
+                        <option key={ch.id} value={ch.id}>
+                          {ch.label} ({ch.hopHostIds.length} hops)
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
 
                 <div className="checkbox-group">
                   <label className="checkbox-row">
@@ -880,6 +915,194 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Jump Chains Manager Modal (§6.8) */}
+      {chainsOpen && (
+        <div className="modal-backdrop" onMouseDown={() => setChainsOpen(false)}>
+          <div className="modal-card modal-lg" onMouseDown={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h3>{t('chains.title')}</h3>
+              <button className="icon-btn" onClick={() => setChainsOpen(false)}>
+                ✕
+              </button>
+            </div>
+            <div className="modal-body form-grid">
+              {hostChains.length === 0 ? (
+                <div className="muted-text">{t('chains.empty')}</div>
+              ) : (
+                <div className="entity-list">
+                  {hostChains.map((ch) => {
+                    const hopNames = ch.hopHostIds.map(
+                      (id) => hosts.find((h) => h.id === id)?.label ?? id.slice(0, 8),
+                    );
+                    return (
+                      <div key={ch.id} className="history-row">
+                        <div className="history-row-main">
+                          <strong>{ch.label}</strong>
+                          <div className="muted-text mono">{hopNames.join(' → ')} → [Target]</div>
+                        </div>
+                        <div className="sftp-row-actions">
+                          <button
+                            className="btn-ghost btn-xs"
+                            onClick={() => {
+                              setCEditId(ch.id);
+                              setCLabel(ch.label);
+                              setCHops([...ch.hopHostIds]);
+                            }}
+                          >
+                            {t('hosts.edit')}
+                          </button>
+                          <button
+                            className="btn-danger-ghost btn-xs"
+                            onClick={() =>
+                              void deleteHostChain(ch.id)
+                                .then(onRefresh)
+                                .catch((err) =>
+                                  setErrorMsg((err as FlipErrorPayload)?.detail || String(err)),
+                                )
+                            }
+                          >
+                            {t('hosts.delete')}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              <form
+                className="form-grid"
+                style={{ borderTop: '1px solid var(--ui-border)', paddingTop: 12 }}
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  setErrorMsg(null);
+                  try {
+                    await saveHostChain(cEditId, cLabel, cHops);
+                    setCEditId(null);
+                    setCLabel('');
+                    setCHops([]);
+                    await onRefresh();
+                  } catch (err) {
+                    setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+                  }
+                }}
+              >
+                <label className="form-row">
+                  <span>{t('chains.name')}</span>
+                  <input
+                    required
+                    value={cLabel}
+                    placeholder="Prod Bastion Chain"
+                    onChange={(e) => setCLabel(e.target.value)}
+                  />
+                </label>
+
+                <div className="sftp-path-bar">
+                  <select
+                    className="inline-select"
+                    style={{ flex: 1 }}
+                    value={cNextHop}
+                    onChange={(e) => setCNextHop(e.target.value)}
+                  >
+                    <option value="">{t('chains.addHop')}</option>
+                    {hosts
+                      .filter((h) => !cHops.includes(h.id))
+                      .map((h) => (
+                        <option key={h.id} value={h.id}>
+                          {h.label} ({h.address}:{h.port})
+                        </option>
+                      ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="btn-secondary btn-xs"
+                    disabled={!cNextHop || cHops.length >= 8}
+                    onClick={() => {
+                      if (cNextHop && !cHops.includes(cNextHop) && cHops.length < 8) {
+                        setCHops([...cHops, cNextHop]);
+                        setCNextHop('');
+                      }
+                    }}
+                  >
+                    + Hop
+                  </button>
+                </div>
+
+                {cHops.length > 0 && (
+                  <div className="tag-filter-row">
+                    {cHops.map((hid, idx) => (
+                      <span key={hid} className="sftp-session-pill">
+                        <span>
+                          {idx + 1}. {hosts.find((h) => h.id === hid)?.label ?? hid.slice(0, 8)}
+                        </span>
+                        {idx > 0 && (
+                          <button
+                            type="button"
+                            className="btn-ghost btn-xs"
+                            title="Move left"
+                            onClick={() => {
+                              const next = [...cHops];
+                              [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+                              setCHops(next);
+                            }}
+                          >
+                            ←
+                          </button>
+                        )}
+                        {idx < cHops.length - 1 && (
+                          <button
+                            type="button"
+                            className="btn-ghost btn-xs"
+                            title="Move right"
+                            onClick={() => {
+                              const next = [...cHops];
+                              [next[idx], next[idx + 1]] = [next[idx + 1], next[idx]];
+                              setCHops(next);
+                            }}
+                          >
+                            →
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn-ghost btn-xs"
+                          onClick={() => setCHops(cHops.filter((x) => x !== hid))}
+                        >
+                          ✕
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                <div className="modal-footer" style={{ padding: 0 }}>
+                  {cEditId && (
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      onClick={() => {
+                        setCEditId(null);
+                        setCLabel('');
+                        setCHops([]);
+                      }}
+                    >
+                      {t('auth.cancel')}
+                    </button>
+                  )}
+                  <button
+                    type="submit"
+                    className="btn-primary"
+                    disabled={!cLabel.trim() || cHops.length === 0}
+                  >
+                    {t('settings.save')}
+                  </button>
+                </div>
+              </form>
+            </div>
           </div>
         </div>
       )}

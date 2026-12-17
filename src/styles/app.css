@@ -1796,3 +1796,114 @@ button:disabled {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* ---- M4 Session Logs Playback & Recording Toggle ---- */
+
+.pane-log-toggle.rec-active {
+  border-color: var(--ui-danger);
+  color: var(--ui-danger);
+  background: rgba(248, 81, 73, 0.16);
+  font-weight: 600;
+}
+
+.logs-layout {
+  flex: 1;
+  display: grid;
+  grid-template-columns: 300px 1fr;
+  gap: 12px;
+  min-height: 0;
+}
+
+.logs-list-pane {
+  border: 1px solid var(--ui-border);
+  border-radius: 8px;
+  background: var(--ui-surface);
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.logs-item {
+  padding: 9px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--ui-border);
+  background: var(--ui-bg);
+  cursor: pointer;
+}
+
+.logs-item.active {
+  border-color: var(--ui-accent);
+  background: rgba(88, 166, 255, 0.1);
+}
+
+.logs-player-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+}
+
+.logs-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--ui-border);
+  border-radius: 8px;
+  background: var(--ui-surface);
+}
+
+.logs-stage-split {
+  flex: 1;
+  display: grid;
+  grid-template-columns: 1fr 240px;
+  gap: 10px;
+  min-height: 0;
+}
+
+.logs-xterm-host {
+  border: 1px solid var(--ui-border);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--term-bg, #0d1017);
+  padding: 6px;
+}
+
+.logs-markers-pane {
+  border: 1px solid var(--ui-border);
+  border-radius: 8px;
+  background: var(--ui-surface);
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 0;
+}
+
+.logs-markers-list {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.marker-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--ui-border);
+  background: var(--ui-bg);
+  color: var(--ui-text);
+  font-size: 11px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.marker-btn:hover {
+  border-color: var(--ui-accent);
+}

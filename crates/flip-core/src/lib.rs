@@ -5,6 +5,7 @@ pub mod keychain;
 pub mod paths;
 pub mod pf;
 pub mod pty;
+pub mod recording;
 pub mod session;
 pub mod sftp;
 pub mod shell_integration;

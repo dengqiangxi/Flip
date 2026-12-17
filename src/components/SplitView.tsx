@@ -30,6 +30,7 @@ interface SplitViewProps {
   onReconnectSsh: (sessionId: string) => void;
   onClosePane: (paneId: string) => void;
   onOpenSftp?: (hostId: string, sessionId: string, cwd?: string | null) => void;
+  onToggleRecording?: (sessionId: string) => void;
   onRegisterHandle?: (sessionId: string, handle: TerminalPaneHandle | null) => void;
   onFirstOutput?: (sessionId: string) => void;
 }
@@ -53,6 +54,7 @@ export const SplitView: React.FC<SplitViewProps> = ({
   onReconnectSsh,
   onClosePane,
   onOpenSftp,
+  onToggleRecording,
   onRegisterHandle,
   onFirstOutput,
 }) => {
@@ -79,6 +81,7 @@ export const SplitView: React.FC<SplitViewProps> = ({
         onReconnectSsh={onReconnectSsh}
         onClosePane={onClosePane}
         onOpenSftp={onOpenSftp}
+        onToggleRecording={onToggleRecording}
         onRegisterHandle={onRegisterHandle}
         onFirstOutput={onFirstOutput}
       />
@@ -136,6 +139,7 @@ export const SplitView: React.FC<SplitViewProps> = ({
           onReconnectSsh={onReconnectSsh}
           onClosePane={onClosePane}
           onOpenSftp={onOpenSftp}
+          onToggleRecording={onToggleRecording}
           onRegisterHandle={onRegisterHandle}
           onFirstOutput={onFirstOutput}
         />
@@ -165,6 +169,7 @@ export const SplitView: React.FC<SplitViewProps> = ({
           onReconnectSsh={onReconnectSsh}
           onClosePane={onClosePane}
           onOpenSftp={onOpenSftp}
+          onToggleRecording={onToggleRecording}
           onRegisterHandle={onRegisterHandle}
           onFirstOutput={onFirstOutput}
         />

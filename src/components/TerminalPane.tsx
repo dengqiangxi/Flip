@@ -56,6 +56,7 @@ interface TerminalPaneProps {
   onReconnectSsh: (sessionId: string) => void;
   onClosePane: (paneId: string) => void;
   onOpenSftp?: (hostId: string, sessionId: string, cwd?: string | null) => void;
+  onToggleRecording?: (sessionId: string) => void;
   onRegisterHandle?: (sessionId: string, handle: TerminalPaneHandle | null) => void;
   onFirstOutput?: (sessionId: string) => void;
 }
@@ -82,6 +83,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   onReconnectSsh,
   onClosePane,
   onOpenSftp,
+  onToggleRecording,
   onRegisterHandle,
   onFirstOutput,
 }) => {
@@ -697,6 +699,17 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         >
           {t('pane.timeline')} ({effectiveBlocks.length})
         </button>
+        {onToggleRecording && !isEnded && (
+          <button
+            className={`pane-log-toggle ${sessionInfo?.recordingLogId ? 'rec-active' : ''}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleRecording(sessionId);
+            }}
+          >
+            {sessionInfo?.recordingLogId ? `● ${t('pane.recordStop')}` : `○ ${t('pane.recordStart')}`}
+          </button>
+        )}
         {isSsh && sessionInfo?.hostId && onOpenSftp && (
           <button
             className="pane-log-toggle"
