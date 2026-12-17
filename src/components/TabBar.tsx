@@ -1,15 +1,18 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Columns2,
+  LayoutGrid,
   Maximize2,
   Minimize2,
   PanelLeft,
   Plus,
+  Radio,
   Rows2,
   Search,
+  Trash2,
   X,
 } from 'lucide-react';
-import type { SessionInfo, TabState } from '../types';
+import type { SessionInfo, TabState, WorkspacePresetRecord } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import { collectPanes } from '../state/workspace';
 
@@ -20,6 +23,8 @@ interface TabBarProps {
   sidebarCollapsed: boolean;
   isActiveTabSplit: boolean;
   isActivePaneZoomed: boolean;
+  broadcastMode?: 'off' | 'all' | 'selected';
+  presets?: WorkspacePresetRecord[];
   t: (key: I18nKey) => string;
   onSelectTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
@@ -31,6 +36,10 @@ interface TabBarProps {
   onSplitDown: (tabId?: string) => void;
   onToggleSidebar: () => void;
   onToggleZoom: () => void;
+  onCycleBroadcast?: () => void;
+  onSavePreset?: () => void;
+  onLaunchPreset?: (preset: WorkspacePresetRecord) => void;
+  onDeletePreset?: (id: string) => void;
   onOpenSftpForTab?: (tabId: string) => void;
   onOpenPalette: () => void;
 }
@@ -42,6 +51,8 @@ export const TabBar: React.FC<TabBarProps> = ({
   sidebarCollapsed,
   isActiveTabSplit,
   isActivePaneZoomed,
+  broadcastMode = 'off',
+  presets = [],
   t,
   onSelectTab,
   onCloseTab,
@@ -53,6 +64,10 @@ export const TabBar: React.FC<TabBarProps> = ({
   onSplitDown,
   onToggleSidebar,
   onToggleZoom,
+  onCycleBroadcast,
+  onSavePreset,
+  onLaunchPreset,
+  onDeletePreset,
   onOpenSftpForTab,
   onOpenPalette,
 }) => {
@@ -61,14 +76,18 @@ export const TabBar: React.FC<TabBarProps> = ({
   const [editingTabId, setEditingTabId] = useState<string | null>(null);
   const [editValue, setEditValue] = useState('');
   const [ctxMenu, setCtxMenu] = useState<{ tabId: string; x: number; y: number } | null>(null);
+  const [presetsPos, setPresetsPos] = useState<{ x: number; y: number } | null>(null);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const renameCancelledRef = useRef(false);
 
   useEffect(() => {
-    if (!ctxMenu) return;
-    const close = () => setCtxMenu(null);
+    if (!ctxMenu && !presetsPos) return;
+    const close = () => {
+      setCtxMenu(null);
+      setPresetsPos(null);
+    };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setCtxMenu(null);
+      if (e.key === 'Escape') close();
     };
     window.addEventListener('click', close);
     window.addEventListener('blur', close);
@@ -78,7 +97,7 @@ export const TabBar: React.FC<TabBarProps> = ({
       window.removeEventListener('blur', close);
       window.removeEventListener('keydown', onKey);
     };
-  }, [ctxMenu]);
+  }, [ctxMenu, presetsPos]);
 
   useEffect(() => {
     if (editingTabId) {
@@ -275,6 +294,16 @@ export const TabBar: React.FC<TabBarProps> = ({
           >
             <Rows2 size={14} strokeWidth={1.65} />
           </button>
+        {(isActiveTabSplit || broadcastMode !== 'off') && onCycleBroadcast && (
+          <button
+            type="button"
+            className={`icon-btn ${broadcastMode !== 'off' ? 'is-broadcast-active' : ''}`}
+            title={`${t('broadcast.title')} (${broadcastMode === 'all' ? t('broadcast.all') : broadcastMode === 'selected' ? t('broadcast.selected') : t('broadcast.off')})`}
+            onClick={onCycleBroadcast}
+          >
+            <Radio size={14} strokeWidth={1.7} />
+          </button>
+        )}
         {(isActiveTabSplit || isActivePaneZoomed) && (
           <button
             type="button"
@@ -289,11 +318,83 @@ export const TabBar: React.FC<TabBarProps> = ({
             )}
           </button>
         )}
+        {onSavePreset && (
+          <button
+            type="button"
+            className={`icon-btn ${presetsPos ? 'is-active' : ''}`}
+            title={t('presets.title')}
+            onClick={(e) => {
+              e.stopPropagation();
+              setCtxMenu(null);
+              if (presetsPos) {
+                setPresetsPos(null);
+              } else {
+                const rect = e.currentTarget.getBoundingClientRect();
+                setPresetsPos({
+                  x: Math.max(8, Math.min(rect.right - 236, window.innerWidth - 244)),
+                  y: Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - 240)),
+                });
+              }
+            }}
+          >
+            <LayoutGrid size={14} strokeWidth={1.65} />
+          </button>
+        )}
         <button type="button" className="palette-trigger" onClick={onOpenPalette}>
           <Search size={12} strokeWidth={1.8} />
           <kbd>⌘K</kbd>
         </button>
       </div>
+
+      {presetsPos && onSavePreset && (
+        <div
+          className="ui-ctx-menu"
+          style={{ left: presetsPos.x, top: presetsPos.y, minWidth: 236 }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            className="ui-ctx-item"
+            onClick={() => {
+              setPresetsPos(null);
+              onSavePreset();
+            }}
+          >
+            <span>+ {t('presets.saveCurrent')}</span>
+          </button>
+          <div className="ui-ctx-sep" />
+          {presets.length === 0 ? (
+            <div className="muted-text" style={{ padding: '6px 9px', fontSize: 11.5 }}>
+              {t('presets.empty')}
+            </div>
+          ) : (
+            presets.map((p) => (
+              <div key={p.id} className="ui-ctx-item" style={{ padding: '4px 6px' }}>
+                <button
+                  type="button"
+                  className="btn-ghost btn-xs"
+                  style={{ flex: 1, textAlign: 'left', color: 'var(--ui-text)' }}
+                  onClick={() => {
+                    setPresetsPos(null);
+                    onLaunchPreset?.(p);
+                  }}
+                >
+                  {p.name}
+                </button>
+                {onDeletePreset && (
+                  <button
+                    type="button"
+                    className="btn-ghost btn-xs text-danger"
+                    onClick={() => onDeletePreset(p.id)}
+                  >
+                    <Trash2 size={11} />
+                  </button>
+                )}
+              </div>
+            ))
+          )}
+        </div>
+      )}
 
       {ctxMenu && ctxTab && (
         <div

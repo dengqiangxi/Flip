@@ -1,11 +1,15 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Activity,
   Cpu,
+  Download,
   FolderOpen,
   Layers,
   Maximize2,
   Minimize2,
+  Radio,
   ScrollText,
+  Upload,
   X,
 } from 'lucide-react';
 import { Terminal, type ILink } from '@xterm/xterm';
@@ -20,6 +24,7 @@ import type {
   ConnectionLogEntry,
   EnvTag,
   PasteConfirmation,
+  RemoteHostStats,
   SessionInfo,
   ThemeDefinition,
 } from '../types';
@@ -28,20 +33,30 @@ import {
   ackTerminalOutput,
   clipboardReadText,
   clipboardWriteText,
+  exportTextFile,
   getCommandBlocks,
+  getSessionHostStats,
   openExternalUrl,
   resizeSession,
   sendTerminalInput,
   sessionAttach,
   sessionDetach,
 } from '../lib/ipc';
+import {
+  applyAnsiHighlight,
+  compileHighlightRules,
+  normalizeStaleZshPromptSp,
+} from '../lib/highlighter';
 import { buildXtermTheme } from '../lib/theme';
+import { InlineSftpDrawer } from './InlineSftpDrawer';
 
 export interface TerminalPaneHandle {
   focus: () => void;
   pasteText: (text: string) => void;
+  getDimensions: () => { cols: number; rows: number };
   getRendererMode: () => 'webgl' | 'dom';
   getLineText: (lineIndex: number) => string;
+  getLastBlockOutput: () => string;
   getTotalReceivedBytes: () => number;
   getRecentText: () => string;
   subscribeRawChunk: (cb: (text: string) => void) => () => void;
@@ -57,6 +72,9 @@ interface TerminalPaneProps {
   isPaneFocused: boolean;
   isSplitPane?: boolean;
   isZoomed?: boolean;
+  broadcastMode?: 'off' | 'all' | 'selected';
+  isBroadcastTarget?: boolean;
+  isDragOver?: boolean;
   envTag?: EnvTag | null;
   mcpClientName?: string | null;
   searchOpen: boolean;
@@ -65,6 +83,8 @@ interface TerminalPaneProps {
   t: (key: I18nKey) => string;
   onFocusPane: (paneId: string) => void;
   onToggleZoom?: () => void;
+  onToggleBroadcastPane?: () => void;
+  onBroadcastInput?: (data: string | Uint8Array) => void;
   onCloseSearch: () => void;
   onRequestPasteConfirm: (req: PasteConfirmation) => void;
   onReopenPane: (paneId: string) => void;
@@ -90,6 +110,9 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   isPaneFocused,
   isSplitPane = false,
   isZoomed = false,
+  broadcastMode = 'off',
+  isBroadcastTarget = false,
+  isDragOver = false,
   envTag = null,
   mcpClientName = null,
   searchOpen,
@@ -98,6 +121,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   t,
   onFocusPane,
   onToggleZoom,
+  onToggleBroadcastPane,
+  onBroadcastInput,
   onCloseSearch,
   onRequestPasteConfirm,
   onReopenPane,
@@ -122,6 +147,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   onRequestPasteRef.current = onRequestPasteConfirm;
   const onFirstOutputRef = useRef(onFirstOutput);
   onFirstOutputRef.current = onFirstOutput;
+  const onNotifyRef = useRef(onNotify);
+  onNotifyRef.current = onNotify;
 
   const [activeRenderer, setActiveRenderer] = useState<'webgl' | 'dom'>(
     settings.terminal.renderer,
@@ -130,11 +157,26 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   const [truncatedBanner, setTruncatedBanner] = useState(false);
   const [logsOpen, setLogsOpen] = useState(false);
   const [timelineOpen, setTimelineOpen] = useState(false);
+  const [inlineSftpOpen, setInlineSftpOpen] = useState(false);
+  const [statsEnabled, setStatsEnabled] = useState(false);
+  const [hostStats, setHostStats] = useState<RemoteHostStats | null>(null);
   const [hydratedBlocks, setHydratedBlocks] = useState<CommandBlock[] | null>(null);
   const [termDims, setTermDims] = useState<{ cols: number; rows: number }>(() => ({
     cols: sessionInfo?.cols ?? 0,
     rows: sessionInfo?.rows ?? 0,
   }));
+
+  const isBroadcastTargetRef = useRef(isBroadcastTarget);
+  isBroadcastTargetRef.current = isBroadcastTarget;
+  const onBroadcastInputRef = useRef(onBroadcastInput);
+  onBroadcastInputRef.current = onBroadcastInput;
+
+  const highlightRulesRef = useRef(
+    compileHighlightRules(settings.highlight, sessionInfo?.hostId),
+  );
+  highlightRulesRef.current = compileHighlightRules(settings.highlight, sessionInfo?.hostId);
+
+  const blockLinesRef = useRef<Map<string, { start: number; end?: number }>>(new Map());
 
   useEffect(() => {
     if (!timelineOpen) return;
@@ -342,7 +384,11 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     });
 
     const dataDisposable = term.onData((data) => {
-      void sendTerminalInput(sessionId, data);
+      if (isBroadcastTargetRef.current && onBroadcastInputRef.current) {
+        onBroadcastInputRef.current(data);
+      } else {
+        void sendTerminalInput(sessionId, data);
+      }
     });
 
     const binaryDisposable = term.onBinary((data) => {
@@ -350,7 +396,11 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       for (let i = 0; i < data.length; i += 1) {
         bytes[i] = data.charCodeAt(i) & 0xff;
       }
-      void sendTerminalInput(sessionId, bytes);
+      if (isBroadcastTargetRef.current && onBroadcastInputRef.current) {
+        onBroadcastInputRef.current(bytes);
+      } else {
+        void sendTerminalInput(sessionId, bytes);
+      }
     });
 
     const syncFit = () => {
@@ -374,6 +424,9 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     });
     resizeObserver.observe(host);
 
+    // Fit synchronously BEFORE attaching the session stream so xterm never renders
+    // initial shell/PROMPT_SP bytes at its default 80x24 size before the first layout pass.
+    syncFit();
     requestAnimationFrame(syncFit);
 
     void sessionAttach(sessionId, (chunk: Uint8Array) => {
@@ -395,7 +448,23 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         onFirstOutputRef.current?.(sessionId);
       }
 
-      term.write(chunk, () => {
+      const activeRules = highlightRulesRef.current;
+      let normalizedText: string | null = null;
+      if (decoded && len <= 65536 && decoded.includes('\x1b[7m')) {
+        const fixed = normalizeStaleZshPromptSp(decoded, term.cols);
+        if (fixed !== decoded) normalizedText = fixed;
+      }
+
+      let writePayload: Uint8Array | string;
+      if (activeRules.length > 0 && decoded && len <= 65536) {
+        writePayload = applyAnsiHighlight(normalizedText ?? decoded, activeRules);
+      } else if (normalizedText !== null) {
+        writePayload = normalizedText;
+      } else {
+        writePayload = chunk;
+      }
+
+      term.write(writePayload, () => {
         if (disposed) return;
         unackedBytes += len;
         if (unackedBytes >= ACK_BATCH_BYTES) {
@@ -425,9 +494,24 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     onRegisterHandle?.(sessionId, {
       focus: () => term.focus(),
       pasteText: (text: string) => term.paste(text),
+      getDimensions: () => ({ cols: term.cols, rows: term.rows }),
       getRendererMode: () => rendererModeRef.current,
       getLineText: (idx: number) =>
         term.buffer.active.getLine(idx)?.translateToString(true) ?? '',
+      getLastBlockOutput: () => {
+        const buf = term.buffer.active;
+        const entries = Array.from(blockLinesRef.current.values());
+        const last = entries[entries.length - 1];
+        const totalLines = buf.baseY + buf.cursorY + 1;
+        const start = last ? Math.max(0, last.start) : Math.max(0, totalLines - 60);
+        const end = last?.end !== undefined ? Math.min(buf.length - 1, last.end) : Math.min(buf.length - 1, totalLines);
+        const out: string[] = [];
+        for (let i = start; i <= end; i += 1) {
+          const line = buf.getLine(i)?.translateToString(true);
+          if (line !== undefined) out.push(line);
+        }
+        return out.join('\n').trim();
+      },
       getTotalReceivedBytes: () => receivedBytesRef.current,
       getRecentText: () => recentTextRef.current,
       subscribeRawChunk: (cb: (text: string) => void) => {
@@ -569,6 +653,81 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   const isStarting = sessionState === 'starting';
   const isEnded = sessionState === 'exited' || sessionState === 'failed';
 
+  // Track xterm buffer line bounds for each Command Block so user can copy/export exact block output
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term || commandBlocks.length === 0) return;
+    const curAbsLine = term.buffer.active.baseY + term.buffer.active.cursorY;
+    for (const blk of commandBlocks) {
+      const existing = blockLinesRef.current.get(blk.id);
+      if (!existing) {
+        blockLinesRef.current.set(blk.id, { start: Math.max(0, curAbsLine - 1) });
+      } else if (blk.exitCode !== null && existing.end === undefined) {
+        existing.end = curAbsLine;
+      }
+    }
+  }, [commandBlocks]);
+
+  // Auto-close inline SFTP & stop telemetry when session ends
+  useEffect(() => {
+    if (isEnded) {
+      setInlineSftpOpen(false);
+      setStatsEnabled(false);
+      setHostStats(null);
+    }
+  }, [isEnded]);
+
+  // Opt-in on-demand remote SSH host resource telemetry (5s interval ONLY when enabled & visible)
+  useEffect(() => {
+    if (!statsEnabled || !isSsh || sessionState !== 'running' || !isTabActive) return;
+    let cancelled = false;
+    let consecutiveFailures = 0;
+    let hasSucceededOnce = false;
+    const poll = async () => {
+      try {
+        const res = await getSessionHostStats(sessionId);
+        if (!cancelled) {
+          consecutiveFailures = 0;
+          hasSucceededOnce = true;
+          setHostStats(res);
+        }
+      } catch (err) {
+        if (cancelled) return;
+        consecutiveFailures += 1;
+        // Stop polling immediately if the very first exec fails (e.g. restricted / non-POSIX shell),
+        // or after 2 consecutive transient failures.
+        if (!hasSucceededOnce || consecutiveFailures >= 2) {
+          setStatsEnabled(false);
+          setHostStats(null);
+          const detail = (err as { detail?: string })?.detail || String(err);
+          onNotifyRef.current?.(`Host stats unavailable: ${detail}`, 'warn');
+        }
+      }
+    };
+    void poll();
+    const timer = window.setInterval(() => void poll(), 5000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [statsEnabled, isSsh, sessionState, isTabActive, sessionId]);
+
+  const extractBlockOutput = (blockId: string): string => {
+    const term = termRef.current;
+    if (!term) return '';
+    const buf = term.buffer.active;
+    const range = blockLinesRef.current.get(blockId);
+    const total = buf.baseY + buf.cursorY;
+    const start = range ? Math.max(0, range.start) : Math.max(0, total - 40);
+    const end = range?.end !== undefined ? Math.min(buf.length - 1, range.end) : Math.min(buf.length - 1, total);
+    const lines: string[] = [];
+    for (let i = start; i <= end; i += 1) {
+      const ln = buf.getLine(i)?.translateToString(true);
+      if (ln !== undefined) lines.push(ln);
+    }
+    return lines.join('\n').trim();
+  };
+
   const copyLogsAndError = () => {
     const lines = connectionLogs.map(
       (l) => `[${l.stage}] (${l.level}) ${l.message}`,
@@ -594,22 +753,41 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
   return (
     <div
-      className={`terminal-pane ${isPaneFocused ? 'is-focused' : isSplitPane ? 'is-unfocused-split' : ''}`}
+      className={`terminal-pane ${isPaneFocused ? 'is-focused' : isSplitPane ? 'is-unfocused-split' : ''} ${isBroadcastTarget ? 'is-broadcast-target' : ''}`}
       onMouseDown={() => onFocusPane(paneId)}
       onContextMenu={handleContextMenu}
     >
-      {(isSplitPane || isZoomed) && (
-        <div className={`pane-micro-hdr ${isPaneFocused ? 'is-focused' : ''}`}>
+      {(isSplitPane || isZoomed || broadcastMode !== 'off') && (
+        <div className={`pane-micro-hdr ${isPaneFocused ? 'is-focused' : ''} ${isBroadcastTarget ? 'is-broadcast' : ''}`}>
           <div className="pane-micro-left">
             <span className={envTag ? `env-dot env-dot-${envTag}` : `status-dot status-${sessionState}`} />
-            <span>{sessionInfo?.title ?? 'terminal'}</span>
+            <span className="pane-micro-title">{sessionInfo?.title ?? 'terminal'}</span>
+            {isBroadcastTarget && (
+              <span className="broadcast-pill">
+                <Radio size={10} />
+                {t('broadcast.active')}
+              </span>
+            )}
             {sessionInfo?.cwd && <span className="pane-micro-cwd">{sessionInfo.cwd}</span>}
           </div>
           <div className="pane-micro-right">
+            {broadcastMode === 'selected' && onToggleBroadcastPane && (
+              <button
+                type="button"
+                className={`micro-action-btn ${isBroadcastTarget ? 'is-broadcast-on' : ''}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleBroadcastPane();
+                }}
+              >
+                <Radio size={11} />
+                <span>{isBroadcastTarget ? 'ON' : 'OFF'}</span>
+              </button>
+            )}
             {onToggleZoom && (
               <button
                 type="button"
-                className="micro-action-btn"
+                className="micro-action-btn micro-zoom-btn"
                 title={isZoomed ? t('tab.unzoomPane') : t('tab.zoomPane')}
                 onClick={(e) => {
                   e.stopPropagation();
@@ -617,7 +795,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                 }}
               >
                 {isZoomed ? <Minimize2 size={11} /> : <Maximize2 size={11} />}
-                <span>{isZoomed ? t('pane.unzoom') : '⌘⇧↵'}</span>
+                <span className="micro-kbd-hint">{isZoomed ? t('pane.unzoom') : '⌘⇧↵'}</span>
               </button>
             )}
             <button
@@ -748,6 +926,31 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         }}
       />
 
+      {isDragOver && (
+        <div className="pane-drop-overlay">
+          <Upload size={26} />
+          <strong>
+            {isSsh && sessionInfo?.hostId ? t('sftp.dropUpload') : t('sftp.dropInsertPath')}
+          </strong>
+          {isSsh && sessionInfo?.cwd && <code className="mono-xs">{sessionInfo.cwd}</code>}
+        </div>
+      )}
+
+      {inlineSftpOpen && isSsh && sessionInfo?.hostId && (
+        <InlineSftpDrawer
+          hostId={sessionInfo.hostId}
+          sessionId={sessionId}
+          remoteCwd={sessionInfo.cwd}
+          t={t}
+          onPopOutFull={() => {
+            setInlineSftpOpen(false);
+            onOpenSftp?.(sessionInfo.hostId!, sessionId, sessionInfo.cwd);
+          }}
+          onNotify={onNotify}
+          onClose={() => setInlineSftpOpen(false)}
+        />
+      )}
+
       {timelineOpen && (
         <div className="pane-blocks-drawer" onMouseDown={(e) => e.stopPropagation()}>
           <div className="conn-log-header">
@@ -788,6 +991,31 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                         }}
                       >
                         {t('pane.copy')}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-ghost btn-xs"
+                        onClick={() => {
+                          const out = extractBlockOutput(blk.id);
+                          void clipboardWriteText(out || blk.command);
+                          onNotify?.(t('block.copyOutput'), 'ok');
+                        }}
+                      >
+                        {t('block.copyOutput')}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-ghost btn-xs"
+                        title={t('block.exportOutput')}
+                        onClick={() => {
+                          const out = extractBlockOutput(blk.id) || blk.command;
+                          const dest = `~/Downloads/flip-block-${blk.id.slice(0, 8)}.txt`;
+                          void exportTextFile(dest, `# ${blk.command}\n\n${out}\n`)
+                            .then((n) => onNotify?.(`Saved ${dest} (${n} B)`, 'ok'))
+                            .catch((e) => onNotify?.(String(e), 'danger'));
+                        }}
+                      >
+                        <Download size={11} />
                       </button>
                       <button
                         type="button"
@@ -892,6 +1120,30 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               <span className={envTag ? `env-dot env-dot-${envTag}` : `status-dot status-${sessionState}`} />
               <span>{sessionInfo?.cwd || sessionInfo?.shell || sessionInfo?.title || 'shell'}</span>
             </button>
+            {sessionInfo?.kind === 'mosh' && (
+              <>
+                <span className="statusbar-sep" />
+                <span className="statusbar-meta" style={{ color: 'var(--ui-ok)', opacity: 1 }}>
+                  MOSH
+                </span>
+              </>
+            )}
+            {sessionInfo?.kind === 'container' && (
+              <>
+                <span className="statusbar-sep" />
+                <span className="statusbar-meta" style={{ color: 'var(--ui-accent)', opacity: 1 }}>
+                  CONTAINER
+                </span>
+              </>
+            )}
+            {sessionInfo?.kind === 'serial' && (
+              <>
+                <span className="statusbar-sep" />
+                <span className="statusbar-meta" style={{ color: 'var(--ui-warn)', opacity: 1 }}>
+                  SERIAL
+                </span>
+              </>
+            )}
             {isSsh && sessionInfo?.negotiatedKex && (
               <>
                 <span className="statusbar-sep" />
@@ -899,6 +1151,27 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                   {sessionInfo.negotiatedKex.includes('mlkem') ? 'PQC' : 'SSH'}
                 </span>
               </>
+            )}
+            {isSsh && sessionState === 'running' && (
+              <button
+                type="button"
+                className={`statusbar-btn ${statsEnabled ? 'is-active' : ''}`}
+                title={t('stats.toggle')}
+                onClick={() => setStatsEnabled((v) => !v)}
+              >
+                <Activity size={11} />
+                {statsEnabled && hostStats ? (
+                  <span>
+                    CPU {hostStats.cpuUsagePct !== null ? `${Math.round(hostStats.cpuUsagePct)}%` : '—'}
+                    {hostStats.memUsedMib !== null && hostStats.memTotalMib !== null
+                      ? ` · MEM ${(hostStats.memUsedMib / 1024).toFixed(1)}/${(hostStats.memTotalMib / 1024).toFixed(0)}G`
+                      : ''}
+                    {hostStats.diskRootPct !== null ? ` · / ${hostStats.diskRootPct}%` : ''}
+                  </span>
+                ) : (
+                  <span>Stats</span>
+                )}
+              </button>
             )}
             {isSsh && (
               <button
@@ -942,8 +1215,13 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
             {isSsh && sessionInfo?.hostId && onOpenSftp && (
               <button
                 type="button"
-                className="statusbar-btn"
-                onClick={() => onOpenSftp(sessionInfo.hostId!, sessionId, sessionInfo.cwd)}
+                className={`statusbar-btn ${inlineSftpOpen ? 'is-active' : ''}`}
+                title={t('sftp.inlineTitle')}
+                onClick={() => {
+                  setTimelineOpen(false);
+                  setLogsOpen(false);
+                  setInlineSftpOpen((v) => !v);
+                }}
               >
                 <FolderOpen size={11} />
                 <span>SFTP</span>

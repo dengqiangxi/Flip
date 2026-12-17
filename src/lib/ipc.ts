@@ -10,6 +10,8 @@ import type {
   CommandBlock,
   CommandHistoryRecord,
   ConnectionLogEntry,
+  ContainerDiscoveryResult,
+  ContainerExecRequest,
   ExportOptions,
   ExportResult,
   ExportSensitiveSummary,
@@ -18,6 +20,8 @@ import type {
   HostChainRecord,
   HostInput,
   HostRecord,
+  IcloudSyncReport,
+  IcloudSyncStatus,
   IdentityInput,
   IdentityRecord,
   ImportExecutionResult,
@@ -39,6 +43,8 @@ import type {
   McpServerRuntimeStatus,
   McpSessionOpenedEvent,
   MergedHostConfig,
+  MoshAvailability,
+  MoshConnectRequest,
   PortForwardRuleRecord,
   PortForwardState,
   PuttyImportPreview,
@@ -46,8 +52,11 @@ import type {
   RecordingIndexResult,
   RecordingPlaybackSlice,
   RemoteEditHandle,
+  RemoteHostStats,
   RuntimeMetrics,
   SaveRemoteEditResult,
+  SerialConnectRequest,
+  SerialPortInfo,
   SessionEvent,
   SessionInfo,
   SessionLogEvent,
@@ -59,7 +68,9 @@ import type {
   SnippetExpandPreview,
   SnippetInput,
   SnippetRecord,
+  SshAgentOption,
   SshCertificateRecord,
+  SshCertificateSummary,
   SshConfigImportPreview,
   SshConfigImportResult,
   SshConnectRequest,
@@ -68,6 +79,7 @@ import type {
   SshKeyRecord,
   ThemeDefinition,
   VaultStatus,
+  WorkspacePresetRecord,
 } from '../types';
 
 const textEncoder = new TextEncoder();
@@ -769,4 +781,92 @@ export function onMcpSessionOpened(
   handler: (ev: McpSessionOpenedEvent) => void,
 ): Promise<UnlistenFn> {
   return listen<McpSessionOpenedEvent>('mcp_session_opened', (ev) => handler(ev.payload));
+}
+
+// ---- M7 & M8 IPC: Mosh, Agents/Certs, Containers, Serial, Presets, Stats, iCloud Sync ----
+
+export function checkMoshAvailability(customBinary?: string | null): Promise<MoshAvailability> {
+  return invoke<MoshAvailability>('check_mosh_availability_cmd', {
+    customBinary: customBinary ?? null,
+  });
+}
+
+export function connectMoshSession(request: MoshConnectRequest): Promise<SessionInfo> {
+  return invoke<SessionInfo>('connect_mosh_session_cmd', { request });
+}
+
+export function listSshAgents(): Promise<SshAgentOption[]> {
+  return invoke<SshAgentOption[]>('list_ssh_agents_cmd');
+}
+
+export function listSshCertificateSummaries(): Promise<SshCertificateSummary[]> {
+  return invoke<SshCertificateSummary[]>('list_ssh_certificate_summaries_cmd');
+}
+
+export function discoverContainers(): Promise<ContainerDiscoveryResult> {
+  return invoke<ContainerDiscoveryResult>('discover_containers_cmd');
+}
+
+export function connectContainerSession(request: ContainerExecRequest): Promise<SessionInfo> {
+  return invoke<SessionInfo>('connect_container_session_cmd', { request });
+}
+
+export function listSerialPorts(includeBluetooth = false): Promise<SerialPortInfo[]> {
+  return invoke<SerialPortInfo[]>('list_serial_ports_cmd', { includeBluetooth });
+}
+
+export function connectSerialSession(request: SerialConnectRequest): Promise<SessionInfo> {
+  return invoke<SessionInfo>('connect_serial_session_cmd', { request });
+}
+
+export function getSessionHostStats(sessionId: string): Promise<RemoteHostStats> {
+  return invoke<RemoteHostStats>('get_session_host_stats_cmd', { sessionId });
+}
+
+export function listWorkspacePresets(): Promise<WorkspacePresetRecord[]> {
+  return invoke<WorkspacePresetRecord[]>('list_workspace_presets_cmd');
+}
+
+export function saveWorkspacePreset(
+  name: string,
+  layoutJson: string,
+  id?: string | null,
+): Promise<WorkspacePresetRecord> {
+  return invoke<WorkspacePresetRecord>('save_workspace_preset_cmd', {
+    id: id ?? null,
+    name,
+    layoutJson,
+  });
+}
+
+export function deleteWorkspacePreset(id: string): Promise<void> {
+  return invoke<void>('delete_workspace_preset_cmd', { id });
+}
+
+export function exportTextFile(destPath: string, content: string): Promise<number> {
+  return invoke<number>('export_text_file_cmd', { destPath, content });
+}
+
+export function icloudSyncStatus(): Promise<IcloudSyncStatus> {
+  return invoke<IcloudSyncStatus>('icloud_sync_status_cmd');
+}
+
+export function icloudSyncSetPassphrase(passphrase: string): Promise<void> {
+  return invoke<void>('icloud_sync_set_passphrase_cmd', { passphrase });
+}
+
+export function icloudSyncClearPassphrase(): Promise<void> {
+  return invoke<void>('icloud_sync_clear_passphrase_cmd');
+}
+
+export function icloudSyncPush(passphrase?: string | null): Promise<IcloudSyncReport> {
+  return invoke<IcloudSyncReport>('icloud_sync_push_cmd', { passphrase: passphrase ?? null });
+}
+
+export function icloudSyncPull(passphrase?: string | null): Promise<IcloudSyncReport> {
+  return invoke<IcloudSyncReport>('icloud_sync_pull_cmd', { passphrase: passphrase ?? null });
+}
+
+export function icloudSyncNow(passphrase?: string | null): Promise<IcloudSyncReport> {
+  return invoke<IcloudSyncReport>('icloud_sync_now_cmd', { passphrase: passphrase ?? null });
 }

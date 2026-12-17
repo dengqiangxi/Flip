@@ -365,6 +365,140 @@ impl Default for McpSettings {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HighlightRule {
+    pub id: String,
+    pub name: String,
+    pub pattern: String,
+    pub color: String,
+    #[serde(default)]
+    pub bold: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Optional host scope (`None` applies globally).
+    #[serde(default)]
+    pub host_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HighlightSettings {
+    /// Disabled by default for zero overhead on cold start; toggleable in Settings / Cmd+K.
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_highlight_rules")]
+    pub rules: Vec<HighlightRule>,
+}
+
+pub fn default_highlight_rules() -> Vec<HighlightRule> {
+    vec![
+        HighlightRule {
+            id: "hl-error".into(),
+            name: "Errors & Fatals".into(),
+            pattern: r"\b(ERROR|FATAL|CRITICAL|PANIC|EXCEPTION|FAILED)\b".into(),
+            color: "#f87171".into(),
+            bold: true,
+            enabled: true,
+            host_id: None,
+        },
+        HighlightRule {
+            id: "hl-warn".into(),
+            name: "Warnings".into(),
+            pattern: r"\b(WARN|WARNING|DEPRECATED|TIMEOUT)\b".into(),
+            color: "#fbbf24".into(),
+            bold: true,
+            enabled: true,
+            host_id: None,
+        },
+        HighlightRule {
+            id: "hl-http-err".into(),
+            name: "HTTP 4xx / 5xx".into(),
+            pattern: r"\b(40[0-9]|429|50[0-9])\b".into(),
+            color: "#fb7185".into(),
+            bold: false,
+            enabled: true,
+            host_id: None,
+        },
+        HighlightRule {
+            id: "hl-ipv4".into(),
+            name: "IPv4 Addresses".into(),
+            pattern: r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5})?\b".into(),
+            color: "#38bdf8".into(),
+            bold: false,
+            enabled: true,
+            host_id: None,
+        },
+        HighlightRule {
+            id: "hl-latency".into(),
+            name: "Latency (ms / s)".into(),
+            pattern: r"\b\d+(?:\.\d+)?(?:ms|µs|us)\b".into(),
+            color: "#34d399".into(),
+            bold: false,
+            enabled: true,
+            host_id: None,
+        },
+    ]
+}
+
+impl Default for HighlightSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            rules: default_highlight_rules(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IcloudSyncSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_icloud_sync_folder")]
+    pub folder_path: String,
+    #[serde(default)]
+    pub auto_sync: bool,
+    #[serde(default = "default_true")]
+    pub include_secrets: bool,
+    #[serde(default)]
+    pub include_history: bool,
+    #[serde(default)]
+    pub last_sync_at: Option<String>,
+    #[serde(default)]
+    pub last_sync_status: Option<String>,
+    #[serde(default)]
+    pub last_bundle_sha256: Option<String>,
+}
+
+pub fn default_icloud_sync_folder() -> String {
+    if let Some(home) = dirs::home_dir() {
+        return home
+            .join("Library")
+            .join("Mobile Documents")
+            .join("com~apple~CloudDocs")
+            .join("FlipSync")
+            .display()
+            .to_string();
+    }
+    "~/Library/Mobile Documents/com~apple~CloudDocs/FlipSync".into()
+}
+
+impl Default for IcloudSyncSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            folder_path: default_icloud_sync_folder(),
+            auto_sync: false,
+            include_secrets: true,
+            include_history: false,
+            last_sync_at: None,
+            last_sync_status: None,
+            last_bundle_sha256: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -382,6 +516,10 @@ pub struct AppSettings {
     pub shortcuts: ShortcutSettings,
     #[serde(default)]
     pub mcp: McpSettings,
+    #[serde(default)]
+    pub highlight: HighlightSettings,
+    #[serde(default)]
+    pub icloud_sync: IcloudSyncSettings,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -735,8 +735,14 @@ kbd {
 }
 
 /* ---- Terminal Pane (Zero Floating Corner Stickers!) ---- */
+.split-child {
+  overflow: hidden;
+}
+
 .terminal-pane {
   border: none;
+  overflow: hidden;
+  container-type: inline-size;
   transition: opacity 0.16s var(--ease);
 }
 
@@ -755,11 +761,13 @@ kbd {
 /* Whisper-thin Pane Micro-Header ONLY shown when split > 1 pane (or zoomed) */
 .pane-micro-hdr {
   height: 26px;
-  padding: 0 10px;
+  padding: 0 8px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
   border-bottom: 1px solid var(--ui-border);
   background: color-mix(in srgb, var(--ui-surface) 55%, var(--term-bg));
   font-family: var(--font-mono);
@@ -773,20 +781,56 @@ kbd {
   color: var(--ui-text);
 }
 
-.pane-micro-left,
-.pane-micro-right {
+.pane-micro-left {
+  flex: 1 1 0;
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   min-width: 0;
+  overflow: hidden;
+}
+
+.pane-micro-right {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.pane-micro-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .pane-micro-cwd {
+  flex: 1 2 0;
+  min-width: 0;
   color: var(--ui-text-muted);
   opacity: 0.7;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+@container (max-width: 240px) {
+  .pane-micro-cwd,
+  .micro-kbd-hint {
+    display: none;
+  }
+}
+
+@container (max-width: 140px) {
+  .pane-micro-hdr {
+    padding: 0 5px;
+    gap: 4px;
+  }
+
+  .micro-zoom-btn {
+    display: none;
+  }
 }
 
 .micro-action-btn {
@@ -840,6 +884,8 @@ kbd {
 .terminal-statusbar {
   height: var(--statusbar-h);
   flex-shrink: 0;
+  min-width: 0;
+  overflow: hidden;
   padding: 0 12px;
   border-top: 1px solid var(--ui-border);
   background: color-mix(in srgb, var(--ui-bg) 88%, var(--term-bg));
@@ -854,6 +900,18 @@ kbd {
   user-select: none;
   opacity: var(--chrome-idle-opacity);
   transition: opacity 0.2s var(--ease);
+}
+
+@container (max-width: 260px) {
+  .terminal-statusbar {
+    padding: 0 6px;
+    gap: 4px;
+  }
+
+  .statusbar-meta,
+  .statusbar-sep {
+    display: none;
+  }
 }
 
 .terminal-statusbar:hover {
@@ -1923,4 +1981,66 @@ kbd {
 [data-ui-style='braun'] .mcp-scope-pill,
 [data-ui-style='braun'] .ui-seg-opt {
   border-radius: var(--radius-xs);
+}
+
+/* ============================================================================
+   M7 & M8: Broadcast Input, Finder Drop Overlay & Inline SFTP Drawer
+   ============================================================================ */
+
+.icon-btn.is-broadcast-active {
+  background: color-mix(in srgb, var(--ui-warn) 20%, transparent);
+  color: var(--ui-warn);
+}
+
+.terminal-pane.is-broadcast-target {
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--ui-warn) 78%, transparent);
+}
+
+.pane-micro-hdr.is-broadcast {
+  background: color-mix(in srgb, var(--ui-warn) 10%, var(--ui-surface));
+  border-bottom-color: color-mix(in srgb, var(--ui-warn) 35%, transparent);
+}
+
+.broadcast-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  background: color-mix(in srgb, var(--ui-warn) 20%, transparent);
+  color: var(--ui-warn);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.micro-action-btn.is-broadcast-on {
+  color: var(--ui-warn);
+  background: color-mix(in srgb, var(--ui-warn) 16%, transparent);
+}
+
+.pane-drop-overlay {
+  position: absolute;
+  inset: 10px;
+  z-index: 30;
+  border-radius: var(--radius-md);
+  border: 1.5px dashed var(--ui-accent);
+  background: color-mix(in srgb, var(--ui-surface) 88%, transparent);
+  color: var(--ui-text);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  pointer-events: none;
+  animation: flipPopIn 0.12s var(--ease);
+}
+
+.inline-sftp-drawer {
+  width: 360px;
+}
+
+.inline-sftp-row {
+  grid-template-columns: 1fr auto auto;
+  padding: 6px 10px;
 }

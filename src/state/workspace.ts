@@ -102,6 +102,8 @@ export function findSiblingPaneId(node: SplitNode, targetPaneId: string): string
 
 export interface PersistedLayoutNode {
   kind: 'pane' | 'split';
+  hostId?: string | null;
+  useMosh?: boolean;
   direction?: SplitDirection;
   ratio?: number;
   first?: PersistedLayoutNode;
@@ -117,20 +119,31 @@ export interface PersistedWorkspace {
   }>;
 }
 
-function stripNode(node: SplitNode): PersistedLayoutNode {
+function stripNode(
+  node: SplitNode,
+  sessions?: Record<string, { kind: string; hostId: string | null }>,
+): PersistedLayoutNode {
   if (node.kind === 'pane') {
+    const sess = sessions?.[node.sessionId];
+    if (sess && sess.hostId && (sess.kind === 'ssh' || sess.kind === 'mosh')) {
+      return { kind: 'pane', hostId: sess.hostId, useMosh: sess.kind === 'mosh' };
+    }
     return { kind: 'pane' };
   }
   return {
     kind: 'split',
     direction: node.direction,
     ratio: Number(node.ratio.toFixed(3)),
-    first: stripNode(node.first),
-    second: stripNode(node.second),
+    first: stripNode(node.first, sessions),
+    second: stripNode(node.second, sessions),
   };
 }
 
-export function serializeWorkspaceLayout(tabs: TabState[], activeTabId: string): string {
+export function serializeWorkspaceLayout(
+  tabs: TabState[],
+  activeTabId: string,
+  sessions?: Record<string, { kind: string; hostId: string | null }>,
+): string {
   const activeTabIndex = Math.max(
     0,
     tabs.findIndex((t) => t.id === activeTabId),
@@ -139,8 +152,8 @@ export function serializeWorkspaceLayout(tabs: TabState[], activeTabId: string):
     version: 1,
     activeTabIndex,
     tabs: tabs.map((t) => ({
-      title: t.title,
-      root: stripNode(t.root),
+      title: t.customTitle || t.title,
+      root: stripNode(t.root, sessions),
     })),
   };
   return JSON.stringify(payload);

@@ -12,6 +12,10 @@ use flip_core::bundle::{
     write_atomic_0600,
 };
 use flip_core::crypto::VaultStatus;
+use flip_core::discovery::{
+    ContainerDiscoveryResult, ContainerExecRequest, SshAgentOption, discover_containers,
+    discover_ssh_agents,
+};
 use flip_core::error::{FlipError, FlipErrorPayload};
 use flip_core::mcp::ALL_MCP_SCOPES;
 use flip_core::mcp::client::{
@@ -21,6 +25,7 @@ use flip_core::mcp::client::{
 use flip_core::mcp::config_gen::{McpClientConfigSnippet, generate_client_config_snippet};
 use flip_core::mcp::control::{McpApprovalDecision, McpRuntime, McpServerRuntimeStatus};
 use flip_core::mcp::store::{McpAuditLogRecord, McpClientRecord, McpServerInput};
+use flip_core::mosh::{MoshAvailability, MoshConnectRequest, check_mosh_availability};
 use flip_core::paths::{AdvisoryLock, FlipPaths};
 use flip_core::pf::{PortForwardManager, PortForwardState};
 use flip_core::pty::buffer::AttachSnapshotMeta;
@@ -29,6 +34,7 @@ use flip_core::recording::{
     RecordingIndexResult, RecordingPlaybackSlice, SessionLogRecord, delete_session_log,
     export_asciicast_v3, list_session_logs, read_session_log_events, read_session_log_index,
 };
+use flip_core::serial::{SerialConnectRequest, SerialPortInfo, list_serial_ports};
 use flip_core::session::{MAX_FRAME_BYTES, SessionInfo, SessionManager};
 use flip_core::sftp::{
     RemoteEditHandle, SaveRemoteEditResult, SftpEntry, SftpManager, SftpSessionInfo,
@@ -45,6 +51,7 @@ use flip_core::ssh::known_hosts::{
 use flip_core::ssh::putty_import::{
     PuttyImportPreview, PuttyImportResult, apply_putty_reg_import, preview_putty_reg_import,
 };
+use flip_core::ssh::stats::{RemoteHostStats, SshCertificateSummary, summarize_certificate};
 use flip_core::ssh::types::{AuthPromptResponse, ConnectionLogEntry, SshConnectRequest};
 use flip_core::store::entities::{
     GroupInput, GroupRecord, HostChainRecord, HostInput, HostRecord, IdentityInput,
@@ -54,7 +61,11 @@ use flip_core::store::entities::{
 };
 use flip_core::store::history::CommandHistoryRecord;
 use flip_core::store::settings::{AppSettings, ThemeDefinition, parse_external_theme_json};
-use flip_core::store::{McpServerRecord, Store, new_uuid_v7};
+use flip_core::store::{McpServerRecord, Store, WorkspaceRecord, new_uuid_v7};
+use flip_core::sync::{
+    IcloudSyncReport, IcloudSyncStatus, clear_icloud_sync_passphrase, icloud_sync_now,
+    icloud_sync_pull, icloud_sync_push, inspect_icloud_sync, set_icloud_sync_passphrase,
+};
 use serde::Serialize;
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, State};
@@ -183,6 +194,7 @@ pub fn save_settings(
     normalized.terminal.paste_confirm_bytes =
         normalized.terminal.paste_confirm_bytes.clamp(256, 1_048_576);
     normalized.appearance.ui_font_size = normalized.appearance.ui_font_size.clamp(12, 16);
+    normalized.highlight.rules.truncate(64);
     if !matches!(
         normalized.appearance.ui_style.as_str(),
         "obsidian" | "quartz" | "braun" | "zen"
@@ -817,9 +829,16 @@ pub async fn sftp_upload(
     remote_path: String,
     state: State<'_, AppState>,
 ) -> Result<SftpTransferProgress, FlipErrorPayload> {
+    let expanded_local = if let Some(rest) = local_path.trim().strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+    {
+        home.join(rest).display().to_string()
+    } else {
+        local_path
+    };
     state
         .sftp
-        .upload_file(&sftp_id, &local_path, &remote_path)
+        .upload_file(&sftp_id, &expanded_local, &remote_path)
         .await
         .map_err(map_err)
 }
@@ -831,9 +850,16 @@ pub async fn sftp_download(
     local_dir: String,
     state: State<'_, AppState>,
 ) -> Result<SftpTransferProgress, FlipErrorPayload> {
+    let expanded_dir = if let Some(rest) = local_dir.trim().strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+    {
+        home.join(rest).display().to_string()
+    } else {
+        local_dir
+    };
     state
         .sftp
-        .download_file_to_dir(&sftp_id, &remote_path, &local_dir)
+        .download_file_to_dir(&sftp_id, &remote_path, &expanded_dir)
         .await
         .map_err(map_err)
 }
@@ -1617,7 +1643,11 @@ pub fn mcp_import_servers_json_cmd(
 
 #[tauri::command]
 pub fn list_secret_names_cmd(state: State<'_, AppState>) -> Result<Vec<String>, FlipErrorPayload> {
-    state.store.list_secret_names().map_err(map_err)
+    let names = state.store.list_secret_names().map_err(map_err)?;
+    Ok(names
+        .into_iter()
+        .filter(|n| !n.starts_with("__flip_"))
+        .collect())
 }
 
 #[tauri::command]
@@ -1628,12 +1658,14 @@ pub fn set_named_secret_cmd(
 ) -> Result<(), FlipErrorPayload> {
     let trimmed = name.trim();
     if trimmed.is_empty()
+        || trimmed.starts_with("__flip_")
         || !trimmed
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
     {
         return Err(FlipError::InvalidArgument(
-            "secret name must contain only ASCII letters, digits, '_', '-', or '.'".into(),
+            "secret name must contain only ASCII letters, digits, '_', '-', or '.' (and not start with '__flip_')"
+                .into(),
         )
         .to_payload());
     }
@@ -1651,5 +1683,224 @@ pub fn delete_named_secret_cmd(
     name: String,
     state: State<'_, AppState>,
 ) -> Result<(), FlipErrorPayload> {
-    state.store.delete_secret(name.trim()).map_err(map_err)
+    let trimmed = name.trim();
+    if trimmed.starts_with("__flip_") {
+        return Err(FlipError::InvalidArgument("cannot delete reserved internal secret".into()).to_payload());
+    }
+    state.store.delete_secret(trimmed).map_err(map_err)
+}
+
+// =========================================================================
+// M7 & M8 Commands: Mosh, SSH Agents & Certs, Containers, Serial,
+// Workspace Presets, Remote Host Stats, Text Export, iCloud Drive Sync
+// =========================================================================
+
+#[tauri::command]
+pub fn check_mosh_availability_cmd(custom_binary: Option<String>) -> MoshAvailability {
+    check_mosh_availability(custom_binary.as_deref())
+}
+
+#[tauri::command]
+pub fn connect_mosh_session_cmd(
+    request: MoshConnectRequest,
+    state: State<'_, AppState>,
+) -> Result<SessionInfo, FlipErrorPayload> {
+    state.sessions.create_mosh_session(request).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn list_ssh_agents_cmd() -> Vec<SshAgentOption> {
+    discover_ssh_agents()
+}
+
+#[tauri::command]
+pub fn list_ssh_certificate_summaries_cmd(
+    state: State<'_, AppState>,
+) -> Result<Vec<SshCertificateSummary>, FlipErrorPayload> {
+    let certs = state.store.list_all_ssh_certificates().map_err(map_err)?;
+    Ok(certs.iter().map(summarize_certificate).collect())
+}
+
+#[tauri::command]
+pub async fn discover_containers_cmd() -> Result<ContainerDiscoveryResult, FlipErrorPayload> {
+    tauri::async_runtime::spawn_blocking(discover_containers)
+        .await
+        .map_err(|e| FlipError::Storage(format!("container discovery task failed: {e}")).to_payload())
+}
+
+#[tauri::command]
+pub fn connect_container_session_cmd(
+    request: ContainerExecRequest,
+    state: State<'_, AppState>,
+) -> Result<SessionInfo, FlipErrorPayload> {
+    state
+        .sessions
+        .create_container_session(request)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn list_serial_ports_cmd(include_bluetooth: Option<bool>) -> Vec<SerialPortInfo> {
+    list_serial_ports(include_bluetooth.unwrap_or(false))
+}
+
+#[tauri::command]
+pub fn connect_serial_session_cmd(
+    request: SerialConnectRequest,
+    state: State<'_, AppState>,
+) -> Result<SessionInfo, FlipErrorPayload> {
+    #[cfg(unix)]
+    {
+        state
+            .sessions
+            .create_serial_session(request)
+            .map_err(map_err)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (request, state);
+        Err(FlipError::InvalidArgument("Serial console is supported on Unix/macOS only".into()).to_payload())
+    }
+}
+
+#[tauri::command]
+pub async fn get_session_host_stats_cmd(
+    session_id: String,
+    state: State<'_, AppState>,
+) -> Result<RemoteHostStats, FlipErrorPayload> {
+    state
+        .sessions
+        .collect_session_host_stats(&session_id)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn list_workspace_presets_cmd(
+    state: State<'_, AppState>,
+) -> Result<Vec<WorkspaceRecord>, FlipErrorPayload> {
+    state.store.list_workspace_presets().map_err(map_err)
+}
+
+#[tauri::command]
+pub fn save_workspace_preset_cmd(
+    id: Option<String>,
+    name: String,
+    layout_json: String,
+    state: State<'_, AppState>,
+) -> Result<WorkspaceRecord, FlipErrorPayload> {
+    state
+        .store
+        .save_workspace_preset(id.as_deref(), &name, &layout_json)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn delete_workspace_preset_cmd(
+    id: String,
+    state: State<'_, AppState>,
+) -> Result<(), FlipErrorPayload> {
+    state.store.delete_workspace_preset(&id).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn export_text_file_cmd(
+    dest_path: String,
+    content: String,
+) -> Result<usize, FlipErrorPayload> {
+    let trimmed = dest_path.trim();
+    if trimmed.is_empty() {
+        return Err(FlipError::InvalidArgument("destination path cannot be empty".into()).to_payload());
+    }
+    let expanded = if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+    {
+        home.join(rest)
+    } else {
+        PathBuf::from(trimmed)
+    };
+    if expanded
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(FlipError::InvalidArgument("destination path cannot contain '..'".into()).to_payload());
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(&expanded)
+        && meta.file_type().is_symlink()
+    {
+        return Err(FlipError::InvalidArgument("refusing to overwrite symlink destination".into()).to_payload());
+    }
+    if let Some(parent) = expanded.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let bytes = content.as_bytes();
+    write_atomic_0600(&expanded, bytes).map_err(map_err)?;
+    Ok(bytes.len())
+}
+
+#[tauri::command]
+pub fn icloud_sync_status_cmd(
+    state: State<'_, AppState>,
+) -> Result<IcloudSyncStatus, FlipErrorPayload> {
+    inspect_icloud_sync(&state.store).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn icloud_sync_set_passphrase_cmd(
+    passphrase: String,
+    state: State<'_, AppState>,
+) -> Result<(), FlipErrorPayload> {
+    set_icloud_sync_passphrase(&state.store, &passphrase).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn icloud_sync_clear_passphrase_cmd(
+    state: State<'_, AppState>,
+) -> Result<(), FlipErrorPayload> {
+    clear_icloud_sync_passphrase(&state.store).map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn icloud_sync_push_cmd(
+    passphrase: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<IcloudSyncReport, FlipErrorPayload> {
+    let store = Arc::clone(&state.store);
+    let data_dir = state.paths.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        icloud_sync_push(&store, &data_dir, passphrase.as_deref())
+    })
+    .await
+    .map_err(|e| FlipError::Storage(format!("sync push task error: {e}")).to_payload())?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn icloud_sync_pull_cmd(
+    passphrase: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<IcloudSyncReport, FlipErrorPayload> {
+    let store = Arc::clone(&state.store);
+    let data_dir = state.paths.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        icloud_sync_pull(&store, &data_dir, passphrase.as_deref())
+    })
+    .await
+    .map_err(|e| FlipError::Storage(format!("sync pull task error: {e}")).to_payload())?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn icloud_sync_now_cmd(
+    passphrase: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<IcloudSyncReport, FlipErrorPayload> {
+    let store = Arc::clone(&state.store);
+    let data_dir = state.paths.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        icloud_sync_now(&store, &data_dir, passphrase.as_deref())
+    })
+    .await
+    .map_err(|e| FlipError::Storage(format!("sync task error: {e}")).to_payload())?
+    .map_err(map_err)
 }

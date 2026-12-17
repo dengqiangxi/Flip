@@ -516,7 +516,11 @@ pub fn preview_export_summary(
         .filter(|k| k.storage_mode == KeyStorageMode::Embedded && k.has_private_key)
         .count();
     let key_passphrases = ssh_keys.iter().filter(|k| k.has_passphrase).count();
-    let named_secrets = store.list_secret_names()?.len();
+    let named_secrets = store
+        .list_secret_names()?
+        .into_iter()
+        .filter(|n| !n.starts_with("__flip_"))
+        .count();
 
     let logs = if opts.include_logs {
         list_session_logs(store)?
@@ -720,6 +724,9 @@ pub fn export_bundle(
                 }
             }
             for name in store.list_secret_names()? {
+                if name.starts_with("__flip_") {
+                    continue;
+                }
                 if let Some(val) = store.get_secret(&name)? {
                     let s = String::from_utf8(val.to_vec()).map_err(|_| {
                         FlipError::Crypto(format!("named secret '{name}' is not valid UTF-8"))
@@ -2901,10 +2908,23 @@ pub fn import_bundle(
                 continue;
             }
             tx.execute(
-                "INSERT INTO snippets (id, label, script, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(id) DO UPDATE SET label = excluded.label, script = excluded.script, updated_at = excluded.updated_at",
-                params![ps.target_id, ps.item.label, ps.item.script, ps.item.created_at, now],
+                "INSERT INTO snippets (id, label, script, folder, confirm_before_run, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(id) DO UPDATE SET
+                   label = excluded.label,
+                   script = excluded.script,
+                   folder = excluded.folder,
+                   confirm_before_run = excluded.confirm_before_run,
+                   updated_at = excluded.updated_at",
+                params![
+                    ps.target_id,
+                    ps.item.label,
+                    ps.item.script,
+                    ps.item.folder,
+                    if ps.item.confirm_before_run { 1i64 } else { 0i64 },
+                    ps.item.created_at,
+                    now
+                ],
             )
             .map_err(|e| FlipError::Storage(e.to_string()))?;
             tx.execute(
@@ -3185,9 +3205,9 @@ pub fn import_bundle(
             .map_err(|e| FlipError::Storage(e.to_string()))?;
         }
 
-        // 16. Named secrets (re-encrypted under destination DEK)
+        // 16. Named secrets (re-encrypted under destination DEK; never overwrite internal __flip_* keys)
         for (name, val, act) in &plan.named_secrets {
-            if *act == PlanAction::KeepLocal {
+            if *act == PlanAction::KeepLocal || name.starts_with("__flip_") {
                 continue;
             }
             let d = dek.as_ref().ok_or_else(|| FlipError::VaultLocked("vault locked".into()))?;

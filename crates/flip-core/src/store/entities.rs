@@ -34,6 +34,23 @@ pub struct ProxyConfig {
     pub username: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MoshConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub mosh_binary: Option<String>,
+    #[serde(default)]
+    pub server_binary: Option<String>,
+    /// Optional UDP port or range, e.g. "60000:61000".
+    #[serde(default)]
+    pub port_range: Option<String>,
+    /// "adaptive" | "always" | "never"
+    #[serde(default)]
+    pub predict_mode: Option<String>,
+}
+
 /// Non-sensitive SSH config stored in `hosts.ssh_config_json` / `groups.ssh_config_json` (§7.5).
 /// Proxy password is NEVER placed here — it lives in `proxy_password_enc`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -69,6 +86,12 @@ pub struct SshConfigData {
     pub charset: Option<String>,
     #[serde(default)]
     pub startup_snippet_id: Option<String>,
+    /// Per-host SSH agent override: "auto" | "none" | "1password" | "macos" | "secretive" | custom socket path.
+    #[serde(default)]
+    pub identity_agent: Option<String>,
+    /// Optional Mosh UDP roaming shell configuration.
+    #[serde(default)]
+    pub mosh: Option<MoshConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -166,6 +189,8 @@ pub struct MergedHostConfig {
     pub env_variables: Vec<(String, String)>,
     pub charset: Option<String>,
     pub startup_snippet_id: Option<String>,
+    pub identity_agent: Option<String>,
+    pub mosh: Option<MoshConfig>,
     /// Maps field name -> provenance ("host", "group:<label>", "default").
     pub field_sources: BTreeMap<String, String>,
 }
@@ -310,6 +335,10 @@ pub struct SnippetRecord {
     pub id: String,
     pub label: String,
     pub script: String,
+    #[serde(default)]
+    pub folder: Option<String>,
+    #[serde(default)]
+    pub confirm_before_run: bool,
     pub tags: Vec<String>,
     pub created_at: String,
     pub updated_at: String,
@@ -321,6 +350,10 @@ pub struct SnippetInput {
     pub id: Option<String>,
     pub label: String,
     pub script: String,
+    #[serde(default)]
+    pub folder: Option<String>,
+    #[serde(default)]
+    pub confirm_before_run: bool,
     #[serde(default)]
     pub tags: Vec<String>,
 }
@@ -859,6 +892,8 @@ impl Store {
         let proxy = merge_opt!(proxy, "proxy");
         let charset = merge_opt!(charset, "charset");
         let startup_snippet_id = merge_opt!(startup_snippet_id, "startupSnippetId");
+        let identity_agent = merge_opt!(identity_agent, "identityAgent");
+        let mosh = merge_opt!(mosh, "mosh");
 
         // IdentitiesOnly defaults to true when an explicit key/identity is configured (§6.2)
         let has_explicit_key = ssh_key_id.is_some() || identity_id.is_some();
@@ -920,6 +955,8 @@ impl Store {
             env_variables: env_map.into_iter().collect(),
             charset,
             startup_snippet_id,
+            identity_agent,
+            mosh,
             field_sources: sources,
         })
     }
@@ -1827,7 +1864,10 @@ impl Store {
     pub fn list_snippets(&self) -> FlipResult<Vec<SnippetRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
-            .prepare("SELECT id, label, script, created_at, updated_at FROM snippets ORDER BY label ASC")
+            .prepare(
+                "SELECT id, label, script, folder, confirm_before_run, created_at, updated_at
+                 FROM snippets ORDER BY COALESCE(folder, '') ASC, label ASC",
+            )
             .map_err(|e| FlipError::Storage(e.to_string()))?;
         let mut out: Vec<SnippetRecord> = stmt
             .query_map([], |r| {
@@ -1835,9 +1875,11 @@ impl Store {
                     id: r.get(0)?,
                     label: r.get(1)?,
                     script: r.get(2)?,
+                    folder: r.get(3)?,
+                    confirm_before_run: r.get::<_, i64>(4).unwrap_or(0) != 0,
                     tags: Vec::new(),
-                    created_at: r.get(3)?,
-                    updated_at: r.get(4)?,
+                    created_at: r.get(5)?,
+                    updated_at: r.get(6)?,
                 })
             })
             .map_err(|e| FlipError::Storage(e.to_string()))?
@@ -1868,14 +1910,26 @@ impl Store {
                 "snippet label and script cannot be empty".into(),
             ));
         }
+        let folder = input
+            .folder
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
         let id = input.id.clone().unwrap_or_else(new_uuid_v7);
         let now = now_iso_utc();
         {
             let conn = self.conn.lock().unwrap();
             conn.execute(
-                "INSERT INTO snippets (id, label, script, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)
-                 ON CONFLICT(id) DO UPDATE SET label = excluded.label, script = excluded.script, updated_at = excluded.updated_at",
-                params![id, label, input.script, now],
+                "INSERT INTO snippets (id, label, script, folder, confirm_before_run, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+                 ON CONFLICT(id) DO UPDATE SET
+                   label = excluded.label,
+                   script = excluded.script,
+                   folder = excluded.folder,
+                   confirm_before_run = excluded.confirm_before_run,
+                   updated_at = excluded.updated_at",
+                params![id, label, input.script, folder, if input.confirm_before_run { 1i64 } else { 0i64 }, now],
             )
             .map_err(|e| FlipError::Storage(e.to_string()))?;
             conn.execute("DELETE FROM snippet_tags WHERE snippet_id = ?1", params![id])

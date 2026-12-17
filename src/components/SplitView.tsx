@@ -1,6 +1,7 @@
 import React, { useRef } from 'react';
 import type {
   AppSettings,
+  BroadcastTabState,
   CommandBlock,
   ConnectionLogEntry,
   EnvTag,
@@ -22,6 +23,8 @@ interface SplitViewProps {
   searchOpen: boolean;
   envTag?: EnvTag | null;
   mcpClientName?: string | null;
+  broadcastState?: BroadcastTabState;
+  isDragOver?: boolean;
   sessions: Record<string, SessionInfo>;
   connectionLogs: Record<string, ConnectionLogEntry[]>;
   commandBlocks: Record<string, CommandBlock[]>;
@@ -30,6 +33,8 @@ interface SplitViewProps {
   t: (key: I18nKey) => string;
   onFocusPane: (paneId: string) => void;
   onToggleZoomPane?: (paneId: string) => void;
+  onToggleBroadcastPane?: (paneId: string) => void;
+  onBroadcastInput?: (sourcePaneId: string, data: string | Uint8Array) => void;
   onResizeSplit: (splitId: string, ratio: number) => void;
   onCloseSearch: () => void;
   onRequestPasteConfirm: (req: PasteConfirmation) => void;
@@ -57,6 +62,8 @@ export const SplitView: React.FC<SplitViewProps> = ({
   searchOpen,
   envTag,
   mcpClientName,
+  broadcastState,
+  isDragOver = false,
   sessions,
   connectionLogs,
   commandBlocks,
@@ -65,6 +72,8 @@ export const SplitView: React.FC<SplitViewProps> = ({
   t,
   onFocusPane,
   onToggleZoomPane,
+  onToggleBroadcastPane,
+  onBroadcastInput,
   onResizeSplit,
   onCloseSearch,
   onRequestPasteConfirm,
@@ -81,6 +90,10 @@ export const SplitView: React.FC<SplitViewProps> = ({
   const splitActive = isSplitRoot ?? collectPanes(node).length > 1;
 
   if (node.kind === 'pane') {
+    const bcMode = broadcastState?.mode ?? 'off';
+    const isBroadcastTarget =
+      bcMode === 'all' ||
+      (bcMode === 'selected' && Boolean(broadcastState?.selectedPaneIds.includes(node.id)));
     return (
       <TerminalPane
         paneId={node.id}
@@ -92,6 +105,9 @@ export const SplitView: React.FC<SplitViewProps> = ({
         isPaneFocused={activePaneId === node.id}
         isSplitPane={splitActive}
         isZoomed={zoomedPaneId === node.id}
+        broadcastMode={bcMode}
+        isBroadcastTarget={isBroadcastTarget}
+        isDragOver={isDragOver && activePaneId === node.id}
         envTag={envTag}
         mcpClientName={mcpClientName}
         searchOpen={searchOpen}
@@ -100,6 +116,12 @@ export const SplitView: React.FC<SplitViewProps> = ({
         t={t}
         onFocusPane={onFocusPane}
         onToggleZoom={onToggleZoomPane ? () => onToggleZoomPane(node.id) : undefined}
+        onToggleBroadcastPane={
+          onToggleBroadcastPane ? () => onToggleBroadcastPane(node.id) : undefined
+        }
+        onBroadcastInput={
+          onBroadcastInput ? (data) => onBroadcastInput(node.id, data) : undefined
+        }
         onCloseSearch={onCloseSearch}
         onRequestPasteConfirm={onRequestPasteConfirm}
         onReopenPane={onReopenPane}
@@ -165,6 +187,8 @@ export const SplitView: React.FC<SplitViewProps> = ({
           searchOpen={searchOpen}
           envTag={envTag}
           mcpClientName={mcpClientName}
+          broadcastState={broadcastState}
+          isDragOver={isDragOver}
           sessions={sessions}
           connectionLogs={connectionLogs}
           commandBlocks={commandBlocks}
@@ -173,6 +197,8 @@ export const SplitView: React.FC<SplitViewProps> = ({
           t={t}
           onFocusPane={onFocusPane}
           onToggleZoomPane={onToggleZoomPane}
+          onToggleBroadcastPane={onToggleBroadcastPane}
+          onBroadcastInput={onBroadcastInput}
           onResizeSplit={onResizeSplit}
           onCloseSearch={onCloseSearch}
           onRequestPasteConfirm={onRequestPasteConfirm}
@@ -209,6 +235,8 @@ export const SplitView: React.FC<SplitViewProps> = ({
           searchOpen={searchOpen}
           envTag={envTag}
           mcpClientName={mcpClientName}
+          broadcastState={broadcastState}
+          isDragOver={isDragOver}
           sessions={sessions}
           connectionLogs={connectionLogs}
           commandBlocks={commandBlocks}
@@ -217,6 +245,8 @@ export const SplitView: React.FC<SplitViewProps> = ({
           t={t}
           onFocusPane={onFocusPane}
           onToggleZoomPane={onToggleZoomPane}
+          onToggleBroadcastPane={onToggleBroadcastPane}
+          onBroadcastInput={onBroadcastInput}
           onResizeSplit={onResizeSplit}
           onCloseSearch={onCloseSearch}
           onRequestPasteConfirm={onRequestPasteConfirm}

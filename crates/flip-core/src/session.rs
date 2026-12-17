@@ -10,10 +10,13 @@ use russh::{ChannelMsg, client};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
+use crate::discovery::{ContainerExecRequest, build_container_exec_command};
 use crate::error::{FlipError, FlipErrorPayload, FlipResult};
+use crate::mosh::{MoshConnectRequest, build_mosh_launch_spec};
 use crate::pty::buffer::{AttachSnapshot, DEFAULT_RING_CAPACITY, OutputChunk, SessionBuffer};
-use crate::pty::{LocalPtyOptions, is_password_prompt_fd, spawn_local_pty};
+use crate::pty::{LocalPtyOptions, is_password_prompt_fd, spawn_command_pty, spawn_local_pty};
 use crate::recording::{SessionLogRecord, SessionRecorder, enforce_recording_retention};
+use crate::serial::{SerialConnectRequest, open_serial_port};
 use crate::shell_integration::osc::{
     CommandBlock, CoreOscTracker, ShellEvent, ShellIntegrationStatus,
 };
@@ -24,6 +27,7 @@ use crate::ssh::client::{
     DISCONNECT_RESET_SEQ, FlipSshHandler, JumpChainGuard, PromptRequester, SshConnectContext,
     open_ssh_shell_connection, resolve_connect_target,
 };
+use crate::ssh::stats::{RemoteHostStats, collect_ssh_host_stats};
 use crate::ssh::types::{
     AuthPromptRequest, AuthPromptResponse, ConnectionLogEntry, ConnectionStage, SshConnectRequest,
 };
@@ -48,6 +52,9 @@ const MAX_CONNECTION_LOGS: usize = 500;
 pub enum SessionKind {
     Local,
     Ssh,
+    Mosh,
+    Container,
+    Serial,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,6 +140,9 @@ enum SessionTransport {
         master: Mutex<Box<dyn MasterPty + Send>>,
         master_fd: Option<i32>,
         killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
+    },
+    Serial {
+        stop_flag: Arc<AtomicBool>,
     },
     Ssh {
         resize_tx: Mutex<mpsc::UnboundedSender<(u16, u16)>>,
@@ -326,8 +336,18 @@ impl SessionManager {
         let rt = self.get_runtime(session_id).ok()?;
         match &rt.transport {
             SessionTransport::Ssh { ssh_handle, .. } => ssh_handle.lock().unwrap().clone(),
-            SessionTransport::Local { .. } => None,
+            SessionTransport::Local { .. } | SessionTransport::Serial { .. } => None,
         }
+    }
+
+    pub async fn collect_session_host_stats(
+        &self,
+        session_id: &str,
+    ) -> FlipResult<RemoteHostStats> {
+        let handle = self.get_ssh_handle(session_id).ok_or_else(|| {
+            FlipError::InvalidArgument("session does not have an active SSH connection".into())
+        })?;
+        collect_ssh_host_stats(&handle).await
     }
 
     pub fn has_running_ssh_for_host(&self, host_id: &str) -> bool {
@@ -579,8 +599,15 @@ impl SessionManager {
         let sup_events = self.events_tx.clone();
         let sup_data_dir = self.data_dir.lock().unwrap().clone();
         tokio::spawn(async move {
-            let (io_res, pump_res, exit_res, writer_res) =
-                tokio::join!(reader_io_handle, pump_handle, exit_handle, writer_handle);
+            let (io_res, pump_res, exit_res) =
+                tokio::join!(reader_io_handle, pump_handle, exit_handle);
+            // Close input_tx once the PTY child & reader finish so `writer_handle`
+            // unblocks immediately on natural exit (not only on `close_session`).
+            {
+                let (dead_tx, _) = mpsc::unbounded_channel();
+                *sup_rt.input_tx.lock().unwrap() = dead_tx;
+            }
+            let writer_res = writer_handle.await;
 
             let panic_msg = [&io_res, &pump_res, &writer_res]
                 .into_iter()
@@ -614,6 +641,400 @@ impl SessionManager {
                 finalize_session_recorder(&sup_rt, None, sup_data_dir.as_ref(), code);
                 emit_state_event(&sup_events, &sup_rt, SessionState::Exited, None, code, None, None);
             }
+        });
+
+        Ok(rt.info.lock().unwrap().clone())
+    }
+
+    /// Spawn a Mosh UDP roaming shell session using a saved Host's configuration.
+    pub fn create_mosh_session(&self, req: MoshConnectRequest) -> FlipResult<SessionInfo> {
+        let store = self
+            .store
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| FlipError::Storage("SessionManager store not attached".into()))?;
+        let spec = build_mosh_launch_spec(&store, &req)?;
+        self.create_command_pty_session(
+            SessionKind::Mosh,
+            spec.title,
+            &spec.program,
+            &spec.args,
+            &spec.env,
+            None,
+            Some(req.host_id),
+            req.cols,
+            req.rows,
+        )
+    }
+
+    /// Spawn a local Docker or Kubernetes exec PTY session.
+    pub fn create_container_session(&self, req: ContainerExecRequest) -> FlipResult<SessionInfo> {
+        let (program, args, title) = build_container_exec_command(&req)?;
+        self.create_command_pty_session(
+            SessionKind::Container,
+            title,
+            &program,
+            &args,
+            &[],
+            None,
+            None,
+            req.cols,
+            req.rows,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_command_pty_session(
+        &self,
+        kind: SessionKind,
+        title: String,
+        program: &str,
+        args: &[String],
+        env: &[(String, String)],
+        cwd: Option<&str>,
+        host_id: Option<String>,
+        cols: u16,
+        rows: u16,
+    ) -> FlipResult<SessionInfo> {
+        let spawned = spawn_command_pty(program, args, env, cwd, cols, rows)?;
+        let session_id = new_uuid_v7();
+        let info = SessionInfo {
+            session_id: session_id.clone(),
+            kind,
+            title,
+            shell: spawned.shell_path.clone(),
+            cwd: cwd.map(|s| s.to_string()),
+            host_id: host_id.clone(),
+            state: SessionState::Running,
+            connection_stage: None,
+            exit_code: None,
+            error: None,
+            error_payload: None,
+            negotiated_kex: None,
+            auto_reconnect: false,
+            reconnect_attempt: 0,
+            cols: cols.clamp(2, 1000),
+            rows: rows.clamp(1, 500),
+            pid: spawned.pid,
+            shell_integration_status: ShellIntegrationStatus::Unsupported,
+            recording_log_id: None,
+            created_at: now_iso_utc(),
+        };
+
+        let buffer = Arc::new(SessionBuffer::new(DEFAULT_RING_CAPACITY));
+        let (input_tx, mut input_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let input_queued_bytes = Arc::new(AtomicUsize::new(0));
+        let inflight_bytes = Arc::new(AtomicUsize::new(0));
+        let ack_notify = Arc::new(Notify::new());
+        let attached_flag = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(Notify::new());
+        let killer = spawned.child.clone_killer();
+        let metrics = Arc::new(SessionMetrics::default());
+        let store = self.store.lock().unwrap().clone();
+        let osc_tracker = CoreOscTracker::new(
+            session_id.clone(),
+            host_id,
+            ShellIntegrationStatus::Unsupported,
+        );
+
+        let rt = Arc::new(SessionRuntime {
+            info: Mutex::new(info.clone()),
+            buffer,
+            transport: SessionTransport::Local {
+                master: Mutex::new(spawned.master),
+                master_fd: spawned.master_fd,
+                killer: Mutex::new(Some(killer)),
+            },
+            input_tx: Mutex::new(input_tx),
+            input_queued_bytes: Arc::clone(&input_queued_bytes),
+            inflight_bytes,
+            ack_notify,
+            attached_flag,
+            shutdown,
+            logs: Mutex::new(VecDeque::new()),
+            osc_tracker: Mutex::new(osc_tracker),
+            recorder: Mutex::new(None),
+            store,
+            metrics: Arc::clone(&metrics),
+        });
+
+        self.sessions
+            .lock()
+            .unwrap()
+            .insert(session_id.clone(), Arc::clone(&rt));
+
+        if let Some(ref st) = self.store.lock().unwrap().clone()
+            && let Ok(cfg) = st.get_settings()
+            && cfg.recording.enabled
+        {
+            let _ = self.start_recording(&session_id, None, None);
+        }
+
+        let events_tx = self.events_tx.clone();
+        emit_state_event(&events_tx, &rt, SessionState::Running, None, None, None, None);
+
+        let mut pty_writer = spawned.writer;
+        let writer_queued = Arc::clone(&input_queued_bytes);
+        let writer_metrics = Arc::clone(&metrics);
+        let writer_handle = tokio::task::spawn_blocking(move || {
+            while let Some(data) = input_rx.blocking_recv() {
+                let len = data.len();
+                let mut offset = 0;
+                while offset < len {
+                    let end = (offset + INPUT_WRITE_CHUNK_BYTES).min(len);
+                    if pty_writer.write_all(&data[offset..end]).is_err() {
+                        writer_queued.fetch_sub(len, Ordering::AcqRel);
+                        return;
+                    }
+                    offset = end;
+                }
+                let _ = pty_writer.flush();
+                writer_queued.fetch_sub(len, Ordering::AcqRel);
+                writer_metrics
+                    .bytes_in
+                    .fetch_add(len as u64, Ordering::Relaxed);
+            }
+        });
+
+        let (raw_tx, mut raw_rx) = mpsc::channel::<Vec<u8>>(16);
+        let mut pty_reader = spawned.reader;
+        let reader_io_handle = tokio::task::spawn_blocking(move || {
+            let mut buf = vec![0u8; 32 * 1024];
+            loop {
+                match pty_reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if raw_tx.blocking_send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let pump_rt = Arc::clone(&rt);
+        let pump_shell_tx = self.shell_events_tx.clone();
+        let pump_handle = tokio::spawn(async move {
+            let mut batch = Vec::with_capacity(MAX_FRAME_BYTES);
+            while let Some(first) = raw_rx.recv().await {
+                batch.clear();
+                batch.extend_from_slice(&first);
+                while batch.len() < MAX_FRAME_BYTES {
+                    match raw_rx.try_recv() {
+                        Ok(more) => batch.extend_from_slice(&more),
+                        Err(_) => break,
+                    }
+                }
+                if wait_for_backpressure(&pump_rt).await {
+                    return;
+                }
+                push_batched_output(&pump_rt, &pump_shell_tx, &batch);
+            }
+        });
+
+        let mut child = spawned.child;
+        let exit_handle = tokio::task::spawn_blocking(move || match child.wait() {
+            Ok(status) => Some(status.exit_code() as i32),
+            Err(_) => None,
+        });
+
+        let sup_rt = Arc::clone(&rt);
+        let sup_events = self.events_tx.clone();
+        let sup_data_dir = self.data_dir.lock().unwrap().clone();
+        tokio::spawn(async move {
+            let (_io_res, _pump_res, exit_res) =
+                tokio::join!(reader_io_handle, pump_handle, exit_handle);
+            {
+                let (dead_tx, _) = mpsc::unbounded_channel();
+                *sup_rt.input_tx.lock().unwrap() = dead_tx;
+            }
+            let _writer_res = writer_handle.await;
+            if sup_rt.info.lock().unwrap().state == SessionState::Closed {
+                return;
+            }
+            let code = exit_res.ok().flatten();
+            finalize_session_recorder(&sup_rt, None, sup_data_dir.as_ref(), code);
+            emit_state_event(&sup_events, &sup_rt, SessionState::Exited, None, code, None, None);
+        });
+
+        Ok(rt.info.lock().unwrap().clone())
+    }
+
+    /// Open a POSIX serial console session (`/dev/cu.*`) integrated into SessionManager.
+    #[cfg(unix)]
+    pub fn create_serial_session(&self, req: SerialConnectRequest) -> FlipResult<SessionInfo> {
+        use std::os::fd::AsRawFd;
+
+        let (mut ser_reader, mut ser_writer) = open_serial_port(&req)?;
+        let session_id = new_uuid_v7();
+        let dev_name = Path::new(&req.port_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&req.port_path);
+        let info = SessionInfo {
+            session_id: session_id.clone(),
+            kind: SessionKind::Serial,
+            title: format!("{dev_name} ({})", req.baud_rate),
+            shell: format!("{} @ {}", req.port_path, req.baud_rate),
+            cwd: None,
+            host_id: None,
+            state: SessionState::Running,
+            connection_stage: None,
+            exit_code: None,
+            error: None,
+            error_payload: None,
+            negotiated_kex: None,
+            auto_reconnect: false,
+            reconnect_attempt: 0,
+            cols: req.cols.clamp(2, 1000),
+            rows: req.rows.clamp(1, 500),
+            pid: None,
+            shell_integration_status: ShellIntegrationStatus::Unsupported,
+            recording_log_id: None,
+            created_at: now_iso_utc(),
+        };
+
+        let buffer = Arc::new(SessionBuffer::new(DEFAULT_RING_CAPACITY));
+        let (input_tx, mut input_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let input_queued_bytes = Arc::new(AtomicUsize::new(0));
+        let inflight_bytes = Arc::new(AtomicUsize::new(0));
+        let ack_notify = Arc::new(Notify::new());
+        let attached_flag = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(Notify::new());
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let metrics = Arc::new(SessionMetrics::default());
+        let store = self.store.lock().unwrap().clone();
+        let osc_tracker = CoreOscTracker::new(
+            session_id.clone(),
+            None,
+            ShellIntegrationStatus::Unsupported,
+        );
+
+        let rt = Arc::new(SessionRuntime {
+            info: Mutex::new(info.clone()),
+            buffer,
+            transport: SessionTransport::Serial {
+                stop_flag: Arc::clone(&stop_flag),
+            },
+            input_tx: Mutex::new(input_tx),
+            input_queued_bytes: Arc::clone(&input_queued_bytes),
+            inflight_bytes,
+            ack_notify,
+            attached_flag,
+            shutdown,
+            logs: Mutex::new(VecDeque::new()),
+            osc_tracker: Mutex::new(osc_tracker),
+            recorder: Mutex::new(None),
+            store,
+            metrics: Arc::clone(&metrics),
+        });
+
+        self.sessions
+            .lock()
+            .unwrap()
+            .insert(session_id.clone(), Arc::clone(&rt));
+
+        if let Some(ref st) = self.store.lock().unwrap().clone()
+            && let Ok(cfg) = st.get_settings()
+            && cfg.recording.enabled
+        {
+            let _ = self.start_recording(&session_id, None, None);
+        }
+
+        let events_tx = self.events_tx.clone();
+        emit_state_event(&events_tx, &rt, SessionState::Running, None, None, None, None);
+
+        let writer_queued = Arc::clone(&input_queued_bytes);
+        let writer_metrics = Arc::clone(&metrics);
+        let writer_stop = Arc::clone(&stop_flag);
+        let writer_handle = tokio::task::spawn_blocking(move || {
+            while let Some(data) = input_rx.blocking_recv() {
+                if writer_stop.load(Ordering::Acquire) {
+                    writer_queued.fetch_sub(data.len(), Ordering::AcqRel);
+                    break;
+                }
+                let len = data.len();
+                if ser_writer.write_all(&data).is_err() {
+                    writer_queued.fetch_sub(len, Ordering::AcqRel);
+                    break;
+                }
+                let _ = ser_writer.flush();
+                writer_queued.fetch_sub(len, Ordering::AcqRel);
+                writer_metrics
+                    .bytes_in
+                    .fetch_add(len as u64, Ordering::Relaxed);
+            }
+        });
+
+        let (raw_tx, mut raw_rx) = mpsc::channel::<Vec<u8>>(16);
+        let reader_stop = Arc::clone(&stop_flag);
+        let reader_io_handle = tokio::task::spawn_blocking(move || {
+            let fd = ser_reader.as_raw_fd();
+            let mut buf = vec![0u8; 4096];
+            while !reader_stop.load(Ordering::Acquire) {
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let rc = unsafe { libc::poll(&mut pfd, 1, 100) };
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                if rc == 0 {
+                    continue;
+                }
+                if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+                    && (pfd.revents & libc::POLLIN) == 0
+                {
+                    break;
+                }
+                match ser_reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if raw_tx.blocking_send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let pump_rt = Arc::clone(&rt);
+        let pump_shell_tx = self.shell_events_tx.clone();
+        let pump_handle = tokio::spawn(async move {
+            while let Some(chunk) = raw_rx.recv().await {
+                if wait_for_backpressure(&pump_rt).await {
+                    return;
+                }
+                push_batched_output(&pump_rt, &pump_shell_tx, &chunk);
+            }
+        });
+
+        let sup_rt = Arc::clone(&rt);
+        let sup_events = self.events_tx.clone();
+        let sup_data_dir = self.data_dir.lock().unwrap().clone();
+        tokio::spawn(async move {
+            let (_io_res, _pump_res) = tokio::join!(reader_io_handle, pump_handle);
+            {
+                let (dead_tx, _) = mpsc::unbounded_channel();
+                *sup_rt.input_tx.lock().unwrap() = dead_tx;
+            }
+            let _ = writer_handle.await;
+            if sup_rt.info.lock().unwrap().state == SessionState::Closed {
+                return;
+            }
+            finalize_session_recorder(&sup_rt, None, sup_data_dir.as_ref(), Some(0));
+            emit_state_event(&sup_events, &sup_rt, SessionState::Exited, None, Some(0), None, None);
         });
 
         Ok(rt.info.lock().unwrap().clone())
@@ -754,7 +1175,7 @@ impl SessionManager {
                     }
                     (new_in_rx, new_resize_rx)
                 }
-                SessionTransport::Local { .. } => {
+                SessionTransport::Local { .. } | SessionTransport::Serial { .. } => {
                     return Err(FlipError::InvalidArgument(
                         "reconnect_ssh_session only applies to SSH sessions".into(),
                     ));
@@ -1511,6 +1932,7 @@ impl SessionManager {
                 SessionTransport::Local { master_fd, .. } => {
                     (master_fd.is_some_and(is_password_prompt_fd), false)
                 }
+                SessionTransport::Serial { .. } => (false, false),
                 SessionTransport::Ssh { .. } => (false, true),
             };
             if let Some(ref mut rec) = *rt.recorder.lock().unwrap() {
@@ -1548,6 +1970,7 @@ impl SessionManager {
             SessionTransport::Ssh { resize_tx, .. } => {
                 let _ = resize_tx.lock().unwrap().send((c, r));
             }
+            SessionTransport::Serial { .. } => {}
         }
         {
             let mut info = rt.info.lock().unwrap();
@@ -1566,7 +1989,7 @@ impl SessionManager {
             SessionTransport::Local { master_fd, .. } => {
                 Ok(master_fd.is_some_and(is_password_prompt_fd))
             }
-            SessionTransport::Ssh { .. } => Ok(false),
+            SessionTransport::Serial { .. } | SessionTransport::Ssh { .. } => Ok(false),
         }
     }
 
@@ -1600,6 +2023,9 @@ impl SessionManager {
         );
         rt.attached_flag.store(false, Ordering::Release);
         rt.buffer.detach();
+        // Drop the live input_tx so blocking PTY/Serial writer threads wake up immediately (no Arc cycle / FD leak!)
+        let (dead_tx, _) = mpsc::unbounded_channel();
+        *rt.input_tx.lock().unwrap() = dead_tx;
         rt.shutdown.notify_waiters();
         rt.ack_notify.notify_waiters();
 
@@ -1608,6 +2034,9 @@ impl SessionManager {
                 if let Some(mut k) = killer.lock().unwrap().take() {
                     let _ = k.kill();
                 }
+            }
+            SessionTransport::Serial { stop_flag } => {
+                stop_flag.store(true, Ordering::Release);
             }
             SessionTransport::Ssh {
                 cancel,

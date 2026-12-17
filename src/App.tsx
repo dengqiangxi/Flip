@@ -1,11 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { getCurrentWebview } from '@tauri-apps/api/webview';
 import type {
   AppSettings,
   AuthPromptRequest,
   AuthPromptResponse,
   BootstrapState,
+  BroadcastTabState,
   CommandBlock,
   ConnectionLogEntry,
+  ContainerTarget,
   GroupRecord,
   HostChainRecord,
   HostRecord,
@@ -17,6 +20,7 @@ import type {
   PaneNode,
   PasteConfirmation,
   PortForwardState,
+  SerialConnectRequest,
   SessionInfo,
   SftpTransferProgress,
   SnippetRecord,
@@ -27,26 +31,36 @@ import type {
   TabState,
   ThemeDefinition,
   VaultStatus,
+  WorkspacePresetRecord,
 } from './types';
 import { createTranslator } from './lib/i18n';
 import {
+  clipboardWriteText,
   closeSession,
+  connectContainerSession,
+  connectMoshSession,
+  connectSerialSession,
   connectSshSession,
   createLocalSession,
+  deleteWorkspacePreset,
   expandSnippetPreview,
   finishSmokeTest,
   getBootstrapState,
   getRuntimeMetrics,
   getUptimeMs,
+  icloudSyncNow,
   listGroups,
   listHostChains,
   listHosts,
   listIdentities,
   listKnownHosts,
+  listPfRules,
+  listPfStates,
   listSessions,
   listSnippets,
   listSshKeys,
   listThemes,
+  listWorkspacePresets,
   mcpRespondApproval,
   onAuthPromptRequested,
   onConnectionLog,
@@ -57,15 +71,28 @@ import {
   onSftpProgress,
   onShellEvent,
   reconnectSshSession,
+  resizeSession,
   respondAuthPrompt,
   saveSettings,
   saveWorkspace,
+  saveWorkspacePreset,
   sendTerminalInput,
+  sftpClose,
+  sftpOpen,
+  sftpUpload,
+  startPfRule,
   startSessionRecording,
   stopSessionRecording,
 } from './lib/ipc';
+import {
+  DEFAULT_HIGHLIGHT_SETTINGS,
+  extractSnippetCustomVars,
+  isDangerousSnippet,
+  posixQuotePath,
+} from './lib/highlighter';
 import { applyThemeCssVars, isLightTheme, UI_STYLE_PRESETS } from './lib/theme';
 import { ToastStack, type ToastMessage } from './components/ui/Controls';
+import { SnippetRunModal } from './components/SnippetRunModal';
 import {
   DEFAULT_SHORTCUTS,
   formatShortcutDisplay,
@@ -157,6 +184,13 @@ export const App: React.FC = () => {
   const [pasteRequest, setPasteRequest] = useState<PasteConfirmation | null>(null);
   const [bootError, setBootError] = useState<string | null>(null);
   const [zoomedPaneByTab, setZoomedPaneByTab] = useState<Record<string, string | null>>({});
+  const [broadcastByTab, setBroadcastByTab] = useState<Record<string, BroadcastTabState>>({});
+  const [broadcastProdConfirmTabId, setBroadcastProdConfirmTabId] = useState<string | null>(null);
+  const [snippetToRun, setSnippetToRun] = useState<SnippetRecord | null>(null);
+  const [workspacePresets, setWorkspacePresets] = useState<WorkspacePresetRecord[]>([]);
+  const [savePresetOpen, setSavePresetOpen] = useState(false);
+  const [savePresetName, setSavePresetName] = useState('');
+  const [isDragOverTerminal, setIsDragOverTerminal] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   const paneHandlesRef = useRef<Map<string, TerminalPaneHandle>>(new Map());
@@ -164,6 +198,15 @@ export const App: React.FC = () => {
   const firstOutputPromiseRef = useRef<{ resolve?: (sid: string) => void }>({});
   const visibleMsRef = useRef<number>(0);
   const smokeStartedRef = useRef(false);
+  const sessionsRef = useRef(sessions);
+  sessionsRef.current = sessions;
+  const activeTabIdRef = useRef(activeTabId);
+  activeTabIdRef.current = activeTabId;
+  const activeSectionRef = useRef(activeSection);
+  activeSectionRef.current = activeSection;
+  const tabsRef = useRef(tabs);
+  tabsRef.current = tabs;
+  const autoSyncTriggeredRef = useRef(false);
 
   const activeTheme = useMemo<ThemeDefinition | null>(() => {
     if (!themes.length) return null;
@@ -195,7 +238,7 @@ export const App: React.FC = () => {
 
   const refreshEntities = useCallback(async () => {
     try {
-      const [h, g, id, k, kh, sn, ch] = await Promise.all([
+      const [h, g, id, k, kh, sn, ch, pr] = await Promise.all([
         listHosts(),
         listGroups(),
         listIdentities(),
@@ -203,6 +246,7 @@ export const App: React.FC = () => {
         listKnownHosts(),
         listSnippets(),
         listHostChains(),
+        listWorkspacePresets(),
       ]);
       setHosts(h);
       setGroups(g);
@@ -211,25 +255,46 @@ export const App: React.FC = () => {
       setKnownHosts(kh);
       setSnippets(sn);
       setHostChains(ch);
+      setWorkspacePresets(pr);
     } catch {
       // ignore transient errors during boot
     }
   }, []);
 
-  const spawnLocalPane = useCallback(async (): Promise<{
-    pane: PaneNode;
-    info: SessionInfo;
-  }> => {
-    const info = await createLocalSession();
-    setSessions((prev) => ({ ...prev, [info.sessionId]: info }));
-    const pane: PaneNode = {
-      kind: 'pane',
-      id: nextUiId('pane'),
-      sessionId: info.sessionId,
-      title: info.title,
-    };
-    return { pane, info };
+  const estimateViewportGrid = useCallback((): { cols: number; rows: number } => {
+    const stage = document.querySelector('.viewport-frame') as HTMLElement | null;
+    const width = stage?.clientWidth || Math.max(320, window.innerWidth - 72);
+    const height = stage?.clientHeight || Math.max(240, window.innerHeight - 92);
+    const rootStyle = getComputedStyle(document.documentElement);
+    const fontSize = parseFloat(rootStyle.getPropertyValue('--term-font-size')) || 13.5;
+    const charW = fontSize * 0.605;
+    const lineH = fontSize * 1.38;
+    const cols = Math.max(20, Math.min(300, Math.floor((width - 28) / charW)));
+    const rows = Math.max(8, Math.min(120, Math.floor((height - 56) / lineH)));
+    return { cols, rows };
   }, []);
+
+  const spawnLocalPane = useCallback(
+    async (dims?: { cols?: number; rows?: number }): Promise<{
+      pane: PaneNode;
+      info: SessionInfo;
+    }> => {
+      const target = dims?.cols && dims?.rows ? dims : estimateViewportGrid();
+      const info = await createLocalSession({
+        cols: target.cols,
+        rows: target.rows,
+      });
+      setSessions((prev) => ({ ...prev, [info.sessionId]: info }));
+      const pane: PaneNode = {
+        kind: 'pane',
+        id: nextUiId('pane'),
+        sessionId: info.sessionId,
+        title: info.title,
+      };
+      return { pane, info };
+    },
+    [estimateViewportGrid],
+  );
 
   const openSshTab = useCallback(
     async (request: SshConnectRequest) => {
@@ -259,6 +324,99 @@ export const App: React.FC = () => {
     [hosts],
   );
 
+  const openMoshTab = useCallback(
+    async (host: HostRecord) => {
+      try {
+        const info = await connectMoshSession({ hostId: host.id });
+        setSessions((prev) => ({ ...prev, [info.sessionId]: info }));
+        const pane: PaneNode = {
+          kind: 'pane',
+          id: nextUiId('pane'),
+          sessionId: info.sessionId,
+          title: info.title,
+        };
+        const tab: TabState = {
+          id: nextUiId('tab'),
+          title: info.title,
+          root: pane,
+          activePaneId: pane.id,
+          envTag: inferHostEnv(host),
+        };
+        setTabs((prev) => [...prev, tab]);
+        setActiveTabId(tab.id);
+        setActiveSection('terminals');
+      } catch (err) {
+        const msg = (err as { detail?: string })?.detail || String(err);
+        pushToast(`Mosh: ${msg}`, 'danger');
+      }
+    },
+    [pushToast],
+  );
+
+  const openContainerTab = useCallback(
+    async (target: ContainerTarget) => {
+      try {
+        const info = await connectContainerSession({
+          runtime: target.runtime,
+          name: target.name,
+          namespace: target.namespace,
+          containerName: target.containerName,
+          context: target.context,
+        });
+        setSessions((prev) => ({ ...prev, [info.sessionId]: info }));
+        const pane: PaneNode = {
+          kind: 'pane',
+          id: nextUiId('pane'),
+          sessionId: info.sessionId,
+          title: info.title,
+        };
+        const tab: TabState = {
+          id: nextUiId('tab'),
+          title: info.title,
+          root: pane,
+          activePaneId: pane.id,
+          envTag: inferEnvFromText(`${target.namespace ?? ''} ${target.name}`),
+        };
+        setTabs((prev) => [...prev, tab]);
+        setActiveTabId(tab.id);
+        setActiveSection('terminals');
+      } catch (err) {
+        const msg = (err as { detail?: string })?.detail || String(err);
+        pushToast(msg, 'danger');
+      }
+    },
+    [pushToast],
+  );
+
+  const openSerialTab = useCallback(
+    async (req: SerialConnectRequest) => {
+      try {
+        const info = await connectSerialSession(req);
+        setSessions((prev) => ({ ...prev, [info.sessionId]: info }));
+        const pane: PaneNode = {
+          kind: 'pane',
+          id: nextUiId('pane'),
+          sessionId: info.sessionId,
+          title: info.title,
+        };
+        const tab: TabState = {
+          id: nextUiId('tab'),
+          title: info.title,
+          root: pane,
+          activePaneId: pane.id,
+          envTag: 'local',
+        };
+        setTabs((prev) => [...prev, tab]);
+        setActiveTabId(tab.id);
+        setActiveSection('terminals');
+      } catch (err) {
+        const msg = (err as { detail?: string })?.detail || String(err);
+        pushToast(msg, 'danger');
+      }
+    },
+    [pushToast],
+  );
+
   const hydratePersistedNode = useCallback(
     async (node: PersistedLayoutNode): Promise<SplitNode> => {
       if (node.kind === 'split' && node.first && node.second && node.direction) {
@@ -274,6 +432,23 @@ export const App: React.FC = () => {
           first,
           second,
         };
+      }
+      if (node.hostId) {
+        try {
+          const info = node.useMosh
+            ? await connectMoshSession({ hostId: node.hostId })
+            : await connectSshSession({ hostId: node.hostId });
+          setSessions((prev) => ({ ...prev, [info.sessionId]: info }));
+          setConnectionLogs((prev) => ({ ...prev, [info.sessionId]: [] }));
+          return {
+            kind: 'pane',
+            id: nextUiId('pane'),
+            sessionId: info.sessionId,
+            title: info.title,
+          };
+        } catch {
+          // Fall back to local pane if host no longer exists or mosh unavailable
+        }
       }
       const { pane } = await spawnLocalPane();
       return pane;
@@ -343,6 +518,36 @@ export const App: React.FC = () => {
           });
           if (ev.connectionStage === 'connected') {
             void refreshEntities();
+            // P1-3: Auto-start any enabled Port Forward rules marked `autoStart` for this host
+            if (ev.hostId) {
+              const targetHostId = ev.hostId;
+              void Promise.all([listPfRules(), listPfStates()])
+                .then(async ([rules, states]) => {
+                  const runningIds = new Set(
+                    states.filter((s) => s.status === 'running').map((s) => s.ruleId),
+                  );
+                  for (const rule of rules) {
+                    if (
+                      rule.hostId === targetHostId &&
+                      rule.enabled &&
+                      rule.autoStart &&
+                      !runningIds.has(rule.id)
+                    ) {
+                      try {
+                        const st = await startPfRule(rule.id, null, null);
+                        setPfStates((prev) => ({ ...prev, [st.ruleId]: st }));
+                        pushToast(
+                          `Auto-started tunnel :${st.boundPort ?? rule.localPort} (${rule.ruleType})`,
+                          'ok',
+                        );
+                      } catch {
+                        // ignore individual auto-start failure
+                      }
+                    }
+                  }
+                })
+                .catch(() => {});
+            }
           }
         });
 
@@ -700,6 +905,12 @@ export const App: React.FC = () => {
         delete copy[tabId];
         return copy;
       });
+      setBroadcastByTab((prev) => {
+        if (!(tabId in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[tabId];
+        return copy;
+      });
       setTabs((prev) => {
         const next = prev.filter((tb) => tb.id !== tabId);
         if (activeTabId === tabId) {
@@ -721,7 +932,28 @@ export const App: React.FC = () => {
         await handleNewTab();
         return;
       }
-      const { pane } = await spawnLocalPane();
+
+      // Compute exact post-split dimensions BEFORE spawning so:
+      // 1) the existing pane receives SIGWINCH immediately (preventing zsh PROMPT_SP width races)
+      // 2) the new pane's PTY spawns at its real split dimensions from byte 0
+      const activePane =
+        findPane(targetTab.root, targetTab.activePaneId) ?? collectPanes(targetTab.root)[0];
+      const liveDims = activePane
+        ? paneHandlesRef.current.get(activePane.sessionId)?.getDimensions()
+        : undefined;
+      const fallbackDims = estimateViewportGrid();
+      const curCols = liveDims?.cols || fallbackDims.cols;
+      const curRows = liveDims?.rows || fallbackDims.rows;
+      const targetCols =
+        direction === 'horizontal' ? Math.max(10, Math.floor((curCols - 1) / 2)) : curCols;
+      const targetRows =
+        direction === 'vertical' ? Math.max(4, Math.floor((curRows - 2) / 2)) : curRows;
+
+      if (activePane) {
+        void resizeSession(activePane.sessionId, targetCols, targetRows).catch(() => {});
+      }
+
+      const { pane } = await spawnLocalPane({ cols: targetCols, rows: targetRows });
       setZoomedPaneByTab((prev) => (prev[tid] ? { ...prev, [tid]: null } : prev));
       setTabs((prev) =>
         prev.map((tb) => {
@@ -736,7 +968,7 @@ export const App: React.FC = () => {
       setActiveTabId(tid);
       setActiveSection('terminals');
     },
-    [tabs, activeTabId, handleNewTab, spawnLocalPane],
+    [tabs, activeTabId, handleNewTab, spawnLocalPane, estimateViewportGrid],
   );
 
   const handleClosePane = useCallback(
@@ -752,6 +984,22 @@ export const App: React.FC = () => {
             return copy;
           }
           return prev;
+        });
+        setBroadcastByTab((prev) => {
+          const cur = prev[ownerTab.id];
+          if (!cur) return prev;
+          if (remaining.length <= 1) {
+            const copy = { ...prev };
+            delete copy[ownerTab.id];
+            return copy;
+          }
+          return {
+            ...prev,
+            [ownerTab.id]: {
+              ...cur,
+              selectedPaneIds: cur.selectedPaneIds.filter((id) => id !== paneId),
+            },
+          };
         });
       }
       setTabs((prev) => {
@@ -794,12 +1042,17 @@ export const App: React.FC = () => {
 
   const handleReopenPane = useCallback(
     async (paneId: string) => {
-      const { info } = await spawnLocalPane();
+      const owner = tabs.find((tb) => findPane(tb.root, paneId));
+      const oldPane = owner ? findPane(owner.root, paneId) : null;
+      const dims = oldPane
+        ? paneHandlesRef.current.get(oldPane.sessionId)?.getDimensions()
+        : undefined;
+      const { info } = await spawnLocalPane(dims);
       setTabs((prev) =>
         prev.map((tb) => {
-          const oldPane = findPane(tb.root, paneId);
-          if (!oldPane) return tb;
-          void closeSession(oldPane.sessionId);
+          const found = findPane(tb.root, paneId);
+          if (!found) return tb;
+          void closeSession(found.sessionId);
           return {
             ...tb,
             root: replacePaneSession(tb.root, paneId, info.sessionId, info.title),
@@ -807,7 +1060,7 @@ export const App: React.FC = () => {
         }),
       );
     },
-    [spawnLocalPane],
+    [tabs, spawnLocalPane],
   );
 
   const handleReconnectSsh = useCallback(async (sessionId: string) => {
@@ -902,6 +1155,7 @@ export const App: React.FC = () => {
         }
       }
       setZoomedPaneByTab((prev) => (prev[keepTabId] ? { [keepTabId]: prev[keepTabId] } : {}));
+      setBroadcastByTab((prev) => (prev[keepTabId] ? { [keepTabId]: prev[keepTabId] } : {}));
       setTabs((prev) => prev.filter((tb) => tb.id === keepTabId));
       setActiveTabId(keepTabId);
     },
@@ -1011,11 +1265,304 @@ export const App: React.FC = () => {
     [],
   );
 
+  // P0-2: Native Tauri Finder Drag-and-Drop directly onto active Terminal canvas
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    void getCurrentWebview()
+      .onDragDropEvent((event) => {
+        if (activeSectionRef.current !== 'terminals') {
+          setIsDragOverTerminal(false);
+          return;
+        }
+        const payload = event.payload;
+        if (payload.type === 'enter' || payload.type === 'over') {
+          setIsDragOverTerminal(true);
+        } else if (payload.type === 'leave') {
+          setIsDragOverTerminal(false);
+        } else if (payload.type === 'drop') {
+          setIsDragOverTerminal(false);
+          const paths = payload.paths;
+          if (!paths || paths.length === 0) return;
+          const curTab = tabsRef.current.find((tb) => tb.id === activeTabIdRef.current);
+          if (!curTab) return;
+          const pane = findPane(curTab.root, curTab.activePaneId) ?? collectPanes(curTab.root)[0];
+          if (!pane) return;
+          const sess = sessionsRef.current[pane.sessionId];
+          if (sess?.kind === 'ssh' && sess.hostId && sess.state === 'running') {
+            const destDir = (sess.cwd || '.').replace(/\/+$/, '') || '/';
+            pushToast(`Uploading ${paths.length} file(s) -> ${destDir}…`, 'info');
+            void sftpOpen({ hostId: sess.hostId }, sess.sessionId)
+              .then(async (sf) => {
+                try {
+                  for (const localPath of paths) {
+                    const name = localPath.split('/').filter(Boolean).pop() || 'upload.bin';
+                    const remotePath = destDir === '/' ? `/${name}` : `${destDir}/${name}`;
+                    await sftpUpload(sf.sftpId, localPath, remotePath);
+                  }
+                  pushToast(`Uploaded ${paths.length} file(s) to ${destDir}`, 'ok');
+                } finally {
+                  void sftpClose(sf.sftpId);
+                }
+              })
+              .catch((err) => {
+                pushToast(
+                  `Upload failed: ${(err as { detail?: string })?.detail || String(err)}`,
+                  'danger',
+                );
+              });
+          } else {
+            const quoted = paths.map(posixQuotePath).join(' ') + ' ';
+            void sendTerminalInput(pane.sessionId, quoted);
+            paneHandlesRef.current.get(pane.sessionId)?.focus();
+          }
+        }
+      })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      unlisten?.();
+    };
+  }, [pushToast]);
+
+  // P0-4: Sleep/Wake & Network-Online Smart SSH Auto-Reconnect
+  useEffect(() => {
+    let lastWall = Date.now();
+    const triggerSmartReconnect = (reason: string) => {
+      const list = Object.values(sessionsRef.current).filter(
+        (s) => s.kind === 'ssh' && s.autoReconnect && (s.state === 'exited' || s.state === 'failed'),
+      );
+      if (list.length === 0) return;
+      pushToast(`${reason}: reconnecting ${list.length} SSH session(s)…`, 'info');
+      for (const s of list) {
+        void reconnectSshSession(s.sessionId)
+          .then((info) => setSessions((prev) => ({ ...prev, [s.sessionId]: info })))
+          .catch(() => {});
+      }
+    };
+    const onOnline = () => triggerSmartReconnect('Network restored');
+    window.addEventListener('online', onOnline);
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      const gap = now - lastWall;
+      lastWall = now;
+      if (gap > 20_000) {
+        triggerSmartReconnect('System wake detected');
+      }
+    }, 10_000);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.clearInterval(timer);
+    };
+  }, [pushToast]);
+
+  // P1-1: Optional iCloud Drive Auto-Sync on Startup (zero blocking, Vault must be unlocked)
+  useEffect(() => {
+    if (
+      autoSyncTriggeredRef.current ||
+      !bootstrap ||
+      bootstrap.smokeMode ||
+      !settings?.icloudSync?.enabled ||
+      !settings?.icloudSync?.autoSync ||
+      !vault?.unlocked
+    ) {
+      return;
+    }
+    autoSyncTriggeredRef.current = true;
+    void icloudSyncNow()
+      .then(async (rep) => {
+        if (rep.direction === 'merged' || rep.direction === 'pulled') {
+          await refreshEntities();
+        }
+        pushToast(`iCloud Sync (${rep.direction})`, 'ok');
+      })
+      .catch(() => {
+        // Silent if passphrase not set yet or iCloud offline
+      });
+  }, [bootstrap, settings?.icloudSync?.enabled, settings?.icloudSync?.autoSync, vault?.unlocked, refreshEntities, pushToast]);
+
+  const handleBroadcastInput = useCallback(
+    (tabId: string, sourcePaneId: string, data: string | Uint8Array) => {
+      const tab = tabs.find((tb) => tb.id === tabId);
+      if (!tab) return;
+      const bc = broadcastByTab[tabId];
+      const panes = collectPanes(tab.root);
+      const targets =
+        bc?.mode === 'all'
+          ? panes
+          : bc?.mode === 'selected'
+            ? panes.filter((p) => bc.selectedPaneIds.includes(p.id))
+            : panes.filter((p) => p.id === sourcePaneId);
+      for (const p of targets) {
+        const st = sessions[p.sessionId]?.state;
+        if (st === 'exited' || st === 'failed' || st === 'closed') continue;
+        void sendTerminalInput(p.sessionId, data);
+      }
+    },
+    [tabs, broadcastByTab, sessions],
+  );
+
+  const enableBroadcastForTab = useCallback(
+    (tabId: string, mode: 'all' | 'selected') => {
+      const tab = tabs.find((tb) => tb.id === tabId);
+      const paneIds = tab ? collectPanes(tab.root).map((p) => p.id) : [];
+      setBroadcastByTab((prev) => ({
+        ...prev,
+        [tabId]: { mode, selectedPaneIds: paneIds },
+      }));
+    },
+    [tabs],
+  );
+
+  const handleCycleBroadcast = useCallback(
+    (tabId?: string) => {
+      const tid = tabId ?? activeTabId;
+      const tab = tabs.find((tb) => tb.id === tid);
+      if (!tab || collectPanes(tab.root).length <= 1) return;
+      const cur = broadcastByTab[tid]?.mode ?? 'off';
+      if (cur === 'off') {
+        const hasProd =
+          tab.envTag === 'prod' ||
+          collectPanes(tab.root).some((p) => {
+            const s = sessions[p.sessionId];
+            const h = s?.hostId ? hosts.find((x) => x.id === s.hostId) : undefined;
+            return h ? inferHostEnv(h) === 'prod' : false;
+          });
+        if (hasProd) {
+          setBroadcastProdConfirmTabId(tid);
+          return;
+        }
+        enableBroadcastForTab(tid, 'all');
+        pushToast(t('broadcast.all'), 'warn');
+      } else if (cur === 'all') {
+        enableBroadcastForTab(tid, 'selected');
+        pushToast(t('broadcast.selected'), 'info');
+      } else {
+        setBroadcastByTab((prev) => {
+          const next = { ...prev };
+          delete next[tid];
+          return next;
+        });
+        pushToast(t('broadcast.off'), 'info');
+      }
+    },
+    [activeTabId, tabs, broadcastByTab, sessions, hosts, enableBroadcastForTab, pushToast, t],
+  );
+
+  const handleToggleBroadcastPane = useCallback((tabId: string, paneId: string) => {
+    setBroadcastByTab((prev) => {
+      const cur = prev[tabId];
+      if (!cur || cur.mode !== 'selected') return prev;
+      const exists = cur.selectedPaneIds.includes(paneId);
+      const nextIds = exists
+        ? cur.selectedPaneIds.filter((id) => id !== paneId)
+        : [...cur.selectedPaneIds, paneId];
+      return { ...prev, [tabId]: { ...cur, selectedPaneIds: nextIds } };
+    });
+  }, []);
+
+  const handleTriggerSnippet = useCallback(
+    (sn: SnippetRecord) => {
+      if (!activeSessionId) {
+        setActiveSection('snippets');
+        return;
+      }
+      const activeTabObj = tabs.find((tb) => tb.id === activeTabId);
+      const needsInteractiveModal =
+        extractSnippetCustomVars(sn.script).length > 0 ||
+        Boolean(sn.confirmBeforeRun) ||
+        isDangerousSnippet(sn.script) ||
+        activeTabObj?.envTag === 'prod';
+      if (needsInteractiveModal) {
+        setSnippetToRun(sn);
+      } else {
+        void expandSnippetPreview(sn.script, activeSnippetContext).then((res) => {
+          handleSendSnippet(res.resolved, false);
+        });
+      }
+    },
+    [activeSessionId, tabs, activeTabId, activeSnippetContext, handleSendSnippet],
+  );
+
+  const handleSaveCurrentPreset = useCallback(async () => {
+    const name = savePresetName.trim();
+    if (!name || tabs.length === 0) return;
+    try {
+      const layoutJson = serializeWorkspaceLayout(tabs, activeTabId, sessions);
+      await saveWorkspacePreset(name, layoutJson);
+      setSavePresetOpen(false);
+      setSavePresetName('');
+      await refreshEntities();
+      pushToast(`Saved preset "${name}"`, 'ok');
+    } catch (err) {
+      pushToast((err as { detail?: string })?.detail || String(err), 'danger');
+    }
+  }, [savePresetName, tabs, activeTabId, sessions, refreshEntities, pushToast]);
+
+  const handleLaunchPreset = useCallback(
+    async (preset: WorkspacePresetRecord) => {
+      const parsed = parseWorkspaceLayout(preset.layoutJson);
+      if (!parsed) return;
+      const collectHostIds = (node: PersistedLayoutNode): string[] => {
+        if (node.kind === 'split') {
+          return [
+            ...(node.first ? collectHostIds(node.first) : []),
+            ...(node.second ? collectHostIds(node.second) : []),
+          ];
+        }
+        return node.hostId ? [node.hostId] : [];
+      };
+      try {
+        const newTabs: TabState[] = [];
+        for (const pt of parsed.tabs) {
+          const root = await hydratePersistedNode(pt.root);
+          const panes = collectPanes(root);
+          const matchedTags = collectHostIds(pt.root)
+            .map((hid) => hosts.find((h) => h.id === hid))
+            .filter((h): h is HostRecord => Boolean(h))
+            .map((h) => inferHostEnv(h));
+          const derivedEnv = matchedTags.includes('prod')
+            ? 'prod'
+            : matchedTags.includes('staging')
+              ? 'staging'
+              : matchedTags.includes('dev')
+                ? 'dev'
+                : (matchedTags[0] ?? undefined);
+          newTabs.push({
+            id: nextUiId('tab'),
+            title: pt.title || panes[0]?.title || 'shell',
+            root,
+            activePaneId: panes[0].id,
+            envTag: derivedEnv,
+          });
+        }
+        if (newTabs.length > 0) {
+          setTabs((prev) => [...prev, ...newTabs]);
+          setActiveTabId(newTabs[0].id);
+          setActiveSection('terminals');
+          pushToast(`Launched "${preset.name}"`, 'ok');
+        }
+      } catch (err) {
+        pushToast((err as { detail?: string })?.detail || String(err), 'danger');
+      }
+    },
+    [hydratePersistedNode, hosts, pushToast],
+  );
+
   // Global keyboard shortcuts (driven dynamically by settings.shortcuts, §6.12)
   useEffect(() => {
     const sc = { ...DEFAULT_SHORTCUTS, ...(settings?.shortcuts ?? {}) };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (settingsOpen || pasteRequest || promptQueue.length > 0 || mcpApprovalQueue.length > 0) {
+      if (
+        settingsOpen ||
+        pasteRequest ||
+        promptQueue.length > 0 ||
+        mcpApprovalQueue.length > 0 ||
+        Boolean(snippetToRun) ||
+        Boolean(broadcastProdConfirmTabId) ||
+        savePresetOpen
+      ) {
         return;
       }
       const target = e.target as HTMLElement | null;
@@ -1069,6 +1616,15 @@ export const App: React.FC = () => {
         !historyOpen &&
         (e.metaKey || e.ctrlKey) &&
         e.shiftKey &&
+        e.key.toLowerCase() === 'b'
+      ) {
+        e.preventDefault();
+        handleCycleBroadcast();
+      } else if (
+        !paletteOpen &&
+        !historyOpen &&
+        (e.metaKey || e.ctrlKey) &&
+        e.shiftKey &&
         e.key === 'Enter'
       ) {
         e.preventDefault();
@@ -1093,6 +1649,9 @@ export const App: React.FC = () => {
     pasteRequest,
     promptQueue.length,
     mcpApprovalQueue.length,
+    snippetToRun,
+    broadcastProdConfirmTabId,
+    savePresetOpen,
     tabs,
     activeTabId,
     handleNewTab,
@@ -1101,6 +1660,7 @@ export const App: React.FC = () => {
     handleSwitchTabDelta,
     handleToggleSidebar,
     handleToggleZoomPane,
+    handleCycleBroadcast,
   ]);
 
   const paletteCommands = useMemo<PaletteCommand[]>(() => {
@@ -1229,6 +1789,59 @@ export const App: React.FC = () => {
         run: () => handleToggleZoomPane(),
       },
       {
+        id: 'toggle-broadcast',
+        label: t('broadcast.title'),
+        shortcut: '⌘⇧B',
+        keywords: 'broadcast input sync panes cluster multi',
+        run: () => handleCycleBroadcast(),
+      },
+      {
+        id: 'toggle-highlight',
+        label: t('highlight.enable'),
+        keywords: 'highlight keyword regex color error warn',
+        run: () => {
+          if (!settings) return;
+          const cur = settings.highlight ?? DEFAULT_HIGHLIGHT_SETTINGS;
+          const nextEnabled = !cur.enabled;
+          void handleSaveSettings({
+            ...settings,
+            highlight: { ...cur, enabled: nextEnabled },
+          });
+          pushToast(nextEnabled ? 'Keyword Highlight: ON' : 'Keyword Highlight: OFF', 'ok');
+        },
+      },
+      {
+        id: 'copy-last-output',
+        label: t('block.copyLastOutput'),
+        keywords: 'copy block output last command',
+        run: () => {
+          if (!activeSessionId) return;
+          const text = paneHandlesRef.current.get(activeSessionId)?.getLastBlockOutput() ?? '';
+          if (text) {
+            void clipboardWriteText(text);
+            pushToast(t('block.copyOutput'), 'ok');
+          }
+        },
+      },
+      {
+        id: 'save-preset',
+        label: t('presets.saveCurrent'),
+        keywords: 'workspace layout preset save template',
+        run: () => {
+          setSavePresetName('');
+          setSavePresetOpen(true);
+        },
+      },
+      {
+        id: 'icloud-sync-now',
+        label: t('sync.now'),
+        keywords: 'icloud drive sync encrypted backup cloud',
+        run: () => {
+          setSettingsTab('sync');
+          setSettingsOpen(true);
+        },
+      },
+      {
         id: 'toggle-language',
         label: t('palette.toggleLang'),
         keywords: 'language chinese english i18n zh en',
@@ -1257,23 +1870,25 @@ export const App: React.FC = () => {
       });
     }
 
+    for (const pr of workspacePresets) {
+      cmds.push({
+        id: `preset-${pr.id}`,
+        label: `${t('presets.launch')}: ${pr.name}`,
+        keywords: `preset workspace layout ${pr.name}`,
+        run: () => void handleLaunchPreset(pr),
+      });
+    }
+
     for (const sn of snippets) {
       cmds.push({
         id: `snippet-${sn.id}`,
         label: sn.label,
-        subtitle: sn.script.split('\n')[0].slice(0, 48),
+        subtitle: sn.folder
+          ? `[${sn.folder}] ${sn.script.split('\n')[0].slice(0, 40)}`
+          : sn.script.split('\n')[0].slice(0, 48),
         category: 'snippet',
-        keywords: `snippet command ${sn.label} ${sn.tags.join(' ')} ${sn.script}`,
-        run: () => {
-          if (!activeSessionId) {
-            setActiveSection('snippets');
-            return;
-          }
-          // Safe default (§6.18): expand variables and paste without automatic Enter
-          void expandSnippetPreview(sn.script, activeSnippetContext).then((res) => {
-            handleSendSnippet(res.resolved, false);
-          });
-        },
+        keywords: `snippet command ${sn.label} ${sn.folder ?? ''} ${sn.tags.join(' ')} ${sn.script}`,
+        run: () => handleTriggerSnippet(sn),
       });
     }
 
@@ -1337,6 +1952,10 @@ export const App: React.FC = () => {
     pushToast,
     handleToggleSidebar,
     handleToggleZoomPane,
+    handleCycleBroadcast,
+    handleTriggerSnippet,
+    handleLaunchPreset,
+    workspacePresets,
     handleSaveSettings,
   ]);
 
@@ -1418,6 +2037,8 @@ export const App: React.FC = () => {
           sidebarCollapsed={settings.appearance.sidebarCollapsed}
           isActiveTabSplit={isActiveTabSplit}
           isActivePaneZoomed={isActivePaneZoomed}
+          broadcastMode={activeTabObj ? (broadcastByTab[activeTabObj.id]?.mode ?? 'off') : 'off'}
+          presets={workspacePresets}
           t={t}
           onSelectTab={(id) => {
             setActiveTabId(id);
@@ -1432,6 +2053,13 @@ export const App: React.FC = () => {
           onSplitDown={(tid) => void handleSplitActivePane('vertical', tid)}
           onToggleSidebar={handleToggleSidebar}
           onToggleZoom={() => handleToggleZoomPane()}
+          onCycleBroadcast={() => handleCycleBroadcast()}
+          onSavePreset={() => {
+            setSavePresetName('');
+            setSavePresetOpen(true);
+          }}
+          onLaunchPreset={(p) => void handleLaunchPreset(p)}
+          onDeletePreset={(id) => void deleteWorkspacePreset(id).then(refreshEntities)}
           onOpenSftpForTab={handleOpenSftpForTab}
           onOpenPalette={() => setPaletteOpen(true)}
         />
@@ -1450,6 +2078,9 @@ export const App: React.FC = () => {
               t={t}
               onRefresh={refreshEntities}
               onConnectHost={(h) => void openSshTab({ hostId: h.id })}
+              onConnectMoshHost={(h) => void openMoshTab(h)}
+              onConnectContainer={(ct) => void openContainerTab(ct)}
+              onConnectSerial={(req) => void openSerialTab(req)}
               onOpenSftpHost={(h) => {
                 setPendingSftpOpen({ hostId: h.id });
                 setActiveSection('sftp');
@@ -1515,6 +2146,7 @@ export const App: React.FC = () => {
               t={t}
               onRefresh={refreshEntities}
               onSendSnippet={handleSendSnippet}
+              onRunSnippetRecord={handleTriggerSnippet}
             />
           )}
 
@@ -1561,6 +2193,8 @@ export const App: React.FC = () => {
                   searchOpen={searchOpen}
                   envTag={tab.envTag ?? null}
                   mcpClientName={tab.mcpClientName ?? null}
+                  broadcastState={broadcastByTab[tab.id]}
+                  isDragOver={visible && isDragOverTerminal}
                   sessions={sessions}
                   connectionLogs={connectionLogs}
                   commandBlocks={commandBlocks}
@@ -1575,6 +2209,10 @@ export const App: React.FC = () => {
                     )
                   }
                   onToggleZoomPane={(paneId) => handleToggleZoomPane(tab.id, paneId)}
+                  onToggleBroadcastPane={(paneId) => handleToggleBroadcastPane(tab.id, paneId)}
+                  onBroadcastInput={(sourcePaneId, data) =>
+                    handleBroadcastInput(tab.id, sourcePaneId, data)
+                  }
                   onResizeSplit={(splitId, ratio) =>
                     setTabs((prev) =>
                       prev.map((tb) =>
@@ -1625,6 +2263,7 @@ export const App: React.FC = () => {
         initialTab={settingsTab}
         settings={settings}
         themes={themes}
+        hosts={hosts}
         vault={vault}
         dataDir={bootstrap.dataDir}
         defaultShell={bootstrap.defaultShell}
@@ -1683,6 +2322,94 @@ export const App: React.FC = () => {
         onClose={() => setHistoryOpen(false)}
         onRunCommand={handleRunSnippet}
       />
+
+      <SnippetRunModal
+        snippet={snippetToRun}
+        context={activeSnippetContext}
+        targetEnvTag={activeTabObj?.envTag ?? null}
+        t={t}
+        onExecute={(expanded, enter) => handleSendSnippet(expanded, enter)}
+        onClose={() => setSnippetToRun(null)}
+      />
+
+      {broadcastProdConfirmTabId && (
+        <div className="modal-backdrop" onMouseDown={() => setBroadcastProdConfirmTabId(null)}>
+          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h3 className="text-danger">{t('broadcast.prodWarnTitle')}</h3>
+            </div>
+            <div className="modal-body">
+              <div className="warn-box">{t('broadcast.prodWarnBody')}</div>
+            </div>
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => setBroadcastProdConfirmTabId(null)}
+              >
+                {t('auth.cancel')}
+              </button>
+              <button
+                type="button"
+                className="btn-danger"
+                onClick={() => {
+                  const tid = broadcastProdConfirmTabId;
+                  setBroadcastProdConfirmTabId(null);
+                  enableBroadcastForTab(tid, 'all');
+                  pushToast(t('broadcast.all'), 'warn');
+                }}
+              >
+                {t('broadcast.confirmEnable')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {savePresetOpen && (
+        <div className="modal-backdrop" onMouseDown={() => setSavePresetOpen(false)}>
+          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleSaveCurrentPreset();
+              }}
+            >
+              <div className="modal-header">
+                <h3>{t('presets.saveCurrent')}</h3>
+              </div>
+              <div className="modal-body form-grid">
+                <label className="form-row">
+                  <span>{t('hosts.label')}</span>
+                  <input
+                    required
+                    autoFocus
+                    value={savePresetName}
+                    placeholder="Production Release 2x2"
+                    onChange={(e) => setSavePresetName(e.target.value)}
+                  />
+                </label>
+              </div>
+              <div className="modal-footer">
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  onClick={() => setSavePresetOpen(false)}
+                >
+                  {t('auth.cancel')}
+                </button>
+                <button
+                  type="submit"
+                  className="btn-primary"
+                  disabled={!savePresetName.trim()}
+                >
+                  {t('settings.save')}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       <ToastStack toasts={toasts} />
     </div>

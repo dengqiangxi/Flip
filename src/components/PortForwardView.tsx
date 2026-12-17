@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { X } from 'lucide-react';
+import { Copy, ExternalLink, X, Zap } from 'lucide-react';
 import type {
   FlipErrorPayload,
   HostRecord,
@@ -8,13 +8,16 @@ import type {
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import {
+  clipboardWriteText,
   deletePfRule,
   listPfRules,
   listPfStates,
+  openExternalUrl,
   savePfRule,
   startPfRule,
   stopPfRule,
 } from '../lib/ipc';
+import { Switch } from './ui/Controls';
 
 interface PortForwardViewProps {
   hosts: HostRecord[];
@@ -53,6 +56,8 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
   const [localPort, setLocalPort] = useState<number>(8080);
   const [targetHost, setTargetHost] = useState<string>('127.0.0.1');
   const [targetPort, setTargetPort] = useState<number>(80);
+  const [autoStart, setAutoStart] = useState<boolean>(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
 
   // Optional memory-only SOCKS5 credentials keyed by ruleId
   const [socksAuth, setSocksAuth] = useState<Record<string, { user: string; pass: string }>>({});
@@ -92,6 +97,7 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
     setLocalPort(8080);
     setTargetHost('127.0.0.1');
     setTargetPort(80);
+    setAutoStart(false);
     setModalOpen(true);
   };
 
@@ -106,6 +112,7 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
     setLocalPort(r.localPort);
     setTargetHost(r.targetHost ?? '127.0.0.1');
     setTargetPort(r.targetPort ?? 80);
+    setAutoStart(Boolean(r.autoStart));
     setModalOpen(true);
   };
 
@@ -126,9 +133,18 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
         targetHost: ruleType === 'dynamic' ? null : targetHost.trim() || '127.0.0.1',
         targetPort: ruleType === 'dynamic' ? null : Number(targetPort) || 80,
         enabled: true,
-        autoStart: false,
+        autoStart,
       });
       setModalOpen(false);
+      await refresh();
+    } catch (err) {
+      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+    }
+  };
+
+  const handleToggleAutoStart = async (r: PortForwardRuleRecord, nextAuto: boolean) => {
+    try {
+      await savePfRule({ ...r, autoStart: nextAuto });
       await refresh();
     } catch (err) {
       setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
@@ -176,28 +192,31 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
   const hostMap = new Map(hosts.map((h) => [h.id, h]));
 
   return (
-    <div className="entity-view">
-      <div className="entity-header">
+    <div className="page-shell">
+      <div className="page-header">
         <h2>{t('pf.title')}</h2>
-        <div className="entity-toolbar">
+        <div className="page-header-actions">
           <button className="btn-primary" onClick={openNew} disabled={hosts.length === 0}>
             + {t('pf.newRule')}
           </button>
         </div>
       </div>
 
-      {errorMsg && <div className="banner-error">{errorMsg}</div>}
+      {errorMsg && <div className="err-box">{errorMsg}</div>}
 
       {rules.length === 0 ? (
-        <div className="empty-state">{t('pf.empty')}</div>
+        <div className="empty-state muted-text">{t('pf.empty')}</div>
       ) : (
-        <div className="entity-list">
+        <div className="entity-grid">
           {rules.map((r) => {
             const st = pfStates[r.id];
             const running = st?.status === 'running';
             const host = hostMap.get(r.hostId);
             const nonLoopback = !isLoopback(r.bindAddress);
             const effectivePort = st?.boundPort ?? r.localPort;
+            const localDisplay = `${r.bindAddress}:${effectivePort}`;
+            const copyAddr =
+              r.ruleType === 'dynamic' ? `socks5h://${localDisplay}` : localDisplay;
             return (
               <div key={r.id} className="entity-card">
                 <div className="entity-card-main">
@@ -205,19 +224,49 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
                     <span className={`status-dot ${running ? 'dot-running' : 'dot-stopped'}`} />
                     <span className="pill-badge">{r.ruleType.toUpperCase()}</span>
                     <strong>{host ? `${host.label} (${host.address})` : r.hostId}</strong>
+                    {r.autoStart && (
+                      <span className="mini-tag" style={{ color: 'var(--ui-ok)' }}>
+                        <Zap size={9} style={{ verticalAlign: -1, marginRight: 2 }} />
+                        auto
+                      </span>
+                    )}
                   </div>
-                  <div className="entity-card-sub mono">
-                    {r.ruleType === 'dynamic'
-                      ? `socks5h://${r.bindAddress}:${effectivePort}`
-                      : r.ruleType === 'local'
-                        ? `${r.bindAddress}:${effectivePort} → ${r.targetHost}:${r.targetPort}`
-                        : `remote ${r.bindAddress}:${effectivePort} → local ${r.targetHost}:${r.targetPort}`}
+                  <div className="hop-topology" style={{ marginTop: 4 }}>
+                    {r.ruleType === 'dynamic' ? (
+                      <>
+                        <span className="hop-pill">SOCKS5 {localDisplay}</span>
+                        <span className="muted-text">→</span>
+                        <span className="hop-pill">{host?.label ?? 'SSH Host'}</span>
+                        <span className="muted-text">→</span>
+                        <span className="hop-pill">Dynamic Proxy</span>
+                      </>
+                    ) : r.ruleType === 'local' ? (
+                      <>
+                        <span className="hop-pill">Local {localDisplay}</span>
+                        <span className="muted-text">→</span>
+                        <span className="hop-pill">{host?.label ?? 'SSH Host'}</span>
+                        <span className="muted-text">→</span>
+                        <span className="hop-pill">
+                          {r.targetHost}:{r.targetPort}
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <span className="hop-pill">Remote {localDisplay}</span>
+                        <span className="muted-text">→</span>
+                        <span className="hop-pill">{host?.label ?? 'SSH Host'}</span>
+                        <span className="muted-text">→</span>
+                        <span className="hop-pill">
+                          Local {r.targetHost}:{r.targetPort}
+                        </span>
+                      </>
+                    )}
                   </div>
                   {nonLoopback && (
                     <div className="banner-danger-inline">{t('pf.nonLoopbackWarn')}</div>
                   )}
                   {running && st && (
-                    <div className="muted-text mono">
+                    <div className="muted-text mono-xs" style={{ marginTop: 2 }}>
                       conns: {st.activeConnections} · tx: {formatBytes(st.bytesTx)} · rx:{' '}
                       {formatBytes(st.bytesRx)}
                     </div>
@@ -251,6 +300,39 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
                 </div>
 
                 <div className="entity-card-actions">
+                  <span title={t('pf.autoStart')} style={{ display: 'inline-flex', alignItems: 'center', gap: 5, marginRight: 4 }}>
+                    <Switch
+                      checked={Boolean(r.autoStart)}
+                      onChange={(next) => void handleToggleAutoStart(r, next)}
+                    />
+                  </span>
+                  <button
+                    type="button"
+                    className="btn-ghost btn-xs"
+                    title={t('pf.copyAddr')}
+                    onClick={() => {
+                      void clipboardWriteText(copyAddr);
+                      setCopiedId(r.id);
+                      window.setTimeout(() => setCopiedId(null), 1400);
+                    }}
+                  >
+                    <Copy size={11} />
+                    {copiedId === r.id ? ' ✓' : ''}
+                  </button>
+                  {running && r.ruleType === 'local' && effectivePort > 0 && (
+                    <button
+                      type="button"
+                      className="btn-secondary btn-xs"
+                      title={t('pf.openBrowser')}
+                      onClick={() =>
+                        void openExternalUrl(
+                          `http://${r.bindAddress === '0.0.0.0' ? '127.0.0.1' : r.bindAddress}:${effectivePort}`,
+                        )
+                      }
+                    >
+                      <ExternalLink size={11} />
+                    </button>
+                  )}
                   {running ? (
                     <button
                       className="btn-danger btn-xs"
@@ -370,6 +452,11 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
                     </label>
                   </div>
                 )}
+
+                <div className="info-kv">
+                  <span>{t('pf.autoStart')}</span>
+                  <Switch checked={autoStart} onChange={setAutoStart} />
+                </div>
               </div>
               <div className="modal-footer">
                 <button type="button" className="btn-ghost" onClick={() => setModalOpen(false)}>

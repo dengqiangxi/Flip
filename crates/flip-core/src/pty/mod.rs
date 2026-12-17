@@ -249,6 +249,81 @@ pub fn spawn_local_pty(opts: &LocalPtyOptions) -> FlipResult<SpawnedPty> {
     })
 }
 
+/// Spawn an arbitrary CLI program inside a full PTY (used for Mosh, Docker exec, and Kubernetes exec).
+pub fn spawn_command_pty(
+    program: &str,
+    args: &[String],
+    env: &[(String, String)],
+    cwd: Option<&str>,
+    cols: u16,
+    rows: u16,
+) -> FlipResult<SpawnedPty> {
+    let cols = cols.clamp(2, 1000);
+    let rows = rows.clamp(1, 500);
+
+    let pty_system = native_pty_system();
+    let pair = pty_system
+        .openpty(PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .map_err(|e| FlipError::Pty(format!("failed to open PTY: {e}")))?;
+
+    let mut cmd = CommandBuilder::new(program);
+    for a in args {
+        cmd.arg(a);
+    }
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
+    cmd.env("TERM_PROGRAM", "flip");
+    cmd.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
+    if std::env::var_os("LANG").is_none() {
+        cmd.env("LANG", "en_US.UTF-8");
+    }
+    if let Some(dir) = cwd
+        && Path::new(dir).is_dir()
+    {
+        cmd.cwd(dir);
+    } else if let Some(home) = dirs::home_dir()
+        && home.is_dir()
+    {
+        cmd.cwd(home);
+    }
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+
+    let child = pair
+        .slave
+        .spawn_command(cmd)
+        .map_err(|e| FlipError::Pty(format!("failed to spawn command {program}: {e}")))?;
+    drop(pair.slave);
+
+    let pid = child.process_id();
+    let master_fd = pair.master.as_raw_fd();
+    let reader = pair
+        .master
+        .try_clone_reader()
+        .map_err(|e| FlipError::Pty(format!("failed to clone PTY reader: {e}")))?;
+    let writer = pair
+        .master
+        .take_writer()
+        .map_err(|e| FlipError::Pty(format!("failed to take PTY writer: {e}")))?;
+
+    Ok(SpawnedPty {
+        master: pair.master,
+        reader,
+        writer,
+        child,
+        pid,
+        shell_path: program.to_string(),
+        master_fd,
+        runtime_init_cmd: None,
+    })
+}
+
 /// Detect active password prompt via macOS/POSIX `termios`: `!ECHO && ICANON` (verified in E2.2;
 /// interactive shell line editors clear both `ECHO` and `ICANON`, whereas `stty -echo` / `sudo`
 /// keep `ICANON` set while clearing `ECHO`).

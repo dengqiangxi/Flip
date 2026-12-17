@@ -83,6 +83,32 @@ export interface McpSettings {
   exposeConfigTools: boolean;
 }
 
+export interface HighlightRule {
+  id: string;
+  name: string;
+  pattern: string;
+  color: string;
+  bold: boolean;
+  enabled: boolean;
+  hostId?: string | null;
+}
+
+export interface HighlightSettings {
+  enabled: boolean;
+  rules: HighlightRule[];
+}
+
+export interface IcloudSyncSettings {
+  enabled: boolean;
+  folderPath: string;
+  autoSync: boolean;
+  includeSecrets: boolean;
+  includeHistory: boolean;
+  lastSyncAt: string | null;
+  lastSyncStatus: string | null;
+  lastBundleSha256: string | null;
+}
+
 export interface AppSettings {
   terminal: TerminalSettings;
   appearance: AppearanceSettings;
@@ -91,6 +117,8 @@ export interface AppSettings {
   recording: RecordingSettings;
   shortcuts: ShortcutSettings;
   mcp: McpSettings;
+  highlight?: HighlightSettings;
+  icloudSync?: IcloudSyncSettings;
 }
 
 export interface ThemeColors {
@@ -136,7 +164,7 @@ export interface BootstrapState {
   smokeMode: boolean;
 }
 
-export type SessionKind = 'local' | 'ssh';
+export type SessionKind = 'local' | 'ssh' | 'mosh' | 'container' | 'serial';
 export type SessionState = 'starting' | 'running' | 'exited' | 'failed' | 'closed';
 
 export type ConnectionStage =
@@ -247,6 +275,14 @@ export interface ProxyConfig {
   username?: string | null;
 }
 
+export interface MoshConfig {
+  enabled: boolean;
+  moshBinary?: string | null;
+  serverBinary?: string | null;
+  portRange?: string | null;
+  predictMode?: 'adaptive' | 'always' | 'never' | null;
+}
+
 export interface SshConfigData {
   username?: string | null;
   identityId?: string | null;
@@ -263,6 +299,8 @@ export interface SshConfigData {
   envVariables?: Array<[string, string]>;
   charset?: string | null;
   startupSnippetId?: string | null;
+  identityAgent?: string | null;
+  mosh?: MoshConfig | null;
 }
 
 export interface GroupRecord {
@@ -335,6 +373,8 @@ export interface MergedHostConfig {
   envVariables: Array<[string, string]>;
   charset: string | null;
   startupSnippetId: string | null;
+  identityAgent?: string | null;
+  mosh?: MoshConfig | null;
   fieldSources: Record<string, string>;
 }
 
@@ -413,6 +453,8 @@ export interface SnippetRecord {
   id: string;
   label: string;
   script: string;
+  folder?: string | null;
+  confirmBeforeRun?: boolean;
   tags: string[];
   createdAt: string;
   updatedAt: string;
@@ -422,6 +464,8 @@ export interface SnippetInput {
   id?: string | null;
   label: string;
   script: string;
+  folder?: string | null;
+  confirmBeforeRun?: boolean;
   tags: string[];
 }
 
@@ -1155,4 +1199,142 @@ export interface McpServerHealthReport {
 export interface McpServerImportResult {
   imported: number;
   warnings: string[];
+}
+
+// =========================================================================
+// M7 & M8 Types: Broadcast, Mosh, Containers, Serial, Presets, Stats, iCloud Sync
+// =========================================================================
+
+export interface BroadcastTabState {
+  mode: 'off' | 'all' | 'selected';
+  selectedPaneIds: string[];
+}
+
+export interface MoshAvailability {
+  available: boolean;
+  binaryPath: string | null;
+  version: string | null;
+  installHint: string;
+}
+
+export interface MoshConnectRequest {
+  hostId: string;
+  moshBinary?: string | null;
+  serverBinary?: string | null;
+  portRange?: string | null;
+  predictMode?: 'adaptive' | 'always' | 'never' | null;
+  cols?: number;
+  rows?: number;
+}
+
+export interface SshAgentOption {
+  id: string;
+  label: string;
+  path: string | null;
+  available: boolean;
+  kind: string;
+}
+
+export interface SshCertificateSummary {
+  id: string;
+  sshKeyId: string;
+  label: string;
+  keyId: string;
+  certType: string;
+  principals: string[];
+  validAfter: number;
+  validBefore: number;
+  isExpired: boolean;
+  caFingerprint: string;
+}
+
+export interface ContainerTarget {
+  id: string;
+  runtime: 'docker' | 'k8s';
+  name: string;
+  namespace: string | null;
+  containerName: string | null;
+  image: string;
+  status: string;
+  context: string | null;
+}
+
+export interface ContainerDiscoveryResult {
+  dockerAvailable: boolean;
+  kubectlAvailable: boolean;
+  targets: ContainerTarget[];
+  warnings: string[];
+}
+
+export interface ContainerExecRequest {
+  runtime: 'docker' | 'k8s';
+  name: string;
+  namespace?: string | null;
+  containerName?: string | null;
+  context?: string | null;
+  shell?: string | null;
+  cols?: number;
+  rows?: number;
+}
+
+export interface SerialPortInfo {
+  path: string;
+  name: string;
+  kind: string;
+}
+
+export interface SerialConnectRequest {
+  portPath: string;
+  baudRate: number;
+  dataBits?: number;
+  parity?: 'none' | 'odd' | 'even';
+  stopBits?: number;
+  cols?: number;
+  rows?: number;
+}
+
+export interface RemoteHostStats {
+  osName: string;
+  hostname: string;
+  uptimeSecs: number | null;
+  loadAvg1m: number | null;
+  cpuCores: number | null;
+  cpuUsagePct: number | null;
+  memUsedMib: number | null;
+  memTotalMib: number | null;
+  diskRootPct: number | null;
+  sampledAt: number;
+}
+
+export interface WorkspacePresetRecord {
+  id: string;
+  name: string;
+  layoutJson: string;
+  updatedAt: string;
+}
+
+export interface IcloudSyncStatus {
+  enabled: boolean;
+  folderPath: string;
+  icloudDriveAvailable: boolean;
+  folderExists: boolean;
+  remoteBundleExists: boolean;
+  remoteBundleBytes: number;
+  remoteBundleSha256: string | null;
+  remoteUpdatedAt: string | null;
+  hasSyncPassphrase: boolean;
+  vaultUnlocked: boolean;
+  lastSyncAt: string | null;
+  lastSyncStatus: string | null;
+  lastBundleSha256: string | null;
+}
+
+export interface IcloudSyncReport {
+  direction: 'pushed' | 'pulled' | 'merged' | 'noop';
+  bundlePath: string;
+  bundleSha256: string;
+  bytes: number;
+  conflictBackupPath: string | null;
+  importResult: ImportExecutionResult | null;
+  syncedAt: string;
 }

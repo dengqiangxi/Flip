@@ -360,7 +360,7 @@ impl Store {
         )
         .map_err(|e| FlipError::Storage(e.to_string()))?;
 
-        let applied: Option<i64> = conn
+        let applied_v1: Option<i64> = conn
             .query_row(
                 "SELECT version FROM schema_migrations WHERE version = 1",
                 [],
@@ -369,7 +369,8 @@ impl Store {
             .optional()
             .map_err(|e| FlipError::Storage(e.to_string()))?;
 
-        if applied.is_none() {
+        let mut fresh_install = false;
+        if applied_v1.is_none() {
             conn.execute_batch(SCHEMA_V1)
                 .map_err(|e| FlipError::Storage(format!("schema v1 migration failed: {e}")))?;
             conn.execute(
@@ -377,9 +378,48 @@ impl Store {
                 params![now_iso_utc()],
             )
             .map_err(|e| FlipError::Storage(e.to_string()))?;
-            return Ok(true);
+            fresh_install = true;
         }
-        Ok(false)
+
+        let applied_v2: Option<i64> = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE version = 2",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+
+        if applied_v2.is_none() {
+            // Safe idempotent column additions on `snippets`
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(snippets)")
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get(1))
+                .map_err(|e| FlipError::Storage(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            drop(stmt);
+            if !cols.iter().any(|c| c == "folder") {
+                conn.execute("ALTER TABLE snippets ADD COLUMN folder TEXT", [])
+                    .map_err(|e| FlipError::Storage(format!("schema v2 folder failed: {e}")))?;
+            }
+            if !cols.iter().any(|c| c == "confirm_before_run") {
+                conn.execute(
+                    "ALTER TABLE snippets ADD COLUMN confirm_before_run INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .map_err(|e| FlipError::Storage(format!("schema v2 confirm failed: {e}")))?;
+            }
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (2, ?1)",
+                params![now_iso_utc()],
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        }
+
+        Ok(fresh_install)
     }
 
     fn seed_defaults(&self) -> FlipResult<()> {
@@ -895,6 +935,79 @@ impl Store {
         )
         .optional()
         .map_err(|e| FlipError::Storage(e.to_string()))
+    }
+
+    pub fn list_workspace_presets(&self) -> FlipResult<Vec<WorkspaceRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, layout_json, updated_at FROM workspaces WHERE id != 'default' ORDER BY updated_at DESC, name ASC",
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(WorkspaceRecord {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    layout_json: r.get(2)?,
+                    updated_at: r.get(3)?,
+                })
+            })
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| FlipError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn save_workspace_preset(
+        &self,
+        id: Option<&str>,
+        name: &str,
+        layout_json: &str,
+    ) -> FlipResult<WorkspaceRecord> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(FlipError::InvalidArgument(
+                "workspace preset name cannot be empty".into(),
+            ));
+        }
+        let preset_id = match id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some("default") => {
+                return Err(FlipError::Constraint(
+                    "cannot overwrite reserved 'default' workspace via preset API".into(),
+                ));
+            }
+            Some(existing) => existing.to_string(),
+            None => new_uuid_v7(),
+        };
+        let now = now_iso_utc();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO workspaces (id, name, layout_json, updated_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, layout_json = excluded.layout_json, updated_at = excluded.updated_at",
+            params![preset_id, trimmed, layout_json, now],
+        )
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+        Ok(WorkspaceRecord {
+            id: preset_id,
+            name: trimmed.to_string(),
+            layout_json: layout_json.to_string(),
+            updated_at: now,
+        })
+    }
+
+    pub fn delete_workspace_preset(&self, id: &str) -> FlipResult<()> {
+        if id == "default" {
+            return Err(FlipError::Constraint(
+                "cannot delete reserved 'default' workspace".into(),
+            ));
+        }
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM workspaces WHERE id = ?1", params![id])
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        Ok(())
     }
 
     pub fn table_count(&self) -> FlipResult<i64> {

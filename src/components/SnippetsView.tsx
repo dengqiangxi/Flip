@@ -1,8 +1,10 @@
 import React, { useMemo, useState } from 'react';
-import { X } from 'lucide-react';
+import { Folder, ShieldAlert, X } from 'lucide-react';
 import type { SnippetExpandPreview, SnippetRecord } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import { deleteSnippet, expandSnippetPreview, saveSnippet } from '../lib/ipc';
+import { Switch } from './ui/Controls';
+import { extractSnippetCustomVars, isDangerousSnippet } from '../lib/highlighter';
 
 export interface SnippetContext {
   hostLabel?: string | null;
@@ -18,6 +20,7 @@ interface SnippetsViewProps {
   t: (key: I18nKey) => string;
   onRefresh: () => Promise<void>;
   onSendSnippet: (script: string, executeEnter: boolean) => void;
+  onRunSnippetRecord?: (snippet: SnippetRecord) => void;
 }
 
 export const SnippetsView: React.FC<SnippetsViewProps> = ({
@@ -27,11 +30,15 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({
   t,
   onRefresh,
   onSendSnippet,
+  onRunSnippetRecord,
 }) => {
   const [query, setQuery] = useState('');
+  const [selectedFolder, setSelectedFolder] = useState<string>('ALL');
   const [modalOpen, setModalOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [label, setLabel] = useState('');
+  const [folder, setFolder] = useState('');
+  const [confirmBeforeRun, setConfirmBeforeRun] = useState(false);
   const [script, setScript] = useState('');
   const [tags, setTags] = useState('');
 
@@ -41,16 +48,27 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({
     preview: SnippetExpandPreview;
   } | null>(null);
 
+  const folders = useMemo(() => {
+    const set = new Set<string>();
+    for (const s of snippets) {
+      if (s.folder?.trim()) set.add(s.folder.trim());
+    }
+    return Array.from(set).sort();
+  }, [snippets]);
+
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return snippets;
-    return snippets.filter(
-      (s) =>
+    return snippets.filter((s) => {
+      if (selectedFolder !== 'ALL' && (s.folder ?? '') !== selectedFolder) return false;
+      if (!q) return true;
+      return (
         s.label.toLowerCase().includes(q) ||
         s.script.toLowerCase().includes(q) ||
-        s.tags.some((tg) => tg.toLowerCase().includes(q)),
-    );
-  }, [snippets, query]);
+        (s.folder && s.folder.toLowerCase().includes(q)) ||
+        s.tags.some((tg) => tg.toLowerCase().includes(q))
+      );
+    });
+  }, [snippets, query, selectedFolder]);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -58,6 +76,8 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({
       id: editingId,
       label: label.trim(),
       script,
+      folder: folder.trim() || null,
+      confirmBeforeRun,
       tags: tags
         .split(',')
         .map((s) => s.trim())
@@ -66,12 +86,18 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({
     setModalOpen(false);
     setEditingId(null);
     setLabel('');
+    setFolder('');
+    setConfirmBeforeRun(false);
     setScript('');
     setTags('');
     await onRefresh();
   };
 
-  const openPreview = async (snippet: SnippetRecord) => {
+  const handleRunClick = async (snippet: SnippetRecord) => {
+    if (onRunSnippetRecord) {
+      onRunSnippetRecord(snippet);
+      return;
+    }
     const preview = await expandSnippetPreview(snippet.script, activeContext);
     setPreviewTarget({ snippet, preview });
   };
@@ -85,6 +111,8 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({
           onClick={() => {
             setEditingId(null);
             setLabel('');
+            setFolder(selectedFolder !== 'ALL' ? selectedFolder : '');
+            setConfirmBeforeRun(false);
             setScript('');
             setTags('');
             setModalOpen(true);
@@ -94,7 +122,9 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({
         </button>
       </div>
 
-      <p className="muted-text">{t('snippets.varsHint')}</p>
+      <p className="muted-text">
+        {t('snippets.varsHint')} · <code>{'{{var:default}}'}</code>
+      </p>
 
       <input
         className="filter-input"
@@ -103,52 +133,96 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({
         onChange={(e) => setQuery(e.target.value)}
       />
 
+      {folders.length > 0 && (
+        <div className="tag-filter-row">
+          <button
+            type="button"
+            className={`tag-chip ${selectedFolder === 'ALL' ? 'active' : ''}`}
+            onClick={() => setSelectedFolder('ALL')}
+          >
+            All ({snippets.length})
+          </button>
+          {folders.map((f) => (
+            <button
+              key={f}
+              type="button"
+              className={`tag-chip ${selectedFolder === f ? 'active' : ''}`}
+              onClick={() => setSelectedFolder(selectedFolder === f ? 'ALL' : f)}
+            >
+              <Folder size={10} style={{ verticalAlign: -1, marginRight: 4 }} />
+              {f}
+            </button>
+          ))}
+        </div>
+      )}
+
       {filtered.length === 0 ? (
         <div className="empty-state muted-text">{t('snippets.empty')}</div>
       ) : (
         <div className="entity-grid">
-          {filtered.map((s) => (
-            <div key={s.id} className="entity-card">
-              <div className="entity-card-main">
-                <div className="entity-card-title">
-                  <strong>{s.label}</strong>
-                  {s.tags.map((tg) => (
-                    <span key={tg} className="mini-tag">
-                      #{tg}
-                    </span>
-                  ))}
+          {filtered.map((s) => {
+            const customVars = extractSnippetCustomVars(s.script);
+            const danger = isDangerousSnippet(s.script);
+            return (
+              <div key={s.id} className="entity-card">
+                <div className="entity-card-main">
+                  <div className="entity-card-title">
+                    <strong>{s.label}</strong>
+                    {s.folder && (
+                      <span className="mini-tag">
+                        <Folder size={9} style={{ verticalAlign: -1, marginRight: 3 }} />
+                        {s.folder}
+                      </span>
+                    )}
+                    {customVars.length > 0 && (
+                      <span className="pill-badge">{customVars.length} vars</span>
+                    )}
+                    {(s.confirmBeforeRun || danger) && (
+                      <span className="mini-tag text-danger">
+                        <ShieldAlert size={9} style={{ verticalAlign: -1, marginRight: 3 }} />
+                        confirm
+                      </span>
+                    )}
+                    {s.tags.map((tg) => (
+                      <span key={tg} className="mini-tag">
+                        #{tg}
+                      </span>
+                    ))}
+                  </div>
+                  <pre className="snippet-preview">{s.script}</pre>
                 </div>
-                <pre className="snippet-preview">{s.script}</pre>
+                <div className="entity-card-actions">
+                  <button
+                    className="btn-primary btn-xs"
+                    disabled={!hasActiveTerminal}
+                    onClick={() => void handleRunClick(s)}
+                  >
+                    {t('snippets.run')}
+                  </button>
+                  <button
+                    className="btn-ghost btn-xs"
+                    onClick={() => {
+                      setEditingId(s.id);
+                      setLabel(s.label);
+                      setFolder(s.folder ?? '');
+                      setConfirmBeforeRun(Boolean(s.confirmBeforeRun));
+                      setScript(s.script);
+                      setTags(s.tags.join(', '));
+                      setModalOpen(true);
+                    }}
+                  >
+                    {t('hosts.edit')}
+                  </button>
+                  <button
+                    className="btn-ghost btn-xs text-danger"
+                    onClick={() => void deleteSnippet(s.id).then(onRefresh)}
+                  >
+                    {t('hosts.delete')}
+                  </button>
+                </div>
               </div>
-              <div className="entity-card-actions">
-                <button
-                  className="btn-primary btn-xs"
-                  disabled={!hasActiveTerminal}
-                  onClick={() => void openPreview(s)}
-                >
-                  {t('snippets.run')}
-                </button>
-                <button
-                  className="btn-ghost btn-xs"
-                  onClick={() => {
-                    setEditingId(s.id);
-                    setLabel(s.label);
-                    setScript(s.script);
-                    setTags(s.tags.join(', '));
-                    setModalOpen(true);
-                  }}
-                >
-                  {t('hosts.edit')}
-                </button>
-                <button
-                  className="btn-ghost btn-xs text-danger"
-                  onClick={() => void deleteSnippet(s.id).then(onRefresh)}
-                >
-                  {t('hosts.delete')}
-                </button>
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 
@@ -161,25 +235,37 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({
                 <h3>{editingId ? t('hosts.edit') : t('snippets.new')}</h3>
               </div>
               <div className="modal-body form-grid">
-                <label className="form-row">
-                  <span>{t('hosts.label')}</span>
-                  <input
-                    required
-                    autoFocus
-                    value={label}
-                    onChange={(e) => setLabel(e.target.value)}
-                  />
-                </label>
+                <div className="form-split-2">
+                  <label className="form-row">
+                    <span>{t('hosts.label')}</span>
+                    <input
+                      required
+                      autoFocus
+                      value={label}
+                      onChange={(e) => setLabel(e.target.value)}
+                    />
+                  </label>
+                  <label className="form-row">
+                    <span>{t('snippet.folder')}</span>
+                    <input
+                      value={folder}
+                      placeholder="Kubernetes / Ops"
+                      onChange={(e) => setFolder(e.target.value)}
+                    />
+                  </label>
+                </div>
                 <label className="form-row">
                   <span>{t('snippets.script')}</span>
                   <textarea
                     required
                     rows={5}
                     value={script}
-                    placeholder="echo ${host.label} @ ${session.cwd}"
+                    placeholder="kubectl logs -n {{namespace:default}} deploy/{{service}} --tail=200"
                     onChange={(e) => setScript(e.target.value)}
                   />
-                  <small className="muted-text">{t('snippets.varsHint')}</small>
+                  <small className="muted-text">
+                    {t('snippets.varsHint')} · <code>{'{{var:default}}'}</code>
+                  </small>
                 </label>
                 <label className="form-row">
                   <span>{t('hosts.tags')}</span>
@@ -189,6 +275,10 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({
                     onChange={(e) => setTags(e.target.value)}
                   />
                 </label>
+                <div className="info-kv">
+                  <span>{t('snippet.confirmBeforeRun')}</span>
+                  <Switch checked={confirmBeforeRun} onChange={setConfirmBeforeRun} />
+                </div>
               </div>
               <div className="modal-footer">
                 <button

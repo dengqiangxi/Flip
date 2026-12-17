@@ -1,10 +1,12 @@
 import React, { useEffect, useState } from 'react';
+import { ShieldCheck } from 'lucide-react';
 import type {
   FlipErrorPayload,
   IdentityInput,
   IdentityRecord,
   KeyStorageMode,
-  SshCertificateRecord,
+  SshAgentOption,
+  SshCertificateSummary,
   SshKeyRecord,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
@@ -15,7 +17,8 @@ import {
   deleteSshKey,
   generateSshKey,
   importSshKey,
-  listSshCertificates,
+  listSshAgents,
+  listSshCertificateSummaries,
   saveIdentity,
   saveSshCertificate,
 } from '../lib/ipc';
@@ -34,7 +37,8 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
   onRefresh,
 }) => {
   const [subTab, setSubTab] = useState<'keys' | 'certs' | 'identities'>('keys');
-  const [certs, setCerts] = useState<SshCertificateRecord[]>([]);
+  const [certs, setCerts] = useState<SshCertificateSummary[]>([]);
+  const [agents, setAgents] = useState<SshAgentOption[]>([]);
   const [certOpen, setCertOpen] = useState(false);
   const [certKeyId, setCertKeyId] = useState('');
   const [certLabel, setCertLabel] = useState('');
@@ -44,8 +48,12 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
 
   const reloadCerts = async () => {
     try {
-      const list = await listSshCertificates();
+      const [list, agentList] = await Promise.all([
+        listSshCertificateSummaries(),
+        listSshAgents(),
+      ]);
       setCerts(list);
+      setAgents(agentList);
     } catch {
       // ignore initial load errors
     }
@@ -236,6 +244,30 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
 
       {errorMsg && <div className="err-box">{errorMsg}</div>}
 
+      {agents.length > 0 && (
+        <div className="info-card" style={{ padding: '10px 14px' }}>
+          <div className="info-kv" style={{ marginBottom: 4 }}>
+            <strong style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <ShieldCheck size={13} />
+              <span>{t('auth.identityAgent')} (FIDO2 / Touch ID / 1Password)</span>
+            </strong>
+          </div>
+          <div className="tag-filter-row">
+            {agents
+              .filter((a) => a.id !== 'none')
+              .map((a) => (
+                <span key={a.id} className="mini-tag" title={a.path ?? ''}>
+                  <span
+                    className={`status-dot ${a.available ? 'status-running' : 'dot-stopped'}`}
+                    style={{ marginRight: 5, verticalAlign: 'middle' }}
+                  />
+                  {a.label}
+                </span>
+              ))}
+          </div>
+        </div>
+      )}
+
       {subTab === 'keys' ? (
         sshKeys.length === 0 ? (
           <div className="empty-state muted-text">{t('keychain.emptyKeys')}</div>
@@ -290,16 +322,27 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
           <div className="entity-grid">
             {certs.map((c) => {
               const keyName = sshKeys.find((k) => k.id === c.sshKeyId)?.label ?? c.sshKeyId;
+              const validUntil =
+                c.validBefore > 0 && c.validBefore < 4_102_444_800
+                  ? new Date(c.validBefore * 1000).toLocaleString()
+                  : 'Forever';
               return (
                 <div key={c.id} className="entity-card">
                   <div className="entity-card-main">
                     <div className="entity-card-title">
                       <strong>{c.label}</strong>
-                      <span className="tag-pill">cert</span>
+                      <span className={`pill-badge ${c.isExpired ? 'text-danger' : ''}`}>
+                        {c.isExpired ? 'EXPIRED' : c.certType}
+                      </span>
                       <span className="mini-tag">key: {keyName}</span>
+                      {c.principals.map((pr) => (
+                        <span key={pr} className="mini-tag">
+                          @{pr}
+                        </span>
+                      ))}
                     </div>
                     <div className="mono-xs muted-text">
-                      {c.certificate.slice(0, 84)}…
+                      id: {c.keyId} · CA: {c.caFingerprint} · valid until: {validUntil}
                     </div>
                   </div>
                   <div className="entity-card-actions">

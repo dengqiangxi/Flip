@@ -1,0 +1,420 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use data_encoding::HEXLOWER;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::bundle::{
+    ExportOptions, ImportExecutionResult, ImportStrategy, export_bundle, import_bundle,
+};
+use crate::error::{FlipError, FlipResult};
+use crate::paths::set_mode_0600;
+use crate::store::{Store, now_iso_utc};
+
+pub const ICLOUD_SYNC_PASSPHRASE_SECRET: &str = "__flip_icloud_sync_passphrase__";
+pub const SYNC_BUNDLE_FILENAME: &str = "flip-sync.flip";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IcloudSyncStatus {
+    pub enabled: bool,
+    pub folder_path: String,
+    pub icloud_drive_available: bool,
+    pub folder_exists: bool,
+    pub remote_bundle_exists: bool,
+    pub remote_bundle_bytes: u64,
+    pub remote_bundle_sha256: Option<String>,
+    pub remote_updated_at: Option<String>,
+    pub has_sync_passphrase: bool,
+    pub vault_unlocked: bool,
+    pub last_sync_at: Option<String>,
+    pub last_sync_status: Option<String>,
+    pub last_bundle_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IcloudSyncReport {
+    /// `"pushed"` | `"pulled"` | `"merged"` | `"noop"`
+    pub direction: String,
+    pub bundle_path: String,
+    pub bundle_sha256: String,
+    pub bytes: u64,
+    pub conflict_backup_path: Option<String>,
+    pub import_result: Option<ImportExecutionResult>,
+    pub synced_at: String,
+}
+
+fn expand_tilde(path: &str) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(path)
+}
+
+fn sha256_file(path: &Path) -> FlipResult<(String, u64)> {
+    let data = fs::read(path)
+        .map_err(|e| FlipError::Storage(format!("failed to read sync bundle {}: {e}", path.display())))?;
+    let len = data.len() as u64;
+    let mut h = Sha256::new();
+    h.update(&data);
+    Ok((HEXLOWER.encode(&h.finalize()), len))
+}
+
+fn file_mtime_secs(path: &Path) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    let secs = modified.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    Some(secs.to_string())
+}
+
+pub fn set_icloud_sync_passphrase(store: &Store, passphrase: &str) -> FlipResult<()> {
+    let trimmed = passphrase.trim();
+    if trimmed.len() < 8 {
+        return Err(FlipError::InvalidArgument(
+            "iCloud sync passphrase must be at least 8 characters".into(),
+        ));
+    }
+    store.set_secret(ICLOUD_SYNC_PASSPHRASE_SECRET, trimmed.as_bytes())
+}
+
+pub fn clear_icloud_sync_passphrase(store: &Store) -> FlipResult<()> {
+    store.delete_secret(ICLOUD_SYNC_PASSPHRASE_SECRET)
+}
+
+pub fn has_icloud_sync_passphrase(store: &Store) -> bool {
+    store
+        .list_secret_names()
+        .map(|names| names.iter().any(|n| n == ICLOUD_SYNC_PASSPHRASE_SECRET))
+        .unwrap_or(false)
+}
+
+fn load_sync_passphrase(store: &Store, explicit: Option<&str>) -> FlipResult<String> {
+    if let Some(p) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(p.to_string());
+    }
+    let raw = store
+        .get_secret(ICLOUD_SYNC_PASSPHRASE_SECRET)?
+        .ok_or_else(|| {
+            FlipError::InvalidArgument(
+                "iCloud sync passphrase is not configured yet (set a sync passphrase first)"
+                    .into(),
+            )
+        })?;
+    String::from_utf8(raw.to_vec())
+        .map_err(|_| FlipError::Crypto("stored sync passphrase is not valid UTF-8".into()))
+}
+
+pub fn inspect_icloud_sync(store: &Store) -> FlipResult<IcloudSyncStatus> {
+    let cfg = store.get_settings()?.icloud_sync;
+    let folder = expand_tilde(&cfg.folder_path);
+    let icloud_root = dirs::home_dir()
+        .map(|h| h.join("Library").join("Mobile Documents").join("com~apple~CloudDocs"));
+    let icloud_drive_available = icloud_root.as_ref().map(|p| p.is_dir()).unwrap_or(false);
+    let bundle_path = folder.join(SYNC_BUNDLE_FILENAME);
+    let (remote_bundle_exists, remote_bundle_bytes, remote_bundle_sha256, remote_updated_at) =
+        if bundle_path.is_file() {
+            match sha256_file(&bundle_path) {
+                Ok((sha, bytes)) => (true, bytes, Some(sha), file_mtime_secs(&bundle_path)),
+                Err(_) => (true, 0, None, file_mtime_secs(&bundle_path)),
+            }
+        } else {
+            (false, 0, None, None)
+        };
+
+    Ok(IcloudSyncStatus {
+        enabled: cfg.enabled,
+        folder_path: folder.display().to_string(),
+        icloud_drive_available,
+        folder_exists: folder.is_dir(),
+        remote_bundle_exists,
+        remote_bundle_bytes,
+        remote_bundle_sha256,
+        remote_updated_at,
+        has_sync_passphrase: has_icloud_sync_passphrase(store),
+        vault_unlocked: store.vault_status().unlocked,
+        last_sync_at: cfg.last_sync_at,
+        last_sync_status: cfg.last_sync_status,
+        last_bundle_sha256: cfg.last_bundle_sha256,
+    })
+}
+
+fn update_sync_metadata(store: &Store, status_msg: &str, sha256: Option<String>) -> FlipResult<()> {
+    let mut all = store.get_settings()?;
+    all.icloud_sync.last_sync_at = Some(now_iso_utc());
+    all.icloud_sync.last_sync_status = Some(status_msg.to_string());
+    if sha256.is_some() {
+        all.icloud_sync.last_bundle_sha256 = sha256;
+    }
+    store.save_settings(&all)
+}
+
+/// Push local state as an E2EE `.flip` bundle into the iCloud Drive sync folder atomically.
+pub fn icloud_sync_push(
+    store: &Store,
+    data_dir: &Path,
+    passphrase_override: Option<&str>,
+) -> FlipResult<IcloudSyncReport> {
+    let cfg = store.get_settings()?.icloud_sync;
+    let folder = expand_tilde(&cfg.folder_path);
+    fs::create_dir_all(&folder)
+        .map_err(|e| FlipError::Storage(format!("failed to create iCloud sync folder {}: {e}", folder.display())))?;
+
+    let pass = load_sync_passphrase(store, passphrase_override)?;
+    let dest = folder.join(SYNC_BUNDLE_FILENAME);
+    let mut conflict_backup_path = None;
+
+    if dest.is_file()
+        && let Ok((remote_sha, _)) = sha256_file(&dest)
+        && cfg.last_bundle_sha256.as_deref() != Some(remote_sha.as_str())
+    {
+        let backup = folder.join(format!("flip-sync.conflict-{}.flip", now_iso_utc()));
+        if fs::copy(&dest, &backup).is_ok() {
+            let _ = set_mode_0600(&backup);
+            conflict_backup_path = Some(backup.display().to_string());
+        }
+    }
+
+    let tmp_path = folder.join(format!(".{SYNC_BUNDLE_FILENAME}.{}.tmp", now_iso_utc()));
+    let opts = ExportOptions {
+        with_secrets: cfg.include_secrets,
+        include_history: cfg.include_history,
+        include_logs: false,
+        plaintext_json: false,
+    };
+
+    if let Err(e) = export_bundle(store, data_dir, &tmp_path, &opts, Some(&pass)) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    let _ = set_mode_0600(&tmp_path);
+    fs::rename(&tmp_path, &dest).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        FlipError::Storage(format!("atomic rename into iCloud sync folder failed: {e}"))
+    })?;
+
+    let (sha, bytes) = sha256_file(&dest)?;
+    let synced_at = now_iso_utc();
+    update_sync_metadata(store, "pushed", Some(sha.clone()))?;
+
+    Ok(IcloudSyncReport {
+        direction: "pushed".into(),
+        bundle_path: dest.display().to_string(),
+        bundle_sha256: sha,
+        bytes,
+        conflict_backup_path,
+        import_result: None,
+        synced_at,
+    })
+}
+
+/// Pull and merge the E2EE `.flip` bundle from the iCloud Drive sync folder into local DB.
+pub fn icloud_sync_pull(
+    store: &Store,
+    data_dir: &Path,
+    passphrase_override: Option<&str>,
+) -> FlipResult<IcloudSyncReport> {
+    let cfg = store.get_settings()?.icloud_sync;
+    let folder = expand_tilde(&cfg.folder_path);
+    let src = folder.join(SYNC_BUNDLE_FILENAME);
+    if !src.is_file() {
+        return Err(FlipError::NotFound(format!(
+            "no sync bundle found at {}",
+            src.display()
+        )));
+    }
+    let pass = load_sync_passphrase(store, passphrase_override)?;
+    let local_sync_cfg = cfg.clone();
+    let (sha, bytes) = sha256_file(&src)?;
+    let import_res = import_bundle(store, data_dir, &src, ImportStrategy::Merge, Some(&pass))?;
+    // Preserve machine-local iCloud folder path & sync toggles after importing remote settings
+    let mut restored = store.get_settings()?;
+    restored.icloud_sync = local_sync_cfg;
+    store.save_settings(&restored)?;
+    let synced_at = now_iso_utc();
+    update_sync_metadata(store, "pulled", Some(sha.clone()))?;
+
+    Ok(IcloudSyncReport {
+        direction: "pulled".into(),
+        bundle_path: src.display().to_string(),
+        bundle_sha256: sha,
+        bytes,
+        conflict_backup_path: None,
+        import_result: Some(import_res),
+        synced_at,
+    })
+}
+
+/// Bidirectional E2EE sync:
+/// 1. If remote `flip-sync.flip` exists and its SHA-256 differs from our last synced SHA, merge it into local DB first.
+/// 2. Re-export the merged local DB atomically back to `flip-sync.flip` so other Macs receive our changes too.
+pub fn icloud_sync_now(
+    store: &Store,
+    data_dir: &Path,
+    passphrase_override: Option<&str>,
+) -> FlipResult<IcloudSyncReport> {
+    let cfg = store.get_settings()?.icloud_sync;
+    let folder = expand_tilde(&cfg.folder_path);
+    let dest = folder.join(SYNC_BUNDLE_FILENAME);
+    let pass = load_sync_passphrase(store, passphrase_override)?;
+
+    let mut import_res: Option<ImportExecutionResult> = None;
+    let mut pulled_remote = false;
+    if dest.is_file()
+        && let Ok((remote_sha, _)) = sha256_file(&dest)
+        && cfg.last_bundle_sha256.as_deref() != Some(remote_sha.as_str())
+    {
+        let local_sync_cfg = cfg.clone();
+        import_res = Some(import_bundle(
+            store,
+            data_dir,
+            &dest,
+            ImportStrategy::Merge,
+            Some(&pass),
+        )?);
+        // Preserve machine-local iCloud folder path & sync preferences before pushing merged state
+        let mut restored = store.get_settings()?;
+        restored.icloud_sync = local_sync_cfg;
+        store.save_settings(&restored)?;
+        pulled_remote = true;
+        // Record remote SHA before pushing merged state so push doesn't emit a false conflict copy
+        update_sync_metadata(store, "merging", Some(remote_sha))?;
+    }
+
+    let mut report = icloud_sync_push(store, data_dir, Some(&pass))?;
+    if pulled_remote {
+        report.direction = "merged".into();
+        report.import_result = import_res;
+        update_sync_metadata(store, "merged", Some(report.bundle_sha256.clone()))?;
+    }
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::keychain::InMemoryKeychain;
+    use crate::paths::FlipPaths;
+    use crate::store::entities::{HostInput, SshConfigData};
+
+    #[test]
+    fn icloud_folder_e2ee_two_machine_sync_roundtrip() {
+        let base = std::env::temp_dir().join(format!("fl-sync-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let mac_a_dir = base.join("mac_a");
+        let mac_b_dir = base.join("mac_b");
+        let icloud_dir = base.join("icloud_drive_flip");
+        fs::create_dir_all(&icloud_dir).unwrap();
+
+        let store_a = Store::open(
+            &FlipPaths::from_data_dir(mac_a_dir.clone()),
+            Arc::new(InMemoryKeychain::default()),
+        )
+        .unwrap();
+        let store_b = Store::open(
+            &FlipPaths::from_data_dir(mac_b_dir.clone()),
+            Arc::new(InMemoryKeychain::default()),
+        )
+        .unwrap();
+
+        // Configure same iCloud folder & sync passphrase on both Macs
+        for st in [&store_a, &store_b] {
+            let mut s = st.get_settings().unwrap();
+            s.icloud_sync.enabled = true;
+            s.icloud_sync.folder_path = icloud_dir.display().to_string();
+            s.icloud_sync.include_secrets = true;
+            st.save_settings(&s).unwrap();
+            set_icloud_sync_passphrase(st, "super-secret-icloud-sync-pass-2035").unwrap();
+        }
+
+        // Mac A adds Host A + secret and pushes
+        store_a
+            .save_host(&HostInput {
+                id: None,
+                label: "prod-web-01".into(),
+                address: "10.0.1.10".into(),
+                port: 22,
+                group_id: None,
+                ip_version: None,
+                os_name: None,
+                ssh_config: SshConfigData {
+                    username: Some("deploy".into()),
+                    ..Default::default()
+                },
+                proxy_password: None,
+                clear_proxy_password: false,
+                tags: vec!["prod".into()],
+            })
+            .unwrap();
+        store_a
+            .set_secret("API_SYNC_SENTINEL", b"SECRET_VALUE_ZERO_PLAINTEXT_999")
+            .unwrap();
+
+        let push_a = icloud_sync_now(&store_a, &mac_a_dir, None).unwrap();
+        assert_eq!(push_a.direction, "pushed");
+
+        // Ensure bundle on iCloud Drive contains ZERO plaintext secret
+        let raw_bundle = fs::read(icloud_dir.join(SYNC_BUNDLE_FILENAME)).unwrap();
+        assert!(
+            !raw_bundle
+                .windows(b"SECRET_VALUE_ZERO_PLAINTEXT_999".len())
+                .any(|w| w == b"SECRET_VALUE_ZERO_PLAINTEXT_999"),
+            "sync bundle leaked plaintext secret"
+        );
+
+        // Mac B adds Host B locally, then runs bidirectional sync
+        store_b
+            .save_host(&HostInput {
+                id: None,
+                label: "staging-db-01".into(),
+                address: "10.0.2.20".into(),
+                port: 2222,
+                group_id: None,
+                ip_version: None,
+                os_name: None,
+                ssh_config: SshConfigData::default(),
+                proxy_password: None,
+                clear_proxy_password: false,
+                tags: vec!["staging".into()],
+            })
+            .unwrap();
+
+        // Verify machine-local folder_path is NOT clobbered by remote settings during cross-Mac pull!
+        let alt_icloud = base.join("icloud_drive_symlink_alias");
+        #[cfg(unix)]
+        {
+            let _ = std::os::unix::fs::symlink(&icloud_dir, &alt_icloud);
+            let mut sb = store_b.get_settings().unwrap();
+            sb.icloud_sync.folder_path = alt_icloud.display().to_string();
+            store_b.save_settings(&sb).unwrap();
+        }
+
+        let sync_b = icloud_sync_now(&store_b, &mac_b_dir, None).unwrap();
+        assert_eq!(sync_b.direction, "merged");
+        #[cfg(unix)]
+        assert_eq!(
+            store_b.get_settings().unwrap().icloud_sync.folder_path,
+            alt_icloud.display().to_string(),
+            "remote bundle clobbered machine-local iCloud folder path"
+        );
+        let hosts_b = store_b.list_hosts().unwrap();
+        assert_eq!(hosts_b.len(), 2);
+        assert!(hosts_b.iter().any(|h| h.label == "prod-web-01"));
+        assert!(hosts_b.iter().any(|h| h.label == "staging-db-01"));
+
+        // Mac A syncs again and receives Mac B's host!
+        let sync_a2 = icloud_sync_now(&store_a, &mac_a_dir, None).unwrap();
+        assert_eq!(sync_a2.direction, "merged");
+        let hosts_a = store_a.list_hosts().unwrap();
+        assert_eq!(hosts_a.len(), 2);
+        assert!(hosts_a.iter().any(|h| h.label == "staging-db-01"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

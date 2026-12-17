@@ -1,16 +1,23 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Box,
   Copy,
+  Cpu,
   Edit3,
   FolderOpen,
   GitBranch,
+  RefreshCw,
   Search,
+  Server,
   Terminal,
   Trash2,
+  Wifi,
   X,
 } from 'lucide-react';
 import { inferHostEnv } from './Sidebar';
 import type {
+  ContainerDiscoveryResult,
+  ContainerTarget,
   FlipErrorPayload,
   GroupInput,
   GroupRecord,
@@ -20,8 +27,12 @@ import type {
   IdentityRecord,
   KeyStorageMode,
   MergedHostConfig,
+  MoshAvailability,
   ProxyType,
+  SerialConnectRequest,
+  SerialPortInfo,
   SnippetRecord,
+  SshAgentOption,
   SshConfigImportPreview,
   SshConfigImportResult,
   SshConnectRequest,
@@ -30,15 +41,20 @@ import type {
 import type { I18nKey } from '../lib/i18n';
 import {
   applySshConfigImport,
+  checkMoshAvailability,
   deleteGroup,
   deleteHost,
   deleteHostChain,
+  discoverContainers,
+  listSerialPorts,
+  listSshAgents,
   previewSshConfigImport,
   resolveHostConfig,
   saveGroup,
   saveHost,
   saveHostChain,
 } from '../lib/ipc';
+import { Segmented, Switch } from './ui/Controls';
 
 interface HostsViewProps {
   hosts: HostRecord[];
@@ -51,6 +67,9 @@ interface HostsViewProps {
   t: (key: I18nKey) => string;
   onRefresh: () => Promise<void>;
   onConnectHost: (host: HostRecord) => void;
+  onConnectMoshHost?: (host: HostRecord) => void;
+  onConnectContainer?: (target: ContainerTarget) => void;
+  onConnectSerial?: (req: SerialConnectRequest) => void;
   onOpenSftpHost: (host: HostRecord) => void;
   onQuickConnect: (raw: string) => void;
   onDismissQuickBanner: () => void;
@@ -67,10 +86,14 @@ export const HostsView: React.FC<HostsViewProps> = ({
   t,
   onRefresh,
   onConnectHost,
+  onConnectMoshHost,
+  onConnectContainer,
+  onConnectSerial,
   onOpenSftpHost,
   onQuickConnect,
   onDismissQuickBanner,
 }) => {
+  const [viewMode, setViewMode] = useState<'hosts' | 'containers' | 'serial'>('hosts');
   const [quickInput, setQuickInput] = useState('');
   const [search, setSearch] = useState('');
   const [selectedGroupId, setSelectedGroupId] = useState<string>('ALL');
@@ -78,6 +101,22 @@ export const HostsView: React.FC<HostsViewProps> = ({
   const [selectedHostId, setSelectedHostId] = useState<string | null>(null);
   const [inspectorConfig, setInspectorConfig] = useState<MergedHostConfig | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [sshAgents, setSshAgents] = useState<SshAgentOption[]>([]);
+  const [moshAvail, setMoshAvail] = useState<MoshAvailability | null>(null);
+
+  // Containers / K8s state
+  const [containers, setContainers] = useState<ContainerDiscoveryResult | null>(null);
+  const [containersBusy, setContainersBusy] = useState(false);
+  const [containerFilter, setContainerFilter] = useState('');
+
+  // Serial console state
+  const [serialPorts, setSerialPorts] = useState<SerialPortInfo[]>([]);
+  const [serialIncludeBt, setSerialIncludeBt] = useState(false);
+  const [serialPortPath, setSerialPortPath] = useState('');
+  const [serialBaud, setSerialBaud] = useState(115200);
+  const [serialDataBits, setSerialDataBits] = useState(8);
+  const [serialParity, setSerialParity] = useState<'none' | 'odd' | 'even'>('none');
+  const [serialStopBits, setSerialStopBits] = useState(1);
 
   // Host modal state
   const [hostModalOpen, setHostModalOpen] = useState(false);
@@ -90,6 +129,11 @@ export const HostsView: React.FC<HostsViewProps> = ({
   const [hUsername, setHUsername] = useState('');
   const [hIdentityId, setHIdentityId] = useState('');
   const [hKeyId, setHKeyId] = useState('');
+  const [hIdentityAgent, setHIdentityAgent] = useState('');
+  const [hMoshEnabled, setHMoshEnabled] = useState(false);
+  const [hMoshPredict, setHMoshPredict] = useState<'adaptive' | 'always' | 'never'>('adaptive');
+  const [hMoshPortRange, setHMoshPortRange] = useState('');
+  const [hMoshServerBin, setHMoshServerBin] = useState('');
   const [hIdentitiesOnly, setHIdentitiesOnly] = useState(true);
   const [hAgentForwarding, setHAgentForwarding] = useState(false);
   const [hStrictKh, setHStrictKh] = useState(true);
@@ -153,6 +197,41 @@ export const HostsView: React.FC<HostsViewProps> = ({
     });
   }, [hosts, selectedGroupId, selectedTag, search]);
 
+  const refreshContainers = useCallback(async () => {
+    setContainersBusy(true);
+    setErrorMsg(null);
+    try {
+      setContainers(await discoverContainers());
+    } catch (err) {
+      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+    } finally {
+      setContainersBusy(false);
+    }
+  }, []);
+
+  const refreshSerial = useCallback(
+    async (inclBt = serialIncludeBt) => {
+      try {
+        const list = await listSerialPorts(inclBt);
+        setSerialPorts(list);
+        if (!serialPortPath && list.length > 0) setSerialPortPath(list[0].path);
+      } catch (err) {
+        setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+      }
+    },
+    [serialIncludeBt, serialPortPath],
+  );
+
+  useEffect(() => {
+    void listSshAgents().then(setSshAgents).catch(() => {});
+    void checkMoshAvailability().then(setMoshAvail).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (viewMode === 'containers' && !containers) void refreshContainers();
+    if (viewMode === 'serial') void refreshSerial(serialIncludeBt);
+  }, [viewMode, containers, refreshContainers, refreshSerial, serialIncludeBt]);
+
   const openNewHostModal = (prefill?: { label?: string; address?: string; port?: number; username?: string }) => {
     setErrorMsg(null);
     setEditingHostId(null);
@@ -164,6 +243,11 @@ export const HostsView: React.FC<HostsViewProps> = ({
     setHUsername(prefill?.username ?? '');
     setHIdentityId('');
     setHKeyId('');
+    setHIdentityAgent('');
+    setHMoshEnabled(false);
+    setHMoshPredict('adaptive');
+    setHMoshPortRange('');
+    setHMoshServerBin('');
     setHIdentitiesOnly(true);
     setHAgentForwarding(false);
     setHStrictKh(true);
@@ -190,6 +274,11 @@ export const HostsView: React.FC<HostsViewProps> = ({
     setHUsername(host.sshConfig.username ?? '');
     setHIdentityId(host.sshConfig.identityId ?? '');
     setHKeyId(host.sshConfig.sshKeyId ?? '');
+    setHIdentityAgent(host.sshConfig.identityAgent ?? '');
+    setHMoshEnabled(Boolean(host.sshConfig.mosh?.enabled));
+    setHMoshPredict(host.sshConfig.mosh?.predictMode ?? 'adaptive');
+    setHMoshPortRange(host.sshConfig.mosh?.portRange ?? '');
+    setHMoshServerBin(host.sshConfig.mosh?.serverBinary ?? '');
     setHIdentitiesOnly(host.sshConfig.identitiesOnly ?? true);
     setHAgentForwarding(host.sshConfig.agentForwarding ?? false);
     setHStrictKh(host.sshConfig.strictHostKeyChecking ?? true);
@@ -235,6 +324,15 @@ export const HostsView: React.FC<HostsViewProps> = ({
         keepaliveIntervalSecs: Number(hKeepalive) || 0,
         startupSnippetId: hStartupSnippetId || null,
         hostChainId: hChainId || null,
+        identityAgent: hIdentityAgent.trim() || null,
+        mosh: hMoshEnabled
+          ? {
+              enabled: true,
+              predictMode: hMoshPredict,
+              portRange: hMoshPortRange.trim() || null,
+              serverBinary: hMoshServerBin.trim() || null,
+            }
+          : null,
         proxy: hProxyType
           ? {
               proxyType: hProxyType,
@@ -395,7 +493,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
 
   // Keyboard navigation inside Hosts list (ArrowUp / ArrowDown / Enter to connect)
   useEffect(() => {
-    if (hostModalOpen || groupModalOpen || chainsOpen || importOpen) return;
+    if (viewMode !== 'hosts' || hostModalOpen || groupModalOpen || chainsOpen || importOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
       if (document.querySelector('.modal-backdrop')) return;
@@ -428,7 +526,16 @@ export const HostsView: React.FC<HostsViewProps> = ({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [filteredHosts, selectedHost, hostModalOpen, groupModalOpen, chainsOpen, importOpen, onConnectHost]);
+  }, [
+    viewMode,
+    filteredHosts,
+    selectedHost,
+    hostModalOpen,
+    groupModalOpen,
+    chainsOpen,
+    importOpen,
+    onConnectHost,
+  ]);
 
   // Suppress unused import warning on SshConnectRequest if needed
   const _unused: SshConnectRequest | null = null;
@@ -437,29 +544,246 @@ export const HostsView: React.FC<HostsViewProps> = ({
   return (
     <div className="page-shell">
       <div className="page-header">
-        <h2>{t('hosts.title')}</h2>
-        <div className="page-header-actions">
-          <button
-            className="btn-secondary"
-            onClick={() => {
-              setImportPreview(null);
-              setImportResult(null);
-              setImportOpen(true);
-            }}
-          >
-            {t('hosts.importConfig')}
-          </button>
-          <button className="btn-secondary" onClick={() => setChainsOpen(true)}>
-            ⇄ {t('hosts.manageChains')} ({hostChains.length})
-          </button>
-          <button className="btn-secondary" onClick={() => setGroupModalOpen(true)}>
-            + {t('hosts.newGroup')}
-          </button>
-          <button className="btn-primary" onClick={() => openNewHostModal()}>
-            + {t('hosts.newHost')}
-          </button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
+          <h2>{t('hosts.title')}</h2>
+          <Segmented<'hosts' | 'containers' | 'serial'>
+            value={viewMode}
+            options={[
+              { value: 'hosts', label: t('runtime.hostsTab') },
+              { value: 'containers', label: t('runtime.containers') },
+              { value: 'serial', label: t('runtime.serial') },
+            ]}
+            onChange={setViewMode}
+          />
         </div>
+        {viewMode === 'hosts' ? (
+          <div className="page-header-actions">
+            <button
+              className="btn-secondary"
+              onClick={() => {
+                setImportPreview(null);
+                setImportResult(null);
+                setImportOpen(true);
+              }}
+            >
+              {t('hosts.importConfig')}
+            </button>
+            <button className="btn-secondary" onClick={() => setChainsOpen(true)}>
+              ⇄ {t('hosts.manageChains')} ({hostChains.length})
+            </button>
+            <button className="btn-secondary" onClick={() => setGroupModalOpen(true)}>
+              + {t('hosts.newGroup')}
+            </button>
+            <button className="btn-primary" onClick={() => openNewHostModal()}>
+              + {t('hosts.newHost')}
+            </button>
+          </div>
+        ) : (
+          <div className="page-header-actions">
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() =>
+                viewMode === 'containers'
+                  ? void refreshContainers()
+                  : void refreshSerial(serialIncludeBt)
+              }
+            >
+              <RefreshCw size={12} style={{ verticalAlign: -2, marginRight: 5 }} />
+              {t('runtime.refresh')}
+            </button>
+          </div>
+        )}
       </div>
+
+      {viewMode === 'containers' && (
+        <div className="form-grid" style={{ flex: 1, minHeight: 0, overflowY: 'auto' }}>
+          <div className="info-card" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+            <div className="tag-filter-row">
+              <span className="mini-tag">
+                <span className={`status-dot ${containers?.dockerAvailable ? 'status-running' : 'dot-stopped'}`} style={{ marginRight: 5 }} />
+                Docker {containers?.dockerAvailable ? 'Ready' : 'Not found'}
+              </span>
+              <span className="mini-tag">
+                <span className={`status-dot ${containers?.kubectlAvailable ? 'status-running' : 'dot-stopped'}`} style={{ marginRight: 5 }} />
+                Kubernetes (kubectl) {containers?.kubectlAvailable ? 'Ready' : 'Not found'}
+              </span>
+            </div>
+            <input
+              className="filter-input"
+              style={{ maxWidth: 260, padding: '5px 10px' }}
+              placeholder="Filter containers / pods…"
+              value={containerFilter}
+              onChange={(e) => setContainerFilter(e.target.value)}
+            />
+          </div>
+          {containers?.warnings.map((w, i) => (
+            <div key={i} className="warn-box mono-xs">
+              {w}
+            </div>
+          ))}
+          {containersBusy ? (
+            <div className="empty-state muted-text">Discovering Docker containers & Kubernetes pods…</div>
+          ) : !containers || containers.targets.length === 0 ? (
+            <div className="empty-state muted-text">
+              No running Docker containers or Kubernetes pods discovered.
+            </div>
+          ) : (
+            <div className="entity-grid">
+              {containers.targets
+                .filter((ct) => {
+                  const q = containerFilter.trim().toLowerCase();
+                  if (!q) return true;
+                  return (
+                    ct.name.toLowerCase().includes(q) ||
+                    ct.image.toLowerCase().includes(q) ||
+                    (ct.namespace ?? '').toLowerCase().includes(q)
+                  );
+                })
+                .map((ct) => (
+                  <div key={ct.id} className="entity-card">
+                    <div className="entity-card-main">
+                      <div className="entity-card-title">
+                        {ct.runtime === 'docker' ? <Box size={14} /> : <Server size={14} />}
+                        <span className="pill-badge">{ct.runtime.toUpperCase()}</span>
+                        <strong>{ct.name}</strong>
+                        {ct.namespace && <span className="mini-tag">ns: {ct.namespace}</span>}
+                        {ct.context && <span className="mini-tag">ctx: {ct.context}</span>}
+                      </div>
+                      <div className="mono-xs muted-text">
+                        {ct.image} · {ct.status}
+                      </div>
+                    </div>
+                    <div className="entity-card-actions">
+                      <button
+                        type="button"
+                        className="btn-primary btn-xs"
+                        onClick={() => onConnectContainer?.(ct)}
+                      >
+                        <Terminal size={12} style={{ verticalAlign: -2, marginRight: 4 }} />
+                        {t('runtime.attachShell')}
+                      </button>
+                    </div>
+                  </div>
+                ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {viewMode === 'serial' && (
+        <div className="form-grid" style={{ maxWidth: 680 }}>
+          <div className="info-card form-grid">
+            <div className="info-kv">
+              <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <Cpu size={14} />
+                <span>{t('runtime.serial')} (/dev/cu.*)</span>
+              </strong>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
+                <span className="muted-text">Include Bluetooth</span>
+                <Switch
+                  checked={serialIncludeBt}
+                  onChange={(v) => {
+                    setSerialIncludeBt(v);
+                    void refreshSerial(v);
+                  }}
+                />
+              </span>
+            </div>
+
+            <div className="form-split-2">
+              <label className="form-row">
+                <span>Detected Device</span>
+                <select
+                  value={serialPortPath}
+                  onChange={(e) => setSerialPortPath(e.target.value)}
+                >
+                  <option value="">— Select or enter path —</option>
+                  {serialPorts.map((sp) => (
+                    <option key={sp.path} value={sp.path}>
+                      {sp.name} [{sp.kind}]
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="form-row">
+                <span>Device Path</span>
+                <input
+                  value={serialPortPath}
+                  placeholder="/dev/cu.usbserial-0001"
+                  onChange={(e) => setSerialPortPath(e.target.value)}
+                />
+              </label>
+            </div>
+
+            <div className="form-split-2">
+              <label className="form-row">
+                <span>Baud Rate</span>
+                <select
+                  value={serialBaud}
+                  onChange={(e) => setSerialBaud(Number(e.target.value))}
+                >
+                  {[9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600].map((b) => (
+                    <option key={b} value={b}>
+                      {b}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="form-row">
+                <span>Data / Parity / Stop</span>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <select
+                    value={serialDataBits}
+                    onChange={(e) => setSerialDataBits(Number(e.target.value))}
+                  >
+                    <option value={8}>8</option>
+                    <option value={7}>7</option>
+                  </select>
+                  <select
+                    value={serialParity}
+                    onChange={(e) => setSerialParity(e.target.value as 'none' | 'odd' | 'even')}
+                  >
+                    <option value="none">N</option>
+                    <option value="even">E</option>
+                    <option value="odd">O</option>
+                  </select>
+                  <select
+                    value={serialStopBits}
+                    onChange={(e) => setSerialStopBits(Number(e.target.value))}
+                  >
+                    <option value={1}>1</option>
+                    <option value={2}>2</option>
+                  </select>
+                </div>
+              </label>
+            </div>
+
+            <div>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={!serialPortPath.trim()}
+                onClick={() =>
+                  onConnectSerial?.({
+                    portPath: serialPortPath.trim(),
+                    baudRate: serialBaud,
+                    dataBits: serialDataBits,
+                    parity: serialParity,
+                    stopBits: serialStopBits,
+                  })
+                }
+              >
+                <Terminal size={13} style={{ verticalAlign: -2, marginRight: 6 }} />
+                {t('runtime.openSerial')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {viewMode === 'hosts' && (
+        <>
 
       {/* Quick Connect Bar */}
       <form
@@ -670,6 +994,18 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   <Terminal size={13} />
                   <span>{t('hosts.connect')}</span>
                 </button>
+                {onConnectMoshHost && (selectedHost.sshConfig.mosh?.enabled || moshAvail?.available) && (
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    title={moshAvail?.available ? `Mosh (${moshAvail.binaryPath})` : t('mosh.notInstalled')}
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                    onClick={() => onConnectMoshHost(selectedHost)}
+                  >
+                    <Wifi size={13} />
+                    <span>Mosh</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   className="btn-secondary"
@@ -735,6 +1071,21 @@ export const HostsView: React.FC<HostsViewProps> = ({
                       <span className="muted-text">Auto Reconnect</span>
                       <code>{inspectorConfig.autoReconnect ? 'ON' : 'OFF'}</code>
                     </div>
+                    {inspectorConfig.identityAgent && (
+                      <div className="info-kv">
+                        <span className="muted-text">SSH Agent</span>
+                        <code>{inspectorConfig.identityAgent}</code>
+                      </div>
+                    )}
+                    {inspectorConfig.mosh?.enabled && (
+                      <div className="info-kv">
+                        <span className="muted-text">Mosh</span>
+                        <code className="text-ok">
+                          {inspectorConfig.mosh.predictMode ?? 'adaptive'}
+                          {inspectorConfig.mosh.portRange ? ` (${inspectorConfig.mosh.portRange})` : ''}
+                        </code>
+                      </div>
+                    )}
                   </>
                 )}
                 {selectedHost.tags.length > 0 && (
@@ -778,6 +1129,8 @@ export const HostsView: React.FC<HostsViewProps> = ({
           )}
         </aside>
       </div>
+        </>
+      )}
 
       {/* Host Create / Edit Modal */}
       {hostModalOpen && (
@@ -988,6 +1341,66 @@ export const HostsView: React.FC<HostsViewProps> = ({
                       ))}
                     </select>
                   </label>
+                </div>
+
+                <label className="form-row">
+                  <span>{t('auth.identityAgent')}</span>
+                  <select
+                    value={hIdentityAgent}
+                    onChange={(e) => setHIdentityAgent(e.target.value)}
+                  >
+                    <option value="">Inherit / System Default</option>
+                    {sshAgents.map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.label} {a.available ? '✓' : '(not running)'}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <div className="info-card form-grid">
+                  <div className="info-kv">
+                    <span>{t('mosh.enable')}</span>
+                    <Switch checked={hMoshEnabled} onChange={setHMoshEnabled} />
+                  </div>
+                  {hMoshEnabled && (
+                    <>
+                      {moshAvail && !moshAvail.available && (
+                        <div className="warn-box mono-xs">{t('mosh.notInstalled')}</div>
+                      )}
+                      <div className="form-split-2">
+                        <label className="form-row">
+                          <span>{t('mosh.predict')}</span>
+                          <select
+                            value={hMoshPredict}
+                            onChange={(e) =>
+                              setHMoshPredict(e.target.value as 'adaptive' | 'always' | 'never')
+                            }
+                          >
+                            <option value="adaptive">Adaptive</option>
+                            <option value="always">Always</option>
+                            <option value="never">Never</option>
+                          </select>
+                        </label>
+                        <label className="form-row">
+                          <span>{t('mosh.portRange')}</span>
+                          <input
+                            value={hMoshPortRange}
+                            placeholder="60000:61000"
+                            onChange={(e) => setHMoshPortRange(e.target.value)}
+                          />
+                        </label>
+                      </div>
+                      <label className="form-row">
+                        <span>{t('mosh.serverBin')}</span>
+                        <input
+                          value={hMoshServerBin}
+                          placeholder="/usr/local/bin/mosh-server"
+                          onChange={(e) => setHMoshServerBin(e.target.value)}
+                        />
+                      </label>
+                    </>
+                  )}
                 </div>
 
                 <div className="checkbox-group">

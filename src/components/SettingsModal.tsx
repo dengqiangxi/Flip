@@ -1,15 +1,19 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Cloud,
   Cpu,
   Film,
   FolderOpen,
   HardDrive,
+  Highlighter,
   Keyboard,
   Palette,
+  RefreshCw,
   Search,
   Server,
   Shield,
   Terminal,
+  Trash2,
   X,
 } from 'lucide-react';
 import type {
@@ -17,6 +21,10 @@ import type {
   BundleValidationReport,
   ExportSensitiveSummary,
   FlipErrorPayload,
+  HighlightRule,
+  HostRecord,
+  IcloudSyncReport,
+  IcloudSyncStatus,
   ImportPreviewReport,
   ImportStrategy,
   PuttyImportPreview,
@@ -27,6 +35,7 @@ import type {
   VaultStatus,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import { DEFAULT_HIGHLIGHT_SETTINGS } from '../lib/highlighter';
 import { DEFAULT_APPEARANCE, isLightTheme, UI_STYLE_PRESETS } from '../lib/theme';
 import { Segmented, Switch } from './ui/Controls';
 import {
@@ -36,6 +45,12 @@ import {
   exportBundle,
   exportHostsList,
   exportThemeJson,
+  icloudSyncClearPassphrase,
+  icloudSyncNow,
+  icloudSyncPull,
+  icloudSyncPush,
+  icloudSyncSetPassphrase,
+  icloudSyncStatus,
   importBundle,
   importThemeJson,
   previewExportBundle,
@@ -57,11 +72,13 @@ import { DEFAULT_MCP_SETTINGS, McpSettingsPanel } from './McpSettingsPanel';
 
 export type SettingsTab =
   | 'terminal'
+  | 'highlights'
   | 'ssh'
   | 'sftp'
   | 'logs'
   | 'shortcuts'
   | 'appearance'
+  | 'sync'
   | 'data'
   | 'mcp'
   | 'security';
@@ -71,6 +88,7 @@ interface SettingsModalProps {
   initialTab: SettingsTab;
   settings: AppSettings;
   themes: ThemeDefinition[];
+  hosts?: HostRecord[];
   vault: VaultStatus;
   dataDir: string;
   defaultShell: string;
@@ -88,6 +106,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   initialTab,
   settings,
   themes,
+  hosts = [],
   vault,
   dataDir,
   defaultShell,
@@ -107,6 +126,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [vaultMessage, setVaultMessage] = useState<string | null>(null);
   const [vaultError, setVaultError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  // Highlight rule builder state
+  const [newHlName, setNewHlName] = useState('');
+  const [newHlPattern, setNewHlPattern] = useState('');
+  const [newHlColor, setNewHlColor] = useState('#38bdf8');
+  const [newHlBold, setNewHlBold] = useState(true);
+  const [newHlHostId, setNewHlHostId] = useState('');
+  const [hlErr, setHlErr] = useState<string | null>(null);
+
+  // iCloud Drive Sync state
+  const [syncInfo, setSyncInfo] = useState<IcloudSyncStatus | null>(null);
+  const [syncPassInput, setSyncPassInput] = useState('');
+  const [syncMsg, setSyncMsg] = useState<string | null>(null);
+  const [syncErr, setSyncErr] = useState<string | null>(null);
+  const [syncReport, setSyncReport] = useState<IcloudSyncReport | null>(null);
 
   // Shortcuts tab state
   const [recordingAction, setRecordingAction] = useState<ShortcutAction | null>(null);
@@ -163,6 +197,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setValidationReport(null);
       setImportPreview(null);
       setPuttyPreview(null);
+      setHlErr(null);
+      setSyncMsg(null);
+      setSyncErr(null);
+      setSyncReport(null);
+      setSyncPassInput('');
     }
   }, [open, initialTab]);
 
@@ -173,9 +212,34 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         appearance: { ...DEFAULT_APPEARANCE, ...(settings.appearance ?? {}) },
         shortcuts: { ...DEFAULT_SHORTCUTS, ...(settings.shortcuts ?? {}) },
         mcp: { ...DEFAULT_MCP_SETTINGS, ...(settings.mcp ?? {}) },
+        highlight: settings.highlight ?? DEFAULT_HIGHLIGHT_SETTINGS,
+        icloudSync: settings.icloudSync ?? {
+          enabled: false,
+          folderPath: '~/Library/Mobile Documents/com~apple~CloudDocs/FlipSync',
+          autoSync: false,
+          includeSecrets: true,
+          includeHistory: false,
+          lastSyncAt: null,
+          lastSyncStatus: null,
+          lastBundleSha256: null,
+        },
       });
     }
   }, [open, settings]);
+
+  const refreshSyncStatus = async () => {
+    try {
+      setSyncInfo(await icloudSyncStatus());
+    } catch (err) {
+      setSyncErr((err as FlipErrorPayload)?.detail || String(err));
+    }
+  };
+
+  useEffect(() => {
+    if (open && tab === 'sync') {
+      void refreshSyncStatus();
+    }
+  }, [open, tab]);
 
   useEffect(() => {
     if (!open) return;
@@ -218,6 +282,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const commit = async (next: AppSettings) => {
     setDraft(next);
     await onSaveSettings(next);
+  };
+
+  const ensureSyncSettingsPersisted = async () => {
+    if ((draft.icloudSync?.folderPath ?? '') !== (settings.icloudSync?.folderPath ?? '')) {
+      await commit(draft);
+    }
   };
 
   const handleUnlockPassphrase = async (e: React.FormEvent) => {
@@ -273,10 +343,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       keywords: 'terminal shell font cursor webgl dom padding scrollback osc52',
     },
     {
+      id: 'highlights',
+      labelKey: 'highlight.tab',
+      icon: <Highlighter size={14} strokeWidth={1.7} />,
+      keywords: 'highlight keyword regex color error warn log output',
+    },
+    {
       id: 'ssh',
       labelKey: 'settings.tab.ssh',
       icon: <Server size={14} strokeWidth={1.7} />,
-      keywords: 'ssh host key keepalive reconnect known_hosts',
+      keywords: 'ssh host key keepalive reconnect known_hosts mosh',
     },
     {
       id: 'sftp',
@@ -294,7 +370,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       id: 'shortcuts',
       labelKey: 'settings.tab.shortcuts',
       icon: <Keyboard size={14} strokeWidth={1.7} />,
-      keywords: 'shortcuts keybindings hotkey cmd',
+      keywords: 'shortcuts keybindings hotkey cmd broadcast',
+    },
+    {
+      id: 'sync',
+      labelKey: 'sync.title',
+      icon: <Cloud size={14} strokeWidth={1.7} />,
+      keywords: 'icloud drive sync e2ee encrypted cloud folder backup',
     },
     {
       id: 'data',
@@ -1936,6 +2018,476 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
               {vaultMessage && <div className="ok-box">{vaultMessage}</div>}
               {vaultError && <div className="err-box">{vaultError}</div>}
+            </div>
+          )}
+
+          {tab === 'highlights' && (
+            <div className="form-grid">
+              <div className="info-card">
+                <div className="info-kv">
+                  <span>{t('highlight.enable')}</span>
+                  <Switch
+                    checked={Boolean(draft.highlight?.enabled)}
+                    onChange={(enabled) => {
+                      const cur = draft.highlight ?? DEFAULT_HIGHLIGHT_SETTINGS;
+                      void commit({ ...draft, highlight: { ...cur, enabled } });
+                    }}
+                  />
+                </div>
+              </div>
+
+              <div className="entity-grid">
+                {(draft.highlight?.rules ?? DEFAULT_HIGHLIGHT_SETTINGS.rules).map((rule) => (
+                  <div key={rule.id} className="entity-card" style={{ padding: '9px 12px' }}>
+                    <div className="entity-card-main">
+                      <div className="entity-card-title">
+                        <input
+                          type="color"
+                          value={rule.color}
+                          style={{ width: 22, height: 22, padding: 0, border: 'none', background: 'transparent', cursor: 'pointer' }}
+                          onChange={(e) => {
+                            const cur = draft.highlight ?? DEFAULT_HIGHLIGHT_SETTINGS;
+                            const nextRules = cur.rules.map((r) =>
+                              r.id === rule.id ? { ...r, color: e.target.value } : r,
+                            );
+                            void commit({ ...draft, highlight: { ...cur, rules: nextRules } });
+                          }}
+                        />
+                        <strong style={{ color: rule.color, fontWeight: rule.bold ? 700 : 500 }}>
+                          {rule.name}
+                        </strong>
+                        <span className="mini-tag">
+                          {rule.hostId
+                            ? hosts.find((h) => h.id === rule.hostId)?.label ?? rule.hostId
+                            : t('highlight.scopeGlobal')}
+                        </span>
+                      </div>
+                      <code className="mono-xs muted-text">{rule.pattern}</code>
+                    </div>
+                    <div className="entity-card-actions">
+                      <Switch
+                        checked={rule.enabled}
+                        onChange={(enabled) => {
+                          const cur = draft.highlight ?? DEFAULT_HIGHLIGHT_SETTINGS;
+                          const nextRules = cur.rules.map((r) =>
+                            r.id === rule.id ? { ...r, enabled } : r,
+                          );
+                          void commit({ ...draft, highlight: { ...cur, rules: nextRules } });
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="btn-ghost btn-xs text-danger"
+                        onClick={() => {
+                          const cur = draft.highlight ?? DEFAULT_HIGHLIGHT_SETTINGS;
+                          const nextRules = cur.rules.filter((r) => r.id !== rule.id);
+                          void commit({ ...draft, highlight: { ...cur, rules: nextRules } });
+                        }}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="info-card form-grid">
+                <strong>{t('highlight.addRule')}</strong>
+                <div className="form-split-2">
+                  <label className="form-row">
+                    <span>Name</span>
+                    <input
+                      value={newHlName}
+                      placeholder="Database Slow Query"
+                      onChange={(e) => setNewHlName(e.target.value)}
+                    />
+                  </label>
+                  <label className="form-row">
+                    <span>Scope</span>
+                    <select value={newHlHostId} onChange={(e) => setNewHlHostId(e.target.value)}>
+                      <option value="">{t('highlight.scopeGlobal')}</option>
+                      {hosts.map((h) => (
+                        <option key={h.id} value={h.id}>
+                          {h.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+                <div className="form-split-2">
+                  <label className="form-row">
+                    <span>Regex</span>
+                    <input
+                      value={newHlPattern}
+                      placeholder="\b(SLOW|DEADLOCK)\b"
+                      onChange={(e) => setNewHlPattern(e.target.value)}
+                    />
+                  </label>
+                  <div className="form-row">
+                    <span>Color & Bold</span>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                      <input
+                        type="color"
+                        value={newHlColor}
+                        style={{ width: 34, height: 30, padding: 2 }}
+                        onChange={(e) => setNewHlColor(e.target.value)}
+                      />
+                      <Switch checked={newHlBold} onChange={setNewHlBold} />
+                      <span className="muted-text" style={{ fontSize: 11.5 }}>Bold</span>
+                    </div>
+                  </div>
+                </div>
+                {hlErr && <div className="err-box">{hlErr}</div>}
+                <div className="page-header-actions">
+                  <button
+                    type="button"
+                    className="btn-primary btn-xs"
+                    disabled={!newHlName.trim() || !newHlPattern.trim()}
+                    onClick={() => {
+                      setHlErr(null);
+                      try {
+                        new RegExp(newHlPattern.trim(), 'g');
+                      } catch (err) {
+                        setHlErr(`Invalid regex: ${String(err)}`);
+                        return;
+                      }
+                      const cur = draft.highlight ?? DEFAULT_HIGHLIGHT_SETTINGS;
+                      const rule: HighlightRule = {
+                        id: `hl-${Date.now()}`,
+                        name: newHlName.trim(),
+                        pattern: newHlPattern.trim(),
+                        color: newHlColor,
+                        bold: newHlBold,
+                        enabled: true,
+                        hostId: newHlHostId || null,
+                      };
+                      void commit({
+                        ...draft,
+                        highlight: { ...cur, enabled: true, rules: [...cur.rules, rule] },
+                      });
+                      setNewHlName('');
+                      setNewHlPattern('');
+                    }}
+                  >
+                    + {t('highlight.addRule')}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-ghost btn-xs"
+                    onClick={() =>
+                      void commit({
+                        ...draft,
+                        highlight: {
+                          enabled: draft.highlight?.enabled ?? false,
+                          rules: DEFAULT_HIGHLIGHT_SETTINGS.rules,
+                        },
+                      })
+                    }
+                  >
+                    Reset Presets
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {tab === 'sync' && (
+            <div className="form-grid">
+              {syncMsg && <div className="ok-box">{syncMsg}</div>}
+              {syncErr && <div className="err-box">{syncErr}</div>}
+
+              <div className="info-card form-grid">
+                <div className="info-kv">
+                  <strong>{t('sync.title')}</strong>
+                  <button
+                    type="button"
+                    className="btn-ghost btn-xs"
+                    onClick={() => void refreshSyncStatus()}
+                  >
+                    <RefreshCw size={12} />
+                  </button>
+                </div>
+                {syncInfo && (
+                  <>
+                    <div className="info-kv">
+                      <span className="muted-text">iCloud Drive</span>
+                      <span className={syncInfo.icloudDriveAvailable ? 'text-ok' : 'text-danger'}>
+                        {syncInfo.icloudDriveAvailable ? 'Detected' : 'Not Found (Custom folder still supported)'}
+                      </span>
+                    </div>
+                    <div className="info-kv">
+                      <span className="muted-text">Remote Bundle</span>
+                      <code className="mono-xs">
+                        {syncInfo.remoteBundleExists
+                          ? `flip-sync.flip (${syncInfo.remoteBundleBytes} B · ${syncInfo.remoteBundleSha256?.slice(0, 10) ?? ''})`
+                          : 'Not yet pushed'}
+                      </code>
+                    </div>
+                    <div className="info-kv">
+                      <span className="muted-text">Last Sync</span>
+                      <code className="mono-xs">
+                        {syncInfo.lastSyncStatus ?? 'Never'}
+                        {syncInfo.lastSyncAt
+                          ? ` · ${new Date(Number(syncInfo.lastSyncAt) * 1000).toLocaleString()}`
+                          : ''}
+                      </code>
+                    </div>
+                  </>
+                )}
+              </div>
+
+              <div className="info-card form-grid">
+                <label className="form-row">
+                  <span>{t('sync.folder')}</span>
+                  <input
+                    value={draft.icloudSync?.folderPath ?? ''}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        icloudSync: {
+                          ...(draft.icloudSync ?? {
+                            enabled: false,
+                            folderPath: '',
+                            autoSync: false,
+                            includeSecrets: true,
+                            includeHistory: false,
+                            lastSyncAt: null,
+                            lastSyncStatus: null,
+                            lastBundleSha256: null,
+                          }),
+                          folderPath: e.target.value,
+                        },
+                      })
+                    }
+                    onBlur={() => void commit(draft).then(refreshSyncStatus)}
+                  />
+                </label>
+                <div className="info-kv">
+                  <span>{t('sync.enable')}</span>
+                  <Switch
+                    checked={Boolean(draft.icloudSync?.enabled)}
+                    onChange={(enabled) =>
+                      void commit({
+                        ...draft,
+                        icloudSync: {
+                          ...(draft.icloudSync ?? {
+                            enabled: false,
+                            folderPath: '~/Library/Mobile Documents/com~apple~CloudDocs/FlipSync',
+                            autoSync: false,
+                            includeSecrets: true,
+                            includeHistory: false,
+                            lastSyncAt: null,
+                            lastSyncStatus: null,
+                            lastBundleSha256: null,
+                          }),
+                          enabled,
+                        },
+                      }).then(refreshSyncStatus)
+                    }
+                  />
+                </div>
+                <div className="info-kv">
+                  <span>{t('sync.autoSync')}</span>
+                  <Switch
+                    checked={Boolean(draft.icloudSync?.autoSync)}
+                    onChange={(autoSync) =>
+                      void commit({
+                        ...draft,
+                        icloudSync: {
+                          ...(draft.icloudSync ?? {
+                            enabled: false,
+                            folderPath: '~/Library/Mobile Documents/com~apple~CloudDocs/FlipSync',
+                            autoSync: false,
+                            includeSecrets: true,
+                            includeHistory: false,
+                            lastSyncAt: null,
+                            lastSyncStatus: null,
+                            lastBundleSha256: null,
+                          }),
+                          autoSync,
+                        },
+                      })
+                    }
+                  />
+                </div>
+                <div className="info-kv">
+                  <span>{t('data.withSecrets')}</span>
+                  <Switch
+                    checked={draft.icloudSync?.includeSecrets !== false}
+                    onChange={(includeSecrets) =>
+                      void commit({
+                        ...draft,
+                        icloudSync: {
+                          ...(draft.icloudSync ?? {
+                            enabled: false,
+                            folderPath: '~/Library/Mobile Documents/com~apple~CloudDocs/FlipSync',
+                            autoSync: false,
+                            includeSecrets: true,
+                            includeHistory: false,
+                            lastSyncAt: null,
+                            lastSyncStatus: null,
+                            lastBundleSha256: null,
+                          }),
+                          includeSecrets,
+                        },
+                      })
+                    }
+                  />
+                </div>
+                <div className="info-kv">
+                  <span>{t('data.includeHistory')}</span>
+                  <Switch
+                    checked={Boolean(draft.icloudSync?.includeHistory)}
+                    onChange={(includeHistory) =>
+                      void commit({
+                        ...draft,
+                        icloudSync: {
+                          ...(draft.icloudSync ?? {
+                            enabled: false,
+                            folderPath: '~/Library/Mobile Documents/com~apple~CloudDocs/FlipSync',
+                            autoSync: false,
+                            includeSecrets: true,
+                            includeHistory: false,
+                            lastSyncAt: null,
+                            lastSyncStatus: null,
+                            lastBundleSha256: null,
+                          }),
+                          includeHistory,
+                        },
+                      })
+                    }
+                  />
+                </div>
+              </div>
+
+              <div className="info-card form-grid">
+                <div className="info-kv">
+                  <span>{t('sync.passphrase')}</span>
+                  <span className={syncInfo?.hasSyncPassphrase ? 'text-ok' : 'muted-text'}>
+                    {syncInfo?.hasSyncPassphrase ? 'Configured (Vault E2EE)' : 'Not set'}
+                  </span>
+                </div>
+                <div className="vault-form-row">
+                  <input
+                    type="password"
+                    value={syncPassInput}
+                    placeholder="Min 8 characters — same passphrase on all your Macs"
+                    onChange={(e) => setSyncPassInput(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="btn-secondary btn-xs"
+                    disabled={busy || syncPassInput.trim().length < 8}
+                    onClick={() => {
+                      setSyncErr(null);
+                      setSyncMsg(null);
+                      setBusy(true);
+                      void icloudSyncSetPassphrase(syncPassInput.trim())
+                        .then(async () => {
+                          setSyncPassInput('');
+                          setSyncMsg('Sync passphrase stored encrypted in local Vault.');
+                          await refreshSyncStatus();
+                        })
+                        .catch((err) => setSyncErr((err as FlipErrorPayload)?.detail || String(err)))
+                        .finally(() => setBusy(false));
+                    }}
+                  >
+                    Save Passphrase
+                  </button>
+                  {syncInfo?.hasSyncPassphrase && (
+                    <button
+                      type="button"
+                      className="btn-ghost btn-xs text-danger"
+                      disabled={busy}
+                      onClick={() => {
+                        void icloudSyncClearPassphrase()
+                          .then(refreshSyncStatus)
+                          .catch((err) => setSyncErr((err as FlipErrorPayload)?.detail || String(err)));
+                      }}
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="page-header-actions">
+                <button
+                  type="button"
+                  className="btn-primary"
+                  disabled={busy || !syncInfo?.hasSyncPassphrase}
+                  onClick={() => {
+                    setSyncErr(null);
+                    setSyncMsg(null);
+                    setBusy(true);
+                    void ensureSyncSettingsPersisted()
+                      .then(() => icloudSyncNow())
+                      .then(async (rep) => {
+                        setSyncReport(rep);
+                        setSyncMsg(`Sync complete (${rep.direction}) — ${rep.bytes} bytes`);
+                        await refreshSyncStatus();
+                        await onDataImported();
+                      })
+                      .catch((err) => setSyncErr((err as FlipErrorPayload)?.detail || String(err)))
+                      .finally(() => setBusy(false));
+                  }}
+                >
+                  {t('sync.now')}
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={busy || !syncInfo?.hasSyncPassphrase}
+                  onClick={() => {
+                    setSyncErr(null);
+                    setSyncMsg(null);
+                    setBusy(true);
+                    void ensureSyncSettingsPersisted()
+                      .then(() => icloudSyncPush())
+                      .then(async (rep) => {
+                        setSyncReport(rep);
+                        setSyncMsg(`Pushed encrypted bundle (${rep.bytes} bytes)`);
+                        await refreshSyncStatus();
+                      })
+                      .catch((err) => setSyncErr((err as FlipErrorPayload)?.detail || String(err)))
+                      .finally(() => setBusy(false));
+                  }}
+                >
+                  {t('sync.push')}
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={busy || !syncInfo?.hasSyncPassphrase || !syncInfo?.remoteBundleExists}
+                  onClick={() => {
+                    setSyncErr(null);
+                    setSyncMsg(null);
+                    setBusy(true);
+                    void ensureSyncSettingsPersisted()
+                      .then(() => icloudSyncPull())
+                      .then(async (rep) => {
+                        setSyncReport(rep);
+                        setSyncMsg(`Pulled & merged encrypted bundle (${rep.bytes} bytes)`);
+                        await refreshSyncStatus();
+                        await onDataImported();
+                      })
+                      .catch((err) => setSyncErr((err as FlipErrorPayload)?.detail || String(err)))
+                      .finally(() => setBusy(false));
+                  }}
+                >
+                  {t('sync.pull')}
+                </button>
+              </div>
+
+              {syncReport && (
+                <div className="info-card mono-xs muted-text">
+                  <div>Path: {syncReport.bundlePath}</div>
+                  <div>SHA-256: {syncReport.bundleSha256}</div>
+                  {syncReport.conflictBackupPath && (
+                    <div className="text-danger">Conflict backup: {syncReport.conflictBackupPath}</div>
+                  )}
+                </div>
+              )}
             </div>
           )}
           </div>

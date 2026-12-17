@@ -802,6 +802,8 @@ async fn m3_remote_ssh_shell_integration_maxsessions1_startup_snippet_and_bastio
             id: None,
             label: "startup-banner".into(),
             script: "printf 'M3_STARTUP_%s\\n' RAN".into(),
+            folder: None,
+            confirm_before_run: false,
             tags: vec!["startup".into()],
         })
         .unwrap();

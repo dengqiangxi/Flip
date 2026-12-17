@@ -140,6 +140,8 @@ fn m5_full_bundle_roundtrip_secrets_logs_history_remap_and_candidate_known_hosts
             id: None,
             label: "Check Disk".into(),
             script: "df -h && echo ${host.label}".into(),
+            folder: Some("Ops".into()),
+            confirm_before_run: false,
             tags: vec!["ops".into(), "disk".into()],
         })
         .unwrap();

@@ -14,6 +14,7 @@ use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
+use crate::discovery::resolve_identity_agent_path;
 use crate::error::{FlipError, FlipResult};
 use crate::ssh::known_hosts::{
     LayeredHostKeyDecision, default_system_known_hosts_path, persist_accepted_host_key,
@@ -246,6 +247,14 @@ pub fn resolve_connect_target(
             None
         };
 
+        let host_agent_sock = if req.agent_sock_override.is_some() {
+            agent_sock
+        } else if merged.identity_agent.is_some() {
+            resolve_identity_agent_path(merged.identity_agent.as_deref())
+        } else {
+            agent_sock
+        };
+
         return Ok(ResolvedConnectTarget {
             host_id: Some(hid),
             label: merged.label,
@@ -274,7 +283,7 @@ pub fn resolve_connect_target(
             dial_endpoint: None,
             enable_shell_integration: req.enable_shell_integration,
             system_known_hosts_path: system_kh,
-            agent_sock_path: agent_sock,
+            agent_sock_path: host_agent_sock,
         });
     }
 
@@ -1703,10 +1712,17 @@ async fn try_auth_with_agent(
         };
 
         let fp = pk.fingerprint(HashAlg::Sha256).to_string();
+        let algo_obj = pk.algorithm();
+        let algo = algo_obj.as_str();
+        let is_sk = algo.starts_with("sk-");
         ctx.log(
             ConnectionStage::Authenticating,
             "info",
-            format!("Trying ssh-agent key ({fp})…"),
+            if is_sk {
+                format!("Trying FIDO2/Security Key ({algo}, {fp}) — touch your security key if blinking…")
+            } else {
+                format!("Trying ssh-agent key ({algo}, {fp})…")
+            },
         );
         match handle
             .authenticate_publickey_with(username, pk, rsa_hash, &mut agent)
