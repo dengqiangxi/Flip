@@ -1673,9 +1673,20 @@ impl Store {
         Ok(out)
     }
 
+    pub fn delete_port_forward_rule(&self, id: &str) -> FlipResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM port_forward_rules WHERE id = ?1", params![id])
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
     // =========================================================================
     // Snippets (CRUD + Tags, M2 scope)
     // =========================================================================
+
+    pub fn get_snippet(&self, id: &str) -> FlipResult<Option<SnippetRecord>> {
+        Ok(self.list_snippets()?.into_iter().find(|s| s.id == id))
+    }
 
     pub fn list_snippets(&self) -> FlipResult<Vec<SnippetRecord>> {
         let conn = self.conn.lock().unwrap();

@@ -4,6 +4,7 @@ import type {
   AuthPromptRequest,
   AuthPromptResponse,
   BootstrapState,
+  CommandBlock,
   ConnectionLogEntry,
   GroupRecord,
   HostRecord,
@@ -12,7 +13,9 @@ import type {
   NavSection,
   PaneNode,
   PasteConfirmation,
+  PortForwardState,
   SessionInfo,
+  SftpTransferProgress,
   SnippetRecord,
   SplitDirection,
   SplitNode,
@@ -39,7 +42,10 @@ import {
   listSshKeys,
   onAuthPromptRequested,
   onConnectionLog,
+  onPfState,
   onSessionStateChanged,
+  onSftpProgress,
+  onShellEvent,
   reconnectSshSession,
   respondAuthPrompt,
   saveSettings,
@@ -71,6 +77,9 @@ import { HostsView } from './components/HostsView';
 import { KeychainView } from './components/KeychainView';
 import { KnownHostsView } from './components/KnownHostsView';
 import { SnippetsView } from './components/SnippetsView';
+import { SftpView } from './components/SftpView';
+import { PortForwardView } from './components/PortForwardView';
+import { HistoryModal } from './components/HistoryModal';
 import type { TerminalPaneHandle } from './components/TerminalPane';
 
 // Prefetch bootstrap state in parallel with React initial tree creation
@@ -107,12 +116,23 @@ export const App: React.FC = () => {
   // Interactive prompt queue (HostKey / Passphrase / Password / KbdInt / AuthMethod)
   const [promptQueue, setPromptQueue] = useState<AuthPromptRequest[]>([]);
 
+  // M3 state: Shell Integration blocks, SFTP transfers, PF runtime states, History modal
+  const [commandBlocks, setCommandBlocks] = useState<Record<string, CommandBlock[]>>({});
+  const [sftpTransfers, setSftpTransfers] = useState<Record<string, SftpTransferProgress>>({});
+  const [pfStates, setPfStates] = useState<Record<string, PortForwardState>>({});
+  const [pendingSftpOpen, setPendingSftpOpen] = useState<{
+    hostId?: string;
+    reuseSessionId?: string;
+    remotePath?: string;
+  } | null>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
+
   const [searchOpen, setSearchOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<'terminal' | 'ssh' | 'appearance' | 'security'>(
-    'terminal',
-  );
+  const [settingsTab, setSettingsTab] = useState<
+    'terminal' | 'ssh' | 'sftp' | 'appearance' | 'security'
+  >('terminal');
   const [pasteRequest, setPasteRequest] = useState<PasteConfirmation | null>(null);
   const [bootError, setBootError] = useState<string | null>(null);
 
@@ -224,6 +244,9 @@ export const App: React.FC = () => {
     let unlistenState: (() => void) | null = null;
     let unlistenLog: (() => void) | null = null;
     let unlistenPrompt: (() => void) | null = null;
+    let unlistenShell: (() => void) | null = null;
+    let unlistenSftp: (() => void) | null = null;
+    let unlistenPf: (() => void) | null = null;
 
     const init = async () => {
       try {
@@ -286,6 +309,45 @@ export const App: React.FC = () => {
           setPromptQueue((prev) => [...prev, req]);
         });
 
+        unlistenShell = await onShellEvent((ev) => {
+          const { sessionId, event } = ev;
+          if (event.kind === 'cwdChanged') {
+            setSessions((prev) => {
+              const cur = prev[sessionId];
+              if (!cur) return prev;
+              return { ...prev, [sessionId]: { ...cur, cwd: event.cwd } };
+            });
+          } else if (event.kind === 'integrationStatus') {
+            setSessions((prev) => {
+              const cur = prev[sessionId];
+              if (!cur) return prev;
+              return {
+                ...prev,
+                [sessionId]: { ...cur, shellIntegrationStatus: event.status },
+              };
+            });
+          } else if (event.kind === 'commandStarted' || event.kind === 'commandFinished') {
+            const blk = event.block;
+            setCommandBlocks((prev) => {
+              const cur = prev[sessionId] ?? [];
+              const idx = cur.findIndex((b) => b.id === blk.id);
+              const next =
+                idx >= 0
+                  ? [...cur.slice(0, idx), blk, ...cur.slice(idx + 1)]
+                  : [...cur.slice(-199), blk];
+              return { ...prev, [sessionId]: next };
+            });
+          }
+        });
+
+        unlistenSftp = await onSftpProgress((progress) => {
+          setSftpTransfers((prev) => ({ ...prev, [progress.transferId]: progress }));
+        });
+
+        unlistenPf = await onPfState((st) => {
+          setPfStates((prev) => ({ ...prev, [st.ruleId]: st }));
+        });
+
         const persisted = boot.smokeMode
           ? null
           : parseWorkspaceLayout(boot.workspaceLayout);
@@ -338,6 +400,9 @@ export const App: React.FC = () => {
       unlistenState?.();
       unlistenLog?.();
       unlistenPrompt?.();
+      unlistenShell?.();
+      unlistenSftp?.();
+      unlistenPf?.();
     };
   }, [hydratePersistedNode, spawnLocalPane, refreshEntities]);
 
@@ -705,6 +770,9 @@ export const App: React.FC = () => {
         e.preventDefault();
         setActiveSection('terminals');
         setSearchOpen((v) => !v);
+      } else if (lower === 'h' && e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        setHistoryOpen((v) => !v);
       } else if (e.shiftKey && (e.key === '[' || e.key === '{')) {
         e.preventDefault();
         handleSwitchTabDelta(-1);
@@ -746,6 +814,25 @@ export const App: React.FC = () => {
         label: t('palette.openHosts'),
         keywords: 'hosts ssh connect quick',
         run: () => setActiveSection('hosts'),
+      },
+      {
+        id: 'open-sftp',
+        label: t('palette.openSftp'),
+        keywords: 'sftp files upload download dual pane',
+        run: () => setActiveSection('sftp'),
+      },
+      {
+        id: 'open-pf',
+        label: t('palette.openPf'),
+        keywords: 'port forward tunnel socks5 local remote dynamic',
+        run: () => setActiveSection('portForwarding'),
+      },
+      {
+        id: 'open-history',
+        label: t('palette.openHistory'),
+        shortcut: '⌘⇧H',
+        keywords: 'history fts5 search command',
+        run: () => setHistoryOpen(true),
       },
       {
         id: 'split-right',
@@ -909,7 +996,14 @@ export const App: React.FC = () => {
         t={t}
         onSelectSection={(sec) => {
           setActiveSection(sec);
-          if (sec === 'hosts' || sec === 'keychain' || sec === 'knownHosts' || sec === 'snippets') {
+          if (
+            sec === 'hosts' ||
+            sec === 'keychain' ||
+            sec === 'knownHosts' ||
+            sec === 'snippets' ||
+            sec === 'sftp' ||
+            sec === 'portForwarding'
+          ) {
             void refreshEntities();
           }
         }}
@@ -946,15 +1040,48 @@ export const App: React.FC = () => {
               groups={groups}
               identities={identities}
               sshKeys={sshKeys}
+              snippets={snippets}
               lastQuickConnect={lastQuickConnect}
               t={t}
               onRefresh={refreshEntities}
               onConnectHost={(h) => void openSshTab({ hostId: h.id })}
+              onOpenSftpHost={(h) => {
+                setPendingSftpOpen({ hostId: h.id });
+                setActiveSection('sftp');
+              }}
               onQuickConnect={(raw) => {
                 setLastQuickConnect(raw);
                 void openSshTab({ quickConnect: raw });
               }}
               onDismissQuickBanner={() => setLastQuickConnect(null)}
+            />
+          )}
+
+          {activeSection === 'sftp' && (
+            <SftpView
+              hosts={hosts}
+              sessions={sessions}
+              activeSessionId={activeSessionId}
+              transfers={sftpTransfers}
+              settings={settings}
+              pendingOpenRequest={pendingSftpOpen}
+              t={t}
+              onConsumePendingOpen={() => setPendingSftpOpen(null)}
+            />
+          )}
+
+          {activeSection === 'portForwarding' && (
+            <PortForwardView
+              hosts={hosts}
+              pfStates={pfStates}
+              t={t}
+              onStatesLoaded={(list) =>
+                setPfStates((prev) => {
+                  const next = { ...prev };
+                  for (const item of list) next[item.ruleId] = item;
+                  return next;
+                })
+              }
             />
           )}
 
@@ -985,12 +1112,10 @@ export const App: React.FC = () => {
             />
           )}
 
-          {(activeSection === 'portForwarding' ||
-            activeSection === 'sftp' ||
-            activeSection === 'logs') && (
+          {activeSection === 'logs' && (
             <div className="placeholder-view">
               <div className="placeholder-card">
-                <h2>{t(`nav.${activeSection}` as const)}</h2>
+                <h2>{t('nav.logs')}</h2>
                 <p className="muted-text">{t('nav.plannedM3')}</p>
                 <button
                   className="btn-primary"
@@ -1036,6 +1161,7 @@ export const App: React.FC = () => {
                   searchOpen={searchOpen}
                   sessions={sessions}
                   connectionLogs={connectionLogs}
+                  commandBlocks={commandBlocks}
                   settings={settings}
                   theme={activeTheme}
                   t={t}
@@ -1060,6 +1186,14 @@ export const App: React.FC = () => {
                   onReopenPane={(paneId) => void handleReopenPane(paneId)}
                   onReconnectSsh={(sid) => void handleReconnectSsh(sid)}
                   onClosePane={handleClosePane}
+                  onOpenSftp={(hostId, sessionId, cwd) => {
+                    setPendingSftpOpen({
+                      hostId,
+                      reuseSessionId: sessionId,
+                      remotePath: cwd ?? undefined,
+                    });
+                    setActiveSection('sftp');
+                  }}
                   onRegisterHandle={registerHandle}
                   onFirstOutput={handleFirstOutput}
                 />
@@ -1113,6 +1247,14 @@ export const App: React.FC = () => {
         prompt={promptQueue[0] ?? null}
         t={t}
         onRespond={handleRespondPrompt}
+      />
+
+      <HistoryModal
+        open={historyOpen}
+        hasActiveTerminal={Boolean(activeSessionId)}
+        t={t}
+        onClose={() => setHistoryOpen(false)}
+        onRunCommand={handleRunSnippet}
       />
     </div>
   );

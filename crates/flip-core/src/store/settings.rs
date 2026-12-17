@@ -17,6 +17,14 @@ pub struct TerminalSettings {
     pub mac_option_is_meta: bool,
     pub osc52_clipboard: bool,
     pub paste_confirm_bytes: usize,
+    #[serde(default = "default_true_term")]
+    pub shell_integration_enabled: bool,
+    #[serde(default)]
+    pub skip_runtime_shells: bool,
+}
+
+fn default_true_term() -> bool {
+    true
 }
 
 impl Default for TerminalSettings {
@@ -35,6 +43,8 @@ impl Default for TerminalSettings {
             mac_option_is_meta: false,
             osc52_clipboard: false,
             paste_confirm_bytes: 4096,
+            shell_integration_enabled: true,
+            skip_runtime_shells: false,
         }
     }
 }
@@ -96,6 +106,38 @@ impl Default for SshGlobalSettings {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SftpSettings {
+    #[serde(default)]
+    pub default_local_dir: Option<String>,
+    #[serde(default = "default_true")]
+    pub follow_cwd: bool,
+    #[serde(default = "default_sftp_concurrency")]
+    pub max_concurrent_transfers: u8,
+    #[serde(default = "default_editor_cmd")]
+    pub editor_command: String,
+}
+
+fn default_sftp_concurrency() -> u8 {
+    4
+}
+
+fn default_editor_cmd() -> String {
+    "open -t".into()
+}
+
+impl Default for SftpSettings {
+    fn default() -> Self {
+        Self {
+            default_local_dir: None,
+            follow_cwd: true,
+            max_concurrent_transfers: 4,
+            editor_command: "open -t".into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -105,6 +147,8 @@ pub struct AppSettings {
     pub appearance: AppearanceSettings,
     #[serde(default)]
     pub ssh: SshGlobalSettings,
+    #[serde(default)]
+    pub sftp: SftpSettings,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

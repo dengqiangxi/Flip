@@ -6,6 +6,8 @@ import type {
   AuthPromptRequest,
   AuthPromptResponse,
   BootstrapState,
+  CommandBlock,
+  CommandHistoryRecord,
   ConnectionLogEntry,
   GroupInput,
   GroupRecord,
@@ -17,10 +19,18 @@ import type {
   KeyStorageMode,
   KnownHostRecord,
   MergedHostConfig,
+  PortForwardRuleRecord,
+  PortForwardState,
+  RemoteEditHandle,
   RuntimeMetrics,
+  SaveRemoteEditResult,
   SessionEvent,
   SessionInfo,
   SessionLogEvent,
+  SessionShellEvent,
+  SftpDirListing,
+  SftpSessionInfo,
+  SftpTransferProgress,
   SnippetInput,
   SnippetRecord,
   SshConfigImportPreview,
@@ -287,4 +297,165 @@ export function onAuthPromptRequested(
   handler: (req: AuthPromptRequest) => void,
 ): Promise<UnlistenFn> {
   return listen<AuthPromptRequest>('auth_prompt_requested', (ev) => handler(ev.payload));
+}
+
+// ---- M3 Shell Integration, History, SFTP & Port Forwarding ----
+
+export function getCommandBlocks(sessionId: string): Promise<CommandBlock[]> {
+  return invoke<CommandBlock[]>('get_command_blocks', { sessionId });
+}
+
+export function searchCommandHistory(
+  query: string,
+  hostId?: string | null,
+  limit = 100,
+): Promise<CommandHistoryRecord[]> {
+  return invoke<CommandHistoryRecord[]>('search_command_history', {
+    query,
+    hostId: hostId ?? null,
+    limit,
+  });
+}
+
+export function deleteCommandHistoryEntry(id: string): Promise<void> {
+  return invoke<void>('delete_command_history_entry', { id });
+}
+
+export function sftpOpen(
+  request: SshConnectRequest,
+  reuseSessionId?: string | null,
+): Promise<SftpSessionInfo> {
+  return invoke<SftpSessionInfo>('sftp_open', {
+    request,
+    reuseSessionId: reuseSessionId ?? null,
+  });
+}
+
+export function sftpClose(sftpId: string): Promise<void> {
+  return invoke<void>('sftp_close', { sftpId });
+}
+
+export function sftpListSessions(): Promise<SftpSessionInfo[]> {
+  return invoke<SftpSessionInfo[]>('sftp_list_sessions');
+}
+
+export function sftpListRemote(sftpId: string, path: string): Promise<SftpDirListing> {
+  return invoke<SftpDirListing>('sftp_list_remote', { sftpId, path });
+}
+
+export function sftpListLocal(path?: string | null): Promise<SftpDirListing> {
+  return invoke<SftpDirListing>('sftp_list_local', { path: path ?? null });
+}
+
+export function sftpMkdir(sftpId: string, path: string): Promise<void> {
+  return invoke<void>('sftp_mkdir', { sftpId, path });
+}
+
+export function sftpRename(
+  sftpId: string,
+  oldPath: string,
+  newPath: string,
+): Promise<void> {
+  return invoke<void>('sftp_rename', { sftpId, oldPath, newPath });
+}
+
+export function sftpDelete(sftpId: string, path: string, isDir: boolean): Promise<void> {
+  return invoke<void>('sftp_delete', { sftpId, path, isDir });
+}
+
+export function sftpChmod(sftpId: string, path: string, mode: number): Promise<void> {
+  return invoke<void>('sftp_chmod', { sftpId, path, mode });
+}
+
+export function sftpUpload(
+  sftpId: string,
+  localPath: string,
+  remotePath: string,
+): Promise<SftpTransferProgress> {
+  return invoke<SftpTransferProgress>('sftp_upload', { sftpId, localPath, remotePath });
+}
+
+export function sftpDownload(
+  sftpId: string,
+  remotePath: string,
+  localDir: string,
+): Promise<SftpTransferProgress> {
+  return invoke<SftpTransferProgress>('sftp_download', { sftpId, remotePath, localDir });
+}
+
+export function sftpCancelTransfer(transferId: string): Promise<void> {
+  return invoke<void>('sftp_cancel_transfer', { transferId });
+}
+
+export function sftpPrepareEdit(
+  sftpId: string,
+  remotePath: string,
+  editorCommand?: string | null,
+): Promise<RemoteEditHandle> {
+  return invoke<RemoteEditHandle>('sftp_prepare_edit', {
+    sftpId,
+    remotePath,
+    editorCommand: editorCommand ?? null,
+  });
+}
+
+export function sftpSaveEdit(
+  editId: string,
+  forceOverwrite: boolean,
+): Promise<SaveRemoteEditResult> {
+  return invoke<SaveRemoteEditResult>('sftp_save_edit', { editId, forceOverwrite });
+}
+
+export function sftpDiscardEdit(editId: string): Promise<void> {
+  return invoke<void>('sftp_discard_edit', { editId });
+}
+
+export function listPfRules(): Promise<PortForwardRuleRecord[]> {
+  return invoke<PortForwardRuleRecord[]>('list_pf_rules');
+}
+
+export function savePfRule(rule: PortForwardRuleRecord): Promise<PortForwardRuleRecord> {
+  return invoke<PortForwardRuleRecord>('save_pf_rule', { rule });
+}
+
+export function deletePfRule(id: string): Promise<void> {
+  return invoke<void>('delete_pf_rule', { id });
+}
+
+export function listPfStates(): Promise<PortForwardState[]> {
+  return invoke<PortForwardState[]>('list_pf_states');
+}
+
+export function startPfRule(
+  ruleId: string,
+  socks5Username?: string | null,
+  socks5Password?: string | null,
+): Promise<PortForwardState> {
+  return invoke<PortForwardState>('start_pf_rule', {
+    ruleId,
+    socks5Username: socks5Username ?? null,
+    socks5Password: socks5Password ?? null,
+  });
+}
+
+export function stopPfRule(ruleId: string): Promise<PortForwardState | null> {
+  return invoke<PortForwardState | null>('stop_pf_rule', { ruleId });
+}
+
+export function onShellEvent(
+  handler: (event: SessionShellEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<SessionShellEvent>('shell_event', (ev) => handler(ev.payload));
+}
+
+export function onSftpProgress(
+  handler: (progress: SftpTransferProgress) => void,
+): Promise<UnlistenFn> {
+  return listen<SftpTransferProgress>('sftp_progress', (ev) => handler(ev.payload));
+}
+
+export function onPfState(
+  handler: (state: PortForwardState) => void,
+): Promise<UnlistenFn> {
+  return listen<PortForwardState>('pf_state', (ev) => handler(ev.payload));
 }

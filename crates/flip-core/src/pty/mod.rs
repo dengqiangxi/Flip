@@ -7,6 +7,7 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system}
 use serde::{Deserialize, Serialize};
 
 use crate::error::{FlipError, FlipResult};
+use crate::shell_integration::scripts::LocalIntegrationAssets;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -21,6 +22,16 @@ pub struct LocalPtyOptions {
     pub env: Vec<(String, String)>,
     #[serde(default)]
     pub bash_rcfile: Option<String>,
+    #[serde(default = "default_true")]
+    pub enable_shell_integration: bool,
+    #[serde(default)]
+    pub skip_runtime_shells: bool,
+    #[serde(skip)]
+    pub integration_assets: Option<LocalIntegrationAssets>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_cols() -> u16 {
@@ -40,6 +51,9 @@ impl Default for LocalPtyOptions {
             rows: default_rows(),
             env: Vec::new(),
             bash_rcfile: None,
+            enable_shell_integration: false,
+            skip_runtime_shells: false,
+            integration_assets: None,
         }
     }
 }
@@ -52,6 +66,7 @@ pub struct SpawnedPty {
     pub pid: Option<u32>,
     pub shell_path: String,
     pub master_fd: Option<i32>,
+    pub runtime_init_cmd: Option<String>,
 }
 
 pub fn detect_default_shell() -> String {
@@ -126,21 +141,62 @@ pub fn spawn_local_pty(opts: &LocalPtyOptions) -> FlipResult<SpawnedPty> {
         })
         .map_err(|e| FlipError::Pty(format!("openpty failed: {e}")))?;
 
-    let is_bash = Path::new(&shell_path)
+    let shell_name = Path::new(&shell_path)
         .file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|n| n == "bash");
+        .unwrap_or("");
+    let is_bash = shell_name == "bash";
+    let effective_bash_rc = opts.bash_rcfile.clone().or_else(|| {
+        if is_bash && opts.enable_shell_integration {
+            opts.integration_assets
+                .as_ref()
+                .map(|a| a.bash_rcfile.display().to_string())
+        } else {
+            None
+        }
+    });
 
-    let mut cmd = if is_bash && let Some(ref rcfile) = opts.bash_rcfile {
+    let mut runtime_init_cmd: Option<String> = None;
+
+    let mut cmd = if is_bash && let Some(ref rcfile) = effective_bash_rc {
         let mut c = CommandBuilder::new(&shell_path);
         c.args(["--rcfile", rcfile.as_str(), "-i"]);
         c.env("FLIP_SIMULATE_SHELL_LOGIN", "1");
+        c.env("BASH_SILENCE_DEPRECATION_WARNING", "1");
         c
     } else {
         let mut c = CommandBuilder::new_default_prog();
         c.env("SHELL", &shell_path);
         c
     };
+
+    if opts.enable_shell_integration && let Some(ref assets) = opts.integration_assets {
+        match shell_name {
+            "zsh" => {
+                if let Ok(orig) = std::env::var("ZDOTDIR")
+                    && !orig.is_empty()
+                {
+                    cmd.env("FLIP_ORIGINAL_ZDOTDIR", orig);
+                }
+                cmd.env("ZDOTDIR", assets.zsh_zdotdir.display().to_string());
+            }
+            "fish" => {
+                let prefix = assets.fish_xdg_data.display().to_string();
+                let next_xdg = match std::env::var("XDG_DATA_DIRS") {
+                    Ok(existing) if !existing.is_empty() => format!("{prefix}:{existing}"),
+                    _ => format!("{prefix}:/usr/local/share:/usr/share"),
+                };
+                cmd.env("XDG_DATA_DIRS", next_xdg);
+            }
+            "sh" | "dash" | "ash" | "ksh" if !opts.skip_runtime_shells => {
+                runtime_init_cmd = Some(format!(". '{}'\n", assets.sh_rcfile.display()));
+            }
+            "tcsh" | "csh" if !opts.skip_runtime_shells => {
+                runtime_init_cmd = Some(format!("source '{}'\n", assets.tcsh_rcfile.display()));
+            }
+            _ => {}
+        }
+    }
 
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
@@ -189,6 +245,7 @@ pub fn spawn_local_pty(opts: &LocalPtyOptions) -> FlipResult<SpawnedPty> {
         pid,
         shell_path,
         master_fd,
+        runtime_init_cmd,
     })
 }
 

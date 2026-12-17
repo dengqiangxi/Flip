@@ -1,13 +1,15 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use russh::client::{self, AuthResult, ChannelOpenHandle, KeyboardInteractiveAuthResponse, Msg};
 use russh::keys::agent::client::AgentClient;
 use russh::keys::{PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
-use russh::{Channel, MethodKind};
+use russh::{Channel, ChannelMsg, MethodKind};
 use ssh_key::{Certificate, HashAlg, PublicKey};
-use tokio::net::UnixStream;
+use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::{Notify, oneshot};
 use zeroize::Zeroizing;
 
@@ -53,8 +55,32 @@ pub struct ResolvedConnectTarget {
     pub keepalive_count_max: u32,
     pub auto_reconnect: bool,
     pub env_variables: Vec<(String, String)>,
+    pub startup_snippet_id: Option<String>,
+    pub enable_shell_integration: bool,
     pub system_known_hosts_path: Option<PathBuf>,
     pub agent_sock_path: Option<PathBuf>,
+}
+
+#[derive(Clone)]
+pub struct RemoteForwardTarget {
+    pub host: String,
+    pub port: u16,
+    pub active_conns: Arc<AtomicU64>,
+    pub bytes_tx: Arc<AtomicU64>,
+    pub bytes_rx: Arc<AtomicU64>,
+}
+
+/// Shared mapping for remote port forwarding (`tcpip_forward` -> local target host:port + counters).
+pub type RemoteForwardTable = Arc<Mutex<HashMap<u32, RemoteForwardTarget>>>;
+
+pub struct AuthenticatedSshHandle {
+    pub handle: client::Handle<FlipSshHandler>,
+    pub target: ResolvedConnectTarget,
+    pub username: String,
+    pub remote_forwards: RemoteForwardTable,
+    pub negotiated_kex: Option<String>,
+    pub negotiated_cipher: Option<String>,
+    pub negotiated_host_key: Option<String>,
 }
 
 pub type PromptRequester = Arc<
@@ -105,9 +131,10 @@ impl SshConnectContext {
 }
 
 pub struct ConnectedSshShell {
-    pub handle: client::Handle<FlipSshHandler>,
+    pub handle: Arc<client::Handle<FlipSshHandler>>,
     pub channel: Channel<Msg>,
     pub target: ResolvedConnectTarget,
+    pub probed_remote_shell: Option<String>,
     pub negotiated_kex: Option<String>,
     pub negotiated_cipher: Option<String>,
     pub negotiated_host_key: Option<String>,
@@ -195,6 +222,8 @@ pub fn resolve_connect_target(
             keepalive_count_max: req.keepalive_count_max.unwrap_or(merged.keepalive_count_max),
             auto_reconnect: req.auto_reconnect.unwrap_or(merged.auto_reconnect),
             env_variables: merged.env_variables,
+            startup_snippet_id: merged.startup_snippet_id,
+            enable_shell_integration: req.enable_shell_integration,
             system_known_hosts_path: system_kh,
             agent_sock_path: agent_sock,
         });
@@ -256,6 +285,8 @@ pub fn resolve_connect_target(
         keepalive_count_max: req.keepalive_count_max.unwrap_or(global.keepalive_count_max),
         auto_reconnect: req.auto_reconnect.unwrap_or(global.auto_reconnect),
         env_variables: Vec::new(),
+        startup_snippet_id: None,
+        enable_shell_integration: req.enable_shell_integration,
         system_known_hosts_path: system_kh,
         agent_sock_path: agent_sock,
     })
@@ -270,6 +301,7 @@ pub struct FlipSshHandler {
     system_known_hosts_path: Option<PathBuf>,
     agent_forwarding: bool,
     agent_sock_path: Option<PathBuf>,
+    remote_forwards: RemoteForwardTable,
     host_key_error: Arc<Mutex<Option<FlipError>>>,
     negotiated_kex: Arc<Mutex<Option<String>>>,
     negotiated_cipher: Arc<Mutex<Option<String>>>,
@@ -534,6 +566,42 @@ impl client::Handler for FlipSshHandler {
         }
         Ok(())
     }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        _connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        let target = self
+            .remote_forwards
+            .lock()
+            .unwrap()
+            .get(&connected_port)
+            .cloned();
+        if let Some(t) = target {
+            reply.accept().await;
+            tokio::spawn(async move {
+                t.active_conns.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut tcp) = TcpStream::connect((t.host.as_str(), t.port)).await {
+                    let _ = tcp.set_nodelay(true);
+                    let mut ch = channel.into_stream();
+                    if let Ok((from_remote, to_remote)) =
+                        tokio::io::copy_bidirectional(&mut ch, &mut tcp).await
+                    {
+                        t.bytes_rx.fetch_add(from_remote, Ordering::Relaxed);
+                        t.bytes_tx.fetch_add(to_remote, Ordering::Relaxed);
+                    }
+                }
+                t.active_conns.fetch_sub(1, Ordering::Relaxed);
+            });
+        }
+        Ok(())
+    }
 }
 
 fn format_remaining_methods(res: &AuthResult) -> Vec<String> {
@@ -559,13 +627,11 @@ fn format_remaining_methods(res: &AuthResult) -> Vec<String> {
     out
 }
 
-/// Complete §6.3 SSH connection & authentication orchestrator.
-pub async fn open_ssh_shell_connection(
+/// Establish an authenticated SSH transport handle (shared by interactive shells, SFTP, and Port Forwarding).
+pub async fn open_ssh_authenticated_handle(
     ctx: Arc<SshConnectContext>,
     mut target: ResolvedConnectTarget,
-    cols: u16,
-    rows: u16,
-) -> FlipResult<ConnectedSshShell> {
+) -> FlipResult<AuthenticatedSshHandle> {
     // 0. Ensure address & username are present (interactive `identity` step if missing)
     if target.address.trim().is_empty() || target.username.as_deref().unwrap_or("").trim().is_empty() {
         ctx.stage(ConnectionStage::Idle);
@@ -649,6 +715,7 @@ pub async fn open_ssh_shell_connection(
     let negotiated_kex = Arc::new(Mutex::new(None));
     let negotiated_cipher = Arc::new(Mutex::new(None));
     let negotiated_host_key = Arc::new(Mutex::new(None));
+    let remote_forwards: RemoteForwardTable = Arc::new(Mutex::new(HashMap::new()));
 
     let handler = FlipSshHandler {
         ctx: Arc::clone(&ctx),
@@ -659,6 +726,7 @@ pub async fn open_ssh_shell_connection(
         system_known_hosts_path: target.system_known_hosts_path.clone(),
         agent_forwarding: target.agent_forwarding,
         agent_sock_path: target.agent_sock_path.clone(),
+        remote_forwards: Arc::clone(&remote_forwards),
         host_key_error: Arc::clone(&host_key_error),
         negotiated_kex: Arc::clone(&negotiated_kex),
         negotiated_cipher: Arc::clone(&negotiated_cipher),
@@ -687,8 +755,111 @@ pub async fn open_ssh_shell_connection(
     ctx.stage(ConnectionStage::Authenticating);
     authenticate_session(&ctx, &mut handle, &username, &target).await?;
 
-    // 4. Open interactive PTY shell
+    Ok(AuthenticatedSshHandle {
+        handle,
+        target,
+        username,
+        remote_forwards,
+        negotiated_kex: negotiated_kex.lock().unwrap().clone(),
+        negotiated_cipher: negotiated_cipher.lock().unwrap().clone(),
+        negotiated_host_key: negotiated_host_key.lock().unwrap().clone(),
+    })
+}
+
+/// Probe remote default shell via an independent short-lived exec channel and close it BEFORE
+/// opening the interactive shell (works even on `MaxSessions=1`; never injects blindly on
+/// bastions/disabled-exec servers, §6.5 / E5.6–E5.7).
+async fn probe_remote_shell(
+    ctx: &SshConnectContext,
+    handle: &client::Handle<FlipSshHandler>,
+) -> Option<String> {
+    let mut exec_ch = handle.channel_open_session().await.ok()?;
+    let exec_ok = exec_ch
+        .exec(
+            true,
+            "s=\"${SHELL:-/bin/sh}\"; basename \"$(readlink -f \"$s\" 2>/dev/null || echo \"$s\")\"",
+        )
+        .await
+        .is_ok();
+    let mut out = Vec::new();
+    let mut failed = !exec_ok;
+    let mut got_success = false;
+
+    if exec_ok {
+        let dl = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < dl {
+            match tokio::time::timeout(Duration::from_millis(250), exec_ch.wait()).await {
+                Ok(Some(ChannelMsg::Success)) => got_success = true,
+                Ok(Some(ChannelMsg::Failure)) => {
+                    failed = true;
+                    break;
+                }
+                Ok(Some(ChannelMsg::Data { data })) => out.extend_from_slice(&data),
+                Ok(Some(ChannelMsg::Close)) | Ok(None) => break,
+                _ => {}
+            }
+        }
+    }
+    let _ = exec_ch.close().await;
+    drop(exec_ch);
+    // Brief yield so MaxSessions=1 sshd reclaims the exec slot cleanly (E5.6)
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    if failed || (!got_success && out.is_empty()) {
+        ctx.log(
+            ConnectionStage::OpeningShell,
+            "info",
+            "Remote shell exec probe unavailable/denied — skipping automatic shell integration (no blind injection)",
+        );
+        return None;
+    }
+    let shell_name = String::from_utf8_lossy(&out)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    match shell_name.as_str() {
+        "zsh" | "bash" | "fish" => {
+            ctx.log(
+                ConnectionStage::OpeningShell,
+                "info",
+                format!("Detected supported remote shell via exec probe: {shell_name}"),
+            );
+            Some(shell_name)
+        }
+        other => {
+            ctx.log(
+                ConnectionStage::OpeningShell,
+                "info",
+                format!("Remote shell '{other}' not supported for auto-injection — marked unsupported"),
+            );
+            None
+        }
+    }
+}
+
+/// Complete §6.3 + §6.5 SSH connection, authentication, exec-probe-first, and interactive shell open.
+pub async fn open_ssh_shell_connection(
+    ctx: Arc<SshConnectContext>,
+    target: ResolvedConnectTarget,
+    cols: u16,
+    rows: u16,
+) -> FlipResult<ConnectedSshShell> {
+    let auth = open_ssh_authenticated_handle(Arc::clone(&ctx), target).await?;
+    let handle = Arc::new(auth.handle);
+    let target = auth.target;
+    let username = auth.username;
+
+    // 4a. Exec-probe-first BEFORE opening interactive shell (supports MaxSessions=1, §6.5)
     ctx.stage(ConnectionStage::OpeningShell);
+    let probed_remote_shell = if target.enable_shell_integration {
+        probe_remote_shell(&ctx, &handle).await
+    } else {
+        None
+    };
+
+    // 4b. Open interactive PTY shell
     ctx.log(
         ConnectionStage::OpeningShell,
         "info",
@@ -753,9 +924,10 @@ pub async fn open_ssh_shell_connection(
         handle,
         channel,
         target,
-        negotiated_kex: negotiated_kex.lock().unwrap().clone(),
-        negotiated_cipher: negotiated_cipher.lock().unwrap().clone(),
-        negotiated_host_key: negotiated_host_key.lock().unwrap().clone(),
+        probed_remote_shell,
+        negotiated_kex: auth.negotiated_kex,
+        negotiated_cipher: auth.negotiated_cipher,
+        negotiated_host_key: auth.negotiated_host_key,
     })
 }
 

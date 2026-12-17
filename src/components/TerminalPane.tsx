@@ -7,6 +7,7 @@ import '@xterm/xterm/css/xterm.css';
 
 import type {
   AppSettings,
+  CommandBlock,
   ConnectionLogEntry,
   PasteConfirmation,
   SessionInfo,
@@ -17,6 +18,7 @@ import {
   ackTerminalOutput,
   clipboardReadText,
   clipboardWriteText,
+  getCommandBlocks,
   openExternalUrl,
   resizeSession,
   sendTerminalInput,
@@ -40,6 +42,7 @@ interface TerminalPaneProps {
   sessionId: string;
   sessionInfo?: SessionInfo;
   connectionLogs?: ConnectionLogEntry[];
+  commandBlocks?: CommandBlock[];
   isTabActive: boolean;
   isPaneFocused: boolean;
   searchOpen: boolean;
@@ -52,6 +55,7 @@ interface TerminalPaneProps {
   onReopenPane: (paneId: string) => void;
   onReconnectSsh: (sessionId: string) => void;
   onClosePane: (paneId: string) => void;
+  onOpenSftp?: (hostId: string, sessionId: string, cwd?: string | null) => void;
   onRegisterHandle?: (sessionId: string, handle: TerminalPaneHandle | null) => void;
   onFirstOutput?: (sessionId: string) => void;
 }
@@ -64,6 +68,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   sessionId,
   sessionInfo,
   connectionLogs = [],
+  commandBlocks = [],
   isTabActive,
   isPaneFocused,
   searchOpen,
@@ -76,6 +81,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   onReopenPane,
   onReconnectSsh,
   onClosePane,
+  onOpenSftp,
   onRegisterHandle,
   onFirstOutput,
 }) => {
@@ -99,6 +105,26 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   const rendererModeRef = useRef<'webgl' | 'dom'>(settings.terminal.renderer);
   const [truncatedBanner, setTruncatedBanner] = useState(false);
   const [logsOpen, setLogsOpen] = useState(false);
+  const [timelineOpen, setTimelineOpen] = useState(false);
+  const [hydratedBlocks, setHydratedBlocks] = useState<CommandBlock[] | null>(null);
+
+  useEffect(() => {
+    if (!timelineOpen) return;
+    let cancelled = false;
+    void getCommandBlocks(sessionId)
+      .then((list) => {
+        if (!cancelled) setHydratedBlocks(list);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [timelineOpen, sessionId, commandBlocks.length]);
+
+  const effectiveBlocks =
+    commandBlocks.length >= (hydratedBlocks?.length ?? 0)
+      ? commandBlocks
+      : (hydratedBlocks ?? commandBlocks);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [searchRegex, setSearchRegex] = useState(false);
@@ -637,6 +663,51 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       />
 
       <div className="pane-corner-badges">
+        {sessionInfo?.cwd && (
+          <span className="pane-cwd-pill" title={sessionInfo.cwd}>
+            {sessionInfo.cwd}
+          </span>
+        )}
+        {sessionInfo?.shellIntegrationStatus && (
+          <span
+            className={`pane-si-badge si-${sessionInfo.shellIntegrationStatus}`}
+            title={
+              sessionInfo.shellIntegrationStatus === 'active'
+                ? t('pane.siActive')
+                : sessionInfo.shellIntegrationStatus === 'injecting'
+                  ? t('pane.siInjecting')
+                  : sessionInfo.shellIntegrationStatus === 'disabled'
+                    ? t('pane.siDisabled')
+                    : t('pane.siUnsupported')
+            }
+          >
+            {sessionInfo.shellIntegrationStatus === 'active'
+              ? 'SI'
+              : sessionInfo.shellIntegrationStatus === 'injecting'
+                ? 'SI…'
+                : 'STD'}
+          </span>
+        )}
+        <button
+          className={`pane-log-toggle ${timelineOpen ? 'active' : ''}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            setTimelineOpen((v) => !v);
+          }}
+        >
+          {t('pane.timeline')} ({effectiveBlocks.length})
+        </button>
+        {isSsh && sessionInfo?.hostId && onOpenSftp && (
+          <button
+            className="pane-log-toggle"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenSftp(sessionInfo.hostId!, sessionId, sessionInfo.cwd);
+            }}
+          >
+            {t('pane.openSftpHere')}
+          </button>
+        )}
         {isSsh && sessionInfo?.negotiatedKex && (
           <span className="pane-kex-badge" title={`KEX: ${sessionInfo.negotiatedKex}`}>
             {sessionInfo.negotiatedKex.includes('mlkem') ? 'PQC' : 'SSH'}
@@ -657,6 +728,57 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           {activeRenderer === 'webgl' ? t('pane.rendererWebgl') : t('pane.rendererDom')}
         </span>
       </div>
+
+      {timelineOpen && (
+        <div className="conn-log-drawer" onMouseDown={(e) => e.stopPropagation()}>
+          <div className="conn-log-header">
+            <strong>
+              {t('pane.timeline')} — {sessionInfo?.title} ({effectiveBlocks.length})
+            </strong>
+            <button className="btn-ghost btn-xs" onClick={() => setTimelineOpen(false)}>
+              ✕
+            </button>
+          </div>
+          <div className="conn-log-list">
+            {effectiveBlocks.length === 0 ? (
+              <div className="muted-text">{t('pane.timelineEmpty')}</div>
+            ) : (
+              [...effectiveBlocks].reverse().map((blk) => (
+                <div key={blk.id} className="timeline-row">
+                  <span
+                    className={`exit-pill ${blk.exitCode === null ? 'exit-running' : blk.exitCode === 0 ? 'exit-ok' : 'exit-err'}`}
+                  >
+                    {blk.exitCode === null ? '…' : blk.exitCode}
+                  </span>
+                  <code className="timeline-cmd">{blk.command || '(empty)'}</code>
+                  <span className="muted-text timeline-meta">
+                    {blk.cwd || ''} · {blk.durationMs}ms
+                  </span>
+                  {!blk.secretFiltered && blk.command && (
+                    <div className="sftp-row-actions">
+                      <button
+                        className="btn-ghost btn-xs"
+                        onClick={() => void clipboardWriteText(blk.command)}
+                      >
+                        {t('pane.copy')}
+                      </button>
+                      <button
+                        className="btn-secondary btn-xs"
+                        onClick={() => {
+                          void sendTerminalInput(sessionId, `${blk.command}\n`);
+                          termRef.current?.focus();
+                        }}
+                      >
+                        {t('pane.rerun')}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
 
       {isSsh && logsOpen && (
         <div className="conn-log-drawer" onMouseDown={(e) => e.stopPropagation()}>

@@ -10,7 +10,7 @@ import { rotateVaultKek, unlockVaultPassphrase } from '../lib/ipc';
 
 interface SettingsModalProps {
   open: boolean;
-  initialTab: 'terminal' | 'ssh' | 'appearance' | 'security';
+  initialTab: 'terminal' | 'ssh' | 'sftp' | 'appearance' | 'security';
   settings: AppSettings;
   themes: ThemeDefinition[];
   vault: VaultStatus;
@@ -37,7 +37,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onSaveSettings,
   onVaultUpdated,
 }) => {
-  const [tab, setTab] = useState<'terminal' | 'ssh' | 'appearance' | 'security'>(initialTab);
+  const [tab, setTab] = useState<'terminal' | 'ssh' | 'sftp' | 'appearance' | 'security'>(
+    initialTab,
+  );
   const [draft, setDraft] = useState<AppSettings>(settings);
   const [passphrase, setPassphrase] = useState('');
   const [vaultMessage, setVaultMessage] = useState<string | null>(null);
@@ -129,6 +131,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             onClick={() => setTab('ssh')}
           >
             {t('settings.tab.ssh')}
+          </button>
+          <button
+            className={`settings-tab ${tab === 'sftp' ? 'active' : ''}`}
+            onClick={() => setTab('sftp')}
+          >
+            {t('settings.tab.sftp')}
           </button>
           <button
             className={`settings-tab ${tab === 'appearance' ? 'active' : ''}`}
@@ -351,6 +359,108 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     }
                   />
                   <span>{t('settings.rightClickPaste')}</span>
+                </label>
+
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={draft.terminal.shellIntegrationEnabled}
+                    onChange={(e) =>
+                      void commit({
+                        ...draft,
+                        terminal: {
+                          ...draft.terminal,
+                          shellIntegrationEnabled: e.target.checked,
+                        },
+                      })
+                    }
+                  />
+                  <span>{t('settings.shellIntegration')}</span>
+                </label>
+
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={draft.terminal.skipRuntimeShells}
+                    onChange={(e) =>
+                      void commit({
+                        ...draft,
+                        terminal: {
+                          ...draft.terminal,
+                          skipRuntimeShells: e.target.checked,
+                        },
+                      })
+                    }
+                  />
+                  <span>{t('settings.skipRuntimeShells')}</span>
+                </label>
+              </div>
+            </div>
+          )}
+
+          {tab === 'sftp' && (
+            <div className="form-grid">
+              <label className="form-row">
+                <span>{t('settings.sftpDefaultDir')}</span>
+                <input
+                  value={draft.sftp.defaultLocalDir ?? ''}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      sftp: { ...draft.sftp, defaultLocalDir: e.target.value || null },
+                    })
+                  }
+                  onBlur={() => void commit(draft)}
+                />
+              </label>
+
+              <label className="form-row">
+                <span>{t('settings.sftpEditor')}</span>
+                <input
+                  value={draft.sftp.editorCommand}
+                  placeholder="code -w"
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      sftp: { ...draft.sftp, editorCommand: e.target.value },
+                    })
+                  }
+                  onBlur={() => void commit(draft)}
+                />
+              </label>
+
+              <label className="form-row">
+                <span>{t('settings.sftpMaxConcurrent')}</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={8}
+                  value={draft.sftp.maxConcurrentTransfers}
+                  onChange={(e) =>
+                    void commit({
+                      ...draft,
+                      sftp: {
+                        ...draft.sftp,
+                        maxConcurrentTransfers: Number(e.target.value) || 3,
+                      },
+                    })
+                  }
+                />
+              </label>
+
+              <div className="checkbox-group">
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={draft.sftp.followCwd}
+                    onChange={(e) =>
+                      void commit({
+                        ...draft,
+                        sftp: { ...draft.sftp, followCwd: e.target.checked },
+                      })
+                    }
+                  />
+                  <span>{t('settings.sftpFollowCwd')}</span>
                 </label>
               </div>
             </div>

@@ -1,0 +1,387 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import type {
+  FlipErrorPayload,
+  HostRecord,
+  PortForwardRuleRecord,
+  PortForwardState,
+} from '../types';
+import type { I18nKey } from '../lib/i18n';
+import {
+  deletePfRule,
+  listPfRules,
+  listPfStates,
+  savePfRule,
+  startPfRule,
+  stopPfRule,
+} from '../lib/ipc';
+
+interface PortForwardViewProps {
+  hosts: HostRecord[];
+  pfStates: Record<string, PortForwardState>;
+  t: (key: I18nKey) => string;
+  onStatesLoaded: (states: PortForwardState[]) => void;
+}
+
+function isLoopback(addr: string): boolean {
+  const s = addr.trim().toLowerCase();
+  return s === '' || s === '127.0.0.1' || s === '::1' || s === 'localhost';
+}
+
+function formatBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
+export const PortForwardView: React.FC<PortForwardViewProps> = ({
+  hosts,
+  pfStates,
+  t,
+  onStatesLoaded,
+}) => {
+  const [rules, setRules] = useState<PortForwardRuleRecord[]>([]);
+  const [modalOpen, setModalOpen] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  // Rule form state
+  const [editId, setEditId] = useState<string>('');
+  const [hostId, setHostId] = useState<string>('');
+  const [ruleType, setRuleType] = useState<'local' | 'remote' | 'dynamic'>('local');
+  const [bindAddress, setBindAddress] = useState<string>('127.0.0.1');
+  const [localPort, setLocalPort] = useState<number>(8080);
+  const [targetHost, setTargetHost] = useState<string>('127.0.0.1');
+  const [targetPort, setTargetPort] = useState<number>(80);
+
+  // Optional memory-only SOCKS5 credentials keyed by ruleId
+  const [socksAuth, setSocksAuth] = useState<Record<string, { user: string; pass: string }>>({});
+
+  const refresh = useCallback(async () => {
+    try {
+      const [r, st] = await Promise.all([listPfRules(), listPfStates()]);
+      setRules(r);
+      onStatesLoaded(st);
+    } catch (err) {
+      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+    }
+  }, [onStatesLoaded]);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  // Refresh live active_connections / bytes_tx / bytes_rx every 2s while any rule is running
+  const hasRunning = Object.values(pfStates).some((st) => st.status === 'running');
+  useEffect(() => {
+    if (!hasRunning) return;
+    const timer = window.setInterval(() => {
+      void listPfStates()
+        .then(onStatesLoaded)
+        .catch(() => {});
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [hasRunning, onStatesLoaded]);
+
+  const openNew = () => {
+    setErrorMsg(null);
+    setEditId('');
+    setHostId(hosts[0]?.id ?? '');
+    setRuleType('local');
+    setBindAddress('127.0.0.1');
+    setLocalPort(8080);
+    setTargetHost('127.0.0.1');
+    setTargetPort(80);
+    setModalOpen(true);
+  };
+
+  const openEdit = (r: PortForwardRuleRecord) => {
+    setErrorMsg(null);
+    setEditId(r.id);
+    setHostId(r.hostId);
+    setRuleType(
+      r.ruleType === 'remote' || r.ruleType === 'dynamic' ? r.ruleType : 'local',
+    );
+    setBindAddress(r.bindAddress || '127.0.0.1');
+    setLocalPort(r.localPort);
+    setTargetHost(r.targetHost ?? '127.0.0.1');
+    setTargetPort(r.targetPort ?? 80);
+    setModalOpen(true);
+  };
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg(null);
+    if (!hostId) {
+      setErrorMsg('Please select a target Host');
+      return;
+    }
+    try {
+      await savePfRule({
+        id: editId,
+        hostId,
+        ruleType,
+        bindAddress: bindAddress.trim() || '127.0.0.1',
+        localPort: Number(localPort) || 0,
+        targetHost: ruleType === 'dynamic' ? null : targetHost.trim() || '127.0.0.1',
+        targetPort: ruleType === 'dynamic' ? null : Number(targetPort) || 80,
+        enabled: true,
+        autoStart: false,
+      });
+      setModalOpen(false);
+      await refresh();
+    } catch (err) {
+      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+    }
+  };
+
+  const handleStart = async (r: PortForwardRuleRecord) => {
+    setBusyId(r.id);
+    setErrorMsg(null);
+    try {
+      const auth = socksAuth[r.id];
+      const st = await startPfRule(r.id, auth?.user || null, auth?.pass || null);
+      onStatesLoaded([st]);
+    } catch (err) {
+      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleStop = async (r: PortForwardRuleRecord) => {
+    setBusyId(r.id);
+    setErrorMsg(null);
+    try {
+      const st = await stopPfRule(r.id);
+      if (st) onStatesLoaded([st]);
+      await refresh();
+    } catch (err) {
+      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleDelete = async (id: string) => {
+    setErrorMsg(null);
+    try {
+      await deletePfRule(id);
+      await refresh();
+    } catch (err) {
+      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+    }
+  };
+
+  const hostMap = new Map(hosts.map((h) => [h.id, h]));
+
+  return (
+    <div className="entity-view">
+      <div className="entity-header">
+        <h2>{t('pf.title')}</h2>
+        <div className="entity-toolbar">
+          <button className="btn-primary" onClick={openNew} disabled={hosts.length === 0}>
+            + {t('pf.newRule')}
+          </button>
+        </div>
+      </div>
+
+      {errorMsg && <div className="banner-error">{errorMsg}</div>}
+
+      {rules.length === 0 ? (
+        <div className="empty-state">{t('pf.empty')}</div>
+      ) : (
+        <div className="entity-list">
+          {rules.map((r) => {
+            const st = pfStates[r.id];
+            const running = st?.status === 'running';
+            const host = hostMap.get(r.hostId);
+            const nonLoopback = !isLoopback(r.bindAddress);
+            const effectivePort = st?.boundPort ?? r.localPort;
+            return (
+              <div key={r.id} className="entity-card">
+                <div className="entity-card-main">
+                  <div className="entity-card-title">
+                    <span className={`status-dot ${running ? 'dot-running' : 'dot-stopped'}`} />
+                    <span className="pill-badge">{r.ruleType.toUpperCase()}</span>
+                    <strong>{host ? `${host.label} (${host.address})` : r.hostId}</strong>
+                  </div>
+                  <div className="entity-card-sub mono">
+                    {r.ruleType === 'dynamic'
+                      ? `socks5h://${r.bindAddress}:${effectivePort}`
+                      : r.ruleType === 'local'
+                        ? `${r.bindAddress}:${effectivePort} → ${r.targetHost}:${r.targetPort}`
+                        : `remote ${r.bindAddress}:${effectivePort} → local ${r.targetHost}:${r.targetPort}`}
+                  </div>
+                  {nonLoopback && (
+                    <div className="banner-danger-inline">{t('pf.nonLoopbackWarn')}</div>
+                  )}
+                  {running && st && (
+                    <div className="muted-text mono">
+                      conns: {st.activeConnections} · tx: {formatBytes(st.bytesTx)} · rx:{' '}
+                      {formatBytes(st.bytesRx)}
+                    </div>
+                  )}
+                  {st?.error && <div className="muted-text text-danger">{st.error}</div>}
+                  {r.ruleType === 'dynamic' && !running && (
+                    <div className="pf-socks-auth-row">
+                      <input
+                        placeholder={t('pf.socksUser')}
+                        value={socksAuth[r.id]?.user ?? ''}
+                        onChange={(e) =>
+                          setSocksAuth((prev) => ({
+                            ...prev,
+                            [r.id]: { user: e.target.value, pass: prev[r.id]?.pass ?? '' },
+                          }))
+                        }
+                      />
+                      <input
+                        type="password"
+                        placeholder={t('pf.socksPass')}
+                        value={socksAuth[r.id]?.pass ?? ''}
+                        onChange={(e) =>
+                          setSocksAuth((prev) => ({
+                            ...prev,
+                            [r.id]: { user: prev[r.id]?.user ?? '', pass: e.target.value },
+                          }))
+                        }
+                      />
+                    </div>
+                  )}
+                </div>
+
+                <div className="entity-card-actions">
+                  {running ? (
+                    <button
+                      className="btn-danger btn-xs"
+                      disabled={busyId === r.id}
+                      onClick={() => void handleStop(r)}
+                    >
+                      {t('pf.stop')}
+                    </button>
+                  ) : (
+                    <button
+                      className="btn-primary btn-xs"
+                      disabled={busyId === r.id}
+                      onClick={() => void handleStart(r)}
+                    >
+                      {t('pf.start')}
+                    </button>
+                  )}
+                  <button className="btn-ghost btn-xs" onClick={() => openEdit(r)}>
+                    {t('hosts.edit')}
+                  </button>
+                  <button
+                    className="btn-danger-ghost btn-xs"
+                    onClick={() => void handleDelete(r.id)}
+                  >
+                    {t('hosts.delete')}
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {modalOpen && (
+        <div className="modal-backdrop" onMouseDown={() => setModalOpen(false)}>
+          <div className="modal-card" onMouseDown={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h3>{t('pf.newRule')}</h3>
+              <button className="icon-btn" onClick={() => setModalOpen(false)}>
+                ✕
+              </button>
+            </div>
+            <form onSubmit={(e) => void handleSave(e)}>
+              <div className="modal-body form-grid">
+                <label className="form-row">
+                  <span>{t('pf.host')}</span>
+                  <select value={hostId} onChange={(e) => setHostId(e.target.value)} required>
+                    <option value="">—</option>
+                    {hosts.map((h) => (
+                      <option key={h.id} value={h.id}>
+                        {h.label} ({h.address}:{h.port})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="form-row">
+                  <span>{t('pf.type')}</span>
+                  <select
+                    value={ruleType}
+                    onChange={(e) =>
+                      setRuleType(e.target.value as 'local' | 'remote' | 'dynamic')
+                    }
+                  >
+                    <option value="local">{t('pf.typeLocal')}</option>
+                    <option value="remote">{t('pf.typeRemote')}</option>
+                    <option value="dynamic">{t('pf.typeDynamic')}</option>
+                  </select>
+                </label>
+
+                <div className="form-split-2">
+                  <label className="form-row">
+                    <span>{t('pf.bindAddr')}</span>
+                    <input
+                      value={bindAddress}
+                      onChange={(e) => setBindAddress(e.target.value)}
+                      placeholder="127.0.0.1"
+                    />
+                  </label>
+                  <label className="form-row">
+                    <span>{t('pf.localPort')}</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={65535}
+                      value={localPort}
+                      onChange={(e) => setLocalPort(Number(e.target.value))}
+                    />
+                  </label>
+                </div>
+
+                {!isLoopback(bindAddress) && (
+                  <div className="banner-danger-inline">{t('pf.nonLoopbackWarn')}</div>
+                )}
+
+                {ruleType !== 'dynamic' && (
+                  <div className="form-split-2">
+                    <label className="form-row">
+                      <span>{t('pf.targetHost')}</span>
+                      <input
+                        value={targetHost}
+                        onChange={(e) => setTargetHost(e.target.value)}
+                        placeholder="127.0.0.1"
+                        required
+                      />
+                    </label>
+                    <label className="form-row">
+                      <span>{t('pf.targetPort')}</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={65535}
+                        value={targetPort}
+                        onChange={(e) => setTargetPort(Number(e.target.value))}
+                        required
+                      />
+                    </label>
+                  </div>
+                )}
+              </div>
+              <div className="modal-footer">
+                <button type="button" className="btn-ghost" onClick={() => setModalOpen(false)}>
+                  {t('auth.cancel')}
+                </button>
+                <button type="submit" className="btn-primary">
+                  {t('settings.save')}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

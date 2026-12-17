@@ -10,18 +10,18 @@ interface SidebarProps {
   t: (key: I18nKey) => string;
   onSelectSection: (section: NavSection) => void;
   onNewLocalTerminal: () => void;
-  onOpenSettings: (tab?: 'terminal' | 'appearance' | 'security') => void;
+  onOpenSettings: (tab?: 'terminal' | 'ssh' | 'sftp' | 'appearance' | 'security') => void;
 }
 
 const NAV_ITEMS: Array<{ id: NavSection; icon: string; labelKey: I18nKey; badge?: string }> = [
   { id: 'terminals', icon: '>_', labelKey: 'nav.terminals' },
   { id: 'hosts', icon: '◈', labelKey: 'nav.hosts' },
+  { id: 'sftp', icon: '▤', labelKey: 'nav.sftp' },
+  { id: 'portForwarding', icon: '⇄', labelKey: 'nav.portForwarding' },
   { id: 'keychain', icon: '⚿', labelKey: 'nav.keychain' },
   { id: 'knownHosts', icon: '✓', labelKey: 'nav.knownHosts' },
   { id: 'snippets', icon: '⌘', labelKey: 'nav.snippets' },
-  { id: 'portForwarding', icon: '⇄', labelKey: 'nav.portForwarding', badge: 'M3' },
-  { id: 'sftp', icon: '▤', labelKey: 'nav.sftp', badge: 'M3' },
-  { id: 'logs', icon: '≡', labelKey: 'nav.logs', badge: 'M3' },
+  { id: 'logs', icon: '≡', labelKey: 'nav.logs', badge: 'M4' },
 ];
 
 export const Sidebar: React.FC<SidebarProps> = ({

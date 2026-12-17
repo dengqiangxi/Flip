@@ -9,6 +9,7 @@ import type {
   KeyStorageMode,
   MergedHostConfig,
   ProxyType,
+  SnippetRecord,
   SshConfigImportPreview,
   SshConfigImportResult,
   SshConnectRequest,
@@ -30,10 +31,12 @@ interface HostsViewProps {
   groups: GroupRecord[];
   identities: IdentityRecord[];
   sshKeys: SshKeyRecord[];
+  snippets: SnippetRecord[];
   lastQuickConnect: string | null;
   t: (key: I18nKey) => string;
   onRefresh: () => Promise<void>;
   onConnectHost: (host: HostRecord) => void;
+  onOpenSftpHost: (host: HostRecord) => void;
   onQuickConnect: (raw: string) => void;
   onDismissQuickBanner: () => void;
 }
@@ -43,10 +46,12 @@ export const HostsView: React.FC<HostsViewProps> = ({
   groups,
   identities,
   sshKeys,
+  snippets,
   lastQuickConnect,
   t,
   onRefresh,
   onConnectHost,
+  onOpenSftpHost,
   onQuickConnect,
   onDismissQuickBanner,
 }) => {
@@ -77,6 +82,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
   const [hProxyPort, setHProxyPort] = useState(1080);
   const [hProxyUser, setHProxyUser] = useState('');
   const [hProxyPass, setHProxyPass] = useState('');
+  const [hStartupSnippetId, setHStartupSnippetId] = useState('');
   const [hTags, setHTags] = useState('');
 
   // Group modal state
@@ -142,6 +148,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
     setHProxyPort(1080);
     setHProxyUser('');
     setHProxyPass('');
+    setHStartupSnippetId('');
     setHTags('');
     setHostModalOpen(true);
   };
@@ -166,6 +173,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
     setHProxyPort(host.sshConfig.proxy?.port ?? 1080);
     setHProxyUser(host.sshConfig.proxy?.username ?? '');
     setHProxyPass('');
+    setHStartupSnippetId(host.sshConfig.startupSnippetId ?? '');
     setHTags(host.tags.join(', '));
     setHostModalOpen(true);
     if (!duplicate) {
@@ -197,6 +205,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
         strictHostKeyChecking: hStrictKh,
         autoReconnect: hAutoReconnect,
         keepaliveIntervalSecs: Number(hKeepalive) || 0,
+        startupSnippetId: hStartupSnippetId || null,
         proxy: hProxyType
           ? {
               proxyType: hProxyType,
@@ -512,6 +521,12 @@ export const HostsView: React.FC<HostsViewProps> = ({
                       {t('hosts.connect')}
                     </button>
                     <button
+                      className="btn-secondary btn-xs"
+                      onClick={() => onOpenSftpHost(h)}
+                    >
+                      {t('hosts.openSftp')}
+                    </button>
+                    <button
                       className="btn-ghost btn-xs"
                       onClick={() => void openEditHostModal(h)}
                     >
@@ -716,6 +731,21 @@ export const HostsView: React.FC<HostsViewProps> = ({
                     )}
                   </div>
                 )}
+
+                <label className="form-row">
+                  <span>{t('hosts.startupSnippet')}</span>
+                  <select
+                    value={hStartupSnippetId}
+                    onChange={(e) => setHStartupSnippetId(e.target.value)}
+                  >
+                    <option value="">{t('hosts.noneOption')}</option>
+                    {snippets.map((sn) => (
+                      <option key={sn.id} value={sn.id}>
+                        {sn.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
 
                 <div className="checkbox-group">
                   <label className="checkbox-row">

@@ -6,15 +6,22 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use portable_pty::{ChildKiller, MasterPty, PtySize};
-use russh::ChannelMsg;
+use russh::{ChannelMsg, client};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
 use crate::error::{FlipError, FlipErrorPayload, FlipResult};
 use crate::pty::buffer::{AttachSnapshot, DEFAULT_RING_CAPACITY, OutputChunk, SessionBuffer};
 use crate::pty::{LocalPtyOptions, is_password_prompt_fd, spawn_local_pty};
+use crate::shell_integration::osc::{
+    CommandBlock, CoreOscTracker, ShellEvent, ShellIntegrationStatus,
+};
+use crate::shell_integration::scripts::{
+    LocalIntegrationAssets, ensure_local_integration_assets, remote_bootstrap_oneliner,
+};
 use crate::ssh::client::{
-    DISCONNECT_RESET_SEQ, SshConnectContext, open_ssh_shell_connection, resolve_connect_target,
+    DISCONNECT_RESET_SEQ, FlipSshHandler, PromptRequester, SshConnectContext,
+    open_ssh_shell_connection, resolve_connect_target,
 };
 use crate::ssh::types::{
     AuthPromptRequest, AuthPromptResponse, ConnectionLogEntry, ConnectionStage, SshConnectRequest,
@@ -72,13 +79,23 @@ pub struct SessionInfo {
     pub cols: u16,
     pub rows: u16,
     pub pid: Option<u32>,
+    pub shell_integration_status: ShellIntegrationStatus,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionShellEvent {
+    pub session_id: String,
+    pub event_seq: u64,
+    pub event: ShellEvent,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionEvent {
     pub session_id: String,
+    pub host_id: Option<String>,
     pub event_seq: u64,
     pub state: SessionState,
     pub connection_stage: Option<ConnectionStage>,
@@ -119,6 +136,7 @@ enum SessionTransport {
         resize_tx: Mutex<mpsc::UnboundedSender<(u16, u16)>>,
         cancel: Arc<Notify>,
         request: Mutex<SshConnectRequest>,
+        ssh_handle: Mutex<Option<Arc<client::Handle<FlipSshHandler>>>>,
     },
 }
 
@@ -133,18 +151,24 @@ struct SessionRuntime {
     attached_flag: Arc<AtomicBool>,
     shutdown: Arc<Notify>,
     logs: Mutex<VecDeque<ConnectionLogEntry>>,
+    osc_tracker: Mutex<CoreOscTracker>,
+    store: Option<Arc<Store>>,
     metrics: Arc<SessionMetrics>,
 }
 
 /// Manages local PTY and SSH sessions with per-session panic isolation,
 /// 2 MiB atomic-attach ring buffers, ack-driven backpressure, 1 MiB bounded input queues,
-/// async interactive auth prompts, connection logs, and configurable exponential auto-reconnect.
+/// async interactive auth prompts, connection logs, shell integration OSC tracking,
+/// and configurable exponential auto-reconnect.
 pub struct SessionManager {
     sessions: Mutex<HashMap<String, Arc<SessionRuntime>>>,
     pending_prompts: Arc<Mutex<HashMap<String, (String, oneshot::Sender<AuthPromptResponse>)>>>,
     events_tx: broadcast::Sender<SessionEvent>,
     logs_tx: broadcast::Sender<SessionLogEvent>,
     prompts_tx: broadcast::Sender<AuthPromptRequest>,
+    shell_events_tx: broadcast::Sender<SessionShellEvent>,
+    store: Mutex<Option<Arc<Store>>>,
+    integration_assets: Mutex<Option<LocalIntegrationAssets>>,
     reconnect_base_delay_ms: AtomicU64,
 }
 
@@ -159,14 +183,30 @@ impl SessionManager {
         let (events_tx, _) = broadcast::channel(512);
         let (logs_tx, _) = broadcast::channel(512);
         let (prompts_tx, _) = broadcast::channel(128);
+        let (shell_events_tx, _) = broadcast::channel(512);
         Self {
             sessions: Mutex::new(HashMap::new()),
             pending_prompts: Arc::new(Mutex::new(HashMap::new())),
             events_tx,
             logs_tx,
             prompts_tx,
+            shell_events_tx,
+            store: Mutex::new(None),
+            integration_assets: Mutex::new(None),
             reconnect_base_delay_ms: AtomicU64::new(1000),
         }
+    }
+
+    /// Attach persistent SQLite store and materialize local shell integration assets under `<data_dir>`.
+    pub fn configure_shell_integration(
+        &self,
+        store: Arc<Store>,
+        data_dir: &Path,
+    ) -> FlipResult<LocalIntegrationAssets> {
+        let assets = ensure_local_integration_assets(data_dir)?;
+        *self.store.lock().unwrap() = Some(store);
+        *self.integration_assets.lock().unwrap() = Some(assets.clone());
+        Ok(assets)
     }
 
     /// Override base backoff delay (used by automated reconnect tests for sub-second verification).
@@ -184,6 +224,49 @@ impl SessionManager {
 
     pub fn subscribe_prompts(&self) -> broadcast::Receiver<AuthPromptRequest> {
         self.prompts_tx.subscribe()
+    }
+
+    pub fn subscribe_shell_events(&self) -> broadcast::Receiver<SessionShellEvent> {
+        self.shell_events_tx.subscribe()
+    }
+
+    /// Build a reusable interactive `PromptRequester` bridged to the same `auth_prompt_requested`
+    /// / `respond_auth_prompt` UI flow (used by SFTP and Port Forwarding connections).
+    pub fn make_prompt_requester(&self, owner_id: String) -> PromptRequester {
+        let pm_map = Arc::clone(&self.pending_prompts);
+        let pm_tx = self.prompts_tx.clone();
+        Arc::new(
+            move |prompt_req: AuthPromptRequest, responder: oneshot::Sender<AuthPromptResponse>| {
+                pm_map
+                    .lock()
+                    .unwrap()
+                    .insert(prompt_req.request_id.clone(), (owner_id.clone(), responder));
+                let _ = pm_tx.send(prompt_req);
+                Ok(())
+            },
+        )
+    }
+
+    pub fn get_command_blocks(&self, session_id: &str) -> FlipResult<Vec<CommandBlock>> {
+        let rt = self.get_runtime(session_id)?;
+        Ok(rt.osc_tracker.lock().unwrap().blocks.clone())
+    }
+
+    pub fn get_ssh_handle(&self, session_id: &str) -> Option<Arc<client::Handle<FlipSshHandler>>> {
+        let rt = self.get_runtime(session_id).ok()?;
+        match &rt.transport {
+            SessionTransport::Ssh { ssh_handle, .. } => ssh_handle.lock().unwrap().clone(),
+            SessionTransport::Local { .. } => None,
+        }
+    }
+
+    pub fn has_running_ssh_for_host(&self, host_id: &str) -> bool {
+        self.sessions.lock().unwrap().values().any(|rt| {
+            let info = rt.info.lock().unwrap();
+            info.kind == SessionKind::Ssh
+                && info.host_id.as_deref() == Some(host_id)
+                && matches!(info.state, SessionState::Starting | SessionState::Running)
+        })
     }
 
     pub fn respond_auth_prompt(
@@ -212,7 +295,10 @@ impl SessionManager {
     // Local PTY Session
     // =========================================================================
 
-    pub fn create_local_session(&self, opts: LocalPtyOptions) -> FlipResult<SessionInfo> {
+    pub fn create_local_session(&self, mut opts: LocalPtyOptions) -> FlipResult<SessionInfo> {
+        if opts.enable_shell_integration && opts.integration_assets.is_none() {
+            opts.integration_assets = self.integration_assets.lock().unwrap().clone();
+        }
         let spawned = spawn_local_pty(&opts)?;
         let session_id = new_uuid_v7();
         let shell_name = Path::new(&spawned.shell_path)
@@ -220,6 +306,24 @@ impl SessionManager {
             .and_then(|s| s.to_str())
             .unwrap_or("shell")
             .to_string();
+
+        let initial_si_status = if !opts.enable_shell_integration {
+            ShellIntegrationStatus::Disabled
+        } else if opts.integration_assets.is_none() {
+            ShellIntegrationStatus::Unsupported
+        } else {
+            match shell_name.as_str() {
+                "zsh" | "bash" | "fish" => ShellIntegrationStatus::Injecting,
+                "sh" | "dash" | "ash" | "ksh" | "tcsh" | "csh" => {
+                    if opts.skip_runtime_shells || spawned.runtime_init_cmd.is_none() {
+                        ShellIntegrationStatus::Unsupported
+                    } else {
+                        ShellIntegrationStatus::Injecting
+                    }
+                }
+                _ => ShellIntegrationStatus::Unsupported,
+            }
+        };
 
         let info = SessionInfo {
             session_id: session_id.clone(),
@@ -239,6 +343,7 @@ impl SessionManager {
             cols: opts.cols.clamp(2, 1000),
             rows: opts.rows.clamp(1, 500),
             pid: spawned.pid,
+            shell_integration_status: initial_si_status,
             created_at: now_iso_utc(),
         };
 
@@ -251,6 +356,8 @@ impl SessionManager {
         let shutdown = Arc::new(Notify::new());
         let killer = spawned.child.clone_killer();
         let metrics = Arc::new(SessionMetrics::default());
+        let store = self.store.lock().unwrap().clone();
+        let osc_tracker = CoreOscTracker::new(session_id.clone(), None, initial_si_status);
 
         let rt = Arc::new(SessionRuntime {
             info: Mutex::new(info.clone()),
@@ -267,6 +374,8 @@ impl SessionManager {
             attached_flag: Arc::clone(&attached_flag),
             shutdown: Arc::clone(&shutdown),
             logs: Mutex::new(VecDeque::new()),
+            osc_tracker: Mutex::new(osc_tracker),
+            store,
             metrics: Arc::clone(&metrics),
         });
 
@@ -277,6 +386,24 @@ impl SessionManager {
 
         let events_tx = self.events_tx.clone();
         emit_state_event(&events_tx, &rt, SessionState::Running, None, None, None, None);
+
+        // Runtime injection for sh/tcsh after prompt settles (§6.5)
+        if let Some(init_cmd) = spawned.runtime_init_cmd {
+            let init_rt = Arc::clone(&rt);
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(180)) => {
+                        let bytes = init_cmd.into_bytes();
+                        let len = bytes.len();
+                        init_rt.input_queued_bytes.fetch_add(len, Ordering::AcqRel);
+                        if init_rt.input_tx.lock().unwrap().send(bytes).is_err() {
+                            init_rt.input_queued_bytes.fetch_sub(len, Ordering::AcqRel);
+                        }
+                    }
+                    _ = init_rt.shutdown.notified() => {}
+                }
+            });
+        }
 
         // 1. Writer task: chunked 64 KiB writes from the 1 MiB bounded input queue.
         let mut pty_writer = spawned.writer;
@@ -321,8 +448,9 @@ impl SessionManager {
             }
         });
 
-        // 3. Async output batcher + ack-driven backpressure pump.
+        // 3. Async output batcher + OSC tracker + ack-driven backpressure pump.
         let pump_rt = Arc::clone(&rt);
+        let pump_shell_tx = self.shell_events_tx.clone();
         let pump_handle = tokio::spawn(async move {
             let mut last_flush = Instant::now() - Duration::from_secs(1);
             let mut batch = Vec::with_capacity(MAX_FRAME_BYTES);
@@ -355,7 +483,7 @@ impl SessionManager {
                 if wait_for_backpressure(&pump_rt).await {
                     return;
                 }
-                push_batched_output(&pump_rt, &batch);
+                push_batched_output(&pump_rt, &pump_shell_tx, &batch);
                 last_flush = Instant::now();
             }
         });
@@ -422,6 +550,12 @@ impl SessionManager {
         let cols = req.cols.clamp(2, 1000);
         let rows = req.rows.clamp(1, 500);
 
+        let initial_si_status = if resolved.enable_shell_integration {
+            ShellIntegrationStatus::Injecting
+        } else {
+            ShellIntegrationStatus::Disabled
+        };
+
         let info = SessionInfo {
             session_id: session_id.clone(),
             kind: SessionKind::Ssh,
@@ -440,6 +574,7 @@ impl SessionManager {
             cols,
             rows,
             pid: None,
+            shell_integration_status: initial_si_status,
             created_at: now_iso_utc(),
         };
 
@@ -447,6 +582,11 @@ impl SessionManager {
         let (input_tx, input_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (resize_tx, resize_rx) = mpsc::unbounded_channel::<(u16, u16)>();
         let cancel = Arc::new(Notify::new());
+        let osc_tracker = CoreOscTracker::new(
+            session_id.clone(),
+            resolved.host_id.clone(),
+            initial_si_status,
+        );
 
         let rt = Arc::new(SessionRuntime {
             info: Mutex::new(info.clone()),
@@ -455,6 +595,7 @@ impl SessionManager {
                 resize_tx: Mutex::new(resize_tx),
                 cancel: Arc::clone(&cancel),
                 request: Mutex::new(req),
+                ssh_handle: Mutex::new(None),
             },
             input_tx: Mutex::new(input_tx),
             input_queued_bytes: Arc::new(AtomicUsize::new(0)),
@@ -463,6 +604,8 @@ impl SessionManager {
             attached_flag: Arc::new(AtomicBool::new(false)),
             shutdown: Arc::new(Notify::new()),
             logs: Mutex::new(VecDeque::new()),
+            osc_tracker: Mutex::new(osc_tracker),
+            store: Some(Arc::clone(&store)),
             metrics: Arc::new(SessionMetrics::default()),
         });
 
@@ -491,8 +634,10 @@ impl SessionManager {
                     resize_tx,
                     cancel,
                     request,
+                    ssh_handle,
                 } => {
                     cancel.notify_waiters();
+                    *ssh_handle.lock().unwrap() = None;
                     let (new_resize_tx, new_resize_rx) = mpsc::unbounded_channel::<(u16, u16)>();
                     *resize_tx.lock().unwrap() = new_resize_tx;
                     let (cols, rows) = {
@@ -534,6 +679,7 @@ impl SessionManager {
         let events_tx = self.events_tx.clone();
         let logs_tx = self.logs_tx.clone();
         let prompts_tx = self.prompts_tx.clone();
+        let shell_events_tx = self.shell_events_tx.clone();
         let pending_prompts = Arc::clone(&self.pending_prompts);
         let base_delay_ms = self.reconnect_base_delay_ms.load(Ordering::Acquire);
 
@@ -649,6 +795,35 @@ impl SessionManager {
                     match open_ssh_shell_connection(ctx, target, cols, rows).await {
                         Ok(connected) => {
                             attempt = 0;
+                            let handle = connected.handle;
+                            if let SessionTransport::Ssh { ssh_handle, .. } = &rt.transport {
+                                *ssh_handle.lock().unwrap() = Some(Arc::clone(&handle));
+                            }
+
+                            // Determine remote shell integration plan (exec-probe-first, §6.5)
+                            let mut pending_bootstrap: Option<(String, String)> = None;
+                            let mut init_si_status = ShellIntegrationStatus::Disabled;
+                            if connected.target.enable_shell_integration {
+                                if let Some(ref sh) = connected.probed_remote_shell {
+                                    if let Some(oneliner) = remote_bootstrap_oneliner(sh) {
+                                        pending_bootstrap = Some((sh.clone(), oneliner));
+                                        init_si_status = ShellIntegrationStatus::Injecting;
+                                    } else {
+                                        init_si_status = ShellIntegrationStatus::Unsupported;
+                                    }
+                                } else {
+                                    init_si_status = ShellIntegrationStatus::Unsupported;
+                                }
+                            }
+
+                            {
+                                let mut tracker = rt.osc_tracker.lock().unwrap();
+                                tracker.status = init_si_status;
+                                if let Some(ref sh) = connected.probed_remote_shell {
+                                    tracker.current_shell = Some(sh.clone());
+                                }
+                            }
+
                             {
                                 let mut info = rt.info.lock().unwrap();
                                 info.title = connected.target.label.clone();
@@ -658,6 +833,7 @@ impl SessionManager {
                                 );
                                 info.negotiated_kex = connected.negotiated_kex.clone();
                                 info.reconnect_attempt = 0;
+                                info.shell_integration_status = init_si_status;
                                 info.error = None;
                                 info.error_payload = None;
                             }
@@ -671,17 +847,140 @@ impl SessionManager {
                                 None,
                             );
 
+                            if init_si_status == ShellIntegrationStatus::Unsupported {
+                                emit_shell_event(
+                                    &shell_events_tx,
+                                    &rt,
+                                    ShellEvent::IntegrationStatus {
+                                        status: ShellIntegrationStatus::Unsupported,
+                                        shell: connected.probed_remote_shell.clone(),
+                                        hint: Some(
+                                            "Remote exec probe unavailable or unsupported shell (e.g. bastion/restricted host); injected 0 bytes."
+                                                .into(),
+                                        ),
+                                    },
+                                );
+                            }
+
+                            let mut pending_startup_snippet: Option<String> = connected
+                                .target
+                                .startup_snippet_id
+                                .as_deref()
+                                .and_then(|sid| store.get_snippet(sid).ok().flatten())
+                                .map(|s| s.script);
+
+                            let connected_at = tokio::time::Instant::now();
+                            let max_bootstrap_wait = connected_at + Duration::from_millis(1200);
+                            let mut bootstrap_inject_at: Option<tokio::time::Instant> =
+                                pending_bootstrap.as_ref().map(|_| max_bootstrap_wait);
+                            let mut bootstrap_verify_deadline: Option<tokio::time::Instant> = None;
+                            let mut bootstrap_shell_name: Option<String> = None;
+                            let mut startup_snippet_at: Option<tokio::time::Instant> =
+                                if pending_startup_snippet.is_some() && pending_bootstrap.is_none()
+                                {
+                                    Some(connected_at + Duration::from_millis(900))
+                                } else {
+                                    None
+                                };
+                            let mut init_probe_buf: Vec<u8> = Vec::with_capacity(4096);
+                            let mut saw_bracketed_paste = false;
+
                             let mut channel = connected.channel;
-                            let handle = connected.handle;
                             let mut remote_exit_code: Option<i32> = None;
                             let mut unexpected_drop = false;
 
                             loop {
+                                let next_timer = [
+                                    bootstrap_inject_at,
+                                    bootstrap_verify_deadline,
+                                    startup_snippet_at,
+                                ]
+                                .into_iter()
+                                .flatten()
+                                .min();
+
                                 tokio::select! {
                                     _ = rt.shutdown.notified() => {
+                                        if let SessionTransport::Ssh { ssh_handle, .. } = &rt.transport {
+                                            *ssh_handle.lock().unwrap() = None;
+                                        }
                                         let _ = channel.close().await;
                                         let _ = handle.disconnect(russh::Disconnect::ByApplication, "closed by user", "en").await;
                                         return;
+                                    }
+                                    _ = async {
+                                        if let Some(deadline) = next_timer {
+                                            tokio::time::sleep_until(deadline).await;
+                                        } else {
+                                            std::future::pending::<()>().await;
+                                        }
+                                    } => {
+                                        let now = tokio::time::Instant::now();
+                                        if bootstrap_inject_at.is_some_and(|t| now >= t) {
+                                            bootstrap_inject_at = None;
+                                            if let Some((sh, payload)) = pending_bootstrap.take() {
+                                                bootstrap_shell_name = Some(sh.clone());
+                                                if saw_bracketed_paste {
+                                                    let mut wrapped = Vec::with_capacity(payload.len() + 12);
+                                                    wrapped.extend_from_slice(b"\x1b[200~");
+                                                    wrapped.extend_from_slice(payload.as_bytes());
+                                                    wrapped.extend_from_slice(b"\x1b[201~");
+                                                    let _ = channel.data(&wrapped[..]).await;
+                                                    tokio::time::sleep(Duration::from_millis(50)).await;
+                                                    let _ = channel.data(&b"\r"[..]).await;
+                                                } else {
+                                                    let line = format!("{payload}\n");
+                                                    let _ = channel.data(line.as_bytes()).await;
+                                                }
+                                                emit_log(ConnectionLogEntry {
+                                                    ts: now_iso_utc(),
+                                                    stage: ConnectionStage::Connected,
+                                                    level: "info".into(),
+                                                    message: format!(
+                                                        "Injected remote shell integration ({sh}, {}B, bracketed_paste={saw_bracketed_paste})",
+                                                        payload.len()
+                                                    ),
+                                                });
+                                                bootstrap_verify_deadline =
+                                                    Some(tokio::time::Instant::now() + Duration::from_secs(3));
+                                                if pending_startup_snippet.is_some() {
+                                                    startup_snippet_at =
+                                                        Some(tokio::time::Instant::now() + Duration::from_millis(450));
+                                                }
+                                            }
+                                        }
+                                        if bootstrap_verify_deadline.is_some_and(|t| now >= t) {
+                                            bootstrap_verify_deadline = None;
+                                            let is_active = rt.osc_tracker.lock().unwrap().is_active();
+                                            if !is_active {
+                                                rt.osc_tracker.lock().unwrap().status =
+                                                    ShellIntegrationStatus::Unsupported;
+                                                rt.info.lock().unwrap().shell_integration_status =
+                                                    ShellIntegrationStatus::Unsupported;
+                                                emit_shell_event(
+                                                    &shell_events_tx,
+                                                    &rt,
+                                                    ShellEvent::IntegrationStatus {
+                                                        status: ShellIntegrationStatus::Unsupported,
+                                                        shell: bootstrap_shell_name.clone(),
+                                                        hint: Some(
+                                                            "Remote shell did not confirm OSC 133 within 3s; continuing in standard terminal mode."
+                                                                .into(),
+                                                        ),
+                                                    },
+                                                );
+                                            }
+                                        }
+                                        if startup_snippet_at.is_some_and(|t| now >= t) {
+                                            startup_snippet_at = None;
+                                            if let Some(script) = pending_startup_snippet.take() {
+                                                let mut to_send = script;
+                                                if !to_send.ends_with('\n') {
+                                                    to_send.push('\n');
+                                                }
+                                                let _ = channel.data(to_send.as_bytes()).await;
+                                            }
+                                        }
                                     }
                                     Some(in_bytes) = input_rx.recv() => {
                                         let len = in_bytes.len();
@@ -711,13 +1010,48 @@ impl SessionManager {
                                                 if wait_for_backpressure(&rt).await {
                                                     return;
                                                 }
-                                                push_batched_output(&rt, data.as_ref());
+                                                let bytes = data.as_ref();
+                                                if pending_bootstrap.is_some() {
+                                                    if init_probe_buf.len() < 16 * 1024 {
+                                                        let take = (16 * 1024 - init_probe_buf.len()).min(bytes.len());
+                                                        init_probe_buf.extend_from_slice(&bytes[..take]);
+                                                        if init_probe_buf.windows(8).any(|w| w == b"\x1b[?2004h") {
+                                                            saw_bracketed_paste = true;
+                                                        }
+                                                    }
+                                                    let idle_target = (tokio::time::Instant::now()
+                                                        + Duration::from_millis(220))
+                                                        .min(max_bootstrap_wait);
+                                                    bootstrap_inject_at = Some(idle_target);
+                                                } else if pending_startup_snippet.is_some()
+                                                    && startup_snippet_at.is_some()
+                                                    && bootstrap_verify_deadline.is_none()
+                                                {
+                                                    let quick = (tokio::time::Instant::now()
+                                                        + Duration::from_millis(180))
+                                                        .min(connected_at + Duration::from_millis(900));
+                                                    startup_snippet_at = Some(quick);
+                                                }
+
+                                                push_batched_output(&rt, &shell_events_tx, bytes);
+
+                                                if bootstrap_verify_deadline.is_some()
+                                                    && rt.osc_tracker.lock().unwrap().is_active()
+                                                {
+                                                    bootstrap_verify_deadline = None;
+                                                    if pending_startup_snippet.is_some() {
+                                                        startup_snippet_at = Some(
+                                                            tokio::time::Instant::now()
+                                                                + Duration::from_millis(120),
+                                                        );
+                                                    }
+                                                }
                                             }
                                             Some(ChannelMsg::ExtendedData { data, .. }) => {
                                                 if wait_for_backpressure(&rt).await {
                                                     return;
                                                 }
-                                                push_batched_output(&rt, data.as_ref());
+                                                push_batched_output(&rt, &shell_events_tx, data.as_ref());
                                             }
                                             Some(ChannelMsg::ExitStatus { exit_status }) => {
                                                 remote_exit_code = Some(exit_status as i32);
@@ -737,8 +1071,12 @@ impl SessionManager {
                                 }
                             }
 
+                            if let SessionTransport::Ssh { ssh_handle, .. } = &rt.transport {
+                                *ssh_handle.lock().unwrap() = None;
+                            }
+
                             // Emit terminal state reset sequence on disconnect (§6.4)
-                            push_batched_output(&rt, DISCONNECT_RESET_SEQ);
+                            push_batched_output(&rt, &shell_events_tx, DISCONNECT_RESET_SEQ);
                             let _ = handle
                                 .disconnect(russh::Disconnect::ByApplication, "session ended", "en")
                                 .await;
@@ -1077,7 +1415,12 @@ impl SessionManager {
                     let _ = k.kill();
                 }
             }
-            SessionTransport::Ssh { cancel, .. } => {
+            SessionTransport::Ssh {
+                cancel,
+                ssh_handle,
+                ..
+            } => {
+                *ssh_handle.lock().unwrap() = None;
                 cancel.notify_waiters();
             }
         }
@@ -1121,18 +1464,59 @@ async fn wait_for_backpressure(rt: &SessionRuntime) -> bool {
     false
 }
 
-fn push_batched_output(rt: &SessionRuntime, batch: &[u8]) {
+fn emit_shell_event(
+    tx: &broadcast::Sender<SessionShellEvent>,
+    rt: &SessionRuntime,
+    event: ShellEvent,
+) {
+    let session_id = rt.info.lock().unwrap().session_id.clone();
+    let event_seq = rt.buffer.next_event_seq();
+    let _ = tx.send(SessionShellEvent {
+        session_id,
+        event_seq,
+        event,
+    });
+}
+
+fn push_batched_output(
+    rt: &SessionRuntime,
+    shell_events_tx: &broadcast::Sender<SessionShellEvent>,
+    batch: &[u8],
+) {
     let mut offset = 0;
     while offset < batch.len() {
         let end = (offset + MAX_FRAME_BYTES).min(batch.len());
         let slice = &batch[offset..end];
-        let (_seq, delivered) = rt.buffer.push_output(slice, false);
+        let (shell_events, starts_block) = {
+            let mut tracker = rt.osc_tracker.lock().unwrap();
+            tracker.feed(slice)
+        };
+        let (_seq, delivered) = rt.buffer.push_output(slice, starts_block);
         if delivered {
             rt.inflight_bytes.fetch_add(slice.len(), Ordering::AcqRel);
         }
         rt.metrics
             .bytes_out
             .fetch_add(slice.len() as u64, Ordering::Relaxed);
+
+        for ev in shell_events {
+            match &ev {
+                ShellEvent::CwdChanged { cwd } => {
+                    rt.info.lock().unwrap().cwd = Some(cwd.clone());
+                }
+                ShellEvent::IntegrationStatus { status, .. } => {
+                    rt.info.lock().unwrap().shell_integration_status = *status;
+                }
+                ShellEvent::CommandFinished { block } => {
+                    if let Some(ref store) = rt.store {
+                        let _ = store.record_command_block(block);
+                    }
+                }
+                ShellEvent::CommandStarted { .. } => {}
+            }
+            emit_shell_event(shell_events_tx, rt, ev);
+        }
+
         offset = end;
     }
 }
@@ -1146,7 +1530,7 @@ fn emit_state_event(
     error: Option<String>,
     error_payload: Option<FlipErrorPayload>,
 ) {
-    let (session_id, negotiated_kex, reconnect_attempt) = {
+    let (session_id, host_id, negotiated_kex, reconnect_attempt) = {
         let mut info = rt.info.lock().unwrap();
         info.state = state;
         if connection_stage.is_some() {
@@ -1163,6 +1547,7 @@ fn emit_state_event(
         }
         (
             info.session_id.clone(),
+            info.host_id.clone(),
             info.negotiated_kex.clone(),
             info.reconnect_attempt,
         )
@@ -1170,6 +1555,7 @@ fn emit_state_event(
     let event_seq = rt.buffer.next_event_seq();
     let _ = tx.send(SessionEvent {
         session_id,
+        host_id,
         event_seq,
         state,
         connection_stage,

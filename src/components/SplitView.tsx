@@ -1,6 +1,7 @@
 import React, { useRef } from 'react';
 import type {
   AppSettings,
+  CommandBlock,
   ConnectionLogEntry,
   PasteConfirmation,
   SessionInfo,
@@ -17,6 +18,7 @@ interface SplitViewProps {
   searchOpen: boolean;
   sessions: Record<string, SessionInfo>;
   connectionLogs: Record<string, ConnectionLogEntry[]>;
+  commandBlocks: Record<string, CommandBlock[]>;
   settings: AppSettings;
   theme: ThemeDefinition;
   t: (key: I18nKey) => string;
@@ -27,6 +29,7 @@ interface SplitViewProps {
   onReopenPane: (paneId: string) => void;
   onReconnectSsh: (sessionId: string) => void;
   onClosePane: (paneId: string) => void;
+  onOpenSftp?: (hostId: string, sessionId: string, cwd?: string | null) => void;
   onRegisterHandle?: (sessionId: string, handle: TerminalPaneHandle | null) => void;
   onFirstOutput?: (sessionId: string) => void;
 }
@@ -38,6 +41,7 @@ export const SplitView: React.FC<SplitViewProps> = ({
   searchOpen,
   sessions,
   connectionLogs,
+  commandBlocks,
   settings,
   theme,
   t,
@@ -48,6 +52,7 @@ export const SplitView: React.FC<SplitViewProps> = ({
   onReopenPane,
   onReconnectSsh,
   onClosePane,
+  onOpenSftp,
   onRegisterHandle,
   onFirstOutput,
 }) => {
@@ -60,6 +65,7 @@ export const SplitView: React.FC<SplitViewProps> = ({
         sessionId={node.sessionId}
         sessionInfo={sessions[node.sessionId]}
         connectionLogs={connectionLogs[node.sessionId] ?? []}
+        commandBlocks={commandBlocks[node.sessionId] ?? []}
         isTabActive={isTabActive}
         isPaneFocused={activePaneId === node.id}
         searchOpen={searchOpen}
@@ -72,6 +78,7 @@ export const SplitView: React.FC<SplitViewProps> = ({
         onReopenPane={onReopenPane}
         onReconnectSsh={onReconnectSsh}
         onClosePane={onClosePane}
+        onOpenSftp={onOpenSftp}
         onRegisterHandle={onRegisterHandle}
         onFirstOutput={onFirstOutput}
       />
@@ -117,6 +124,7 @@ export const SplitView: React.FC<SplitViewProps> = ({
           searchOpen={searchOpen}
           sessions={sessions}
           connectionLogs={connectionLogs}
+          commandBlocks={commandBlocks}
           settings={settings}
           theme={theme}
           t={t}
@@ -127,6 +135,7 @@ export const SplitView: React.FC<SplitViewProps> = ({
           onReopenPane={onReopenPane}
           onReconnectSsh={onReconnectSsh}
           onClosePane={onClosePane}
+          onOpenSftp={onOpenSftp}
           onRegisterHandle={onRegisterHandle}
           onFirstOutput={onFirstOutput}
         />
@@ -144,6 +153,7 @@ export const SplitView: React.FC<SplitViewProps> = ({
           searchOpen={searchOpen}
           sessions={sessions}
           connectionLogs={connectionLogs}
+          commandBlocks={commandBlocks}
           settings={settings}
           theme={theme}
           t={t}
@@ -154,6 +164,7 @@ export const SplitView: React.FC<SplitViewProps> = ({
           onReopenPane={onReopenPane}
           onReconnectSsh={onReconnectSsh}
           onClosePane={onClosePane}
+          onOpenSftp={onOpenSftp}
           onRegisterHandle={onRegisterHandle}
           onFirstOutput={onFirstOutput}
         />

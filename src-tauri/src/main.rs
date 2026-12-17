@@ -9,7 +9,9 @@ use std::time::Instant;
 
 use flip_core::cli::{CliOutcome, default_keychain_backend, try_dispatch_early};
 use flip_core::paths::{AdvisoryLock, FlipPaths, set_mode_0600};
-use flip_core::session::SessionManager;
+use flip_core::pf::PortForwardManager;
+use flip_core::session::{SessionManager, SessionState};
+use flip_core::sftp::SftpManager;
 use flip_core::store::Store;
 use tauri::{Emitter, Manager, RunEvent};
 use tracing_subscriber::EnvFilter;
@@ -76,6 +78,11 @@ fn main() {
     let keychain = default_keychain_backend();
     let store = Arc::new(Store::open(&paths, keychain).expect("failed to open flip SQLite store"));
     let sessions = Arc::new(SessionManager::new());
+    if let Err(e) = sessions.configure_shell_integration(Arc::clone(&store), &paths.data_dir) {
+        tracing::warn!("failed to initialize local shell integration scripts: {e}");
+    }
+    let sftp = Arc::new(SftpManager::new());
+    let pf = Arc::new(PortForwardManager::new());
 
     let state = AppState {
         boot_time,
@@ -84,17 +91,36 @@ fn main() {
         _lock: lock,
         store,
         sessions: Arc::clone(&sessions),
+        sftp: Arc::clone(&sftp),
+        pf: Arc::clone(&pf),
     };
 
     let app = tauri::Builder::default()
         .manage(state)
         .setup(move |app| {
-            // 1. Forward session state transitions
+            // 1. Forward session state transitions (+ auto-stop PF rules when host SSH disconnects)
             let handle_ev = app.handle().clone();
+            let sessions_ev = Arc::clone(&sessions);
+            let pf_ev = Arc::clone(&pf);
             let mut rx_ev = sessions.subscribe_events();
             tauri::async_runtime::spawn(async move {
                 while let Ok(ev) = rx_ev.recv().await {
+                    let disconnected_host = if matches!(
+                        ev.state,
+                        SessionState::Exited | SessionState::Failed | SessionState::Closed
+                    ) {
+                        ev.host_id.clone()
+                    } else {
+                        None
+                    };
                     let _ = handle_ev.emit("session_state_changed", ev);
+                    if let Some(hid) = disconnected_host
+                        && !sessions_ev.has_running_ssh_for_host(&hid)
+                    {
+                        pf_ev
+                            .stop_rules_for_host(&hid, "Host SSH session disconnected")
+                            .await;
+                    }
                 }
             });
 
@@ -113,6 +139,33 @@ fn main() {
             tauri::async_runtime::spawn(async move {
                 while let Ok(req) = rx_pm.recv().await {
                     let _ = handle_pm.emit("auth_prompt_requested", req);
+                }
+            });
+
+            // 4. Forward Shell Integration events (CWD, CommandBlocks, status)
+            let handle_si = app.handle().clone();
+            let mut rx_si = sessions.subscribe_shell_events();
+            tauri::async_runtime::spawn(async move {
+                while let Ok(ev) = rx_si.recv().await {
+                    let _ = handle_si.emit("shell_event", ev);
+                }
+            });
+
+            // 5. Forward SFTP transfer progress updates
+            let handle_sftp = app.handle().clone();
+            let mut rx_sftp = sftp.subscribe_progress();
+            tauri::async_runtime::spawn(async move {
+                while let Ok(ev) = rx_sftp.recv().await {
+                    let _ = handle_sftp.emit("sftp_progress", ev);
+                }
+            });
+
+            // 6. Forward Port Forwarding runtime state updates
+            let handle_pf = app.handle().clone();
+            let mut rx_pf = pf.subscribe_states();
+            tauri::async_runtime::spawn(async move {
+                while let Ok(ev) = rx_pf.recv().await {
+                    let _ = handle_pf.emit("pf_state", ev);
                 }
             });
 
@@ -158,6 +211,30 @@ fn main() {
             commands::resize_session,
             commands::close_session,
             commands::list_sessions,
+            commands::get_command_blocks,
+            commands::search_command_history,
+            commands::delete_command_history_entry,
+            commands::sftp_open,
+            commands::sftp_close,
+            commands::sftp_list_sessions,
+            commands::sftp_list_remote,
+            commands::sftp_list_local,
+            commands::sftp_mkdir,
+            commands::sftp_rename,
+            commands::sftp_delete,
+            commands::sftp_chmod,
+            commands::sftp_upload,
+            commands::sftp_download,
+            commands::sftp_cancel_transfer,
+            commands::sftp_prepare_edit,
+            commands::sftp_save_edit,
+            commands::sftp_discard_edit,
+            commands::list_pf_rules,
+            commands::save_pf_rule,
+            commands::delete_pf_rule,
+            commands::list_pf_states,
+            commands::start_pf_rule,
+            commands::stop_pf_rule,
             commands::open_external_url,
             commands::clipboard_read_text,
             commands::clipboard_write_text,
@@ -172,6 +249,11 @@ fn main() {
         if let RunEvent::Exit = event {
             let state = app_handle.state::<AppState>();
             state.sessions.close_all();
+            state.sftp.close_all();
+            let pf = Arc::clone(&state.pf);
+            tauri::async_runtime::block_on(async move {
+                pf.stop_all().await;
+            });
         }
     });
 }

@@ -8,21 +8,28 @@ use std::time::Instant;
 use flip_core::crypto::VaultStatus;
 use flip_core::error::{FlipError, FlipErrorPayload};
 use flip_core::paths::{AdvisoryLock, FlipPaths};
+use flip_core::pf::{PortForwardManager, PortForwardState};
 use flip_core::pty::buffer::AttachSnapshotMeta;
 use flip_core::pty::{LocalPtyOptions, detect_default_shell, list_available_shells};
 use flip_core::session::{MAX_FRAME_BYTES, SessionInfo, SessionManager};
+use flip_core::sftp::{
+    RemoteEditHandle, SaveRemoteEditResult, SftpEntry, SftpManager, SftpSessionInfo,
+    SftpTransferProgress,
+};
+use flip_core::shell_integration::osc::CommandBlock;
 use flip_core::ssh::config_import::{
     SshConfigImportPreview, SshConfigImportResult, apply_ssh_config_import, preview_ssh_config,
 };
 use flip_core::ssh::known_hosts::{default_system_known_hosts_path, list_combined_known_hosts};
 use flip_core::ssh::types::{AuthPromptResponse, ConnectionLogEntry, SshConnectRequest};
-use flip_core::store::Store;
 use flip_core::store::entities::{
     GroupInput, GroupRecord, HostChainRecord, HostInput, HostRecord, IdentityInput,
-    IdentityRecord, KeyStorageMode, KnownHostRecord, MergedHostConfig, SnippetInput, SnippetRecord,
-    SshKeyGenerateInput, SshKeyImportInput, SshKeyRecord,
+    IdentityRecord, KeyStorageMode, KnownHostRecord, MergedHostConfig, PortForwardRuleRecord,
+    SnippetInput, SnippetRecord, SshKeyGenerateInput, SshKeyImportInput, SshKeyRecord,
 };
+use flip_core::store::history::CommandHistoryRecord;
 use flip_core::store::settings::{AppSettings, ThemeDefinition};
+use flip_core::store::{Store, new_uuid_v7};
 use serde::Serialize;
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, State};
@@ -34,6 +41,15 @@ pub struct AppState {
     pub _lock: Option<AdvisoryLock>,
     pub store: Arc<Store>,
     pub sessions: Arc<SessionManager>,
+    pub sftp: Arc<SftpManager>,
+    pub pf: Arc<PortForwardManager>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SftpDirListing {
+    pub path: String,
+    pub entries: Vec<SftpEntry>,
 }
 
 #[derive(Debug, Serialize)]
@@ -141,6 +157,8 @@ pub fn save_settings(
         normalized.terminal.paste_confirm_bytes.clamp(256, 1_048_576);
     normalized.ssh.keepalive_interval_secs = normalized.ssh.keepalive_interval_secs.min(600);
     normalized.ssh.keepalive_count_max = normalized.ssh.keepalive_count_max.clamp(1, 30);
+    normalized.sftp.max_concurrent_transfers =
+        normalized.sftp.max_concurrent_transfers.clamp(1, 8);
     state.store.save_settings(&normalized).map_err(map_err)?;
     Ok(normalized)
 }
@@ -380,15 +398,22 @@ pub async fn create_local_session(
     rows: Option<u16>,
     state: State<'_, AppState>,
 ) -> Result<SessionInfo, FlipErrorPayload> {
+    let settings = state.store.get_settings().ok();
     let effective_shell = match shell.filter(|s| !s.trim().is_empty()) {
         Some(s) => Some(s),
-        None => state
-            .store
-            .get_settings()
-            .ok()
-            .and_then(|s| s.terminal.custom_shell)
+        None => settings
+            .as_ref()
+            .and_then(|s| s.terminal.custom_shell.clone())
             .filter(|s| !s.trim().is_empty()),
     };
+    let enable_si = settings
+        .as_ref()
+        .map(|s| s.terminal.shell_integration_enabled)
+        .unwrap_or(true);
+    let skip_runtime = settings
+        .as_ref()
+        .map(|s| s.terminal.skip_runtime_shells)
+        .unwrap_or(false);
     let opts = LocalPtyOptions {
         shell: effective_shell,
         cwd,
@@ -396,6 +421,9 @@ pub async fn create_local_session(
         rows: rows.unwrap_or(34),
         env: Vec::new(),
         bash_rcfile: None,
+        enable_shell_integration: enable_si,
+        skip_runtime_shells: skip_runtime,
+        integration_assets: None,
     };
     let info = state.sessions.create_local_session(opts).map_err(map_err)?;
     tracing::info!(session_id = %info.session_id, shell = %info.shell, "ipc: create_local_session");
@@ -404,9 +432,14 @@ pub async fn create_local_session(
 
 #[tauri::command]
 pub async fn connect_ssh_session(
-    request: SshConnectRequest,
+    mut request: SshConnectRequest,
     state: State<'_, AppState>,
 ) -> Result<SessionInfo, FlipErrorPayload> {
+    if let Ok(settings) = state.store.get_settings()
+        && !settings.terminal.shell_integration_enabled
+    {
+        request.enable_shell_integration = false;
+    }
     let info = state
         .sessions
         .create_ssh_session(Arc::clone(&state.store), request)
@@ -549,6 +582,325 @@ pub fn close_session(
 #[tauri::command]
 pub fn list_sessions(state: State<'_, AppState>) -> Vec<SessionInfo> {
     state.sessions.list_sessions()
+}
+
+// =========================================================================
+// M3 Shell Integration & FTS5 Command History
+// =========================================================================
+
+#[tauri::command]
+pub fn get_command_blocks(
+    session_id: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<CommandBlock>, FlipErrorPayload> {
+    state
+        .sessions
+        .get_command_blocks(&session_id)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn search_command_history(
+    query: String,
+    host_id: Option<String>,
+    limit: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<Vec<CommandHistoryRecord>, FlipErrorPayload> {
+    let q = query.trim();
+    state
+        .store
+        .search_command_history(
+            if q.is_empty() { None } else { Some(q) },
+            host_id.as_deref(),
+            limit.unwrap_or(100),
+        )
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn delete_command_history_entry(
+    id: String,
+    state: State<'_, AppState>,
+) -> Result<(), FlipErrorPayload> {
+    state
+        .store
+        .delete_command_history_entry(&id)
+        .map_err(map_err)
+}
+
+// =========================================================================
+// M3 SFTP Dual-Pane, Transfers & External Editor Workflow
+// =========================================================================
+
+#[tauri::command]
+pub async fn sftp_open(
+    request: SshConnectRequest,
+    reuse_session_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<SftpSessionInfo, FlipErrorPayload> {
+    let reuse_handle = reuse_session_id
+        .as_deref()
+        .and_then(|sid| state.sessions.get_ssh_handle(sid));
+    let prompt_owner = format!("sftp-{}", new_uuid_v7());
+    let prompt_req = state.sessions.make_prompt_requester(prompt_owner);
+    state
+        .sftp
+        .open_sftp_session(Arc::clone(&state.store), request, reuse_handle, prompt_req)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn sftp_close(sftp_id: String, state: State<'_, AppState>) -> Result<(), FlipErrorPayload> {
+    state.sftp.close_sftp_session(&sftp_id).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn sftp_list_sessions(state: State<'_, AppState>) -> Vec<SftpSessionInfo> {
+    state.sftp.list_sessions()
+}
+
+#[tauri::command]
+pub async fn sftp_list_remote(
+    sftp_id: String,
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<SftpDirListing, FlipErrorPayload> {
+    let (resolved, entries) = state
+        .sftp
+        .list_remote_dir(&sftp_id, &path)
+        .await
+        .map_err(map_err)?;
+    Ok(SftpDirListing {
+        path: resolved,
+        entries,
+    })
+}
+
+#[tauri::command]
+pub async fn sftp_list_local(path: Option<String>) -> Result<SftpDirListing, FlipErrorPayload> {
+    let (resolved, entries) = tauri::async_runtime::spawn_blocking(move || {
+        SftpManager::list_local_dir(path.as_deref())
+    })
+    .await
+    .map_err(|e| FlipError::Io(std::io::Error::other(e.to_string())).to_payload())?
+    .map_err(map_err)?;
+    Ok(SftpDirListing {
+        path: resolved,
+        entries,
+    })
+}
+
+#[tauri::command]
+pub async fn sftp_mkdir(
+    sftp_id: String,
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<(), FlipErrorPayload> {
+    state.sftp.mkdir(&sftp_id, &path).await.map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn sftp_rename(
+    sftp_id: String,
+    old_path: String,
+    new_path: String,
+    state: State<'_, AppState>,
+) -> Result<(), FlipErrorPayload> {
+    state
+        .sftp
+        .rename(&sftp_id, &old_path, &new_path)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn sftp_delete(
+    sftp_id: String,
+    path: String,
+    is_dir: bool,
+    state: State<'_, AppState>,
+) -> Result<(), FlipErrorPayload> {
+    state
+        .sftp
+        .delete(&sftp_id, &path, is_dir)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn sftp_chmod(
+    sftp_id: String,
+    path: String,
+    mode: u32,
+    state: State<'_, AppState>,
+) -> Result<(), FlipErrorPayload> {
+    state
+        .sftp
+        .chmod(&sftp_id, &path, mode)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn sftp_upload(
+    sftp_id: String,
+    local_path: String,
+    remote_path: String,
+    state: State<'_, AppState>,
+) -> Result<SftpTransferProgress, FlipErrorPayload> {
+    state
+        .sftp
+        .upload_file(&sftp_id, &local_path, &remote_path)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn sftp_download(
+    sftp_id: String,
+    remote_path: String,
+    local_dir: String,
+    state: State<'_, AppState>,
+) -> Result<SftpTransferProgress, FlipErrorPayload> {
+    state
+        .sftp
+        .download_file_to_dir(&sftp_id, &remote_path, &local_dir)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn sftp_cancel_transfer(transfer_id: String, state: State<'_, AppState>) {
+    state.sftp.cancel_transfer(&transfer_id);
+}
+
+#[tauri::command]
+pub async fn sftp_prepare_edit(
+    sftp_id: String,
+    remote_path: String,
+    editor_command: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<RemoteEditHandle, FlipErrorPayload> {
+    let eff_editor = editor_command.or_else(|| {
+        state
+            .store
+            .get_settings()
+            .ok()
+            .map(|s| s.sftp.editor_command)
+            .filter(|s| !s.trim().is_empty())
+    });
+    state
+        .sftp
+        .prepare_remote_edit(
+            &state.paths.data_dir,
+            &sftp_id,
+            &remote_path,
+            eff_editor.as_deref(),
+        )
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn sftp_save_edit(
+    edit_id: String,
+    force_overwrite: bool,
+    state: State<'_, AppState>,
+) -> Result<SaveRemoteEditResult, FlipErrorPayload> {
+    state
+        .sftp
+        .save_remote_edit(&edit_id, force_overwrite)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn sftp_discard_edit(edit_id: String, state: State<'_, AppState>) {
+    state.sftp.discard_remote_edit(&edit_id);
+}
+
+// =========================================================================
+// M3 Port Forwarding (Local / Remote / Dynamic SOCKS5)
+// =========================================================================
+
+#[tauri::command]
+pub fn list_pf_rules(
+    state: State<'_, AppState>,
+) -> Result<Vec<PortForwardRuleRecord>, FlipErrorPayload> {
+    state.store.list_port_forward_rules().map_err(map_err)
+}
+
+#[tauri::command]
+pub fn save_pf_rule(
+    mut rule: PortForwardRuleRecord,
+    state: State<'_, AppState>,
+) -> Result<PortForwardRuleRecord, FlipErrorPayload> {
+    if rule.id.trim().is_empty() {
+        rule.id = new_uuid_v7();
+    }
+    if rule.bind_address.trim().is_empty() {
+        rule.bind_address = "127.0.0.1".into();
+    }
+    state
+        .store
+        .save_port_forward_rule(&rule)
+        .map_err(map_err)?;
+    Ok(rule)
+}
+
+#[tauri::command]
+pub async fn delete_pf_rule(
+    id: String,
+    state: State<'_, AppState>,
+) -> Result<(), FlipErrorPayload> {
+    let _ = state.pf.stop_rule(&id, None).await;
+    state.store.delete_port_forward_rule(&id).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn list_pf_states(state: State<'_, AppState>) -> Vec<PortForwardState> {
+    state.pf.list_states()
+}
+
+#[tauri::command]
+pub async fn start_pf_rule(
+    rule_id: String,
+    socks5_username: Option<String>,
+    socks5_password: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<PortForwardState, FlipErrorPayload> {
+    let rule = state
+        .store
+        .list_port_forward_rules()
+        .map_err(map_err)?
+        .into_iter()
+        .find(|r| r.id == rule_id)
+        .ok_or_else(|| FlipError::NotFound(format!("port forward rule not found: {rule_id}")))
+        .map_err(map_err)?;
+    let socks5_auth = match (
+        socks5_username.filter(|s| !s.is_empty()),
+        socks5_password.filter(|s| !s.is_empty()),
+    ) {
+        (Some(u), Some(p)) => Some((u, p)),
+        _ => None,
+    };
+    let prompt_req = state
+        .sessions
+        .make_prompt_requester(format!("pf-{rule_id}"));
+    state
+        .pf
+        .start_rule(Arc::clone(&state.store), rule, None, socks5_auth, prompt_req)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn stop_pf_rule(
+    rule_id: String,
+    state: State<'_, AppState>,
+) -> Result<Option<PortForwardState>, FlipErrorPayload> {
+    state.pf.stop_rule(&rule_id, None).await.map_err(map_err)
 }
 
 // =========================================================================

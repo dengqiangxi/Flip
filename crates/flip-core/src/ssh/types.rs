@@ -158,6 +158,12 @@ pub struct SshConnectRequest {
     pub system_known_hosts_override: Option<String>,
     #[serde(default)]
     pub agent_sock_override: Option<String>,
+    #[serde(default = "default_shell_int")]
+    pub enable_shell_integration: bool,
+}
+
+fn default_shell_int() -> bool {
+    true
 }
 
 fn default_cols() -> u16 {
@@ -191,6 +197,7 @@ impl Default for SshConnectRequest {
             rows: default_rows(),
             system_known_hosts_override: None,
             agent_sock_override: None,
+            enable_shell_integration: true,
         }
     }
 }

@@ -12,6 +12,15 @@ export interface TerminalSettings {
   macOptionIsMeta: boolean;
   osc52Clipboard: boolean;
   pasteConfirmBytes: number;
+  shellIntegrationEnabled: boolean;
+  skipRuntimeShells: boolean;
+}
+
+export interface SftpSettings {
+  defaultLocalDir: string | null;
+  followCwd: boolean;
+  maxConcurrentTransfers: number;
+  editorCommand: string;
 }
 
 export interface AppearanceSettings {
@@ -32,6 +41,7 @@ export interface AppSettings {
   terminal: TerminalSettings;
   appearance: AppearanceSettings;
   ssh: SshGlobalSettings;
+  sftp: SftpSettings;
 }
 
 export interface ThemeColors {
@@ -122,11 +132,13 @@ export interface SessionInfo {
   cols: number;
   rows: number;
   pid: number | null;
+  shellIntegrationStatus: ShellIntegrationStatus;
   createdAt: string;
 }
 
 export interface SessionEvent {
   sessionId: string;
+  hostId?: string | null;
   eventSeq: number;
   state: SessionState;
   connectionStage: ConnectionStage | null;
@@ -501,8 +513,151 @@ export interface SshConnectRequest {
   keepaliveIntervalSecs?: number | null;
   keepaliveCountMax?: number | null;
   autoReconnect?: boolean | null;
+  enableShellIntegration?: boolean;
   cols?: number;
   rows?: number;
+}
+
+// =========================================================================
+// M3 Shell Integration, SFTP & Port Forwarding
+// =========================================================================
+
+export type ShellIntegrationStatus =
+  | 'disabled'
+  | 'injecting'
+  | 'active'
+  | 'unsupported'
+  | 'limited'
+  | 'failed';
+
+export interface CommandBlock {
+  id: string;
+  blockSeq: number;
+  sessionId: string;
+  hostId: string | null;
+  command: string;
+  commandSource: 'osc1337' | 'input_fallback';
+  cwd: string;
+  exitCode: number | null;
+  startedAt: string;
+  endedAt: string | null;
+  durationMs: number;
+  shell: string | null;
+  secretFiltered: boolean;
+}
+
+export type ShellEvent =
+  | {
+      kind: 'integrationStatus';
+      status: ShellIntegrationStatus;
+      shell: string | null;
+      hint: string | null;
+    }
+  | { kind: 'cwdChanged'; cwd: string }
+  | { kind: 'commandStarted'; block: CommandBlock }
+  | { kind: 'commandFinished'; block: CommandBlock };
+
+export interface SessionShellEvent {
+  sessionId: string;
+  eventSeq: number;
+  event: ShellEvent;
+}
+
+export interface CommandHistoryRecord {
+  id: string;
+  command: string;
+  hostId: string | null;
+  cwd: string | null;
+  exitCode: number | null;
+  durationMs: number | null;
+  startedAt: string;
+  source: string;
+  sessionId: string | null;
+  shell: string | null;
+}
+
+export interface SftpSessionInfo {
+  sftpId: string;
+  hostId: string | null;
+  label: string;
+  cwd: string;
+  usedIndependentFallback: boolean;
+  fallbackReason: string | null;
+}
+
+export interface SftpEntry {
+  name: string;
+  path: string;
+  isDir: boolean;
+  isSymlink: boolean;
+  size: number;
+  permissions: number;
+  modifiedTs: number | null;
+  linkTarget: string | null;
+}
+
+export interface SftpDirListing {
+  path: string;
+  entries: SftpEntry[];
+}
+
+export interface SftpTransferProgress {
+  transferId: string;
+  sftpId: string;
+  direction: 'upload' | 'download';
+  localPath: string;
+  remotePath: string;
+  bytesTransferred: number;
+  totalBytes: number;
+  status: 'running' | 'completed' | 'failed' | 'cancelled';
+  error: string | null;
+}
+
+export interface RemoteEditHandle {
+  editId: string;
+  sftpId: string;
+  remotePath: string;
+  localTempPath: string;
+  originalMtime: number | null;
+  originalSize: number;
+}
+
+export type SaveRemoteEditResult =
+  | { outcome: 'saved' }
+  | {
+      outcome: 'conflict';
+      remoteMtime: number | null;
+      remoteSize: number;
+      originalMtime: number | null;
+      originalSize: number;
+    };
+
+export interface PortForwardRuleRecord {
+  id: string;
+  hostId: string;
+  ruleType: 'local' | 'remote' | 'dynamic' | string;
+  bindAddress: string;
+  localPort: number;
+  targetHost: string | null;
+  targetPort: number | null;
+  enabled: boolean;
+  autoStart: boolean;
+}
+
+export interface PortForwardState {
+  ruleId: string;
+  hostId: string;
+  ruleType: string;
+  bindAddress: string;
+  boundPort: number | null;
+  targetHost: string | null;
+  targetPort: number | null;
+  status: 'stopped' | 'starting' | 'running' | 'error';
+  nonLoopbackWarning: boolean;
+  activeConnections: number;
+  bytesTx: number;
+  bytesRx: number;
+  error: string | null;
 }
 
 // =========================================================================
