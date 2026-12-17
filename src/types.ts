@@ -111,6 +111,16 @@ export interface IcloudSyncSettings {
   lastBundleSha256: string | null;
 }
 
+export interface UpdateSettings {
+  enabled: boolean;
+  autoCheckOnLaunch: boolean;
+  endpointUrl: string;
+  publicKey: string;
+  skippedVersion: string | null;
+  lastCheckedAt: string | null;
+  lastKnownVersion: string | null;
+}
+
 export interface AppSettings {
   terminal: TerminalSettings;
   appearance: AppearanceSettings;
@@ -121,6 +131,7 @@ export interface AppSettings {
   mcp: McpSettings;
   highlight?: HighlightSettings;
   icloudSync?: IcloudSyncSettings;
+  updates?: UpdateSettings;
 }
 
 export interface ThemeColors {
@@ -1421,4 +1432,69 @@ export interface IcloudSyncReport {
   conflictBackupPath: string | null;
   importResult: ImportExecutionResult | null;
   syncedAt: string;
+}
+
+export type CliInstallScope = 'system' | 'user';
+
+export interface CodeSignStatus {
+  signed: boolean;
+  kind: 'fixed' | 'ad_hoc' | 'unsigned' | 'unknown' | string;
+  identifier: string | null;
+  authority: string | null;
+  teamIdentifier: string | null;
+  designatedRequirement: string | null;
+  keychainAclStable: boolean;
+}
+
+export interface CliTargetStatus {
+  scope: CliInstallScope;
+  path: string;
+  exists: boolean;
+  isSymlink: boolean;
+  pointsTo: string | null;
+  targetExists: boolean;
+  matchesRecommendedExe: boolean;
+  dirInPath: boolean;
+  needsAdmin: boolean;
+}
+
+export interface CliInstallStatus {
+  currentExePath: string;
+  runningFromAppBundle: boolean;
+  appBundleInstalled: boolean;
+  appBundleExePath: string | null;
+  recommendedExePath: string;
+  systemTarget: CliTargetStatus;
+  userTarget: CliTargetStatus;
+  resolvedInPath: string | null;
+  codeSign: CodeSignStatus;
+}
+
+export interface UpdatePlatformAsset {
+  url: string;
+  sha256: string;
+  size: number;
+  signature?: string | null;
+}
+
+export type UpdateAvailability = 'up_to_date' | 'update_available' | 'skipped' | 'dev_ahead';
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  platform: string;
+  status: UpdateAvailability;
+  pubDate: string;
+  notes: string;
+  asset: UpdatePlatformAsset | null;
+  signatureVerified: boolean;
+  endpointUrl: string;
+  checkedAt: string;
+}
+
+export interface UpdateDownloadResult {
+  savedPath: string;
+  sha256: string;
+  bytes: number;
+  signatureVerified: boolean;
 }

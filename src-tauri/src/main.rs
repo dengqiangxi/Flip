@@ -102,6 +102,7 @@ fn main() {
         Arc::clone(&pf),
     );
 
+    let store_boot = Arc::clone(&store);
     let state = AppState {
         boot_time,
         baseline_webkit_pids,
@@ -117,6 +118,34 @@ fn main() {
     let app = tauri::Builder::default()
         .manage(state)
         .setup(move |app| {
+            // Pre-paint native NSWindow + WKWebView background to the user's saved theme BEFORE show()
+            // so cold start has zero white flash or dark/light flicker.
+            if let Some(win) = app.get_webview_window("main") {
+                let saved_bg = store_boot
+                    .get_settings()
+                    .ok()
+                    .and_then(|cfg| {
+                        let themes = store_boot.list_themes().ok()?;
+                        themes
+                            .into_iter()
+                            .find(|t| t.id == cfg.appearance.theme_id)
+                            .map(|t| t.colors.ui_bg)
+                    })
+                    .unwrap_or_else(|| "#0c0d10".to_string());
+                commands::apply_native_window_chrome(&win, &saved_bg, None);
+
+                // Hard fail-safe: guarantee the window still reveals within 1500ms even if WebView fails
+                let win_fallback = win.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                    if !win_fallback.is_visible().unwrap_or(true) {
+                        tracing::warn!("main window reveal fell back to 1500ms timer");
+                        let _ = win_fallback.show();
+                        let _ = win_fallback.set_focus();
+                    }
+                });
+            }
+
             // Set macOS Dock & Cmd+Tab icon at runtime so even raw-binary launches show the Flip logo
             #[cfg(target_os = "macos")]
             {
@@ -385,6 +414,14 @@ fn main() {
             commands::export_ssh_private_key_cmd,
             commands::batch_move_hosts_to_group_cmd,
             commands::batch_delete_hosts_cmd,
+            commands::show_main_window,
+            commands::sync_window_theme,
+            commands::get_cli_install_status_cmd,
+            commands::install_cli_entry_cmd,
+            commands::uninstall_cli_entry_cmd,
+            commands::check_for_updates_cmd,
+            commands::download_verified_update_cmd,
+            commands::reveal_in_finder_cmd,
             commands::open_external_url,
             commands::clipboard_read_text,
             commands::clipboard_write_text,

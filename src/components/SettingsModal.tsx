@@ -2,11 +2,13 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   Cloud,
   Cpu,
+  Download,
   Film,
   FolderOpen,
   HardDrive,
   Highlighter,
   Keyboard,
+  PackageCheck,
   Palette,
   RefreshCw,
   Search,
@@ -19,6 +21,8 @@ import {
 import type {
   AppSettings,
   BundleValidationReport,
+  CliInstallScope,
+  CliInstallStatus,
   ExportSensitiveSummary,
   FlipErrorPayload,
   HighlightRule,
@@ -33,6 +37,9 @@ import type {
   ThemeDefinition,
   UiDensity,
   UiStyle,
+  UpdateCheckResult,
+  UpdateDownloadResult,
+  UpdateSettings,
   VaultStatus,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
@@ -42,11 +49,14 @@ import { Segmented, Switch } from './ui/Controls';
 import {
   applyPuttyImport,
   applyTermiusCsvImport,
+  checkForUpdates,
   clipboardWriteText,
   deleteCustomTheme,
+  downloadVerifiedUpdate,
   exportBundle,
   exportHostsList,
   exportThemeJson,
+  getCliInstallStatus,
   icloudSyncClearPassphrase,
   icloudSyncNow,
   icloudSyncPull,
@@ -55,12 +65,15 @@ import {
   icloudSyncStatus,
   importBundle,
   importThemeJson,
+  installCliEntry,
   pickLocalPath,
   previewExportBundle,
   previewImportBundle,
   previewPuttyImport,
   previewTermiusCsvImport,
+  revealInFinder,
   rotateVaultKek,
+  uninstallCliEntry,
   unlockVaultPassphrase,
   validateBundle,
 } from '../lib/ipc';
@@ -85,11 +98,23 @@ export type SettingsTab =
   | 'sync'
   | 'data'
   | 'mcp'
-  | 'security';
+  | 'security'
+  | 'app';
+
+const DEFAULT_UPDATE_SETTINGS: UpdateSettings = {
+  enabled: true,
+  autoCheckOnLaunch: false,
+  endpointUrl: '',
+  publicKey: '',
+  skippedVersion: null,
+  lastCheckedAt: null,
+  lastKnownVersion: null,
+};
 
 interface SettingsModalProps {
   open: boolean;
   initialTab: SettingsTab;
+  appVersion?: string;
   settings: AppSettings;
   themes: ThemeDefinition[];
   hosts?: HostRecord[];
@@ -108,6 +133,7 @@ interface SettingsModalProps {
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
   initialTab,
+  appVersion = '0.1.0',
   settings,
   themes,
   hosts = [],
@@ -187,6 +213,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [termiusSkipExisting, setTermiusSkipExisting] = useState(true);
   const [osc52ConfirmOpen, setOsc52ConfirmOpen] = useState(false);
 
+  // App & Updates tab state (Code Signing, CLI install, Signed latest.json updates)
+  const [cliStatus, setCliStatus] = useState<CliInstallStatus | null>(null);
+  const [cliMsg, setCliMsg] = useState<string | null>(null);
+  const [cliErr, setCliErr] = useState<string | null>(null);
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateDownloading, setUpdateDownloading] = useState(false);
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
+  const [updateDownload, setUpdateDownload] = useState<UpdateDownloadResult | null>(null);
+  const [updateErr, setUpdateErr] = useState<string | null>(null);
+
   useEffect(() => {
     if (open) {
       setTab(initialTab);
@@ -212,6 +248,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setSyncErr(null);
       setSyncReport(null);
       setSyncPassInput('');
+      setCliMsg(null);
+      setCliErr(null);
+      setUpdateErr(null);
+      setUpdateDownload(null);
     }
   }, [open, initialTab]);
 
@@ -233,6 +273,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           lastSyncStatus: null,
           lastBundleSha256: null,
         },
+        updates: { ...DEFAULT_UPDATE_SETTINGS, ...(settings.updates ?? {}) },
       });
     }
   }, [open, settings]);
@@ -245,9 +286,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
+  const refreshCliStatus = async () => {
+    try {
+      setCliStatus(await getCliInstallStatus());
+    } catch (err) {
+      setCliErr((err as FlipErrorPayload)?.detail || String(err));
+    }
+  };
+
   useEffect(() => {
     if (open && tab === 'sync') {
       void refreshSyncStatus();
+    }
+    if (open && tab === 'app') {
+      void refreshCliStatus();
     }
   }, [open, tab]);
 
@@ -405,6 +457,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       labelKey: 'settings.tab.security',
       icon: <Shield size={14} strokeWidth={1.7} />,
       keywords: 'vault keychain kek passphrase security data dir',
+    },
+    {
+      id: 'app',
+      labelKey: 'settings.tab.app',
+      icon: <PackageCheck size={14} strokeWidth={1.7} />,
+      keywords: 'app version codesign keychain acl cli /usr/local/bin/flip update latest.json ed25519 dmg',
     },
   ];
 
@@ -2731,6 +2789,369 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               )}
             </div>
           )}
+
+          {tab === 'app' && (() => {
+            const upd: UpdateSettings = { ...DEFAULT_UPDATE_SETTINGS, ...(draft.updates ?? {}) };
+            const handleCliAction = async (action: 'install' | 'uninstall', scope: CliInstallScope) => {
+              setCliErr(null);
+              setCliMsg(null);
+              setBusy(true);
+              try {
+                const next =
+                  action === 'install'
+                    ? await installCliEntry(scope)
+                    : await uninstallCliEntry(scope);
+                setCliStatus(next);
+                const targetPath = scope === 'system' ? next.systemTarget.path : next.userTarget.path;
+                setCliMsg(
+                  action === 'install'
+                    ? `CLI 已安装：${targetPath} → ${next.recommendedExePath}`
+                    : `已移除 CLI 软链接：${targetPath}`,
+                );
+              } catch (err) {
+                setCliErr((err as FlipErrorPayload)?.detail || String(err));
+              } finally {
+                setBusy(false);
+              }
+            };
+
+            const handleCheckUpdates = async () => {
+              setUpdateErr(null);
+              setUpdateDownload(null);
+              setUpdateChecking(true);
+              try {
+                if (JSON.stringify(upd) !== JSON.stringify(settings.updates ?? DEFAULT_UPDATE_SETTINGS)) {
+                  await commit({ ...draft, updates: upd });
+                }
+                const res = await checkForUpdates({
+                  endpointOverride: upd.endpointUrl || null,
+                  publicKeyOverride: upd.publicKey || null,
+                });
+                setUpdateResult(res);
+              } catch (err) {
+                setUpdateErr((err as FlipErrorPayload)?.detail || String(err));
+              } finally {
+                setUpdateChecking(false);
+              }
+            };
+
+            const handleDownloadUpdate = async () => {
+              setUpdateErr(null);
+              setUpdateDownloading(true);
+              try {
+                const dl = await downloadVerifiedUpdate({
+                  endpointOverride: upd.endpointUrl || null,
+                  publicKeyOverride: upd.publicKey || null,
+                });
+                setUpdateDownload(dl);
+              } catch (err) {
+                setUpdateErr((err as FlipErrorPayload)?.detail || String(err));
+              } finally {
+                setUpdateDownloading(false);
+              }
+            };
+
+            return (
+              <div className="settings-section">
+                <div className="settings-subcard">
+                  <div className="settings-subcard-head">
+                    <h4>{t('app.signingTitle')}</h4>
+                    <div className="row-actions">
+                      <span className="pill">v{appVersion}</span>
+                      <button
+                        type="button"
+                        className="btn-ghost btn-xs"
+                        onClick={() => void refreshCliStatus()}
+                      >
+                        <RefreshCw size={12} />
+                      </button>
+                    </div>
+                  </div>
+                  {cliStatus && (
+                    <div className="info-card mono-xs" style={{ marginTop: 8 }}>
+                      <div className="info-row">
+                        <span className="muted-text">Binary</span>
+                        <span className="truncate-path">{cliStatus.currentExePath}</span>
+                      </div>
+                      <div className="info-row">
+                        <span className="muted-text">Bundle</span>
+                        <span>
+                          {cliStatus.runningFromAppBundle
+                            ? 'Running from .app bundle'
+                            : cliStatus.appBundleInstalled
+                              ? `Dev binary (/Applications/flip.app installed)`
+                              : 'Standalone dev binary (not packaged in /Applications/flip.app)'}
+                        </span>
+                      </div>
+                      <div className="info-row">
+                        <span className="muted-text">Code Sign</span>
+                        <span
+                          className={
+                            cliStatus.codeSign.keychainAclStable ? 'text-ok' : 'text-warn'
+                          }
+                        >
+                          {cliStatus.codeSign.kind === 'fixed'
+                            ? `Fixed Cert: ${cliStatus.codeSign.authority ?? 'Verified'} (${cliStatus.codeSign.identifier ?? 'com.flip.terminal'})`
+                            : cliStatus.codeSign.kind === 'ad_hoc'
+                              ? 'Ad-hoc (rebuilds change CDHash & may re-prompt macOS Keychain ACL)'
+                              : cliStatus.codeSign.kind}
+                        </span>
+                      </div>
+                      {cliStatus.codeSign.designatedRequirement && (
+                        <div className="info-row">
+                          <span className="muted-text">ACL Anchor</span>
+                          <span className="truncate-path">{cliStatus.codeSign.designatedRequirement}</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  {cliStatus && !cliStatus.codeSign.keychainAclStable && (
+                    <div className="hint-text" style={{ marginTop: 6 }}>
+                      建议使用固定签名打包脚本：<code>npm run signing:setup &amp;&amp; npm run package:install</code>，此后重编不再反复触发 Keychain 授权弹窗。
+                    </div>
+                  )}
+                </div>
+
+                <div className="settings-subcard">
+                  <div className="settings-subcard-head">
+                    <h4>{t('app.cliTitle')}</h4>
+                    {cliStatus?.resolvedInPath ? (
+                      <span className="pill pill-ok">PATH: {cliStatus.resolvedInPath}</span>
+                    ) : (
+                      <span className="pill">Not in PATH</span>
+                    )}
+                  </div>
+                  <p className="hint-text" style={{ marginTop: 4 }}>{t('app.cliDesc')}</p>
+                  {cliErr && <div className="error-banner">{cliErr}</div>}
+                  {cliMsg && <div className="info-banner">{cliMsg}</div>}
+
+                  {cliStatus && (
+                    <div className="info-card mono-xs" style={{ marginTop: 8 }}>
+                      <div className="info-row">
+                        <span className="muted-text">/usr/local/bin/flip</span>
+                        <span>
+                          {cliStatus.systemTarget.exists
+                            ? `${cliStatus.systemTarget.targetExists ? 'OK' : 'Broken'} → ${cliStatus.systemTarget.pointsTo ?? 'regular file'}`
+                            : 'Not installed'}
+                        </span>
+                      </div>
+                      <div className="info-row">
+                        <span className="muted-text">~/.local/bin/flip</span>
+                        <span>
+                          {cliStatus.userTarget.exists
+                            ? `${cliStatus.userTarget.targetExists ? 'OK' : 'Broken'} → ${cliStatus.userTarget.pointsTo ?? 'regular file'}`
+                            : 'Not installed'}
+                          {cliStatus.userTarget.dirInPath ? ' (in PATH)' : ' (dir not in PATH)'}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="page-header-actions" style={{ marginTop: 10 }}>
+                    <button
+                      type="button"
+                      className="btn-primary btn-xs"
+                      disabled={busy}
+                      onClick={() => void handleCliAction('install', 'system')}
+                    >
+                      {t('app.cliInstallSystem')}
+                    </button>
+                    {cliStatus?.systemTarget.exists && cliStatus.systemTarget.isSymlink && (
+                      <button
+                        type="button"
+                        className="btn-ghost btn-xs text-danger"
+                        disabled={busy}
+                        onClick={() => void handleCliAction('uninstall', 'system')}
+                      >
+                        {t('app.cliUninstall')} (System)
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn-secondary btn-xs"
+                      disabled={busy}
+                      onClick={() => void handleCliAction('install', 'user')}
+                    >
+                      {t('app.cliInstallUser')}
+                    </button>
+                    {cliStatus?.userTarget.exists && cliStatus.userTarget.isSymlink && (
+                      <button
+                        type="button"
+                        className="btn-ghost btn-xs text-danger"
+                        disabled={busy}
+                        onClick={() => void handleCliAction('uninstall', 'user')}
+                      >
+                        {t('app.cliUninstall')} (User)
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="settings-subcard">
+                  <div className="settings-subcard-head">
+                    <h4>{t('app.updateTitle')}</h4>
+                    {upd.lastKnownVersion && (
+                      <span className="pill">Last: v{upd.lastKnownVersion}</span>
+                    )}
+                  </div>
+                  <p className="hint-text" style={{ marginTop: 4 }}>{t('app.updateDesc')}</p>
+
+                  <label className="check-row" style={{ marginTop: 8 }}>
+                    <Switch
+                      checked={upd.enabled}
+                      onChange={(checked) =>
+                        void commit({
+                          ...draft,
+                          updates: { ...upd, enabled: checked },
+                        })
+                      }
+                    />
+                    <span>{t('app.updateEnabled')}</span>
+                  </label>
+
+                  <label className="check-row">
+                    <Switch
+                      checked={upd.autoCheckOnLaunch}
+                      disabled={!upd.enabled}
+                      onChange={(checked) =>
+                        void commit({
+                          ...draft,
+                          updates: { ...upd, autoCheckOnLaunch: checked },
+                        })
+                      }
+                    />
+                    <span>{t('app.updateAutoCheck')}</span>
+                  </label>
+
+                  <div className="form-field" style={{ marginTop: 8 }}>
+                    <label>{t('app.updateEndpoint')}</label>
+                    <input
+                      value={upd.endpointUrl}
+                      placeholder="https://github.com/<owner>/flip/releases/latest/download/latest.json"
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          updates: { ...upd, endpointUrl: e.target.value },
+                        })
+                      }
+                      onBlur={() => void commit({ ...draft, updates: upd })}
+                    />
+                  </div>
+
+                  <div className="form-field">
+                    <label>{t('app.updatePublicKey')}</label>
+                    <input
+                      value={upd.publicKey}
+                      placeholder="Base64 Ed25519 public key or Minisign RW... key"
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          updates: { ...upd, publicKey: e.target.value },
+                        })
+                      }
+                      onBlur={() => void commit({ ...draft, updates: upd })}
+                    />
+                  </div>
+
+                  <div className="page-header-actions" style={{ marginTop: 8 }}>
+                    <button
+                      type="button"
+                      className="btn-primary btn-xs"
+                      disabled={!upd.enabled || updateChecking || !upd.endpointUrl.trim()}
+                      onClick={() => void handleCheckUpdates()}
+                    >
+                      <RefreshCw size={12} /> {updateChecking ? 'Checking...' : t('app.updateCheckNow')}
+                    </button>
+                    {upd.skippedVersion && (
+                      <button
+                        type="button"
+                        className="btn-ghost btn-xs"
+                        onClick={() =>
+                          void commit({
+                            ...draft,
+                            updates: { ...upd, skippedVersion: null },
+                          })
+                        }
+                      >
+                        Clear skipped (v{upd.skippedVersion})
+                      </button>
+                    )}
+                  </div>
+
+                  {updateErr && <div className="error-banner" style={{ marginTop: 8 }}>{updateErr}</div>}
+
+                  {updateResult && (
+                    <div className="info-card" style={{ marginTop: 8 }}>
+                      <div className="info-row">
+                        <strong>
+                          {updateResult.status === 'update_available'
+                            ? `发现新版本 v${updateResult.latestVersion}`
+                            : updateResult.status === 'skipped'
+                              ? `已跳过版本 v${updateResult.latestVersion}`
+                              : updateResult.status === 'dev_ahead'
+                                ? `当前开发版 v${updateResult.currentVersion} 领先于发布版 v${updateResult.latestVersion}`
+                                : `已是最新版本 v${updateResult.currentVersion}`}
+                        </strong>
+                        <span className="pill pill-ok">Ed25519 Verified</span>
+                      </div>
+                      {updateResult.notes && (
+                        <pre className="mono-xs muted-text" style={{ whiteSpace: 'pre-wrap', margin: '6px 0' }}>
+                          {updateResult.notes}
+                        </pre>
+                      )}
+                      {updateResult.asset && (
+                        <div className="mono-xs muted-text">
+                          <div>Platform: {updateResult.platform} · {(updateResult.asset.size / (1024 * 1024)).toFixed(2)} MiB</div>
+                          <div className="truncate-path">SHA-256: {updateResult.asset.sha256}</div>
+                        </div>
+                      )}
+                      {(updateResult.status === 'update_available' || updateResult.status === 'skipped') &&
+                        updateResult.asset && (
+                          <div className="page-header-actions" style={{ marginTop: 8 }}>
+                            <button
+                              type="button"
+                              className="btn-primary btn-xs"
+                              disabled={updateDownloading}
+                              onClick={() => void handleDownloadUpdate()}
+                            >
+                              <Download size={12} />{' '}
+                              {updateDownloading ? 'Downloading & Verifying...' : t('app.updateDownload')}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-ghost btn-xs"
+                              onClick={() => {
+                                void commit({
+                                  ...draft,
+                                  updates: { ...upd, skippedVersion: updateResult.latestVersion },
+                                });
+                                setUpdateResult({ ...updateResult, status: 'skipped' });
+                              }}
+                            >
+                              {t('app.updateSkip')}
+                            </button>
+                          </div>
+                        )}
+                    </div>
+                  )}
+
+                  {updateDownload && (
+                    <div className="info-banner" style={{ marginTop: 8 }}>
+                      <div>已下载并通过 SHA-256 + Ed25519 校验：{updateDownload.savedPath}</div>
+                      <button
+                        type="button"
+                        className="btn-secondary btn-xs"
+                        style={{ marginTop: 6 }}
+                        onClick={() => void revealInFinder(updateDownload.savedPath)}
+                      >
+                        {t('app.updateReveal')}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
           </div>
         </div>
 

@@ -11,6 +11,10 @@ use flip_core::bundle::{
     import_bundle, preview_export_summary, preview_import_bundle, validate_bundle,
     write_atomic_0600,
 };
+use flip_core::cli_install::{
+    CliInstallScope, CliInstallStatus, get_cli_install_status, install_cli_entry,
+    uninstall_cli_entry,
+};
 use flip_core::crypto::VaultStatus;
 use flip_core::discovery::{
     ContainerDiscoveryResult, ContainerExecRequest, SshAgentOption, discover_containers,
@@ -70,6 +74,9 @@ use flip_core::store::{McpServerRecord, Store, WorkspaceRecord, new_uuid_v7};
 use flip_core::sync::{
     IcloudSyncReport, IcloudSyncStatus, clear_icloud_sync_passphrase, icloud_sync_now,
     icloud_sync_pull, icloud_sync_push, inspect_icloud_sync, set_icloud_sync_passphrase,
+};
+use flip_core::updater::{
+    UpdateCheckResult, UpdateDownloadResult, check_for_updates, download_verified_update,
 };
 use serde::Serialize;
 use tauri::ipc::{Channel, InvokeResponseBody};
@@ -2168,4 +2175,189 @@ pub fn batch_delete_hosts_cmd(
     state: State<'_, AppState>,
 ) -> Result<usize, FlipErrorPayload> {
     state.store.batch_delete_hosts(&host_ids).map_err(map_err)
+}
+
+pub fn parse_hex_rgb(raw: &str) -> Option<(u8, u8, u8)> {
+    let cleaned = raw.trim().trim_start_matches('#');
+    if cleaned.len() == 6 {
+        let r = u8::from_str_radix(&cleaned[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&cleaned[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&cleaned[4..6], 16).ok()?;
+        Some((r, g, b))
+    } else if cleaned.len() == 3 {
+        let r = u8::from_str_radix(&cleaned[0..1], 16).ok()? * 17;
+        let g = u8::from_str_radix(&cleaned[1..2], 16).ok()? * 17;
+        let b = u8::from_str_radix(&cleaned[2..3], 16).ok()? * 17;
+        Some((r, g, b))
+    } else {
+        None
+    }
+}
+
+pub fn is_rgb_light(r: u8, g: u8, b: u8) -> bool {
+    let to_linear = |v: u8| {
+        let c = (v as f64) / 255.0;
+        if c <= 0.03928 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let lum = 0.2126 * to_linear(r) + 0.7152 * to_linear(g) + 0.0722 * to_linear(b);
+    lum > 0.36
+}
+
+pub fn apply_native_window_chrome(
+    win: &tauri::WebviewWindow,
+    ui_bg: &str,
+    is_light_override: Option<bool>,
+) {
+    if let Some((r, g, b)) = parse_hex_rgb(ui_bg) {
+        let _ = win.set_background_color(Some(tauri::window::Color(r, g, b, 255)));
+        let light = is_light_override.unwrap_or_else(|| is_rgb_light(r, g, b));
+        let _ = win.set_theme(Some(if light {
+            tauri::Theme::Light
+        } else {
+            tauri::Theme::Dark
+        }));
+    }
+}
+
+#[tauri::command]
+pub fn show_main_window(window: tauri::WebviewWindow, state: State<'_, AppState>) {
+    if !window.is_visible().unwrap_or(false) {
+        let uptime_ms = state.boot_time.elapsed().as_secs_f64() * 1000.0;
+        tracing::info!(uptime_ms = format_args!("{uptime_ms:.1}"), "ipc: show_main_window");
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+#[tauri::command]
+pub fn sync_window_theme(window: tauri::WebviewWindow, ui_bg: String, is_light: bool) {
+    apply_native_window_chrome(&window, &ui_bg, Some(is_light));
+}
+
+// =========================================================================
+// CLI Installation, Code Signing Diagnostics & Signed Update Check (V1)
+// =========================================================================
+
+#[tauri::command]
+pub async fn get_cli_install_status_cmd() -> Result<CliInstallStatus, FlipErrorPayload> {
+    tauri::async_runtime::spawn_blocking(get_cli_install_status)
+        .await
+        .map_err(|e| FlipError::Storage(format!("task join error: {e}")).to_payload())?
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn install_cli_entry_cmd(
+    scope: CliInstallScope,
+    exe_override: Option<String>,
+) -> Result<CliInstallStatus, FlipErrorPayload> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let ov = exe_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        install_cli_entry(scope, ov.as_deref())
+    })
+    .await
+    .map_err(|e| FlipError::Storage(format!("task join error: {e}")).to_payload())?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn uninstall_cli_entry_cmd(
+    scope: CliInstallScope,
+) -> Result<CliInstallStatus, FlipErrorPayload> {
+    tauri::async_runtime::spawn_blocking(move || uninstall_cli_entry(scope))
+        .await
+        .map_err(|e| FlipError::Storage(format!("task join error: {e}")).to_payload())?
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn check_for_updates_cmd(
+    endpoint_override: Option<String>,
+    public_key_override: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<UpdateCheckResult, FlipErrorPayload> {
+    let store = Arc::clone(&state.store);
+    let cfg = store.get_settings().map_err(map_err)?;
+    let endpoint = endpoint_override
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| cfg.updates.endpoint_url.clone());
+    let pubkey = public_key_override
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| cfg.updates.public_key.clone());
+    let skipped = cfg.updates.skipped_version.clone();
+
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        check_for_updates(
+            &endpoint,
+            &pubkey,
+            env!("CARGO_PKG_VERSION"),
+            skipped.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| FlipError::Storage(format!("task join error: {e}")).to_payload())?
+    .map_err(map_err)?;
+
+    if let Ok(mut latest_cfg) = store.get_settings() {
+        latest_cfg.updates.last_checked_at = Some(result.checked_at.clone());
+        latest_cfg.updates.last_known_version = Some(result.latest_version.clone());
+        let _ = store.save_settings(&latest_cfg);
+    }
+
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn download_verified_update_cmd(
+    endpoint_override: Option<String>,
+    public_key_override: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<UpdateDownloadResult, FlipErrorPayload> {
+    let cfg = state.store.get_settings().map_err(map_err)?;
+    let endpoint = endpoint_override
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| cfg.updates.endpoint_url.clone());
+    let pubkey = public_key_override
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| cfg.updates.public_key.clone());
+
+    tauri::async_runtime::spawn_blocking(move || {
+        download_verified_update(&endpoint, &pubkey, None)
+    })
+    .await
+    .map_err(|e| FlipError::Storage(format!("task join error: {e}")).to_payload())?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn reveal_in_finder_cmd(path: String) -> Result<(), FlipErrorPayload> {
+    let p = PathBuf::from(path.trim());
+    if !p.exists() {
+        return Err(FlipError::InvalidArgument("target path does not exist".into()).to_payload());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("/usr/bin/open")
+            .arg("-R")
+            .arg(&p)
+            .spawn()
+            .map_err(|e| FlipError::Storage(format!("failed to reveal in Finder: {e}")).to_payload())?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = p;
+    }
+    Ok(())
 }

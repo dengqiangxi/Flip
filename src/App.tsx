@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import type {
   AppSettings,
@@ -35,6 +35,7 @@ import type {
 } from './types';
 import { createTranslator } from './lib/i18n';
 import {
+  checkForUpdates,
   clipboardWriteText,
   closeSession,
   connectContainerSession,
@@ -80,6 +81,7 @@ import {
   sftpClose,
   sftpOpen,
   sftpUploadPath,
+  showMainWindow,
   startPfRule,
   startSessionRecording,
   stopSessionRecording,
@@ -115,19 +117,40 @@ import { Sidebar, inferEnvFromText, inferHostEnv } from './components/Sidebar';
 import { TabBar } from './components/TabBar';
 import { SplitView } from './components/SplitView';
 import { CommandPalette, type PaletteCommand } from './components/CommandPalette';
-import { SettingsModal, type SettingsTab } from './components/SettingsModal';
+import type { SettingsTab } from './components/SettingsModal';
 import { PasteConfirmModal } from './components/PasteConfirmModal';
 import { AuthPromptModal } from './components/AuthPromptModal';
 import { McpApprovalModal } from './components/McpApprovalModal';
-import { HostsView } from './components/HostsView';
-import { KeychainView } from './components/KeychainView';
-import { KnownHostsView } from './components/KnownHostsView';
-import { SnippetsView } from './components/SnippetsView';
-import { SftpView } from './components/SftpView';
-import { PortForwardView } from './components/PortForwardView';
-import { SessionLogsView } from './components/SessionLogsView';
-import { HistoryModal } from './components/HistoryModal';
 import type { TerminalPaneHandle } from './components/TerminalPane';
+
+// Code-split non-boot views & heavy modals so cold launch only parses the terminal shell
+const SettingsModal = lazy(() =>
+  import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal })),
+);
+const HostsView = lazy(() =>
+  import('./components/HostsView').then((m) => ({ default: m.HostsView })),
+);
+const KeychainView = lazy(() =>
+  import('./components/KeychainView').then((m) => ({ default: m.KeychainView })),
+);
+const KnownHostsView = lazy(() =>
+  import('./components/KnownHostsView').then((m) => ({ default: m.KnownHostsView })),
+);
+const SnippetsView = lazy(() =>
+  import('./components/SnippetsView').then((m) => ({ default: m.SnippetsView })),
+);
+const SftpView = lazy(() =>
+  import('./components/SftpView').then((m) => ({ default: m.SftpView })),
+);
+const PortForwardView = lazy(() =>
+  import('./components/PortForwardView').then((m) => ({ default: m.PortForwardView })),
+);
+const SessionLogsView = lazy(() =>
+  import('./components/SessionLogsView').then((m) => ({ default: m.SessionLogsView })),
+);
+const HistoryModal = lazy(() =>
+  import('./components/HistoryModal').then((m) => ({ default: m.HistoryModal })),
+);
 
 // Prefetch bootstrap state in parallel with React initial tree creation
 const initialBootstrapPromise = getBootstrapState();
@@ -197,6 +220,7 @@ export const App: React.FC = () => {
   const sessionEventSeqRef = useRef<Map<string, number>>(new Map());
   const firstOutputPromiseRef = useRef<{ resolve?: (sid: string) => void }>({});
   const visibleMsRef = useRef<number>(0);
+  const windowRevealedRef = useRef(false);
   const smokeStartedRef = useRef(false);
   const sessionsRef = useRef(sessions);
   sessionsRef.current = sessions;
@@ -207,6 +231,7 @@ export const App: React.FC = () => {
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
   const autoSyncTriggeredRef = useRef(false);
+  const autoUpdateCheckedRef = useRef(false);
 
   const activeTheme = useMemo<ThemeDefinition | null>(() => {
     if (!themes.length) return null;
@@ -485,158 +510,181 @@ export const App: React.FC = () => {
           applyThemeCssVars(initialTheme, boot.settings.appearance, boot.settings.terminal);
         }
 
-        requestAnimationFrame(() => {
-          void getUptimeMs().then((ms) => {
-            visibleMsRef.current = ms;
-          });
-        });
-
-        unlistenState = await onSessionStateChanged((ev) => {
-          const prevSeq = sessionEventSeqRef.current.get(ev.sessionId) ?? 0;
-          if (ev.eventSeq <= prevSeq) return;
-          sessionEventSeqRef.current.set(ev.sessionId, ev.eventSeq);
-          setSessions((prev) => {
-            const cur = prev[ev.sessionId];
-            if (!cur) return prev;
-            return {
-              ...prev,
-              [ev.sessionId]: {
-                ...cur,
-                state: ev.state,
-                connectionStage: ev.connectionStage ?? cur.connectionStage,
-                exitCode: ev.exitCode ?? cur.exitCode,
-                error: ev.error ?? cur.error,
-                errorPayload: ev.errorPayload ?? cur.errorPayload,
-                negotiatedKex: ev.negotiatedKex ?? cur.negotiatedKex,
-                reconnectAttempt: ev.reconnectAttempt,
-                recordingLogId:
-                  ev.state === 'exited' || ev.state === 'failed' || ev.state === 'closed'
-                    ? null
-                    : cur.recordingLogId,
-              },
-            };
-          });
-          if (ev.connectionStage === 'connected') {
-            void refreshEntities();
-            // P1-3: Auto-start any enabled Port Forward rules marked `autoStart` for this host
-            if (ev.hostId) {
-              const targetHostId = ev.hostId;
-              void Promise.all([listPfRules(), listPfStates()])
-                .then(async ([rules, states]) => {
-                  const runningIds = new Set(
-                    states.filter((s) => s.status === 'running').map((s) => s.ruleId),
-                  );
-                  for (const rule of rules) {
-                    if (
-                      rule.hostId === targetHostId &&
-                      rule.enabled &&
-                      rule.autoStart &&
-                      !runningIds.has(rule.id)
-                    ) {
-                      try {
-                        const st = await startPfRule(rule.id, null, null);
-                        setPfStates((prev) => ({ ...prev, [st.ruleId]: st }));
-                        pushToast(
-                          `Auto-started tunnel :${st.boundPort ?? rule.localPort} (${rule.ruleType})`,
-                          'ok',
-                        );
-                      } catch {
-                        // ignore individual auto-start failure
-                      }
-                    }
-                  }
-                })
-                .catch(() => {});
-            }
-          }
-        });
-
-        unlistenLog = await onConnectionLog((ev) => {
-          setConnectionLogs((prev) => {
-            const list = prev[ev.sessionId] ?? [];
-            const next = list.length >= 400 ? [...list.slice(-399), ev.entry] : [...list, ev.entry];
-            return { ...prev, [ev.sessionId]: next };
-          });
-        });
-
-        unlistenPrompt = await onAuthPromptRequested((req) => {
-          setPromptQueue((prev) => [...prev, req]);
-        });
-
-        unlistenShell = await onShellEvent((ev) => {
-          const { sessionId, event } = ev;
-          if (event.kind === 'cwdChanged') {
+        // Register all backend event listeners and query active sessions in parallel
+        // so cold start avoids 9 sequential IPC roundtrips before spawning the first terminal.
+        const [
+          uState,
+          uLog,
+          uPrompt,
+          uShell,
+          uSftp,
+          uPf,
+          uMcpApproval,
+          uMcpSession,
+          rawExistingSessions,
+        ] = await Promise.all([
+          onSessionStateChanged((ev) => {
+            const prevSeq = sessionEventSeqRef.current.get(ev.sessionId) ?? 0;
+            if (ev.eventSeq <= prevSeq) return;
+            sessionEventSeqRef.current.set(ev.sessionId, ev.eventSeq);
             setSessions((prev) => {
-              const cur = prev[sessionId];
-              if (!cur) return prev;
-              return { ...prev, [sessionId]: { ...cur, cwd: event.cwd } };
-            });
-          } else if (event.kind === 'integrationStatus') {
-            setSessions((prev) => {
-              const cur = prev[sessionId];
+              const cur = prev[ev.sessionId];
               if (!cur) return prev;
               return {
                 ...prev,
-                [sessionId]: { ...cur, shellIntegrationStatus: event.status },
+                [ev.sessionId]: {
+                  ...cur,
+                  state: ev.state,
+                  connectionStage: ev.connectionStage ?? cur.connectionStage,
+                  exitCode: ev.exitCode ?? cur.exitCode,
+                  error: ev.error ?? cur.error,
+                  errorPayload: ev.errorPayload ?? cur.errorPayload,
+                  negotiatedKex: ev.negotiatedKex ?? cur.negotiatedKex,
+                  reconnectAttempt: ev.reconnectAttempt,
+                  recordingLogId:
+                    ev.state === 'exited' || ev.state === 'failed' || ev.state === 'closed'
+                      ? null
+                      : cur.recordingLogId,
+                },
               };
             });
-          } else if (event.kind === 'commandStarted' || event.kind === 'commandFinished') {
-            const blk = event.block;
-            setCommandBlocks((prev) => {
-              const cur = prev[sessionId] ?? [];
-              const idx = cur.findIndex((b) => b.id === blk.id);
-              const next =
-                idx >= 0
-                  ? [...cur.slice(0, idx), blk, ...cur.slice(idx + 1)]
-                  : [...cur.slice(-199), blk];
-              return { ...prev, [sessionId]: next };
+            if (ev.connectionStage === 'connected') {
+              void refreshEntities();
+              // P1-3: Auto-start any enabled Port Forward rules marked `autoStart` for this host
+              if (ev.hostId) {
+                const targetHostId = ev.hostId;
+                void Promise.all([listPfRules(), listPfStates()])
+                  .then(async ([rules, states]) => {
+                    const runningIds = new Set(
+                      states.filter((s) => s.status === 'running').map((s) => s.ruleId),
+                    );
+                    for (const rule of rules) {
+                      if (
+                        rule.hostId === targetHostId &&
+                        rule.enabled &&
+                        rule.autoStart &&
+                        !runningIds.has(rule.id)
+                      ) {
+                        try {
+                          const st = await startPfRule(rule.id, null, null);
+                          setPfStates((prev) => ({ ...prev, [st.ruleId]: st }));
+                          pushToast(
+                            `Auto-started tunnel :${st.boundPort ?? rule.localPort} (${rule.ruleType})`,
+                            'ok',
+                          );
+                        } catch {
+                          // ignore individual auto-start failure
+                        }
+                      }
+                    }
+                  })
+                  .catch(() => {});
+              }
+            }
+          }),
+          onConnectionLog((ev) => {
+            setConnectionLogs((prev) => {
+              const list = prev[ev.sessionId] ?? [];
+              const next = list.length >= 400 ? [...list.slice(-399), ev.entry] : [...list, ev.entry];
+              return { ...prev, [ev.sessionId]: next };
             });
-          }
-        });
+          }),
+          onAuthPromptRequested((req) => {
+            setPromptQueue((prev) => [...prev, req]);
+          }),
+          onShellEvent((ev) => {
+            const { sessionId, event } = ev;
+            if (event.kind === 'cwdChanged') {
+              setSessions((prev) => {
+                const cur = prev[sessionId];
+                if (!cur) return prev;
+                return { ...prev, [sessionId]: { ...cur, cwd: event.cwd } };
+              });
+            } else if (event.kind === 'integrationStatus') {
+              setSessions((prev) => {
+                const cur = prev[sessionId];
+                if (!cur) return prev;
+                return {
+                  ...prev,
+                  [sessionId]: { ...cur, shellIntegrationStatus: event.status },
+                };
+              });
+            } else if (event.kind === 'commandStarted' || event.kind === 'commandFinished') {
+              const blk = event.block;
+              setCommandBlocks((prev) => {
+                const cur = prev[sessionId] ?? [];
+                const idx = cur.findIndex((b) => b.id === blk.id);
+                const next =
+                  idx >= 0
+                    ? [...cur.slice(0, idx), blk, ...cur.slice(idx + 1)]
+                    : [...cur.slice(-199), blk];
+                return { ...prev, [sessionId]: next };
+              });
+            }
+          }),
+          onSftpProgress((progress) => {
+            setSftpTransfers((prev) => ({ ...prev, [progress.transferId]: progress }));
+          }),
+          onPfState((st) => {
+            setPfStates((prev) => ({ ...prev, [st.ruleId]: st }));
+          }),
+          onMcpApprovalRequested((req) => {
+            setMcpApprovalQueue((prev) => [...prev, req]);
+          }),
+          onMcpSessionOpened((ev) => {
+            setSessions((prev) => ({ ...prev, [ev.info.sessionId]: ev.info }));
+            setTabs((prev) => {
+              const exists = prev.some((tb) =>
+                collectPanes(tb.root).some((p) => p.sessionId === ev.info.sessionId),
+              );
+              if (exists) return prev;
+              const pane: PaneNode = {
+                kind: 'pane',
+                id: nextUiId('pane'),
+                sessionId: ev.info.sessionId,
+                title: ev.info.title,
+              };
+              const tab: TabState = {
+                id: nextUiId('tab'),
+                title: ev.info.title,
+                root: pane,
+                activePaneId: pane.id,
+                mcpClientName: ev.clientName,
+              };
+              setActiveTabId(tab.id);
+              setActiveSection('terminals');
+              return [...prev, tab];
+            });
+          }),
+          boot.smokeMode ? Promise.resolve([] as SessionInfo[]) : listSessions(),
+        ]);
 
-        unlistenSftp = await onSftpProgress((progress) => {
-          setSftpTransfers((prev) => ({ ...prev, [progress.transferId]: progress }));
-        });
+        unlistenState = uState;
+        unlistenLog = uLog;
+        unlistenPrompt = uPrompt;
+        unlistenShell = uShell;
+        unlistenSftp = uSftp;
+        unlistenPf = uPf;
+        unlistenMcpApproval = uMcpApproval;
+        unlistenMcpSession = uMcpSession;
 
-        unlistenPf = await onPfState((st) => {
-          setPfStates((prev) => ({ ...prev, [st.ruleId]: st }));
-        });
-
-        unlistenMcpApproval = await onMcpApprovalRequested((req) => {
-          setMcpApprovalQueue((prev) => [...prev, req]);
-        });
-
-        unlistenMcpSession = await onMcpSessionOpened((ev) => {
-          setSessions((prev) => ({ ...prev, [ev.info.sessionId]: ev.info }));
-          setTabs((prev) => {
-            const exists = prev.some((tb) =>
-              collectPanes(tb.root).some((p) => p.sessionId === ev.info.sessionId),
-            );
-            if (exists) return prev;
-            const pane: PaneNode = {
-              kind: 'pane',
-              id: nextUiId('pane'),
-              sessionId: ev.info.sessionId,
-              title: ev.info.title,
-            };
-            const tab: TabState = {
-              id: nextUiId('tab'),
-              title: ev.info.title,
-              root: pane,
-              activePaneId: pane.id,
-              mcpClientName: ev.clientName,
-            };
-            setActiveTabId(tab.id);
-            setActiveSection('terminals');
-            return [...prev, tab];
-          });
-        });
+        if (cancelled) {
+          unlistenState();
+          unlistenLog();
+          unlistenPrompt();
+          unlistenShell();
+          unlistenSftp();
+          unlistenPf();
+          unlistenMcpApproval();
+          unlistenMcpSession();
+          return;
+        }
 
         // M4 UI reload attach recovery (§7.7 / §10): if Rust core already has active sessions
         // (e.g. after WebView reload), re-attach to them via SessionBuffer instead of spawning duplicates!
-        const existingCoreSessions = boot.smokeMode
-          ? []
-          : (await listSessions()).filter((s) => s.state === 'running' || s.state === 'starting');
+        const existingCoreSessions = rawExistingSessions.filter(
+          (s) => s.state === 'running' || s.state === 'starting',
+        );
 
         const persisted = boot.smokeMode
           ? null
@@ -717,6 +765,57 @@ export const App: React.FC = () => {
       unlistenMcpSession?.();
     };
   }, [hydratePersistedNode, spawnLocalPane, refreshEntities]);
+
+  // Reveal native window only after React commits the styled first frame + initial terminal tab.
+  // Race double-rAF against a 48ms timer so hidden-window rAF throttling on macOS never stalls reveal.
+  useEffect(() => {
+    if (windowRevealedRef.current) return;
+    const shellReady = Boolean(bootstrap && settings && activeTheme && vault);
+    const ready =
+      Boolean(bootError) ||
+      (shellReady && (tabs.length > 0 || activeSection !== 'terminals'));
+
+    if (!ready && !shellReady) return;
+
+    const doReveal = () => {
+      if (windowRevealedRef.current) return;
+      windowRevealedRef.current = true;
+      void document.documentElement.offsetHeight;
+      void showMainWindow()
+        .then(() => {
+          const curTab = tabsRef.current.find((tb) => tb.id === activeTabIdRef.current);
+          const activePane = curTab ? findPane(curTab.root, curTab.activePaneId) : null;
+          if (activePane) {
+            paneHandlesRef.current.get(activePane.sessionId)?.focus();
+          }
+        })
+        .catch(() => {});
+      void getUptimeMs().then((ms) => {
+        visibleMsRef.current = ms;
+      });
+    };
+
+    if (!ready) {
+      const safetyTimer = window.setTimeout(doReveal, 600);
+      return () => window.clearTimeout(safetyTimer);
+    }
+
+    let raf1 = 0;
+    let raf2 = 0;
+    const fallbackTimer = window.setTimeout(doReveal, 48);
+    raf1 = window.requestAnimationFrame(() => {
+      raf2 = window.requestAnimationFrame(() => {
+        window.clearTimeout(fallbackTimer);
+        doReveal();
+      });
+    });
+
+    return () => {
+      window.clearTimeout(fallbackTimer);
+      window.cancelAnimationFrame(raf1);
+      window.cancelAnimationFrame(raf2);
+    };
+  }, [bootError, bootstrap, settings, activeTheme, vault, tabs.length, activeSection]);
 
   // Persist workspace layout (debounced 400ms; skipped in smoke mode)
   useEffect(() => {
@@ -1389,6 +1488,39 @@ export const App: React.FC = () => {
       });
   }, [bootstrap, settings?.icloudSync?.enabled, settings?.icloudSync?.autoSync, vault?.unlocked, refreshEntities, pushToast]);
 
+  // V1: Optional quiet update check on launch (strictly opt-in; default OFF for zero unsolicited traffic)
+  useEffect(() => {
+    if (
+      autoUpdateCheckedRef.current ||
+      !bootstrap ||
+      bootstrap.smokeMode ||
+      !settings?.updates?.enabled ||
+      !settings?.updates?.autoCheckOnLaunch ||
+      !settings?.updates?.endpointUrl?.trim()
+    ) {
+      return;
+    }
+    autoUpdateCheckedRef.current = true;
+    const timer = window.setTimeout(() => {
+      void checkForUpdates()
+        .then((res) => {
+          if (res.status === 'update_available') {
+            pushToast(`flip v${res.latestVersion} available (Ed25519 verified)`, 'info');
+          }
+        })
+        .catch(() => {
+          // Silent on offline launch
+        });
+    }, 3000);
+    return () => window.clearTimeout(timer);
+  }, [
+    bootstrap,
+    settings?.updates?.enabled,
+    settings?.updates?.autoCheckOnLaunch,
+    settings?.updates?.endpointUrl,
+    pushToast,
+  ]);
+
   const handleBroadcastInput = useCallback(
     (tabId: string, sourcePaneId: string, data: string | Uint8Array) => {
       const tab = tabs.find((tb) => tb.id === tabId);
@@ -1849,6 +1981,15 @@ export const App: React.FC = () => {
         },
       },
       {
+        id: 'open-app-updates',
+        label: t('palette.appUpdates'),
+        keywords: 'update check latest.json ed25519 cli install /usr/local/bin/flip codesign dmg',
+        run: () => {
+          setSettingsTab('app');
+          setSettingsOpen(true);
+        },
+      },
+      {
         id: 'toggle-language',
         label: t('palette.toggleLang'),
         keywords: 'language chinese english i18n zh en',
@@ -2073,6 +2214,7 @@ export const App: React.FC = () => {
 
         <div className="workspace-stage">
           <div className="viewport-frame">
+          <Suspense fallback={<div className="page-shell" />}>
           {activeSection === 'hosts' && (
             <HostsView
               hosts={hosts}
@@ -2164,6 +2306,7 @@ export const App: React.FC = () => {
               t={t}
             />
           )}
+          </Suspense>
 
           {tabs.length === 0 && activeSection === 'terminals' && (
             <div className="placeholder-view">
@@ -2265,31 +2408,36 @@ export const App: React.FC = () => {
         onClose={() => setPaletteOpen(false)}
       />
 
-      <SettingsModal
-        open={settingsOpen}
-        initialTab={settingsTab}
-        settings={settings}
-        themes={themes}
-        hosts={hosts}
-        vault={vault}
-        dataDir={bootstrap.dataDir}
-        defaultShell={bootstrap.defaultShell}
-        availableShells={bootstrap.availableShells}
-        t={t}
-        onClose={() => setSettingsOpen(false)}
-        onSaveSettings={handleSaveSettings}
-        onVaultUpdated={setVault}
-        onThemesReloaded={async () => {
-          const nextThemes = await listThemes();
-          setThemes(nextThemes);
-        }}
-        onDataImported={async () => {
-          const [boot] = await Promise.all([getBootstrapState(), refreshEntities()]);
-          setSettings(boot.settings);
-          setThemes(boot.themes);
-          setVault(boot.vault);
-        }}
-      />
+      {settingsOpen && (
+        <Suspense fallback={null}>
+          <SettingsModal
+            open={settingsOpen}
+            initialTab={settingsTab}
+            appVersion={bootstrap.version}
+            settings={settings}
+            themes={themes}
+            hosts={hosts}
+            vault={vault}
+            dataDir={bootstrap.dataDir}
+            defaultShell={bootstrap.defaultShell}
+            availableShells={bootstrap.availableShells}
+            t={t}
+            onClose={() => setSettingsOpen(false)}
+            onSaveSettings={handleSaveSettings}
+            onVaultUpdated={setVault}
+            onThemesReloaded={async () => {
+              const nextThemes = await listThemes();
+              setThemes(nextThemes);
+            }}
+            onDataImported={async () => {
+              const [boot] = await Promise.all([getBootstrapState(), refreshEntities()]);
+              setSettings(boot.settings);
+              setThemes(boot.themes);
+              setVault(boot.vault);
+            }}
+          />
+        </Suspense>
+      )}
 
       <PasteConfirmModal
         request={pasteRequest}
@@ -2322,13 +2470,17 @@ export const App: React.FC = () => {
         onRespond={handleRespondMcpApproval}
       />
 
-      <HistoryModal
-        open={historyOpen}
-        hasActiveTerminal={Boolean(activeSessionId)}
-        t={t}
-        onClose={() => setHistoryOpen(false)}
-        onRunCommand={handleRunSnippet}
-      />
+      {historyOpen && (
+        <Suspense fallback={null}>
+          <HistoryModal
+            open={historyOpen}
+            hasActiveTerminal={Boolean(activeSessionId)}
+            t={t}
+            onClose={() => setHistoryOpen(false)}
+            onRunCommand={handleRunSnippet}
+          />
+        </Suspense>
+      )}
 
       <SnippetRunModal
         snippet={snippetToRun}

@@ -7,6 +7,8 @@ import type {
   AuthPromptResponse,
   BootstrapState,
   BundleValidationReport,
+  CliInstallScope,
+  CliInstallStatus,
   CommandBlock,
   CommandHistoryRecord,
   ConnectionLogEntry,
@@ -83,6 +85,8 @@ import type {
   TermiusImportPreview,
   TermiusImportResult,
   ThemeDefinition,
+  UpdateCheckResult,
+  UpdateDownloadResult,
   VaultStatus,
   WorkspacePresetRecord,
   WriteRemoteTextResult,
@@ -998,4 +1002,54 @@ export function batchMoveHostsToGroup(
 
 export function batchDeleteHosts(hostIds: string[]): Promise<number> {
   return invoke<number>('batch_delete_hosts_cmd', { hostIds });
+}
+
+export function showMainWindow(): Promise<void> {
+  return invoke<void>('show_main_window');
+}
+
+export function syncWindowTheme(uiBg: string, isLight: boolean): Promise<void> {
+  return invoke<void>('sync_window_theme', { uiBg, isLight });
+}
+
+export function getCliInstallStatus(): Promise<CliInstallStatus> {
+  return invoke<CliInstallStatus>('get_cli_install_status_cmd');
+}
+
+export function installCliEntry(
+  scope: CliInstallScope,
+  exeOverride?: string | null,
+): Promise<CliInstallStatus> {
+  return invoke<CliInstallStatus>('install_cli_entry_cmd', {
+    scope,
+    exeOverride: exeOverride ?? null,
+  });
+}
+
+export function uninstallCliEntry(scope: CliInstallScope): Promise<CliInstallStatus> {
+  return invoke<CliInstallStatus>('uninstall_cli_entry_cmd', { scope });
+}
+
+export function checkForUpdates(opts?: {
+  endpointOverride?: string | null;
+  publicKeyOverride?: string | null;
+}): Promise<UpdateCheckResult> {
+  return invoke<UpdateCheckResult>('check_for_updates_cmd', {
+    endpointOverride: opts?.endpointOverride ?? null,
+    publicKeyOverride: opts?.publicKeyOverride ?? null,
+  });
+}
+
+export function downloadVerifiedUpdate(opts?: {
+  endpointOverride?: string | null;
+  publicKeyOverride?: string | null;
+}): Promise<UpdateDownloadResult> {
+  return invoke<UpdateDownloadResult>('download_verified_update_cmd', {
+    endpointOverride: opts?.endpointOverride ?? null,
+    publicKeyOverride: opts?.publicKeyOverride ?? null,
+  });
+}
+
+export function revealInFinder(path: string): Promise<void> {
+  return invoke<void>('reveal_in_finder_cmd', { path });
 }

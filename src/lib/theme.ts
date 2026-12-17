@@ -7,6 +7,9 @@ import type {
   UiDensity,
   UiStyle,
 } from '../types';
+import { syncWindowTheme } from './ipc';
+
+let lastSyncedWindowChrome = '';
 
 export interface UiStyleMeta {
   id: UiStyle;
@@ -217,6 +220,30 @@ export function applyThemeCssVars(
   );
   root.setProperty('--ui-font-size', `${fontSize}px`);
   root.setProperty('--term-padding', `${termPadding}px`);
+  doc.style.backgroundColor = c.uiBg;
+
+  // Cache boot theme snapshot synchronously for zero-flash next launch / WebView reload
+  try {
+    window.localStorage.setItem(
+      'flip:boot-theme',
+      JSON.stringify({
+        uiBg: c.uiBg,
+        uiSurface: c.uiSurface,
+        termBg: c.termBackground,
+        isLight: light,
+        uiStyle,
+      }),
+    );
+  } catch {
+    // ignore storage quota / privacy errors
+  }
+
+  // Keep native NSWindow background & macOS titlebar light/dark appearance synced
+  const chromeKey = `${c.uiBg}|${light ? '1' : '0'}`;
+  if (chromeKey !== lastSyncedWindowChrome) {
+    lastSyncedWindowChrome = chromeKey;
+    void syncWindowTheme(c.uiBg, light).catch(() => {});
+  }
 }
 
 export function buildXtermTheme(theme: ThemeDefinition): ITheme {

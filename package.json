@@ -6,7 +6,10 @@
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit",
-    "build": "tsc --noEmit && vite build"
+    "build": "tsc --noEmit && vite build",
+    "signing:setup": "bash scripts/setup-signing-cert.sh",
+    "package:macos": "bash scripts/build-macos-release.sh",
+    "package:install": "bash scripts/build-macos-release.sh --install"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",

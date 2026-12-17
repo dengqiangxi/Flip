@@ -505,6 +505,44 @@ impl Default for IcloudSyncSettings {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateSettings {
+    /// Master toggle; when false, Flip never initiates update checks.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Strictly OFF by default to guarantee zero unsolicited network traffic on launch (§7.8).
+    #[serde(default)]
+    pub auto_check_on_launch: bool,
+    /// HTTPS (or local file://) URL pointing to a signed `latest.json` manifest.
+    #[serde(default)]
+    pub endpoint_url: String,
+    /// Ed25519 public key (raw 32-byte Base64 or Minisign `RW...` format).
+    /// Empty uses the built-in release verification key if compiled in.
+    #[serde(default)]
+    pub public_key: String,
+    #[serde(default)]
+    pub skipped_version: Option<String>,
+    #[serde(default)]
+    pub last_checked_at: Option<String>,
+    #[serde(default)]
+    pub last_known_version: Option<String>,
+}
+
+impl Default for UpdateSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto_check_on_launch: false,
+            endpoint_url: String::new(),
+            public_key: String::new(),
+            skipped_version: None,
+            last_checked_at: None,
+            last_known_version: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -526,6 +564,8 @@ pub struct AppSettings {
     pub highlight: HighlightSettings,
     #[serde(default)]
     pub icloud_sync: IcloudSyncSettings,
+    #[serde(default)]
+    pub updates: UpdateSettings,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

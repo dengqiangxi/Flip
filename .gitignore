@@ -9,6 +9,7 @@ src-tauri/gen/
 # Node / Frontend
 node_modules/
 dist/
+dist-release/
 *.log
 
 # Local env / secrets / temp probe data
@@ -16,6 +17,8 @@ dist/
 .env.*
 *.flip
 *.flipcast
+*.flip-key
+*.p12
 *.db
 *.db-wal
 *.db-shm
