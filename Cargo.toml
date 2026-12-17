@@ -7,3 +7,10 @@ members = [
 exclude = [
     "probes",
 ]
+
+[profile.release]
+# Preserve default `panic = "unwind"` for per-session Tokio JoinHandle panic isolation.
+strip = "symbols"
+lto = true
+codegen-units = 1
+opt-level = "s"
