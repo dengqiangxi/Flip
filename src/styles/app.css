@@ -2377,3 +2377,12 @@ button:disabled {
   border-top: 1px solid var(--ui-border);
   background: var(--ui-surface-alt);
 }
+
+.sidebar-brand-logo {
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  object-fit: cover;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
+  flex-shrink: 0;
+}

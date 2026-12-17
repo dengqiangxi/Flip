@@ -117,6 +117,24 @@ fn main() {
     let app = tauri::Builder::default()
         .manage(state)
         .setup(move |app| {
+            // Set macOS Dock & Cmd+Tab icon at runtime so even raw-binary launches show the Flip logo
+            #[cfg(target_os = "macos")]
+            {
+                use objc2::{AnyThread, MainThreadMarker};
+                use objc2_app_kit::{NSApplication, NSImage};
+                use objc2_foundation::NSData;
+                if let Some(mtm) = MainThreadMarker::new() {
+                    let icon_bytes: &[u8] = include_bytes!("../icons/128x128@2x.png");
+                    let data = NSData::with_bytes(icon_bytes);
+                    if let Some(img) = NSImage::initWithData(NSImage::alloc(), &data) {
+                        let ns_app = NSApplication::sharedApplication(mtm);
+                        unsafe {
+                            ns_app.setApplicationIconImage(Some(&img));
+                        }
+                    }
+                }
+            }
+
             // 1. Forward session state transitions (+ auto-stop PF rules when host SSH disconnects)
             let handle_ev = app.handle().clone();
             let sessions_ev = Arc::clone(&sessions);

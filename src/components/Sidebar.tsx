@@ -97,7 +97,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
         {!collapsed && (
           <>
             <div className="sidebar-brand-chip">
-              <span className="brand-signal-dot" />
+              <img
+                className="sidebar-brand-logo"
+                src="/flip-logo.png"
+                alt="flip"
+                width={20}
+                height={20}
+                draggable={false}
+              />
               <span>{t('app.name')}</span>
             </div>
             <button
