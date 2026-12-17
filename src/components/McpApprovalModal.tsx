@@ -272,7 +272,28 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
             )}
           </div>
 
-          <pre className="snippet-preview-lg mono-sm">{d.summary}</pre>
+          {(d.tool === 'sftp_write_file' || d.tool === 'sftp_patch_file') && d.summary.includes('\n') ? (
+            <div className="mcp-diff-preview mono-sm" role="region" aria-label="Diff preview">
+              {d.summary.split('\n').map((line, idx) => {
+                const cls = line.startsWith('+ ')
+                  ? 'is-add'
+                  : line.startsWith('- ')
+                    ? 'is-del'
+                    : line.startsWith('@@ ')
+                      ? 'is-hunk'
+                      : line.startsWith('File: ') || line.startsWith('Backup: ')
+                        ? 'is-meta'
+                        : '';
+                return (
+                  <div key={idx} className={`mcp-diff-line ${cls}`}>
+                    {line || ' '}
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <pre className="snippet-preview-lg mono-sm">{d.summary}</pre>
+          )}
 
           {d.canAllowSessionPrefix && d.suggestedPrefix && (
             <label className="form-check">

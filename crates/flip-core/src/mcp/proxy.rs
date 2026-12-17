@@ -4,10 +4,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, InitializeRequestParams,
-    InitializeResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
-    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
-    ResourceContents, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, GetPromptRequestParams,
+    GetPromptResponse, GetPromptResult, InitializeRequestParams, InitializeResult,
+    ListPromptsResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams, Prompt,
+    PromptArgument, PromptMessage, ReadResourceRequestParams, ReadResourceResponse,
+    ReadResourceResult, Resource, ResourceContents, Role, ServerCapabilities, ServerConfig, Tool,
+    ToolAnnotations,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ErrorData as McpError, ServerHandler, ServiceExt};
@@ -17,8 +19,8 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::error::{FlipError, FlipResult};
 use crate::mcp::control::{
-    McpControlRpcRequest, McpControlRpcResponse, McpResourceSpec, McpToolSpec, read_http_request,
-    write_http_json_response,
+    McpControlRpcRequest, McpControlRpcResponse, McpPromptRendered, McpPromptSpec,
+    McpResourceSpec, McpToolSpec, read_http_request, write_http_json_response,
 };
 use crate::mcp::{
     ControlFile, McpCallerIdentity, build_http_client_identity, ct_eq,
@@ -153,6 +155,7 @@ impl ServerHandler for FlipMcpProxy {
         let caps = ServerCapabilities::builder()
             .enable_tools()
             .enable_resources()
+            .enable_prompts()
             .build();
         ServerConfig::new(caps)
             .with_server_info(rmcp::model::Implementation::new(
@@ -160,7 +163,7 @@ impl ServerHandler for FlipMcpProxy {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "flip local-first terminal & SSH MCP server. Credentials are never exposed; write operations require interactive UI confirmation.",
+                "flip local-first terminal & SSH MCP server. Credentials are never exposed; write operations require interactive UI confirmation. Prefer sftp_patch_file (with backup=true) for config edits and open_group_split for multi-host live demos.",
             )
     }
 
@@ -344,6 +347,84 @@ impl ServerHandler for FlipMcpProxy {
         ])
         .into())
     }
+
+    async fn list_prompts(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, McpError> {
+        let rpc = McpControlRpcRequest {
+            caller: self.current_caller(),
+            method: "prompts/list".into(),
+            params: serde_json::json!({}),
+        };
+        let resp = forward_control_rpc(&self.data_dir, &rpc)
+            .await
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        if !resp.ok {
+            return Err(McpError::internal_error(
+                resp.error_message
+                    .unwrap_or_else(|| "prompts/list failed".into()),
+                None,
+            ));
+        }
+        let specs: Vec<McpPromptSpec> = serde_json::from_value(resp.result.unwrap_or_default())
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        let prompts: Vec<Prompt> = specs
+            .into_iter()
+            .map(|p| {
+                let args: Vec<PromptArgument> = p
+                    .arguments
+                    .into_iter()
+                    .map(|a| {
+                        PromptArgument::new(a.name)
+                            .with_description(a.description)
+                            .with_required(a.required)
+                    })
+                    .collect();
+                Prompt::new(p.name, Some(p.description), Some(args))
+            })
+            .collect();
+        Ok(ListPromptsResult::with_all_items(prompts))
+    }
+
+    async fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetPromptResponse, McpError> {
+        let rpc = McpControlRpcRequest {
+            caller: self.current_caller(),
+            method: "prompts/get".into(),
+            params: serde_json::json!({
+                "name": request.name,
+                "arguments": request.arguments.unwrap_or_default(),
+            }),
+        };
+        let resp = forward_control_rpc(&self.data_dir, &rpc)
+            .await
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        if !resp.ok {
+            return Err(McpError::invalid_params(
+                format!(
+                    "{}: {}",
+                    resp.error_code.as_deref().unwrap_or("MCP_ERROR"),
+                    resp.error_message
+                        .as_deref()
+                        .unwrap_or("prompts/get failed")
+                ),
+                None,
+            ));
+        }
+        let rendered: McpPromptRendered = serde_json::from_value(resp.result.unwrap_or_default())
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        Ok(GetPromptResult::new(vec![PromptMessage::new_text(
+            Role::User,
+            rendered.user_message,
+        )])
+        .with_description(rendered.description)
+        .into())
+    }
 }
 
 /// Run `flip mcp serve --stdio` using official `rmcp 3.15` stdio transport (logs strictly stderr, stdout pure JSON-RPC).
@@ -461,7 +542,7 @@ pub async fn run_mcp_http_proxy(data_dir: PathBuf, bind_addr: &str) -> FlipResul
                     "id": id,
                     "result": {
                         "protocolVersion": "2025-03-26",
-                        "capabilities": { "tools": {}, "resources": {} },
+                        "capabilities": { "tools": {}, "resources": {}, "prompts": {} },
                         "serverInfo": { "name": "flip", "version": env!("CARGO_PKG_VERSION") }
                     }
                 })

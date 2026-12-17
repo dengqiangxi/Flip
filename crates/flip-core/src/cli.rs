@@ -193,7 +193,7 @@ enum McpAction {
         #[arg(long)]
         http: Option<String>,
     },
-    /// Generate a zero-secret MCP client configuration snippet (claude, cursor, codex, vscode)
+    /// Generate a zero-secret MCP client configuration snippet (claude, cursor, codex, vscode, antigravity)
     Config {
         /// Target MCP client: claude, cursor, codex, or vscode
         #[arg(long, default_value = "claude")]

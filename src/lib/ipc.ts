@@ -39,12 +39,14 @@ import type {
   McpAuditLogRecord,
   McpClientConfigSnippet,
   McpClientRecord,
+  McpFocusSessionEvent,
   McpServerHealthReport,
   McpServerImportResult,
   McpServerInput,
   McpServerRecord,
   McpServerRuntimeStatus,
   McpSessionOpenedEvent,
+  McpSplitGroupOpenedEvent,
   MergedHostConfig,
   MoshAvailability,
   MoshConnectRequest,
@@ -805,7 +807,7 @@ export function mcpClearAuditLogs(): Promise<void> {
 }
 
 export function mcpGenerateClientConfig(
-  client: 'claude' | 'cursor' | 'codex' | 'vscode',
+  client: 'claude' | 'cursor' | 'codex' | 'vscode' | 'antigravity',
 ): Promise<McpClientConfigSnippet> {
   return invoke<McpClientConfigSnippet>('mcp_generate_client_config_cmd', { client });
 }
@@ -856,6 +858,18 @@ export function onMcpSessionOpened(
   handler: (ev: McpSessionOpenedEvent) => void,
 ): Promise<UnlistenFn> {
   return listen<McpSessionOpenedEvent>('mcp_session_opened', (ev) => handler(ev.payload));
+}
+
+export function onMcpFocusSession(
+  handler: (ev: McpFocusSessionEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<McpFocusSessionEvent>('mcp_focus_session', (ev) => handler(ev.payload));
+}
+
+export function onMcpSplitGroupOpened(
+  handler: (ev: McpSplitGroupOpenedEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<McpSplitGroupOpenedEvent>('mcp_split_group_opened', (ev) => handler(ev.payload));
 }
 
 // ---- M7 & M8 IPC: Mosh, Agents/Certs, Containers, Serial, Presets, Stats, iCloud Sync ----

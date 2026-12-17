@@ -60,9 +60,9 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
 
   const [status, setStatus] = useState<McpServerRuntimeStatus | null>(null);
   const [showToken, setShowToken] = useState(false);
-  const [snippetClient, setSnippetClient] = useState<'claude' | 'cursor' | 'codex' | 'vscode'>(
-    'claude',
-  );
+  const [snippetClient, setSnippetClient] = useState<
+    'claude' | 'cursor' | 'codex' | 'vscode' | 'antigravity'
+  >('claude');
   const [snippet, setSnippet] = useState<McpClientConfigSnippet | null>(null);
   const [clients, setClients] = useState<McpClientRecord[]>([]);
   const [servers, setServers] = useState<McpServerRecord[]>([]);
@@ -383,7 +383,7 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
         <div className="info-kv">
           <strong>{t('mcp.configSnippetTitle')}</strong>
           <div className="page-header-actions">
-            {(['claude', 'cursor', 'codex', 'vscode'] as const).map((c) => (
+            {(['claude', 'cursor', 'codex', 'vscode', 'antigravity'] as const).map((c) => (
               <button
                 key={c}
                 type="button"

@@ -1224,6 +1224,21 @@ export interface McpApprovalDecision {
 export interface McpSessionOpenedEvent {
   info: SessionInfo;
   clientName: string;
+  bringToFront?: boolean;
+}
+
+export interface McpFocusSessionEvent {
+  sessionId: string;
+  bringToFront?: boolean;
+  clientName: string;
+}
+
+export interface McpSplitGroupOpenedEvent {
+  title: string;
+  sessions: SessionInfo[];
+  direction: 'grid' | 'horizontal' | 'vertical' | string;
+  clientName: string;
+  bringToFront?: boolean;
 }
 
 export interface McpServerRuntimeStatus {

@@ -69,7 +69,9 @@ import {
   onConfirmCloseRequested,
   onConnectionLog,
   onMcpApprovalRequested,
+  onMcpFocusSession,
   onMcpSessionOpened,
+  onMcpSplitGroupOpened,
   onMenuAction,
   onPfState,
   onSessionStateChanged,
@@ -105,6 +107,7 @@ import {
   matchesShortcut,
 } from './lib/shortcuts';
 import {
+  buildBalancedSplitTree,
   collectPanes,
   cyclePaneId,
   findAdjacentPaneId,
@@ -509,6 +512,8 @@ export const App: React.FC = () => {
     let unlistenPf: (() => void) | null = null;
     let unlistenMcpApproval: (() => void) | null = null;
     let unlistenMcpSession: (() => void) | null = null;
+    let unlistenMcpFocus: (() => void) | null = null;
+    let unlistenMcpSplit: (() => void) | null = null;
 
     const init = async () => {
       try {
@@ -538,6 +543,8 @@ export const App: React.FC = () => {
           uPf,
           uMcpApproval,
           uMcpSession,
+          uMcpFocus,
+          uMcpSplit,
           rawExistingSessions,
         ] = await Promise.all([
           onSessionStateChanged((ev) => {
@@ -677,10 +684,22 @@ export const App: React.FC = () => {
           onMcpSessionOpened((ev) => {
             setSessions((prev) => ({ ...prev, [ev.info.sessionId]: ev.info }));
             setTabs((prev) => {
-              const exists = prev.some((tb) =>
+              const existingTab = prev.find((tb) =>
                 collectPanes(tb.root).some((p) => p.sessionId === ev.info.sessionId),
               );
-              if (exists) return prev;
+              if (existingTab) {
+                const matchPane = collectPanes(existingTab.root).find(
+                  (p) => p.sessionId === ev.info.sessionId,
+                );
+                setActiveTabId(existingTab.id);
+                setActiveSection('terminals');
+                if (matchPane && existingTab.activePaneId !== matchPane.id) {
+                  return prev.map((tb) =>
+                    tb.id === existingTab.id ? { ...tb, activePaneId: matchPane.id } : tb,
+                  );
+                }
+                return prev;
+              }
               const pane: PaneNode = {
                 kind: 'pane',
                 id: nextUiId('pane'),
@@ -699,6 +718,74 @@ export const App: React.FC = () => {
               return [...prev, tab];
             });
           }),
+          onMcpFocusSession((ev) => {
+            setActiveSection('terminals');
+            setTabs((prev) => {
+              const targetTab = prev.find((tb) =>
+                collectPanes(tb.root).some((p) => p.sessionId === ev.sessionId),
+              );
+              if (!targetTab) return prev;
+              const targetPane = collectPanes(targetTab.root).find(
+                (p) => p.sessionId === ev.sessionId,
+              );
+              setActiveTabId(targetTab.id);
+              requestAnimationFrame(() => {
+                paneHandlesRef.current.get(ev.sessionId)?.focus();
+              });
+              if (targetPane && targetTab.activePaneId !== targetPane.id) {
+                return prev.map((tb) =>
+                  tb.id === targetTab.id ? { ...tb, activePaneId: targetPane.id } : tb,
+                );
+              }
+              return prev;
+            });
+          }),
+          onMcpSplitGroupOpened((ev) => {
+            if (!ev.sessions || ev.sessions.length === 0) return;
+            setSessions((prev) => {
+              const next = { ...prev };
+              for (const info of ev.sessions) {
+                next[info.sessionId] = info;
+              }
+              return next;
+            });
+            const incomingIds = new Set(ev.sessions.map((s) => s.sessionId));
+            const panes: PaneNode[] = ev.sessions.map((info) => ({
+              kind: 'pane',
+              id: nextUiId('pane'),
+              sessionId: info.sessionId,
+              title: info.title,
+            }));
+            const root = buildBalancedSplitTree(panes, ev.direction);
+            const tab: TabState = {
+              id: nextUiId('tab'),
+              title: ev.title,
+              root,
+              activePaneId: panes[0].id,
+              mcpClientName: ev.clientName,
+            };
+            // Ensure each sessionId is mounted in at most ONE TerminalPane across all tabs
+            setTabs((prev) => {
+              const cleaned: TabState[] = [];
+              for (const tb of prev) {
+                let nextRoot: SplitNode | null = tb.root;
+                for (const existingPane of collectPanes(tb.root)) {
+                  if (incomingIds.has(existingPane.sessionId) && nextRoot) {
+                    nextRoot = removePane(nextRoot, existingPane.id);
+                  }
+                }
+                if (!nextRoot) continue;
+                const remaining = collectPanes(nextRoot);
+                const nextActive = remaining.some((p) => p.id === tb.activePaneId)
+                  ? tb.activePaneId
+                  : remaining[0].id;
+                cleaned.push({ ...tb, root: nextRoot, activePaneId: nextActive });
+              }
+              return [...cleaned, tab];
+            });
+            setActiveTabId(tab.id);
+            setActiveSection('terminals');
+          }),
           boot.smokeMode ? Promise.resolve([] as SessionInfo[]) : listSessions(),
         ]);
 
@@ -710,6 +797,8 @@ export const App: React.FC = () => {
         unlistenPf = uPf;
         unlistenMcpApproval = uMcpApproval;
         unlistenMcpSession = uMcpSession;
+        unlistenMcpFocus = uMcpFocus;
+        unlistenMcpSplit = uMcpSplit;
 
         if (cancelled) {
           unlistenState();
@@ -720,6 +809,8 @@ export const App: React.FC = () => {
           unlistenPf();
           unlistenMcpApproval();
           unlistenMcpSession();
+          unlistenMcpFocus();
+          unlistenMcpSplit();
           return;
         }
 
@@ -806,6 +897,8 @@ export const App: React.FC = () => {
       unlistenPf?.();
       unlistenMcpApproval?.();
       unlistenMcpSession?.();
+      unlistenMcpFocus?.();
+      unlistenMcpSplit?.();
     };
   }, [hydratePersistedNode, spawnLocalPane, refreshEntities]);
 

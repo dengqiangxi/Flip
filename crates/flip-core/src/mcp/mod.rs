@@ -525,3 +525,356 @@ pub fn validate_loopback_http_headers(
     }
     Ok(())
 }
+
+/// Strip ANSI CSI, OSC (7/133/1337/title), DCS/APC/PM/SOS, and 2-byte ESC sequences
+/// from terminal PTY output so AI MCP callers receive clean, readable text.
+pub fn strip_ansi_and_osc(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let n = bytes.len();
+    let mut out = Vec::<u8>::with_capacity(n);
+    let mut i = 0;
+
+    while i < n {
+        let b = bytes[i];
+        if b == 0x1b {
+            if i + 1 >= n {
+                break;
+            }
+            match bytes[i + 1] {
+                // CSI: ESC [ params intermediates final(0x40..=0x7E)
+                b'[' => {
+                    i += 2;
+                    while i < n && !(0x40..=0x7e).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < n {
+                        i += 1;
+                    }
+                }
+                // OSC / DCS / APC / PM / SOS: terminated by BEL (0x07) or ST (ESC \)
+                b']' | b'P' | b'_' | b'^' | b'X' => {
+                    i += 2;
+                    while i < n {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1b && i + 1 < n && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                // Charset designation ESC ( X / ESC ) X / ESC * X / ESC + X
+                b'(' | b')' | b'*' | b'+' => {
+                    i = (i + 3).min(n);
+                }
+                // Other 2-byte ESC sequence
+                _ => {
+                    i += 2;
+                }
+            }
+            continue;
+        }
+        // Normalize CRLF -> LF and drop bare CR / NUL / BEL / other C0 controls (keep LF & TAB)
+        if b == b'\r' {
+            if i + 1 < n && bytes[i + 1] == b'\n' {
+                out.push(b'\n');
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if b < 0x20 && b != b'\n' && b != b'\t' {
+            i += 1;
+            continue;
+        }
+        out.push(b);
+        i += 1;
+    }
+
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Clean `run_command` PTY output: optionally strip ANSI/OSC control codes and drop
+/// the echoed wrapper command line containing `end_marker`.
+pub fn clean_run_command_output(raw: &str, end_marker: &str, strip_ansi: bool) -> String {
+    let text = if strip_ansi {
+        strip_ansi_and_osc(raw)
+    } else {
+        raw.to_string()
+    };
+    if !strip_ansi {
+        return text;
+    }
+    let mut lines: Vec<&str> = text.lines().collect();
+    // Drop leading echoed wrapper command line(s) that contain our synthetic end_marker
+    if let Some(first) = lines.first()
+        && first.contains(end_marker)
+    {
+        lines.remove(0);
+    }
+    while lines.first().is_some_and(|l| l.trim().is_empty()) {
+        lines.remove(0);
+    }
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+/// Build a compact unified-style diff preview for SFTP write approval cards.
+pub fn build_compact_diff_preview(old_text: &str, new_text: &str, max_lines: usize) -> String {
+    let old_lines: Vec<&str> = old_text.lines().collect();
+    let new_lines: Vec<&str> = new_text.lines().collect();
+
+    if old_lines == new_lines {
+        return "No line changes (content identical).".to_string();
+    }
+
+    // Trim common prefix & suffix first so LCS stays fast even on large configs
+    let mut prefix = 0usize;
+    let min_len = old_lines.len().min(new_lines.len());
+    while prefix < min_len && old_lines[prefix] == new_lines[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < (min_len - prefix)
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let old_mid = &old_lines[prefix..old_lines.len() - suffix];
+    let new_mid = &new_lines[prefix..new_lines.len() - suffix];
+
+    let mut diff_ops: Vec<(char, usize, usize, &str)> = Vec::new();
+    // Use exact LCS when the changed middle window is reasonably bounded (<= 400 x 400)
+    if old_mid.len() <= 400 && new_mid.len() <= 400 {
+        let m = old_mid.len();
+        let n = new_mid.len();
+        let mut dp = vec![vec![0u16; n + 1]; m + 1];
+        for i in (0..m).rev() {
+            for j in (0..n).rev() {
+                dp[i][j] = if old_mid[i] == new_mid[j] {
+                    dp[i + 1][j + 1].saturating_add(1)
+                } else {
+                    dp[i + 1][j].max(dp[i][j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < m && j < n {
+            if old_mid[i] == new_mid[j] {
+                diff_ops.push((' ', prefix + i + 1, prefix + j + 1, old_mid[i]));
+                i += 1;
+                j += 1;
+            } else if dp[i + 1][j] >= dp[i][j + 1] {
+                diff_ops.push(('-', prefix + i + 1, prefix + j + 1, old_mid[i]));
+                i += 1;
+            } else {
+                diff_ops.push(('+', prefix + i + 1, prefix + j + 1, new_mid[j]));
+                j += 1;
+            }
+        }
+        while i < m {
+            diff_ops.push(('-', prefix + i + 1, prefix + j + 1, old_mid[i]));
+            i += 1;
+        }
+        while j < n {
+            diff_ops.push(('+', prefix + i + 1, prefix + j + 1, new_mid[j]));
+            j += 1;
+        }
+    } else {
+        for (idx, line) in old_mid.iter().enumerate() {
+            diff_ops.push(('-', prefix + idx + 1, prefix + 1, line));
+        }
+        for (idx, line) in new_mid.iter().enumerate() {
+            diff_ops.push(('+', prefix + old_mid.len() + 1, prefix + idx + 1, line));
+        }
+    }
+
+    let added = diff_ops.iter().filter(|op| op.0 == '+').count();
+    let removed = diff_ops.iter().filter(|op| op.0 == '-').count();
+
+    let mut out = Vec::<String>::new();
+    out.push(format!("@@ line {} (+{added} / -{removed} lines) @@", prefix + 1));
+
+    // Include up to 2 leading context lines from the common prefix
+    let ctx_start = prefix.saturating_sub(2);
+    for line in &old_lines[ctx_start..prefix] {
+        out.push(format!("  {line}"));
+    }
+
+    // Emit changed lines + up to 2 lines of surrounding context inside diff_ops
+    let changed_indices: Vec<usize> = diff_ops
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, op)| (op.0 != ' ').then_some(idx))
+        .collect();
+    let mut emitted_idx: Option<usize> = None;
+    for (idx, op) in diff_ops.iter().enumerate() {
+        let near_change = changed_indices
+            .iter()
+            .any(|&ci| idx.abs_diff(ci) <= 2);
+        if !near_change {
+            continue;
+        }
+        if let Some(prev) = emitted_idx
+            && idx > prev + 1
+        {
+            out.push(format!("@@ line {} @@", op.2));
+        }
+        emitted_idx = Some(idx);
+        let mark = match op.0 {
+            '+' => "+",
+            '-' => "-",
+            _ => " ",
+        };
+        out.push(format!("{mark} {}", op.3));
+        if out.len() >= max_lines {
+            out.push(format!("... (diff truncated at {max_lines} lines; total +{added} / -{removed})"));
+            return out.join("\n");
+        }
+    }
+
+    // Include up to 2 trailing context lines from common suffix
+    let tail_start = old_lines.len() - suffix;
+    let tail_end = (tail_start + 2).min(old_lines.len());
+    for line in &old_lines[tail_start..tail_end] {
+        if out.len() >= max_lines {
+            break;
+        }
+        out.push(format!("  {line}"));
+    }
+
+    out.join("\n")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TextPatchHunk {
+    pub old_text: String,
+    pub new_text: String,
+    #[serde(default)]
+    pub replace_all: bool,
+}
+
+/// Atomically apply exact search-and-replace hunks to text content.
+/// Fails cleanly BEFORE mutation if any `old_text` is empty, missing, or ambiguous (matches > 1 without `replace_all`).
+pub fn apply_text_patches(original: &str, hunks: &[TextPatchHunk]) -> Result<(String, usize), String> {
+    if hunks.is_empty() {
+        return Err("edits cannot be empty".into());
+    }
+    let mut current = original.to_string();
+    let mut total_replacements = 0usize;
+
+    for (idx, hunk) in hunks.iter().enumerate() {
+        if hunk.old_text.is_empty() {
+            return Err(format!("edit #{}: oldText cannot be empty", idx + 1));
+        }
+        let count = current.matches(&hunk.old_text).count();
+        if count == 0 {
+            return Err(format!(
+                "edit #{}: oldText not found in remote file (snippet: {:?})",
+                idx + 1,
+                hunk.old_text.chars().take(60).collect::<String>()
+            ));
+        }
+        if count > 1 && !hunk.replace_all {
+            return Err(format!(
+                "edit #{}: oldText matched {count} places; include more surrounding context or set replaceAll=true",
+                idx + 1
+            ));
+        }
+        if hunk.replace_all {
+            current = current.replace(&hunk.old_text, &hunk.new_text);
+            total_replacements += count;
+        } else {
+            current = current.replacen(&hunk.old_text, &hunk.new_text, 1);
+            total_replacements += 1;
+        }
+    }
+
+    Ok((current, total_replacements))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_ansi_and_osc_removes_colors_osc133_and_echo_wrapper() {
+        let marker = "__FLIP_MCP_DONE_abc123__";
+        let raw = format!(
+            "nginx -t; printf '\\n{marker}:%d\\n' $?\r\n\
+             \x1b]133;C\x07\x1b[32mnginx: the configuration file /etc/nginx/nginx.conf syntax is ok\x1b[0m\r\n\
+             \x1b]7;file://gateway/etc/nginx\x1b\\nginx: configuration file /etc/nginx/nginx.conf test is successful\r\n"
+        );
+        let cleaned = clean_run_command_output(&raw, marker, true);
+        assert_eq!(
+            cleaned,
+            "nginx: the configuration file /etc/nginx/nginx.conf syntax is ok\nnginx: configuration file /etc/nginx/nginx.conf test is successful"
+        );
+    }
+
+    #[test]
+    fn compact_diff_preview_highlights_nginx_edits() {
+        let old_cfg = "worker_processes 1;\nkeepalive_timeout 30;\ngzip off;\n";
+        let new_cfg = "worker_processes auto;\nkeepalive_timeout 65;\ngzip on;\n";
+        let diff = build_compact_diff_preview(old_cfg, new_cfg, 40);
+        assert!(diff.contains("+3 / -3 lines"));
+        assert!(diff.contains("- worker_processes 1;"));
+        assert!(diff.contains("+ worker_processes auto;"));
+        assert!(diff.contains("+ gzip on;"));
+    }
+
+    #[test]
+    fn apply_text_patches_enforces_uniqueness_and_supports_replace_all() {
+        let cfg = "worker_processes 1;\nkeepalive_timeout 30;\n# timeout\nkeepalive_timeout 30;\n";
+        // Ambiguous without replace_all -> error
+        let amb = apply_text_patches(
+            cfg,
+            &[TextPatchHunk {
+                old_text: "keepalive_timeout 30;".into(),
+                new_text: "keepalive_timeout 65;".into(),
+                replace_all: false,
+            }],
+        );
+        assert!(amb.is_err());
+
+        // Missing -> error
+        let missing = apply_text_patches(
+            cfg,
+            &[TextPatchHunk {
+                old_text: "gzip off;".into(),
+                new_text: "gzip on;".into(),
+                replace_all: false,
+            }],
+        );
+        assert!(missing.is_err());
+
+        // Unique + replace_all -> ok
+        let (patched, count) = apply_text_patches(
+            cfg,
+            &[
+                TextPatchHunk {
+                    old_text: "worker_processes 1;".into(),
+                    new_text: "worker_processes auto;".into(),
+                    replace_all: false,
+                },
+                TextPatchHunk {
+                    old_text: "keepalive_timeout 30;".into(),
+                    new_text: "keepalive_timeout 65;".into(),
+                    replace_all: true,
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(count, 3);
+        assert!(patched.contains("worker_processes auto;"));
+        assert!(!patched.contains("keepalive_timeout 30;"));
+    }
+}

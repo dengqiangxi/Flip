@@ -190,6 +190,47 @@ export function findAdjacentPaneId(
   return bestId;
 }
 
+function splitEqualChain(nodes: SplitNode[], direction: SplitDirection): SplitNode {
+  if (nodes.length === 1) return nodes[0];
+  const mid = Math.ceil(nodes.length / 2);
+  const left = splitEqualChain(nodes.slice(0, mid), direction);
+  const right = splitEqualChain(nodes.slice(mid), direction);
+  return {
+    kind: 'split',
+    id: nextUiId('split'),
+    direction,
+    ratio: Number((mid / nodes.length).toFixed(3)),
+    first: left,
+    second: right,
+  };
+}
+
+/** Build a balanced multi-pane split tree for MCP `open_group_split` (1–6 panes). */
+export function buildBalancedSplitTree(
+  panes: PaneNode[],
+  direction: 'grid' | 'horizontal' | 'vertical' | string = 'grid',
+): SplitNode {
+  if (panes.length === 1) return panes[0];
+  if (direction === 'horizontal' || direction === 'vertical') {
+    return splitEqualChain(panes, direction);
+  }
+  if (panes.length === 2) {
+    return splitEqualChain(panes, 'horizontal');
+  }
+  // Grid: split into 2 balanced rows (each row splits panes horizontally)
+  const topCount = Math.ceil(panes.length / 2);
+  const topRow = splitEqualChain(panes.slice(0, topCount), 'horizontal');
+  const bottomRow = splitEqualChain(panes.slice(topCount), 'horizontal');
+  return {
+    kind: 'split',
+    id: nextUiId('split'),
+    direction: 'vertical',
+    ratio: 0.5,
+    first: topRow,
+    second: bottomRow,
+  };
+}
+
 export interface PersistedLayoutNode {
   kind: 'pane' | 'split';
   hostId?: string | null;

@@ -13,8 +13,10 @@ use crate::bundle::{
 };
 use crate::error::{FlipError, FlipResult};
 use crate::mcp::{
-    ControlFile, MAX_GLOBAL_MCP_CONCURRENCY, McpCallerIdentity, ct_eq, has_shell_metacharacters,
-    is_allowlist_blocked_binary, is_dangerous_command, validate_loopback_http_headers,
+    ControlFile, MAX_GLOBAL_MCP_CONCURRENCY, McpCallerIdentity, TextPatchHunk, apply_text_patches,
+    build_compact_diff_preview, clean_run_command_output, ct_eq, has_shell_metacharacters,
+    is_allowlist_blocked_binary, is_dangerous_command, strip_ansi_and_osc,
+    validate_loopback_http_headers,
 };
 use crate::pf::PortForwardManager;
 use crate::pty::LocalPtyOptions;
@@ -22,7 +24,7 @@ use crate::recording::{list_session_logs, read_session_log_events};
 use crate::session::{SessionInfo, SessionManager, SessionState};
 use crate::sftp::SftpManager;
 use crate::ssh::types::SshConnectRequest;
-use crate::store::{Store, new_uuid_v7};
+use crate::store::{Store, new_uuid_v7, now_iso_utc};
 
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -89,6 +91,29 @@ pub struct McpResourceSpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpPromptArgSpec {
+    pub name: String,
+    pub description: String,
+    pub required: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpPromptSpec {
+    pub name: String,
+    pub description: String,
+    pub arguments: Vec<McpPromptArgSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpPromptRendered {
+    pub description: String,
+    pub user_message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum McpApprovalKind {
     ClientAuthorize {
@@ -129,11 +154,37 @@ pub struct McpApprovalDecision {
     pub allow_session_prefix: Option<String>,
 }
 
+fn default_true_mcp() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpSessionOpenedEvent {
     pub info: SessionInfo,
     pub client_name: String,
+    #[serde(default = "default_true_mcp")]
+    pub bring_to_front: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpFocusSessionEvent {
+    pub session_id: String,
+    #[serde(default = "default_true_mcp")]
+    pub bring_to_front: bool,
+    pub client_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpSplitGroupOpenedEvent {
+    pub title: String,
+    pub sessions: Vec<SessionInfo>,
+    pub direction: String,
+    pub client_name: String,
+    #[serde(default = "default_true_mcp")]
+    pub bring_to_front: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,6 +211,8 @@ pub struct McpRuntime {
     approvals_tx: broadcast::Sender<McpApprovalRequest>,
     pending_approvals: Mutex<HashMap<String, oneshot::Sender<McpApprovalDecision>>>,
     mcp_sessions_tx: broadcast::Sender<McpSessionOpenedEvent>,
+    mcp_focus_tx: broadcast::Sender<McpFocusSessionEvent>,
+    mcp_split_groups_tx: broadcast::Sender<McpSplitGroupOpenedEvent>,
     control: Mutex<Option<ControlFile>>,
     shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
 }
@@ -174,6 +227,8 @@ impl McpRuntime {
     ) -> Arc<Self> {
         let (approvals_tx, _) = broadcast::channel(64);
         let (mcp_sessions_tx, _) = broadcast::channel(64);
+        let (mcp_focus_tx, _) = broadcast::channel(64);
+        let (mcp_split_groups_tx, _) = broadcast::channel(32);
         Arc::new(Self {
             store,
             data_dir,
@@ -186,6 +241,8 @@ impl McpRuntime {
             approvals_tx,
             pending_approvals: Mutex::new(HashMap::new()),
             mcp_sessions_tx,
+            mcp_focus_tx,
+            mcp_split_groups_tx,
             control: Mutex::new(None),
             shutdown_tx: Mutex::new(None),
         })
@@ -197,6 +254,14 @@ impl McpRuntime {
 
     pub fn subscribe_mcp_sessions(&self) -> broadcast::Receiver<McpSessionOpenedEvent> {
         self.mcp_sessions_tx.subscribe()
+    }
+
+    pub fn subscribe_mcp_focus(&self) -> broadcast::Receiver<McpFocusSessionEvent> {
+        self.mcp_focus_tx.subscribe()
+    }
+
+    pub fn subscribe_mcp_split_groups(&self) -> broadcast::Receiver<McpSplitGroupOpenedEvent> {
+        self.mcp_split_groups_tx.subscribe()
     }
 
     pub fn respond_approval(&self, request_id: &str, decision: McpApprovalDecision) -> bool {
@@ -323,21 +388,31 @@ impl McpRuntime {
 
         let mut tools = vec![
             McpToolSpec {
+                name: "list_groups".into(),
+                description: "List saved host groups with hierarchical paths (e.g. 'ts', 'ts/es') and host counts.".into(),
+                scope: "hosts:read".into(),
+                read_only: true,
+                destructive: false,
+                input_schema: serde_json::json!({ "type": "object", "properties": {} }),
+            },
+            McpToolSpec {
                 name: "list_hosts".into(),
-                description: "List saved SSH hosts and metadata summary (never returns credentials).".into(),
+                description: "List saved SSH hosts with groupName/groupPath and metadata summary (never returns credentials). Supports filtering by group, query, or tag.".into(),
                 scope: "hosts:read".into(),
                 read_only: true,
                 destructive: false,
                 input_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
-                        "tag": { "type": "string", "description": "Optional tag filter" }
+                        "group": { "type": "string", "description": "Optional group name, hierarchical path (e.g. 'ts' or 'ts/es'), or groupId; parent group matches nested child groups" },
+                        "query": { "type": "string", "description": "Optional case-insensitive substring match against label, address, groupPath, or tags" },
+                        "tag": { "type": "string", "description": "Optional exact tag filter" }
                     }
                 }),
             },
             McpToolSpec {
                 name: "get_host".into(),
-                description: "Get sanitized configuration summary for a host by id or label (never returns credentials).".into(),
+                description: "Get sanitized configuration summary for a host by hostId or label (with optional group disambiguator; never returns credentials).".into(),
                 scope: "hosts:read".into(),
                 read_only: true,
                 destructive: false,
@@ -345,9 +420,32 @@ impl McpRuntime {
                     "type": "object",
                     "properties": {
                         "hostId": { "type": "string" },
-                        "label": { "type": "string" }
+                        "label": { "type": "string" },
+                        "group": { "type": "string", "description": "Optional group name/path to disambiguate duplicate host labels across groups" }
                     }
                 }),
+            },
+            McpToolSpec {
+                name: "list_snippets".into(),
+                description: "List saved reusable command snippets with optional query/tag filter.".into(),
+                scope: "hosts:read".into(),
+                read_only: true,
+                destructive: false,
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string" },
+                        "tag": { "type": "string" }
+                    }
+                }),
+            },
+            McpToolSpec {
+                name: "list_port_forwards".into(),
+                description: "List saved SSH port-forwarding rules merged with live runtime status (needed to obtain ruleId for start/stop_port_forward).".into(),
+                scope: "hosts:read".into(),
+                read_only: true,
+                destructive: false,
+                input_schema: serde_json::json!({ "type": "object", "properties": {} }),
             },
             McpToolSpec {
                 name: "list_sessions".into(),
@@ -359,7 +457,7 @@ impl McpRuntime {
             },
             McpToolSpec {
                 name: "read_terminal_output".into(),
-                description: "Read recent terminal output tail bounded by maxLines and maxBytes (sets truncated=true when capped).".into(),
+                description: "Read recent terminal output tail bounded by maxLines and maxBytes (strips ANSI/OSC escape codes by default; sets truncated=true when capped).".into(),
                 scope: "sessions:read".into(),
                 read_only: true,
                 destructive: false,
@@ -369,7 +467,37 @@ impl McpRuntime {
                     "properties": {
                         "sessionId": { "type": "string" },
                         "maxLines": { "type": "integer", "minimum": 1, "maximum": 10000 },
-                        "maxBytes": { "type": "integer", "minimum": 1, "maximum": 1048576 }
+                        "maxBytes": { "type": "integer", "minimum": 1, "maximum": 1048576 },
+                        "stripAnsi": { "type": "boolean", "description": "Strip ANSI color and OSC control sequences (default true)" }
+                    }
+                }),
+            },
+            McpToolSpec {
+                name: "get_host_stats".into(),
+                description: "Collect live CPU, memory, root disk usage, load average, and uptime from an active SSH terminal session.".into(),
+                scope: "sessions:read".into(),
+                read_only: true,
+                destructive: false,
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "required": ["sessionId"],
+                    "properties": {
+                        "sessionId": { "type": "string" }
+                    }
+                }),
+            },
+            McpToolSpec {
+                name: "focus_session".into(),
+                description: "Switch the flip UI to a session's tab/pane and optionally bring the flip window to the front for live demonstration.".into(),
+                scope: "sessions:read".into(),
+                read_only: true,
+                destructive: false,
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "required": ["sessionId"],
+                    "properties": {
+                        "sessionId": { "type": "string" },
+                        "bringToFront": { "type": "boolean", "description": "Raise and focus the flip window (default true)" }
                     }
                 }),
             },
@@ -407,7 +535,8 @@ impl McpRuntime {
                     "required": ["logId"],
                     "properties": {
                         "logId": { "type": "string" },
-                        "maxBytes": { "type": "integer", "minimum": 1, "maximum": 1048576 }
+                        "maxBytes": { "type": "integer", "minimum": 1, "maximum": 1048576 },
+                        "stripAnsi": { "type": "boolean", "description": "Strip ANSI/OSC sequences (default true)" }
                     }
                 }),
             },
@@ -422,13 +551,14 @@ impl McpRuntime {
                     "properties": {
                         "cwd": { "type": "string" },
                         "cols": { "type": "integer" },
-                        "rows": { "type": "integer" }
+                        "rows": { "type": "integer" },
+                        "bringToFront": { "type": "boolean", "description": "Raise the flip window so user can watch live (default true)" }
                     }
                 }),
             },
             McpToolSpec {
                 name: "connect_host".into(),
-                description: "Connect to a saved SSH host by hostId or label (appears as an MCP-badged tab).".into(),
+                description: "Connect to a saved SSH host by hostId or label (+ optional group), waits for SSH shell readiness by default, and opens/focuses an MCP-badged tab in flip.".into(),
                 scope: "sessions:write".into(),
                 read_only: false,
                 destructive: false,
@@ -437,8 +567,31 @@ impl McpRuntime {
                     "properties": {
                         "hostId": { "type": "string" },
                         "label": { "type": "string" },
+                        "group": { "type": "string", "description": "Optional group name/path (e.g. 'ts') to disambiguate hosts with identical labels" },
+                        "reuseExisting": { "type": "boolean", "description": "If true (default), reuse and focus an already-running SSH session for this host instead of opening a duplicate tab" },
+                        "bringToFront": { "type": "boolean", "description": "Raise the flip window so user can watch live (default true)" },
+                        "waitReadySecs": { "type": "integer", "minimum": 0, "maximum": 60, "description": "Wait up to N seconds for SSH handshake & shell prompt readiness before returning (default 15)" },
                         "cols": { "type": "integer" },
                         "rows": { "type": "integer" }
+                    }
+                }),
+            },
+            McpToolSpec {
+                name: "open_group_split".into(),
+                description: "Open multiple SSH hosts (from a group like 'ts/es' or explicit hostIds) together in ONE multi-pane split tab in flip for live side-by-side inspection or demonstration.".into(),
+                scope: "sessions:write".into(),
+                read_only: false,
+                destructive: false,
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "group": { "type": "string", "description": "Group name or path (e.g. 'ts/es' or 'ts')" },
+                        "hostIds": { "type": "array", "items": { "type": "string" }, "description": "Optional explicit hostIds list instead of group" },
+                        "maxHosts": { "type": "integer", "minimum": 1, "maximum": 6, "description": "Maximum panes to open in one split tab (default 4, max 6)" },
+                        "direction": { "type": "string", "enum": ["grid", "horizontal", "vertical"], "description": "Split layout arrangement (default 'grid')" },
+                        "reuseExisting": { "type": "boolean", "description": "Reuse already-running SSH sessions for matching hosts (default true)" },
+                        "bringToFront": { "type": "boolean", "description": "Raise flip window to front (default true)" },
+                        "waitReadySecs": { "type": "integer", "minimum": 0, "maximum": 60, "description": "Wait up to N seconds for SSH readiness across all panes (default 15)" }
                     }
                 }),
             },
@@ -456,7 +609,7 @@ impl McpRuntime {
             },
             McpToolSpec {
                 name: "run_command".into(),
-                description: "Run a shell command in an active session with bounded timeout and output cap (requires UI confirmation).".into(),
+                description: "Run a shell command in an active session with bounded timeout, real exit code, and clean ANSI-stripped output (requires UI confirmation).".into(),
                 scope: "sessions:exec".into(),
                 read_only: false,
                 destructive: true,
@@ -467,7 +620,9 @@ impl McpRuntime {
                         "sessionId": { "type": "string" },
                         "command": { "type": "string" },
                         "timeoutSecs": { "type": "integer", "minimum": 1, "maximum": 600 },
-                        "maxBytes": { "type": "integer", "minimum": 1, "maximum": 1048576 }
+                        "maxBytes": { "type": "integer", "minimum": 1, "maximum": 1048576 },
+                        "stripAnsi": { "type": "boolean", "description": "Strip ANSI/OSC escape sequences and wrapper echo (default true)" },
+                        "bringToFront": { "type": "boolean", "description": "Focus this terminal tab & raise flip window so user watches command run live (default false)" }
                     }
                 }),
             },
@@ -503,6 +658,42 @@ impl McpRuntime {
                 }),
             },
             McpToolSpec {
+                name: "list_sftp_sessions".into(),
+                description: "List active SFTP sessions (returns sftpId, hostId, label, cwd).".into(),
+                scope: "sftp:read".into(),
+                read_only: true,
+                destructive: false,
+                input_schema: serde_json::json!({ "type": "object", "properties": {} }),
+            },
+            McpToolSpec {
+                name: "open_sftp".into(),
+                description: "Open (or reuse an existing) SFTP session for a saved host by hostId, label (+ optional group), or active SSH sessionId.".into(),
+                scope: "sftp:read".into(),
+                read_only: false,
+                destructive: false,
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "hostId": { "type": "string" },
+                        "label": { "type": "string" },
+                        "group": { "type": "string" },
+                        "reuseSessionId": { "type": "string", "description": "Optional active SSH sessionId to multiplex the SFTP channel over" }
+                    }
+                }),
+            },
+            McpToolSpec {
+                name: "close_sftp".into(),
+                description: "Close an active SFTP session by sftpId.".into(),
+                scope: "sftp:write".into(),
+                read_only: false,
+                destructive: false,
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "required": ["sftpId"],
+                    "properties": { "sftpId": { "type": "string" } }
+                }),
+            },
+            McpToolSpec {
                 name: "sftp_list".into(),
                 description: "List remote directory entries over an active SFTP session.".into(),
                 scope: "sftp:read".into(),
@@ -535,7 +726,7 @@ impl McpRuntime {
             },
             McpToolSpec {
                 name: "sftp_write_file".into(),
-                description: "Write text content to a remote file over SFTP (requires explicit UI confirmation).".into(),
+                description: "Write text content to a remote file over SFTP with inline Diff preview in UI confirmation and automatic .bak.<timestamp> backup (backup defaults to true).".into(),
                 scope: "sftp:write".into(),
                 read_only: false,
                 destructive: true,
@@ -545,7 +736,40 @@ impl McpRuntime {
                     "properties": {
                         "sftpId": { "type": "string" },
                         "remotePath": { "type": "string" },
-                        "content": { "type": "string" }
+                        "content": { "type": "string" },
+                        "backup": { "type": "boolean", "description": "If true (default) and target file exists, save a timestamped .bak backup before overwriting" }
+                    }
+                }),
+            },
+            McpToolSpec {
+                name: "sftp_patch_file".into(),
+                description: "Safely patch specific text blocks inside an existing remote file over SFTP (exact search-and-replace with uniqueness check, colored Diff approval card, and automatic .bak.<timestamp> backup). Preferred over sftp_write_file for large configs like nginx.conf.".into(),
+                scope: "sftp:write".into(),
+                read_only: false,
+                destructive: true,
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "required": ["sftpId", "remotePath"],
+                    "properties": {
+                        "sftpId": { "type": "string" },
+                        "remotePath": { "type": "string" },
+                        "oldText": { "type": "string", "description": "Shorthand single edit: exact existing text to replace" },
+                        "newText": { "type": "string", "description": "Shorthand single edit: replacement text" },
+                        "replaceAll": { "type": "boolean", "description": "For shorthand single edit: replace all occurrences (default false)" },
+                        "edits": {
+                            "type": "array",
+                            "description": "Batch of atomic { oldText, newText, replaceAll? } hunks applied in order",
+                            "items": {
+                                "type": "object",
+                                "required": ["oldText", "newText"],
+                                "properties": {
+                                    "oldText": { "type": "string" },
+                                    "newText": { "type": "string" },
+                                    "replaceAll": { "type": "boolean" }
+                                }
+                            }
+                        },
+                        "backup": { "type": "boolean", "description": "Save a timestamped .bak backup before applying patch (default true)" }
                     }
                 }),
             },
@@ -610,7 +834,13 @@ impl McpRuntime {
             McpResourceSpec {
                 uri: "flip://hosts".into(),
                 name: "Saved SSH Hosts".into(),
-                description: "Sanitized list of saved hosts (no passwords or keys).".into(),
+                description: "Sanitized list of saved hosts with groupName and groupPath (no passwords or keys).".into(),
+                mime_type: "application/json".into(),
+            },
+            McpResourceSpec {
+                uri: "flip://groups".into(),
+                name: "Host Groups".into(),
+                description: "Hierarchical host group tree with full paths and member counts.".into(),
                 mime_type: "application/json".into(),
             },
             McpResourceSpec {
@@ -620,12 +850,239 @@ impl McpRuntime {
                 mime_type: "application/json".into(),
             },
             McpResourceSpec {
+                uri: "flip://sftp".into(),
+                name: "Active SFTP Sessions".into(),
+                description: "Currently open SFTP sessions (sftpId, hostId, label, cwd).".into(),
+                mime_type: "application/json".into(),
+            },
+            McpResourceSpec {
+                uri: "flip://port-forwards".into(),
+                name: "Port Forwarding Rules".into(),
+                description: "Saved SSH port forwarding rules merged with live runtime status.".into(),
+                mime_type: "application/json".into(),
+            },
+            McpResourceSpec {
                 uri: "flip://history/all".into(),
                 name: "Recent Command History".into(),
                 description: "Recent FTS5 command history (secret commands excluded). Use flip://history/{hostId} for a specific host.".into(),
                 mime_type: "application/json".into(),
             },
         ]
+    }
+
+    pub fn prompt_catalog(&self) -> Vec<McpPromptSpec> {
+        vec![
+            McpPromptSpec {
+                name: "safe_edit_service_config".into(),
+                description: "Safely inspect, patch (with automatic .bak backup & Diff approval), validate (e.g. nginx -t), and reload a remote service config via flip MCP.".into(),
+                arguments: vec![
+                    McpPromptArgSpec {
+                        name: "host".into(),
+                        description: "Target host label or hostId (e.g. 'gateway')".into(),
+                        required: true,
+                    },
+                    McpPromptArgSpec {
+                        name: "group".into(),
+                        description: "Optional host group name or path (e.g. 'ts')".into(),
+                        required: false,
+                    },
+                    McpPromptArgSpec {
+                        name: "config_path".into(),
+                        description: "Remote configuration file path (e.g. '/etc/nginx/nginx.conf')".into(),
+                        required: true,
+                    },
+                    McpPromptArgSpec {
+                        name: "service_name".into(),
+                        description: "Optional service name (e.g. 'nginx', 'redis', 'haproxy')".into(),
+                        required: false,
+                    },
+                    McpPromptArgSpec {
+                        name: "goal".into(),
+                        description: "Desired optimization or change goal".into(),
+                        required: true,
+                    },
+                ],
+            },
+            McpPromptSpec {
+                name: "diagnose_host_health".into(),
+                description: "Read-only Linux/macOS host health check (CPU, memory, disk, load, failed services, recent logs) displayed live in flip.".into(),
+                arguments: vec![
+                    McpPromptArgSpec {
+                        name: "host".into(),
+                        description: "Target host label or hostId".into(),
+                        required: true,
+                    },
+                    McpPromptArgSpec {
+                        name: "group".into(),
+                        description: "Optional host group name or path".into(),
+                        required: false,
+                    },
+                ],
+            },
+            McpPromptSpec {
+                name: "multi_host_cluster_check".into(),
+                description: "Open all hosts in a flip group (e.g. 'ts/es') side-by-side in a split-pane tab and run read-only cluster comparison checks.".into(),
+                arguments: vec![
+                    McpPromptArgSpec {
+                        name: "group".into(),
+                        description: "Target group name or path (e.g. 'ts/es')".into(),
+                        required: true,
+                    },
+                    McpPromptArgSpec {
+                        name: "check_command".into(),
+                        description: "Optional read-only command to inspect on each host (default: uptime, disk & memory)".into(),
+                        required: false,
+                    },
+                ],
+            },
+            McpPromptSpec {
+                name: "live_terminal_demo".into(),
+                description: "Bring flip to the foreground, open/focus the target host, and narrate + run commands step by step for the user to watch live.".into(),
+                arguments: vec![
+                    McpPromptArgSpec {
+                        name: "host".into(),
+                        description: "Target host label or hostId".into(),
+                        required: true,
+                    },
+                    McpPromptArgSpec {
+                        name: "group".into(),
+                        description: "Optional host group name or path".into(),
+                        required: false,
+                    },
+                    McpPromptArgSpec {
+                        name: "task".into(),
+                        description: "What to demonstrate live on the host".into(),
+                        required: true,
+                    },
+                ],
+            },
+        ]
+    }
+
+    pub fn render_prompt(
+        &self,
+        name: &str,
+        args: &serde_json::Value,
+    ) -> Result<McpPromptRendered, (&'static str, String)> {
+        let arg = |k: &str| -> String {
+            args.get(k)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string()
+        };
+        match name {
+            "safe_edit_service_config" => {
+                let host = arg("host");
+                let group = arg("group");
+                let config_path = arg("config_path");
+                let service = arg("service_name");
+                let goal = arg("goal");
+                if host.is_empty() || config_path.is_empty() || goal.is_empty() {
+                    return Err((
+                        "INVALID_ARGUMENT",
+                        "safe_edit_service_config requires arguments: host, config_path, goal".into(),
+                    ));
+                }
+                let host_ref = if group.is_empty() {
+                    format!("host '{host}'")
+                } else {
+                    format!("host '{group}/{host}'")
+                };
+                let svc_hint = if service.is_empty() {
+                    "the target service".to_string()
+                } else {
+                    format!("service '{service}'")
+                };
+                Ok(McpPromptRendered {
+                    description: format!("Safe config edit workflow for {config_path} on {host_ref}"),
+                    user_message: format!(
+                        "Safely update `{config_path}` on {host_ref} ({svc_hint}) with goal: {goal}.\n\n\
+                         Follow this exact flip MCP workflow:\n\
+                         1. Locate the exact host with `list_hosts` / `get_host` (passing `group` if provided so there is zero ambiguity).\n\
+                         2. Open SFTP with `open_sftp` and read `{config_path}` (and any included sub-configs if relevant) via `sftp_read_file`.\n\
+                         3. Summarize the current config issues and proposed changes clearly before editing.\n\
+                         4. Apply minimal, targeted edits with `sftp_patch_file(..., backup: true)` so the user reviews an exact colored Diff card and flip automatically writes a `.bak.<timestamp>` rollback file.\n\
+                         5. Connect/focus the host in flip with `connect_host(..., bringToFront: true)` and validate config syntax FIRST (e.g. `nginx -t` for nginx) via `run_command(..., bringToFront: true)`.\n\
+                         6. ONLY if validation exits with code 0, reload {svc_hint} gracefully (never blind restart without validation). If validation fails, report the error and offer rollback from `backupPath`."
+                    ),
+                })
+            }
+            "diagnose_host_health" => {
+                let host = arg("host");
+                let group = arg("group");
+                if host.is_empty() {
+                    return Err(("INVALID_ARGUMENT", "diagnose_host_health requires argument: host".into()));
+                }
+                let host_ref = if group.is_empty() {
+                    format!("host '{host}'")
+                } else {
+                    format!("host '{group}/{host}'")
+                };
+                Ok(McpPromptRendered {
+                    description: format!("Read-only health inspection for {host_ref}"),
+                    user_message: format!(
+                        "Run a read-only health diagnosis on {host_ref} using flip MCP:\n\
+                         1. Resolve the host (`get_host`) and connect/focus it in flip (`connect_host`, `bringToFront: true`).\n\
+                         2. Collect live metrics via `get_host_stats`.\n\
+                         3. Run bounded read-only checks (`uptime`, `df -h`, `free -h`, top CPU/memory processes, and failed systemd units / recent error logs if applicable) — do NOT mutate system state or restart services.\n\
+                         4. Present a concise Chinese summary table highlighting bottlenecks, anomalies, and safe next actions."
+                    ),
+                })
+            }
+            "multi_host_cluster_check" => {
+                let group = arg("group");
+                let cmd = arg("check_command");
+                if group.is_empty() {
+                    return Err((
+                        "INVALID_ARGUMENT",
+                        "multi_host_cluster_check requires argument: group".into(),
+                    ));
+                }
+                let inspect = if cmd.is_empty() {
+                    "uptime && free -h && df -h /".to_string()
+                } else {
+                    cmd
+                };
+                Ok(McpPromptRendered {
+                    description: format!("Multi-host split-pane inspection for group '{group}'"),
+                    user_message: format!(
+                        "Inspect all hosts in flip group '{group}' side-by-side:\n\
+                         1. Call `list_hosts(group: \"{group}\")` to confirm cluster members.\n\
+                         2. Call `open_group_split(group: \"{group}\", direction: \"grid\", bringToFront: true)` so all cluster nodes open together in one split-pane tab in flip.\n\
+                         3. Collect `get_host_stats` and run the read-only check `{inspect}` on each ready session.\n\
+                         4. Present a clean per-host comparison table highlighting outliers or unhealthy nodes."
+                    ),
+                })
+            }
+            "live_terminal_demo" => {
+                let host = arg("host");
+                let group = arg("group");
+                let task = arg("task");
+                if host.is_empty() || task.is_empty() {
+                    return Err((
+                        "INVALID_ARGUMENT",
+                        "live_terminal_demo requires arguments: host, task".into(),
+                    ));
+                }
+                let host_ref = if group.is_empty() {
+                    format!("host '{host}'")
+                } else {
+                    format!("host '{group}/{host}'")
+                };
+                Ok(McpPromptRendered {
+                    description: format!("Foreground live terminal demonstration on {host_ref}"),
+                    user_message: format!(
+                        "Demonstrate '{task}' live inside flip on {host_ref}:\n\
+                         1. Call `connect_host` (with `group` if specified, `bringToFront: true`, `waitReadySecs: 15`) so flip comes to front with an MCP-badged tab ready to watch.\n\
+                         2. Before each step, briefly explain what the command checks or does.\n\
+                         3. Execute concise, transparent commands with `run_command(..., bringToFront: true)` so the user sees every command and output live in flip.\n\
+                         4. Summarize the final verified result clearly."
+                    ),
+                })
+            }
+            other => Err(("NOT_FOUND", format!("unknown MCP prompt '{other}'"))),
+        }
     }
 
     async fn request_ui_approval(
@@ -777,6 +1234,29 @@ impl McpRuntime {
                 let res = self.resource_catalog();
                 McpControlRpcResponse::success(serde_json::to_value(res).unwrap_or_default())
             }
+            "prompts/list" => {
+                let prompts = self.prompt_catalog();
+                McpControlRpcResponse::success(serde_json::to_value(prompts).unwrap_or_default())
+            }
+            "prompts/get" => {
+                let name = req
+                    .params
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let args = req
+                    .params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                match self.render_prompt(name, &args) {
+                    Ok(rendered) => {
+                        McpControlRpcResponse::success(serde_json::to_value(rendered).unwrap_or_default())
+                    }
+                    Err((code, msg)) => McpControlRpcResponse::err(code, msg),
+                }
+            }
             "resources/read" => self.handle_resource_read(&req.caller, &req.params, &settings).await,
             "tools/call" => self.handle_tool_call(&req.caller, &req.params, &settings).await,
             other => McpControlRpcResponse::err(
@@ -797,10 +1277,15 @@ impl McpRuntime {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .trim();
-        let required_scope = if uri == "flip://hosts" {
+        let required_scope = if uri == "flip://hosts"
+            || uri == "flip://groups"
+            || uri == "flip://port-forwards"
+        {
             "hosts:read"
         } else if uri == "flip://sessions" {
             "sessions:read"
+        } else if uri == "flip://sftp" {
+            "sftp:read"
         } else if uri.starts_with("flip://history/") {
             "history:read"
         } else {
@@ -833,16 +1318,31 @@ impl McpRuntime {
         };
 
         let res: FlipResult<serde_json::Value> = if uri == "flip://hosts" {
+            let groups = self.store.list_groups().unwrap_or_default();
+            let gmap = build_group_path_map(&groups);
             self.store.list_hosts().map(|hosts| {
                 let sanitized: Vec<serde_json::Value> = hosts
                     .into_iter()
-                    .map(sanitize_host_for_mcp)
+                    .map(|h| sanitize_host_for_mcp(h, &gmap))
                     .collect();
                 serde_json::json!({ "hosts": sanitized })
+            })
+        } else if uri == "flip://groups" {
+            let hosts = self.store.list_hosts().unwrap_or_default();
+            self.store.list_groups().map(|groups| {
+                serde_json::json!({ "groups": summarize_groups_for_mcp(&groups, &hosts) })
             })
         } else if uri == "flip://sessions" {
             let sessions = self.sessions.list_sessions();
             Ok(serde_json::json!({ "sessions": sessions }))
+        } else if uri == "flip://sftp" {
+            let sessions = self.sftp.list_sessions();
+            Ok(serde_json::json!({ "sessions": sessions }))
+        } else if uri == "flip://port-forwards" {
+            let states = self.pf.list_states();
+            self.store.list_port_forward_rules().map(|rules| {
+                serde_json::json!({ "rules": summarize_pf_rules_for_mcp(rules, &states) })
+            })
         } else {
             let host_key = uri.strip_prefix("flip://history/").unwrap_or("all");
             let host_filter = if host_key == "all" || host_key.is_empty() {
@@ -1079,17 +1579,71 @@ impl McpRuntime {
         settings: &crate::store::settings::McpSettings,
     ) -> McpControlRpcResponse {
         match tool {
+            "list_groups" => {
+                let hosts = self.store.list_hosts().unwrap_or_default();
+                match self.store.list_groups() {
+                    Ok(groups) => {
+                        let out = summarize_groups_for_mcp(&groups, &hosts);
+                        McpControlRpcResponse::success(serde_json::json!({
+                            "groups": out,
+                            "count": out.len(),
+                            "truncated": false
+                        }))
+                    }
+                    Err(e) => McpControlRpcResponse::err("STORAGE_ERROR", e.to_string()),
+                }
+            }
             "list_hosts" => {
-                let tag_filter = args.get("tag").and_then(|v| v.as_str()).map(str::trim);
+                let group_filter = args
+                    .get("group")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let query_filter = args
+                    .get("query")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty());
+                let tag_filter = args
+                    .get("tag")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let groups = self.store.list_groups().unwrap_or_default();
+                let gmap = build_group_path_map(&groups);
                 match self.store.list_hosts() {
                     Ok(hosts) => {
                         let out: Vec<serde_json::Value> = hosts
                             .into_iter()
                             .filter(|h| {
-                                tag_filter
-                                    .is_none_or(|tg| tg.is_empty() || h.tags.iter().any(|x| x == tg))
+                                if let Some(gf) = group_filter
+                                    && !host_matches_group(h, gf, &gmap)
+                                {
+                                    return false;
+                                }
+                                if let Some(tg) = tag_filter
+                                    && !h.tags.iter().any(|x| x.eq_ignore_ascii_case(tg))
+                                {
+                                    return false;
+                                }
+                                if let Some(ref q) = query_filter {
+                                    let gpath = h
+                                        .group_id
+                                        .as_deref()
+                                        .and_then(|gid| gmap.get(gid))
+                                        .map(|(_, p)| p.as_str())
+                                        .unwrap_or("");
+                                    let hit = h.label.to_ascii_lowercase().contains(q)
+                                        || h.address.to_ascii_lowercase().contains(q)
+                                        || gpath.to_ascii_lowercase().contains(q)
+                                        || h.tags.iter().any(|t| t.to_ascii_lowercase().contains(q));
+                                    if !hit {
+                                        return false;
+                                    }
+                                }
+                                true
                             })
-                            .map(sanitize_host_for_mcp)
+                            .map(|h| sanitize_host_for_mcp(h, &gmap))
                             .collect();
                         McpControlRpcResponse::success(serde_json::json!({
                             "hosts": out,
@@ -1103,17 +1657,71 @@ impl McpRuntime {
             "get_host" => {
                 let host_id = args.get("hostId").and_then(|v| v.as_str());
                 let label = args.get("label").and_then(|v| v.as_str());
-                let hosts = match self.store.list_hosts() {
-                    Ok(h) => h,
-                    Err(e) => return McpControlRpcResponse::err("STORAGE_ERROR", e.to_string()),
-                };
-                let found = hosts.into_iter().find(|h| {
-                    host_id.is_some_and(|id| h.id == id)
-                        || label.is_some_and(|l| h.label.eq_ignore_ascii_case(l))
-                });
-                match found {
-                    Some(h) => McpControlRpcResponse::success(sanitize_host_for_mcp(h)),
-                    None => McpControlRpcResponse::err("NOT_FOUND", "host not found"),
+                let group = args.get("group").and_then(|v| v.as_str());
+                let groups = self.store.list_groups().unwrap_or_default();
+                let gmap = build_group_path_map(&groups);
+                match resolve_host_for_mcp(&self.store, host_id, label, group, &gmap) {
+                    Ok(h) => McpControlRpcResponse::success(sanitize_host_for_mcp(h, &gmap)),
+                    Err((code, msg)) => McpControlRpcResponse::err(code, msg),
+                }
+            }
+            "list_snippets" => {
+                let query = args
+                    .get("query")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty());
+                let tag = args
+                    .get("tag")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                match self.store.list_snippets() {
+                    Ok(snips) => {
+                        let out: Vec<serde_json::Value> = snips
+                            .into_iter()
+                            .filter(|s| {
+                                if let Some(tg) = tag
+                                    && !s.tags.iter().any(|x| x.eq_ignore_ascii_case(tg))
+                                {
+                                    return false;
+                                }
+                                if let Some(ref q) = query {
+                                    let hit = s.label.to_ascii_lowercase().contains(q)
+                                        || s.script.to_ascii_lowercase().contains(q)
+                                        || s.folder
+                                            .as_deref()
+                                            .is_some_and(|f| f.to_ascii_lowercase().contains(q))
+                                        || s.tags.iter().any(|x| x.to_ascii_lowercase().contains(q));
+                                    if !hit {
+                                        return false;
+                                    }
+                                }
+                                true
+                            })
+                            .map(|s| serde_json::to_value(s).unwrap_or_default())
+                            .collect();
+                        McpControlRpcResponse::success(serde_json::json!({
+                            "snippets": out,
+                            "count": out.len(),
+                            "truncated": false
+                        }))
+                    }
+                    Err(e) => McpControlRpcResponse::err("STORAGE_ERROR", e.to_string()),
+                }
+            }
+            "list_port_forwards" => {
+                let states = self.pf.list_states();
+                match self.store.list_port_forward_rules() {
+                    Ok(rules) => {
+                        let out = summarize_pf_rules_for_mcp(rules, &states);
+                        McpControlRpcResponse::success(serde_json::json!({
+                            "rules": out,
+                            "count": out.len(),
+                            "truncated": false
+                        }))
+                    }
+                    Err(e) => McpControlRpcResponse::err("STORAGE_ERROR", e.to_string()),
                 }
             }
             "list_sessions" => {
@@ -1138,14 +1746,62 @@ impl McpRuntime {
                     .and_then(|v| v.as_u64())
                     .map(|v| (v as usize).min(settings.max_output_bytes))
                     .unwrap_or(settings.max_output_bytes);
+                let strip_ansi = args
+                    .get("stripAnsi")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
                 match self.sessions.read_terminal_tail(sid, max_lines, max_bytes) {
-                    Ok((output, truncated)) => McpControlRpcResponse::success(serde_json::json!({
-                        "sessionId": sid,
-                        "output": output,
-                        "bytes": output.len(),
-                        "truncated": truncated
-                    })),
+                    Ok((raw_output, truncated)) => {
+                        let output = if strip_ansi {
+                            strip_ansi_and_osc(&raw_output)
+                        } else {
+                            raw_output
+                        };
+                        McpControlRpcResponse::success(serde_json::json!({
+                            "sessionId": sid,
+                            "output": output,
+                            "bytes": output.len(),
+                            "truncated": truncated,
+                            "ansiStripped": strip_ansi
+                        }))
+                    }
                     Err(e) => McpControlRpcResponse::err("SESSION_ERROR", e.to_string()),
+                }
+            }
+            "get_host_stats" => {
+                let Some(sid) = args.get("sessionId").and_then(|v| v.as_str()) else {
+                    return McpControlRpcResponse::err("INVALID_ARGUMENT", "missing sessionId");
+                };
+                match self.sessions.collect_session_host_stats(sid).await {
+                    Ok(stats) => {
+                        McpControlRpcResponse::success(serde_json::to_value(stats).unwrap_or_default())
+                    }
+                    Err(e) => McpControlRpcResponse::err("SESSION_ERROR", e.to_string()),
+                }
+            }
+            "focus_session" => {
+                let Some(sid) = args.get("sessionId").and_then(|v| v.as_str()) else {
+                    return McpControlRpcResponse::err("INVALID_ARGUMENT", "missing sessionId");
+                };
+                let bring_to_front = args
+                    .get("bringToFront")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                match self.sessions.get_session(sid) {
+                    Ok(info) => {
+                        let _ = self.mcp_focus_tx.send(McpFocusSessionEvent {
+                            session_id: sid.to_string(),
+                            bring_to_front,
+                            client_name: client_name.to_string(),
+                        });
+                        McpControlRpcResponse::success(serde_json::json!({
+                            "sessionId": sid,
+                            "title": info.title,
+                            "focused": true,
+                            "broughtToFront": bring_to_front
+                        }))
+                    }
+                    Err(_) => McpControlRpcResponse::err("NOT_FOUND", "session not found"),
                 }
             }
             "search_command_history" => {
@@ -1182,6 +1838,10 @@ impl McpRuntime {
                     .and_then(|v| v.as_u64())
                     .map(|v| (v as usize).min(settings.max_output_bytes))
                     .unwrap_or(settings.max_output_bytes);
+                let strip_ansi = args
+                    .get("stripAnsi")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
                 match read_session_log_events(&self.store, &self.data_dir, log_id, None, None, Some(64)) {
                     Ok(slice) => {
                         let mut text = String::new();
@@ -1201,12 +1861,18 @@ impl McpRuntime {
                                 text.push_str(&ev.data);
                             }
                         }
+                        let final_text = if strip_ansi {
+                            strip_ansi_and_osc(&text)
+                        } else {
+                            text
+                        };
                         McpControlRpcResponse::success(serde_json::json!({
                             "logId": log_id,
                             "incomplete": slice.incomplete,
-                            "output": text,
-                            "bytes": text.len(),
-                            "truncated": truncated
+                            "output": final_text,
+                            "bytes": final_text.len(),
+                            "truncated": truncated,
+                            "ansiStripped": strip_ansi
                         }))
                     }
                     Err(e) => McpControlRpcResponse::err("LOG_ERROR", e.to_string()),
@@ -1216,6 +1882,10 @@ impl McpRuntime {
                 let cwd = args.get("cwd").and_then(|v| v.as_str()).map(str::to_string);
                 let cols = args.get("cols").and_then(|v| v.as_u64()).unwrap_or(100) as u16;
                 let rows = args.get("rows").and_then(|v| v.as_u64()).unwrap_or(30) as u16;
+                let bring_to_front = args
+                    .get("bringToFront")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
                 let app_cfg = self.store.get_settings().unwrap_or_default();
                 let opts = LocalPtyOptions {
                     shell: app_cfg.terminal.custom_shell,
@@ -1231,6 +1901,7 @@ impl McpRuntime {
                         let _ = self.mcp_sessions_tx.send(McpSessionOpenedEvent {
                             info: info.clone(),
                             client_name: client_name.to_string(),
+                            bring_to_front,
                         });
                         McpControlRpcResponse::success(serde_json::json!({
                             "sessionId": info.session_id,
@@ -1243,26 +1914,68 @@ impl McpRuntime {
             "connect_host" => {
                 let host_id = args.get("hostId").and_then(|v| v.as_str());
                 let label = args.get("label").and_then(|v| v.as_str());
-                let hosts = match self.store.list_hosts() {
+                let group = args.get("group").and_then(|v| v.as_str());
+                let reuse_existing = args
+                    .get("reuseExisting")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let bring_to_front = args
+                    .get("bringToFront")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let wait_ready_secs = args
+                    .get("waitReadySecs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(15)
+                    .min(60);
+
+                let groups = self.store.list_groups().unwrap_or_default();
+                let gmap = build_group_path_map(&groups);
+                let target = match resolve_host_for_mcp(&self.store, host_id, label, group, &gmap) {
                     Ok(h) => h,
-                    Err(e) => return McpControlRpcResponse::err("STORAGE_ERROR", e.to_string()),
+                    Err((code, msg)) => return McpControlRpcResponse::err(code, msg),
                 };
-                let Some(target) = hosts.into_iter().find(|h| {
-                    host_id.is_some_and(|id| h.id == id)
-                        || label.is_some_and(|l| h.label.eq_ignore_ascii_case(l))
-                }) else {
-                    return McpControlRpcResponse::err("NOT_FOUND", "saved host not found");
+                let group_path = target
+                    .group_id
+                    .as_deref()
+                    .and_then(|gid| gmap.get(gid))
+                    .map(|(_, p)| p.clone());
+
+                if reuse_existing
+                    && let Some(existing) = self.sessions.list_sessions().into_iter().find(|s| {
+                        s.host_id.as_deref() == Some(target.id.as_str())
+                            && matches!(s.state, SessionState::Running)
+                    })
+                {
+                    let _ = self.mcp_focus_tx.send(McpFocusSessionEvent {
+                        session_id: existing.session_id.clone(),
+                        bring_to_front,
+                        client_name: client_name.to_string(),
+                    });
+                    return McpControlRpcResponse::success(serde_json::json!({
+                        "sessionId": existing.session_id,
+                        "hostLabel": target.label,
+                        "groupPath": group_path,
+                        "reused": true,
+                        "ready": true,
+                        "session": existing
+                    }));
+                }
+
+                let display_name = match &group_path {
+                    Some(gp) => format!("{gp}/{}", target.label),
+                    None => target.label.clone(),
                 };
                 if let Err((code, msg)) = self
                     .confirm_write_op(
                         client_id,
                         client_name,
                         "connect_host",
-                        format!("{} ({}:{})", target.label, target.address, target.port),
+                        format!("{display_name} ({}:{})", target.address, target.port),
                         None,
                         format!(
-                            "Open SSH connection to saved host '{}' ({}:{})",
-                            target.label, target.address, target.port
+                            "Open SSH connection to saved host '{display_name}' ({}:{})",
+                            target.address, target.port
                         ),
                         None,
                         settings.approval_timeout_secs,
@@ -1281,19 +1994,287 @@ impl McpRuntime {
                     ..Default::default()
                 };
                 match self.sessions.create_ssh_session(Arc::clone(&self.store), req) {
-                    Ok(info) => {
+                    Ok(mut info) => {
                         let _ = self.mcp_sessions_tx.send(McpSessionOpenedEvent {
                             info: info.clone(),
                             client_name: client_name.to_string(),
+                            bring_to_front,
                         });
+
+                        let mut ready = info.state == SessionState::Running;
+                        if wait_ready_secs > 0 && !ready {
+                            let deadline = Instant::now() + Duration::from_secs(wait_ready_secs);
+                            let mut reached_running_at: Option<Instant> = None;
+                            while Instant::now() < deadline {
+                                if let Ok(cur) = self.sessions.get_session(&info.session_id) {
+                                    info = cur;
+                                    match info.state {
+                                        SessionState::Running => {
+                                            ready = true;
+                                            let off = self
+                                                .sessions
+                                                .session_output_offset(&info.session_id)
+                                                .unwrap_or(0);
+                                            if off > 0 {
+                                                // Brief settle so remote login banner/prompt finishes printing
+                                                tokio::time::sleep(Duration::from_millis(250)).await;
+                                                break;
+                                            }
+                                            let first = *reached_running_at
+                                                .get_or_insert_with(Instant::now);
+                                            if first.elapsed() >= Duration::from_millis(1200) {
+                                                break;
+                                            }
+                                        }
+                                        SessionState::Failed | SessionState::Closed | SessionState::Exited => {
+                                            let err_msg = info
+                                                .error
+                                                .clone()
+                                                .unwrap_or_else(|| "SSH connection failed or closed".into());
+                                            return McpControlRpcResponse::err("SSH_CONNECT_FAILED", err_msg);
+                                        }
+                                        SessionState::Starting => {}
+                                    }
+                                }
+                                tokio::time::sleep(Duration::from_millis(80)).await;
+                            }
+                        }
+
                         McpControlRpcResponse::success(serde_json::json!({
                             "sessionId": info.session_id,
                             "hostLabel": target.label,
+                            "groupPath": group_path,
+                            "reused": false,
+                            "ready": ready,
                             "session": info
                         }))
                     }
                     Err(e) => McpControlRpcResponse::err("SSH_ERROR", e.to_string()),
                 }
+            }
+            "open_group_split" => {
+                let group_arg = args
+                    .get("group")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let host_ids_arg: Vec<String> = args
+                    .get("hostIds")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let max_hosts = args
+                    .get("maxHosts")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(4)
+                    .clamp(1, 6) as usize;
+                let direction = match args.get("direction").and_then(|v| v.as_str()).unwrap_or("grid") {
+                    "horizontal" => "horizontal",
+                    "vertical" => "vertical",
+                    _ => "grid",
+                };
+                let reuse_existing = args
+                    .get("reuseExisting")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let bring_to_front = args
+                    .get("bringToFront")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let wait_ready_secs = args
+                    .get("waitReadySecs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(15)
+                    .min(60);
+
+                if group_arg.is_none() && host_ids_arg.is_empty() {
+                    return McpControlRpcResponse::err(
+                        "INVALID_ARGUMENT",
+                        "provide either 'group' or non-empty 'hostIds'",
+                    );
+                }
+
+                let groups = self.store.list_groups().unwrap_or_default();
+                let gmap = build_group_path_map(&groups);
+                let all_hosts = match self.store.list_hosts() {
+                    Ok(h) => h,
+                    Err(e) => return McpControlRpcResponse::err("STORAGE_ERROR", e.to_string()),
+                };
+
+                let mut targets: Vec<crate::store::entities::HostRecord> = if !host_ids_arg.is_empty() {
+                    let mut picked = Vec::new();
+                    for id in &host_ids_arg {
+                        if let Some(h) = all_hosts.iter().find(|x| &x.id == id) {
+                            picked.push(h.clone());
+                        }
+                    }
+                    picked
+                } else {
+                    let gf = group_arg.unwrap();
+                    let mut matched: Vec<_> = all_hosts
+                        .into_iter()
+                        .filter(|h| host_matches_group(h, gf, &gmap))
+                        .collect();
+                    matched.sort_by(|a, b| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()));
+                    matched
+                };
+
+                let total_matched = targets.len();
+                if total_matched == 0 {
+                    return McpControlRpcResponse::err(
+                        "NOT_FOUND",
+                        "no saved hosts matched the requested group / hostIds",
+                    );
+                }
+                targets.truncate(max_hosts);
+
+                let tab_title = group_arg
+                    .map(|g| format!("{g} ({})", targets.len()))
+                    .unwrap_or_else(|| format!("Cluster ({})", targets.len()));
+                let summary_lines: Vec<String> = targets
+                    .iter()
+                    .map(|h| {
+                        let gp = h
+                            .group_id
+                            .as_deref()
+                            .and_then(|gid| gmap.get(gid))
+                            .map(|(_, p)| format!("{p}/"))
+                            .unwrap_or_default();
+                        format!("  - {gp}{} ({}:{})", h.label, h.address, h.port)
+                    })
+                    .collect();
+                let confirm_summary = format!(
+                    "Open {}-pane ({direction}) split tab '{tab_title}':\n{}",
+                    targets.len(),
+                    summary_lines.join("\n")
+                );
+
+                if let Err((code, msg)) = self
+                    .confirm_write_op(
+                        client_id,
+                        client_name,
+                        "open_group_split",
+                        tab_title.clone(),
+                        None,
+                        confirm_summary,
+                        None,
+                        settings.approval_timeout_secs,
+                    )
+                    .await
+                {
+                    return McpControlRpcResponse::err(code, msg);
+                }
+
+                let existing_sessions = self.sessions.list_sessions();
+                let mut opened: Vec<(crate::store::entities::HostRecord, SessionInfo, bool)> = Vec::new();
+                let mut errors: Vec<serde_json::Value> = Vec::new();
+
+                for target in targets {
+                    if reuse_existing
+                        && let Some(ex) = existing_sessions.iter().find(|s| {
+                            s.host_id.as_deref() == Some(target.id.as_str())
+                                && matches!(s.state, SessionState::Running)
+                        })
+                    {
+                        opened.push((target, ex.clone(), true));
+                        continue;
+                    }
+                    let req = SshConnectRequest {
+                        host_id: Some(target.id.clone()),
+                        enable_shell_integration: true,
+                        cols: 100,
+                        rows: 30,
+                        ..Default::default()
+                    };
+                    match self.sessions.create_ssh_session(Arc::clone(&self.store), req) {
+                        Ok(info) => opened.push((target, info, false)),
+                        Err(e) => errors.push(serde_json::json!({
+                            "hostId": target.id,
+                            "hostLabel": target.label,
+                            "error": e.to_string(),
+                        })),
+                    }
+                }
+
+                if opened.is_empty() {
+                    return McpControlRpcResponse::err(
+                        "SSH_ERROR",
+                        format!("failed to open any session in split group: {:?}", errors),
+                    );
+                }
+
+                let session_infos: Vec<SessionInfo> =
+                    opened.iter().map(|(_, info, _)| info.clone()).collect();
+                let _ = self.mcp_split_groups_tx.send(McpSplitGroupOpenedEvent {
+                    title: tab_title.clone(),
+                    sessions: session_infos,
+                    direction: direction.to_string(),
+                    client_name: client_name.to_string(),
+                    bring_to_front,
+                });
+
+                // Concurrently wait up to wait_ready_secs for newly created SSH sessions to reach Running
+                if wait_ready_secs > 0 {
+                    let deadline = Instant::now() + Duration::from_secs(wait_ready_secs);
+                    while Instant::now() < deadline {
+                        let mut all_settled = true;
+                        for (_, info, _) in &mut opened {
+                            if let Ok(cur) = self.sessions.get_session(&info.session_id) {
+                                *info = cur;
+                            }
+                            if info.state == SessionState::Starting {
+                                all_settled = false;
+                            }
+                        }
+                        if all_settled {
+                            tokio::time::sleep(Duration::from_millis(220)).await;
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                }
+
+                let mut ready_count = 0usize;
+                let items: Vec<serde_json::Value> = opened
+                    .into_iter()
+                    .map(|(h, info, reused)| {
+                        let ready = info.state == SessionState::Running;
+                        if ready {
+                            ready_count += 1;
+                        }
+                        let gp = h
+                            .group_id
+                            .as_deref()
+                            .and_then(|gid| gmap.get(gid))
+                            .map(|(_, p)| p.clone());
+                        serde_json::json!({
+                            "sessionId": info.session_id,
+                            "hostId": h.id,
+                            "hostLabel": h.label,
+                            "groupPath": gp,
+                            "reused": reused,
+                            "ready": ready,
+                            "state": info.state,
+                            "error": info.error,
+                        })
+                    })
+                    .collect();
+
+                McpControlRpcResponse::success(serde_json::json!({
+                    "title": tab_title,
+                    "direction": direction,
+                    "sessions": items,
+                    "readyCount": ready_count,
+                    "totalOpened": items.len(),
+                    "totalMatched": total_matched,
+                    "truncated": total_matched > items.len(),
+                    "errors": errors,
+                }))
             }
             "close_session" => {
                 let Some(sid) = args.get("sessionId").and_then(|v| v.as_str()) else {
@@ -1430,6 +2411,22 @@ impl McpRuntime {
                     .and_then(|v| v.as_u64())
                     .map(|v| (v as usize).min(settings.max_output_bytes))
                     .unwrap_or(settings.max_output_bytes);
+                let strip_ansi = args
+                    .get("stripAnsi")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let bring_to_front = args
+                    .get("bringToFront")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+
+                if bring_to_front {
+                    let _ = self.mcp_focus_tx.send(McpFocusSessionEvent {
+                        session_id: sid.to_string(),
+                        bring_to_front: true,
+                        client_name: client_name.to_string(),
+                    });
+                }
 
                 let lock = self.session_write_lock(sid);
                 let _guard = lock.lock().await;
@@ -1438,10 +2435,14 @@ impl McpRuntime {
                     Ok(o) => o,
                     Err(_) => return McpControlRpcResponse::err("SESSION_CLOSED", "session closed"),
                 };
+                let cmd_exec = cmd_trim.trim_end_matches([';', '\r', '\n', ' ']);
+                if cmd_exec.is_empty() {
+                    return McpControlRpcResponse::err("INVALID_ARGUMENT", "command cannot be empty");
+                }
                 let marker_id = new_uuid_v7().replace('-', "");
                 let end_marker = format!("__FLIP_MCP_DONE_{marker_id}__");
                 let wrapped = format!(
-                    "{cmd_trim}; printf '\\n{end_marker}:%d\\n' $?\r"
+                    "{cmd_exec}; printf '\\n{end_marker}:%d\\n' $?\r"
                 );
                 if let Err(e) = self.sessions.send_input(sid, wrapped.as_bytes().to_vec()) {
                     return McpControlRpcResponse::err("SESSION_ERROR", e.to_string());
@@ -1475,7 +2476,11 @@ impl McpRuntime {
                                     // Require a real numeric exit code so a PTY-wrapped echo containing `%d` never triggers early exit
                                     if let Ok(parsed_code) = code_str.parse::<i32>() {
                                         exit_code = Some(parsed_code);
-                                        let mut final_out = text_now[..pos].to_string();
+                                        let mut final_out = clean_run_command_output(
+                                            &text_now[..pos],
+                                            &end_marker,
+                                            strip_ansi,
+                                        );
                                         if final_out.len() > max_bytes {
                                             let mut cut = max_bytes;
                                             while cut > 0 && !final_out.is_char_boundary(cut) {
@@ -1491,7 +2496,8 @@ impl McpRuntime {
                                             "output": final_out,
                                             "bytes": final_out.len(),
                                             "truncated": truncated,
-                                            "timedOut": false
+                                            "timedOut": false,
+                                            "ansiStripped": strip_ansi
                                         }));
                                     }
                                 }
@@ -1508,7 +2514,8 @@ impl McpRuntime {
                     tokio::time::sleep(Duration::from_millis(30)).await;
                 }
 
-                let mut out_str = String::from_utf8_lossy(&collected).into_owned();
+                let raw_str = String::from_utf8_lossy(&collected);
+                let mut out_str = clean_run_command_output(&raw_str, &end_marker, strip_ansi);
                 if out_str.len() > max_bytes {
                     let mut cut = max_bytes;
                     while cut > 0 && !out_str.is_char_boundary(cut) {
@@ -1524,8 +2531,134 @@ impl McpRuntime {
                     "output": out_str,
                     "bytes": out_str.len(),
                     "truncated": truncated,
-                    "timedOut": true
+                    "timedOut": true,
+                    "ansiStripped": strip_ansi
                 }))
+            }
+            "list_sftp_sessions" => {
+                let sessions = self.sftp.list_sessions();
+                McpControlRpcResponse::success(serde_json::json!({
+                    "sessions": sessions,
+                    "count": sessions.len(),
+                    "truncated": false
+                }))
+            }
+            "open_sftp" => {
+                let host_id_arg = args.get("hostId").and_then(|v| v.as_str());
+                let label_arg = args.get("label").and_then(|v| v.as_str());
+                let group_arg = args.get("group").and_then(|v| v.as_str());
+                let reuse_sid_arg = args.get("reuseSessionId").and_then(|v| v.as_str());
+
+                let inferred_host_id: Option<String> = if host_id_arg.is_none()
+                    && label_arg.is_none()
+                    && let Some(rsid) = reuse_sid_arg
+                {
+                    self.sessions
+                        .get_session(rsid)
+                        .ok()
+                        .and_then(|s| s.host_id)
+                } else {
+                    None
+                };
+
+                let groups = self.store.list_groups().unwrap_or_default();
+                let gmap = build_group_path_map(&groups);
+                let target = match resolve_host_for_mcp(
+                    &self.store,
+                    host_id_arg.or(inferred_host_id.as_deref()),
+                    label_arg,
+                    group_arg,
+                    &gmap,
+                ) {
+                    Ok(h) => h,
+                    Err((code, msg)) => return McpControlRpcResponse::err(code, msg),
+                };
+
+                // Reuse already-open SFTP session to this host if present
+                if let Some(existing) = self
+                    .sftp
+                    .list_sessions()
+                    .into_iter()
+                    .find(|s| s.host_id.as_deref() == Some(target.id.as_str()))
+                {
+                    return McpControlRpcResponse::success(serde_json::json!({
+                        "sftpId": existing.sftp_id,
+                        "reused": true,
+                        "session": existing
+                    }));
+                }
+
+                let group_path = target
+                    .group_id
+                    .as_deref()
+                    .and_then(|gid| gmap.get(gid))
+                    .map(|(_, p)| p.clone());
+                let display_name = match &group_path {
+                    Some(gp) => format!("{gp}/{}", target.label),
+                    None => target.label.clone(),
+                };
+                if let Err((code, msg)) = self
+                    .confirm_write_op(
+                        client_id,
+                        client_name,
+                        "open_sftp",
+                        format!("{display_name} ({}:{})", target.address, target.port),
+                        None,
+                        format!(
+                            "Open SFTP session to saved host '{display_name}' ({}:{})",
+                            target.address, target.port
+                        ),
+                        None,
+                        settings.approval_timeout_secs,
+                    )
+                    .await
+                {
+                    return McpControlRpcResponse::err(code, msg);
+                }
+
+                let reuse_handle = reuse_sid_arg
+                    .and_then(|sid| self.sessions.get_ssh_handle(sid))
+                    .or_else(|| {
+                        self.sessions
+                            .list_sessions()
+                            .into_iter()
+                            .find(|s| {
+                                s.host_id.as_deref() == Some(target.id.as_str())
+                                    && matches!(s.state, SessionState::Running)
+                            })
+                            .and_then(|s| self.sessions.get_ssh_handle(&s.session_id))
+                    });
+                let prompt_req = self
+                    .sessions
+                    .make_prompt_requester(format!("mcp-sftp-{}", new_uuid_v7()));
+                let req = SshConnectRequest {
+                    host_id: Some(target.id.clone()),
+                    ..Default::default()
+                };
+                match self
+                    .sftp
+                    .open_sftp_session(Arc::clone(&self.store), req, reuse_handle, prompt_req)
+                    .await
+                {
+                    Ok(info) => McpControlRpcResponse::success(serde_json::json!({
+                        "sftpId": info.sftp_id,
+                        "reused": false,
+                        "session": info
+                    })),
+                    Err(e) => McpControlRpcResponse::err("SFTP_ERROR", e.to_string()),
+                }
+            }
+            "close_sftp" => {
+                let Some(sftp_id) = args.get("sftpId").and_then(|v| v.as_str()) else {
+                    return McpControlRpcResponse::err("INVALID_ARGUMENT", "missing sftpId");
+                };
+                match self.sftp.close_sftp_session(sftp_id) {
+                    Ok(()) => McpControlRpcResponse::success(serde_json::json!({
+                        "sftpId": sftp_id,
+                        "closed": true
+                    })),
+                    Err(e) => McpControlRpcResponse::err("SFTP_ERROR", e.to_string()),
+                }
             }
             "sftp_list" => {
                 let Some(sftp_id) = args.get("sftpId").and_then(|v| v.as_str()) else {
@@ -1583,14 +2716,81 @@ impl McpRuntime {
                 let Some(content) = args.get("content").and_then(|v| v.as_str()) else {
                     return McpControlRpcResponse::err("INVALID_ARGUMENT", "missing content");
                 };
+                let do_backup = args
+                    .get("backup")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+
+                // Read existing file (bounded to 4 MiB) so the UI approval card shows an exact diff
+                // AND we can save a clean timestamped backup before overwriting.
+                let mut existing_truncated = false;
+                let mut existing_bytes: Option<Vec<u8>> = None;
+                if let Ok((bytes, truncated)) = self
+                    .sftp
+                    .read_remote_bytes_bounded(sftp_id, remote_path, 4 * 1024 * 1024)
+                    .await
+                {
+                    if truncated {
+                        existing_truncated = true;
+                    } else {
+                        existing_bytes = Some(bytes);
+                    }
+                }
+
+                let backup_path = if do_backup && existing_bytes.is_some() {
+                    Some(format!("{remote_path}.bak.{}", now_iso_utc()))
+                } else {
+                    None
+                };
+
+                let sftp_label = self
+                    .sftp
+                    .list_sessions()
+                    .into_iter()
+                    .find(|s| s.sftp_id == sftp_id)
+                    .map(|s| s.label)
+                    .unwrap_or_else(|| format!("sftp:{sftp_id}"));
+
+                let preview = match &existing_bytes {
+                    Some(old) => {
+                        let old_str = String::from_utf8_lossy(old);
+                        let diff = build_compact_diff_preview(&old_str, content, 55);
+                        if let Some(ref bp) = backup_path {
+                            format!(
+                                "File: {remote_path} ({} B -> {} B)\nBackup: {bp}\n\n{diff}",
+                                old.len(),
+                                content.len()
+                            )
+                        } else {
+                            format!(
+                                "File: {remote_path} ({} B -> {} B)\n\n{diff}",
+                                old.len(),
+                                content.len()
+                            )
+                        }
+                    }
+                    None => {
+                        let head: String = content.lines().take(25).collect::<Vec<_>>().join("\n");
+                        let warn_line = if existing_truncated {
+                            "Warning: existing remote file > 4 MiB; automatic diff & backup skipped.\n"
+                        } else {
+                            ""
+                        };
+                        format!(
+                            "File: {remote_path} ({} bytes)\n{warn_line}\n{head}",
+                            content.len()
+                        )
+                    }
+                };
+
                 if let Err((code, msg)) = self
                     .confirm_write_op(
                         client_id,
                         client_name,
                         "sftp_write_file",
-                        format!("sftp:{sftp_id}"),
+                        format!("{sftp_label} · {remote_path}"),
                         None,
-                        format!("Write {} bytes to remote file '{remote_path}'", content.len()),
+                        preview,
                         None,
                         settings.approval_timeout_secs,
                     )
@@ -1598,10 +2798,38 @@ impl McpRuntime {
                 {
                     return McpControlRpcResponse::err(code, msg);
                 }
+
                 let tmp_dir = self.data_dir.join("tmp").join(format!("mcp-write-{}", new_uuid_v7()));
                 if let Err(e) = std::fs::create_dir_all(&tmp_dir) {
                     return McpControlRpcResponse::err("IO_ERROR", e.to_string());
                 }
+
+                let mut saved_backup_path: Option<String> = None;
+                if let (Some(bp), Some(old)) = (&backup_path, &existing_bytes) {
+                    let bak_tmp = tmp_dir.join("backup.tmp");
+                    if let Err(e) = crate::bundle::write_atomic_0600(&bak_tmp, old) {
+                        let _ = std::fs::remove_dir_all(&tmp_dir);
+                        return McpControlRpcResponse::err(
+                            "IO_ERROR",
+                            format!("failed to stage backup temp file: {e}"),
+                        );
+                    }
+                    match self
+                        .sftp
+                        .upload_file(sftp_id, &bak_tmp.display().to_string(), bp)
+                        .await
+                    {
+                        Ok(_) => saved_backup_path = Some(bp.clone()),
+                        Err(e) => {
+                            let _ = std::fs::remove_dir_all(&tmp_dir);
+                            return McpControlRpcResponse::err(
+                                "SFTP_BACKUP_ERROR",
+                                format!("refused to overwrite without backup '{bp}': {e}"),
+                            );
+                        }
+                    }
+                }
+
                 let tmp_file = tmp_dir.join("payload.tmp");
                 let res = match crate::bundle::write_atomic_0600(&tmp_file, content.as_bytes()) {
                     Ok(_) => match self
@@ -1612,7 +2840,172 @@ impl McpRuntime {
                         Ok(prog) => McpControlRpcResponse::success(serde_json::json!({
                             "sftpId": sftp_id,
                             "remotePath": remote_path,
-                            "bytesWritten": prog.bytes_transferred
+                            "bytesWritten": prog.bytes_transferred,
+                            "backupPath": saved_backup_path
+                        })),
+                        Err(e) => McpControlRpcResponse::err("SFTP_ERROR", e.to_string()),
+                    },
+                    Err(e) => McpControlRpcResponse::err("IO_ERROR", e.to_string()),
+                };
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                res
+            }
+            "sftp_patch_file" => {
+                let Some(sftp_id) = args.get("sftpId").and_then(|v| v.as_str()) else {
+                    return McpControlRpcResponse::err("INVALID_ARGUMENT", "missing sftpId");
+                };
+                let Some(remote_path) = args.get("remotePath").and_then(|v| v.as_str()) else {
+                    return McpControlRpcResponse::err("INVALID_ARGUMENT", "missing remotePath");
+                };
+                let do_backup = args
+                    .get("backup")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+
+                let hunks: Vec<TextPatchHunk> = if let Some(edits_val) = args.get("edits") {
+                    match serde_json::from_value::<Vec<TextPatchHunk>>(edits_val.clone()) {
+                        Ok(list) => list,
+                        Err(e) => {
+                            return McpControlRpcResponse::err(
+                                "INVALID_ARGUMENT",
+                                format!("invalid edits array: {e}"),
+                            );
+                        }
+                    }
+                } else if let (Some(old_text), Some(new_text)) = (
+                    args.get("oldText").and_then(|v| v.as_str()),
+                    args.get("newText").and_then(|v| v.as_str()),
+                ) {
+                    vec![TextPatchHunk {
+                        old_text: old_text.to_string(),
+                        new_text: new_text.to_string(),
+                        replace_all: args
+                            .get("replaceAll")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                    }]
+                } else {
+                    return McpControlRpcResponse::err(
+                        "INVALID_ARGUMENT",
+                        "provide either 'edits' array or both 'oldText' and 'newText'",
+                    );
+                };
+
+                // Read existing remote file (up to 4 MiB); refuse patching truncated/huge files
+                let (old_bytes, truncated) = match self
+                    .sftp
+                    .read_remote_bytes_bounded(sftp_id, remote_path, 4 * 1024 * 1024)
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(e) => return McpControlRpcResponse::err("SFTP_ERROR", e.to_string()),
+                };
+                if truncated {
+                    return McpControlRpcResponse::err(
+                        "FILE_TOO_LARGE",
+                        "remote file exceeds 4 MiB safe patch limit",
+                    );
+                }
+                let Ok(old_str) = String::from_utf8(old_bytes.clone()) else {
+                    return McpControlRpcResponse::err(
+                        "INVALID_ARGUMENT",
+                        "remote file is not valid UTF-8 text; refusing to patch binary file",
+                    );
+                };
+
+                let (patched_str, replacements) = match apply_text_patches(&old_str, &hunks) {
+                    Ok(r) => r,
+                    Err(msg) => return McpControlRpcResponse::err("PATCH_FAILED", msg),
+                };
+
+                let backup_path = do_backup.then(|| format!("{remote_path}.bak.{}", now_iso_utc()));
+                let sftp_label = self
+                    .sftp
+                    .list_sessions()
+                    .into_iter()
+                    .find(|s| s.sftp_id == sftp_id)
+                    .map(|s| s.label)
+                    .unwrap_or_else(|| format!("sftp:{sftp_id}"));
+
+                let diff = build_compact_diff_preview(&old_str, &patched_str, 55);
+                let preview = if let Some(ref bp) = backup_path {
+                    format!(
+                        "File: {remote_path} ({} B -> {} B, {replacements} replacement(s))\nBackup: {bp}\n\n{diff}",
+                        old_bytes.len(),
+                        patched_str.len()
+                    )
+                } else {
+                    format!(
+                        "File: {remote_path} ({} B -> {} B, {replacements} replacement(s))\n\n{diff}",
+                        old_bytes.len(),
+                        patched_str.len()
+                    )
+                };
+
+                if let Err((code, msg)) = self
+                    .confirm_write_op(
+                        client_id,
+                        client_name,
+                        "sftp_patch_file",
+                        format!("{sftp_label} · {remote_path}"),
+                        None,
+                        preview,
+                        None,
+                        settings.approval_timeout_secs,
+                    )
+                    .await
+                {
+                    return McpControlRpcResponse::err(code, msg);
+                }
+
+                let tmp_dir = self
+                    .data_dir
+                    .join("tmp")
+                    .join(format!("mcp-patch-{}", new_uuid_v7()));
+                if let Err(e) = std::fs::create_dir_all(&tmp_dir) {
+                    return McpControlRpcResponse::err("IO_ERROR", e.to_string());
+                }
+
+                let mut saved_backup_path: Option<String> = None;
+                if let Some(ref bp) = backup_path {
+                    let bak_tmp = tmp_dir.join("backup.tmp");
+                    if let Err(e) = crate::bundle::write_atomic_0600(&bak_tmp, &old_bytes) {
+                        let _ = std::fs::remove_dir_all(&tmp_dir);
+                        return McpControlRpcResponse::err(
+                            "IO_ERROR",
+                            format!("failed to stage backup temp file: {e}"),
+                        );
+                    }
+                    match self
+                        .sftp
+                        .upload_file(sftp_id, &bak_tmp.display().to_string(), bp)
+                        .await
+                    {
+                        Ok(_) => saved_backup_path = Some(bp.clone()),
+                        Err(e) => {
+                            let _ = std::fs::remove_dir_all(&tmp_dir);
+                            return McpControlRpcResponse::err(
+                                "SFTP_BACKUP_ERROR",
+                                format!("refused to patch without backup '{bp}': {e}"),
+                            );
+                        }
+                    }
+                }
+
+                let tmp_file = tmp_dir.join("patched.tmp");
+                let res = match crate::bundle::write_atomic_0600(&tmp_file, patched_str.as_bytes()) {
+                    Ok(_) => match self
+                        .sftp
+                        .upload_file(sftp_id, &tmp_file.display().to_string(), remote_path)
+                        .await
+                    {
+                        Ok(prog) => McpControlRpcResponse::success(serde_json::json!({
+                            "sftpId": sftp_id,
+                            "remotePath": remote_path,
+                            "hunksApplied": hunks.len(),
+                            "replacements": replacements,
+                            "bytesWritten": prog.bytes_transferred,
+                            "backupPath": saved_backup_path
                         })),
                         Err(e) => McpControlRpcResponse::err("SFTP_ERROR", e.to_string()),
                     },
@@ -1756,14 +3149,207 @@ impl McpRuntime {
     }
 }
 
+/// Compute `group_id -> (group_name, full_hierarchical_path)` (e.g. `"ts/es"`) with cycle protection.
+fn build_group_path_map(
+    groups: &[crate::store::entities::GroupRecord],
+) -> HashMap<String, (String, String)> {
+    let by_id: HashMap<&str, &crate::store::entities::GroupRecord> =
+        groups.iter().map(|g| (g.id.as_str(), g)).collect();
+    let mut out = HashMap::with_capacity(groups.len());
+    for g in groups {
+        let mut parts = vec![g.label.clone()];
+        let mut cur = g.parent_group_id.as_deref();
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(g.id.as_str());
+        while let Some(pid) = cur {
+            if !seen.insert(pid) {
+                break;
+            }
+            if let Some(parent) = by_id.get(pid) {
+                parts.push(parent.label.clone());
+                cur = parent.parent_group_id.as_deref();
+            } else {
+                break;
+            }
+        }
+        parts.reverse();
+        out.insert(g.id.clone(), (g.label.clone(), parts.join("/")));
+    }
+    out
+}
+
+fn host_matches_group(
+    h: &crate::store::entities::HostRecord,
+    group_filter: &str,
+    gmap: &HashMap<String, (String, String)>,
+) -> bool {
+    let gf = group_filter.trim().trim_matches('/');
+    if gf.is_empty() {
+        return true;
+    }
+    let Some(gid) = h.group_id.as_deref() else {
+        return false;
+    };
+    if gid == gf {
+        return true;
+    }
+    let Some((gname, gpath)) = gmap.get(gid) else {
+        return false;
+    };
+    let gf_low = gf.to_ascii_lowercase();
+    let gname_low = gname.to_ascii_lowercase();
+    let gpath_low = gpath.to_ascii_lowercase();
+    gname_low == gf_low
+        || gpath_low == gf_low
+        || gpath_low.starts_with(&format!("{gf_low}/"))
+}
+
+fn summarize_groups_for_mcp(
+    groups: &[crate::store::entities::GroupRecord],
+    hosts: &[crate::store::entities::HostRecord],
+) -> Vec<serde_json::Value> {
+    let gmap = build_group_path_map(groups);
+    let mut direct_counts: HashMap<&str, usize> = HashMap::new();
+    for h in hosts {
+        if let Some(gid) = h.group_id.as_deref() {
+            *direct_counts.entry(gid).or_insert(0) += 1;
+        }
+    }
+    let mut items: Vec<(String, serde_json::Value)> = groups
+        .iter()
+        .map(|g| {
+            let path = gmap
+                .get(&g.id)
+                .map(|(_, p)| p.clone())
+                .unwrap_or_else(|| g.label.clone());
+            let direct = direct_counts.get(g.id.as_str()).copied().unwrap_or(0);
+            let total = hosts
+                .iter()
+                .filter(|h| host_matches_group(h, &path, &gmap))
+                .count();
+            (
+                path.to_ascii_lowercase(),
+                serde_json::json!({
+                    "id": g.id,
+                    "name": g.label,
+                    "path": path,
+                    "parentId": g.parent_group_id,
+                    "directHostCount": direct,
+                    "totalHostCount": total,
+                }),
+            )
+        })
+        .collect();
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    items.into_iter().map(|(_, v)| v).collect()
+}
+
+fn summarize_pf_rules_for_mcp(
+    rules: Vec<crate::store::entities::PortForwardRuleRecord>,
+    states: &[crate::pf::PortForwardState],
+) -> Vec<serde_json::Value> {
+    let st_map: HashMap<&str, &crate::pf::PortForwardState> =
+        states.iter().map(|s| (s.rule_id.as_str(), s)).collect();
+    rules
+        .into_iter()
+        .map(|r| {
+            let st = st_map.get(r.id.as_str());
+            serde_json::json!({
+                "id": r.id,
+                "hostId": r.host_id,
+                "ruleType": r.rule_type,
+                "bindAddress": r.bind_address,
+                "localPort": r.local_port,
+                "targetHost": r.target_host,
+                "targetPort": r.target_port,
+                "autoStart": r.auto_start,
+                "status": st.map(|s| serde_json::to_value(&s.status).unwrap_or_default()).unwrap_or_else(|| serde_json::json!("stopped")),
+                "activeConnections": st.map(|s| s.active_connections).unwrap_or(0),
+                "lastError": st.and_then(|s| s.error.clone()),
+            })
+        })
+        .collect()
+}
+
+fn resolve_host_for_mcp(
+    store: &Store,
+    host_id: Option<&str>,
+    label: Option<&str>,
+    group: Option<&str>,
+    gmap: &HashMap<String, (String, String)>,
+) -> Result<crate::store::entities::HostRecord, (&'static str, String)> {
+    let hosts = store
+        .list_hosts()
+        .map_err(|e| ("STORAGE_ERROR", e.to_string()))?;
+    if let Some(id) = host_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return hosts
+            .into_iter()
+            .find(|h| h.id == id)
+            .ok_or(("NOT_FOUND", format!("saved host not found for hostId '{id}'")));
+    }
+    let Some(lbl) = label.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(("INVALID_ARGUMENT", "provide hostId or label".into()));
+    };
+    let group_trim = group.map(str::trim).filter(|s| !s.is_empty());
+    let matches: Vec<crate::store::entities::HostRecord> = hosts
+        .into_iter()
+        .filter(|h| {
+            h.label.eq_ignore_ascii_case(lbl)
+                && group_trim.is_none_or(|gf| host_matches_group(h, gf, gmap))
+        })
+        .collect();
+    match matches.len() {
+        0 => Err((
+            "NOT_FOUND",
+            match group_trim {
+                Some(g) => format!("saved host '{lbl}' not found in group '{g}'"),
+                None => format!("saved host '{lbl}' not found"),
+            },
+        )),
+        1 => Ok(matches.into_iter().next().unwrap()),
+        _ => {
+            let candidates: Vec<String> = matches
+                .iter()
+                .map(|h| {
+                    let gp = h
+                        .group_id
+                        .as_deref()
+                        .and_then(|gid| gmap.get(gid))
+                        .map(|(_, p)| p.as_str())
+                        .unwrap_or("ungrouped");
+                    format!("{gp}/{} (id={})", h.label, h.id)
+                })
+                .collect();
+            Err((
+                "AMBIGUOUS_HOST",
+                format!(
+                    "multiple hosts match label '{lbl}'; specify 'group' or 'hostId': {}",
+                    candidates.join(", ")
+                ),
+            ))
+        }
+    }
+}
+
 /// Strictly sanitized Host summary for MCP responses — NEVER exposes passwords, keys, or tokens!
-fn sanitize_host_for_mcp(h: crate::store::entities::HostRecord) -> serde_json::Value {
+fn sanitize_host_for_mcp(
+    h: crate::store::entities::HostRecord,
+    gmap: &HashMap<String, (String, String)>,
+) -> serde_json::Value {
+    let (group_name, group_path) = h
+        .group_id
+        .as_deref()
+        .and_then(|gid| gmap.get(gid))
+        .map(|(n, p)| (Some(n.clone()), Some(p.clone())))
+        .unwrap_or((None, None));
     serde_json::json!({
         "id": h.id,
         "label": h.label,
         "address": h.address,
         "port": h.port,
         "groupId": h.group_id,
+        "groupName": group_name,
+        "groupPath": group_path,
         "osName": h.os_name,
         "username": h.ssh_config.username,
         "hasJumpChain": h.ssh_config.host_chain_id.is_some(),
@@ -1937,5 +3523,193 @@ async fn handle_control_http_conn(
                 .unwrap_or_default();
             write_http_json_response(&mut stream, 404, "Not Found", &body).await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keychain::InMemoryKeychain;
+    use crate::paths::FlipPaths;
+    use crate::store::entities::{GroupInput, HostInput};
+
+    #[test]
+    fn group_hierarchy_matching_and_ambiguous_host_disambiguation() {
+        let dir = std::env::temp_dir().join(format!("flip-mcp-grp-{}", new_uuid_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(
+            Store::open(
+                &FlipPaths::from_data_dir(dir.clone()),
+                Arc::new(InMemoryKeychain::default()),
+            )
+            .unwrap(),
+        );
+
+        let g_ts = store
+            .save_group(&GroupInput {
+                id: None,
+                parent_group_id: None,
+                label: "ts".into(),
+                ssh_config: Default::default(),
+                password: None,
+                clear_password: false,
+                proxy_password: None,
+                clear_proxy_password: false,
+            })
+            .unwrap();
+        let g_es = store
+            .save_group(&GroupInput {
+                id: None,
+                parent_group_id: Some(g_ts.id.clone()),
+                label: "es".into(),
+                ssh_config: Default::default(),
+                password: None,
+                clear_password: false,
+                proxy_password: None,
+                clear_proxy_password: false,
+            })
+            .unwrap();
+        let g_prod = store
+            .save_group(&GroupInput {
+                id: None,
+                parent_group_id: None,
+                label: "prod".into(),
+                ssh_config: Default::default(),
+                password: None,
+                clear_password: false,
+                proxy_password: None,
+                clear_proxy_password: false,
+            })
+            .unwrap();
+
+        let h_ts_gw = store
+            .save_host(&HostInput {
+                id: None,
+                group_id: Some(g_ts.id.clone()),
+                label: "gateway".into(),
+                address: "10.0.1.10".into(),
+                port: 22,
+                ip_version: None,
+                os_name: None,
+                ssh_config: Default::default(),
+                tags: vec!["nginx".into()],
+                password: None,
+                clear_password: false,
+                proxy_password: None,
+                clear_proxy_password: false,
+            })
+            .unwrap();
+        let h_es_node = store
+            .save_host(&HostInput {
+                id: None,
+                group_id: Some(g_es.id.clone()),
+                label: "es01".into(),
+                address: "10.0.1.20".into(),
+                port: 22,
+                ip_version: None,
+                os_name: None,
+                ssh_config: Default::default(),
+                tags: vec![],
+                password: None,
+                clear_password: false,
+                proxy_password: None,
+                clear_proxy_password: false,
+            })
+            .unwrap();
+        let h_prod_gw = store
+            .save_host(&HostInput {
+                id: None,
+                group_id: Some(g_prod.id.clone()),
+                label: "gateway".into(),
+                address: "10.0.2.10".into(),
+                port: 22,
+                ip_version: None,
+                os_name: None,
+                ssh_config: Default::default(),
+                tags: vec![],
+                password: None,
+                clear_password: false,
+                proxy_password: None,
+                clear_proxy_password: false,
+            })
+            .unwrap();
+
+        let groups = store.list_groups().unwrap();
+        let gmap = build_group_path_map(&groups);
+        assert_eq!(gmap.get(&g_ts.id).unwrap().1, "ts");
+        assert_eq!(gmap.get(&g_es.id).unwrap().1, "ts/es");
+
+        // Parent group 'ts' matches both direct member 'gateway' and child group member 'es01'
+        assert!(host_matches_group(&h_ts_gw, "ts", &gmap));
+        assert!(host_matches_group(&h_es_node, "ts", &gmap));
+        assert!(host_matches_group(&h_es_node, "ts/es", &gmap));
+        assert!(!host_matches_group(&h_prod_gw, "ts", &gmap));
+
+        // Ambiguous label 'gateway' without group MUST return AMBIGUOUS_HOST
+        let amb = resolve_host_for_mcp(&store, None, Some("gateway"), None, &gmap).unwrap_err();
+        assert_eq!(amb.0, "AMBIGUOUS_HOST");
+        assert!(amb.1.contains("ts/gateway") && amb.1.contains("prod/gateway"));
+
+        // With group='ts', resolves cleanly to ts/gateway
+        let resolved =
+            resolve_host_for_mcp(&store, None, Some("gateway"), Some("ts"), &gmap).unwrap();
+        assert_eq!(resolved.id, h_ts_gw.id);
+
+        let sanitized = sanitize_host_for_mcp(resolved, &gmap);
+        assert_eq!(sanitized["groupName"], "ts");
+        assert_eq!(sanitized["groupPath"], "ts");
+
+        // Verify catalog contains all new ops & SFTP tools and resources
+        let sessions = Arc::new(SessionManager::new());
+        let sftp = Arc::new(SftpManager::new());
+        let pf = Arc::new(PortForwardManager::new());
+        let rt = McpRuntime::new(Arc::clone(&store), dir.clone(), sessions, sftp, pf);
+        let tool_names: Vec<String> = rt.tool_catalog().into_iter().map(|t| t.name).collect();
+        for expected in [
+            "list_groups",
+            "list_hosts",
+            "get_host",
+            "list_snippets",
+            "list_port_forwards",
+            "get_host_stats",
+            "focus_session",
+            "connect_host",
+            "open_group_split",
+            "run_command",
+            "list_sftp_sessions",
+            "open_sftp",
+            "close_sftp",
+            "sftp_write_file",
+            "sftp_patch_file",
+        ] {
+            assert!(
+                tool_names.iter().any(|n| n == expected),
+                "missing expected MCP tool {expected}"
+            );
+        }
+        let res_uris: Vec<String> = rt.resource_catalog().into_iter().map(|r| r.uri).collect();
+        for uri in ["flip://hosts", "flip://groups", "flip://sessions", "flip://sftp", "flip://port-forwards"] {
+            assert!(res_uris.iter().any(|u| u == uri), "missing MCP resource {uri}");
+        }
+
+        let prompts = rt.prompt_catalog();
+        assert_eq!(prompts.len(), 4);
+        let rendered = rt
+            .render_prompt(
+                "safe_edit_service_config",
+                &serde_json::json!({
+                    "host": "gateway",
+                    "group": "ts",
+                    "config_path": "/etc/nginx/nginx.conf",
+                    "service_name": "nginx",
+                    "goal": "enable gzip and tune worker_processes"
+                }),
+            )
+            .unwrap();
+        assert!(rendered.user_message.contains("sftp_patch_file"));
+        assert!(rendered.user_message.contains("ts/gateway"));
+        assert!(rendered.user_message.contains("/etc/nginx/nginx.conf"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -528,6 +528,11 @@ fn main() {
             let mut rx_mcp_appr = mcp.subscribe_approvals();
             tauri::async_runtime::spawn(async move {
                 while let Ok(req) = rx_mcp_appr.recv().await {
+                    if let Some(win) = handle_mcp_appr.get_webview_window("main") {
+                        let _ = win.unminimize();
+                        let _ = win.show();
+                        let _ = win.set_focus();
+                    }
                     let _ = handle_mcp_appr.emit("mcp_approval_requested", req);
                 }
             });
@@ -536,7 +541,44 @@ fn main() {
             let mut rx_mcp_sess = mcp.subscribe_mcp_sessions();
             tauri::async_runtime::spawn(async move {
                 while let Ok(ev) = rx_mcp_sess.recv().await {
+                    if ev.bring_to_front
+                        && let Some(win) = handle_mcp_sess.get_webview_window("main")
+                    {
+                        let _ = win.unminimize();
+                        let _ = win.show();
+                        let _ = win.set_focus();
+                    }
                     let _ = handle_mcp_sess.emit("mcp_session_opened", ev);
+                }
+            });
+
+            let handle_mcp_focus = app.handle().clone();
+            let mut rx_mcp_focus = mcp.subscribe_mcp_focus();
+            tauri::async_runtime::spawn(async move {
+                while let Ok(ev) = rx_mcp_focus.recv().await {
+                    if ev.bring_to_front
+                        && let Some(win) = handle_mcp_focus.get_webview_window("main")
+                    {
+                        let _ = win.unminimize();
+                        let _ = win.show();
+                        let _ = win.set_focus();
+                    }
+                    let _ = handle_mcp_focus.emit("mcp_focus_session", ev);
+                }
+            });
+
+            let handle_mcp_split = app.handle().clone();
+            let mut rx_mcp_split = mcp.subscribe_mcp_split_groups();
+            tauri::async_runtime::spawn(async move {
+                while let Ok(ev) = rx_mcp_split.recv().await {
+                    if ev.bring_to_front
+                        && let Some(win) = handle_mcp_split.get_webview_window("main")
+                    {
+                        let _ = win.unminimize();
+                        let _ = win.show();
+                        let _ = win.set_focus();
+                    }
+                    let _ = handle_mcp_split.emit("mcp_split_group_opened", ev);
                 }
             });
 

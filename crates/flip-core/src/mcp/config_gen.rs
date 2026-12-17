@@ -110,8 +110,25 @@ pub fn generate_client_config_snippet(client: &str) -> FlipResult<McpClientConfi
                 notes,
             })
         }
+        "antigravity" | "agy" => {
+            let val = serde_json::json!({
+                "mcpServers": {
+                    "flip": {
+                        "command": cmd,
+                        "args": ["mcp", "serve", "--stdio"]
+                    }
+                }
+            });
+            Ok(McpClientConfigSnippet {
+                client: "antigravity".into(),
+                target_file_hint: "~/.gemini/antigravity/mcp_config.json".into(),
+                command_resolved: cmd,
+                snippet: serde_json::to_string_pretty(&val).unwrap_or_default(),
+                notes,
+            })
+        }
         other => Err(FlipError::InvalidArgument(format!(
-            "unsupported MCP client '{other}'; expected one of: claude, cursor, codex, vscode"
+            "unsupported MCP client '{other}'; expected one of: claude, cursor, codex, vscode, antigravity"
         ))),
     }
 }
