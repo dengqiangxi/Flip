@@ -1,4 +1,11 @@
-import type { PaneNode, SplitDirection, SplitDropPlacement, SplitNode, TabState } from '../types';
+import type {
+  EnvTag,
+  PaneNode,
+  SplitDirection,
+  SplitDropPlacement,
+  SplitNode,
+  TabState,
+} from '../types';
 
 let idCounter = 1;
 
@@ -259,10 +266,20 @@ export function splitPaneWithNode(
   };
 }
 
+export interface PersistableSession {
+  kind: string;
+  hostId: string | null;
+  shell?: string;
+  title?: string;
+  cwd?: string | null;
+}
+
 export interface PersistedLayoutNode {
   kind: 'pane' | 'split';
   hostId?: string | null;
   useMosh?: boolean;
+  quickConnect?: string | null;
+  cwd?: string | null;
   direction?: SplitDirection;
   ratio?: number;
   first?: PersistedLayoutNode;
@@ -274,18 +291,55 @@ export interface PersistedWorkspace {
   activeTabIndex: number;
   tabs: Array<{
     title: string;
+    customTitle?: string | null;
+    envTag?: EnvTag | null;
+    pinned?: boolean;
+    groupPath?: string | null;
     root: PersistedLayoutNode;
   }>;
 }
 
+function deriveQuickConnectTarget(sess: PersistableSession): string | null {
+  const rawShell = sess.shell?.trim();
+  if (!rawShell) return null;
+  const lastColon = rawShell.lastIndexOf(':');
+  let hostPort = rawShell;
+  if (lastColon > 0) {
+    const host = rawShell.slice(0, lastColon).trim();
+    const port = rawShell.slice(lastColon + 1).trim();
+    if (host && /^\d+$/.test(port)) {
+      hostPort =
+        host.includes(':') && !host.startsWith('[') ? `[${host}]:${port}` : `${host}:${port}`;
+    }
+  }
+  const rawTitle = sess.title?.trim() ?? '';
+  const atIdx = rawTitle.lastIndexOf('@');
+  if (atIdx > 0) {
+    const user = rawTitle.slice(0, atIdx).trim();
+    if (user) {
+      return `${user}@${hostPort}`;
+    }
+  }
+  return hostPort;
+}
+
 function stripNode(
   node: SplitNode,
-  sessions?: Record<string, { kind: string; hostId: string | null }>,
+  sessions?: Record<string, PersistableSession>,
 ): PersistedLayoutNode {
   if (node.kind === 'pane') {
     const sess = sessions?.[node.sessionId];
     if (sess && sess.hostId && (sess.kind === 'ssh' || sess.kind === 'mosh')) {
       return { kind: 'pane', hostId: sess.hostId, useMosh: sess.kind === 'mosh' };
+    }
+    if (sess && sess.kind === 'ssh' && !sess.hostId) {
+      const quickConnect = deriveQuickConnectTarget(sess);
+      if (quickConnect) {
+        return { kind: 'pane', quickConnect };
+      }
+    }
+    if (sess && sess.kind === 'local' && sess.cwd) {
+      return { kind: 'pane', cwd: sess.cwd };
     }
     return { kind: 'pane' };
   }
@@ -301,7 +355,7 @@ function stripNode(
 export function serializeWorkspaceLayout(
   tabs: TabState[],
   activeTabId: string,
-  sessions?: Record<string, { kind: string; hostId: string | null }>,
+  sessions?: Record<string, PersistableSession>,
 ): string {
   const activeTabIndex = Math.max(
     0,
@@ -312,6 +366,10 @@ export function serializeWorkspaceLayout(
     activeTabIndex,
     tabs: tabs.map((t) => ({
       title: t.customTitle || t.title,
+      ...(t.customTitle ? { customTitle: t.customTitle } : {}),
+      ...(t.envTag ? { envTag: t.envTag } : {}),
+      ...(t.pinned ? { pinned: true } : {}),
+      ...(t.mcpGroupPath ? { groupPath: t.mcpGroupPath } : {}),
       root: stripNode(t.root, sessions),
     })),
   };

@@ -255,6 +255,7 @@ export const App: React.FC = () => {
   activeSectionRef.current = activeSection;
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
+  const lastSavedWorkspaceJsonRef = useRef<string | null>(null);
   const autoSyncTriggeredRef = useRef(false);
   const autoUpdateCheckedRef = useRef(false);
 
@@ -325,7 +326,7 @@ export const App: React.FC = () => {
   }, []);
 
   const spawnLocalPane = useCallback(
-    async (dims?: { cols?: number; rows?: number }): Promise<{
+    async (dims?: { cols?: number; rows?: number; cwd?: string | null }): Promise<{
       pane: PaneNode;
       info: SessionInfo;
     }> => {
@@ -333,6 +334,7 @@ export const App: React.FC = () => {
       const info = await createLocalSession({
         cols: target.cols,
         rows: target.rows,
+        cwd: dims?.cwd ?? null,
       });
       setSessions((prev) => ({ ...prev, [info.sessionId]: info }));
       const pane: PaneNode = {
@@ -468,11 +470,14 @@ export const App: React.FC = () => {
   );
 
   const hydratePersistedNode = useCallback(
-    async (node: PersistedLayoutNode): Promise<SplitNode> => {
+    async (
+      node: PersistedLayoutNode,
+      stats?: { remoteFailed: number },
+    ): Promise<SplitNode> => {
       if (node.kind === 'split' && node.first && node.second && node.direction) {
         const [first, second] = await Promise.all([
-          hydratePersistedNode(node.first),
-          hydratePersistedNode(node.second),
+          hydratePersistedNode(node.first, stats),
+          hydratePersistedNode(node.second, stats),
         ]);
         return {
           kind: 'split',
@@ -483,11 +488,20 @@ export const App: React.FC = () => {
           second,
         };
       }
+      const target = estimateViewportGrid();
       if (node.hostId) {
         try {
           const info = node.useMosh
-            ? await connectMoshSession({ hostId: node.hostId })
-            : await connectSshSession({ hostId: node.hostId });
+            ? await connectMoshSession({
+                hostId: node.hostId,
+                cols: target.cols,
+                rows: target.rows,
+              })
+            : await connectSshSession({
+                hostId: node.hostId,
+                cols: target.cols,
+                rows: target.rows,
+              });
           setSessions((prev) => ({ ...prev, [info.sessionId]: info }));
           setConnectionLogs((prev) => ({ ...prev, [info.sessionId]: [] }));
           return {
@@ -496,14 +510,57 @@ export const App: React.FC = () => {
             sessionId: info.sessionId,
             title: info.title,
           };
-        } catch {
-          // Fall back to local pane if host no longer exists or mosh unavailable
+        } catch (err) {
+          console.warn('[flip] Failed to restore remote session for hostId:', node.hostId, err);
+          if (stats) stats.remoteFailed += 1;
+        }
+      } else if (node.quickConnect) {
+        try {
+          const info = await connectSshSession({
+            quickConnect: node.quickConnect,
+            cols: target.cols,
+            rows: target.rows,
+          });
+          setSessions((prev) => ({ ...prev, [info.sessionId]: info }));
+          setConnectionLogs((prev) => ({ ...prev, [info.sessionId]: [] }));
+          return {
+            kind: 'pane',
+            id: nextUiId('pane'),
+            sessionId: info.sessionId,
+            title: info.title,
+          };
+        } catch (err) {
+          console.warn(
+            '[flip] Failed to restore quick-connect SSH session:',
+            node.quickConnect,
+            err,
+          );
+          if (stats) stats.remoteFailed += 1;
         }
       }
-      const { pane } = await spawnLocalPane();
+      const { pane } = await spawnLocalPane(node.cwd ? { cwd: node.cwd } : undefined);
       return pane;
     },
-    [spawnLocalPane],
+    [estimateViewportGrid, spawnLocalPane],
+  );
+
+  const persistWorkspaceNow = useCallback(
+    (
+      curTabs: TabState[],
+      curActiveTabId: string,
+      curSessions: Record<string, SessionInfo>,
+    ): Promise<void> => {
+      if (curTabs.length === 0) return Promise.resolve();
+      const allPanesKnown = curTabs.every((tb) =>
+        collectPanes(tb.root).every((p) => Boolean(curSessions[p.sessionId])),
+      );
+      if (!allPanesKnown) return Promise.resolve();
+      const json = serializeWorkspaceLayout(curTabs, curActiveTabId, curSessions);
+      if (json === lastSavedWorkspaceJsonRef.current) return Promise.resolve();
+      lastSavedWorkspaceJsonRef.current = json;
+      return saveWorkspace(json).catch(() => {});
+    },
+    [],
   );
 
   // Initial bootstrap + event listeners
@@ -862,6 +919,7 @@ export const App: React.FC = () => {
         const persisted = boot.smokeMode
           ? null
           : parseWorkspaceLayout(boot.workspaceLayout);
+        lastSavedWorkspaceJsonRef.current = boot.workspaceLayout ?? null;
 
         if (existingCoreSessions.length > 0 && !cancelled) {
           const map: Record<string, SessionInfo> = {};
@@ -883,22 +941,41 @@ export const App: React.FC = () => {
           setSessions(map);
           setTabs(recoveredTabs);
           setActiveTabId(recoveredTabs[0].id);
-        } else if (persisted && persisted.tabs.length > 0 && persisted.tabs.length <= 8) {
-          const restoredTabs: TabState[] = [];
-          for (const tSpec of persisted.tabs) {
-            const root = await hydratePersistedNode(tSpec.root);
-            const firstPane = collectPanes(root)[0];
-            restoredTabs.push({
-              id: nextUiId('tab'),
-              title: tSpec.title || firstPane.title,
-              root,
-              activePaneId: firstPane.id,
-            });
-          }
+        } else if (persisted && persisted.tabs.length > 0 && persisted.tabs.length <= 24) {
+          let totalRemoteFailed = 0;
+          const restoredTabs: TabState[] = await Promise.all(
+            persisted.tabs.map(async (tSpec) => {
+              const tabStats = { remoteFailed: 0 };
+              const root = await hydratePersistedNode(tSpec.root, tabStats);
+              totalRemoteFailed += tabStats.remoteFailed;
+              const panes = collectPanes(root);
+              const firstPane = panes[0];
+              const singleFallback = panes.length === 1 && tabStats.remoteFailed > 0;
+              return {
+                id: nextUiId('tab'),
+                title: singleFallback ? firstPane.title : tSpec.title || firstPane.title,
+                customTitle: tSpec.customTitle || undefined,
+                root,
+                activePaneId: firstPane.id,
+                envTag: singleFallback ? undefined : tSpec.envTag || undefined,
+                pinned: Boolean(tSpec.pinned),
+                mcpGroupPath: tSpec.groupPath ?? null,
+              };
+            }),
+          );
           if (!cancelled && restoredTabs.length > 0) {
             setTabs(restoredTabs);
             const idx = Math.min(persisted.activeTabIndex, restoredTabs.length - 1);
             setActiveTabId(restoredTabs[idx].id);
+            if (totalRemoteFailed > 0) {
+              const isEn = boot.settings.appearance.language === 'en';
+              pushToast(
+                isEn
+                  ? `${totalRemoteFailed} remote session(s) could not be restored (host missing or vault locked) and fell back to local shell`
+                  : `${totalRemoteFailed} 个远程会话未能自动恢复（主机不存在或 Vault 未解锁），已回退到本地终端`,
+                'warn',
+              );
+            }
           }
         } else {
           const { pane, info } = await spawnLocalPane();
@@ -939,7 +1016,7 @@ export const App: React.FC = () => {
       unlistenMcpFocus?.();
       unlistenMcpSplit?.();
     };
-  }, [hydratePersistedNode, spawnLocalPane, refreshEntities]);
+  }, [hydratePersistedNode, spawnLocalPane, refreshEntities, pushToast]);
 
   // Reveal native window only after React commits the styled first frame + initial terminal tab.
   // Race double-rAF against a 48ms timer so hidden-window rAF throttling on macOS never stalls reveal.
@@ -1003,15 +1080,24 @@ export const App: React.FC = () => {
     };
   }, [bootError, bootstrap, settings, activeTheme, vault, tabs.length, activeSection]);
 
-  // Persist workspace layout (debounced 400ms; skipped in smoke mode)
+  // Persist workspace layout with session bindings (debounced 300ms; deduplicated; skipped in smoke mode)
   useEffect(() => {
     if (!bootstrap || bootstrap.smokeMode || tabs.length === 0) return;
     const timer = window.setTimeout(() => {
-      const json = serializeWorkspaceLayout(tabs, activeTabId);
-      void saveWorkspace(json);
-    }, 400);
+      void persistWorkspaceNow(tabs, activeTabId, sessions);
+    }, 300);
     return () => window.clearTimeout(timer);
-  }, [tabs, activeTabId, bootstrap]);
+  }, [tabs, activeTabId, sessions, bootstrap, persistWorkspaceNow]);
+
+  // Flush latest workspace snapshot before window unload so recently opened SSH tabs are preserved
+  useEffect(() => {
+    if (!bootstrap || bootstrap.smokeMode) return;
+    const onBeforeUnload = () => {
+      void persistWorkspaceNow(tabsRef.current, activeTabIdRef.current, sessionsRef.current);
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [bootstrap, persistWorkspaceNow]);
 
   // Automated M1/M2 release GUI smoke benchmark when FLIP_M1_SMOKE=1
   useEffect(() => {
@@ -3355,13 +3441,19 @@ export const App: React.FC = () => {
                 onClick={() => {
                   const req = confirmCloseReq;
                   setConfirmCloseReq(null);
-                  const persist =
+                  const persist = Promise.all([
+                    persistWorkspaceNow(
+                      tabsRef.current,
+                      activeTabIdRef.current,
+                      sessionsRef.current,
+                    ),
                     confirmCloseDontAsk && settings
                       ? handleSaveSettings({
                           ...settings,
                           terminal: { ...settings.terminal, confirmOnClose: false },
                         })
-                      : Promise.resolve();
+                      : Promise.resolve(),
+                  ]);
                   void persist.finally(() => {
                     void confirmAppExit(req.isQuit);
                   });
