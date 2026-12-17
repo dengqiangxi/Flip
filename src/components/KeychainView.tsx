@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { FolderOpen, ShieldCheck } from 'lucide-react';
+import { Download, FolderOpen, ShieldCheck, X } from 'lucide-react';
 import type {
   FlipErrorPayload,
   IdentityInput,
@@ -15,6 +15,7 @@ import {
   deleteIdentity,
   deleteSshCertificate,
   deleteSshKey,
+  exportSshPrivateKey,
   generateSshKey,
   importSshKey,
   listSshAgents,
@@ -45,7 +46,11 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
   const [certLabel, setCertLabel] = useState('');
   const [certBody, setCertBody] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [infoMsg, setInfoMsg] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [exportModal, setExportModal] = useState<{ key: SshKeyRecord; destPath: string } | null>(
+    null,
+  );
 
   const reloadCerts = async () => {
     try {
@@ -258,6 +263,7 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
       </div>
 
       {errorMsg && <div className="err-box">{errorMsg}</div>}
+      {infoMsg && <div className="ok-box">{infoMsg}</div>}
 
       {agents.length > 0 && (
         <div className="info-card" style={{ padding: '10px 14px' }}>
@@ -313,6 +319,21 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                   >
                     {copiedId === k.id ? t('keychain.copied') : t('keychain.copyPub')}
                   </button>
+                  {k.storageMode === 'embedded' && k.hasPrivateKey && (
+                    <button
+                      className="btn-ghost btn-xs"
+                      title={t('keychain.exportPrivateKey')}
+                      onClick={() => {
+                        setErrorMsg(null);
+                        setInfoMsg(null);
+                        const safe = k.label.replace(/[^a-zA-Z0-9._-]/g, '_') || 'flip_key';
+                        setExportModal({ key: k, destPath: `~/.ssh/${safe}` });
+                      }}
+                    >
+                      <Download size={11} style={{ verticalAlign: -2, marginRight: 3 }} />
+                      {t('keychain.exportPrivateKey')}
+                    </button>
+                  )}
                   <button
                     className="btn-ghost btn-xs text-danger"
                     onClick={() =>
@@ -707,6 +728,102 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 </button>
                 <button type="submit" className="btn-primary" disabled={busy}>
                   {t('settings.save')}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Export Vault Embedded Private Key (0600 direct from Rust core, §7.6) */}
+      {exportModal && (
+        <div className="modal-backdrop" onMouseDown={() => setExportModal(null)}>
+          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!exportModal.destPath.trim()) return;
+                setBusy(true);
+                setErrorMsg(null);
+                setInfoMsg(null);
+                void exportSshPrivateKey(exportModal.key.id, exportModal.destPath.trim())
+                  .then((written) => {
+                    setInfoMsg(`Exported private key (0600) → ${written}`);
+                    setExportModal(null);
+                  })
+                  .catch((err) =>
+                    setErrorMsg((err as FlipErrorPayload)?.detail || String(err)),
+                  )
+                  .finally(() => setBusy(false));
+              }}
+            >
+              <div className="modal-header">
+                <h3>
+                  {t('keychain.exportTitle')} — {exportModal.key.label}
+                </h3>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={() => setExportModal(null)}
+                >
+                  <X size={14} />
+                </button>
+              </div>
+              <div className="modal-body form-grid">
+                <div className="warn-box" style={{ fontSize: 12 }}>
+                  ⚠ {t('keychain.exportWarn')}
+                </div>
+                {errorMsg && <div className="err-box">{errorMsg}</div>}
+                <label className="form-row">
+                  <span>{t('keychain.exportDest')}</span>
+                  <div className="vault-form-row">
+                    <input
+                      required
+                      autoFocus
+                      value={exportModal.destPath}
+                      onChange={(e) =>
+                        setExportModal({ ...exportModal, destPath: e.target.value })
+                      }
+                    />
+                    <button
+                      type="button"
+                      className="btn-secondary btn-xs"
+                      onClick={() => {
+                        const safe =
+                          exportModal.key.label.replace(/[^a-zA-Z0-9._-]/g, '_') || 'flip_key';
+                        void pickLocalPath({
+                          title: t('keychain.exportDest'),
+                          defaultDir: '~/.ssh',
+                          directoryOnly: true,
+                          showHidden: true,
+                        })
+                          .then((dir) => {
+                            if (dir) {
+                              setExportModal({
+                                ...exportModal,
+                                destPath: `${dir.replace(/\/+$/, '')}/${safe}`,
+                              });
+                            }
+                          })
+                          .catch(() => {});
+                      }}
+                    >
+                      <FolderOpen size={12} />
+                      <span>{t('common.browse')}</span>
+                    </button>
+                  </div>
+                </label>
+              </div>
+              <div className="modal-footer">
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  onClick={() => setExportModal(null)}
+                >
+                  {t('auth.cancel')}
+                </button>
+                <button type="submit" className="btn-primary" disabled={busy}>
+                  {t('keychain.exportConfirm')}
                 </button>
               </div>
             </form>

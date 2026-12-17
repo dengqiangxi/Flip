@@ -23,6 +23,8 @@ pub struct TerminalSettings {
     pub skip_runtime_shells: bool,
     #[serde(default = "default_term_padding")]
     pub padding_px: u16,
+    #[serde(default = "default_true_term")]
+    pub autocomplete_enabled: bool,
 }
 
 fn default_true_term() -> bool {
@@ -52,6 +54,7 @@ impl Default for TerminalSettings {
             shell_integration_enabled: true,
             skip_runtime_shells: false,
             padding_px: default_term_padding(),
+            autocomplete_enabled: true,
         }
     }
 }

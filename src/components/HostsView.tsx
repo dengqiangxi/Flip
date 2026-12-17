@@ -1,9 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Box,
+  CheckSquare,
   Copy,
   Cpu,
   Edit3,
+  FileSpreadsheet,
+  FolderInput,
   FolderOpen,
   GitBranch,
   RefreshCw,
@@ -37,11 +40,16 @@ import type {
   SshConfigImportResult,
   SshConnectRequest,
   SshKeyRecord,
+  TermiusImportPreview,
+  TermiusImportResult,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import {
   applyGroupDefaultsToMembers,
   applySshConfigImport,
+  applyTermiusCsvImport,
+  batchDeleteHosts,
+  batchMoveHostsToGroup,
   checkMoshAvailability,
   deleteGroup,
   deleteHost,
@@ -52,11 +60,31 @@ import {
   listSshAgents,
   pickLocalPath,
   previewSshConfigImport,
+  previewTermiusCsvImport,
   resolveHostConfig,
   saveGroup,
   saveHost,
   saveHostChain,
 } from '../lib/ipc';
+
+function formatEnvLines(pairs?: Array<[string, string]>): string {
+  if (!pairs || pairs.length === 0) return '';
+  return pairs.map(([k, v]) => `${k}=${v}`).join('\n');
+}
+
+function parseEnvLines(raw: string): Array<[string, string]> {
+  const out: Array<[string, string]> = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const eq = trimmed.indexOf('=');
+    if (eq <= 0) continue;
+    const key = trimmed.slice(0, eq).trim();
+    const val = trimmed.slice(eq + 1);
+    if (key) out.push([key, val]);
+  }
+  return out;
+}
 import { Segmented, Switch } from './ui/Controls';
 
 interface HostsViewProps {
@@ -153,6 +181,29 @@ export const HostsView: React.FC<HostsViewProps> = ({
   const [hStartupSnippetId, setHStartupSnippetId] = useState('');
   const [hChainId, setHChainId] = useState('');
   const [hTags, setHTags] = useState('');
+  const [hHostKeyAlias, setHHostKeyAlias] = useState('');
+  const [hCharset, setHCharset] = useState('');
+  const [hEnvVarsText, setHEnvVarsText] = useState('');
+
+  // Multi-select batch actions, drag-to-group, & right-click context menu
+  const [selectMode, setSelectMode] = useState(false);
+  const [checkedHostIds, setCheckedHostIds] = useState<Set<string>>(new Set());
+  const [batchDeleteConfirmOpen, setBatchDeleteConfirmOpen] = useState(false);
+  const [dragOverGroupId, setDragOverGroupId] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<{
+    host: HostRecord;
+    x: number;
+    y: number;
+  } | null>(null);
+
+  // Termius CSV Import modal state
+  const [termiusOpen, setTermiusOpen] = useState(false);
+  const [termiusPath, setTermiusPath] = useState('');
+  const [termiusPreview, setTermiusPreview] = useState<TermiusImportPreview | null>(null);
+  const [termiusSelected, setTermiusSelected] = useState<Record<number, boolean>>({});
+  const [termiusSkipExisting, setTermiusSkipExisting] = useState(true);
+  const [termiusResult, setTermiusResult] = useState<TermiusImportResult | null>(null);
+  const [termiusBusy, setTermiusBusy] = useState(false);
 
   // Jump Chains Manager modal state
   const [chainsOpen, setChainsOpen] = useState(false);
@@ -174,6 +225,8 @@ export const HostsView: React.FC<HostsViewProps> = ({
   const [gKeyId, setGKeyId] = useState('');
   const [gIdentityAgent, setGIdentityAgent] = useState('');
   const [gKeepalive, setGKeepalive] = useState('');
+  const [gCharset, setGCharset] = useState('');
+  const [gEnvVarsText, setGEnvVarsText] = useState('');
   const [gApplyToMembers, setGApplyToMembers] = useState(false);
 
   // Quick-pick encrypted key passphrase inline state (used inside Group/Host modals)
@@ -288,6 +341,9 @@ export const HostsView: React.FC<HostsViewProps> = ({
     setHStartupSnippetId('');
     setHChainId('');
     setHTags('');
+    setHHostKeyAlias('');
+    setHCharset('');
+    setHEnvVarsText('');
     setHostModalOpen(true);
   };
 
@@ -325,6 +381,9 @@ export const HostsView: React.FC<HostsViewProps> = ({
     setHStartupSnippetId(host.sshConfig.startupSnippetId ?? '');
     setHChainId(host.sshConfig.hostChainId ?? '');
     setHTags(host.tags.join(', '));
+    setHHostKeyAlias(host.sshConfig.hostKeyAlias ?? '');
+    setHCharset(host.sshConfig.charset ?? '');
+    setHEnvVarsText(formatEnvLines(host.sshConfig.envVariables));
     setHostModalOpen(true);
     if (!duplicate) {
       try {
@@ -357,6 +416,9 @@ export const HostsView: React.FC<HostsViewProps> = ({
         keepaliveIntervalSecs: Number(hKeepalive) || 0,
         startupSnippetId: hStartupSnippetId || null,
         hostChainId: hChainId || null,
+        hostKeyAlias: hHostKeyAlias.trim() || null,
+        charset: hCharset.trim() || null,
+        envVariables: parseEnvLines(hEnvVarsText),
         identityAgent: hIdentityAgent.trim() || null,
         mosh: hMoshEnabled
           ? {
@@ -408,6 +470,8 @@ export const HostsView: React.FC<HostsViewProps> = ({
     setGKeyId('');
     setGIdentityAgent('');
     setGKeepalive('');
+    setGCharset('');
+    setGEnvVarsText('');
     setGApplyToMembers(false);
     setGroupModalOpen(true);
   };
@@ -430,6 +494,8 @@ export const HostsView: React.FC<HostsViewProps> = ({
     setGKeepalive(
       g.sshConfig.keepaliveIntervalSecs != null ? String(g.sshConfig.keepaliveIntervalSecs) : '',
     );
+    setGCharset(g.sshConfig.charset ?? '');
+    setGEnvVarsText(formatEnvLines(g.sshConfig.envVariables));
     setGApplyToMembers(false);
     setGroupModalOpen(true);
   };
@@ -504,6 +570,8 @@ export const HostsView: React.FC<HostsViewProps> = ({
         sshKeyId: gKeyId || null,
         identityAgent: gIdentityAgent.trim() || null,
         keepaliveIntervalSecs: gKeepalive ? Number(gKeepalive) : null,
+        charset: gCharset.trim() || null,
+        envVariables: parseEnvLines(gEnvVarsText),
       },
       password: gPassword ? gPassword : null,
       clearPassword: gClearPassword,
@@ -558,6 +626,121 @@ export const HostsView: React.FC<HostsViewProps> = ({
       setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
     }
   };
+
+  const toggleHostChecked = (hostId: string) => {
+    setCheckedHostIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(hostId)) next.delete(hostId);
+      else next.add(hostId);
+      return next;
+    });
+  };
+
+  const handleMoveHostsToGroup = async (hostIds: string[], targetGroupId: string | null) => {
+    if (hostIds.length === 0) return;
+    setErrorMsg(null);
+    try {
+      await batchMoveHostsToGroup(hostIds, targetGroupId);
+      setCheckedHostIds(new Set());
+      setContextMenu(null);
+      await onRefresh();
+    } catch (err) {
+      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+    }
+  };
+
+  const handleConfirmBatchDelete = async () => {
+    const ids = Array.from(checkedHostIds);
+    if (ids.length === 0) return;
+    setBatchDeleteConfirmOpen(false);
+    setErrorMsg(null);
+    try {
+      await batchDeleteHosts(ids);
+      if (selectedHostId && checkedHostIds.has(selectedHostId)) {
+        setSelectedHostId(null);
+      }
+      setCheckedHostIds(new Set());
+      setSelectMode(false);
+      await onRefresh();
+    } catch (err) {
+      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+    }
+  };
+
+  // Prune stale checked IDs when hosts change, and clear selection when switching groups
+  useEffect(() => {
+    setCheckedHostIds((prev) => {
+      if (prev.size === 0) return prev;
+      const valid = new Set(hosts.map((h) => h.id));
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (valid.has(id)) next.add(id);
+      }
+      return next.size === prev.size ? prev : next;
+    });
+  }, [hosts]);
+
+  useEffect(() => {
+    setCheckedHostIds(new Set());
+  }, [selectedGroupId]);
+
+  const handlePreviewTermiusCsv = async (pathOverride?: string) => {
+    const targetPath = (pathOverride ?? termiusPath).trim();
+    if (!targetPath) return;
+    setTermiusBusy(true);
+    setErrorMsg(null);
+    setTermiusResult(null);
+    try {
+      const prev = await previewTermiusCsvImport(targetPath);
+      setTermiusPreview(prev);
+      const sel: Record<number, boolean> = {};
+      for (const h of prev.hosts) {
+        sel[h.rowIndex] = h.supported && (!termiusSkipExisting || !h.alreadyExists);
+      }
+      setTermiusSelected(sel);
+    } catch (err) {
+      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+    } finally {
+      setTermiusBusy(false);
+    }
+  };
+
+  const handleApplyTermiusCsv = async () => {
+    if (!termiusPreview || !termiusPath.trim()) return;
+    setTermiusBusy(true);
+    setErrorMsg(null);
+    try {
+      const indices = Object.entries(termiusSelected)
+        .filter(([, checked]) => checked)
+        .map(([idx]) => Number(idx));
+      const res = await applyTermiusCsvImport({
+        csvPath: termiusPath.trim(),
+        skipExisting: termiusSkipExisting,
+        selectedIndices: indices,
+      });
+      setTermiusResult(res);
+      await onRefresh();
+    } catch (err) {
+      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+    } finally {
+      setTermiusBusy(false);
+    }
+  };
+
+  // Close floating host context menu on outside click / Escape
+  useEffect(() => {
+    if (!contextMenu) return;
+    const onClose = () => setContextMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setContextMenu(null);
+    };
+    window.addEventListener('mousedown', onClose);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onClose);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [contextMenu]);
 
   const handleScanConfig = async () => {
     setImportBusy(true);
@@ -679,7 +862,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
 
   // Keyboard navigation inside Hosts list (ArrowUp / ArrowDown / Enter to connect)
   useEffect(() => {
-    if (viewMode !== 'hosts' || hostModalOpen || groupModalOpen || chainsOpen || importOpen) return;
+    if (viewMode !== 'hosts' || hostModalOpen || groupModalOpen || chainsOpen || importOpen || termiusOpen || batchDeleteConfirmOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
       if (document.querySelector('.modal-backdrop')) return;
@@ -753,6 +936,19 @@ export const HostsView: React.FC<HostsViewProps> = ({
               }}
             >
               {t('hosts.importConfig')}
+            </button>
+            <button
+              className="btn-secondary"
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+              onClick={() => {
+                setErrorMsg(null);
+                setTermiusPreview(null);
+                setTermiusResult(null);
+                setTermiusOpen(true);
+              }}
+            >
+              <FileSpreadsheet size={13} />
+              <span>{t('hosts.importTermiusCsv')}</span>
             </button>
             <button className="btn-secondary" onClick={() => setChainsOpen(true)}>
               ⇄ {t('hosts.manageChains')} ({hostChains.length})
@@ -1027,8 +1223,25 @@ export const HostsView: React.FC<HostsViewProps> = ({
             <span className="count-pill">{hosts.length}</span>
           </button>
           <button
-            className={`tree-item ${selectedGroupId === 'UNGROUPED' ? 'active' : ''}`}
+            className={`tree-item ${selectedGroupId === 'UNGROUPED' ? 'active' : ''} ${dragOverGroupId === 'UNGROUPED' ? 'is-drop-target' : ''}`}
             onClick={() => setSelectedGroupId('UNGROUPED')}
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragOverGroupId('UNGROUPED');
+            }}
+            onDragLeave={() => setDragOverGroupId((cur) => (cur === 'UNGROUPED' ? null : cur))}
+            onDrop={(e) => {
+              e.preventDefault();
+              setDragOverGroupId(null);
+              const raw = e.dataTransfer.getData('application/x-flip-host-ids');
+              if (!raw) return;
+              try {
+                const ids = JSON.parse(raw) as string[];
+                void handleMoveHostsToGroup(ids, null);
+              } catch {
+                // ignore
+              }
+            }}
           >
             <span className="truncate">{t('hosts.ungrouped')}</span>
             <span className="count-pill">{hosts.filter((h) => !h.groupId).length}</span>
@@ -1054,7 +1267,27 @@ export const HostsView: React.FC<HostsViewProps> = ({
             );
             const isActiveGroup = selectedGroupId === g.id;
             return (
-              <div key={g.id} className={`tree-item-row ${isActiveGroup ? 'is-active' : ''}`}>
+              <div
+                key={g.id}
+                className={`tree-item-row ${isActiveGroup ? 'is-active' : ''} ${dragOverGroupId === g.id ? 'is-drop-target' : ''}`}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDragOverGroupId(g.id);
+                }}
+                onDragLeave={() => setDragOverGroupId((cur) => (cur === g.id ? null : cur))}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setDragOverGroupId(null);
+                  const raw = e.dataTransfer.getData('application/x-flip-host-ids');
+                  if (!raw) return;
+                  try {
+                    const ids = JSON.parse(raw) as string[];
+                    void handleMoveHostsToGroup(ids, g.id);
+                  } catch {
+                    // ignore
+                  }
+                }}
+              >
                 <button
                   className={`tree-item ${isActiveGroup ? 'active' : ''}`}
                   style={{ paddingLeft: 9 + depth * 12 }}
@@ -1116,6 +1349,22 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   onChange={(e) => setSearch(e.target.value)}
                 />
               </div>
+              <button
+                type="button"
+                className={`btn-secondary btn-xs ${selectMode || checkedHostIds.size > 0 ? 'active' : ''}`}
+                style={{ height: 34, whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                onClick={() => {
+                  if (selectMode || checkedHostIds.size > 0) {
+                    setSelectMode(false);
+                    setCheckedHostIds(new Set());
+                  } else {
+                    setSelectMode(true);
+                  }
+                }}
+              >
+                <CheckSquare size={12} />
+                <span>{t('hosts.selectMode')}</span>
+              </button>
               {selectedGroupObj && (
                 <button
                   type="button"
@@ -1149,6 +1398,74 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 ))}
               </div>
             )}
+            {(selectMode || checkedHostIds.size > 0) && (
+              <div className="hosts-batch-bar">
+                <label className="checkbox-inline" style={{ fontSize: 12 }}>
+                  <input
+                    type="checkbox"
+                    checked={
+                      filteredHosts.length > 0 &&
+                      filteredHosts.every((h) => checkedHostIds.has(h.id))
+                    }
+                    onChange={(e) => {
+                      if (e.target.checked) {
+                        setCheckedHostIds(new Set(filteredHosts.map((h) => h.id)));
+                      } else {
+                        setCheckedHostIds(new Set());
+                      }
+                    }}
+                  />
+                  <span>
+                    {t('sftp.selectedCount')} {checkedHostIds.size}
+                  </span>
+                </label>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  <select
+                    className="inline-select"
+                    style={{ height: 26, fontSize: 12 }}
+                    disabled={checkedHostIds.size === 0}
+                    value=""
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (!val) return;
+                      void handleMoveHostsToGroup(
+                        Array.from(checkedHostIds),
+                        val === '__UNGROUPED__' ? null : val,
+                      );
+                    }}
+                  >
+                    <option value="">{t('hosts.moveToGroup')}…</option>
+                    <option value="__UNGROUPED__">{t('hosts.ungrouped')}</option>
+                    {orderedGroups.map(({ group: g, depth }) => (
+                      <option key={g.id} value={g.id}>
+                        {'  '.repeat(depth)}
+                        {depth > 0 ? '↳ ' : ''}
+                        {g.label}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="btn-danger-ghost btn-xs"
+                    disabled={checkedHostIds.size === 0}
+                    onClick={() => setBatchDeleteConfirmOpen(true)}
+                  >
+                    <Trash2 size={11} style={{ verticalAlign: -2, marginRight: 3 }} />
+                    {t('hosts.delete')} ({checkedHostIds.size})
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-ghost btn-xs"
+                    onClick={() => {
+                      setSelectMode(false);
+                      setCheckedHostIds(new Set());
+                    }}
+                  >
+                    {t('sftp.clearSelection')}
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           {filteredHosts.length === 0 ? (
@@ -1158,17 +1475,53 @@ export const HostsView: React.FC<HostsViewProps> = ({
               {filteredHosts.map((h) => {
                 const env = inferHostEnv(h);
                 const isSel = selectedHost?.id === h.id;
+                const isChecked = checkedHostIds.has(h.id);
                 const chain = h.sshConfig.hostChainId
                   ? chainMap.get(h.sshConfig.hostChainId)
                   : undefined;
                 return (
                   <div
                     key={h.id}
-                    className={`host-row-item ${isSel ? 'is-selected' : ''}`}
-                    onClick={() => setSelectedHostId(h.id)}
-                    onDoubleClick={() => onConnectHost(h)}
+                    draggable
+                    className={`host-row-item ${isSel ? 'is-selected' : ''} ${isChecked ? 'is-checked' : ''}`}
+                    onDragStart={(e) => {
+                      const ids =
+                        isChecked && checkedHostIds.size > 0
+                          ? Array.from(checkedHostIds)
+                          : [h.id];
+                      e.dataTransfer.setData('application/x-flip-host-ids', JSON.stringify(ids));
+                      e.dataTransfer.effectAllowed = 'move';
+                    }}
+                    onClick={(e) => {
+                      if (e.metaKey || e.ctrlKey || selectMode) {
+                        toggleHostChecked(h.id);
+                      } else {
+                        setSelectedHostId(h.id);
+                      }
+                    }}
+                    onDoubleClick={() => {
+                      if (!selectMode) onConnectHost(h);
+                    }}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      setSelectedHostId(h.id);
+                      const menuW = 210;
+                      const menuH = 260;
+                      const x = Math.min(e.clientX, window.innerWidth - menuW - 8);
+                      const y = Math.min(e.clientY, window.innerHeight - menuH - 8);
+                      setContextMenu({ host: h, x: Math.max(8, x), y: Math.max(8, y) });
+                    }}
                   >
                     <div className="host-row-main">
+                      {(selectMode || checkedHostIds.size > 0) && (
+                        <input
+                          type="checkbox"
+                          checked={isChecked}
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={() => toggleHostChecked(h.id)}
+                          style={{ marginRight: 2, flexShrink: 0 }}
+                        />
+                      )}
                       <span className={`env-dot env-dot-${env}`} />
                       <div className="host-row-text">
                         <div className="host-row-title">
@@ -1374,6 +1727,28 @@ export const HostsView: React.FC<HostsViewProps> = ({
                         <code className="text-ok">
                           {inspectorConfig.mosh.predictMode ?? 'adaptive'}
                           {inspectorConfig.mosh.portRange ? ` (${inspectorConfig.mosh.portRange})` : ''}
+                        </code>
+                      </div>
+                    )}
+                    {inspectorConfig.hostKeyAlias && (
+                      <div className="info-kv">
+                        <span className="muted-text">HostKey Alias</span>
+                        <code title={inspectorConfig.hostKeyAlias}>{inspectorConfig.hostKeyAlias}</code>
+                      </div>
+                    )}
+                    {inspectorConfig.charset && (
+                      <div className="info-kv">
+                        <span className="muted-text">{t('hosts.charset')}</span>
+                        <code>{inspectorConfig.charset}</code>
+                      </div>
+                    )}
+                    {inspectorConfig.envVariables && inspectorConfig.envVariables.length > 0 && (
+                      <div className="info-kv">
+                        <span className="muted-text">Env Vars</span>
+                        <code
+                          title={inspectorConfig.envVariables.map(([k, v]) => `${k}=${v}`).join('\n')}
+                        >
+                          {inspectorConfig.envVariables.map(([k]) => k).join(', ')}
                         </code>
                       </div>
                     )}
@@ -1756,6 +2131,44 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   </select>
                 </label>
 
+                <div className="form-split-2">
+                  <label className="form-row">
+                    <span>{t('hosts.hostKeyAlias')}</span>
+                    <input
+                      value={hHostKeyAlias}
+                      placeholder="optional alias for known_hosts"
+                      onChange={(e) => setHHostKeyAlias(e.target.value)}
+                    />
+                  </label>
+                  <label className="form-row">
+                    <span>{t('hosts.charset')}</span>
+                    <input
+                      list="flip-charset-presets"
+                      value={hCharset}
+                      placeholder="UTF-8"
+                      onChange={(e) => setHCharset(e.target.value)}
+                    />
+                    <datalist id="flip-charset-presets">
+                      <option value="UTF-8" />
+                      <option value="GBK" />
+                      <option value="GB18030" />
+                      <option value="ISO-8859-1" />
+                      <option value="EUC-JP" />
+                    </datalist>
+                  </label>
+                </div>
+
+                <label className="form-row">
+                  <span>{t('hosts.envVariables')}</span>
+                  <textarea
+                    rows={3}
+                    className="mono-xs"
+                    value={hEnvVarsText}
+                    placeholder={'LANG=en_US.UTF-8\nAPP_ENV=prod'}
+                    onChange={(e) => setHEnvVarsText(e.target.value)}
+                  />
+                </label>
+
                 <div className="info-card form-grid">
                   <div className="info-kv">
                     <span>{t('mosh.enable')}</span>
@@ -2039,14 +2452,36 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   </label>
                 </div>
 
+                <div className="form-split-2">
+                  <label className="form-row">
+                    <span>{t('hosts.keepalive')}</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={600}
+                      value={gKeepalive}
+                      onChange={(e) => setGKeepalive(e.target.value)}
+                    />
+                  </label>
+                  <label className="form-row">
+                    <span>{t('hosts.charset')}</span>
+                    <input
+                      list="flip-charset-presets"
+                      value={gCharset}
+                      placeholder="UTF-8"
+                      onChange={(e) => setGCharset(e.target.value)}
+                    />
+                  </label>
+                </div>
+
                 <label className="form-row">
-                  <span>{t('hosts.keepalive')}</span>
-                  <input
-                    type="number"
-                    min={0}
-                    max={600}
-                    value={gKeepalive}
-                    onChange={(e) => setGKeepalive(e.target.value)}
+                  <span>{t('hosts.envVariables')}</span>
+                  <textarea
+                    rows={2}
+                    className="mono-xs"
+                    value={gEnvVarsText}
+                    placeholder={'LANG=en_US.UTF-8\nTZ=Asia/Shanghai'}
+                    onChange={(e) => setGEnvVarsText(e.target.value)}
                   />
                 </label>
 
@@ -2412,6 +2847,304 @@ export const HostsView: React.FC<HostsViewProps> = ({
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Termius CSV One-Click Import Modal */}
+      {termiusOpen && (
+        <div className="modal-backdrop" onMouseDown={() => setTermiusOpen(false)}>
+          <div className="modal-card modal-lg" onMouseDown={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h3>{t('data.termiusTitle')}</h3>
+              <button className="icon-btn" onClick={() => setTermiusOpen(false)}>
+                <X size={14} />
+              </button>
+            </div>
+            <div className="modal-body form-grid">
+              {errorMsg && <div className="err-box">{errorMsg}</div>}
+              <div className="vault-form-row">
+                <input
+                  value={termiusPath}
+                  placeholder="~/Downloads/termius_export.csv"
+                  onChange={(e) => {
+                    setTermiusPath(e.target.value);
+                    setTermiusPreview(null);
+                  }}
+                />
+                <button
+                  type="button"
+                  className="btn-secondary btn-xs"
+                  onClick={() => {
+                    void pickLocalPath({
+                      title: t('data.termiusTitle'),
+                      defaultDir: '~/Downloads',
+                      directoryOnly: false,
+                      showHidden: true,
+                    })
+                      .then((picked) => {
+                        if (picked) {
+                          setTermiusPath(picked);
+                          void handlePreviewTermiusCsv(picked);
+                        }
+                      })
+                      .catch(() => {});
+                  }}
+                >
+                  <FolderOpen size={12} />
+                  <span>{t('common.browse')}</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary btn-xs"
+                  disabled={termiusBusy || !termiusPath.trim()}
+                  onClick={() => void handlePreviewTermiusCsv()}
+                >
+                  {t('data.termiusPreview')}
+                </button>
+              </div>
+
+              {termiusPreview && (
+                <>
+                  <div className="muted-text" style={{ fontSize: 12 }}>
+                    {termiusPreview.totalRows} host row(s) · {termiusPreview.newGroups.length} new group(s)
+                    {termiusPreview.unsupportedRows > 0
+                      ? ` · ${termiusPreview.unsupportedRows} unsupported protocol skipped`
+                      : ''}
+                  </div>
+                  {termiusPreview.newGroups.length > 0 && (
+                    <div className="tag-filter-row">
+                      {termiusPreview.newGroups.map((gp) => (
+                        <span key={gp} className="mini-tag">
+                          + {gp}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={termiusSkipExisting}
+                      onChange={(e) => {
+                        const skip = e.target.checked;
+                        setTermiusSkipExisting(skip);
+                        const nextSel: Record<number, boolean> = {};
+                        for (const h of termiusPreview.hosts) {
+                          nextSel[h.rowIndex] = h.supported && (!skip || !h.alreadyExists);
+                        }
+                        setTermiusSelected(nextSel);
+                      }}
+                    />
+                    <span>{t('data.termiusSkipExisting')}</span>
+                  </label>
+                  <div className="import-list">
+                    {termiusPreview.hosts.map((h) => (
+                      <label key={h.rowIndex} className="import-row">
+                        <input
+                          type="checkbox"
+                          disabled={!h.supported}
+                          checked={Boolean(termiusSelected[h.rowIndex])}
+                          onChange={(e) =>
+                            setTermiusSelected((prev) => ({
+                              ...prev,
+                              [h.rowIndex]: e.target.checked,
+                            }))
+                          }
+                        />
+                        <div className="import-row-info">
+                          <strong>{h.label}</strong>
+                          {h.groupPath && <span className="mini-tag">{h.groupPath}</span>}
+                          <span className="mono-xs">
+                            {h.username ? `${h.username}@` : ''}
+                            {h.address}:{h.port}
+                          </span>
+                          {!h.supported && (
+                            <span className="tag-pill text-danger">{h.protocol}</span>
+                          )}
+                          {h.alreadyExists && <span className="mini-tag">exists</span>}
+                          {h.hasPassword && <span className="mini-tag">password</span>}
+                        </div>
+                      </label>
+                    ))}
+                  </div>
+                </>
+              )}
+
+              {termiusResult && (
+                <div className="ok-box">
+                  {t('import.done')}: +{termiusResult.createdGroups} groups, +
+                  {termiusResult.importedHosts} hosts, ~{termiusResult.updatedHosts} updated,{' '}
+                  {termiusResult.skippedHosts} skipped.
+                </div>
+              )}
+            </div>
+            <div className="modal-footer">
+              <button className="btn-ghost" onClick={() => setTermiusOpen(false)}>
+                {t('settings.close')}
+              </button>
+              <button
+                className="btn-primary"
+                disabled={
+                  termiusBusy ||
+                  !termiusPreview ||
+                  Object.values(termiusSelected).every((v) => !v)
+                }
+                onClick={() => void handleApplyTermiusCsv()}
+              >
+                {t('data.termiusApply')} (
+                {Object.values(termiusSelected).filter(Boolean).length})
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Batch Delete Confirmation Modal */}
+      {batchDeleteConfirmOpen && (
+        <div className="modal-backdrop" onMouseDown={() => setBatchDeleteConfirmOpen(false)}>
+          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h3>
+                {t('hosts.delete')} ({checkedHostIds.size})
+              </h3>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setBatchDeleteConfirmOpen(false)}
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <div className="modal-body form-grid">
+              <div className="warn-box">{t('hosts.batchDeleteConfirm')}</div>
+              <div className="diff-list" style={{ maxHeight: 160 }}>
+                {Array.from(checkedHostIds).map((id) => {
+                  const h = hostMap.get(id);
+                  return (
+                    <div key={id} className="diff-row mono-xs">
+                      <strong>{h?.label ?? id}</strong>
+                      <span className="muted-text">{h?.address}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => setBatchDeleteConfirmOpen(false)}
+              >
+                {t('auth.cancel')}
+              </button>
+              <button
+                type="button"
+                className="btn-danger"
+                onClick={() => void handleConfirmBatchDelete()}
+              >
+                {t('hosts.delete')} ({checkedHostIds.size})
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Floating Right-Click Context Menu on Host Rows */}
+      {contextMenu && (
+        <div
+          className="context-menu-popover"
+          style={{ left: contextMenu.x, top: contextMenu.y }}
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            className="context-menu-item"
+            onClick={() => {
+              const target = contextMenu.host;
+              setContextMenu(null);
+              onConnectHost(target);
+            }}
+          >
+            <Terminal size={13} />
+            <span>{t('hosts.connect')}</span>
+          </button>
+          <button
+            type="button"
+            className="context-menu-item"
+            onClick={() => {
+              const target = contextMenu.host;
+              setContextMenu(null);
+              onOpenSftpHost(target);
+            }}
+          >
+            <FolderOpen size={13} />
+            <span>{t('hosts.openSftp')}</span>
+          </button>
+          <div className="context-menu-sep" />
+          <button
+            type="button"
+            className="context-menu-item"
+            onClick={() => {
+              const target = contextMenu.host;
+              setContextMenu(null);
+              void openEditHostModal(target);
+            }}
+          >
+            <Edit3 size={13} />
+            <span>{t('hosts.edit')}</span>
+          </button>
+          <button
+            type="button"
+            className="context-menu-item"
+            onClick={() => {
+              const target = contextMenu.host;
+              setContextMenu(null);
+              void openEditHostModal(target, true);
+            }}
+          >
+            <Copy size={13} />
+            <span>{t('hosts.duplicate')}</span>
+          </button>
+          <div className="context-menu-sep" />
+          <div className="context-menu-section-label">
+            <FolderInput size={11} />
+            <span>{t('hosts.moveToGroup')}</span>
+          </div>
+          <div className="context-menu-group-scroll">
+            <button
+              type="button"
+              className={`context-menu-item ${!contextMenu.host.groupId ? 'is-current' : ''}`}
+              onClick={() => void handleMoveHostsToGroup([contextMenu.host.id], null)}
+            >
+              <span>{t('hosts.ungrouped')}</span>
+            </button>
+            {orderedGroups.map(({ group: g, depth }) => (
+              <button
+                key={g.id}
+                type="button"
+                className={`context-menu-item ${contextMenu.host.groupId === g.id ? 'is-current' : ''}`}
+                style={{ paddingLeft: 12 + depth * 10 }}
+                onClick={() => void handleMoveHostsToGroup([contextMenu.host.id], g.id)}
+              >
+                <span className="truncate">
+                  {depth > 0 ? '↳ ' : ''}
+                  {g.label}
+                </span>
+              </button>
+            ))}
+          </div>
+          <div className="context-menu-sep" />
+          <button
+            type="button"
+            className="context-menu-item is-danger"
+            onClick={() => {
+              const id = contextMenu.host.id;
+              setContextMenu(null);
+              void handleDeleteHost(id);
+            }}
+          >
+            <Trash2 size={13} />
+            <span>{t('hosts.delete')}</span>
+          </button>
         </div>
       )}
     </div>

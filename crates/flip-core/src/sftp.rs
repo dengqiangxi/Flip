@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use russh::client;
 use russh_sftp::client::SftpSession;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Notify, broadcast};
 
@@ -22,6 +23,8 @@ use crate::ssh::types::{ConnectionLogEntry, SshConnectRequest};
 use crate::store::{Store, new_uuid_v7};
 
 const STREAM_CHUNK_BYTES: usize = 256 * 1024;
+const MAX_RECURSIVE_DEPTH: usize = 64;
+pub const DEFAULT_EDITOR_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -86,6 +89,8 @@ pub struct RemoteEditHandle {
     pub local_temp_path: String,
     pub original_mtime: Option<u64>,
     pub original_size: u64,
+    #[serde(default)]
+    pub auto_sync: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,6 +103,55 @@ pub enum SaveRemoteEditResult {
         original_mtime: Option<u64>,
         original_size: u64,
     },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SftpBatchTransferResult {
+    pub files_transferred: usize,
+    pub dirs_created: usize,
+    pub total_bytes: u64,
+    pub skipped: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteTextFile {
+    pub sftp_id: String,
+    pub remote_path: String,
+    pub content: String,
+    pub original_mtime: Option<u64>,
+    pub original_size: u64,
+    pub permissions: u32,
+    pub size_bytes: usize,
+    pub lossy_utf8: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "camelCase")]
+pub enum WriteRemoteTextResult {
+    Saved {
+        new_mtime: Option<u64>,
+        new_size: u64,
+    },
+    Conflict {
+        remote_mtime: Option<u64>,
+        remote_size: u64,
+        original_mtime: Option<u64>,
+        original_size: u64,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SftpEditSyncEvent {
+    pub edit_id: String,
+    pub sftp_id: String,
+    pub remote_path: String,
+    pub status: String, // "synced" | "conflict" | "error"
+    pub message: String,
+    pub remote_size: Option<u64>,
+    pub original_size: Option<u64>,
 }
 
 struct ActiveSftp {
@@ -153,7 +207,9 @@ pub struct SftpManager {
     sessions: Mutex<HashMap<String, Arc<ActiveSftp>>>,
     cancellations: Mutex<HashMap<String, Arc<AtomicBool>>>,
     edits: Mutex<HashMap<String, RemoteEditHandle>>,
+    edit_watchers: Mutex<HashMap<String, Arc<AtomicBool>>>,
     progress_tx: broadcast::Sender<SftpTransferProgress>,
+    edit_sync_tx: broadcast::Sender<SftpEditSyncEvent>,
 }
 
 impl Default for SftpManager {
@@ -165,16 +221,23 @@ impl Default for SftpManager {
 impl SftpManager {
     pub fn new() -> Self {
         let (progress_tx, _) = broadcast::channel(512);
+        let (edit_sync_tx, _) = broadcast::channel(128);
         Self {
             sessions: Mutex::new(HashMap::new()),
             cancellations: Mutex::new(HashMap::new()),
             edits: Mutex::new(HashMap::new()),
+            edit_watchers: Mutex::new(HashMap::new()),
             progress_tx,
+            edit_sync_tx,
         }
     }
 
     pub fn subscribe_progress(&self) -> broadcast::Receiver<SftpTransferProgress> {
         self.progress_tx.subscribe()
+    }
+
+    pub fn subscribe_edit_sync(&self) -> broadcast::Receiver<SftpEditSyncEvent> {
+        self.edit_sync_tx.subscribe()
     }
 
     pub fn list_sessions(&self) -> Vec<SftpSessionInfo> {
@@ -258,8 +321,8 @@ impl SftpManager {
         if removed.is_none() {
             return Err(FlipError::SessionNotFound(sftp_id.to_string()));
         }
-        // Clean up any temp edit files belonging to this SFTP session
-        let stale_edits: Vec<String> = {
+        // Clean up any temp edit files and active watchers belonging to this SFTP session
+        let stale_edits: Vec<(String, String)> = {
             let mut edits = self.edits.lock().unwrap();
             let ids: Vec<String> = edits
                 .iter()
@@ -269,12 +332,15 @@ impl SftpManager {
             let mut paths = Vec::new();
             for id in ids {
                 if let Some(h) = edits.remove(&id) {
-                    paths.push(h.local_temp_path);
+                    paths.push((id, h.local_temp_path));
                 }
             }
             paths
         };
-        for p in stale_edits {
+        for (id, p) in stale_edits {
+            if let Some(flag) = self.edit_watchers.lock().unwrap().remove(&id) {
+                flag.store(true, Ordering::Release);
+            }
             let _ = fs::remove_file(p);
         }
         Ok(())
@@ -282,6 +348,9 @@ impl SftpManager {
 
     pub fn close_all(&self) {
         self.sessions.lock().unwrap().clear();
+        for (_, flag) in self.edit_watchers.lock().unwrap().drain() {
+            flag.store(true, Ordering::Release);
+        }
         let all_edits: Vec<RemoteEditHandle> =
             self.edits.lock().unwrap().drain().map(|(_, v)| v).collect();
         for h in all_edits {
@@ -413,15 +482,73 @@ impl SftpManager {
 
     pub async fn delete(&self, sftp_id: &str, path: &str, is_dir: bool) -> FlipResult<()> {
         let sftp = self.get_sftp(sftp_id)?;
-        if is_dir {
-            sftp.remove_dir(path)
-                .await
-                .map_err(|e| map_sftp_error("remove_dir", e))
-        } else {
-            sftp.remove_file(path)
-                .await
-                .map_err(|e| map_sftp_error("remove_file", e))
+        let clean = path.trim_end_matches('/');
+        if clean.is_empty()
+            || clean == "/"
+            || clean == "."
+            || clean == ".."
+            || clean.split('/').any(|seg| seg == "..")
+        {
+            return Err(FlipError::InvalidArgument(format!(
+                "refusing to delete unsafe path: {path:?}"
+            )));
         }
+        // CRITICAL (§7.6): Inspect symlink_metadata BEFORE recursing so deleting a symlink
+        // that points to a directory ONLY unlinks the symlink and NEVER traverses/wipes its target.
+        if let Ok(meta) = sftp.symlink_metadata(path).await
+            && meta.is_symlink()
+        {
+            return sftp
+                .remove_file(path)
+                .await
+                .map_err(|e| map_sftp_error("remove_file(symlink)", e));
+        }
+        if !is_dir {
+            return sftp
+                .remove_file(path)
+                .await
+                .map_err(|e| map_sftp_error("remove_file", e));
+        }
+        // Fast path: empty directory
+        if sftp.remove_dir(path).await.is_ok() {
+            return Ok(());
+        }
+        // Recursive post-order deletion for non-empty directories (never follows symlinks)
+        let mut dirs_to_visit: Vec<(String, usize)> = vec![(path.to_string(), 0)];
+        let mut dirs_post_order: Vec<String> = Vec::new();
+        while let Some((cur_dir, depth)) = dirs_to_visit.pop() {
+            if depth > MAX_RECURSIVE_DEPTH {
+                return Err(FlipError::InvalidArgument(
+                    "remote directory nesting exceeded safety depth limit".into(),
+                ));
+            }
+            let listing = sftp
+                .read_dir(&cur_dir)
+                .await
+                .map_err(|e| map_sftp_error("read_dir(delete)", e))?;
+            dirs_post_order.push(cur_dir.clone());
+            for entry in listing {
+                let name = entry.file_name();
+                if name == "." || name == ".." {
+                    continue;
+                }
+                let child_path = join_remote_path(&cur_dir, &name);
+                let ft = entry.file_type();
+                if ft.is_dir() && !ft.is_symlink() {
+                    dirs_to_visit.push((child_path, depth + 1));
+                } else {
+                    sftp.remove_file(&child_path)
+                        .await
+                        .map_err(|e| map_sftp_error("remove_file(recursive)", e))?;
+                }
+            }
+        }
+        for d in dirs_post_order.into_iter().rev() {
+            sftp.remove_dir(&d)
+                .await
+                .map_err(|e| map_sftp_error("remove_dir(recursive)", e))?;
+        }
+        Ok(())
     }
 
     pub async fn chmod(&self, sftp_id: &str, path: &str, mode: u32) -> FlipResult<()> {
@@ -709,9 +836,473 @@ impl SftpManager {
             local_temp_path: temp_path.display().to_string(),
             original_mtime: meta.mtime.map(|m| m as u64),
             original_size: meta.size.unwrap_or(0),
+            auto_sync: true,
         };
         self.edits.lock().unwrap().insert(edit_id, handle.clone());
         Ok(handle)
+    }
+
+    /// Spawn a background mtime+sha256 watcher for an external-editor temp file so saving
+    /// in VS Code / vim / Sublime automatically uploads changes back to the remote host.
+    pub fn start_edit_watcher(self: &Arc<Self>, edit_id: String) {
+        let handle = {
+            let edits = self.edits.lock().unwrap();
+            edits.get(&edit_id).cloned()
+        };
+        let Some(handle) = handle else { return };
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        if let Some(prev) = self
+            .edit_watchers
+            .lock()
+            .unwrap()
+            .insert(edit_id.clone(), Arc::clone(&stop_flag))
+        {
+            prev.store(true, Ordering::Release);
+        }
+        if let Some(entry) = self.edits.lock().unwrap().get_mut(&edit_id) {
+            entry.auto_sync = true;
+        }
+
+        let mgr = Arc::clone(self);
+        let temp_path = PathBuf::from(&handle.local_temp_path);
+        tokio::spawn(async move {
+            let initial_hash = tokio::fs::read(&temp_path)
+                .await
+                .ok()
+                .map(|b| Sha256::digest(&b).to_vec());
+            let mut last_hash = initial_hash;
+            let mut last_sig = tokio::fs::metadata(&temp_path).await.ok().map(|m| {
+                (
+                    m.len(),
+                    m.modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos()),
+                )
+            });
+
+            loop {
+                tokio::time::sleep(Duration::from_millis(650)).await;
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                let still_exists = mgr.edits.lock().unwrap().contains_key(&edit_id);
+                if !still_exists {
+                    break;
+                }
+                let Ok(meta) = tokio::fs::metadata(&temp_path).await else {
+                    continue;
+                };
+                let sig = Some((
+                    meta.len(),
+                    meta.modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos()),
+                ));
+                if sig == last_sig {
+                    continue;
+                }
+                last_sig = sig;
+                let Ok(bytes) = tokio::fs::read(&temp_path).await else {
+                    continue;
+                };
+                let hash = Some(Sha256::digest(&bytes).to_vec());
+                if hash == last_hash {
+                    continue;
+                }
+                // Wait briefly to let editors finish atomic write/rename bursts
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                let final_bytes = tokio::fs::read(&temp_path).await.unwrap_or(bytes);
+                let final_hash = Some(Sha256::digest(&final_bytes).to_vec());
+                if final_hash == last_hash {
+                    continue;
+                }
+
+                let cur_handle = match mgr.edits.lock().unwrap().get(&edit_id).cloned() {
+                    Some(h) => h,
+                    None => break,
+                };
+                match mgr.save_remote_edit(&edit_id, false).await {
+                    Ok(SaveRemoteEditResult::Saved) => {
+                        last_hash = final_hash;
+                        let _ = mgr.edit_sync_tx.send(SftpEditSyncEvent {
+                            edit_id: edit_id.clone(),
+                            sftp_id: cur_handle.sftp_id,
+                            remote_path: cur_handle.remote_path.clone(),
+                            status: "synced".into(),
+                            message: format!("Auto-synced {}", cur_handle.remote_path),
+                            remote_size: None,
+                            original_size: None,
+                        });
+                    }
+                    Ok(SaveRemoteEditResult::Conflict {
+                        remote_size,
+                        original_size,
+                        ..
+                    }) => {
+                        last_hash = final_hash;
+                        let _ = mgr.edit_sync_tx.send(SftpEditSyncEvent {
+                            edit_id: edit_id.clone(),
+                            sftp_id: cur_handle.sftp_id,
+                            remote_path: cur_handle.remote_path.clone(),
+                            status: "conflict".into(),
+                            message: format!(
+                                "Remote file changed externally ({original_size} B → {remote_size} B)"
+                            ),
+                            remote_size: Some(remote_size),
+                            original_size: Some(original_size),
+                        });
+                    }
+                    Err(e) => {
+                        let fatal = matches!(
+                            e,
+                            FlipError::SessionNotFound(_) | FlipError::NotFound(_)
+                        );
+                        last_hash = final_hash;
+                        let _ = mgr.edit_sync_tx.send(SftpEditSyncEvent {
+                            edit_id: edit_id.clone(),
+                            sftp_id: cur_handle.sftp_id,
+                            remote_path: cur_handle.remote_path,
+                            status: "error".into(),
+                            message: e.to_string(),
+                            remote_size: None,
+                            original_size: None,
+                        });
+                        if fatal {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Clean up our watcher flag entry if we are still the active watcher for this edit_id
+            let mut watchers = mgr.edit_watchers.lock().unwrap();
+            if let Some(cur) = watchers.get(&edit_id)
+                && Arc::ptr_eq(cur, &stop_flag)
+            {
+                watchers.remove(&edit_id);
+            }
+        });
+    }
+
+    pub fn set_edit_auto_sync(self: &Arc<Self>, edit_id: &str, enabled: bool) -> FlipResult<bool> {
+        {
+            let mut edits = self.edits.lock().unwrap();
+            let entry = edits
+                .get_mut(edit_id)
+                .ok_or_else(|| FlipError::NotFound(format!("remote edit session not found: {edit_id}")))?;
+            entry.auto_sync = enabled;
+        }
+        if enabled {
+            self.start_edit_watcher(edit_id.to_string());
+        } else if let Some(flag) = self.edit_watchers.lock().unwrap().remove(edit_id) {
+            flag.store(true, Ordering::Release);
+        }
+        Ok(enabled)
+    }
+
+    /// Upload a local file OR recursively upload an entire local directory into `remote_dir`.
+    pub async fn upload_path(
+        &self,
+        sftp_id: &str,
+        local_path: &str,
+        remote_dir: &str,
+    ) -> FlipResult<SftpBatchTransferResult> {
+        let sftp = self.get_sftp(sftp_id)?;
+        let root_local = PathBuf::from(local_path);
+        let root_meta = tokio::fs::symlink_metadata(&root_local).await?;
+        if root_meta.file_type().is_symlink() {
+            return Err(FlipError::InvalidArgument(format!(
+                "refusing to upload symlink directly: {local_path}"
+            )));
+        }
+        let base_name = root_local
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| FlipError::InvalidArgument(format!("invalid local path: {local_path}")))?;
+        let safe_base = sanitize_local_filename(base_name)?;
+
+        if !root_meta.is_dir() {
+            let remote_dest = join_remote_path(remote_dir, &safe_base);
+            let p = self.upload_file(sftp_id, local_path, &remote_dest).await?;
+            return Ok(SftpBatchTransferResult {
+                files_transferred: usize::from(p.status == TransferStatus::Completed),
+                dirs_created: 0,
+                total_bytes: p.bytes_transferred,
+                skipped: usize::from(p.status != TransferStatus::Completed),
+            });
+        }
+
+        let target_root = join_remote_path(remote_dir, &safe_base);
+        ensure_remote_dir(&sftp, &target_root).await?;
+        let mut summary = SftpBatchTransferResult {
+            files_transferred: 0,
+            dirs_created: 1,
+            total_bytes: 0,
+            skipped: 0,
+        };
+
+        let mut queue: VecDeque<(PathBuf, String, usize)> = VecDeque::new();
+        queue.push_back((root_local, target_root, 0));
+
+        while let Some((cur_local, cur_remote, depth)) = queue.pop_front() {
+            if depth > MAX_RECURSIVE_DEPTH {
+                return Err(FlipError::InvalidArgument(
+                    "local directory nesting exceeded safety depth limit".into(),
+                ));
+            }
+            let mut rd = tokio::fs::read_dir(&cur_local).await?;
+            while let Some(entry) = rd.next_entry().await? {
+                let ft = entry.file_type().await?;
+                if ft.is_symlink() {
+                    // §7.6: do not blindly follow symlinks out of tree
+                    summary.skipped += 1;
+                    continue;
+                }
+                let raw_name = entry.file_name().to_string_lossy().to_string();
+                let Ok(safe_name) = sanitize_local_filename(&raw_name) else {
+                    summary.skipped += 1;
+                    continue;
+                };
+                let child_local = entry.path();
+                let child_remote = join_remote_path(&cur_remote, &safe_name);
+                if ft.is_dir() {
+                    ensure_remote_dir(&sftp, &child_remote).await?;
+                    summary.dirs_created += 1;
+                    queue.push_back((child_local, child_remote, depth + 1));
+                } else if ft.is_file() {
+                    let p = self
+                        .upload_file(sftp_id, &child_local.display().to_string(), &child_remote)
+                        .await?;
+                    if p.status == TransferStatus::Cancelled {
+                        return Ok(summary);
+                    }
+                    summary.files_transferred += 1;
+                    summary.total_bytes += p.bytes_transferred;
+                } else {
+                    summary.skipped += 1;
+                }
+            }
+        }
+        Ok(summary)
+    }
+
+    /// Download a remote file OR recursively download an entire remote directory into `local_dir`.
+    pub async fn download_path_to_dir(
+        &self,
+        sftp_id: &str,
+        remote_path: &str,
+        local_dir: &str,
+    ) -> FlipResult<SftpBatchTransferResult> {
+        let sftp = self.get_sftp(sftp_id)?;
+        let meta = sftp
+            .symlink_metadata(remote_path)
+            .await
+            .map_err(|e| map_sftp_error("download metadata", e))?;
+        if meta.is_symlink() {
+            return Err(FlipError::InvalidArgument(format!(
+                "refusing to download remote symlink directly: {remote_path}"
+            )));
+        }
+        let base_name = remote_path
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .ok_or_else(|| FlipError::InvalidArgument("invalid remote path".into()))?;
+        let safe_base = sanitize_local_filename(base_name)?;
+
+        if !meta.is_dir() {
+            let p = self
+                .download_file_to_dir(sftp_id, remote_path, local_dir)
+                .await?;
+            return Ok(SftpBatchTransferResult {
+                files_transferred: usize::from(p.status == TransferStatus::Completed),
+                dirs_created: 0,
+                total_bytes: p.bytes_transferred,
+                skipped: usize::from(p.status != TransferStatus::Completed),
+            });
+        }
+
+        let target_local_root = Path::new(local_dir).join(&safe_base);
+        if let Ok(existing) = tokio::fs::symlink_metadata(&target_local_root).await
+            && existing.file_type().is_symlink()
+        {
+            return Err(FlipError::InvalidArgument(format!(
+                "refusing to write download directory through symlink: {}",
+                target_local_root.display()
+            )));
+        }
+        tokio::fs::create_dir_all(&target_local_root).await?;
+
+        let mut summary = SftpBatchTransferResult {
+            files_transferred: 0,
+            dirs_created: 1,
+            total_bytes: 0,
+            skipped: 0,
+        };
+
+        let mut queue: VecDeque<(String, PathBuf, usize)> = VecDeque::new();
+        queue.push_back((remote_path.to_string(), target_local_root, 0));
+
+        while let Some((cur_remote, cur_local, depth)) = queue.pop_front() {
+            if depth > MAX_RECURSIVE_DEPTH {
+                return Err(FlipError::InvalidArgument(
+                    "remote directory nesting exceeded safety depth limit".into(),
+                ));
+            }
+            let listing = sftp
+                .read_dir(&cur_remote)
+                .await
+                .map_err(|e| map_sftp_error("read_dir(download)", e))?;
+            for entry in listing {
+                let name = entry.file_name();
+                if name == "." || name == ".." {
+                    continue;
+                }
+                let ft = entry.file_type();
+                if ft.is_symlink() {
+                    summary.skipped += 1;
+                    continue;
+                }
+                let Ok(safe_name) = sanitize_local_filename(&name) else {
+                    summary.skipped += 1;
+                    continue;
+                };
+                let child_remote = join_remote_path(&cur_remote, &name);
+                let child_local = cur_local.join(&safe_name);
+                if ft.is_dir() {
+                    if let Ok(existing) = tokio::fs::symlink_metadata(&child_local).await
+                        && existing.file_type().is_symlink()
+                    {
+                        summary.skipped += 1;
+                        continue;
+                    }
+                    tokio::fs::create_dir_all(&child_local).await?;
+                    summary.dirs_created += 1;
+                    queue.push_back((child_remote, child_local, depth + 1));
+                } else {
+                    let p = self
+                        .download_file_exact(sftp_id, &child_remote, &child_local)
+                        .await?;
+                    if p.status == TransferStatus::Cancelled {
+                        return Ok(summary);
+                    }
+                    summary.files_transferred += 1;
+                    summary.total_bytes += p.bytes_transferred;
+                }
+            }
+        }
+        Ok(summary)
+    }
+
+    /// Read a remote UTF-8 text file directly into memory for Flip's built-in lightweight editor.
+    /// Rejects files larger than `max_bytes` or containing NUL bytes (binary).
+    pub async fn read_remote_text_file(
+        &self,
+        sftp_id: &str,
+        remote_path: &str,
+        max_bytes: usize,
+    ) -> FlipResult<RemoteTextFile> {
+        let sftp = self.get_sftp(sftp_id)?;
+        let meta = sftp
+            .metadata(remote_path)
+            .await
+            .map_err(|e| map_sftp_error("editor metadata", e))?;
+        let size = meta.size.unwrap_or(0);
+        if size > max_bytes as u64 {
+            return Err(FlipError::InvalidArgument(format!(
+                "File is too large for built-in editor ({:.2} MiB > {:.1} MiB limit). Use external editor or download instead.",
+                size as f64 / (1024.0 * 1024.0),
+                max_bytes as f64 / (1024.0 * 1024.0)
+            )));
+        }
+        let (bytes, truncated) = self
+            .read_remote_bytes_bounded(sftp_id, remote_path, max_bytes)
+            .await?;
+        if truncated {
+            return Err(FlipError::InvalidArgument(
+                "File exceeded built-in editor byte limit".into(),
+            ));
+        }
+        if bytes.contains(&0) {
+            return Err(FlipError::InvalidArgument(
+                "Binary file detected (contains NUL bytes); open with external editor or download instead.".into(),
+            ));
+        }
+        let (content, lossy_utf8) = match String::from_utf8(bytes.clone()) {
+            Ok(s) => (s, false),
+            Err(_) => (String::from_utf8_lossy(&bytes).into_owned(), true),
+        };
+        Ok(RemoteTextFile {
+            sftp_id: sftp_id.to_string(),
+            remote_path: remote_path.to_string(),
+            size_bytes: bytes.len(),
+            content,
+            original_mtime: meta.mtime.map(|m| m as u64),
+            original_size: size,
+            permissions: meta.permissions.unwrap_or(0o644),
+            lossy_utf8,
+        })
+    }
+
+    /// Write text content directly back to a remote file with optional optimistic mtime+size conflict check.
+    pub async fn write_remote_text_file(
+        &self,
+        sftp_id: &str,
+        remote_path: &str,
+        content: &str,
+        expected_mtime: Option<u64>,
+        expected_size: Option<u64>,
+        force_overwrite: bool,
+    ) -> FlipResult<WriteRemoteTextResult> {
+        let sftp = self.get_sftp(sftp_id)?;
+        if !force_overwrite
+            && (expected_mtime.is_some() || expected_size.is_some())
+            && let Ok(current) = sftp.metadata(remote_path).await
+        {
+            let cur_mtime = current.mtime.map(|m| m as u64);
+            let cur_size = current.size.unwrap_or(0);
+            let mtime_changed = expected_mtime.is_some() && cur_mtime != expected_mtime;
+            let size_changed = expected_size.is_some_and(|exp| cur_size != exp);
+            if mtime_changed || size_changed {
+                return Ok(WriteRemoteTextResult::Conflict {
+                    remote_mtime: cur_mtime,
+                    remote_size: cur_size,
+                    original_mtime: expected_mtime,
+                    original_size: expected_size.unwrap_or(0),
+                });
+            }
+        }
+
+        let mut remote_f = sftp
+            .create(remote_path)
+            .await
+            .map_err(|e| map_sftp_error("editor create", e))?;
+        let raw = content.as_bytes();
+        for chunk in raw.chunks(STREAM_CHUNK_BYTES) {
+            remote_f
+                .write_all(chunk)
+                .await
+                .map_err(|e| map_sftp_error("editor write", e))?;
+        }
+        let _ = remote_f.sync_all().await;
+        remote_f
+            .close()
+            .await
+            .map_err(|e| map_sftp_error("editor close", e))?;
+
+        let updated = sftp.metadata(remote_path).await.ok();
+        Ok(WriteRemoteTextResult::Saved {
+            new_mtime: updated.as_ref().and_then(|m| m.mtime.map(|t| t as u64)),
+            new_size: updated
+                .as_ref()
+                .and_then(|m| m.size)
+                .unwrap_or(raw.len() as u64),
+        })
     }
 
     pub async fn save_remote_edit(
@@ -759,6 +1350,9 @@ impl SftpManager {
     }
 
     pub fn discard_remote_edit(&self, edit_id: &str) {
+        if let Some(flag) = self.edit_watchers.lock().unwrap().remove(edit_id) {
+            flag.store(true, Ordering::Release);
+        }
         if let Some(handle) = self.edits.lock().unwrap().remove(edit_id) {
             let _ = fs::remove_file(&handle.local_temp_path);
         }
@@ -771,6 +1365,35 @@ impl SftpManager {
             .get(sftp_id)
             .map(|a| Arc::clone(&a.sftp))
             .ok_or_else(|| FlipError::SessionNotFound(sftp_id.to_string()))
+    }
+}
+
+fn join_remote_path(base: &str, name: &str) -> String {
+    if base.is_empty() || base == "/" {
+        format!("/{name}")
+    } else {
+        format!("{}/{name}", base.trim_end_matches('/'))
+    }
+}
+
+async fn ensure_remote_dir(sftp: &SftpSession, path: &str) -> FlipResult<()> {
+    match sftp.metadata(path).await {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(FlipError::InvalidArgument(format!(
+            "remote path exists and is not a directory: {path}"
+        ))),
+        Err(_) => match sftp.create_dir(path).await {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                // Race or already exists check
+                if let Ok(meta) = sftp.metadata(path).await
+                    && meta.is_dir()
+                {
+                    return Ok(());
+                }
+                Err(map_sftp_error("mkdir(recursive)", e))
+            }
+        },
     }
 }
 

@@ -1681,6 +1681,101 @@ impl Store {
         Ok((rec, pem, passphrase))
     }
 
+    /// Explicitly export an `embedded` Vault private key directly to disk with `0600` permissions (§7.6).
+    /// Plaintext private key material stays inside Rust core memory (zeroized on drop) and is never sent to UI.
+    pub fn export_ssh_private_key(&self, key_id: &str, dest_path: &str) -> FlipResult<String> {
+        let trimmed = dest_path.trim();
+        if trimmed.is_empty() {
+            return Err(FlipError::InvalidArgument("destination path cannot be empty".into()));
+        }
+        let rec = self.get_ssh_key(key_id)?;
+        if rec.storage_mode != KeyStorageMode::Embedded {
+            return Err(FlipError::InvalidArgument(format!(
+                "key '{}' is a file reference (already on disk at {})",
+                rec.label,
+                rec.private_key_path.as_deref().unwrap_or("<unknown>")
+            )));
+        }
+        let (_, pem, _) = self.load_ssh_key_material(key_id)?;
+        let expanded = expand_tilde(trimmed);
+        let dest = Path::new(&expanded);
+        if let Ok(meta) = fs::symlink_metadata(dest) {
+            if meta.file_type().is_symlink() {
+                return Err(FlipError::InvalidArgument(format!(
+                    "refusing to write private key through symlink: {expanded}"
+                )));
+            }
+            if meta.is_dir() {
+                return Err(FlipError::InvalidArgument(format!(
+                    "destination path is a directory: {expanded}"
+                )));
+            }
+        }
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+            && !parent.exists()
+        {
+            fs::create_dir_all(parent)?;
+            let _ = set_mode_0700(parent);
+        }
+        crate::bundle::write_atomic_0600(dest, pem.as_bytes())?;
+        Ok(expanded)
+    }
+
+    /// Atomically move a batch of hosts into `group_id` (or `None` for Ungrouped).
+    pub fn batch_move_hosts_to_group(
+        &self,
+        host_ids: &[String],
+        group_id: Option<&str>,
+    ) -> FlipResult<usize> {
+        if host_ids.is_empty() {
+            return Ok(0);
+        }
+        if let Some(gid) = group_id {
+            let exists = self.list_groups()?.iter().any(|g| g.id == gid);
+            if !exists {
+                return Err(FlipError::NotFound(format!("group not found: {gid}")));
+            }
+        }
+        let now = now_iso_utc();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction()
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let mut moved = 0usize;
+        for hid in host_ids {
+            let n = tx
+                .execute(
+                    "UPDATE hosts SET group_id = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![group_id, now, hid],
+                )
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            moved += n;
+        }
+        tx.commit().map_err(|e| FlipError::Storage(e.to_string()))?;
+        Ok(moved)
+    }
+
+    /// Atomically delete a batch of hosts.
+    pub fn batch_delete_hosts(&self, host_ids: &[String]) -> FlipResult<usize> {
+        if host_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction()
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let mut deleted = 0usize;
+        for hid in host_ids {
+            let n = tx
+                .execute("DELETE FROM hosts WHERE id = ?1", params![hid])
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            deleted += n;
+        }
+        tx.commit().map_err(|e| FlipError::Storage(e.to_string()))?;
+        Ok(deleted)
+    }
+
     pub fn list_certificates_for_key(&self, ssh_key_id: &str) -> FlipResult<Vec<SshCertificateRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
@@ -2548,6 +2643,52 @@ mod tests {
         let (_rec, loaded_pem, _pass) = store.load_ssh_key_material(&imported.id).unwrap();
         let decoded = decode_any_private_key(loaded_pem.as_str(), None).unwrap();
         assert!(decoded.algorithm().is_rsa());
+
+        // Export embedded private key to 0600 file directly from core
+        let exported_path = dir.join("exported_legacy_id_rsa");
+        store
+            .export_ssh_private_key(&imported.id, &exported_path.display().to_string())
+            .unwrap();
+        let exported_raw = fs::read_to_string(&exported_path).unwrap();
+        assert_eq!(exported_raw, raw);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&exported_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Batch move & delete hosts
+        let g = store
+            .save_group(&GroupInput {
+                label: "ops".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let h1 = store
+            .save_host(&HostInput {
+                label: "h1".into(),
+                address: "10.1.0.1".into(),
+                port: 22,
+                ..Default::default()
+            })
+            .unwrap();
+        let h2 = store
+            .save_host(&HostInput {
+                label: "h2".into(),
+                address: "10.1.0.2".into(),
+                port: 22,
+                ..Default::default()
+            })
+            .unwrap();
+        let moved = store
+            .batch_move_hosts_to_group(&[h1.id.clone(), h2.id.clone()], Some(&g.id))
+            .unwrap();
+        assert_eq!(moved, 2);
+        assert_eq!(store.get_host(&h1.id).unwrap().group_id.as_deref(), Some(g.id.as_str()));
+        let deleted = store.batch_delete_hosts(&[h1.id, h2.id]).unwrap();
+        assert_eq!(deleted, 2);
+        assert!(store.list_hosts().unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

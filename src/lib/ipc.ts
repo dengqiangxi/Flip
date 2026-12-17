@@ -53,6 +53,7 @@ import type {
   RecordingPlaybackSlice,
   RemoteEditHandle,
   RemoteHostStats,
+  RemoteTextFile,
   RuntimeMetrics,
   SaveRemoteEditResult,
   SerialConnectRequest,
@@ -62,7 +63,9 @@ import type {
   SessionLogEvent,
   SessionLogRecord,
   SessionShellEvent,
+  SftpBatchTransferResult,
   SftpDirListing,
+  SftpEditSyncEvent,
   SftpSessionInfo,
   SftpTransferProgress,
   SnippetExpandPreview,
@@ -77,9 +80,12 @@ import type {
   SshKeyGenerateInput,
   SshKeyImportInput,
   SshKeyRecord,
+  TermiusImportPreview,
+  TermiusImportResult,
   ThemeDefinition,
   VaultStatus,
   WorkspacePresetRecord,
+  WriteRemoteTextResult,
 } from '../types';
 
 const textEncoder = new TextEncoder();
@@ -433,6 +439,62 @@ export function sftpDownload(
   localDir: string,
 ): Promise<SftpTransferProgress> {
   return invoke<SftpTransferProgress>('sftp_download', { sftpId, remotePath, localDir });
+}
+
+export function sftpUploadPath(
+  sftpId: string,
+  localPath: string,
+  remoteDir: string,
+): Promise<SftpBatchTransferResult> {
+  return invoke<SftpBatchTransferResult>('sftp_upload_path', { sftpId, localPath, remoteDir });
+}
+
+export function sftpDownloadPath(
+  sftpId: string,
+  remotePath: string,
+  localDir: string,
+): Promise<SftpBatchTransferResult> {
+  return invoke<SftpBatchTransferResult>('sftp_download_path', { sftpId, remotePath, localDir });
+}
+
+export function sftpReadText(
+  sftpId: string,
+  remotePath: string,
+  maxBytes?: number | null,
+): Promise<RemoteTextFile> {
+  return invoke<RemoteTextFile>('sftp_read_text', {
+    sftpId,
+    remotePath,
+    maxBytes: maxBytes ?? null,
+  });
+}
+
+export function sftpWriteText(opts: {
+  sftpId: string;
+  remotePath: string;
+  content: string;
+  expectedMtime?: number | null;
+  expectedSize?: number | null;
+  forceOverwrite?: boolean;
+}): Promise<WriteRemoteTextResult> {
+  return invoke<WriteRemoteTextResult>('sftp_write_text', {
+    sftpId: opts.sftpId,
+    remotePath: opts.remotePath,
+    content: opts.content,
+    expectedMtime: opts.expectedMtime ?? null,
+    expectedSize: opts.expectedSize ?? null,
+    forceOverwrite: opts.forceOverwrite ?? false,
+  });
+}
+
+export function sftpSetEditAutoSync(editId: string, enabled: boolean): Promise<boolean> {
+  return invoke<boolean>('sftp_set_edit_auto_sync', { editId, enabled });
+}
+
+export function onSftpEditSync(
+  handler: (ev: SftpEditSyncEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<SftpEditSyncEvent>('sftp_edit_sync', (ev) => handler(ev.payload));
 }
 
 export function sftpCancelTransfer(transferId: string): Promise<void> {
@@ -895,12 +957,45 @@ export function pickLocalPath(opts?: {
   title?: string;
   defaultDir?: string;
   directoryOnly?: boolean;
+  allowBoth?: boolean;
   showHidden?: boolean;
 }): Promise<string | null> {
   return invoke<string | null>('pick_local_path_cmd', {
     title: opts?.title ?? null,
     defaultDir: opts?.defaultDir ?? null,
     directoryOnly: opts?.directoryOnly ?? false,
+    allowBoth: opts?.allowBoth ?? false,
     showHidden: opts?.showHidden ?? true,
   });
+}
+
+export function previewTermiusCsvImport(csvPath: string): Promise<TermiusImportPreview> {
+  return invoke<TermiusImportPreview>('preview_termius_csv_import_cmd', { csvPath });
+}
+
+export function applyTermiusCsvImport(opts: {
+  csvPath: string;
+  skipExisting?: boolean;
+  selectedIndices?: number[] | null;
+}): Promise<TermiusImportResult> {
+  return invoke<TermiusImportResult>('apply_termius_csv_import_cmd', {
+    csvPath: opts.csvPath,
+    skipExisting: opts.skipExisting ?? true,
+    selectedIndices: opts.selectedIndices ?? null,
+  });
+}
+
+export function exportSshPrivateKey(keyId: string, destPath: string): Promise<string> {
+  return invoke<string>('export_ssh_private_key_cmd', { keyId, destPath });
+}
+
+export function batchMoveHostsToGroup(
+  hostIds: string[],
+  groupId: string | null,
+): Promise<number> {
+  return invoke<number>('batch_move_hosts_to_group_cmd', { hostIds, groupId });
+}
+
+export function batchDeleteHosts(hostIds: string[]): Promise<number> {
+  return invoke<number>('batch_delete_hosts_cmd', { hostIds });
 }

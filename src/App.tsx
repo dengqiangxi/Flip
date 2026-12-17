@@ -79,7 +79,7 @@ import {
   sendTerminalInput,
   sftpClose,
   sftpOpen,
-  sftpUpload,
+  sftpUploadPath,
   startPfRule,
   startSessionRecording,
   stopSessionRecording,
@@ -1290,16 +1290,23 @@ export const App: React.FC = () => {
           const sess = sessionsRef.current[pane.sessionId];
           if (sess?.kind === 'ssh' && sess.hostId && sess.state === 'running') {
             const destDir = (sess.cwd || '.').replace(/\/+$/, '') || '/';
-            pushToast(`Uploading ${paths.length} file(s) -> ${destDir}…`, 'info');
+            pushToast(`Uploading ${paths.length} item(s) -> ${destDir}…`, 'info');
             void sftpOpen({ hostId: sess.hostId }, sess.sessionId)
               .then(async (sf) => {
                 try {
+                  let totalFiles = 0;
+                  let totalDirs = 0;
                   for (const localPath of paths) {
-                    const name = localPath.split('/').filter(Boolean).pop() || 'upload.bin';
-                    const remotePath = destDir === '/' ? `/${name}` : `${destDir}/${name}`;
-                    await sftpUpload(sf.sftpId, localPath, remotePath);
+                    const summary = await sftpUploadPath(sf.sftpId, localPath, destDir);
+                    totalFiles += summary.filesTransferred;
+                    totalDirs += summary.dirsCreated;
                   }
-                  pushToast(`Uploaded ${paths.length} file(s) to ${destDir}`, 'ok');
+                  pushToast(
+                    totalDirs > 0
+                      ? `Uploaded ${totalFiles} file(s), ${totalDirs} folder(s) to ${destDir}`
+                      : `Uploaded ${totalFiles} file(s) to ${destDir}`,
+                    'ok',
+                  );
                 } finally {
                   void sftpClose(sf.sftpId);
                 }

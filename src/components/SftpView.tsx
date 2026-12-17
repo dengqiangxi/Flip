@@ -1,5 +1,6 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { X } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { FolderOpen, Upload, X } from 'lucide-react';
+import { getCurrentWebview } from '@tauri-apps/api/webview';
 import type {
   AppSettings,
   FlipErrorPayload,
@@ -12,12 +13,14 @@ import type {
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import {
+  onSftpEditSync,
+  pickLocalPath,
   sftpCancelTransfer,
   sftpChmod,
   sftpClose,
   sftpDelete,
   sftpDiscardEdit,
-  sftpDownload,
+  sftpDownloadPath,
   sftpListLocal,
   sftpListRemote,
   sftpListSessions,
@@ -26,8 +29,10 @@ import {
   sftpPrepareEdit,
   sftpRename,
   sftpSaveEdit,
-  sftpUpload,
+  sftpSetEditAutoSync,
+  sftpUploadPath,
 } from '../lib/ipc';
+import { SftpEditorModal } from './SftpEditorModal';
 
 interface SftpViewProps {
   hosts: HostRecord[];
@@ -80,6 +85,18 @@ export const SftpView: React.FC<SftpViewProps> = ({
   const [remotePath, setRemotePath] = useState<string>('/');
   const [remoteEntries, setRemoteEntries] = useState<SftpEntry[]>([]);
 
+  // Multi-select state for batch operations
+  const [selectedLocalPaths, setSelectedLocalPaths] = useState<Set<string>>(new Set());
+  const [selectedRemotePaths, setSelectedRemotePaths] = useState<Set<string>>(new Set());
+
+  // Drag-and-drop overlay state (Finder -> SFTP Remote Pane)
+  const [isDragOverRemote, setIsDragOverRemote] = useState(false);
+
+  // Built-in lightweight text editor modal target
+  const [editorTarget, setEditorTarget] = useState<{ sftpId: string; remotePath: string } | null>(
+    null,
+  );
+
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
@@ -98,10 +115,19 @@ export const SftpView: React.FC<SftpViewProps> = ({
     | { kind: 'rename'; entry: SftpEntry; value: string }
     | { kind: 'chmod'; entry: SftpEntry; value: string }
     | { kind: 'delete'; entry: SftpEntry }
+    | { kind: 'batchDelete'; entries: SftpEntry[] }
     | null
   >(null);
 
   const activeSftp = sftpSessions.find((s) => s.sftpId === activeSftpId) ?? null;
+  const activeSftpRef = useRef(activeSftp);
+  activeSftpRef.current = activeSftp;
+  const remotePathRef = useRef(remotePath);
+  remotePathRef.current = remotePath;
+  const activeEditsRef = useRef(activeEdits);
+  activeEditsRef.current = activeEdits;
+  const modalOpenRef = useRef(false);
+  modalOpenRef.current = Boolean(editorTarget || actionDialog || conflictEdit);
 
   const refreshLocal = useCallback(
     async (targetPath?: string) => {
@@ -109,6 +135,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
         const res = await sftpListLocal(targetPath ?? (localPath || null));
         setLocalPath(res.path);
         setLocalEntries(res.entries);
+        setSelectedLocalPaths(new Set());
       } catch (err) {
         setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
       }
@@ -121,6 +148,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
       const res = await sftpListRemote(sftpId, path);
       setRemotePath(res.path);
       setRemoteEntries(res.entries);
+      setSelectedRemotePaths(new Set());
     } catch (err) {
       setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
     }
@@ -142,6 +170,92 @@ export const SftpView: React.FC<SftpViewProps> = ({
       setSelectedHostId(hosts[0].id);
     }
   }, [hosts, selectedHostId]);
+
+  // Listen to backend auto-watch sync events for external editor handles
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    void onSftpEditSync((ev) => {
+      if (ev.status === 'synced') {
+        setInfoMsg(ev.message);
+        const cur = activeSftpRef.current;
+        if (cur && cur.sftpId === ev.sftpId) {
+          void refreshRemote(cur.sftpId, remotePathRef.current);
+        }
+      } else if (ev.status === 'conflict') {
+        const handle = activeEditsRef.current.find((e) => e.editId === ev.editId);
+        if (handle) {
+          setConflictEdit({
+            handle,
+            remoteSize: ev.remoteSize ?? 0,
+            originalSize: ev.originalSize ?? handle.originalSize,
+          });
+        } else {
+          setErrorMsg(ev.message);
+        }
+      } else {
+        setErrorMsg(ev.message);
+      }
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      unlisten?.();
+    };
+  }, [refreshRemote]);
+
+  // Native Finder Drag-and-Drop directly onto dual-pane SFTP view (uploads files & folders recursively)
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    void getCurrentWebview()
+      .onDragDropEvent((event) => {
+        const cur = activeSftpRef.current;
+        if (!cur || modalOpenRef.current) {
+          setIsDragOverRemote(false);
+          return;
+        }
+        const payload = event.payload;
+        if (payload.type === 'enter' || payload.type === 'over') {
+          setIsDragOverRemote(true);
+        } else if (payload.type === 'leave') {
+          setIsDragOverRemote(false);
+        } else if (payload.type === 'drop') {
+          setIsDragOverRemote(false);
+          const paths = payload.paths;
+          if (!paths || paths.length === 0) return;
+          const destDir = remotePathRef.current || '/';
+          setErrorMsg(null);
+          setInfoMsg(`Uploading ${paths.length} item(s) -> ${destDir}…`);
+          void (async () => {
+            try {
+              let files = 0;
+              let dirs = 0;
+              for (const p of paths) {
+                const summary = await sftpUploadPath(cur.sftpId, p, destDir);
+                files += summary.filesTransferred;
+                dirs += summary.dirsCreated;
+              }
+              setInfoMsg(
+                dirs > 0
+                  ? `Uploaded ${files} file(s) across ${dirs} folder(s) to ${destDir}`
+                  : `Uploaded ${files} file(s) to ${destDir}`,
+              );
+              await refreshRemote(cur.sftpId, destDir);
+            } catch (err) {
+              setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+            }
+          })();
+        }
+      })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      unlisten?.();
+    };
+  }, [refreshRemote]);
 
   const openForHost = useCallback(
     async (hostId: string, reuseSid?: string | null, initialRemotePath?: string) => {
@@ -216,6 +330,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
             void refreshRemote(fallback.sftpId, fallback.cwd);
           } else {
             setRemoteEntries([]);
+            setSelectedRemotePaths(new Set());
           }
         }
         return next;
@@ -226,26 +341,147 @@ export const SftpView: React.FC<SftpViewProps> = ({
   };
 
   const handleUpload = async (entry: SftpEntry) => {
-    if (!activeSftp || entry.isDir) return;
+    if (!activeSftp) return;
     setErrorMsg(null);
-    const dest =
-      remotePath === '/' ? `/${entry.name}` : `${remotePath.replace(/\/+$/, '')}/${entry.name}`;
+    setBusy(true);
     try {
-      await sftpUpload(activeSftp.sftpId, entry.path, dest);
+      const summary = await sftpUploadPath(activeSftp.sftpId, entry.path, remotePath);
+      setInfoMsg(
+        summary.dirsCreated > 0
+          ? `Uploaded ${entry.name} (${summary.filesTransferred} files, ${summary.dirsCreated} dirs)`
+          : `Uploaded ${entry.name}`,
+      );
       await refreshRemote(activeSftp.sftpId, remotePath);
+    } catch (err) {
+      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleBatchUpload = async () => {
+    if (!activeSftp || selectedLocalPaths.size === 0) return;
+    const targets = localEntries.filter((e) => selectedLocalPaths.has(e.path));
+    if (targets.length === 0) return;
+    setErrorMsg(null);
+    setBusy(true);
+    let transferredAny = false;
+    try {
+      let files = 0;
+      let dirs = 0;
+      for (const entry of targets) {
+        const summary = await sftpUploadPath(activeSftp.sftpId, entry.path, remotePath);
+        files += summary.filesTransferred;
+        dirs += summary.dirsCreated;
+        if (summary.filesTransferred > 0 || summary.dirsCreated > 0) transferredAny = true;
+      }
+      setInfoMsg(
+        dirs > 0
+          ? `Batch uploaded ${files} file(s), ${dirs} folder(s) -> ${remotePath}`
+          : `Batch uploaded ${files} file(s) -> ${remotePath}`,
+      );
+      setSelectedLocalPaths(new Set());
+    } catch (err) {
+      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+    } finally {
+      if (transferredAny) {
+        await refreshRemote(activeSftp.sftpId, remotePath);
+      }
+      setBusy(false);
+    }
+  };
+
+  const handlePickUpload = async () => {
+    if (!activeSftp) return;
+    setErrorMsg(null);
+    try {
+      const picked = await pickLocalPath({
+        title: t('sftp.uploadPick'),
+        defaultDir: localPath || '~',
+        allowBoth: true,
+        showHidden: true,
+      });
+      if (!picked) return;
+      setBusy(true);
+      const summary = await sftpUploadPath(activeSftp.sftpId, picked, remotePath);
+      const base = picked.split('/').filter(Boolean).pop() ?? picked;
+      setInfoMsg(
+        summary.dirsCreated > 0
+          ? `Uploaded ${base} (${summary.filesTransferred} files, ${summary.dirsCreated} dirs)`
+          : `Uploaded ${base}`,
+      );
+      await refreshRemote(activeSftp.sftpId, remotePath);
+    } catch (err) {
+      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handlePickLocalDir = async () => {
+    try {
+      const picked = await pickLocalPath({
+        title: t('sftp.localPane'),
+        defaultDir: localPath || '~',
+        directoryOnly: true,
+        showHidden: true,
+      });
+      if (picked) {
+        await refreshLocal(picked);
+      }
     } catch (err) {
       setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
     }
   };
 
   const handleDownload = async (entry: SftpEntry) => {
-    if (!activeSftp || entry.isDir) return;
+    if (!activeSftp) return;
     setErrorMsg(null);
+    setBusy(true);
     try {
-      await sftpDownload(activeSftp.sftpId, entry.path, localPath);
+      const summary = await sftpDownloadPath(activeSftp.sftpId, entry.path, localPath);
+      setInfoMsg(
+        summary.dirsCreated > 0
+          ? `Downloaded ${entry.name} (${summary.filesTransferred} files, ${summary.dirsCreated} dirs)`
+          : `Downloaded ${entry.name}`,
+      );
       await refreshLocal(localPath);
     } catch (err) {
       setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleBatchDownload = async () => {
+    if (!activeSftp || selectedRemotePaths.size === 0) return;
+    const targets = remoteEntries.filter((e) => selectedRemotePaths.has(e.path));
+    if (targets.length === 0) return;
+    setErrorMsg(null);
+    setBusy(true);
+    let transferredAny = false;
+    try {
+      let files = 0;
+      let dirs = 0;
+      for (const entry of targets) {
+        const summary = await sftpDownloadPath(activeSftp.sftpId, entry.path, localPath);
+        files += summary.filesTransferred;
+        dirs += summary.dirsCreated;
+        if (summary.filesTransferred > 0 || summary.dirsCreated > 0) transferredAny = true;
+      }
+      setInfoMsg(
+        dirs > 0
+          ? `Batch downloaded ${files} file(s), ${dirs} folder(s) -> ${localPath}`
+          : `Batch downloaded ${files} file(s) -> ${localPath}`,
+      );
+      setSelectedRemotePaths(new Set());
+    } catch (err) {
+      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+    } finally {
+      if (transferredAny) {
+        await refreshLocal(localPath);
+      }
+      setBusy(false);
     }
   };
 
@@ -267,6 +503,13 @@ export const SftpView: React.FC<SftpViewProps> = ({
   const handleDelete = (entry: SftpEntry) => {
     if (!activeSftp) return;
     setActionDialog({ kind: 'delete', entry });
+  };
+
+  const handleBatchDeletePrompt = () => {
+    if (!activeSftp || selectedRemotePaths.size === 0) return;
+    const entries = remoteEntries.filter((e) => selectedRemotePaths.has(e.path));
+    if (entries.length === 0) return;
+    setActionDialog({ kind: 'batchDelete', entries });
   };
 
   const handleConfirmActionDialog = async (e: React.FormEvent) => {
@@ -297,6 +540,19 @@ export const SftpView: React.FC<SftpViewProps> = ({
         await sftpChmod(activeSftp.sftpId, dlg.entry.path, mode);
       } else if (dlg.kind === 'delete') {
         await sftpDelete(activeSftp.sftpId, dlg.entry.path, dlg.entry.isDir);
+      } else if (dlg.kind === 'batchDelete') {
+        let deleted = 0;
+        try {
+          for (const item of dlg.entries) {
+            await sftpDelete(activeSftp.sftpId, item.path, item.isDir);
+            deleted += 1;
+          }
+          setInfoMsg(`Deleted ${deleted} item(s)`);
+        } catch (err) {
+          setErrorMsg(
+            `Deleted ${deleted}/${dlg.entries.length} item(s) before error: ${(err as FlipErrorPayload)?.detail || String(err)}`,
+          );
+        }
       }
       await refreshRemote(activeSftp.sftpId, remotePath);
     } catch (err) {
@@ -310,7 +566,18 @@ export const SftpView: React.FC<SftpViewProps> = ({
     try {
       const handle = await sftpPrepareEdit(activeSftp.sftpId, entry.path);
       setActiveEdits((prev) => [...prev.filter((e) => e.editId !== handle.editId), handle]);
-      setInfoMsg(`0600 temp file ready: ${handle.localTempPath}`);
+      setInfoMsg(`0600 temp file ready (auto-sync ON): ${handle.localTempPath}`);
+    } catch (err) {
+      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+    }
+  };
+
+  const handleToggleEditAutoSync = async (handle: RemoteEditHandle, enabled: boolean) => {
+    try {
+      const actual = await sftpSetEditAutoSync(handle.editId, enabled);
+      setActiveEdits((prev) =>
+        prev.map((e) => (e.editId === handle.editId ? { ...e, autoSync: actual } : e)),
+      );
     } catch (err) {
       setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
     }
@@ -344,7 +611,29 @@ export const SftpView: React.FC<SftpViewProps> = ({
     if (conflictEdit?.handle.editId === editId) setConflictEdit(null);
   };
 
+  const toggleLocalSelect = (path: string) => {
+    setSelectedLocalPaths((prev) => {
+      const next = new Set(prev);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+  };
+
+  const toggleRemoteSelect = (path: string) => {
+    setSelectedRemotePaths((prev) => {
+      const next = new Set(prev);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+  };
+
   const transferList = Object.values(transfers).slice(-12).reverse();
+  const allLocalSelected =
+    localEntries.length > 0 && selectedLocalPaths.size === localEntries.length;
+  const allRemoteSelected =
+    remoteEntries.length > 0 && selectedRemotePaths.size === remoteEntries.length;
 
   return (
     <div className="entity-view sftp-view">
@@ -427,7 +716,46 @@ export const SftpView: React.FC<SftpViewProps> = ({
         {/* Local Pane */}
         <section className="sftp-pane">
           <div className="sftp-pane-header">
-            <strong>{t('sftp.localPane')}</strong>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <label className="checkbox-inline" style={{ fontWeight: 600 }}>
+                <input
+                  type="checkbox"
+                  checked={allLocalSelected}
+                  onChange={(e) => {
+                    if (e.target.checked) {
+                      setSelectedLocalPaths(new Set(localEntries.map((x) => x.path)));
+                    } else {
+                      setSelectedLocalPaths(new Set());
+                    }
+                  }}
+                />
+                <strong>{t('sftp.localPane')}</strong>
+              </label>
+              {selectedLocalPaths.size > 0 && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <span className="mini-tag">
+                    {t('sftp.selectedCount')} {selectedLocalPaths.size}
+                  </span>
+                  {activeSftp && (
+                    <button
+                      type="button"
+                      className="btn-primary btn-xs"
+                      disabled={busy}
+                      onClick={() => void handleBatchUpload()}
+                    >
+                      {t('sftp.uploadSelected')}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn-ghost btn-xs"
+                    onClick={() => setSelectedLocalPaths(new Set())}
+                  >
+                    {t('sftp.clearSelection')}
+                  </button>
+                </div>
+              )}
+            </div>
             <div className="sftp-path-bar">
               <button
                 className="btn-ghost btn-xs"
@@ -443,6 +771,13 @@ export const SftpView: React.FC<SftpViewProps> = ({
                   if (e.key === 'Enter') void refreshLocal(localPath);
                 }}
               />
+              <button
+                className="btn-ghost btn-xs"
+                title={t('common.browse')}
+                onClick={() => void handlePickLocalDir()}
+              >
+                <FolderOpen size={12} />
+              </button>
               <button className="btn-ghost btn-xs" onClick={() => void refreshLocal(localPath)}>
                 {t('sftp.refresh')}
               </button>
@@ -450,41 +785,101 @@ export const SftpView: React.FC<SftpViewProps> = ({
           </div>
 
           <div className="sftp-file-list">
-            {localEntries.map((entry) => (
-              <div
-                key={entry.path}
-                className="sftp-row"
-                onDoubleClick={() => {
-                  if (entry.isDir) void refreshLocal(entry.path);
-                }}
-              >
-                <span className="sftp-name">
-                  {entry.isDir ? '📁' : entry.isSymlink ? '🔗' : '📄'} {entry.name}
-                </span>
-                <span className="sftp-meta">{entry.isDir ? '—' : formatBytes(entry.size)}</span>
-                <span className="sftp-meta mono">{formatMode(entry.permissions)}</span>
-                <div className="sftp-row-actions">
-                  {!entry.isDir && activeSftp && (
-                    <button
-                      className="btn-secondary btn-xs"
-                      onClick={() => void handleUpload(entry)}
-                    >
-                      {t('sftp.upload')}
-                    </button>
-                  )}
+            {localEntries.map((entry) => {
+              const checked = selectedLocalPaths.has(entry.path);
+              return (
+                <div
+                  key={entry.path}
+                  className={`sftp-row ${checked ? 'is-selected' : ''}`}
+                  onDoubleClick={() => {
+                    if (entry.isDir) void refreshLocal(entry.path);
+                  }}
+                >
+                  <label
+                    className="sftp-check-cell"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleLocalSelect(entry.path)}
+                    />
+                  </label>
+                  <span className="sftp-name">
+                    {entry.isDir ? '📁' : entry.isSymlink ? '🔗' : '📄'} {entry.name}
+                  </span>
+                  <span className="sftp-meta">{entry.isDir ? 'dir' : formatBytes(entry.size)}</span>
+                  <span className="sftp-meta mono">{formatMode(entry.permissions)}</span>
+                  <div className="sftp-row-actions">
+                    {activeSftp && (
+                      <button
+                        className="btn-secondary btn-xs"
+                        disabled={busy}
+                        onClick={() => void handleUpload(entry)}
+                      >
+                        {t('sftp.upload')}
+                      </button>
+                    )}
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </section>
 
         {/* Remote Pane */}
-        <section className="sftp-pane">
+        <section className="sftp-pane" style={{ position: 'relative' }}>
           <div className="sftp-pane-header">
-            <strong>
-              {t('sftp.remotePane')}
-              {activeSftp ? ` — ${activeSftp.label}` : ''}
-            </strong>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <label className="checkbox-inline" style={{ fontWeight: 600 }}>
+                <input
+                  type="checkbox"
+                  disabled={!activeSftp}
+                  checked={allRemoteSelected}
+                  onChange={(e) => {
+                    if (e.target.checked) {
+                      setSelectedRemotePaths(new Set(remoteEntries.map((x) => x.path)));
+                    } else {
+                      setSelectedRemotePaths(new Set());
+                    }
+                  }}
+                />
+                <strong>
+                  {t('sftp.remotePane')}
+                  {activeSftp ? ` — ${activeSftp.label}` : ''}
+                </strong>
+              </label>
+              {selectedRemotePaths.size > 0 && activeSftp && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <span className="mini-tag">
+                    {t('sftp.selectedCount')} {selectedRemotePaths.size}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn-primary btn-xs"
+                    disabled={busy}
+                    onClick={() => void handleBatchDownload()}
+                  >
+                    {t('sftp.downloadSelected')}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-danger-ghost btn-xs"
+                    disabled={busy}
+                    onClick={handleBatchDeletePrompt}
+                  >
+                    {t('sftp.deleteSelected')}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-ghost btn-xs"
+                    onClick={() => setSelectedRemotePaths(new Set())}
+                  >
+                    {t('sftp.clearSelection')}
+                  </button>
+                </div>
+              )}
+            </div>
             {activeSftp && (
               <div className="sftp-path-bar">
                 <button
@@ -501,6 +896,15 @@ export const SftpView: React.FC<SftpViewProps> = ({
                     if (e.key === 'Enter') void refreshRemote(activeSftp.sftpId, remotePath);
                   }}
                 />
+                <button
+                  className="btn-secondary btn-xs"
+                  disabled={busy}
+                  onClick={() => void handlePickUpload()}
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: 4, whiteSpace: 'nowrap' }}
+                >
+                  <Upload size={11} />
+                  <span>{t('sftp.uploadPick')}</span>
+                </button>
                 <button className="btn-ghost btn-xs" onClick={() => void handleMkdir()}>
                   + {t('sftp.mkdir')}
                 </button>
@@ -518,88 +922,130 @@ export const SftpView: React.FC<SftpViewProps> = ({
             <div className="empty-state">{t('sftp.emptySessions')}</div>
           ) : (
             <div className="sftp-file-list">
-              {remoteEntries.map((entry) => (
-                <div
-                  key={entry.path}
-                  className="sftp-row"
-                  onDoubleClick={() => {
-                    if (entry.isDir) void refreshRemote(activeSftp.sftpId, entry.path);
-                  }}
-                >
-                  <span className="sftp-name">
-                    {entry.isDir ? '📁' : entry.isSymlink ? '🔗' : '📄'} {entry.name}
-                  </span>
-                  <span className="sftp-meta">{entry.isDir ? '—' : formatBytes(entry.size)}</span>
-                  <span className="sftp-meta mono">{formatMode(entry.permissions)}</span>
-                  <div className="sftp-row-actions">
-                    {!entry.isDir && (
-                      <>
-                        <button
-                          className="btn-secondary btn-xs"
-                          onClick={() => void handleDownload(entry)}
-                        >
-                          {t('sftp.download')}
-                        </button>
-                        <button
-                          className="btn-ghost btn-xs"
-                          onClick={() => void handlePrepareEdit(entry)}
-                        >
-                          {t('sftp.edit')}
-                        </button>
-                      </>
-                    )}
-                    <button
-                      className="btn-ghost btn-xs"
-                      onClick={() => void handleRename(entry)}
+              {remoteEntries.map((entry) => {
+                const checked = selectedRemotePaths.has(entry.path);
+                return (
+                  <div
+                    key={entry.path}
+                    className={`sftp-row ${checked ? 'is-selected' : ''}`}
+                    onDoubleClick={() => {
+                      if (entry.isDir) {
+                        void refreshRemote(activeSftp.sftpId, entry.path);
+                      } else {
+                        setEditorTarget({ sftpId: activeSftp.sftpId, remotePath: entry.path });
+                      }
+                    }}
+                  >
+                    <label
+                      className="sftp-check-cell"
+                      onClick={(e) => e.stopPropagation()}
                     >
-                      {t('sftp.rename')}
-                    </button>
-                    <button
-                      className="btn-ghost btn-xs"
-                      onClick={() => void handleChmod(entry)}
-                    >
-                      {t('sftp.chmod')}
-                    </button>
-                    <button
-                      className="btn-danger-ghost btn-xs"
-                      onClick={() => void handleDelete(entry)}
-                    >
-                      {t('sftp.delete')}
-                    </button>
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleRemoteSelect(entry.path)}
+                      />
+                    </label>
+                    <span className="sftp-name">
+                      {entry.isDir ? '📁' : entry.isSymlink ? '🔗' : '📄'} {entry.name}
+                    </span>
+                    <span className="sftp-meta">{entry.isDir ? 'dir' : formatBytes(entry.size)}</span>
+                    <span className="sftp-meta mono">{formatMode(entry.permissions)}</span>
+                    <div className="sftp-row-actions">
+                      <button
+                        className="btn-secondary btn-xs"
+                        disabled={busy}
+                        onClick={() => void handleDownload(entry)}
+                      >
+                        {t('sftp.download')}
+                      </button>
+                      {!entry.isDir && (
+                        <>
+                          <button
+                            className="btn-ghost btn-xs"
+                            onClick={() =>
+                              setEditorTarget({ sftpId: activeSftp.sftpId, remotePath: entry.path })
+                            }
+                          >
+                            {t('sftp.inlineEdit')}
+                          </button>
+                          <button
+                            className="btn-ghost btn-xs"
+                            onClick={() => void handlePrepareEdit(entry)}
+                          >
+                            {t('sftp.externalEdit')}
+                          </button>
+                        </>
+                      )}
+                      <button
+                        className="btn-ghost btn-xs"
+                        onClick={() => void handleRename(entry)}
+                      >
+                        {t('sftp.rename')}
+                      </button>
+                      <button
+                        className="btn-ghost btn-xs"
+                        onClick={() => void handleChmod(entry)}
+                      >
+                        {t('sftp.chmod')}
+                      </button>
+                      <button
+                        className="btn-danger-ghost btn-xs"
+                        onClick={() => void handleDelete(entry)}
+                      >
+                        {t('sftp.delete')}
+                      </button>
+                    </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
+            </div>
+          )}
+
+          {isDragOverRemote && activeSftp && (
+            <div className="pane-drop-overlay">
+              <Upload size={26} />
+              <strong>{t('sftp.dropHere')}</strong>
+              <code className="mono-xs">{remotePath}</code>
             </div>
           )}
         </section>
       </div>
 
-      {/* Active External Editor Handles */}
+      {/* Active External Editor Handles (with live Auto-Sync watch toggle) */}
       {activeEdits.filter((e) => !activeSftpId || e.sftpId === activeSftpId).length > 0 && (
         <div className="sftp-bottom-panel">
           <div className="sftp-bottom-title">{t('sftp.activeEdits')}</div>
           {activeEdits
             .filter((e) => !activeSftpId || e.sftpId === activeSftpId)
             .map((ed) => (
-            <div key={ed.editId} className="sftp-transfer-row">
-              <div className="mono">{ed.remotePath}</div>
-              <div className="muted-text mono">{ed.localTempPath}</div>
-              <div className="sftp-row-actions">
-                <button
-                  className="btn-primary btn-xs"
-                  onClick={() => void handleSaveEdit(ed, false)}
-                >
-                  {t('sftp.saveBack')}
-                </button>
-                <button
-                  className="btn-ghost btn-xs"
-                  onClick={() => void handleDiscardEdit(ed.editId)}
-                >
-                  {t('sftp.discard')}
-                </button>
+              <div key={ed.editId} className="sftp-transfer-row">
+                <div className="mono">{ed.remotePath}</div>
+                <div className="muted-text mono truncate">{ed.localTempPath}</div>
+                <div className="sftp-row-actions">
+                  <label className="checkbox-inline" style={{ fontSize: 11.5 }}>
+                    <input
+                      type="checkbox"
+                      checked={ed.autoSync !== false}
+                      onChange={(e) => void handleToggleEditAutoSync(ed, e.target.checked)}
+                    />
+                    <span>{t('sftp.autoSync')}</span>
+                  </label>
+                  <button
+                    className="btn-primary btn-xs"
+                    onClick={() => void handleSaveEdit(ed, false)}
+                  >
+                    {t('sftp.saveBack')}
+                  </button>
+                  <button
+                    className="btn-ghost btn-xs"
+                    onClick={() => void handleDiscardEdit(ed.editId)}
+                  >
+                    {t('sftp.discard')}
+                  </button>
+                </div>
               </div>
-            </div>
-          ))}
+            ))}
         </div>
       )}
 
@@ -640,7 +1086,23 @@ export const SftpView: React.FC<SftpViewProps> = ({
         </div>
       )}
 
-      {/* In-app SFTP Action Modal (mkdir / rename / chmod / delete) */}
+      {/* Built-in Lightweight Text/Code Editor Modal */}
+      {editorTarget && (
+        <SftpEditorModal
+          sftpId={editorTarget.sftpId}
+          remotePath={editorTarget.remotePath}
+          t={t}
+          onSaved={(savedPath) => {
+            setInfoMsg(`${t('sftp.editorSaved')}: ${savedPath}`);
+            if (activeSftp) {
+              void refreshRemote(activeSftp.sftpId, remotePath);
+            }
+          }}
+          onClose={() => setEditorTarget(null)}
+        />
+      )}
+
+      {/* In-app SFTP Action Modal (mkdir / rename / chmod / delete / batchDelete) */}
       {actionDialog && (
         <div className="modal-backdrop" onMouseDown={() => setActionDialog(null)}>
           <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
@@ -653,7 +1115,9 @@ export const SftpView: React.FC<SftpViewProps> = ({
                       ? t('sftp.rename')
                       : actionDialog.kind === 'chmod'
                         ? t('sftp.chmod')
-                        : t('sftp.delete')}
+                        : actionDialog.kind === 'batchDelete'
+                          ? `${t('sftp.deleteSelected')} (${actionDialog.entries.length})`
+                          : t('sftp.delete')}
                 </h3>
                 <button
                   type="button"
@@ -666,6 +1130,15 @@ export const SftpView: React.FC<SftpViewProps> = ({
               <div className="modal-body form-grid">
                 {actionDialog.kind === 'delete' ? (
                   <p className="mono">{actionDialog.entry.path}</p>
+                ) : actionDialog.kind === 'batchDelete' ? (
+                  <div className="diff-list" style={{ maxHeight: 200 }}>
+                    {actionDialog.entries.map((entry) => (
+                      <div key={entry.path} className="diff-row mono-xs">
+                        <span>{entry.isDir ? '📁' : '📄'}</span>
+                        <span className="truncate">{entry.path}</span>
+                      </div>
+                    ))}
+                  </div>
                 ) : (
                   <label className="form-row">
                     <span>
@@ -696,9 +1169,15 @@ export const SftpView: React.FC<SftpViewProps> = ({
                 </button>
                 <button
                   type="submit"
-                  className={actionDialog.kind === 'delete' ? 'btn-danger' : 'btn-primary'}
+                  className={
+                    actionDialog.kind === 'delete' || actionDialog.kind === 'batchDelete'
+                      ? 'btn-danger'
+                      : 'btn-primary'
+                  }
                 >
-                  {actionDialog.kind === 'delete' ? t('sftp.delete') : t('settings.save')}
+                  {actionDialog.kind === 'delete' || actionDialog.kind === 'batchDelete'
+                    ? t('sftp.delete')
+                    : t('settings.save')}
                 </button>
               </div>
             </form>

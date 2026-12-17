@@ -37,8 +37,9 @@ use flip_core::recording::{
 use flip_core::serial::{SerialConnectRequest, SerialPortInfo, list_serial_ports};
 use flip_core::session::{MAX_FRAME_BYTES, SessionInfo, SessionManager};
 use flip_core::sftp::{
-    RemoteEditHandle, SaveRemoteEditResult, SftpEntry, SftpManager, SftpSessionInfo,
-    SftpTransferProgress,
+    DEFAULT_EDITOR_MAX_BYTES, RemoteEditHandle, RemoteTextFile, SaveRemoteEditResult,
+    SftpBatchTransferResult, SftpEntry, SftpManager, SftpSessionInfo, SftpTransferProgress,
+    WriteRemoteTextResult,
 };
 use flip_core::shell_integration::osc::CommandBlock;
 use flip_core::ssh::config_import::{
@@ -52,6 +53,10 @@ use flip_core::ssh::putty_import::{
     PuttyImportPreview, PuttyImportResult, apply_putty_reg_import, preview_putty_reg_import,
 };
 use flip_core::ssh::stats::{RemoteHostStats, SshCertificateSummary, summarize_certificate};
+use flip_core::ssh::termius_import::{
+    TermiusImportPreview, TermiusImportResult, apply_termius_csv_import,
+    preview_termius_csv_import,
+};
 use flip_core::ssh::types::{AuthPromptResponse, ConnectionLogEntry, SshConnectRequest};
 use flip_core::store::entities::{
     GroupInput, GroupRecord, HostChainRecord, HostInput, HostRecord, IdentityInput,
@@ -822,6 +827,20 @@ pub async fn sftp_chmod(
         .map_err(map_err)
 }
 
+fn expand_tilde_str(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            return home.display().to_string();
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+    {
+        return home.join(rest).display().to_string();
+    }
+    raw.to_string()
+}
+
 #[tauri::command]
 pub async fn sftp_upload(
     sftp_id: String,
@@ -829,13 +848,7 @@ pub async fn sftp_upload(
     remote_path: String,
     state: State<'_, AppState>,
 ) -> Result<SftpTransferProgress, FlipErrorPayload> {
-    let expanded_local = if let Some(rest) = local_path.trim().strip_prefix("~/")
-        && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
-    {
-        home.join(rest).display().to_string()
-    } else {
-        local_path
-    };
+    let expanded_local = expand_tilde_str(&local_path);
     state
         .sftp
         .upload_file(&sftp_id, &expanded_local, &remote_path)
@@ -850,13 +863,7 @@ pub async fn sftp_download(
     local_dir: String,
     state: State<'_, AppState>,
 ) -> Result<SftpTransferProgress, FlipErrorPayload> {
-    let expanded_dir = if let Some(rest) = local_dir.trim().strip_prefix("~/")
-        && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
-    {
-        home.join(rest).display().to_string()
-    } else {
-        local_dir
-    };
+    let expanded_dir = expand_tilde_str(&local_dir);
     state
         .sftp
         .download_file_to_dir(&sftp_id, &remote_path, &expanded_dir)
@@ -884,13 +891,98 @@ pub async fn sftp_prepare_edit(
             .map(|s| s.sftp.editor_command)
             .filter(|s| !s.trim().is_empty())
     });
-    state
+    let handle = state
         .sftp
         .prepare_remote_edit(
             &state.paths.data_dir,
             &sftp_id,
             &remote_path,
             eff_editor.as_deref(),
+        )
+        .await
+        .map_err(map_err)?;
+    state.sftp.start_edit_watcher(handle.edit_id.clone());
+    Ok(handle)
+}
+
+#[tauri::command]
+pub fn sftp_set_edit_auto_sync(
+    edit_id: String,
+    enabled: bool,
+    state: State<'_, AppState>,
+) -> Result<bool, FlipErrorPayload> {
+    state
+        .sftp
+        .set_edit_auto_sync(&edit_id, enabled)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn sftp_upload_path(
+    sftp_id: String,
+    local_path: String,
+    remote_dir: String,
+    state: State<'_, AppState>,
+) -> Result<SftpBatchTransferResult, FlipErrorPayload> {
+    let expanded_local = expand_tilde_str(&local_path);
+    state
+        .sftp
+        .upload_path(&sftp_id, &expanded_local, &remote_dir)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn sftp_download_path(
+    sftp_id: String,
+    remote_path: String,
+    local_dir: String,
+    state: State<'_, AppState>,
+) -> Result<SftpBatchTransferResult, FlipErrorPayload> {
+    let expanded_dir = expand_tilde_str(&local_dir);
+    state
+        .sftp
+        .download_path_to_dir(&sftp_id, &remote_path, &expanded_dir)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn sftp_read_text(
+    sftp_id: String,
+    remote_path: String,
+    max_bytes: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<RemoteTextFile, FlipErrorPayload> {
+    let limit = max_bytes
+        .unwrap_or(DEFAULT_EDITOR_MAX_BYTES)
+        .clamp(1024, 10 * 1024 * 1024);
+    state
+        .sftp
+        .read_remote_text_file(&sftp_id, &remote_path, limit)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn sftp_write_text(
+    sftp_id: String,
+    remote_path: String,
+    content: String,
+    expected_mtime: Option<u64>,
+    expected_size: Option<u64>,
+    force_overwrite: bool,
+    state: State<'_, AppState>,
+) -> Result<WriteRemoteTextResult, FlipErrorPayload> {
+    state
+        .sftp
+        .write_remote_text_file(
+            &sftp_id,
+            &remote_path,
+            &content,
+            expected_mtime,
+            expected_size,
+            force_overwrite,
         )
         .await
         .map_err(map_err)
@@ -1936,9 +2028,11 @@ pub async fn pick_local_path_cmd(
     title: Option<String>,
     default_dir: Option<String>,
     directory_only: Option<bool>,
+    allow_both: Option<bool>,
     show_hidden: Option<bool>,
 ) -> Result<Option<String>, FlipErrorPayload> {
     let dir_only = directory_only.unwrap_or(false);
+    let both = allow_both.unwrap_or(false);
     let hidden = show_hidden.unwrap_or(true);
     let resolved_dir: Option<PathBuf> = default_dir
         .as_deref()
@@ -1980,12 +2074,12 @@ pub async fn pick_local_path_cmd(
                 return;
             };
             let panel = NSOpenPanel::openPanel(mtm);
-            panel.setCanChooseFiles(!dir_only);
-            panel.setCanChooseDirectories(dir_only);
+            panel.setCanChooseFiles(both || !dir_only);
+            panel.setCanChooseDirectories(both || dir_only);
             panel.setAllowsMultipleSelection(false);
             panel.setShowsHiddenFiles(hidden);
             panel.setTreatsFilePackagesAsDirectories(true);
-            panel.setCanCreateDirectories(dir_only);
+            panel.setCanCreateDirectories(both || dir_only);
             if let Some(ref t) = title
                 && !t.trim().is_empty()
             {
@@ -2023,4 +2117,55 @@ pub async fn pick_local_path_cmd(
         )
         .to_payload())
     }
+}
+
+#[tauri::command]
+pub fn preview_termius_csv_import_cmd(
+    csv_path: String,
+    state: State<'_, AppState>,
+) -> Result<TermiusImportPreview, FlipErrorPayload> {
+    preview_termius_csv_import(&state.store, &csv_path).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn apply_termius_csv_import_cmd(
+    csv_path: String,
+    skip_existing: bool,
+    selected_indices: Option<Vec<usize>>,
+    state: State<'_, AppState>,
+) -> Result<TermiusImportResult, FlipErrorPayload> {
+    apply_termius_csv_import(&state.store, &csv_path, skip_existing, selected_indices)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn export_ssh_private_key_cmd(
+    key_id: String,
+    dest_path: String,
+    state: State<'_, AppState>,
+) -> Result<String, FlipErrorPayload> {
+    state
+        .store
+        .export_ssh_private_key(&key_id, &dest_path)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn batch_move_hosts_to_group_cmd(
+    host_ids: Vec<String>,
+    group_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<usize, FlipErrorPayload> {
+    state
+        .store
+        .batch_move_hosts_to_group(&host_ids, group_id.as_deref())
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn batch_delete_hosts_cmd(
+    host_ids: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<usize, FlipErrorPayload> {
+    state.store.batch_delete_hosts(&host_ids).map_err(map_err)
 }

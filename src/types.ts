@@ -15,6 +15,7 @@ export interface TerminalSettings {
   shellIntegrationEnabled: boolean;
   skipRuntimeShells: boolean;
   paddingPx?: number;
+  autocompleteEnabled?: boolean;
 }
 
 export type UiStyle = 'obsidian' | 'quartz' | 'braun' | 'zen';
@@ -722,6 +723,7 @@ export interface RemoteEditHandle {
   localTempPath: string;
   originalMtime: number | null;
   originalSize: number;
+  autoSync?: boolean;
 }
 
 export type SaveRemoteEditResult =
@@ -733,6 +735,80 @@ export type SaveRemoteEditResult =
       originalMtime: number | null;
       originalSize: number;
     };
+
+export interface SftpBatchTransferResult {
+  filesTransferred: number;
+  dirsCreated: number;
+  totalBytes: number;
+  skipped: number;
+}
+
+export interface RemoteTextFile {
+  sftpId: string;
+  remotePath: string;
+  content: string;
+  originalMtime: number | null;
+  originalSize: number;
+  permissions: number;
+  sizeBytes: number;
+  lossyUtf8: boolean;
+}
+
+export type WriteRemoteTextResult =
+  | {
+      outcome: 'saved';
+      newMtime: number | null;
+      newSize: number;
+    }
+  | {
+      outcome: 'conflict';
+      remoteMtime: number | null;
+      remoteSize: number;
+      originalMtime: number | null;
+      originalSize: number;
+    };
+
+export interface SftpEditSyncEvent {
+  editId: string;
+  sftpId: string;
+  remotePath: string;
+  status: 'synced' | 'conflict' | 'error';
+  message: string;
+  remoteSize: number | null;
+  originalSize: number | null;
+}
+
+export interface TermiusHostDraft {
+  rowIndex: number;
+  label: string;
+  groupPath: string | null;
+  address: string;
+  port: number;
+  username: string | null;
+  protocol: string;
+  tags: string[];
+  hasPassword: boolean;
+  alreadyExists: boolean;
+  supported: boolean;
+  warnings: string[];
+}
+
+export interface TermiusImportPreview {
+  sourcePath: string;
+  hosts: TermiusHostDraft[];
+  newGroups: string[];
+  totalRows: number;
+  unsupportedRows: number;
+  warnings: string[];
+}
+
+export interface TermiusImportResult {
+  createdGroups: number;
+  importedHosts: number;
+  updatedHosts: number;
+  skippedHosts: number;
+  warnings: string[];
+}
 
 export interface PortForwardRuleRecord {
   id: string;

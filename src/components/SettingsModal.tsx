@@ -29,6 +29,7 @@ import type {
   ImportStrategy,
   PuttyImportPreview,
   TabChromeStyle,
+  TermiusImportPreview,
   ThemeDefinition,
   UiDensity,
   UiStyle,
@@ -40,6 +41,7 @@ import { DEFAULT_APPEARANCE, isLightTheme, UI_STYLE_PRESETS } from '../lib/theme
 import { Segmented, Switch } from './ui/Controls';
 import {
   applyPuttyImport,
+  applyTermiusCsvImport,
   clipboardWriteText,
   deleteCustomTheme,
   exportBundle,
@@ -57,6 +59,7 @@ import {
   previewExportBundle,
   previewImportBundle,
   previewPuttyImport,
+  previewTermiusCsvImport,
   rotateVaultKek,
   unlockVaultPassphrase,
   validateBundle,
@@ -176,9 +179,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [validationReport, setValidationReport] = useState<BundleValidationReport | null>(null);
   const [importPreview, setImportPreview] = useState<ImportPreviewReport | null>(null);
 
-  // Data tab: PuTTY .reg import state
+  // Data tab: PuTTY .reg & Termius CSV import state
   const [puttyPath, setPuttyPath] = useState('~/putty-sessions.reg');
   const [puttyPreview, setPuttyPreview] = useState<PuttyImportPreview | null>(null);
+  const [termiusPath, setTermiusPath] = useState('');
+  const [termiusPreview, setTermiusPreview] = useState<TermiusImportPreview | null>(null);
+  const [termiusSkipExisting, setTermiusSkipExisting] = useState(true);
+  const [osc52ConfirmOpen, setOsc52ConfirmOpen] = useState(false);
 
   useEffect(() => {
     if (open) {
@@ -198,6 +205,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setValidationReport(null);
       setImportPreview(null);
       setPuttyPreview(null);
+      setTermiusPreview(null);
+      setOsc52ConfirmOpen(false);
       setHlErr(null);
       setSyncMsg(null);
       setSyncErr(null);
@@ -739,6 +748,62 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     }
                   />
                 </div>
+                <div className="info-kv">
+                  <span>{t('settings.autocompleteEnabled')}</span>
+                  <Switch
+                    checked={draft.terminal.autocompleteEnabled !== false}
+                    onChange={(autocompleteEnabled) =>
+                      void commit({
+                        ...draft,
+                        terminal: { ...draft.terminal, autocompleteEnabled },
+                      })
+                    }
+                  />
+                </div>
+                <div className="info-kv">
+                  <span>{t('settings.osc52Clipboard')}</span>
+                  <Switch
+                    checked={draft.terminal.osc52Clipboard}
+                    onChange={(nextVal) => {
+                      if (nextVal && !draft.terminal.osc52Clipboard) {
+                        setOsc52ConfirmOpen(true);
+                      } else {
+                        setOsc52ConfirmOpen(false);
+                        void commit({
+                          ...draft,
+                          terminal: { ...draft.terminal, osc52Clipboard: false },
+                        });
+                      }
+                    }}
+                  />
+                </div>
+                {osc52ConfirmOpen && !draft.terminal.osc52Clipboard && (
+                  <div className="warn-box form-grid" style={{ fontSize: 12 }}>
+                    <div>⚠ {t('settings.osc52ConfirmText')}</div>
+                    <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+                      <button
+                        type="button"
+                        className="btn-ghost btn-xs"
+                        onClick={() => setOsc52ConfirmOpen(false)}
+                      >
+                        {t('auth.cancel')}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-primary btn-xs"
+                        onClick={() => {
+                          setOsc52ConfirmOpen(false);
+                          void commit({
+                            ...draft,
+                            terminal: { ...draft.terminal, osc52Clipboard: true },
+                          });
+                        }}
+                      >
+                        {t('settings.save')}
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -1960,6 +2025,129 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         }}
                       >
                         {t('data.puttyApply')}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+              {/* 4. Termius CSV Import */}
+              <div className="info-card form-grid">
+                <strong>{t('data.termiusTitle')}</strong>
+                <div className="vault-form-row">
+                  <input
+                    value={termiusPath}
+                    placeholder="~/Downloads/termius_export.csv"
+                    onChange={(e) => {
+                      setTermiusPath(e.target.value);
+                      setTermiusPreview(null);
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="btn-secondary btn-xs"
+                    onClick={() => {
+                      void pickLocalPath({
+                        title: t('data.termiusTitle'),
+                        defaultDir: '~/Downloads',
+                        directoryOnly: false,
+                        showHidden: true,
+                      })
+                        .then((picked) => {
+                          if (picked) {
+                            setTermiusPath(picked);
+                            setTermiusPreview(null);
+                          }
+                        })
+                        .catch(() => {});
+                    }}
+                  >
+                    <FolderOpen size={12} />
+                    <span>{t('common.browse')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-secondary btn-xs"
+                    disabled={busy || !termiusPath.trim()}
+                    onClick={() => {
+                      setDataErr(null);
+                      setBusy(true);
+                      void previewTermiusCsvImport(termiusPath.trim())
+                        .then((p) => setTermiusPreview(p))
+                        .catch((err) =>
+                          setDataErr((err as FlipErrorPayload)?.detail || String(err)),
+                        )
+                        .finally(() => setBusy(false));
+                    }}
+                  >
+                    {t('data.termiusPreview')}
+                  </button>
+                </div>
+                {termiusPreview && (
+                  <div className="form-grid">
+                    <div className="muted-text">
+                      {termiusPreview.totalRows} row(s) · {termiusPreview.newGroups.length} new group(s)
+                      {termiusPreview.unsupportedRows > 0
+                        ? ` · ${termiusPreview.unsupportedRows} unsupported skipped`
+                        : ''}
+                    </div>
+                    {termiusPreview.newGroups.length > 0 && (
+                      <div className="tag-filter-row">
+                        {termiusPreview.newGroups.map((g) => (
+                          <span key={g} className="mini-tag">
+                            + {g}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    <div className="diff-list" style={{ maxHeight: 180 }}>
+                      {termiusPreview.hosts.map((h) => (
+                        <div key={h.rowIndex} className="diff-row">
+                          <span className="mini-tag">
+                            {!h.supported ? h.protocol : h.alreadyExists ? 'exists' : 'new'}
+                          </span>
+                          <strong>{h.label}</strong>
+                          {h.groupPath && <span className="mini-tag">{h.groupPath}</span>}
+                          <span className="mono-xs">
+                            {h.username ? `${h.username}@` : ''}
+                            {h.address}:{h.port}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                    <label className="checkbox-row">
+                      <input
+                        type="checkbox"
+                        checked={termiusSkipExisting}
+                        onChange={(e) => setTermiusSkipExisting(e.target.checked)}
+                      />
+                      <span>{t('data.termiusSkipExisting')}</span>
+                    </label>
+                    <div>
+                      <button
+                        type="button"
+                        className="btn-primary btn-xs"
+                        disabled={busy || termiusPreview.hosts.length === 0}
+                        onClick={() => {
+                          setDataErr(null);
+                          setBusy(true);
+                          void applyTermiusCsvImport({
+                            csvPath: termiusPath.trim(),
+                            skipExisting: termiusSkipExisting,
+                          })
+                            .then(async (res) => {
+                              setTermiusPreview(null);
+                              await onDataImported();
+                              setDataMsg(
+                                `Termius CSV import complete: +${res.createdGroups} groups, +${res.importedHosts} hosts, ~${res.updatedHosts} updated, ${res.skippedHosts} skipped.`,
+                              );
+                            })
+                            .catch((err) =>
+                              setDataErr((err as FlipErrorPayload)?.detail || String(err)),
+                            )
+                            .finally(() => setBusy(false));
+                        }}
+                      >
+                        {t('data.termiusApply')}
                       </button>
                     </div>
                   </div>

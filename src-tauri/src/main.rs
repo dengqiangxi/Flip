@@ -170,12 +170,20 @@ fn main() {
                 }
             });
 
-            // 5. Forward SFTP transfer progress updates
+            // 5. Forward SFTP transfer progress & external-editor auto-sync updates
             let handle_sftp = app.handle().clone();
             let mut rx_sftp = sftp.subscribe_progress();
             tauri::async_runtime::spawn(async move {
                 while let Ok(ev) = rx_sftp.recv().await {
                     let _ = handle_sftp.emit("sftp_progress", ev);
+                }
+            });
+
+            let handle_sftp_sync = app.handle().clone();
+            let mut rx_sftp_sync = sftp.subscribe_edit_sync();
+            tauri::async_runtime::spawn(async move {
+                while let Ok(ev) = rx_sftp_sync.recv().await {
+                    let _ = handle_sftp_sync.emit("sftp_edit_sync", ev);
                 }
             });
 
@@ -276,6 +284,11 @@ fn main() {
             commands::sftp_chmod,
             commands::sftp_upload,
             commands::sftp_download,
+            commands::sftp_upload_path,
+            commands::sftp_download_path,
+            commands::sftp_read_text,
+            commands::sftp_write_text,
+            commands::sftp_set_edit_auto_sync,
             commands::sftp_cancel_transfer,
             commands::sftp_prepare_edit,
             commands::sftp_save_edit,
@@ -349,6 +362,11 @@ fn main() {
             commands::icloud_sync_now_cmd,
             commands::apply_group_defaults_to_members_cmd,
             commands::pick_local_path_cmd,
+            commands::preview_termius_csv_import_cmd,
+            commands::apply_termius_csv_import_cmd,
+            commands::export_ssh_private_key_cmd,
+            commands::batch_move_hosts_to_group_cmd,
+            commands::batch_delete_hosts_cmd,
             commands::open_external_url,
             commands::clipboard_read_text,
             commands::clipboard_write_text,

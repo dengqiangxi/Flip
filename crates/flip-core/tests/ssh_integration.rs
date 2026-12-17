@@ -611,6 +611,7 @@ async fn m2_full_openssh_and_mock_auth_known_hosts_proxy_reconnect_and_100x_stre
                 identities_only: Some(true),
                 host_key_alias: Some("m2-primary.local".into()),
                 system_known_hosts_override: Some(sys_kh.display().to_string()),
+                enable_shell_integration: false,
                 ..Default::default()
             },
         )
@@ -652,6 +653,7 @@ async fn m2_full_openssh_and_mock_auth_known_hosts_proxy_reconnect_and_100x_stre
                 identities_only: Some(true),
                 host_key_alias: Some("m2-primary.local".into()),
                 system_known_hosts_override: Some(sys_kh.display().to_string()),
+                enable_shell_integration: false,
                 ..Default::default()
             },
         )
@@ -1099,6 +1101,7 @@ async fn m2_full_openssh_and_mock_auth_known_hosts_proxy_reconnect_and_100x_stre
                 identities_only: Some(true),
                 host_key_alias: Some("m2-primary.local".into()),
                 system_known_hosts_override: Some(sys_kh.display().to_string()),
+                enable_shell_integration: false,
                 ..Default::default()
             },
         )

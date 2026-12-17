@@ -10,7 +10,10 @@ use flip_core::paths::FlipPaths;
 use flip_core::pf::{PfRuntimeStatus, PortForwardManager};
 use flip_core::pty::LocalPtyOptions;
 use flip_core::session::SessionManager;
-use flip_core::sftp::{SaveRemoteEditResult, SftpManager, TransferStatus};
+use flip_core::sftp::{
+    DEFAULT_EDITOR_MAX_BYTES, SaveRemoteEditResult, SftpManager, TransferStatus,
+    WriteRemoteTextResult,
+};
 use flip_core::shell_integration::osc::ShellIntegrationStatus;
 use flip_core::ssh::types::{AuthPromptKind, AuthPromptResponse, SshConnectRequest};
 use flip_core::store::entities::{
@@ -462,6 +465,126 @@ async fn m3_sftp_full_matrix_concurrency_10mib_editor_conflict_and_max_sessions_
         .expect("force save");
     assert!(matches!(res_force, SaveRemoteEditResult::Saved));
     assert_eq!(fs::read(&renamed_remote).unwrap(), b"Local Edit V2\n");
+
+    // 5b. Built-in lightweight text editor (read, binary rejection, optimistic conflict, force overwrite)
+    let text_doc = sftp
+        .read_remote_text_file(
+            &sftp_info.sftp_id,
+            renamed_remote.to_str().unwrap(),
+            DEFAULT_EDITOR_MAX_BYTES,
+        )
+        .await
+        .expect("read_remote_text_file");
+    assert_eq!(text_doc.content, "Local Edit V2\n");
+    assert!(!text_doc.lossy_utf8);
+
+    let write_ok = sftp
+        .write_remote_text_file(
+            &sftp_info.sftp_id,
+            renamed_remote.to_str().unwrap(),
+            "Inline Editor V3\n",
+            text_doc.original_mtime,
+            Some(text_doc.original_size),
+            false,
+        )
+        .await
+        .expect("write_remote_text_file");
+    assert!(matches!(write_ok, WriteRemoteTextResult::Saved { .. }));
+    assert_eq!(fs::read_to_string(&renamed_remote).unwrap(), "Inline Editor V3\n");
+
+    // Stale expected_size must detect conflict
+    let write_conflict = sftp
+        .write_remote_text_file(
+            &sftp_info.sftp_id,
+            renamed_remote.to_str().unwrap(),
+            "Stale Write\n",
+            text_doc.original_mtime,
+            Some(1),
+            false,
+        )
+        .await
+        .expect("write_remote_text_file conflict");
+    assert!(matches!(write_conflict, WriteRemoteTextResult::Conflict { .. }));
+
+    // Binary file rejection
+    let bin_remote = remote_root.join("sample.bin");
+    fs::write(&bin_remote, b"ELF\x00\x01\x02binary").unwrap();
+    let bin_err = sftp
+        .read_remote_text_file(
+            &sftp_info.sftp_id,
+            bin_remote.to_str().unwrap(),
+            DEFAULT_EDITOR_MAX_BYTES,
+        )
+        .await;
+    assert!(bin_err.is_err(), "binary file with NUL bytes must be rejected by text editor");
+
+    // 5c. Recursive folder upload, recursive folder download, and non-empty recursive delete
+    let local_tree = base.join("tree_src");
+    fs::create_dir_all(local_tree.join("nested/deep")).unwrap();
+    fs::write(local_tree.join("root.txt"), b"root-file").unwrap();
+    fs::write(local_tree.join("nested/deep/leaf.txt"), b"deep-leaf").unwrap();
+
+    let up_sum = sftp
+        .upload_path(
+            &sftp_info.sftp_id,
+            local_tree.to_str().unwrap(),
+            remote_root.to_str().unwrap(),
+        )
+        .await
+        .expect("recursive upload_path");
+    assert_eq!(up_sum.files_transferred, 2);
+    assert_eq!(up_sum.dirs_created, 3);
+    assert_eq!(
+        fs::read_to_string(remote_root.join("tree_src/nested/deep/leaf.txt")).unwrap(),
+        "deep-leaf"
+    );
+
+    let local_dl_dir = base.join("tree_dl");
+    fs::create_dir_all(&local_dl_dir).unwrap();
+    let dl_sum = sftp
+        .download_path_to_dir(
+            &sftp_info.sftp_id,
+            remote_root.join("tree_src").to_str().unwrap(),
+            local_dl_dir.to_str().unwrap(),
+        )
+        .await
+        .expect("recursive download_path_to_dir");
+    assert_eq!(dl_sum.files_transferred, 2);
+    assert_eq!(dl_sum.dirs_created, 3);
+    assert_eq!(
+        fs::read_to_string(local_dl_dir.join("tree_src/nested/deep/leaf.txt")).unwrap(),
+        "deep-leaf"
+    );
+
+    // Non-empty recursive remote directory delete
+    sftp.delete(
+        &sftp_info.sftp_id,
+        remote_root.join("tree_src").to_str().unwrap(),
+        true,
+    )
+    .await
+    .expect("recursive delete non-empty dir");
+    assert!(!remote_root.join("tree_src").exists());
+
+    // Security regression: deleting a symlink pointing to a directory MUST unlink ONLY the symlink
+    // and NEVER recursively delete the symlink target directory's contents!
+    #[cfg(unix)]
+    {
+        let precious_dir = remote_root.join("precious_target");
+        fs::create_dir_all(&precious_dir).unwrap();
+        fs::write(precious_dir.join("keep.txt"), b"do-not-wipe").unwrap();
+        let sym_link = remote_root.join("link_to_precious");
+        std::os::unix::fs::symlink(&precious_dir, &sym_link).unwrap();
+        sftp.delete(&sftp_info.sftp_id, sym_link.to_str().unwrap(), true)
+            .await
+            .expect("delete symlink-to-dir should unlink symlink only");
+        assert!(!sym_link.exists(), "symlink itself should be removed");
+        assert_eq!(
+            fs::read_to_string(precious_dir.join("keep.txt")).unwrap(),
+            "do-not-wipe",
+            "symlink target contents MUST remain untouched!"
+        );
+    }
 
     sftp.discard_remote_edit(&edit_handle.edit_id);
     assert!(!Path::new(&edit_handle.local_temp_path).exists());

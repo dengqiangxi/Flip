@@ -21,6 +21,7 @@ import '@xterm/xterm/css/xterm.css';
 import type {
   AppSettings,
   CommandBlock,
+  CommandHistoryRecord,
   ConnectionLogEntry,
   EnvTag,
   PasteConfirmation,
@@ -38,16 +39,23 @@ import {
   getSessionHostStats,
   openExternalUrl,
   resizeSession,
+  searchCommandHistory,
   sendTerminalInput,
   sessionAttach,
   sessionDetach,
 } from '../lib/ipc';
+import {
+  computeAutocompleteItems,
+  extractTypedCommandFromLine,
+  type AutocompleteItem,
+} from '../lib/autocomplete';
 import {
   applyAnsiHighlight,
   compileHighlightRules,
   normalizeStaleZshPromptSp,
 } from '../lib/highlighter';
 import { buildXtermTheme } from '../lib/theme';
+import { AutocompletePopup } from './AutocompletePopup';
 import { InlineSftpDrawer } from './InlineSftpDrawer';
 
 export interface TerminalPaneHandle {
@@ -149,6 +157,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   onFirstOutputRef.current = onFirstOutput;
   const onNotifyRef = useRef(onNotify);
   onNotifyRef.current = onNotify;
+  const tRef = useRef(t);
+  tRef.current = t;
 
   const [activeRenderer, setActiveRenderer] = useState<'webgl' | 'dom'>(
     settings.terminal.renderer,
@@ -170,6 +180,184 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   isBroadcastTargetRef.current = isBroadcastTarget;
   const onBroadcastInputRef = useRef(onBroadcastInput);
   onBroadcastInputRef.current = onBroadcastInput;
+  const isPaneFocusedRef = useRef(isPaneFocused);
+  isPaneFocusedRef.current = isPaneFocused;
+  const isTabActiveRef = useRef(isTabActive);
+  isTabActiveRef.current = isTabActive;
+  const hostIdRef = useRef<string | null>(sessionInfo?.hostId ?? null);
+  hostIdRef.current = sessionInfo?.hostId ?? null;
+
+  // Command Autocomplete popup state (V1: built-in CLI specs + FTS5 history)
+  const [acState, setAcState] = useState<{
+    items: AutocompleteItem[];
+    selectedIndex: number;
+    left: number;
+    top: number;
+    placeAbove: boolean;
+  } | null>(null);
+  const acStateRef = useRef(acState);
+  acStateRef.current = acState;
+  const historyCacheRef = useRef<CommandHistoryRecord[]>([]);
+  const oscPromptAnchorRef = useRef<{ absLine: number; col: number } | null>(null);
+  const isCommandExecutingRef = useRef(false);
+  const acSuppressedRef = useRef(false);
+  const lastUserInputAtRef = useRef(0);
+  const acTimerRef = useRef<number | null>(null);
+
+  const dismissAutocomplete = useCallback(() => {
+    if (acTimerRef.current !== null) {
+      window.clearTimeout(acTimerRef.current);
+      acTimerRef.current = null;
+    }
+    if (acStateRef.current !== null) {
+      acStateRef.current = null;
+      setAcState(null);
+    }
+  }, []);
+
+  const acceptAutocomplete = useCallback(
+    (item: AutocompleteItem) => {
+      dismissAutocomplete();
+      if (!item.insertText) return;
+      if (item.insertText.endsWith(' ')) {
+        acSuppressedRef.current = false;
+        lastUserInputAtRef.current = Date.now();
+      } else {
+        acSuppressedRef.current = true;
+      }
+      if (isBroadcastTargetRef.current && onBroadcastInputRef.current) {
+        onBroadcastInputRef.current(item.insertText);
+      } else {
+        void sendTerminalInput(sessionId, item.insertText);
+      }
+      termRef.current?.focus();
+    },
+    [dismissAutocomplete, sessionId],
+  );
+
+  const evaluateAutocompleteNow = useCallback(
+    (manual = false) => {
+      const term = termRef.current;
+      const hostEl = containerRef.current;
+      if (!term || !hostEl) return;
+      if (settingsRef.current.terminal.autocompleteEnabled === false && !manual) {
+        dismissAutocomplete();
+        return;
+      }
+      if (!isPaneFocusedRef.current || !isTabActiveRef.current) {
+        dismissAutocomplete();
+        return;
+      }
+      if (term.buffer.active.type !== 'normal' || isCommandExecutingRef.current) {
+        dismissAutocomplete();
+        return;
+      }
+      if (acSuppressedRef.current && !manual) {
+        dismissAutocomplete();
+        return;
+      }
+
+      const buf = term.buffer.active;
+      const absLine = buf.baseY + buf.cursorY;
+      const lineObj = buf.getLine(absLine);
+      if (!lineObj) {
+        dismissAutocomplete();
+        return;
+      }
+      const fullLine = lineObj.translateToString(false);
+      const beforeCursor = fullLine.slice(0, buf.cursorX);
+      const anchor =
+        oscPromptAnchorRef.current && oscPromptAnchorRef.current.absLine === absLine
+          ? oscPromptAnchorRef.current.col
+          : null;
+      const typed = extractTypedCommandFromLine(beforeCursor, anchor);
+      if (typed === null) {
+        dismissAutocomplete();
+        return;
+      }
+      const items = computeAutocompleteItems(typed, historyCacheRef.current, manual, 8);
+      if (items.length === 0) {
+        dismissAutocomplete();
+        return;
+      }
+
+      const hostRect = hostEl.getBoundingClientRect();
+      const offsetLeft = hostEl.offsetLeft;
+      const offsetTop = hostEl.offsetTop;
+      const pad = settingsRef.current.terminal.paddingPx ?? 12;
+      const innerW = Math.max(1, hostRect.width - pad * 2);
+      const innerH = Math.max(1, hostRect.height - pad * 2);
+      const cellW = innerW / Math.max(1, term.cols);
+      const cellH = innerH / Math.max(1, term.rows);
+      const popupW = Math.min(440, Math.max(240, hostRect.width - 24));
+      const rawLeft = offsetLeft + pad + buf.cursorX * cellW;
+      const left = Math.max(offsetLeft + 8, Math.min(rawLeft, offsetLeft + hostRect.width - popupW - 8));
+      const cursorBottomY = pad + (buf.cursorY + 1) * cellH + 4;
+      const placeAbove = cursorBottomY + 230 > hostRect.height && buf.cursorY > 5;
+      const top = offsetTop + (placeAbove ? Math.max(8, pad + buf.cursorY * cellH - 6) : cursorBottomY);
+
+      const prevSelected = acStateRef.current?.selectedIndex ?? 0;
+      const next = {
+        items,
+        selectedIndex: prevSelected < items.length ? prevSelected : 0,
+        left,
+        top,
+        placeAbove,
+      };
+      acStateRef.current = next;
+      setAcState(next);
+    },
+    [dismissAutocomplete],
+  );
+
+  const scheduleAutocompleteRefresh = useCallback(
+    (manual = false, delayMs = 45) => {
+      if (acTimerRef.current !== null) {
+        window.clearTimeout(acTimerRef.current);
+      }
+      acTimerRef.current = window.setTimeout(() => {
+        acTimerRef.current = null;
+        evaluateAutocompleteNow(manual);
+      }, delayMs);
+    },
+    [evaluateAutocompleteNow],
+  );
+
+  // Keep a lightweight per-pane history cache fresh for zero-latency autocomplete ranking
+  useEffect(() => {
+    if (settings.terminal.autocompleteEnabled === false) return;
+    let cancelled = false;
+    void searchCommandHistory('', sessionInfo?.hostId ?? null, 160)
+      .then((hostHist) => {
+        if (cancelled) return;
+        if (hostHist.length >= 40 || !sessionInfo?.hostId) {
+          historyCacheRef.current = hostHist;
+          return;
+        }
+        return searchCommandHistory('', null, 160).then((allHist) => {
+          if (cancelled) return;
+          const merged = [...hostHist];
+          const seen = new Set(hostHist.map((x) => x.command));
+          for (const rec of allHist) {
+            if (!seen.has(rec.command)) {
+              seen.add(rec.command);
+              merged.push(rec);
+            }
+          }
+          historyCacheRef.current = merged;
+        });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionInfo?.hostId, commandBlocks.length, settings.terminal.autocompleteEnabled]);
+
+  useEffect(() => {
+    if (!isPaneFocused || !isTabActive) {
+      dismissAutocomplete();
+    }
+  }, [isPaneFocused, isTabActive, dismissAutocomplete]);
 
   const highlightRulesRef = useRef(
     compileHighlightRules(settings.highlight, sessionInfo?.hostId),
@@ -203,6 +391,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   const receivedBytesRef = useRef(0);
   const recentTextRef = useRef('');
   const firstOutputFiredRef = useRef(false);
+  const osc52BlockedNotifiedRef = useRef(false);
   const chunkListenersRef = useRef<Set<(text: string) => void>>(new Set());
 
   const handlePasteFromClipboard = useCallback(async () => {
@@ -312,6 +501,56 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
     applyRenderer(term, curSettings.terminal.renderer);
 
+    const osc52Disposable = term.parser.registerOscHandler(52, (data: string) => {
+      const semi = data.indexOf(';');
+      if (semi < 0) return true;
+      const payload = data.slice(semi + 1).trim();
+      // Strictly reject clipboard read queries ('?') so remote hosts can never read local clipboard (§7.6)
+      if (!payload || payload === '?') return true;
+      if (!settingsRef.current.terminal.osc52Clipboard) {
+        if (!osc52BlockedNotifiedRef.current) {
+          osc52BlockedNotifiedRef.current = true;
+          onNotifyRef.current?.(tRef.current('osc52.blockedHint'), 'info');
+        }
+        return true;
+      }
+      // Cap OSC 52 clipboard writes at ~1 MiB decoded
+      if (payload.length > 1_400_000) return true;
+      try {
+        const clean = payload.replace(/\s+/g, '');
+        const bin = atob(clean);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i += 1) {
+          bytes[i] = bin.charCodeAt(i);
+        }
+        const decoded = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+        // Never log clipboard contents (§7.6)
+        void clipboardWriteText(decoded).then(() => {
+          onNotifyRef.current?.(`${tRef.current('osc52.copied')} (${decoded.length})`, 'ok');
+        });
+      } catch {
+        // Ignore malformed base64 OSC 52 payloads
+      }
+      return true;
+    });
+
+    const osc133Disposable = term.parser.registerOscHandler(133, (data: string) => {
+      const code = data.trim().charAt(0);
+      if (code === 'B') {
+        const buf = term.buffer.active;
+        oscPromptAnchorRef.current = { absLine: buf.baseY + buf.cursorY, col: buf.cursorX };
+        isCommandExecutingRef.current = false;
+      } else if (code === 'C') {
+        isCommandExecutingRef.current = true;
+        dismissAutocomplete();
+      } else if (code === 'A' || code === 'D') {
+        isCommandExecutingRef.current = false;
+        oscPromptAnchorRef.current = null;
+        dismissAutocomplete();
+      }
+      return false;
+    });
+
     const linkDisposable = term.registerLinkProvider({
       provideLinks(bufferLineNumber, callback) {
         const line = term.buffer.active.getLine(bufferLineNumber - 1);
@@ -345,6 +584,52 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     });
 
     term.attachCustomKeyEventHandler((ev: KeyboardEvent) => {
+      // Manual Ctrl+Space trigger for Command Autocomplete
+      if (ev.type === 'keydown' && ev.ctrlKey && !ev.metaKey && !ev.altKey && ev.code === 'Space') {
+        ev.preventDefault();
+        acSuppressedRef.current = false;
+        scheduleAutocompleteRefresh(true, 0);
+        return false;
+      }
+
+      // Keyboard navigation when Command Autocomplete popup is open (Enter always executes normally!)
+      const activeAc = acStateRef.current;
+      if (ev.type === 'keydown' && activeAc && activeAc.items.length > 0) {
+        if (ev.key === 'ArrowDown' || (ev.ctrlKey && ev.key.toLowerCase() === 'n')) {
+          ev.preventDefault();
+          const nextIdx = (activeAc.selectedIndex + 1) % activeAc.items.length;
+          const next = { ...activeAc, selectedIndex: nextIdx };
+          acStateRef.current = next;
+          setAcState(next);
+          return false;
+        }
+        if (ev.key === 'ArrowUp' || (ev.ctrlKey && ev.key.toLowerCase() === 'p')) {
+          ev.preventDefault();
+          const nextIdx =
+            (activeAc.selectedIndex - 1 + activeAc.items.length) % activeAc.items.length;
+          const next = { ...activeAc, selectedIndex: nextIdx };
+          acStateRef.current = next;
+          setAcState(next);
+          return false;
+        }
+        if (ev.key === 'Tab' && !ev.shiftKey && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+          ev.preventDefault();
+          const picked = activeAc.items[activeAc.selectedIndex] ?? activeAc.items[0];
+          if (picked) acceptAutocomplete(picked);
+          return false;
+        }
+        if (ev.key === 'Escape') {
+          ev.preventDefault();
+          acSuppressedRef.current = true;
+          dismissAutocomplete();
+          return false;
+        }
+        if (ev.key === 'Enter') {
+          dismissAutocomplete();
+          return true;
+        }
+      }
+
       const isMod = ev.metaKey;
       if (isMod && ev.type === 'keydown') {
         const lower = ev.key.toLowerCase();
@@ -388,6 +673,23 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         onBroadcastInputRef.current(data);
       } else {
         void sendTerminalInput(sessionId, data);
+      }
+
+      if (
+        data.includes('\r') ||
+        data.includes('\n') ||
+        data.includes('\x03') ||
+        data.includes('\x04') ||
+        data.includes('\x15') ||
+        data.includes('\x1b')
+      ) {
+        acSuppressedRef.current = false;
+        lastUserInputAtRef.current = 0;
+        dismissAutocomplete();
+      } else if (settingsRef.current.terminal.autocompleteEnabled !== false) {
+        acSuppressedRef.current = false;
+        lastUserInputAtRef.current = Date.now();
+        scheduleAutocompleteRefresh(false, 45);
       }
     });
 
@@ -472,6 +774,14 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           unackedBytes = 0;
           void ackTerminalOutput(sessionId, toAck);
         }
+        // Re-evaluate autocomplete right after local/remote echo finishes rendering into xterm buffer
+        if (
+          lastUserInputAtRef.current > 0 &&
+          Date.now() - lastUserInputAtRef.current < 550 &&
+          settingsRef.current.terminal.autocompleteEnabled !== false
+        ) {
+          scheduleAutocompleteRefresh(false, 20);
+        }
       });
     })
       .then((res) => {
@@ -528,6 +838,9 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       window.clearInterval(ackFlushTimer);
       if (resizeRaf) cancelAnimationFrame(resizeRaf);
       resizeObserver.disconnect();
+      dismissAutocomplete();
+      osc52Disposable.dispose();
+      osc133Disposable.dispose();
       linkDisposable.dispose();
       dataDisposable.dispose();
       binaryDisposable.dispose();
@@ -925,6 +1238,26 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           e.preventDefault();
         }}
       />
+
+      {acState && acState.items.length > 0 && isPaneFocused && isTabActive && (
+        <AutocompletePopup
+          items={acState.items}
+          selectedIndex={acState.selectedIndex}
+          left={acState.left}
+          top={acState.top}
+          placeAbove={acState.placeAbove}
+          t={t}
+          onSelect={acceptAutocomplete}
+          onHover={(idx) =>
+            setAcState((prev) => {
+              if (!prev) return null;
+              const next = { ...prev, selectedIndex: idx };
+              acStateRef.current = next;
+              return next;
+            })
+          }
+        />
+      )}
 
       {isDragOver && (
         <div className="pane-drop-overlay">
