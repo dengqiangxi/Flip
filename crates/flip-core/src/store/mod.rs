@@ -257,6 +257,39 @@ CREATE TABLE IF NOT EXISTS mcp_audit_log (
 "#;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceRecord {
+    pub id: String,
+    pub name: String,
+    pub layout_json: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TagRecord {
+    pub id: String,
+    pub name: String,
+    pub color: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerRecord {
+    pub id: String,
+    pub name: String,
+    pub transport: String,
+    pub command: Option<String>,
+    pub args_json: Option<String>,
+    pub env_refs_json: Option<String>,
+    pub url: Option<String>,
+    pub auth_ref: Option<String>,
+    pub enabled: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct VaultMetaRecord {
     mode: UnlockMode,
     key_version: u32,
@@ -612,6 +645,96 @@ impl Store {
         Ok(())
     }
 
+    pub fn list_secret_names(&self) -> FlipResult<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT name FROM secrets ORDER BY name ASC")
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| FlipError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_tags(&self) -> FlipResult<Vec<TagRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT id, name, color FROM tags ORDER BY name ASC")
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(TagRecord {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    color: r.get(2)?,
+                })
+            })
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| FlipError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_workspaces(&self) -> FlipResult<Vec<WorkspaceRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT id, name, layout_json, updated_at FROM workspaces ORDER BY id ASC")
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(WorkspaceRecord {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    layout_json: r.get(2)?,
+                    updated_at: r.get(3)?,
+                })
+            })
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| FlipError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_mcp_servers(&self) -> FlipResult<Vec<McpServerRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, transport, command, args_json, env_refs_json, url, auth_ref, enabled, created_at, updated_at
+                 FROM mcp_servers ORDER BY name ASC",
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(McpServerRecord {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    transport: r.get(2)?,
+                    command: r.get(3)?,
+                    args_json: r.get(4)?,
+                    env_refs_json: r.get(5)?,
+                    url: r.get(6)?,
+                    auth_ref: r.get(7)?,
+                    enabled: r.get::<_, i64>(8)? != 0,
+                    created_at: r.get(9)?,
+                    updated_at: r.get(10)?,
+                })
+            })
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| FlipError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
     // ---- Settings & Themes & Workspaces ----
 
     pub fn get_settings(&self) -> FlipResult<AppSettings> {
@@ -671,6 +794,62 @@ impl Store {
             });
         }
         Ok(out)
+    }
+
+    pub fn save_custom_theme(&self, theme: &ThemeDefinition) -> FlipResult<ThemeDefinition> {
+        let id = theme.id.trim();
+        let name = theme.name.trim();
+        if id.is_empty() || name.is_empty() {
+            return Err(FlipError::InvalidArgument(
+                "theme id and name cannot be empty".into(),
+            ));
+        }
+        let builtins = ["flip-dark", "flip-light", "solarized-dark", "tokyo-night"];
+        if builtins.contains(&id) {
+            return Err(FlipError::Constraint(format!(
+                "cannot overwrite builtin theme '{id}'"
+            )));
+        }
+        crate::store::settings::validate_theme_colors(&theme.colors)?;
+        let colors_json = serde_json::to_string(&theme.colors)
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO themes (id, name, colors_json, is_builtin) VALUES (?1, ?2, ?3, 0)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, colors_json = excluded.colors_json WHERE is_builtin = 0",
+            params![id, name, colors_json],
+        )
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+        Ok(ThemeDefinition {
+            id: id.to_string(),
+            name: name.to_string(),
+            is_builtin: false,
+            colors: theme.colors.clone(),
+        })
+    }
+
+    pub fn delete_custom_theme(&self, id: &str) -> FlipResult<()> {
+        let conn = self.conn.lock().unwrap();
+        let is_builtin: Option<i64> = conn
+            .query_row(
+                "SELECT is_builtin FROM themes WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        match is_builtin {
+            None => return Err(FlipError::NotFound(format!("theme not found: {id}"))),
+            Some(b) if b != 0 => {
+                return Err(FlipError::Constraint(format!(
+                    "cannot delete builtin theme '{id}'"
+                )));
+            }
+            _ => {}
+        }
+        conn.execute("DELETE FROM themes WHERE id = ?1 AND is_builtin = 0", params![id])
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        Ok(())
     }
 
     pub fn save_active_workspace(&self, layout_json: &str) -> FlipResult<()> {

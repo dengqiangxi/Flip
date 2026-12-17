@@ -31,6 +31,7 @@ import {
   closeSession,
   connectSshSession,
   createLocalSession,
+  expandSnippetPreview,
   finishSmokeTest,
   getBootstrapState,
   getRuntimeMetrics,
@@ -43,6 +44,7 @@ import {
   listSessions,
   listSnippets,
   listSshKeys,
+  listThemes,
   onAuthPromptRequested,
   onConnectionLog,
   onPfState,
@@ -58,6 +60,11 @@ import {
   stopSessionRecording,
 } from './lib/ipc';
 import { applyThemeCssVars } from './lib/theme';
+import {
+  DEFAULT_SHORTCUTS,
+  formatShortcutDisplay,
+  matchesShortcut,
+} from './lib/shortcuts';
 import {
   collectPanes,
   findPane,
@@ -75,7 +82,7 @@ import { Sidebar } from './components/Sidebar';
 import { TabBar } from './components/TabBar';
 import { SplitView } from './components/SplitView';
 import { CommandPalette, type PaletteCommand } from './components/CommandPalette';
-import { SettingsModal } from './components/SettingsModal';
+import { SettingsModal, type SettingsTab } from './components/SettingsModal';
 import { PasteConfirmModal } from './components/PasteConfirmModal';
 import { AuthPromptModal } from './components/AuthPromptModal';
 import { HostsView } from './components/HostsView';
@@ -137,9 +144,7 @@ export const App: React.FC = () => {
   const [searchOpen, setSearchOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<
-    'terminal' | 'ssh' | 'sftp' | 'logs' | 'appearance' | 'security'
-  >('terminal');
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('terminal');
   const [pasteRequest, setPasteRequest] = useState<PasteConfirmation | null>(null);
   const [bootError, setBootError] = useState<string | null>(null);
 
@@ -802,10 +807,28 @@ export const App: React.FC = () => {
     return p?.sessionId ?? null;
   }, [tabs, activeTabId]);
 
-  const handleRunSnippet = useCallback(
-    (script: string) => {
+  const activeSnippetContext = useMemo(() => {
+    const sess = activeSessionId ? sessions[activeSessionId] : null;
+    const host = sess?.hostId ? hosts.find((h) => h.id === sess.hostId) : null;
+    const ident = host?.sshConfig.identityId
+      ? identities.find((i) => i.id === host.sshConfig.identityId)
+      : null;
+    return {
+      hostLabel: host?.label ?? sess?.title ?? null,
+      hostAddress: host?.address ?? null,
+      hostUsername: host?.sshConfig.username ?? ident?.username ?? null,
+      sessionCwd: sess?.cwd ?? null,
+    };
+  }, [activeSessionId, sessions, hosts, identities]);
+
+  const handleSendSnippet = useCallback(
+    (script: string, executeEnter: boolean) => {
       if (!activeSessionId) return;
-      const payload = script.endsWith('\n') ? script : `${script}\n`;
+      const payload = executeEnter
+        ? script.endsWith('\n')
+          ? script
+          : `${script}\n`
+        : script;
       void sendTerminalInput(activeSessionId, payload);
       setActiveSection('terminals');
       paneHandlesRef.current.get(activeSessionId)?.focus();
@@ -813,43 +836,65 @@ export const App: React.FC = () => {
     [activeSessionId],
   );
 
-  // Global keyboard shortcuts
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (!e.metaKey) return;
-      const lower = e.key.toLowerCase();
+  const handleRunSnippet = useCallback(
+    (script: string) => {
+      handleSendSnippet(script, true);
+    },
+    [handleSendSnippet],
+  );
 
-      if (lower === 'k' && !e.shiftKey && !e.altKey) {
+  // Global keyboard shortcuts (driven dynamically by settings.shortcuts, §6.12)
+  useEffect(() => {
+    const sc = { ...DEFAULT_SHORTCUTS, ...(settings?.shortcuts ?? {}) };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (settingsOpen || pasteRequest || promptQueue.length > 0) return;
+      const target = e.target as HTMLElement | null;
+      const isTextInput =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+      // Non-Cmd shortcuts (e.g. Ctrl+R / Alt+B) must not hijack text input fields
+      if (isTextInput && !e.metaKey) return;
+
+      if (matchesShortcut(e, sc.commandPalette)) {
         e.preventDefault();
         setPaletteOpen((v) => !v);
-      } else if (e.key === ',' && !e.shiftKey && !e.altKey) {
+      } else if (matchesShortcut(e, sc.settings)) {
         e.preventDefault();
         setSettingsTab('terminal');
         setSettingsOpen(true);
-      } else if (lower === 't' && !e.shiftKey && !e.altKey) {
+      } else if (matchesShortcut(e, sc.newTab)) {
         e.preventDefault();
         void handleNewTab();
-      } else if (lower === 'w' && !e.shiftKey && !e.altKey) {
+      } else if (matchesShortcut(e, sc.closeTab)) {
         e.preventDefault();
         const cur = tabs.find((tb) => tb.id === activeTabId);
         if (cur) handleClosePane(cur.activePaneId);
-      } else if (lower === 'd' && !e.altKey) {
+      } else if (matchesShortcut(e, sc.splitHorizontal)) {
         e.preventDefault();
-        void handleSplitActivePane(e.shiftKey ? 'vertical' : 'horizontal');
-      } else if (lower === 'f' && !e.shiftKey && !e.altKey) {
+        void handleSplitActivePane('vertical');
+      } else if (matchesShortcut(e, sc.splitVertical)) {
+        e.preventDefault();
+        void handleSplitActivePane('horizontal');
+      } else if (matchesShortcut(e, sc.terminalSearch)) {
         e.preventDefault();
         setActiveSection('terminals');
         setSearchOpen((v) => !v);
-      } else if (lower === 'h' && e.shiftKey && !e.altKey) {
+      } else if (matchesShortcut(e, sc.historySearch)) {
         e.preventDefault();
         setHistoryOpen((v) => !v);
-      } else if (e.shiftKey && (e.key === '[' || e.key === '{')) {
+      } else if (matchesShortcut(e, sc.toggleSidebar)) {
+        e.preventDefault();
+        handleToggleSidebar();
+      } else if (matchesShortcut(e, sc.prevTab)) {
         e.preventDefault();
         handleSwitchTabDelta(-1);
-      } else if (e.shiftKey && (e.key === ']' || e.key === '}')) {
+      } else if (matchesShortcut(e, sc.nextTab)) {
         e.preventDefault();
         handleSwitchTabDelta(1);
-      } else if (!e.shiftKey && !e.altKey && e.key >= '1' && e.key <= '9') {
+      } else if (e.metaKey && !e.shiftKey && !e.altKey && e.key >= '1' && e.key <= '9') {
         const idx = Number(e.key) - 1;
         if (idx < tabs.length) {
           e.preventDefault();
@@ -862,20 +907,26 @@ export const App: React.FC = () => {
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [
+    settings?.shortcuts,
+    settingsOpen,
+    pasteRequest,
+    promptQueue.length,
     tabs,
     activeTabId,
     handleNewTab,
     handleClosePane,
     handleSplitActivePane,
     handleSwitchTabDelta,
+    handleToggleSidebar,
   ]);
 
   const paletteCommands = useMemo<PaletteCommand[]>(() => {
+    const sc = { ...DEFAULT_SHORTCUTS, ...(settings?.shortcuts ?? {}) };
     const cmds: PaletteCommand[] = [
       {
         id: 'new-terminal',
         label: t('palette.newTerminal'),
-        shortcut: '⌘T',
+        shortcut: formatShortcutDisplay(sc.newTab),
         keywords: 'new tab local shell terminal',
         run: () => void handleNewTab(),
       },
@@ -900,28 +951,28 @@ export const App: React.FC = () => {
       {
         id: 'open-history',
         label: t('palette.openHistory'),
-        shortcut: '⌘⇧H',
+        shortcut: formatShortcutDisplay(sc.historySearch),
         keywords: 'history fts5 search command',
         run: () => setHistoryOpen(true),
       },
       {
         id: 'split-right',
         label: t('palette.splitRight'),
-        shortcut: '⌘D',
+        shortcut: formatShortcutDisplay(sc.splitVertical),
         keywords: 'split horizontal right pane',
         run: () => void handleSplitActivePane('horizontal'),
       },
       {
         id: 'split-down',
         label: t('palette.splitDown'),
-        shortcut: '⌘⇧D',
+        shortcut: formatShortcutDisplay(sc.splitHorizontal),
         keywords: 'split vertical down pane',
         run: () => void handleSplitActivePane('vertical'),
       },
       {
         id: 'close-pane',
         label: t('palette.closePane'),
-        shortcut: '⌘W',
+        shortcut: formatShortcutDisplay(sc.closeTab),
         keywords: 'close pane tab exit',
         run: () => {
           const cur = tabs.find((tb) => tb.id === activeTabId);
@@ -931,7 +982,7 @@ export const App: React.FC = () => {
       {
         id: 'find',
         label: t('palette.find'),
-        shortcut: '⌘F',
+        shortcut: formatShortcutDisplay(sc.terminalSearch),
         keywords: 'search find regex terminal',
         run: () => {
           setActiveSection('terminals');
@@ -941,30 +992,40 @@ export const App: React.FC = () => {
       {
         id: 'prev-tab',
         label: t('palette.prevTab'),
-        shortcut: '⌘⇧[',
+        shortcut: formatShortcutDisplay(sc.prevTab),
         keywords: 'tab previous left',
         run: () => handleSwitchTabDelta(-1),
       },
       {
         id: 'next-tab',
         label: t('palette.nextTab'),
-        shortcut: '⌘⇧]',
+        shortcut: formatShortcutDisplay(sc.nextTab),
         keywords: 'tab next right',
         run: () => handleSwitchTabDelta(1),
       },
       {
         id: 'toggle-sidebar',
         label: t('palette.toggleSidebar'),
+        shortcut: formatShortcutDisplay(sc.toggleSidebar),
         keywords: 'sidebar collapse expand',
         run: handleToggleSidebar,
       },
       {
         id: 'settings',
         label: t('palette.openSettings'),
-        shortcut: '⌘,',
+        shortcut: formatShortcutDisplay(sc.settings),
         keywords: 'settings preferences font shell vault ssh',
         run: () => {
           setSettingsTab('terminal');
+          setSettingsOpen(true);
+        },
+      },
+      {
+        id: 'open-data-backup',
+        label: t('settings.tab.data'),
+        keywords: 'export import backup flip bundle putty',
+        run: () => {
+          setSettingsTab('data');
           setSettingsOpen(true);
         },
       },
@@ -994,6 +1055,24 @@ export const App: React.FC = () => {
       });
     }
 
+    for (const sn of snippets) {
+      cmds.push({
+        id: `snippet-${sn.id}`,
+        label: `${t('palette.snippet')}: ${sn.label}`,
+        keywords: `snippet command ${sn.label} ${sn.tags.join(' ')} ${sn.script}`,
+        run: () => {
+          if (!activeSessionId) {
+            setActiveSection('snippets');
+            return;
+          }
+          // Safe default (§6.18): expand variables and paste without automatic Enter
+          void expandSnippetPreview(sn.script, activeSnippetContext).then((res) => {
+            handleSendSnippet(res.resolved, false);
+          });
+        },
+      });
+    }
+
     for (const th of themes) {
       cmds.push({
         id: `theme-${th.id}`,
@@ -1012,12 +1091,16 @@ export const App: React.FC = () => {
   }, [
     t,
     hosts,
+    snippets,
     themes,
     settings,
     tabs,
     activeTabId,
+    activeSessionId,
+    activeSnippetContext,
     handleNewTab,
     openSshTab,
+    handleSendSnippet,
     handleSplitActivePane,
     handleClosePane,
     handleSwitchTabDelta,
@@ -1177,9 +1260,10 @@ export const App: React.FC = () => {
             <SnippetsView
               snippets={snippets}
               hasActiveTerminal={Boolean(activeSessionId)}
+              activeContext={activeSnippetContext}
               t={t}
               onRefresh={refreshEntities}
-              onRunSnippet={handleRunSnippet}
+              onSendSnippet={handleSendSnippet}
             />
           )}
 
@@ -1288,6 +1372,16 @@ export const App: React.FC = () => {
         onClose={() => setSettingsOpen(false)}
         onSaveSettings={handleSaveSettings}
         onVaultUpdated={setVault}
+        onThemesReloaded={async () => {
+          const nextThemes = await listThemes();
+          setThemes(nextThemes);
+        }}
+        onDataImported={async () => {
+          const [boot] = await Promise.all([getBootstrapState(), refreshEntities()]);
+          setSettings(boot.settings);
+          setThemes(boot.themes);
+          setVault(boot.vault);
+        }}
       />
 
       <PasteConfirmModal

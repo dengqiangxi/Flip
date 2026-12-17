@@ -5,6 +5,12 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Instant;
 
+use flip_core::bundle::{
+    BundleValidationReport, ExportOptions, ExportResult, ExportSensitiveSummary,
+    ImportExecutionResult, ImportPreviewReport, ImportStrategy, export_bundle, export_hosts_list,
+    import_bundle, preview_export_summary, preview_import_bundle, validate_bundle,
+    write_atomic_0600,
+};
 use flip_core::crypto::VaultStatus;
 use flip_core::error::{FlipError, FlipErrorPayload};
 use flip_core::paths::{AdvisoryLock, FlipPaths};
@@ -24,15 +30,22 @@ use flip_core::shell_integration::osc::CommandBlock;
 use flip_core::ssh::config_import::{
     SshConfigImportPreview, SshConfigImportResult, apply_ssh_config_import, preview_ssh_config,
 };
-use flip_core::ssh::known_hosts::{default_system_known_hosts_path, list_combined_known_hosts};
+use flip_core::ssh::known_hosts::{
+    KnownHostsImportPreview, KnownHostsImportResult, apply_known_hosts_file_import,
+    default_system_known_hosts_path, list_combined_known_hosts, preview_known_hosts_file_import,
+};
+use flip_core::ssh::putty_import::{
+    PuttyImportPreview, PuttyImportResult, apply_putty_reg_import, preview_putty_reg_import,
+};
 use flip_core::ssh::types::{AuthPromptResponse, ConnectionLogEntry, SshConnectRequest};
 use flip_core::store::entities::{
     GroupInput, GroupRecord, HostChainRecord, HostInput, HostRecord, IdentityInput,
     IdentityRecord, KeyStorageMode, KnownHostRecord, MergedHostConfig, PortForwardRuleRecord,
-    SnippetInput, SnippetRecord, SshKeyGenerateInput, SshKeyImportInput, SshKeyRecord,
+    SnippetInput, SnippetRecord, SshCertificateRecord, SshKeyGenerateInput, SshKeyImportInput,
+    SshKeyRecord,
 };
 use flip_core::store::history::CommandHistoryRecord;
-use flip_core::store::settings::{AppSettings, ThemeDefinition};
+use flip_core::store::settings::{AppSettings, ThemeDefinition, parse_external_theme_json};
 use flip_core::store::{Store, new_uuid_v7};
 use serde::Serialize;
 use tauri::ipc::{Channel, InvokeResponseBody};
@@ -1023,6 +1036,307 @@ pub fn delete_session_log_cmd(
     state: State<'_, AppState>,
 ) -> Result<(), FlipErrorPayload> {
     delete_session_log(&state.store, &state.paths.data_dir, &log_id).map_err(map_err)
+}
+
+// =========================================================================
+// M5 Encrypted Config Bundle (.flip), PuTTY/KnownHosts Import, Themes, Certs, Snippets
+// =========================================================================
+
+fn expand_user_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
+#[tauri::command]
+pub fn preview_export_bundle_cmd(
+    options: ExportOptions,
+    state: State<'_, AppState>,
+) -> Result<ExportSensitiveSummary, FlipErrorPayload> {
+    preview_export_summary(&state.store, &state.paths.data_dir, &options).map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn export_bundle_cmd(
+    dest_path: String,
+    options: ExportOptions,
+    passphrase: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<ExportResult, FlipErrorPayload> {
+    if dest_path.trim().is_empty() {
+        return Err(
+            FlipError::InvalidArgument("destination path cannot be empty".into()).to_payload(),
+        );
+    }
+    let store = Arc::clone(&state.store);
+    let data_dir = state.paths.data_dir.clone();
+    let dest = expand_user_path(&dest_path);
+    tauri::async_runtime::spawn_blocking(move || {
+        export_bundle(&store, &data_dir, &dest, &options, passphrase.as_deref())
+    })
+    .await
+    .map_err(|e| FlipError::Io(std::io::Error::other(e.to_string())).to_payload())?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn export_hosts_list_cmd(
+    dest_path: String,
+    format: String,
+    state: State<'_, AppState>,
+) -> Result<u64, FlipErrorPayload> {
+    if dest_path.trim().is_empty() {
+        return Err(
+            FlipError::InvalidArgument("destination path cannot be empty".into()).to_payload(),
+        );
+    }
+    let dest = expand_user_path(&dest_path);
+    export_hosts_list(&state.store, &dest, &format).map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn validate_bundle_cmd(
+    bundle_path: String,
+    passphrase: Option<String>,
+) -> Result<BundleValidationReport, FlipErrorPayload> {
+    if bundle_path.trim().is_empty() {
+        return Err(FlipError::InvalidArgument("bundle path cannot be empty".into()).to_payload());
+    }
+    let path = expand_user_path(&bundle_path);
+    tauri::async_runtime::spawn_blocking(move || validate_bundle(&path, passphrase.as_deref()))
+        .await
+        .map_err(|e| FlipError::Io(std::io::Error::other(e.to_string())).to_payload())?
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn preview_import_bundle_cmd(
+    bundle_path: String,
+    strategy: ImportStrategy,
+    passphrase: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<ImportPreviewReport, FlipErrorPayload> {
+    if bundle_path.trim().is_empty() {
+        return Err(FlipError::InvalidArgument("bundle path cannot be empty".into()).to_payload());
+    }
+    let store = Arc::clone(&state.store);
+    let path = expand_user_path(&bundle_path);
+    tauri::async_runtime::spawn_blocking(move || {
+        preview_import_bundle(&store, &path, strategy, passphrase.as_deref())
+    })
+    .await
+    .map_err(|e| FlipError::Io(std::io::Error::other(e.to_string())).to_payload())?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn import_bundle_cmd(
+    bundle_path: String,
+    strategy: ImportStrategy,
+    passphrase: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<ImportExecutionResult, FlipErrorPayload> {
+    if bundle_path.trim().is_empty() {
+        return Err(FlipError::InvalidArgument("bundle path cannot be empty".into()).to_payload());
+    }
+    let store = Arc::clone(&state.store);
+    let data_dir = state.paths.data_dir.clone();
+    let path = expand_user_path(&bundle_path);
+    tauri::async_runtime::spawn_blocking(move || {
+        import_bundle(&store, &data_dir, &path, strategy, passphrase.as_deref())
+    })
+    .await
+    .map_err(|e| FlipError::Io(std::io::Error::other(e.to_string())).to_payload())?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn list_themes_cmd(state: State<'_, AppState>) -> Result<Vec<ThemeDefinition>, FlipErrorPayload> {
+    state.store.list_themes().map_err(map_err)
+}
+
+#[tauri::command]
+pub fn import_theme_json_cmd(
+    raw_json: String,
+    state: State<'_, AppState>,
+) -> Result<ThemeDefinition, FlipErrorPayload> {
+    let parsed = parse_external_theme_json(&raw_json).map_err(map_err)?;
+    state.store.save_custom_theme(&parsed).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn delete_custom_theme_cmd(
+    theme_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), FlipErrorPayload> {
+    state.store.delete_custom_theme(&theme_id).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn export_theme_json_cmd(
+    theme_id: String,
+    dest_path: String,
+    state: State<'_, AppState>,
+) -> Result<u64, FlipErrorPayload> {
+    if dest_path.trim().is_empty() {
+        return Err(
+            FlipError::InvalidArgument("destination path cannot be empty".into()).to_payload(),
+        );
+    }
+    let theme = state
+        .store
+        .list_themes()
+        .map_err(map_err)?
+        .into_iter()
+        .find(|t| t.id == theme_id)
+        .ok_or_else(|| FlipError::NotFound(format!("theme not found: {theme_id}")))
+        .map_err(map_err)?;
+    let bytes = serde_json::to_vec_pretty(&theme)
+        .map_err(|e| FlipError::Storage(e.to_string()))
+        .map_err(map_err)?;
+    let dest = expand_user_path(&dest_path);
+    write_atomic_0600(&dest, &bytes).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn preview_putty_import_cmd(
+    reg_path: String,
+    state: State<'_, AppState>,
+) -> Result<PuttyImportPreview, FlipErrorPayload> {
+    preview_putty_reg_import(&state.store, &reg_path).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn apply_putty_import_cmd(
+    reg_path: String,
+    state: State<'_, AppState>,
+) -> Result<PuttyImportResult, FlipErrorPayload> {
+    apply_putty_reg_import(&state.store, &reg_path).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn preview_known_hosts_import_cmd(
+    custom_path: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<KnownHostsImportPreview, FlipErrorPayload> {
+    preview_known_hosts_file_import(&state.store, custom_path.as_deref()).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn apply_known_hosts_import_cmd(
+    custom_path: Option<String>,
+    as_system_source: bool,
+    state: State<'_, AppState>,
+) -> Result<KnownHostsImportResult, FlipErrorPayload> {
+    apply_known_hosts_file_import(&state.store, custom_path.as_deref(), as_system_source)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn list_ssh_certificates_cmd(
+    state: State<'_, AppState>,
+) -> Result<Vec<SshCertificateRecord>, FlipErrorPayload> {
+    state.store.list_all_ssh_certificates().map_err(map_err)
+}
+
+#[tauri::command]
+pub fn save_ssh_certificate_cmd(
+    ssh_key_id: String,
+    label: String,
+    certificate: String,
+    state: State<'_, AppState>,
+) -> Result<SshCertificateRecord, FlipErrorPayload> {
+    state
+        .store
+        .save_ssh_certificate(&ssh_key_id, &label, &certificate)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn delete_ssh_certificate_cmd(
+    id: String,
+    state: State<'_, AppState>,
+) -> Result<(), FlipErrorPayload> {
+    state.store.delete_ssh_certificate(&id).map_err(map_err)
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnippetExpandPreview {
+    pub resolved: String,
+    pub unresolved_vars: Vec<String>,
+    pub substituted_count: usize,
+}
+
+#[tauri::command]
+pub fn expand_snippet_preview_cmd(
+    script: String,
+    host_label: Option<String>,
+    host_address: Option<String>,
+    host_username: Option<String>,
+    session_cwd: Option<String>,
+) -> SnippetExpandPreview {
+    let mut out = String::with_capacity(script.len());
+    let mut unresolved = Vec::new();
+    let mut substituted = 0usize;
+    let bytes = script.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'{'
+            && let Some(rel_end) = script[i + 2..].find('}')
+        {
+            let token = &script[i + 2..i + 2 + rel_end];
+            let replacement: Option<String> = match token {
+                "host.label" => host_label.clone(),
+                "host.address" => host_address.clone(),
+                "host.username" => host_username.clone(),
+                "session.cwd" => session_cwd.clone(),
+                other if other.starts_with("env:") => {
+                    let var_name = &other["env:".len()..];
+                    // Block obvious secret env names from accidental expansion
+                    let upper = var_name.to_ascii_uppercase();
+                    if var_name.is_empty()
+                        || upper.contains("SECRET")
+                        || upper.contains("TOKEN")
+                        || upper.contains("PASSWORD")
+                        || upper.contains("PASSPHRASE")
+                        || upper.contains("PRIVATE_KEY")
+                    {
+                        None
+                    } else {
+                        std::env::var(var_name).ok()
+                    }
+                }
+                _ => None,
+            };
+            if let Some(val) = replacement {
+                out.push_str(&val);
+                substituted += 1;
+            } else {
+                let raw = format!("${{{token}}}");
+                if !unresolved.contains(&raw) {
+                    unresolved.push(raw.clone());
+                }
+                out.push_str(&raw);
+            }
+            i += 2 + rel_end + 1;
+            continue;
+        }
+        let ch = script[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    SnippetExpandPreview {
+        resolved: out,
+        unresolved_vars: unresolved,
+        substituted_count: substituted,
+    }
 }
 
 // =========================================================================

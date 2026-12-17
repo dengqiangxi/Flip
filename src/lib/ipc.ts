@@ -6,9 +6,13 @@ import type {
   AuthPromptRequest,
   AuthPromptResponse,
   BootstrapState,
+  BundleValidationReport,
   CommandBlock,
   CommandHistoryRecord,
   ConnectionLogEntry,
+  ExportOptions,
+  ExportResult,
+  ExportSensitiveSummary,
   GroupInput,
   GroupRecord,
   HostChainRecord,
@@ -16,11 +20,18 @@ import type {
   HostRecord,
   IdentityInput,
   IdentityRecord,
+  ImportExecutionResult,
+  ImportPreviewReport,
+  ImportStrategy,
   KeyStorageMode,
   KnownHostRecord,
+  KnownHostsImportPreview,
+  KnownHostsImportResult,
   MergedHostConfig,
   PortForwardRuleRecord,
   PortForwardState,
+  PuttyImportPreview,
+  PuttyImportResult,
   RecordingIndexResult,
   RecordingPlaybackSlice,
   RemoteEditHandle,
@@ -34,14 +45,17 @@ import type {
   SftpDirListing,
   SftpSessionInfo,
   SftpTransferProgress,
+  SnippetExpandPreview,
   SnippetInput,
   SnippetRecord,
+  SshCertificateRecord,
   SshConfigImportPreview,
   SshConfigImportResult,
   SshConnectRequest,
   SshKeyGenerateInput,
   SshKeyImportInput,
   SshKeyRecord,
+  ThemeDefinition,
   VaultStatus,
 } from '../types';
 
@@ -521,4 +535,140 @@ export function exportSessionLogAsciicast(logId: string, destPath: string): Prom
 
 export function deleteSessionLog(logId: string): Promise<void> {
   return invoke<void>('delete_session_log_cmd', { logId });
+}
+
+// ---- M5 Encrypted Config Bundle (.flip), PuTTY/KnownHosts Import, Themes, Certs, Snippets ----
+
+export function previewExportBundle(options: ExportOptions): Promise<ExportSensitiveSummary> {
+  return invoke<ExportSensitiveSummary>('preview_export_bundle_cmd', { options });
+}
+
+export function exportBundle(
+  destPath: string,
+  options: ExportOptions,
+  passphrase?: string | null,
+): Promise<ExportResult> {
+  return invoke<ExportResult>('export_bundle_cmd', {
+    destPath,
+    options,
+    passphrase: passphrase ?? null,
+  });
+}
+
+export function exportHostsList(destPath: string, format: 'json' | 'csv'): Promise<number> {
+  return invoke<number>('export_hosts_list_cmd', { destPath, format });
+}
+
+export function validateBundle(
+  bundlePath: string,
+  passphrase?: string | null,
+): Promise<BundleValidationReport> {
+  return invoke<BundleValidationReport>('validate_bundle_cmd', {
+    bundlePath,
+    passphrase: passphrase ?? null,
+  });
+}
+
+export function previewImportBundle(
+  bundlePath: string,
+  strategy: ImportStrategy,
+  passphrase?: string | null,
+): Promise<ImportPreviewReport> {
+  return invoke<ImportPreviewReport>('preview_import_bundle_cmd', {
+    bundlePath,
+    strategy,
+    passphrase: passphrase ?? null,
+  });
+}
+
+export function importBundle(
+  bundlePath: string,
+  strategy: ImportStrategy,
+  passphrase?: string | null,
+): Promise<ImportExecutionResult> {
+  return invoke<ImportExecutionResult>('import_bundle_cmd', {
+    bundlePath,
+    strategy,
+    passphrase: passphrase ?? null,
+  });
+}
+
+export function listThemes(): Promise<ThemeDefinition[]> {
+  return invoke<ThemeDefinition[]>('list_themes_cmd');
+}
+
+export function importThemeJson(rawJson: string): Promise<ThemeDefinition> {
+  return invoke<ThemeDefinition>('import_theme_json_cmd', { rawJson });
+}
+
+export function deleteCustomTheme(themeId: string): Promise<void> {
+  return invoke<void>('delete_custom_theme_cmd', { themeId });
+}
+
+export function exportThemeJson(themeId: string, destPath: string): Promise<number> {
+  return invoke<number>('export_theme_json_cmd', { themeId, destPath });
+}
+
+export function previewPuttyImport(regPath: string): Promise<PuttyImportPreview> {
+  return invoke<PuttyImportPreview>('preview_putty_import_cmd', { regPath });
+}
+
+export function applyPuttyImport(regPath: string): Promise<PuttyImportResult> {
+  return invoke<PuttyImportResult>('apply_putty_import_cmd', { regPath });
+}
+
+export function previewKnownHostsImport(
+  customPath?: string | null,
+): Promise<KnownHostsImportPreview> {
+  return invoke<KnownHostsImportPreview>('preview_known_hosts_import_cmd', {
+    customPath: customPath ?? null,
+  });
+}
+
+export function applyKnownHostsImport(
+  customPath: string | null,
+  asSystemSource: boolean,
+): Promise<KnownHostsImportResult> {
+  return invoke<KnownHostsImportResult>('apply_known_hosts_import_cmd', {
+    customPath,
+    asSystemSource,
+  });
+}
+
+export function listSshCertificates(): Promise<SshCertificateRecord[]> {
+  return invoke<SshCertificateRecord[]>('list_ssh_certificates_cmd');
+}
+
+export function saveSshCertificate(
+  sshKeyId: string,
+  label: string,
+  certificate: string,
+): Promise<SshCertificateRecord> {
+  return invoke<SshCertificateRecord>('save_ssh_certificate_cmd', {
+    sshKeyId,
+    label,
+    certificate,
+  });
+}
+
+export function deleteSshCertificate(id: string): Promise<void> {
+  return invoke<void>('delete_ssh_certificate_cmd', { id });
+}
+
+export function expandSnippetPreview(
+  script: string,
+  ctx: {
+    hostLabel?: string | null;
+    hostAddress?: string | null;
+    hostUsername?: string | null;
+    sessionCwd?: string | null;
+  },
+): Promise<SnippetExpandPreview> {
+  return invoke<SnippetExpandPreview>('expand_snippet_preview_cmd', {
+    script,
+    hostLabel: ctx.hostLabel ?? null,
+    hostAddress: ctx.hostAddress ?? null,
+    hostUsername: ctx.hostUsername ?? null,
+    sessionCwd: ctx.sessionCwd ?? null,
+  });
 }

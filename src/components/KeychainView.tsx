@@ -1,19 +1,23 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import type {
   FlipErrorPayload,
   IdentityInput,
   IdentityRecord,
   KeyStorageMode,
+  SshCertificateRecord,
   SshKeyRecord,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import {
   clipboardWriteText,
   deleteIdentity,
+  deleteSshCertificate,
   deleteSshKey,
   generateSshKey,
   importSshKey,
+  listSshCertificates,
   saveIdentity,
+  saveSshCertificate,
 } from '../lib/ipc';
 
 interface KeychainViewProps {
@@ -29,9 +33,27 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
   t,
   onRefresh,
 }) => {
-  const [subTab, setSubTab] = useState<'keys' | 'identities'>('keys');
+  const [subTab, setSubTab] = useState<'keys' | 'certs' | 'identities'>('keys');
+  const [certs, setCerts] = useState<SshCertificateRecord[]>([]);
+  const [certOpen, setCertOpen] = useState(false);
+  const [certKeyId, setCertKeyId] = useState('');
+  const [certLabel, setCertLabel] = useState('');
+  const [certBody, setCertBody] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const reloadCerts = async () => {
+    try {
+      const list = await listSshCertificates();
+      setCerts(list);
+    } catch {
+      // ignore initial load errors
+    }
+  };
+
+  useEffect(() => {
+    void reloadCerts();
+  }, [sshKeys]);
 
   // Generate Key Modal
   const [genOpen, setGenOpen] = useState(false);
@@ -129,6 +151,23 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
     }
   };
 
+  const handleSaveCert = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      await saveSshCertificate(certKeyId, certLabel.trim(), certBody.trim());
+      setCertOpen(false);
+      setCertLabel('');
+      setCertBody('');
+      await reloadCerts();
+    } catch (err) {
+      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="page-shell">
       <div className="page-header">
@@ -143,6 +182,19 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 + {t('keychain.generateKey')}
               </button>
             </>
+          ) : subTab === 'certs' ? (
+            <button
+              className="btn-primary"
+              disabled={sshKeys.length === 0}
+              onClick={() => {
+                setCertKeyId(sshKeys[0]?.id ?? '');
+                setCertLabel('');
+                setCertBody('');
+                setCertOpen(true);
+              }}
+            >
+              + {t('keychain.addCert')}
+            </button>
           ) : (
             <button
               className="btn-primary"
@@ -167,6 +219,12 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
           onClick={() => setSubTab('keys')}
         >
           {t('keychain.keysTab')} ({sshKeys.length})
+        </button>
+        <button
+          className={`settings-tab ${subTab === 'certs' ? 'active' : ''}`}
+          onClick={() => setSubTab('certs')}
+        >
+          {t('keychain.certsTab')} ({certs.length})
         </button>
         <button
           className={`settings-tab ${subTab === 'identities' ? 'active' : ''}`}
@@ -210,13 +268,57 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                   </button>
                   <button
                     className="btn-ghost btn-xs text-danger"
-                    onClick={() => void deleteSshKey(k.id).then(onRefresh)}
+                    onClick={() =>
+                      void deleteSshKey(k.id)
+                        .then(onRefresh)
+                        .catch((err) =>
+                          setErrorMsg((err as FlipErrorPayload)?.detail || String(err)),
+                        )
+                    }
                   >
                     {t('hosts.delete')}
                   </button>
                 </div>
               </div>
             ))}
+          </div>
+        )
+      ) : subTab === 'certs' ? (
+        certs.length === 0 ? (
+          <div className="empty-state muted-text">{t('keychain.emptyCerts')}</div>
+        ) : (
+          <div className="entity-grid">
+            {certs.map((c) => {
+              const keyName = sshKeys.find((k) => k.id === c.sshKeyId)?.label ?? c.sshKeyId;
+              return (
+                <div key={c.id} className="entity-card">
+                  <div className="entity-card-main">
+                    <div className="entity-card-title">
+                      <strong>{c.label}</strong>
+                      <span className="tag-pill">cert</span>
+                      <span className="mini-tag">key: {keyName}</span>
+                    </div>
+                    <div className="mono-xs muted-text">
+                      {c.certificate.slice(0, 84)}…
+                    </div>
+                  </div>
+                  <div className="entity-card-actions">
+                    <button
+                      className="btn-ghost btn-xs text-danger"
+                      onClick={() =>
+                        void deleteSshCertificate(c.id)
+                          .then(reloadCerts)
+                          .catch((err) =>
+                            setErrorMsg((err as FlipErrorPayload)?.detail || String(err)),
+                          )
+                      }
+                    >
+                      {t('hosts.delete')}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         )
       ) : identities.length === 0 ? (
@@ -249,7 +351,13 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 </button>
                 <button
                   className="btn-ghost btn-xs text-danger"
-                  onClick={() => void deleteIdentity(id.id).then(onRefresh)}
+                  onClick={() =>
+                    void deleteIdentity(id.id)
+                      .then(onRefresh)
+                      .catch((err) =>
+                        setErrorMsg((err as FlipErrorPayload)?.detail || String(err)),
+                      )
+                  }
                 >
                   {t('hosts.delete')}
                 </button>
@@ -444,6 +552,66 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                   type="button"
                   className="btn-ghost"
                   onClick={() => setIdOpen(false)}
+                >
+                  {t('auth.cancel')}
+                </button>
+                <button type="submit" className="btn-primary" disabled={busy}>
+                  {t('settings.save')}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+      {/* Bind OpenSSH Certificate Modal */}
+      {certOpen && (
+        <div className="modal-backdrop" onMouseDown={() => setCertOpen(false)}>
+          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+            <form onSubmit={(e) => void handleSaveCert(e)}>
+              <div className="modal-header">
+                <h3>{t('keychain.addCert')}</h3>
+              </div>
+              <div className="modal-body form-grid">
+                <label className="form-row">
+                  <span>{t('hosts.label')}</span>
+                  <input
+                    required
+                    autoFocus
+                    value={certLabel}
+                    placeholder="prod-ca-cert"
+                    onChange={(e) => setCertLabel(e.target.value)}
+                  />
+                </label>
+                <label className="form-row">
+                  <span>{t('keychain.certKey')}</span>
+                  <select
+                    required
+                    value={certKeyId}
+                    onChange={(e) => setCertKeyId(e.target.value)}
+                  >
+                    {sshKeys.map((k) => (
+                      <option key={k.id} value={k.id}>
+                        {k.label} ({k.keyType})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="form-row">
+                  <span>{t('keychain.certText')}</span>
+                  <textarea
+                    required
+                    rows={4}
+                    value={certBody}
+                    placeholder="ssh-ed25519-cert-v01@openssh.com AAAA..."
+                    onChange={(e) => setCertBody(e.target.value)}
+                  />
+                </label>
+              </div>
+              <div className="modal-footer">
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  onClick={() => setCertOpen(false)}
                 >
                   {t('auth.cancel')}
                 </button>

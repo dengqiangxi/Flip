@@ -210,6 +210,38 @@ impl Store {
         Ok(out)
     }
 
+    pub fn list_all_command_history(&self, limit: usize) -> FlipResult<Vec<CommandHistoryRecord>> {
+        let cap = limit.clamp(1, 50_000) as i64;
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, command, host_id, cwd, exit_code, duration_ms, started_at, source, session_id, shell
+                 FROM command_history ORDER BY rowid ASC LIMIT ?1",
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![cap], |r| {
+                Ok(CommandHistoryRecord {
+                    id: r.get(0)?,
+                    command: r.get(1)?,
+                    host_id: r.get(2)?,
+                    cwd: r.get(3)?,
+                    exit_code: r.get(4)?,
+                    duration_ms: r.get(5)?,
+                    started_at: r.get(6)?,
+                    source: r.get(7)?,
+                    session_id: r.get(8)?,
+                    shell: r.get(9)?,
+                })
+            })
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| FlipError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
     pub fn delete_command_history_entry(&self, id: &str) -> FlipResult<()> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn

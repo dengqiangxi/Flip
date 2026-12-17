@@ -1,28 +1,55 @@
-import React, { useState } from 'react';
-import type { SnippetRecord } from '../types';
+import React, { useMemo, useState } from 'react';
+import type { SnippetExpandPreview, SnippetRecord } from '../types';
 import type { I18nKey } from '../lib/i18n';
-import { deleteSnippet, saveSnippet } from '../lib/ipc';
+import { deleteSnippet, expandSnippetPreview, saveSnippet } from '../lib/ipc';
+
+export interface SnippetContext {
+  hostLabel?: string | null;
+  hostAddress?: string | null;
+  hostUsername?: string | null;
+  sessionCwd?: string | null;
+}
 
 interface SnippetsViewProps {
   snippets: SnippetRecord[];
   hasActiveTerminal: boolean;
+  activeContext: SnippetContext;
   t: (key: I18nKey) => string;
   onRefresh: () => Promise<void>;
-  onRunSnippet: (script: string) => void;
+  onSendSnippet: (script: string, executeEnter: boolean) => void;
 }
 
 export const SnippetsView: React.FC<SnippetsViewProps> = ({
   snippets,
   hasActiveTerminal,
+  activeContext,
   t,
   onRefresh,
-  onRunSnippet,
+  onSendSnippet,
 }) => {
+  const [query, setQuery] = useState('');
   const [modalOpen, setModalOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [label, setLabel] = useState('');
   const [script, setScript] = useState('');
   const [tags, setTags] = useState('');
+
+  // Safe variable-expansion preview modal (§6.18)
+  const [previewTarget, setPreviewTarget] = useState<{
+    snippet: SnippetRecord;
+    preview: SnippetExpandPreview;
+  } | null>(null);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return snippets;
+    return snippets.filter(
+      (s) =>
+        s.label.toLowerCase().includes(q) ||
+        s.script.toLowerCase().includes(q) ||
+        s.tags.some((tg) => tg.toLowerCase().includes(q)),
+    );
+  }, [snippets, query]);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -43,6 +70,11 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({
     await onRefresh();
   };
 
+  const openPreview = async (snippet: SnippetRecord) => {
+    const preview = await expandSnippetPreview(snippet.script, activeContext);
+    setPreviewTarget({ snippet, preview });
+  };
+
   return (
     <div className="page-shell">
       <div className="page-header">
@@ -61,11 +93,20 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({
         </button>
       </div>
 
-      {snippets.length === 0 ? (
+      <p className="muted-text">{t('snippets.varsHint')}</p>
+
+      <input
+        className="filter-input"
+        value={query}
+        placeholder={t('snippets.search')}
+        onChange={(e) => setQuery(e.target.value)}
+      />
+
+      {filtered.length === 0 ? (
         <div className="empty-state muted-text">{t('snippets.empty')}</div>
       ) : (
         <div className="entity-grid">
-          {snippets.map((s) => (
+          {filtered.map((s) => (
             <div key={s.id} className="entity-card">
               <div className="entity-card-main">
                 <div className="entity-card-title">
@@ -82,7 +123,7 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({
                 <button
                   className="btn-primary btn-xs"
                   disabled={!hasActiveTerminal}
-                  onClick={() => onRunSnippet(s.script)}
+                  onClick={() => void openPreview(s)}
                 >
                   {t('snippets.run')}
                 </button>
@@ -110,6 +151,7 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({
         </div>
       )}
 
+      {/* Create / Edit Snippet Modal */}
       {modalOpen && (
         <div className="modal-backdrop" onMouseDown={() => setModalOpen(false)}>
           <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
@@ -133,8 +175,10 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({
                     required
                     rows={5}
                     value={script}
+                    placeholder="echo ${host.label} @ ${session.cwd}"
                     onChange={(e) => setScript(e.target.value)}
                   />
+                  <small className="muted-text">{t('snippets.varsHint')}</small>
                 </label>
                 <label className="form-row">
                   <span>{t('hosts.tags')}</span>
@@ -158,6 +202,64 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Variable Expansion Preview Modal (Safe Paste Default vs Explicit Run) */}
+      {previewTarget && (
+        <div className="modal-backdrop" onMouseDown={() => setPreviewTarget(null)}>
+          <div className="modal-card modal-lg" onMouseDown={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h3>
+                {t('snippets.previewTitle')} — {previewTarget.snippet.label}
+              </h3>
+              <button className="icon-btn" onClick={() => setPreviewTarget(null)}>
+                ✕
+              </button>
+            </div>
+            <div className="modal-body form-grid">
+              <pre className="snippet-preview snippet-preview-lg">
+                {previewTarget.preview.resolved}
+              </pre>
+              {previewTarget.preview.unresolvedVars.length > 0 && (
+                <div className="warn-box">
+                  Unresolved variables kept verbatim:{' '}
+                  <code>{previewTarget.preview.unresolvedVars.join(', ')}</code>
+                </div>
+              )}
+            </div>
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => setPreviewTarget(null)}
+              >
+                {t('auth.cancel')}
+              </button>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => {
+                  const text = previewTarget.preview.resolved;
+                  setPreviewTarget(null);
+                  onSendSnippet(text, false);
+                }}
+              >
+                {t('snippets.pasteOnly')}
+              </button>
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() => {
+                  const text = previewTarget.preview.resolved;
+                  setPreviewTarget(null);
+                  onSendSnippet(text, true);
+                }}
+              >
+                {t('snippets.runEnter')}
+              </button>
+            </div>
           </div>
         </div>
       )}

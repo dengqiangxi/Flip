@@ -46,12 +46,27 @@ export interface RecordingSettings {
   confirmedFirstEnable: boolean;
 }
 
+export interface ShortcutSettings {
+  newTab: string;
+  closeTab: string;
+  commandPalette: string;
+  terminalSearch: string;
+  settings: string;
+  toggleSidebar: string;
+  splitVertical: string;
+  splitHorizontal: string;
+  historySearch: string;
+  nextTab: string;
+  prevTab: string;
+}
+
 export interface AppSettings {
   terminal: TerminalSettings;
   appearance: AppearanceSettings;
   ssh: SshGlobalSettings;
   sftp: SftpSettings;
   recording: RecordingSettings;
+  shortcuts: ShortcutSettings;
 }
 
 export interface ThemeColors {
@@ -789,4 +804,173 @@ export interface PasteConfirmation {
   byteLength: number;
   lineCount: number;
   bracketed: boolean;
+}
+
+// =========================================================================
+// M5 Config Bundles (.flip), PuTTY/KnownHosts Import, Certificates, Snippets
+// =========================================================================
+
+export type ImportStrategy = 'merge' | 'skip' | 'replace';
+
+export interface BundleIncludes {
+  secrets: boolean;
+  history: boolean;
+  logs: boolean;
+}
+
+export interface ExportOptions {
+  withSecrets: boolean;
+  includeHistory: boolean;
+  includeLogs: boolean;
+  plaintextJson?: boolean;
+}
+
+export interface ExportSensitiveSummary {
+  hostsCount: number;
+  groupsCount: number;
+  identitiesCount: number;
+  sshKeysCount: number;
+  knownHostsCount: number;
+  portForwardRulesCount: number;
+  hostChainsCount: number;
+  snippetsCount: number;
+  customThemesCount: number;
+  identityPasswords: number;
+  proxyPasswords: number;
+  embeddedPrivateKeys: number;
+  keyPassphrases: number;
+  namedSecrets: number;
+  encryptedSessionLogs: number;
+  plaintextSessionLogs: number;
+  historyEntries: number;
+  totalSensitiveItems: number;
+}
+
+export interface ExportResult {
+  outputPath: string;
+  bytesWritten: number;
+  encrypted: boolean;
+  authenticated: boolean;
+  format: string;
+  summary: ExportSensitiveSummary;
+}
+
+export interface BundleValidationReport {
+  valid: boolean;
+  formatVersion: number;
+  appVersion: string;
+  exportedAt: string;
+  encrypted: boolean;
+  authenticated: boolean;
+  includes: BundleIncludes;
+  fileCount: number;
+  warnings: string[];
+}
+
+export interface ImportEntityCounts {
+  added: number;
+  updated: number;
+  conflicts: number;
+  skipped: number;
+  deleted: number;
+}
+
+export interface ImportDiffItem {
+  entityType: string;
+  action: 'add' | 'update' | 'conflict_keep_local' | 'skip' | 'delete' | string;
+  label: string;
+  detail?: string | null;
+}
+
+export interface ImportPreviewReport {
+  formatVersion: number;
+  appVersion: string;
+  exportedAt: string;
+  strategy: ImportStrategy;
+  encrypted: boolean;
+  authenticated: boolean;
+  includes: BundleIncludes;
+  countsByType: Record<string, ImportEntityCounts>;
+  totals: ImportEntityCounts;
+  idMappingsCount: number;
+  diffs: ImportDiffItem[];
+  fileRefMissingWarnings: string[];
+  warnings: string[];
+}
+
+export interface ImportExecutionResult {
+  preview: ImportPreviewReport;
+  applied: boolean;
+}
+
+export interface PuttyPortForwardDraft {
+  ruleType: string;
+  bindAddress: string;
+  localPort: number;
+  targetHost: string | null;
+  targetPort: number | null;
+}
+
+export interface PuttySessionDraft {
+  label: string;
+  address: string;
+  port: number;
+  username: string | null;
+  proxy: ProxyConfig | null;
+  portForwards: PuttyPortForwardDraft[];
+  ppkPath: string | null;
+  alreadyExists: boolean;
+  warnings: string[];
+}
+
+export interface PuttyImportPreview {
+  sourcePath: string;
+  sessions: PuttySessionDraft[];
+  warnings: string[];
+}
+
+export interface PuttyImportResult {
+  importedHosts: number;
+  skippedHosts: number;
+  importedPortForwards: number;
+  warnings: string[];
+}
+
+export interface KnownHostsImportEntryPreview {
+  hostnames: string;
+  marker: string;
+  keyType: string;
+  fingerprint: string;
+  publicKey: string;
+  duplicate: boolean;
+}
+
+export interface KnownHostsImportPreview {
+  sourcePath: string;
+  totalEntries: number;
+  newEntries: number;
+  duplicateEntries: number;
+  entries: KnownHostsImportEntryPreview[];
+}
+
+export interface KnownHostsImportResult {
+  sourcePath: string;
+  imported: number;
+  skipped: number;
+  source: string;
+}
+
+export interface SshCertificateRecord {
+  id: string;
+  sshKeyId: string;
+  certificate: string;
+  label: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SnippetExpandPreview {
+  resolved: string;
+  unresolvedVars: string[];
+  substitutedCount: number;
 }

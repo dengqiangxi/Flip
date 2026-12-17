@@ -1,8 +1,10 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use data_encoding::BASE64;
 use hmac::{Hmac, KeyInit, Mac};
+use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use ssh_key::known_hosts::{Entry, HostPatterns, KnownHosts, Marker};
 use ssh_key::{HashAlg, PublicKey};
@@ -305,11 +307,25 @@ pub fn verify_host_key_layered(
     let sys_entries = load_system_entries(system_path)?;
 
     let app_recs: Vec<&KnownHostRecord> = db_records.iter().filter(|r| r.source == "app").collect();
+    let sys_db_recs: Vec<&KnownHostRecord> =
+        db_records.iter().filter(|r| r.source == "system").collect();
     let import_recs: Vec<&KnownHostRecord> =
         db_records.iter().filter(|r| r.source == "import").collect();
 
     let app_res = eval_db_records(&app_recs, &target, presented);
-    let sys_res = eval_system_entries(&sys_entries, &target, presented);
+    let sys_file_res = eval_system_entries(&sys_entries, &target, presented);
+    let sys_db_res = eval_db_records(&sys_db_recs, &target, presented);
+    let sys_res = match (&sys_file_res, &sys_db_res) {
+        (SingleLayerResult::Revoked, _) | (_, SingleLayerResult::Revoked) => {
+            SingleLayerResult::Revoked
+        }
+        (SingleLayerResult::Match, _) | (_, SingleLayerResult::Match) => SingleLayerResult::Match,
+        (SingleLayerResult::CertAuthorityMatch, _)
+        | (_, SingleLayerResult::CertAuthorityMatch) => SingleLayerResult::CertAuthorityMatch,
+        (SingleLayerResult::Changed(fp), _) => SingleLayerResult::Changed(fp.clone()),
+        (_, SingleLayerResult::Changed(fp)) => SingleLayerResult::Changed(fp.clone()),
+        _ => SingleLayerResult::NotFound,
+    };
     let import_res = eval_db_records(&import_recs, &target, presented);
 
     // 1. `@revoked` in ANY source ALWAYS wins — hard reject!
@@ -404,12 +420,20 @@ pub fn list_combined_known_hosts(
         }
     }
 
+    let existing_keys: HashSet<(String, String, String)> = records
+        .iter()
+        .map(|r| (r.hostnames.clone(), r.marker.clone(), r.public_key.clone()))
+        .collect();
+
     for (idx, pe) in sys_entries.iter().enumerate() {
         let pub_str = pe
             .entry
             .public_key()
             .to_openssh()
             .unwrap_or_default();
+        if existing_keys.contains(&(pe.hostnames_raw.clone(), pe.marker_raw.clone(), pub_str.clone())) {
+            continue;
+        }
         records.push(KnownHostRecord {
             id: format!("system-{idx}"),
             hostnames: pe.hostnames_raw.clone(),
@@ -503,6 +527,138 @@ fn sync_entry_to_system_known_hosts(
     fs::rename(&tmp_path, path)?;
     set_mode_0600(path)?;
     Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnownHostsImportEntryPreview {
+    pub hostnames: String,
+    pub marker: String,
+    pub key_type: String,
+    pub fingerprint: String,
+    pub public_key: String,
+    pub duplicate: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnownHostsImportPreview {
+    pub source_path: String,
+    pub total_entries: usize,
+    pub new_entries: usize,
+    pub duplicate_entries: usize,
+    pub entries: Vec<KnownHostsImportEntryPreview>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnownHostsImportResult {
+    pub source_path: String,
+    pub imported: usize,
+    pub skipped: usize,
+    pub source: String,
+}
+
+fn expand_tilde_path(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(raw)
+}
+
+/// Preview explicit batch import from `~/.ssh/known_hosts` or a custom OpenSSH known_hosts file (§6.19 V1).
+pub fn preview_known_hosts_file_import(
+    store: &Store,
+    custom_path: Option<&str>,
+) -> FlipResult<KnownHostsImportPreview> {
+    let path = match custom_path.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => expand_tilde_path(p),
+        None => default_system_known_hosts_path()
+            .ok_or_else(|| FlipError::NotFound("cannot resolve ~/.ssh/known_hosts".into()))?,
+    };
+    if !path.exists() {
+        return Err(FlipError::NotFound(format!(
+            "known_hosts file not found: {}",
+            path.display()
+        )));
+    }
+    let parsed = load_system_entries(Some(&path))?;
+    let existing = store.list_app_known_hosts()?;
+    let existing_set: HashSet<(String, String, String)> = existing
+        .into_iter()
+        .map(|r| (r.hostnames, r.marker, r.public_key))
+        .collect();
+
+    let mut entries = Vec::with_capacity(parsed.len());
+    let mut new_entries = 0usize;
+    let mut duplicate_entries = 0usize;
+    for pe in parsed {
+        let pub_str = pe.entry.public_key().to_openssh().unwrap_or_default();
+        if pub_str.is_empty() {
+            continue;
+        }
+        let dup = existing_set.contains(&(
+            pe.hostnames_raw.clone(),
+            pe.marker_raw.clone(),
+            pub_str.clone(),
+        ));
+        if dup {
+            duplicate_entries += 1;
+        } else {
+            new_entries += 1;
+        }
+        entries.push(KnownHostsImportEntryPreview {
+            hostnames: pe.hostnames_raw,
+            marker: pe.marker_raw,
+            key_type: pe.entry.public_key().algorithm().as_str().to_string(),
+            fingerprint: compute_pubkey_fingerprint(&pub_str),
+            public_key: pub_str,
+            duplicate: dup,
+        });
+    }
+
+    Ok(KnownHostsImportPreview {
+        source_path: path.display().to_string(),
+        total_entries: entries.len(),
+        new_entries,
+        duplicate_entries,
+        entries,
+    })
+}
+
+/// Apply explicit batch import from a known_hosts file into SQLite (`source='system'` for system file, `'import'` otherwise).
+pub fn apply_known_hosts_file_import(
+    store: &Store,
+    custom_path: Option<&str>,
+    as_system_source: bool,
+) -> FlipResult<KnownHostsImportResult> {
+    let preview = preview_known_hosts_file_import(store, custom_path)?;
+    let source = if as_system_source { "system" } else { "import" };
+    let mut imported = 0usize;
+    let mut skipped = 0usize;
+    for e in preview.entries {
+        if e.duplicate {
+            skipped += 1;
+            continue;
+        }
+        store.upsert_app_known_host(
+            &e.hostnames,
+            &e.marker,
+            &e.key_type,
+            &e.public_key,
+            source,
+            false,
+        )?;
+        imported += 1;
+    }
+    Ok(KnownHostsImportResult {
+        source_path: preview.source_path,
+        imported,
+        skipped,
+        source: source.into(),
+    })
 }
 
 #[cfg(test)]

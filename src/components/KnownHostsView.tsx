@@ -1,7 +1,15 @@
 import React, { useMemo, useState } from 'react';
-import type { KnownHostRecord } from '../types';
+import type {
+  FlipErrorPayload,
+  KnownHostRecord,
+  KnownHostsImportPreview,
+} from '../types';
 import type { I18nKey } from '../lib/i18n';
-import { deleteKnownHost } from '../lib/ipc';
+import {
+  applyKnownHostsImport,
+  deleteKnownHost,
+  previewKnownHostsImport,
+} from '../lib/ipc';
 
 interface KnownHostsViewProps {
   records: KnownHostRecord[];
@@ -15,6 +23,14 @@ export const KnownHostsView: React.FC<KnownHostsViewProps> = ({
   onRefresh,
 }) => {
   const [query, setQuery] = useState('');
+  const [importOpen, setImportOpen] = useState(false);
+  const [importPath, setImportPath] = useState('~/.ssh/known_hosts');
+  const [asSystemSource, setAsSystemSource] = useState(true);
+  const [preview, setPreview] = useState<KnownHostsImportPreview | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -28,14 +44,58 @@ export const KnownHostsView: React.FC<KnownHostsViewProps> = ({
     );
   }, [records, query]);
 
+  const handlePreview = async () => {
+    setBusy(true);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const res = await previewKnownHostsImport(importPath.trim() || null);
+      setPreview(res);
+    } catch (err) {
+      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleApply = async () => {
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const res = await applyKnownHostsImport(importPath.trim() || null, asSystemSource);
+      setStatusMsg(
+        `Imported ${res.imported} entries (skipped ${res.skipped} duplicates, source=${res.source})`,
+      );
+      setPreview(null);
+      setImportOpen(false);
+      await onRefresh();
+    } catch (err) {
+      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="page-shell">
       <div className="page-header">
         <h2>
           {t('knownHosts.title')} ({records.length})
         </h2>
+        <button
+          className="btn-secondary"
+          onClick={() => {
+            setPreview(null);
+            setErrorMsg(null);
+            setImportOpen(true);
+          }}
+        >
+          {t('knownHosts.importBtn')}
+        </button>
       </div>
       <p className="muted-text">{t('knownHosts.readonlyHint')}</p>
+      {statusMsg && <div className="ok-box">{statusMsg}</div>}
+      {errorMsg && !importOpen && <div className="err-box">{errorMsg}</div>}
 
       <input
         className="filter-input"
@@ -71,17 +131,131 @@ export const KnownHostsView: React.FC<KnownHostsViewProps> = ({
                 <div className="mono-xs muted-text">{rec.fingerprint}</div>
               </div>
               <div className="entity-card-actions">
-                {rec.source !== 'system' && (
-                  <button
-                    className="btn-ghost btn-xs text-danger"
-                    onClick={() => void deleteKnownHost(rec.id).then(onRefresh)}
-                  >
-                    {t('hosts.delete')}
-                  </button>
-                )}
+                {!rec.id.startsWith('system-') &&
+                  (confirmDeleteId === rec.id ? (
+                    <>
+                      <button
+                        className="btn-ghost btn-xs text-danger"
+                        onClick={() => {
+                          setConfirmDeleteId(null);
+                          void deleteKnownHost(rec.id)
+                            .then(onRefresh)
+                            .catch((err) =>
+                              setErrorMsg((err as FlipErrorPayload)?.detail || String(err)),
+                            );
+                        }}
+                      >
+                        ✓ {t('hosts.delete')}
+                      </button>
+                      <button
+                        className="btn-ghost btn-xs"
+                        onClick={() => setConfirmDeleteId(null)}
+                      >
+                        {t('auth.cancel')}
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      className="btn-ghost btn-xs text-danger"
+                      onClick={() => setConfirmDeleteId(rec.id)}
+                    >
+                      {t('hosts.delete')}
+                    </button>
+                  ))}
               </div>
             </div>
           ))}
+        </div>
+      )}
+
+      {importOpen && (
+        <div className="modal-backdrop" onMouseDown={() => setImportOpen(false)}>
+          <div className="modal-card modal-lg" onMouseDown={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h3>{t('knownHosts.importTitle')}</h3>
+              <button className="icon-btn" onClick={() => setImportOpen(false)}>
+                ✕
+              </button>
+            </div>
+            <div className="modal-body form-grid">
+              <label className="form-row">
+                <span>known_hosts Path</span>
+                <div className="vault-form-row">
+                  <input
+                    value={importPath}
+                    placeholder="~/.ssh/known_hosts"
+                    onChange={(e) => setImportPath(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={busy}
+                    onClick={() => void handlePreview()}
+                  >
+                    {t('knownHosts.importPreview')}
+                  </button>
+                </div>
+              </label>
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={asSystemSource}
+                  onChange={(e) => setAsSystemSource(e.target.checked)}
+                />
+                <span>
+                  Mark imported entries as <code>source=system</code> (uncheck for unverified{' '}
+                  <code>source=import</code> candidates)
+                </span>
+              </label>
+
+              {errorMsg && <div className="err-box">{errorMsg}</div>}
+
+              {preview && (
+                <div className="info-card">
+                  <div className="info-kv">
+                    <span>Source</span>
+                    <code>{preview.sourcePath}</code>
+                  </div>
+                  <div className="info-kv">
+                    <span>Summary</span>
+                    <strong>
+                      +{preview.newEntries} new / {preview.duplicateEntries} duplicates (
+                      {preview.totalEntries} total)
+                    </strong>
+                  </div>
+                  <div className="diff-list">
+                    {preview.entries.slice(0, 60).map((item, idx) => (
+                      <div key={idx} className="diff-row">
+                        <span className={`mini-tag ${item.duplicate ? '' : 'tag-pill'}`}>
+                          {item.duplicate ? 'skip' : 'new'}
+                        </span>
+                        <span className="mono-xs">{item.hostnames}</span>
+                        <span className="mini-tag">{item.keyType}</span>
+                        <span className="mono-xs muted-text">{item.fingerprint}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => setImportOpen(false)}
+              >
+                {t('auth.cancel')}
+              </button>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={busy || !preview || preview.newEntries === 0}
+                onClick={() => void handleApply()}
+              >
+                {t('knownHosts.importApply')}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

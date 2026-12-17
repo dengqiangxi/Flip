@@ -1,9 +1,16 @@
 use std::ffi::OsString;
+use std::io::{self, BufRead, IsTerminal, Write};
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
+use zeroize::Zeroizing;
 
+use crate::bundle::{
+    ExportOptions, ImportStrategy, export_bundle, export_hosts_list, import_bundle,
+    preview_export_summary, preview_import_bundle, validate_bundle, write_atomic_0600,
+};
 use crate::crypto::VaultStatus;
 use crate::keychain::{KeychainBackend, MacOsKeychain, UnavailableKeychain};
 use crate::paths::{AdvisoryLock, FlipPaths};
@@ -29,11 +36,28 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Inspect local configuration and data paths
+    /// Inspect, export, import, or validate local configuration bundles
     Config {
         #[command(subcommand)]
         action: ConfigAction,
     },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliImportStrategy {
+    Merge,
+    Replace,
+    Skip,
+}
+
+impl From<CliImportStrategy> for ImportStrategy {
+    fn from(value: CliImportStrategy) -> Self {
+        match value {
+            CliImportStrategy::Merge => ImportStrategy::Merge,
+            CliImportStrategy::Replace => ImportStrategy::Replace,
+            CliImportStrategy::Skip => ImportStrategy::Skip,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -42,6 +66,85 @@ enum ConfigAction {
     Path,
     /// Print current persisted application settings as JSON
     Show,
+    /// Export configuration to a .flip bundle (or sanitized plaintext JSON)
+    Export {
+        /// Output file path (e.g. flip-backup.flip)
+        #[arg(short = 'o', long = "output")]
+        output: PathBuf,
+        /// Export sanitized plaintext JSON instead of a .flip zip bundle (strips all secrets)
+        #[arg(long)]
+        plaintext: bool,
+        /// Include encrypted secrets (passwords, embedded keys, passphrases, named secrets) in secrets.enc
+        #[arg(long)]
+        with_secrets: bool,
+        /// Include command history (secret-filtered)
+        #[arg(long)]
+        include_history: bool,
+        /// Include session recordings (encrypted logs require a passphrase)
+        #[arg(long)]
+        include_logs: bool,
+        /// Read export passphrase from stdin (first line)
+        #[arg(long)]
+        passphrase_stdin: bool,
+        /// Read export passphrase from the named environment variable (default fallback: FLIP_EXPORT_PASSPHRASE)
+        #[arg(long)]
+        passphrase_env: Option<String>,
+        /// Skip interactive confirmation prompt when exporting secrets
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Import configuration from a .flip bundle (supports --dry-run preview and conflict strategies)
+    Import {
+        /// Path to the .flip bundle file
+        file: PathBuf,
+        /// Preview changes and ID remappings without modifying the database
+        #[arg(long)]
+        dry_run: bool,
+        /// Conflict resolution strategy (default: merge)
+        #[arg(long, value_enum, default_value_t = CliImportStrategy::Merge)]
+        strategy: CliImportStrategy,
+        /// Read bundle passphrase from stdin (first line)
+        #[arg(long)]
+        passphrase_stdin: bool,
+        /// Read bundle passphrase from the named environment variable (default fallback: FLIP_EXPORT_PASSPHRASE)
+        #[arg(long)]
+        passphrase_env: Option<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate integrity, format version, checksums, and optional HMAC/encryption of a .flip bundle
+    Validate {
+        /// Path to the .flip bundle file
+        file: PathBuf,
+        /// Read bundle passphrase from stdin (first line)
+        #[arg(long)]
+        passphrase_stdin: bool,
+        /// Read bundle passphrase from the named environment variable (default fallback: FLIP_EXPORT_PASSPHRASE)
+        #[arg(long)]
+        passphrase_env: Option<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export sanitized hosts list as JSON or CSV
+    ExportHosts {
+        /// Output file path
+        #[arg(short = 'o', long = "output")]
+        output: PathBuf,
+        /// Output format: json or csv
+        #[arg(long, default_value = "json")]
+        format: String,
+    },
+    /// Export all themes (or custom themes) as JSON
+    ExportThemes {
+        /// Output file path
+        #[arg(short = 'o', long = "output")]
+        output: PathBuf,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -69,7 +172,7 @@ struct DoctorReport {
     ok: bool,
 }
 
-/// Early single-binary CLI dispatch (§6.10): MUST be called at the very top of `main()`
+/// Early single-binary CLI dispatch (§6.10/§7.8): MUST be called at the very top of `main()`
 /// BEFORE Tauri/AppKit initializes so CLI calls exit in milliseconds with zero Dock flash.
 pub fn try_dispatch_early() -> CliOutcome {
     try_dispatch_early_from(std::env::args_os())
@@ -125,6 +228,99 @@ pub fn default_keychain_backend() -> Arc<dyn KeychainBackend> {
     }
 }
 
+fn open_cli_store(paths: &FlipPaths) -> Result<Store, String> {
+    let store = Store::open(paths, default_keychain_backend()).map_err(|e| e.to_string())?;
+    if !store.vault_status().unlocked
+        && let Ok(vp) = std::env::var("FLIP_VAULT_PASSPHRASE")
+        && !vp.is_empty()
+    {
+        let _ = store.unlock_or_init_passphrase(&vp);
+    }
+    Ok(store)
+}
+
+#[cfg(unix)]
+fn prompt_tty_passphrase(prompt: &str) -> io::Result<Zeroizing<String>> {
+    use std::os::unix::io::AsRawFd;
+    let stdin = io::stdin();
+    let fd = stdin.as_raw_fd();
+    let mut orig: libc::termios = unsafe { std::mem::zeroed() };
+    let has_term = unsafe { libc::tcgetattr(fd, &mut orig) } == 0;
+    if has_term {
+        let mut noecho = orig;
+        noecho.c_lflag &= !libc::ECHO;
+        unsafe {
+            libc::tcsetattr(fd, libc::TCSANOW, &noecho);
+        }
+    }
+    eprint!("{prompt}");
+    let _ = io::stderr().flush();
+    let mut line = String::new();
+    let res = stdin.lock().read_line(&mut line);
+    if has_term {
+        unsafe {
+            libc::tcsetattr(fd, libc::TCSANOW, &orig);
+        }
+        eprintln!();
+    }
+    res?;
+    Ok(Zeroizing::new(
+        line.trim_end_matches(['\r', '\n']).to_string(),
+    ))
+}
+
+#[cfg(not(unix))]
+fn prompt_tty_passphrase(prompt: &str) -> io::Result<Zeroizing<String>> {
+    eprint!("{prompt}");
+    let _ = io::stderr().flush();
+    let mut line = String::new();
+    io::stdin().lock().read_line(&mut line)?;
+    Ok(Zeroizing::new(
+        line.trim_end_matches(['\r', '\n']).to_string(),
+    ))
+}
+
+fn resolve_cli_passphrase(
+    passphrase_stdin: bool,
+    passphrase_env: Option<&str>,
+    prompt_if_tty: bool,
+    prompt_label: &str,
+) -> Result<Option<Zeroizing<String>>, String> {
+    if passphrase_stdin {
+        let mut line = String::new();
+        io::stdin()
+            .lock()
+            .read_line(&mut line)
+            .map_err(|e| format!("failed to read passphrase from stdin: {e}"))?;
+        let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
+        if trimmed.is_empty() {
+            return Err("empty passphrase read from stdin".into());
+        }
+        return Ok(Some(Zeroizing::new(trimmed)));
+    }
+    if let Some(var_name) = passphrase_env {
+        let val = std::env::var(var_name)
+            .map_err(|_| format!("environment variable '{var_name}' is not set"))?;
+        if val.is_empty() {
+            return Err(format!("environment variable '{var_name}' is empty"));
+        }
+        return Ok(Some(Zeroizing::new(val)));
+    }
+    if let Ok(val) = std::env::var("FLIP_EXPORT_PASSPHRASE")
+        && !val.is_empty()
+    {
+        return Ok(Some(Zeroizing::new(val)));
+    }
+    if prompt_if_tty && io::stdin().is_terminal() {
+        let pw = prompt_tty_passphrase(prompt_label)
+            .map_err(|e| format!("failed to read passphrase: {e}"))?;
+        if !pw.is_empty() {
+            return Ok(Some(pw));
+        }
+    }
+    Ok(None)
+}
+
 fn file_mode_octal(path: &std::path::Path) -> Option<String> {
     #[cfg(unix)]
     {
@@ -159,8 +355,7 @@ fn run_doctor(as_json: bool) -> i32 {
         Err(crate::error::FlipError::LockConflict(_))
     );
 
-    let kc = default_keychain_backend();
-    let store = match Store::open(&paths, kc) {
+    let store = match open_cli_store(&paths) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("flip doctor failed to open store: {e}");
@@ -230,8 +425,15 @@ fn run_doctor(as_json: bool) -> i32 {
         if let Some(ref w) = report.vault.warning {
             println!("  warning    : {w}");
         }
-        println!("  shell      : {} (available: {})", report.default_shell, report.available_shells.join(", "));
-        println!("  status     : {}", if report.ok { "OK" } else { "CHECK_FAILED" });
+        println!(
+            "  shell      : {} (available: {})",
+            report.default_shell,
+            report.available_shells.join(", ")
+        );
+        println!(
+            "  status     : {}",
+            if report.ok { "OK" } else { "CHECK_FAILED" }
+        );
     }
 
     if report.ok { 0 } else { 1 }
@@ -254,7 +456,7 @@ fn run_config(action: ConfigAction) -> i32 {
             0
         }
         ConfigAction::Show => {
-            let store = match Store::open(&paths, default_keychain_backend()) {
+            let store = match open_cli_store(&paths) {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("flip config error: {e}");
@@ -272,6 +474,319 @@ fn run_config(action: ConfigAction) -> i32 {
                 Err(e) => {
                     eprintln!("flip config error: {e}");
                     return 1;
+                }
+            }
+        }
+        ConfigAction::Export {
+            output,
+            plaintext,
+            with_secrets,
+            include_history,
+            include_logs,
+            passphrase_stdin,
+            passphrase_env,
+            yes,
+            json,
+        } => {
+            let store = match open_cli_store(&paths) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("flip config export error: {e}");
+                    return 1;
+                }
+            };
+            let opts = ExportOptions {
+                with_secrets,
+                include_history,
+                include_logs,
+                plaintext_json: plaintext,
+            };
+            let summary = match preview_export_summary(&store, &paths.data_dir, &opts) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("flip config export error: {e}");
+                    return 1;
+                }
+            };
+
+            let needs_pass = with_secrets || (include_logs && summary.encrypted_session_logs > 0);
+            if with_secrets && !yes && io::stdin().is_terminal() && !passphrase_stdin {
+                eprintln!(
+                    "Sensitive items to encrypt ({} total): {} identity passwords, {} proxy passwords, {} embedded keys, {} key passphrases, {} named secrets, {} encrypted log keys.",
+                    summary.total_sensitive_items,
+                    summary.identity_passwords,
+                    summary.proxy_passwords,
+                    summary.embedded_private_keys,
+                    summary.key_passphrases,
+                    summary.named_secrets,
+                    summary.encrypted_session_logs
+                );
+                eprint!("Proceed with encrypted export? [y/N]: ");
+                let _ = io::stderr().flush();
+                let mut answer = String::new();
+                if io::stdin().lock().read_line(&mut answer).is_err()
+                    || !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+                {
+                    eprintln!("Export cancelled.");
+                    return 1;
+                }
+            }
+
+            let passphrase = match resolve_cli_passphrase(
+                passphrase_stdin,
+                passphrase_env.as_deref(),
+                needs_pass && !plaintext,
+                "Export passphrase (min 6 chars): ",
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("flip config export error: {e}");
+                    return 1;
+                }
+            };
+
+            match export_bundle(
+                &store,
+                &paths.data_dir,
+                &output,
+                &opts,
+                passphrase.as_deref().map(String::as_str),
+            ) {
+                Ok(res) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".into())
+                        );
+                    } else {
+                        println!(
+                            "Exported {} ({} bytes, format={}, encrypted={}, hmac={})",
+                            res.output_path,
+                            res.bytes_written,
+                            res.format,
+                            res.encrypted,
+                            res.authenticated
+                        );
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("flip config export failed: {e}");
+                    1
+                }
+            }
+        }
+        ConfigAction::Import {
+            file,
+            dry_run,
+            strategy,
+            passphrase_stdin,
+            passphrase_env,
+            json,
+        } => {
+            let store = match open_cli_store(&paths) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("flip config import error: {e}");
+                    return 1;
+                }
+            };
+            let passphrase = match resolve_cli_passphrase(
+                passphrase_stdin,
+                passphrase_env.as_deref(),
+                false,
+                "Bundle passphrase: ",
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("flip config import error: {e}");
+                    return 1;
+                }
+            };
+            let strat: ImportStrategy = strategy.into();
+
+            if dry_run {
+                match preview_import_bundle(
+                    &store,
+                    &file,
+                    strat,
+                    passphrase.as_deref().map(String::as_str),
+                ) {
+                    Ok(preview) => {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&preview)
+                                    .unwrap_or_else(|_| "{}".into())
+                            );
+                        } else {
+                            println!(
+                                "Dry-run preview ({:?}, formatVersion={}, authenticated={}): +{} add, ~{} update, !{} conflict, ={} skip, -{} delete ({} ID mappings)",
+                                preview.strategy,
+                                preview.format_version,
+                                preview.authenticated,
+                                preview.totals.added,
+                                preview.totals.updated,
+                                preview.totals.conflicts,
+                                preview.totals.skipped,
+                                preview.totals.deleted,
+                                preview.id_mappings_count
+                            );
+                            for w in &preview.warnings {
+                                eprintln!("  warning: {w}");
+                            }
+                            for w in &preview.file_ref_missing_warnings {
+                                eprintln!("  missing file_ref: {w}");
+                            }
+                        }
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("flip config import preview failed: {e}");
+                        1
+                    }
+                }
+            } else {
+                // Acquire data-dir advisory lock before mutating SQLite/files (§7.9)
+                let _lock = match AdvisoryLock::try_acquire(&paths.lock_path) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        eprintln!(
+                            "flip config import blocked (close running flip instance first): {e}"
+                        );
+                        return 1;
+                    }
+                };
+                match import_bundle(
+                    &store,
+                    &paths.data_dir,
+                    &file,
+                    strat,
+                    passphrase.as_deref().map(String::as_str),
+                ) {
+                    Ok(res) => {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".into())
+                            );
+                        } else {
+                            let t = &res.preview.totals;
+                            println!(
+                                "Imported {} ({:?}, authenticated={}): +{} added, ~{} updated, !{} conflicts kept local, ={} skipped, -{} deleted",
+                                file.display(),
+                                res.preview.strategy,
+                                res.preview.authenticated,
+                                t.added,
+                                t.updated,
+                                t.conflicts,
+                                t.skipped,
+                                t.deleted
+                            );
+                            for w in &res.preview.file_ref_missing_warnings {
+                                eprintln!("  missing file_ref: {w}");
+                            }
+                        }
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("flip config import failed: {e}");
+                        1
+                    }
+                }
+            }
+        }
+        ConfigAction::Validate {
+            file,
+            passphrase_stdin,
+            passphrase_env,
+            json,
+        } => {
+            let passphrase = match resolve_cli_passphrase(
+                passphrase_stdin,
+                passphrase_env.as_deref(),
+                false,
+                "Bundle passphrase: ",
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("flip config validate error: {e}");
+                    return 1;
+                }
+            };
+            match validate_bundle(&file, passphrase.as_deref().map(String::as_str)) {
+                Ok(rep) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&rep).unwrap_or_else(|_| "{}".into())
+                        );
+                    } else {
+                        println!(
+                            "VALID bundle {} (formatVersion={}, app={}, files={}, encrypted={}, hmac={})",
+                            file.display(),
+                            rep.format_version,
+                            rep.app_version,
+                            rep.file_count,
+                            rep.encrypted,
+                            rep.authenticated
+                        );
+                        for w in &rep.warnings {
+                            eprintln!("  warning: {w}");
+                        }
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("INVALID bundle {}: {e}", file.display());
+                    1
+                }
+            }
+        }
+        ConfigAction::ExportHosts { output, format } => {
+            let store = match open_cli_store(&paths) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("flip config export-hosts error: {e}");
+                    return 1;
+                }
+            };
+            match export_hosts_list(&store, &output, &format) {
+                Ok(n) => {
+                    println!("Exported hosts ({format}) to {} ({n} bytes)", output.display());
+                    0
+                }
+                Err(e) => {
+                    eprintln!("flip config export-hosts failed: {e}");
+                    1
+                }
+            }
+        }
+        ConfigAction::ExportThemes { output } => {
+            let store = match open_cli_store(&paths) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("flip config export-themes error: {e}");
+                    return 1;
+                }
+            };
+            match store.list_themes() {
+                Ok(themes) => {
+                    let bytes = serde_json::to_vec_pretty(&themes).unwrap_or_default();
+                    match write_atomic_0600(&output, &bytes) {
+                        Ok(n) => {
+                            println!("Exported {} themes to {} ({n} bytes)", themes.len(), output.display());
+                            0
+                        }
+                        Err(e) => {
+                            eprintln!("flip config export-themes failed: {e}");
+                            1
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("flip config export-themes error: {e}");
+                    1
                 }
             }
         }
@@ -295,6 +810,10 @@ mod tests {
         );
         assert_eq!(
             try_dispatch_early_from(["flip", "--help"]),
+            CliOutcome::Exit(0)
+        );
+        assert_eq!(
+            try_dispatch_early_from(["flip", "config", "--help"]),
             CliOutcome::Exit(0)
         );
         assert_eq!(

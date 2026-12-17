@@ -709,7 +709,7 @@ pub fn get_session_log(store: &Store, log_id: &str) -> FlipResult<SessionLogReco
         .ok_or_else(|| FlipError::NotFound(format!("session log not found: {log_id}")))
 }
 
-fn load_session_key(store: &Store, log_id: &str) -> FlipResult<Zeroizing<[u8; 32]>> {
+pub fn load_session_key(store: &Store, log_id: &str) -> FlipResult<Zeroizing<[u8; 32]>> {
     let dek = store.require_dek()?;
     let key_enc: Vec<u8> = {
         let conn = store.conn_lock();

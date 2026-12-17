@@ -1,6 +1,7 @@
 import React from 'react';
 import type { NavSection, VaultStatus } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import type { SettingsTab } from './SettingsModal';
 
 interface SidebarProps {
   collapsed: boolean;
@@ -10,7 +11,7 @@ interface SidebarProps {
   t: (key: I18nKey) => string;
   onSelectSection: (section: NavSection) => void;
   onNewLocalTerminal: () => void;
-  onOpenSettings: (tab?: 'terminal' | 'ssh' | 'sftp' | 'logs' | 'appearance' | 'security') => void;
+  onOpenSettings: (tab?: SettingsTab) => void;
 }
 
 const NAV_ITEMS: Array<{ id: NavSection; icon: string; labelKey: I18nKey; badge?: string }> = [

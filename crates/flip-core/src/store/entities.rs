@@ -269,6 +269,18 @@ pub struct SshCertificateRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct HardwareKeyRecord {
+    pub id: String,
+    pub label: String,
+    pub public_key: String,
+    pub storage: String,
+    pub credential_id: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct KnownHostRecord {
     pub id: String,
     pub hostnames: String,
@@ -1422,6 +1434,106 @@ impl Store {
             created_at: now.clone(),
             updated_at: now,
         })
+    }
+
+    pub fn list_all_ssh_certificates(&self) -> FlipResult<Vec<SshCertificateRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, ssh_key_id, certificate, label, created_at, updated_at
+                 FROM ssh_certificates ORDER BY created_at DESC",
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(SshCertificateRecord {
+                    id: r.get(0)?,
+                    ssh_key_id: r.get(1)?,
+                    certificate: r.get(2)?,
+                    label: r.get(3)?,
+                    created_at: r.get(4)?,
+                    updated_at: r.get(5)?,
+                })
+            })
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| FlipError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_ssh_certificate(&self, id: &str) -> FlipResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM ssh_certificates WHERE id = ?1", params![id])
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn list_hardware_keys(&self) -> FlipResult<Vec<HardwareKeyRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, label, public_key, storage, credential_id, created_at, updated_at
+                 FROM hardware_keys ORDER BY label ASC",
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(HardwareKeyRecord {
+                    id: r.get(0)?,
+                    label: r.get(1)?,
+                    public_key: r.get(2)?,
+                    storage: r.get(3)?,
+                    credential_id: r.get(4)?,
+                    created_at: r.get(5)?,
+                    updated_at: r.get(6)?,
+                })
+            })
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| FlipError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    /// Decrypt ONLY DB-stored key secrets (`private_key_enc` for `embedded` keys and `passphrase_enc`).
+    /// Never reads external `file_ref` paths on disk (§6.17 bundle export).
+    pub fn decrypt_ssh_key_db_secrets(
+        &self,
+        key_id: &str,
+    ) -> FlipResult<(Option<Zeroizing<String>>, Option<Zeroizing<String>>)> {
+        let (storage_mode, priv_blob, pass_blob): (String, Option<Vec<u8>>, Option<Vec<u8>>) = {
+            let conn = self.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT storage_mode, private_key_enc, passphrase_enc FROM ssh_keys WHERE id = ?1",
+                params![key_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?
+        };
+        let priv_pem = if storage_mode == "embedded"
+            && let Some(ct) = priv_blob
+        {
+            let dek = self.require_dek()?;
+            let pt = decrypt_db_field(&dek, "ssh_keys", key_id, "private_key_enc", &ct)?;
+            let s = String::from_utf8(pt.to_vec())
+                .map_err(|_| FlipError::Crypto("invalid UTF-8 embedded private key".into()))?;
+            Some(Zeroizing::new(s))
+        } else {
+            None
+        };
+        let passphrase = if let Some(ct) = pass_blob {
+            let dek = self.require_dek()?;
+            let pt = decrypt_db_field(&dek, "ssh_keys", key_id, "passphrase_enc", &ct)?;
+            let s = String::from_utf8(pt.to_vec())
+                .map_err(|_| FlipError::Crypto("invalid UTF-8 key passphrase".into()))?;
+            Some(Zeroizing::new(s))
+        } else {
+            None
+        };
+        Ok((priv_pem, passphrase))
     }
 
     // =========================================================================
