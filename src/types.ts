@@ -16,6 +16,9 @@ export interface TerminalSettings {
   skipRuntimeShells: boolean;
   paddingPx?: number;
   autocompleteEnabled?: boolean;
+  copyOnSelect?: boolean;
+  confirmOnClose?: boolean;
+  notifyBackgroundCommand?: boolean;
 }
 
 export type UiStyle = 'obsidian' | 'quartz' | 'braun' | 'zen';
@@ -865,6 +868,9 @@ export interface SessionLogRecord {
   status: string;
   startedAt: string;
   endedAt: string | null;
+  sessionKind?: 'local' | 'ssh' | 'mosh' | 'container' | 'serial' | string;
+  lastCwd?: string | null;
+  commandPreview?: string | null;
 }
 
 export interface AsciicastTerm {
@@ -954,6 +960,15 @@ export interface TabState {
   activePaneId: string;
   mcpClientName?: string | null;
   envTag?: EnvTag | null;
+  pinned?: boolean;
+  unreadActivity?: boolean;
+  bgAlert?: 'ok' | 'err' | 'bell' | null;
+}
+
+export interface ConfirmCloseRequest {
+  activeSshCount: number;
+  activeTunnelCount: number;
+  isQuit: boolean;
 }
 
 export type NavSection =

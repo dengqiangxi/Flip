@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -35,8 +36,9 @@ use flip_core::pf::{PortForwardManager, PortForwardState};
 use flip_core::pty::buffer::AttachSnapshotMeta;
 use flip_core::pty::{LocalPtyOptions, detect_default_shell, list_available_shells};
 use flip_core::recording::{
-    RecordingIndexResult, RecordingPlaybackSlice, SessionLogRecord, delete_session_log,
-    export_asciicast_v3, list_session_logs, read_session_log_events, read_session_log_index,
+    RecordingIndexResult, RecordingPlaybackSlice, SessionLogRecord, delete_empty_session_logs,
+    delete_session_log, export_asciicast_v3, list_session_logs, read_session_log_events,
+    read_session_log_index, rename_session_log,
 };
 use flip_core::serial::{SerialConnectRequest, SerialPortInfo, list_serial_ports};
 use flip_core::session::{MAX_FRAME_BYTES, SessionInfo, SessionManager};
@@ -92,6 +94,34 @@ pub struct AppState {
     pub sftp: Arc<SftpManager>,
     pub pf: Arc<PortForwardManager>,
     pub mcp: Arc<McpRuntime>,
+    pub allow_exit: Arc<AtomicBool>,
+}
+
+pub fn count_active_protected_work(state: &AppState) -> (usize, usize) {
+    let active_remote = state
+        .sessions
+        .list_sessions()
+        .into_iter()
+        .filter(|s| {
+            matches!(
+                s.kind,
+                flip_core::session::SessionKind::Ssh
+                    | flip_core::session::SessionKind::Mosh
+                    | flip_core::session::SessionKind::Serial
+            ) && matches!(
+                s.state,
+                flip_core::session::SessionState::Running
+                    | flip_core::session::SessionState::Starting
+            )
+        })
+        .count();
+    let active_tunnels = state
+        .pf
+        .list_states()
+        .into_iter()
+        .filter(|st| matches!(st.status, flip_core::pf::PfRuntimeStatus::Running))
+        .count();
+    (active_remote, active_tunnels)
 }
 
 #[derive(Debug, Serialize)]
@@ -1192,6 +1222,22 @@ pub fn delete_session_log_cmd(
     state: State<'_, AppState>,
 ) -> Result<(), FlipErrorPayload> {
     delete_session_log(&state.store, &state.paths.data_dir, &log_id).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn rename_session_log_cmd(
+    log_id: String,
+    host_label: String,
+    state: State<'_, AppState>,
+) -> Result<SessionLogRecord, FlipErrorPayload> {
+    rename_session_log(&state.store, &log_id, &host_label).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn delete_empty_session_logs_cmd(
+    state: State<'_, AppState>,
+) -> Result<usize, FlipErrorPayload> {
+    delete_empty_session_logs(&state.store, &state.paths.data_dir).map_err(map_err)
 }
 
 // =========================================================================
@@ -2339,6 +2385,35 @@ pub async fn download_verified_update_cmd(
     .await
     .map_err(|e| FlipError::Storage(format!("task join error: {e}")).to_payload())?
     .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn confirm_app_exit(
+    quit: bool,
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) {
+    if let Ok(size) = window.inner_size()
+        && let Ok(pos) = window.outer_position()
+        && size.width >= 760
+        && size.height >= 480
+    {
+        let geo = flip_core::store::settings::WindowGeometry {
+            x: pos.x,
+            y: pos.y,
+            width: size.width,
+            height: size.height,
+            maximized: window.is_maximized().unwrap_or(false),
+        };
+        let _ = state.store.save_window_geometry(&geo);
+    }
+    state.allow_exit.store(true, Ordering::SeqCst);
+    if quit {
+        app.exit(0);
+    } else {
+        let _ = window.close();
+    }
 }
 
 #[tauri::command]

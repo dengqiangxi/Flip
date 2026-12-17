@@ -11,6 +11,7 @@ import type {
   CliInstallStatus,
   CommandBlock,
   CommandHistoryRecord,
+  ConfirmCloseRequest,
   ConnectionLogEntry,
   ContainerDiscoveryResult,
   ContainerExecRequest,
@@ -626,6 +627,14 @@ export function deleteSessionLog(logId: string): Promise<void> {
   return invoke<void>('delete_session_log_cmd', { logId });
 }
 
+export function renameSessionLog(logId: string, hostLabel: string): Promise<SessionLogRecord> {
+  return invoke<SessionLogRecord>('rename_session_log_cmd', { logId, hostLabel });
+}
+
+export function deleteEmptySessionLogs(): Promise<number> {
+  return invoke<number>('delete_empty_session_logs_cmd');
+}
+
 // ---- M5 Encrypted Config Bundle (.flip), PuTTY/KnownHosts Import, Themes, Certs, Snippets ----
 
 export function previewExportBundle(options: ExportOptions): Promise<ExportSensitiveSummary> {
@@ -1052,4 +1061,18 @@ export function downloadVerifiedUpdate(opts?: {
 
 export function revealInFinder(path: string): Promise<void> {
   return invoke<void>('reveal_in_finder_cmd', { path });
+}
+
+export function confirmAppExit(quit: boolean): Promise<void> {
+  return invoke<void>('confirm_app_exit', { quit });
+}
+
+export function onMenuAction(handler: (actionId: string) => void): Promise<UnlistenFn> {
+  return listen<string>('menu_action', (ev) => handler(ev.payload));
+}
+
+export function onConfirmCloseRequested(
+  handler: (req: ConfirmCloseRequest) => void,
+): Promise<UnlistenFn> {
+  return listen<ConfirmCloseRequest>('confirm_close_requested', (ev) => handler(ev.payload));
 }

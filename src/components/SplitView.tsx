@@ -1,4 +1,4 @@
-import React, { useRef } from 'react';
+import React, { useRef, useState } from 'react';
 import type {
   AppSettings,
   BroadcastTabState,
@@ -43,6 +43,11 @@ interface SplitViewProps {
   onClosePane: (paneId: string) => void;
   onOpenSftp?: (hostId: string, sessionId: string, cwd?: string | null) => void;
   onToggleRecording?: (sessionId: string) => void;
+  onSplitRight?: () => void;
+  onSplitDown?: () => void;
+  onOpenSearch?: () => void;
+  onBell?: (sessionId: string) => void;
+  onBackgroundOutput?: (sessionId: string) => void;
   onNotify?: (text: string, tone?: 'ok' | 'info' | 'warn' | 'danger') => void;
   onRegisterHandle?: (sessionId: string, handle: TerminalPaneHandle | null) => void;
   onFirstOutput?: (sessionId: string) => void;
@@ -82,11 +87,17 @@ export const SplitView: React.FC<SplitViewProps> = ({
   onClosePane,
   onOpenSftp,
   onToggleRecording,
+  onSplitRight,
+  onSplitDown,
+  onOpenSearch,
+  onBell,
+  onBackgroundOutput,
   onNotify,
   onRegisterHandle,
   onFirstOutput,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const [draggingRatio, setDraggingRatio] = useState<number | null>(null);
   const splitActive = isSplitRoot ?? collectPanes(node).length > 1;
 
   if (node.kind === 'pane') {
@@ -129,6 +140,11 @@ export const SplitView: React.FC<SplitViewProps> = ({
         onClosePane={onClosePane}
         onOpenSftp={onOpenSftp}
         onToggleRecording={onToggleRecording}
+        onSplitRight={onSplitRight}
+        onSplitDown={onSplitDown}
+        onOpenSearch={onOpenSearch}
+        onBell={onBell}
+        onBackgroundOutput={onBackgroundOutput}
         onNotify={onNotify}
         onRegisterHandle={onRegisterHandle}
         onFirstOutput={onFirstOutput}
@@ -154,9 +170,12 @@ export const SplitView: React.FC<SplitViewProps> = ({
       const ratio = isHorizontal
         ? (ev.clientX - rect.left) / rect.width
         : (ev.clientY - rect.top) / rect.height;
-      onResizeSplit(node.id, ratio);
+      const clamped = Math.min(0.85, Math.max(0.15, ratio));
+      setDraggingRatio(clamped);
+      onResizeSplit(node.id, clamped);
     };
     const onUp = () => {
+      setDraggingRatio(null);
       target.removeEventListener('pointermove', onMove);
       target.removeEventListener('pointerup', onUp);
       target.removeEventListener('pointercancel', onUp);
@@ -207,6 +226,11 @@ export const SplitView: React.FC<SplitViewProps> = ({
           onClosePane={onClosePane}
           onOpenSftp={onOpenSftp}
           onToggleRecording={onToggleRecording}
+          onSplitRight={onSplitRight}
+          onSplitDown={onSplitDown}
+          onOpenSearch={onOpenSearch}
+          onBell={onBell}
+          onBackgroundOutput={onBackgroundOutput}
           onNotify={onNotify}
           onRegisterHandle={onRegisterHandle}
           onFirstOutput={onFirstOutput}
@@ -214,10 +238,16 @@ export const SplitView: React.FC<SplitViewProps> = ({
       </div>
       {!hideFirst && !hideSecond && (
         <div
-          className={`split-divider ${isHorizontal ? 'divider-horizontal' : 'divider-vertical'}`}
+          className={`split-divider ${isHorizontal ? 'divider-horizontal' : 'divider-vertical'} ${draggingRatio !== null ? 'is-dragging' : ''}`}
           onPointerDown={handlePointerDown}
           onDoubleClick={() => onResizeSplit(node.id, 0.5)}
-        />
+        >
+          {draggingRatio !== null && (
+            <span className="split-ratio-hud tabular-nums">
+              {Math.round(draggingRatio * 100)}% · {Math.round((1 - draggingRatio) * 100)}%
+            </span>
+          )}
+        </div>
       )}
       <div
         className="split-child"
@@ -255,6 +285,11 @@ export const SplitView: React.FC<SplitViewProps> = ({
           onClosePane={onClosePane}
           onOpenSftp={onOpenSftp}
           onToggleRecording={onToggleRecording}
+          onSplitRight={onSplitRight}
+          onSplitDown={onSplitDown}
+          onOpenSearch={onOpenSearch}
+          onBell={onBell}
+          onBackgroundOutput={onBackgroundOutput}
           onNotify={onNotify}
           onRegisterHandle={onRegisterHandle}
           onFirstOutput={onFirstOutput}

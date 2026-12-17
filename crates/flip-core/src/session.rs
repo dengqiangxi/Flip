@@ -250,15 +250,32 @@ impl SessionManager {
         let rec_settings = store.get_settings().map(|s| s.recording).unwrap_or_default();
         let encrypted = encrypted_override.unwrap_or(rec_settings.encrypt);
         let record_input = record_input_override.unwrap_or(rec_settings.record_input);
-        let (title, cols, rows) = {
+        let (label, kind_str, initial_cwd, cols, rows) = {
             let info = rt.info.lock().unwrap();
-            (info.title.clone(), info.cols, info.rows)
+            let k = match info.kind {
+                SessionKind::Local => "local",
+                SessionKind::Ssh => "ssh",
+                SessionKind::Mosh => "mosh",
+                SessionKind::Container => "container",
+                SessionKind::Serial => "serial",
+            };
+            let lbl = if matches!(info.kind, SessionKind::Ssh | SessionKind::Mosh)
+                && !info.shell.is_empty()
+                && info.shell != info.title
+            {
+                format!("{} ({})", info.title, info.shell)
+            } else {
+                info.title.clone()
+            };
+            (lbl, k, info.cwd.clone(), info.cols, info.rows)
         };
-        let recorder = SessionRecorder::start(
+        let recorder = SessionRecorder::start_with_meta(
             store,
             &data_dir,
             session_id,
-            &title,
+            &label,
+            kind_str,
+            initial_cwd.as_deref(),
             cols,
             rows,
             encrypted,
@@ -2236,6 +2253,9 @@ fn push_batched_output(
             match &ev {
                 ShellEvent::CwdChanged { cwd } => {
                     rt.info.lock().unwrap().cwd = Some(cwd.clone());
+                    if let Some(ref mut rec) = *rt.recorder.lock().unwrap() {
+                        rec.update_cwd(cwd);
+                    }
                 }
                 ShellEvent::IntegrationStatus { status, .. } => {
                     rt.info.lock().unwrap().shell_integration_status = *status;

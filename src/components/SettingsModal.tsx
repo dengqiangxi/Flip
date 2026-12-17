@@ -783,6 +783,36 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   />
                 </div>
                 <div className="info-kv">
+                  <span>{t('settings.copyOnSelect')}</span>
+                  <Switch
+                    checked={Boolean(draft.terminal.copyOnSelect)}
+                    onChange={(copyOnSelect) =>
+                      void commit({ ...draft, terminal: { ...draft.terminal, copyOnSelect } })
+                    }
+                  />
+                </div>
+                <div className="info-kv">
+                  <span>{t('settings.confirmOnClose')}</span>
+                  <Switch
+                    checked={draft.terminal.confirmOnClose !== false}
+                    onChange={(confirmOnClose) =>
+                      void commit({ ...draft, terminal: { ...draft.terminal, confirmOnClose } })
+                    }
+                  />
+                </div>
+                <div className="info-kv">
+                  <span>{t('settings.notifyBgCmd')}</span>
+                  <Switch
+                    checked={draft.terminal.notifyBackgroundCommand !== false}
+                    onChange={(notifyBackgroundCommand) =>
+                      void commit({
+                        ...draft,
+                        terminal: { ...draft.terminal, notifyBackgroundCommand },
+                      })
+                    }
+                  />
+                </div>
+                <div className="info-kv">
                   <span>{t('settings.shellIntegration')}</span>
                   <Switch
                     checked={draft.terminal.shellIntegrationEnabled}

@@ -4,6 +4,7 @@ mod commands;
 
 use std::collections::HashSet;
 use std::fs::OpenOptions;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -14,11 +15,173 @@ use flip_core::pf::PortForwardManager;
 use flip_core::recording::{enforce_recording_retention, recover_orphaned_recordings};
 use flip_core::session::{SessionManager, SessionState};
 use flip_core::sftp::SftpManager;
+use flip_core::store::settings::WindowGeometry;
 use flip_core::store::Store;
-use tauri::{Emitter, Manager, RunEvent};
+use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
+use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize, RunEvent, WindowEvent};
 use tracing_subscriber::EnvFilter;
 
-use crate::commands::{AppState, list_webkit_pids_and_rss};
+use crate::commands::{AppState, count_active_protected_work, list_webkit_pids_and_rss};
+
+fn restore_window_geometry(win: &tauri::WebviewWindow, store: &Store) {
+    let Ok(Some(geo)) = store.load_window_geometry() else {
+        return;
+    };
+    let width = geo.width.clamp(760, 7680);
+    let height = geo.height.clamp(480, 4320);
+
+    // Multi-monitor safety check: ensure the saved top-left / center falls inside a connected display
+    let valid_position = win
+        .available_monitors()
+        .ok()
+        .map(|monitors| {
+            if monitors.is_empty() {
+                return false;
+            }
+            let cx = geo.x.saturating_add((width / 2) as i32);
+            let cy = geo.y.saturating_add(60);
+            monitors.iter().any(|m| {
+                let mp = m.position();
+                let ms = m.size();
+                cx >= mp.x
+                    && cx <= mp.x.saturating_add(ms.width as i32)
+                    && cy >= mp.y
+                    && cy <= mp.y.saturating_add(ms.height as i32)
+            })
+        })
+        .unwrap_or(false);
+
+    if geo.maximized {
+        let _ = win.maximize();
+    } else {
+        let _ = win.set_size(PhysicalSize::new(width, height));
+        if valid_position {
+            let _ = win.set_position(PhysicalPosition::new(geo.x, geo.y));
+        }
+    }
+}
+
+fn capture_window_geometry(win: &tauri::WebviewWindow) -> Option<WindowGeometry> {
+    let maximized = win.is_maximized().unwrap_or(false);
+    let size = win.inner_size().ok()?;
+    let pos = win.outer_position().ok()?;
+    if size.width < 760 || size.height < 480 {
+        return None;
+    }
+    Some(WindowGeometry {
+        x: pos.x,
+        y: pos.y,
+        width: size.width,
+        height: size.height,
+        maximized,
+    })
+}
+
+fn build_native_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    let app_menu = SubmenuBuilder::new(app, "flip")
+        .item(&PredefinedMenuItem::about(app, Some("About flip"), None)?)
+        .separator()
+        .item(&MenuItemBuilder::with_id("open_settings", "Settings…").build(app)?)
+        .item(&MenuItemBuilder::with_id("check_updates", "Check for Updates…").build(app)?)
+        .separator()
+        .item(&PredefinedMenuItem::services(app, None)?)
+        .separator()
+        .item(&PredefinedMenuItem::hide(app, None)?)
+        .item(&PredefinedMenuItem::hide_others(app, None)?)
+        .item(&PredefinedMenuItem::show_all(app, None)?)
+        .separator()
+        .item(
+            &MenuItemBuilder::with_id("request_quit", "Quit flip")
+                .accelerator("CmdOrCtrl+Q")
+                .build(app)?,
+        )
+        .build()?;
+
+    let file_menu = SubmenuBuilder::new(app, "File")
+        .item(&MenuItemBuilder::with_id("new_tab", "New Tab").build(app)?)
+        .item(
+            &MenuItemBuilder::with_id("reopen_closed_tab", "Reopen Closed Tab")
+                .accelerator("CmdOrCtrl+Shift+T")
+                .build(app)?,
+        )
+        .separator()
+        .item(&MenuItemBuilder::with_id("split_right", "Split Right").build(app)?)
+        .item(&MenuItemBuilder::with_id("split_down", "Split Down").build(app)?)
+        .separator()
+        .item(&MenuItemBuilder::with_id("close_pane", "Close Pane / Tab").build(app)?)
+        .build()?;
+
+    let edit_menu = SubmenuBuilder::new(app, "Edit")
+        .item(&PredefinedMenuItem::undo(app, None)?)
+        .item(&PredefinedMenuItem::redo(app, None)?)
+        .separator()
+        .item(&PredefinedMenuItem::cut(app, None)?)
+        .item(&PredefinedMenuItem::copy(app, None)?)
+        .item(&PredefinedMenuItem::paste(app, None)?)
+        .item(&PredefinedMenuItem::select_all(app, None)?)
+        .separator()
+        .item(&MenuItemBuilder::with_id("find", "Find in Terminal…").build(app)?)
+        .item(
+            &MenuItemBuilder::with_id("clear_buffer", "Clear Terminal Buffer")
+                .accelerator("CmdOrCtrl+Shift+K")
+                .build(app)?,
+        )
+        .build()?;
+
+    let view_menu = SubmenuBuilder::new(app, "View")
+        .item(&MenuItemBuilder::with_id("command_palette", "Command Palette…").build(app)?)
+        .item(&MenuItemBuilder::with_id("toggle_sidebar", "Toggle Sidebar").build(app)?)
+        .separator()
+        .item(
+            &MenuItemBuilder::with_id("zoom_in", "Zoom In")
+                .accelerator("CmdOrCtrl+=")
+                .build(app)?,
+        )
+        .item(
+            &MenuItemBuilder::with_id("zoom_out", "Zoom Out")
+                .accelerator("CmdOrCtrl+-")
+                .build(app)?,
+        )
+        .item(
+            &MenuItemBuilder::with_id("zoom_reset", "Actual Size")
+                .accelerator("CmdOrCtrl+0")
+                .build(app)?,
+        )
+        .separator()
+        .item(&MenuItemBuilder::with_id("zoom_pane", "Zoom / Restore Pane").build(app)?)
+        .item(&PredefinedMenuItem::fullscreen(app, None)?)
+        .build()?;
+
+    let window_menu = SubmenuBuilder::new(app, "Window")
+        .item(&PredefinedMenuItem::minimize(app, None)?)
+        .item(&PredefinedMenuItem::maximize(app, None)?)
+        .separator()
+        .item(&MenuItemBuilder::with_id("prev_tab", "Previous Tab").build(app)?)
+        .item(&MenuItemBuilder::with_id("next_tab", "Next Tab").build(app)?)
+        .separator()
+        .item(
+            &MenuItemBuilder::with_id("close_window", "Close Window")
+                .accelerator("CmdOrCtrl+Shift+W")
+                .build(app)?,
+        )
+        .build()?;
+
+    let help_menu = SubmenuBuilder::new(app, "Help")
+        .item(&MenuItemBuilder::with_id("open_history", "Command History…").build(app)?)
+        .item(&MenuItemBuilder::with_id("open_app_updates", "App Signing & CLI Setup…").build(app)?)
+        .build()?;
+
+    MenuBuilder::new(app)
+        .items(&[
+            &app_menu,
+            &file_menu,
+            &edit_menu,
+            &view_menu,
+            &window_menu,
+            &help_menu,
+        ])
+        .build()
+}
 
 fn init_logging(paths: &FlipPaths) {
     let log_path = paths.logs_dir.join("flip.log");
@@ -103,6 +266,8 @@ fn main() {
     );
 
     let store_boot = Arc::clone(&store);
+    let allow_exit = Arc::new(AtomicBool::new(false));
+    let geo_save_seq = Arc::new(AtomicU64::new(0));
     let state = AppState {
         boot_time,
         baseline_webkit_pids,
@@ -113,14 +278,116 @@ fn main() {
         sftp: Arc::clone(&sftp),
         pf: Arc::clone(&pf),
         mcp: Arc::clone(&mcp),
+        allow_exit: Arc::clone(&allow_exit),
     };
 
     let app = tauri::Builder::default()
         .manage(state)
+        .menu(build_native_menu)
+        .on_menu_event(|app, event| {
+            let id = event.id().as_ref();
+            if id == "close_window" {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.close();
+                }
+                return;
+            }
+            if id == "request_quit" {
+                let state = app.state::<AppState>();
+                let confirm_enabled = state
+                    .store
+                    .get_settings()
+                    .map(|s| s.terminal.confirm_on_close)
+                    .unwrap_or(true);
+                let (active_ssh, active_tunnels) = count_active_protected_work(&state);
+                if confirm_enabled
+                    && !state.allow_exit.load(Ordering::SeqCst)
+                    && (active_ssh > 0 || active_tunnels > 0)
+                {
+                    if let Some(win) = app.get_webview_window("main") {
+                        let _ = win.show();
+                        let _ = win.set_focus();
+                    }
+                    let _ = app.emit(
+                        "confirm_close_requested",
+                        serde_json::json!({
+                            "activeSshCount": active_ssh,
+                            "activeTunnelCount": active_tunnels,
+                            "isQuit": true,
+                        }),
+                    );
+                } else {
+                    if let Some(win) = app.get_webview_window("main")
+                        && let Some(geo) = capture_window_geometry(&win)
+                    {
+                        let _ = state.store.save_window_geometry(&geo);
+                    }
+                    state.allow_exit.store(true, Ordering::SeqCst);
+                    app.exit(0);
+                }
+                return;
+            }
+            let _ = app.emit("menu_action", id);
+        })
+        .on_window_event(move |window, event| {
+            match event {
+                WindowEvent::Resized(_) | WindowEvent::Moved(_) => {
+                    if window.label() != "main" {
+                        return;
+                    }
+                    let seq = geo_save_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    let seq_ref = Arc::clone(&geo_save_seq);
+                    let app_handle = window.app_handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+                        if seq_ref.load(Ordering::SeqCst) != seq {
+                            return;
+                        }
+                        if let Some(win) = app_handle.get_webview_window("main")
+                            && let Some(geo) = capture_window_geometry(&win)
+                        {
+                            let state = app_handle.state::<AppState>();
+                            let _ = state.store.save_window_geometry(&geo);
+                        }
+                    });
+                }
+                WindowEvent::CloseRequested { api, .. } => {
+                    let app_handle = window.app_handle();
+                    let state = app_handle.state::<AppState>();
+                    if let Some(win) = app_handle.get_webview_window("main")
+                        && let Some(geo) = capture_window_geometry(&win)
+                    {
+                        let _ = state.store.save_window_geometry(&geo);
+                    }
+                    if state.allow_exit.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let confirm_enabled = state
+                        .store
+                        .get_settings()
+                        .map(|s| s.terminal.confirm_on_close)
+                        .unwrap_or(true);
+                    let (active_ssh, active_tunnels) = count_active_protected_work(&state);
+                    if confirm_enabled && (active_ssh > 0 || active_tunnels > 0) {
+                        api.prevent_close();
+                        let _ = app_handle.emit(
+                            "confirm_close_requested",
+                            serde_json::json!({
+                                "activeSshCount": active_ssh,
+                                "activeTunnelCount": active_tunnels,
+                                "isQuit": false,
+                            }),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        })
         .setup(move |app| {
-            // Pre-paint native NSWindow + WKWebView background to the user's saved theme BEFORE show()
-            // so cold start has zero white flash or dark/light flicker.
+            // Pre-paint native NSWindow + WKWebView background to the user's saved theme AND restore
+            // saved window geometry BEFORE show() so cold start has zero white flash and zero jump.
             if let Some(win) = app.get_webview_window("main") {
+                restore_window_geometry(&win, &store_boot);
                 let saved_bg = store_boot
                     .get_settings()
                     .ok()
@@ -353,6 +620,8 @@ fn main() {
             commands::read_session_log_events_cmd,
             commands::export_session_log_asciicast_cmd,
             commands::delete_session_log_cmd,
+            commands::rename_session_log_cmd,
+            commands::delete_empty_session_logs_cmd,
             commands::preview_export_bundle_cmd,
             commands::export_bundle_cmd,
             commands::export_hosts_list_cmd,
@@ -421,6 +690,7 @@ fn main() {
             commands::uninstall_cli_entry_cmd,
             commands::check_for_updates_cmd,
             commands::download_verified_update_cmd,
+            commands::confirm_app_exit,
             commands::reveal_in_finder_cmd,
             commands::open_external_url,
             commands::clipboard_read_text,
@@ -433,15 +703,30 @@ fn main() {
         .expect("failed to build flip Tauri application");
 
     app.run(|app_handle, event| {
-        if let RunEvent::Exit = event {
-            let state = app_handle.state::<AppState>();
-            state.mcp.stop_control_server();
-            state.sessions.close_all();
-            state.sftp.close_all();
-            let pf = Arc::clone(&state.pf);
-            tauri::async_runtime::block_on(async move {
-                pf.stop_all().await;
-            });
+        match event {
+            #[cfg(target_os = "macos")]
+            RunEvent::Reopen {
+                has_visible_windows,
+                ..
+            } => {
+                if !has_visible_windows
+                    && let Some(win) = app_handle.get_webview_window("main")
+                {
+                    let _ = win.show();
+                    let _ = win.set_focus();
+                }
+            }
+            RunEvent::Exit => {
+                let state = app_handle.state::<AppState>();
+                state.mcp.stop_control_server();
+                state.sessions.close_all();
+                state.sftp.close_all();
+                let pf = Arc::clone(&state.pf);
+                tauri::async_runtime::block_on(async move {
+                    pf.stop_all().await;
+                });
+            }
+            _ => {}
         }
     });
 }

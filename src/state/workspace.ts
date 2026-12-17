@@ -100,6 +100,96 @@ export function findSiblingPaneId(node: SplitNode, targetPaneId: string): string
   return panes[idx > 0 ? idx - 1 : 1].id;
 }
 
+export function cyclePaneId(node: SplitNode, targetPaneId: string, delta: 1 | -1): string | null {
+  const panes = collectPanes(node);
+  if (panes.length <= 1) return null;
+  const idx = panes.findIndex((p) => p.id === targetPaneId);
+  const base = idx < 0 ? 0 : idx;
+  return panes[(base + delta + panes.length) % panes.length].id;
+}
+
+interface PaneRect {
+  id: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+function layoutPaneRects(node: SplitNode, x: number, y: number, w: number, h: number, out: PaneRect[]): void {
+  if (node.kind === 'pane') {
+    out.push({ id: node.id, x, y, w, h });
+    return;
+  }
+  if (node.direction === 'horizontal') {
+    const w1 = w * node.ratio;
+    layoutPaneRects(node.first, x, y, w1, h, out);
+    layoutPaneRects(node.second, x + w1, y, w - w1, h, out);
+  } else {
+    const h1 = h * node.ratio;
+    layoutPaneRects(node.first, x, y, w, h1, out);
+    layoutPaneRects(node.second, x, y + h1, w, h - h1, out);
+  }
+}
+
+export function findAdjacentPaneId(
+  root: SplitNode,
+  activePaneId: string,
+  direction: 'left' | 'right' | 'up' | 'down',
+): string | null {
+  const rects: PaneRect[] = [];
+  layoutPaneRects(root, 0, 0, 1000, 1000, rects);
+  const cur = rects.find((r) => r.id === activePaneId);
+  if (!cur || rects.length <= 1) return null;
+
+  const curCx = cur.x + cur.w / 2;
+  const curCy = cur.y + cur.h / 2;
+  let bestId: string | null = null;
+  let bestScore = Number.POSITIVE_INFINITY;
+
+  for (const r of rects) {
+    if (r.id === cur.id) continue;
+    const cx = r.x + r.w / 2;
+    const cy = r.y + r.h / 2;
+    const dx = cx - curCx;
+    const dy = cy - curCy;
+
+    let primaryDist = 0;
+    let secondaryDist = 0;
+    let overlaps = false;
+
+    if (direction === 'left') {
+      if (r.x + r.w > cur.x + 1 && dx >= -1) continue;
+      if (dx >= 0) continue;
+      primaryDist = Math.abs(cur.x - (r.x + r.w));
+      secondaryDist = Math.abs(dy);
+      overlaps = Math.min(cur.y + cur.h, r.y + r.h) - Math.max(cur.y, r.y) > 2;
+    } else if (direction === 'right') {
+      if (dx <= 0) continue;
+      primaryDist = Math.abs(r.x - (cur.x + cur.w));
+      secondaryDist = Math.abs(dy);
+      overlaps = Math.min(cur.y + cur.h, r.y + r.h) - Math.max(cur.y, r.y) > 2;
+    } else if (direction === 'up') {
+      if (dy >= 0) continue;
+      primaryDist = Math.abs(cur.y - (r.y + r.h));
+      secondaryDist = Math.abs(dx);
+      overlaps = Math.min(cur.x + cur.w, r.x + r.w) - Math.max(cur.x, r.x) > 2;
+    } else {
+      if (dy <= 0) continue;
+      primaryDist = Math.abs(r.y - (cur.y + cur.h));
+      secondaryDist = Math.abs(dx);
+      overlaps = Math.min(cur.x + cur.w, r.x + r.w) - Math.max(cur.x, r.x) > 2;
+    }
+
+    const score = primaryDist * 4 + secondaryDist + (overlaps ? 0 : 1200);
+    if (score < bestScore) {
+      bestScore = score;
+      bestId = r.id;
+    }
+  }
+  return bestId;
+}
+
 export interface PersistedLayoutNode {
   kind: 'pane' | 'split';
   hostId?: string | null;

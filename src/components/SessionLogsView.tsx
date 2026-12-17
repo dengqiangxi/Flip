@@ -1,5 +1,18 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { X } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Clock,
+  Download,
+  FolderOpen,
+  Pencil,
+  Play,
+  Pause,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Terminal as TermIcon,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { Terminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import type {
@@ -12,12 +25,21 @@ import type {
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import {
+  deleteEmptySessionLogs,
   deleteSessionLog,
   exportSessionLogAsciicast,
   listSessionLogs,
   readSessionLogEvents,
   readSessionLogIndex,
+  renameSessionLog,
 } from '../lib/ipc';
+import {
+  formatBytes,
+  formatDateTime,
+  formatDurationBetween,
+  formatElapsedMs,
+  formatSmartDateTime,
+} from '../lib/format';
 import { buildXtermTheme } from '../lib/theme';
 
 interface SessionLogsViewProps {
@@ -26,10 +48,20 @@ interface SessionLogsViewProps {
   t: (key: I18nKey) => string;
 }
 
-function formatBytes(n: number): string {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
-  return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
+type LogsFilter = 'all' | 'nonEmpty' | 'ssh' | 'local' | 'recording';
+
+function kindLabel(kind: string | undefined, hostLabel: string, t: (k: I18nKey) => string): string {
+  const k = (kind || '').toLowerCase();
+  if (k === 'ssh' || hostLabel.includes('@')) return t('logs.kindSsh');
+  if (k === 'mosh') return 'Mosh';
+  if (k === 'container') return 'Container';
+  if (k === 'serial') return 'Serial';
+  return t('logs.kindLocal');
+}
+
+function isSshLog(log: SessionLogRecord): boolean {
+  const k = (log.sessionKind || '').toLowerCase();
+  return k === 'ssh' || k === 'mosh' || log.hostLabel.includes('@');
 }
 
 export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme, t }) => {
@@ -39,6 +71,9 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
   const [events, setEvents] = useState<RecordingEvent[]>([]);
   const [incomplete, setIncomplete] = useState(false);
 
+  const [searchQuery, setSearchQuery] = useState('');
+  const [filterMode, setFilterMode] = useState<LogsFilter>('all');
+
   const [playing, setPlaying] = useState(false);
   const [speed, setSpeed] = useState<number>(1);
   const [cursorIdx, setCursorIdx] = useState<number>(0);
@@ -47,7 +82,11 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
   const [exportModal, setExportModal] = useState<{ log: SessionLogRecord; destPath: string } | null>(
     null,
   );
+  const [renameModal, setRenameModal] = useState<{ log: SessionLogRecord; value: string } | null>(
+    null,
+  );
   const [deleteTarget, setDeleteTarget] = useState<SessionLogRecord | null>(null);
+  const [cleanEmptyOpen, setCleanEmptyOpen] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
 
@@ -70,7 +109,6 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
     void refresh();
   }, [refresh]);
 
-  // Mount dedicated read-only playback xterm ONCE (never reset playback on theme change!)
   useEffect(() => {
     const host = termHostRef.current;
     if (!host) return;
@@ -115,8 +153,6 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
     setCursorIdx(0);
     setHasMoreFrames(null);
     try {
-      // Load initial bounded chunk (up to 32 frames ~= 2 MiB) so large recordings open instantly;
-      // use index markers for O(1) random seek into later parts!
       const [idx, slice] = await Promise.all([
         readSessionLogIndex(log.id),
         readSessionLogEvents(log.id, null, null, 32),
@@ -150,7 +186,6 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
     }
   };
 
-  // Playback step loop
   useEffect(() => {
     stopPlaybackTimer();
     if (!playing || cursorIdx >= events.length) {
@@ -182,7 +217,6 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
     setCursorIdx(clamped);
   };
 
-  // O(1) random seek via encrypted/plaintext sidecar index offset!
   const handleSeekIndexEntry = async (entry: RecordingIndexEntry) => {
     if (!selectedId) return;
     const gen = ++loadGenRef.current;
@@ -206,14 +240,13 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
         if (entry.cols && entry.rows) {
           term.resize(entry.cols, entry.rows);
         }
-        // Render first few events immediately for crisp seek visual
         const preview = Math.min(slice.events.length, 20);
         for (let i = 0; i < preview; i += 1) {
           applyEventToTerm(slice.events[i]);
         }
         setCursorIdx(preview);
       }
-      setInfoMsg(`Seeked to frame #${entry.frameSeq} (offset ${entry.fileOffset} B)`);
+      setInfoMsg(`Seeked to frame #${entry.frameSeq} (${formatElapsedMs(entry.elapsedMs)})`);
     } catch (err) {
       setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
     }
@@ -227,6 +260,19 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
       const bytes = await exportSessionLogAsciicast(exportModal.log.id, exportModal.destPath);
       setInfoMsg(`Exported asciicast v3 (${formatBytes(bytes)}) → ${exportModal.destPath}`);
       setExportModal(null);
+    } catch (err) {
+      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+    }
+  };
+
+  const handleRename = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!renameModal || !renameModal.value.trim()) return;
+    setErrorMsg(null);
+    try {
+      const updated = await renameSessionLog(renameModal.log.id, renameModal.value.trim());
+      setLogs((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
+      setRenameModal(null);
     } catch (err) {
       setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
     }
@@ -250,6 +296,47 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
     }
   };
 
+  const handleCleanEmpty = async () => {
+    setCleanEmptyOpen(false);
+    setErrorMsg(null);
+    try {
+      const count = await deleteEmptySessionLogs();
+      setInfoMsg(`${t('logs.cleanEmptyDone')}: ${count}`);
+      if (selectedId && logs.some((l) => l.id === selectedId && l.commandCount === 0 && l.status !== 'recording')) {
+        setSelectedId('');
+        setIndexData(null);
+        setEvents([]);
+        termRef.current?.reset();
+      }
+      await refresh();
+    } catch (err) {
+      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+    }
+  };
+
+  const emptyCleanableCount = useMemo(
+    () => logs.filter((l) => l.status !== 'recording' && l.commandCount === 0).length,
+    [logs],
+  );
+
+  const visibleLogs = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return logs.filter((log) => {
+      if (filterMode === 'nonEmpty' && log.commandCount === 0) return false;
+      if (filterMode === 'ssh' && !isSshLog(log)) return false;
+      if (filterMode === 'local' && isSshLog(log)) return false;
+      if (filterMode === 'recording' && log.status !== 'recording') return false;
+      if (!q) return true;
+      return (
+        log.hostLabel.toLowerCase().includes(q) ||
+        (log.lastCwd ?? '').toLowerCase().includes(q) ||
+        (log.commandPreview ?? '').toLowerCase().includes(q) ||
+        log.fileName.toLowerCase().includes(q) ||
+        formatDateTime(log.startedAt).includes(q)
+      );
+    });
+  }, [logs, searchQuery, filterMode]);
+
   const filteredEntries = (indexData?.entries ?? []).filter((entry) => {
     if (!markerFilter.trim()) return true;
     const q = markerFilter.trim().toLowerCase();
@@ -260,74 +347,196 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
     );
   });
 
+  const statusText = (st: string) => {
+    if (st === 'recording') return t('logs.statusRecording');
+    if (st === 'incomplete') return t('logs.statusIncomplete');
+    return t('logs.statusCompleted');
+  };
+
   return (
     <div className="entity-view">
       <div className="entity-header">
         <h2>{t('logs.title')}</h2>
-        <button className="btn-ghost btn-xs" onClick={() => void refresh()}>
-          {t('sftp.refresh')}
-        </button>
+        <div className="row-actions">
+          {emptyCleanableCount > 0 && (
+            <button
+              type="button"
+              className="btn-ghost btn-xs"
+              onClick={() => setCleanEmptyOpen(true)}
+            >
+              <Trash2 size={12} /> {t('logs.cleanEmpty')} ({emptyCleanableCount})
+            </button>
+          )}
+          <button type="button" className="btn-ghost btn-xs" onClick={() => void refresh()}>
+            <RefreshCw size={12} /> {t('sftp.refresh')}
+          </button>
+        </div>
       </div>
 
       {errorMsg && <div className="banner-error">{errorMsg}</div>}
       {infoMsg && <div className="banner-info">{infoMsg}</div>}
 
       <div className="logs-layout">
-        {/* Left: Recorded Sessions List */}
+        {/* Left: Searchable & Distinguishable Recorded Sessions List */}
         <section className="logs-list-pane">
-          {logs.length === 0 ? (
-            <div className="empty-state">{t('logs.empty')}</div>
-          ) : (
-            logs.map((log) => (
-              <div
-                key={log.id}
-                className={`logs-item ${selectedId === log.id ? 'active' : ''}`}
-                onClick={() => void loadLog(log)}
-              >
-                <div className="entity-card-title">
-                  <strong>{log.hostLabel}</strong>
-                  <span className="pill-badge">
-                    {log.encrypted ? t('logs.encrypted') : t('logs.plaintext')}
-                  </span>
-                  {log.status !== 'completed' && (
-                    <span className="pill-badge">{log.status}</span>
-                  )}
-                </div>
-                <div className="muted-text mono">
-                  {formatBytes(log.size)} · {log.commandCount} cmds · {log.startedAt.slice(0, 19)}
-                </div>
-                <div className="sftp-row-actions" style={{ marginTop: 6 }}>
-                  <button
-                    className="btn-secondary btn-xs"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setExportModal({
-                        log,
-                        destPath: `${dataDir}/recordings/${log.id}.cast`,
-                      });
-                    }}
+          <div className="logs-list-toolbar">
+            <div className="logs-search-wrap">
+              <Search size={12} className="muted-text" />
+              <input
+                className="logs-search-input"
+                value={searchQuery}
+                placeholder={t('logs.searchPlaceholder')}
+                onChange={(e) => setSearchQuery(e.target.value)}
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  className="icon-btn"
+                  style={{ width: 20, height: 20 }}
+                  onClick={() => setSearchQuery('')}
+                >
+                  <X size={11} />
+                </button>
+              )}
+            </div>
+            <div className="logs-filter-pills">
+              {(
+                [
+                  ['all', t('logs.filterAll')],
+                  ['nonEmpty', t('logs.filterNonEmpty')],
+                  ['ssh', t('logs.filterSsh')],
+                  ['local', t('logs.filterLocal')],
+                  ['recording', t('logs.filterRecording')],
+                ] as Array<[LogsFilter, string]>
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  className={`tag-chip ${filterMode === id ? 'active' : ''}`}
+                  onClick={() => setFilterMode(id)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="logs-items-scroll">
+            {visibleLogs.length === 0 ? (
+              <div className="empty-state">{t('logs.empty')}</div>
+            ) : (
+              visibleLogs.map((log) => {
+                const dur = formatDurationBetween(log.startedAt, log.endedAt);
+                const fullTime = formatDateTime(log.startedAt);
+                const shortTime = formatSmartDateTime(log.startedAt);
+                const sshKind = isSshLog(log);
+                return (
+                  <div
+                    key={log.id}
+                    className={`logs-item ${selectedId === log.id ? 'active' : ''}`}
+                    onClick={() => void loadLog(log)}
                   >
-                    {t('logs.exportCast')}
-                  </button>
-                  <button
-                    className="btn-danger-ghost btn-xs"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setDeleteTarget(log);
-                    }}
-                  >
-                    {t('hosts.delete')}
-                  </button>
-                </div>
-              </div>
-            ))
-          )}
+                    <div className="logs-item-head">
+                      <span className={`logs-kind-tag ${sshKind ? 'is-ssh' : 'is-local'}`}>
+                        {kindLabel(log.sessionKind, log.hostLabel, t)}
+                      </span>
+                      <strong className="logs-item-title" title={log.hostLabel}>
+                        {log.hostLabel}
+                      </strong>
+                      <span className="logs-item-time tabular-nums" title={fullTime}>
+                        {shortTime}
+                      </span>
+                    </div>
+
+                    <div className="logs-item-badges">
+                      <span className="pill-badge">
+                        {log.encrypted ? t('logs.encrypted') : t('logs.plaintext')}
+                      </span>
+                      {log.status !== 'completed' && (
+                        <span
+                          className={`pill-badge ${log.status === 'recording' ? 'is-live' : 'is-warn'}`}
+                        >
+                          {statusText(log.status)}
+                        </span>
+                      )}
+                      <span className="muted-text mono-xs tabular-nums">
+                        {formatBytes(log.size)} · {log.commandCount} cmds
+                        {dur ? ` · ${dur}` : ''}
+                      </span>
+                    </div>
+
+                    {log.lastCwd && (
+                      <div className="logs-item-cwd mono-xs" title={log.lastCwd}>
+                        <FolderOpen size={11} />
+                        <span>{log.lastCwd}</span>
+                      </div>
+                    )}
+
+                    <div className="logs-item-preview mono-xs" title={log.commandPreview ?? ''}>
+                      <TermIcon size={11} />
+                      <span>
+                        {log.commandPreview
+                          ? `$ ${log.commandPreview}`
+                          : t('logs.noCommandsHint')}
+                      </span>
+                    </div>
+
+                    <div className="logs-item-footer">
+                      <span className="muted-text mono-xs tabular-nums" title={fullTime}>
+                        <Clock size={10} style={{ verticalAlign: -1, marginRight: 3 }} />
+                        {fullTime}
+                      </span>
+                      <div className="logs-item-actions">
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          title={t('logs.renameTitle')}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setRenameModal({ log, value: log.hostLabel });
+                          }}
+                        >
+                          <Pencil size={12} />
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          title={t('logs.exportCast')}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setExportModal({
+                              log,
+                              destPath: `${dataDir}/recordings/${log.id}.cast`,
+                            });
+                          }}
+                        >
+                          <Download size={12} />
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-btn text-danger"
+                          title={t('hosts.delete')}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setDeleteTarget(log);
+                          }}
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
         </section>
 
         {/* Right: Playback Theater + Sidecar Random Seek Index */}
         <section className="logs-player-pane">
           <div className="logs-controls">
             <button
+              type="button"
               className="btn-primary btn-xs"
               disabled={events.length === 0}
               onClick={() => {
@@ -335,9 +544,11 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
                 setPlaying((p) => !p);
               }}
             >
-              {playing ? t('logs.pause') : t('logs.play')}
+              {playing ? <Pause size={12} /> : <Play size={12} />}
+              <span>{playing ? t('logs.pause') : t('logs.play')}</span>
             </button>
             <button
+              type="button"
               className="btn-ghost btn-xs"
               disabled={events.length === 0}
               onClick={() => {
@@ -345,7 +556,8 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
                 setPlaying(true);
               }}
             >
-              {t('logs.replay')}
+              <RotateCcw size={12} />
+              <span>{t('logs.replay')}</span>
             </button>
             <select
               className="inline-select"
@@ -365,7 +577,7 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
               style={{ flex: 1 }}
               onChange={(e) => handleScrubTo(Number(e.target.value))}
             />
-            <span className="muted-text mono">
+            <span className="muted-text mono tabular-nums">
               {cursorIdx}/{events.length}
               {hasMoreFrames !== null ? '+' : ''}
             </span>
@@ -386,6 +598,7 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
                 {filteredEntries.map((entry, idx) => (
                   <button
                     key={`${entry.frameSeq}-${idx}`}
+                    type="button"
                     className="marker-btn"
                     onClick={() => void handleSeekIndexEntry(entry)}
                   >
@@ -394,7 +607,7 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
                       {entry.command ??
                         (entry.cols ? `${entry.cols}x${entry.rows}` : `frame #${entry.frameSeq}`)}
                     </span>
-                    <span className="muted-text">{entry.elapsedMs}ms</span>
+                    <span className="muted-text tabular-nums">{formatElapsedMs(entry.elapsedMs)}</span>
                   </button>
                 ))}
               </div>
@@ -402,6 +615,40 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
           </div>
         </section>
       </div>
+
+      {renameModal && (
+        <div className="modal-backdrop" onMouseDown={() => setRenameModal(null)}>
+          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+            <form onSubmit={(e) => void handleRename(e)}>
+              <div className="modal-header">
+                <h3>{t('logs.renameTitle')}</h3>
+                <button type="button" className="icon-btn" onClick={() => setRenameModal(null)}>
+                  <X size={14} />
+                </button>
+              </div>
+              <div className="modal-body form-grid">
+                <label className="form-row">
+                  <span>{t('hosts.label')}</span>
+                  <input
+                    required
+                    autoFocus
+                    value={renameModal.value}
+                    onChange={(e) => setRenameModal({ ...renameModal, value: e.target.value })}
+                  />
+                </label>
+              </div>
+              <div className="modal-footer">
+                <button type="button" className="btn-ghost" onClick={() => setRenameModal(null)}>
+                  {t('auth.cancel')}
+                </button>
+                <button type="submit" className="btn-primary">
+                  {t('settings.save')}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {exportModal && (
         <div className="modal-backdrop" onMouseDown={() => setExportModal(null)}>
@@ -446,16 +693,39 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
               <h3>{t('hosts.delete')}</h3>
             </div>
             <div className="modal-body">
-              <p className="mono">
-                {deleteTarget.hostLabel} ({deleteTarget.fileName})
+              <p className="mono-xs">
+                {deleteTarget.hostLabel} · {formatDateTime(deleteTarget.startedAt)}
               </p>
             </div>
             <div className="modal-footer">
-              <button className="btn-ghost" onClick={() => setDeleteTarget(null)}>
+              <button type="button" className="btn-ghost" onClick={() => setDeleteTarget(null)}>
                 {t('auth.cancel')}
               </button>
-              <button className="btn-danger" onClick={() => void handleDelete()}>
+              <button type="button" className="btn-danger" onClick={() => void handleDelete()}>
                 {t('hosts.delete')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {cleanEmptyOpen && (
+        <div className="modal-backdrop" onMouseDown={() => setCleanEmptyOpen(false)}>
+          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h3>{t('logs.cleanEmpty')}</h3>
+            </div>
+            <div className="modal-body">
+              <p className="muted-text" style={{ margin: 0, fontSize: 12.5 }}>
+                {t('logs.cleanEmptyConfirm')} ({emptyCleanableCount})
+              </p>
+            </div>
+            <div className="modal-footer">
+              <button type="button" className="btn-ghost" onClick={() => setCleanEmptyOpen(false)}>
+                {t('auth.cancel')}
+              </button>
+              <button type="button" className="btn-danger" onClick={() => void handleCleanEmpty()}>
+                {t('logs.cleanEmpty')}
               </button>
             </div>
           </div>

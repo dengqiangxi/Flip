@@ -454,6 +454,49 @@ impl Store {
             .map_err(|e| FlipError::Storage(e.to_string()))?;
         }
 
+        let applied_v4: Option<i64> = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE version = 4",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+
+        if applied_v4.is_none() {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(session_logs)")
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| FlipError::Storage(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            drop(stmt);
+            if !cols.iter().any(|c| c == "session_kind") {
+                conn.execute(
+                    "ALTER TABLE session_logs ADD COLUMN session_kind TEXT NOT NULL DEFAULT 'local'",
+                    [],
+                )
+                .map_err(|e| FlipError::Storage(format!("schema v4 session_kind failed: {e}")))?;
+            }
+            if !cols.iter().any(|c| c == "last_cwd") {
+                conn.execute("ALTER TABLE session_logs ADD COLUMN last_cwd TEXT", [])
+                    .map_err(|e| FlipError::Storage(format!("schema v4 last_cwd failed: {e}")))?;
+            }
+            if !cols.iter().any(|c| c == "command_preview") {
+                conn.execute("ALTER TABLE session_logs ADD COLUMN command_preview TEXT", [])
+                    .map_err(|e| {
+                        FlipError::Storage(format!("schema v4 command_preview failed: {e}"))
+                    })?;
+            }
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (4, ?1)",
+                params![now_iso_utc()],
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        }
+
         Ok(fresh_install)
     }
 
@@ -851,6 +894,37 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO settings (key, value_json) VALUES ('app', ?1)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+            params![raw],
+        )
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn load_window_geometry(&self) -> FlipResult<Option<crate::store::settings::WindowGeometry>> {
+        let conn = self.conn.lock().unwrap();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = 'window_geometry'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        match raw {
+            Some(s) => Ok(serde_json::from_str(&s).ok()),
+            None => Ok(None),
+        }
+    }
+
+    pub fn save_window_geometry(
+        &self,
+        geo: &crate::store::settings::WindowGeometry,
+    ) -> FlipResult<()> {
+        let raw = serde_json::to_string(geo).map_err(|e| FlipError::Storage(e.to_string()))?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO settings (key, value_json) VALUES ('window_geometry', ?1)
              ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
             params![raw],
         )

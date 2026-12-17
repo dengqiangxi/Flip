@@ -1,5 +1,19 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { FolderOpen, Upload, X } from 'lucide-react';
+import {
+  ArrowUp,
+  Download,
+  ExternalLink,
+  FileEdit,
+  FolderOpen,
+  FolderPlus,
+  MoreHorizontal,
+  Pencil,
+  RefreshCw,
+  Shield,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import type {
   AppSettings,
@@ -118,6 +132,27 @@ export const SftpView: React.FC<SftpViewProps> = ({
     | { kind: 'batchDelete'; entries: SftpEntry[] }
     | null
   >(null);
+  const [remoteRowMenu, setRemoteRowMenu] = useState<{
+    entry: SftpEntry;
+    x: number;
+    y: number;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!remoteRowMenu) return;
+    const close = () => setRemoteRowMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close();
+    };
+    window.addEventListener('click', close);
+    window.addEventListener('blur', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('blur', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [remoteRowMenu]);
 
   const activeSftp = sftpSessions.find((s) => s.sftpId === activeSftpId) ?? null;
   const activeSftpRef = useRef(activeSftp);
@@ -758,10 +793,12 @@ export const SftpView: React.FC<SftpViewProps> = ({
             </div>
             <div className="sftp-path-bar">
               <button
-                className="btn-ghost btn-xs"
+                type="button"
+                className="icon-btn sftp-bar-icon"
+                title={t('sftp.up')}
                 onClick={() => void refreshLocal(parentDir(localPath))}
               >
-                ↑ {t('sftp.up')}
+                <ArrowUp size={13} />
               </button>
               <input
                 className="sftp-path-input"
@@ -772,14 +809,20 @@ export const SftpView: React.FC<SftpViewProps> = ({
                 }}
               />
               <button
-                className="btn-ghost btn-xs"
+                type="button"
+                className="icon-btn sftp-bar-icon"
                 title={t('common.browse')}
                 onClick={() => void handlePickLocalDir()}
               >
-                <FolderOpen size={12} />
+                <FolderOpen size={13} />
               </button>
-              <button className="btn-ghost btn-xs" onClick={() => void refreshLocal(localPath)}>
-                {t('sftp.refresh')}
+              <button
+                type="button"
+                className="icon-btn sftp-bar-icon"
+                title={t('sftp.refresh')}
+                onClick={() => void refreshLocal(localPath)}
+              >
+                <RefreshCw size={12} />
               </button>
             </div>
           </div>
@@ -813,11 +856,13 @@ export const SftpView: React.FC<SftpViewProps> = ({
                   <div className="sftp-row-actions">
                     {activeSftp && (
                       <button
-                        className="btn-secondary btn-xs"
+                        type="button"
+                        className="icon-btn sftp-act-btn"
+                        title={t('sftp.upload')}
                         disabled={busy}
                         onClick={() => void handleUpload(entry)}
                       >
-                        {t('sftp.upload')}
+                        <Upload size={12} />
                       </button>
                     )}
                   </div>
@@ -883,10 +928,12 @@ export const SftpView: React.FC<SftpViewProps> = ({
             {activeSftp && (
               <div className="sftp-path-bar">
                 <button
-                  className="btn-ghost btn-xs"
+                  type="button"
+                  className="icon-btn sftp-bar-icon"
+                  title={t('sftp.up')}
                   onClick={() => void refreshRemote(activeSftp.sftpId, parentDir(remotePath))}
                 >
-                  ↑ {t('sftp.up')}
+                  <ArrowUp size={13} />
                 </button>
                 <input
                   className="sftp-path-input"
@@ -897,22 +944,30 @@ export const SftpView: React.FC<SftpViewProps> = ({
                   }}
                 />
                 <button
-                  className="btn-secondary btn-xs"
+                  type="button"
+                  className="btn-secondary btn-xs sftp-bar-btn"
+                  title={t('sftp.uploadPick')}
                   disabled={busy}
                   onClick={() => void handlePickUpload()}
-                  style={{ display: 'inline-flex', alignItems: 'center', gap: 4, whiteSpace: 'nowrap' }}
                 >
                   <Upload size={11} />
-                  <span>{t('sftp.uploadPick')}</span>
-                </button>
-                <button className="btn-ghost btn-xs" onClick={() => void handleMkdir()}>
-                  + {t('sftp.mkdir')}
+                  <span>{t('sftp.upload')}</span>
                 </button>
                 <button
-                  className="btn-ghost btn-xs"
+                  type="button"
+                  className="icon-btn sftp-bar-icon"
+                  title={t('sftp.mkdir')}
+                  onClick={() => void handleMkdir()}
+                >
+                  <FolderPlus size={13} />
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn sftp-bar-icon"
+                  title={t('sftp.refresh')}
                   onClick={() => void refreshRemote(activeSftp.sftpId, remotePath)}
                 >
-                  {t('sftp.refresh')}
+                  <RefreshCw size={12} />
                 </button>
               </div>
             )}
@@ -928,6 +983,14 @@ export const SftpView: React.FC<SftpViewProps> = ({
                   <div
                     key={entry.path}
                     className={`sftp-row ${checked ? 'is-selected' : ''}`}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      setRemoteRowMenu({
+                        entry,
+                        x: Math.max(8, Math.min(e.clientX, window.innerWidth - 196)),
+                        y: Math.max(8, Math.min(e.clientY + 4, window.innerHeight - 230)),
+                      });
+                    }}
                     onDoubleClick={() => {
                       if (entry.isDir) {
                         void refreshRemote(activeSftp.sftpId, entry.path);
@@ -946,54 +1009,50 @@ export const SftpView: React.FC<SftpViewProps> = ({
                         onChange={() => toggleRemoteSelect(entry.path)}
                       />
                     </label>
-                    <span className="sftp-name">
+                    <span className="sftp-name" title={entry.name}>
                       {entry.isDir ? '📁' : entry.isSymlink ? '🔗' : '📄'} {entry.name}
                     </span>
-                    <span className="sftp-meta">{entry.isDir ? 'dir' : formatBytes(entry.size)}</span>
-                    <span className="sftp-meta mono">{formatMode(entry.permissions)}</span>
+                    <span className="sftp-meta tabular-nums">
+                      {entry.isDir ? 'dir' : formatBytes(entry.size)}
+                    </span>
+                    <span className="sftp-meta mono tabular-nums">{formatMode(entry.permissions)}</span>
                     <div className="sftp-row-actions">
                       <button
-                        className="btn-secondary btn-xs"
+                        type="button"
+                        className="icon-btn sftp-act-btn"
+                        title={t('sftp.download')}
                         disabled={busy}
                         onClick={() => void handleDownload(entry)}
                       >
-                        {t('sftp.download')}
+                        <Download size={12} />
                       </button>
                       {!entry.isDir && (
-                        <>
-                          <button
-                            className="btn-ghost btn-xs"
-                            onClick={() =>
-                              setEditorTarget({ sftpId: activeSftp.sftpId, remotePath: entry.path })
-                            }
-                          >
-                            {t('sftp.inlineEdit')}
-                          </button>
-                          <button
-                            className="btn-ghost btn-xs"
-                            onClick={() => void handlePrepareEdit(entry)}
-                          >
-                            {t('sftp.externalEdit')}
-                          </button>
-                        </>
+                        <button
+                          type="button"
+                          className="icon-btn sftp-act-btn"
+                          title={t('sftp.inlineEdit')}
+                          onClick={() =>
+                            setEditorTarget({ sftpId: activeSftp.sftpId, remotePath: entry.path })
+                          }
+                        >
+                          <FileEdit size={12} />
+                        </button>
                       )}
                       <button
-                        className="btn-ghost btn-xs"
-                        onClick={() => void handleRename(entry)}
+                        type="button"
+                        className="icon-btn sftp-act-btn"
+                        title={t('sftp.moreActions')}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          setRemoteRowMenu({
+                            entry,
+                            x: Math.max(8, Math.min(rect.right - 180, window.innerWidth - 196)),
+                            y: Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - 230)),
+                          });
+                        }}
                       >
-                        {t('sftp.rename')}
-                      </button>
-                      <button
-                        className="btn-ghost btn-xs"
-                        onClick={() => void handleChmod(entry)}
-                      >
-                        {t('sftp.chmod')}
-                      </button>
-                      <button
-                        className="btn-danger-ghost btn-xs"
-                        onClick={() => void handleDelete(entry)}
-                      >
-                        {t('sftp.delete')}
+                        <MoreHorizontal size={13} />
                       </button>
                     </div>
                   </div>
@@ -1011,6 +1070,88 @@ export const SftpView: React.FC<SftpViewProps> = ({
           )}
         </section>
       </div>
+
+      {remoteRowMenu && activeSftp && (
+        <div
+          className="ui-ctx-menu"
+          style={{ left: remoteRowMenu.x, top: remoteRowMenu.y, minWidth: 184 }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            className="ui-ctx-item"
+            disabled={busy}
+            onClick={() => {
+              const target = remoteRowMenu.entry;
+              setRemoteRowMenu(null);
+              void handleDownload(target);
+            }}
+          >
+            <span className="ctx-item-label"><Download size={12} /> {t('sftp.download')}</span>
+          </button>
+          {!remoteRowMenu.entry.isDir && (
+            <>
+              <button
+                type="button"
+                className="ui-ctx-item"
+                onClick={() => {
+                  const target = remoteRowMenu.entry;
+                  setRemoteRowMenu(null);
+                  setEditorTarget({ sftpId: activeSftp.sftpId, remotePath: target.path });
+                }}
+              >
+                <span className="ctx-item-label"><FileEdit size={12} /> {t('sftp.inlineEdit')}</span>
+              </button>
+              <button
+                type="button"
+                className="ui-ctx-item"
+                onClick={() => {
+                  const target = remoteRowMenu.entry;
+                  setRemoteRowMenu(null);
+                  void handlePrepareEdit(target);
+                }}
+              >
+                <span className="ctx-item-label"><ExternalLink size={12} /> {t('sftp.externalEdit')}</span>
+              </button>
+            </>
+          )}
+          <div className="ui-ctx-sep" />
+          <button
+            type="button"
+            className="ui-ctx-item"
+            onClick={() => {
+              const target = remoteRowMenu.entry;
+              setRemoteRowMenu(null);
+              void handleRename(target);
+            }}
+          >
+            <span className="ctx-item-label"><Pencil size={12} /> {t('sftp.rename')}</span>
+          </button>
+          <button
+            type="button"
+            className="ui-ctx-item"
+            onClick={() => {
+              const target = remoteRowMenu.entry;
+              setRemoteRowMenu(null);
+              void handleChmod(target);
+            }}
+          >
+            <span className="ctx-item-label"><Shield size={12} /> {t('sftp.chmod')}</span>
+          </button>
+          <div className="ui-ctx-sep" />
+          <button
+            type="button"
+            className="ui-ctx-item is-danger"
+            onClick={() => {
+              const target = remoteRowMenu.entry;
+              setRemoteRowMenu(null);
+              void handleDelete(target);
+            }}
+          >
+            <span className="ctx-item-label"><Trash2 size={12} /> {t('sftp.delete')}</span>
+          </button>
+        </div>
+      )}
 
       {/* Active External Editor Handles (with live Auto-Sync watch toggle) */}
       {activeEdits.filter((e) => !activeSftpId || e.sftpId === activeSftpId).length > 0 && (

@@ -25,6 +25,15 @@ pub struct TerminalSettings {
     pub padding_px: u16,
     #[serde(default = "default_true_term")]
     pub autocomplete_enabled: bool,
+    /// Copy selected terminal text to clipboard automatically upon mouse selection release.
+    #[serde(default)]
+    pub copy_on_select: bool,
+    /// Prompt before closing/quitting while active SSH sessions or port-forward tunnels are running.
+    #[serde(default = "default_true_term")]
+    pub confirm_on_close: bool,
+    /// Show subtle completion badge / toast when a long (>5s) command finishes in a background tab.
+    #[serde(default = "default_true_term")]
+    pub notify_background_command: bool,
 }
 
 fn default_true_term() -> bool {
@@ -55,8 +64,22 @@ impl Default for TerminalSettings {
             skip_runtime_shells: false,
             padding_px: default_term_padding(),
             autocomplete_enabled: true,
+            copy_on_select: false,
+            confirm_on_close: true,
+            notify_background_command: true,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowGeometry {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub maximized: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

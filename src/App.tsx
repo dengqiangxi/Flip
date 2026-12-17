@@ -7,6 +7,7 @@ import type {
   BootstrapState,
   BroadcastTabState,
   CommandBlock,
+  ConfirmCloseRequest,
   ConnectionLogEntry,
   ContainerTarget,
   GroupRecord,
@@ -38,6 +39,7 @@ import {
   checkForUpdates,
   clipboardWriteText,
   closeSession,
+  confirmAppExit,
   connectContainerSession,
   connectMoshSession,
   connectSerialSession,
@@ -64,9 +66,11 @@ import {
   listWorkspacePresets,
   mcpRespondApproval,
   onAuthPromptRequested,
+  onConfirmCloseRequested,
   onConnectionLog,
   onMcpApprovalRequested,
   onMcpSessionOpened,
+  onMenuAction,
   onPfState,
   onSessionStateChanged,
   onSftpProgress,
@@ -102,6 +106,8 @@ import {
 } from './lib/shortcuts';
 import {
   collectPanes,
+  cyclePaneId,
+  findAdjacentPaneId,
   findPane,
   findSiblingPaneId,
   nextUiId,
@@ -215,13 +221,24 @@ export const App: React.FC = () => {
   const [savePresetName, setSavePresetName] = useState('');
   const [isDragOverTerminal, setIsDragOverTerminal] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [fontZoomHud, setFontZoomHud] = useState<string | null>(null);
+  const [confirmCloseReq, setConfirmCloseReq] = useState<ConfirmCloseRequest | null>(null);
+  const [confirmCloseDontAsk, setConfirmCloseDontAsk] = useState(false);
+  const [closedTabsCount, setClosedTabsCount] = useState(0);
 
+  const fontZoomTimerRef = useRef<number | null>(null);
+  const lastMenuShortcutRef = useRef<{ key: string; at: number }>({ key: '', at: 0 });
+  const closedTabsRef = useRef<
+    Array<{ title: string; hostId?: string | null; kind: string }>
+  >([]);
   const paneHandlesRef = useRef<Map<string, TerminalPaneHandle>>(new Map());
   const sessionEventSeqRef = useRef<Map<string, number>>(new Map());
   const firstOutputPromiseRef = useRef<{ resolve?: (sid: string) => void }>({});
   const visibleMsRef = useRef<number>(0);
   const windowRevealedRef = useRef(false);
   const smokeStartedRef = useRef(false);
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
   const sessionsRef = useRef(sessions);
   sessionsRef.current = sessions;
   const activeTabIdRef = useRef(activeTabId);
@@ -620,6 +637,32 @@ export const App: React.FC = () => {
                     : [...cur.slice(-199), blk];
                 return { ...prev, [sessionId]: next };
               });
+              if (
+                event.kind === 'commandFinished' &&
+                blk.durationMs != null &&
+                blk.durationMs >= 5000 &&
+                settingsRef.current?.terminal.notifyBackgroundCommand !== false
+              ) {
+                const owner = tabsRef.current.find((tb) =>
+                  collectPanes(tb.root).some((p) => p.sessionId === sessionId),
+                );
+                const isBg =
+                  owner &&
+                  (owner.id !== activeTabIdRef.current ||
+                    activeSectionRef.current !== 'terminals');
+                if (owner && isBg) {
+                  const tone = blk.exitCode === 0 ? 'ok' : 'err';
+                  setTabs((prev) =>
+                    prev.map((tb) => (tb.id === owner.id ? { ...tb, bgAlert: tone } : tb)),
+                  );
+                  const secs = (blk.durationMs / 1000).toFixed(1);
+                  const cmdPreview = (blk.command || 'command').slice(0, 36);
+                  pushToast(
+                    `${tone === 'ok' ? '✓' : '✕'} ${owner.customTitle || owner.title}: ${cmdPreview} (${secs}s)`,
+                    tone === 'ok' ? 'ok' : 'danger',
+                  );
+                }
+              }
             }
           }),
           onSftpProgress((progress) => {
@@ -793,6 +836,17 @@ export const App: React.FC = () => {
       void getUptimeMs().then((ms) => {
         visibleMsRef.current = ms;
       });
+      // Silently preload heavy lazy views after first paint so switching sections feels 0ms instant
+      const preload = () => {
+        void import('./components/HostsView');
+        void import('./components/SftpView');
+        void import('./components/SettingsModal');
+      };
+      if (typeof window.requestIdleCallback === 'function') {
+        window.requestIdleCallback(preload, { timeout: 2000 });
+      } else {
+        window.setTimeout(preload, 900);
+      }
     };
 
     if (!ready) {
@@ -990,10 +1044,25 @@ export const App: React.FC = () => {
     setActiveSection('terminals');
   }, [spawnLocalPane]);
 
+  const recordClosedTab = useCallback((tb: TabState) => {
+    const pane = findPane(tb.root, tb.activePaneId) ?? collectPanes(tb.root)[0];
+    const sess = pane ? sessionsRef.current[pane.sessionId] : undefined;
+    closedTabsRef.current = [
+      {
+        title: tb.customTitle || tb.title,
+        hostId: sess?.hostId ?? null,
+        kind: sess?.kind ?? 'local',
+      },
+      ...closedTabsRef.current.slice(0, 9),
+    ];
+    setClosedTabsCount(closedTabsRef.current.length);
+  }, []);
+
   const handleCloseTab = useCallback(
     (tabId: string) => {
       const target = tabs.find((tb) => tb.id === tabId);
       if (target) {
+        recordClosedTab(target);
         for (const p of collectPanes(target.root)) {
           void closeSession(p.sessionId);
         }
@@ -1020,7 +1089,7 @@ export const App: React.FC = () => {
         return next;
       });
     },
-    [tabs, activeTabId],
+    [tabs, activeTabId, recordClosedTab],
   );
 
   const handleSplitActivePane = useCallback(
@@ -1247,19 +1316,208 @@ export const App: React.FC = () => {
 
   const handleCloseOtherTabs = useCallback(
     (keepTabId: string) => {
-      const toClose = tabs.filter((tb) => tb.id !== keepTabId);
+      const toClose = tabs.filter((tb) => tb.id !== keepTabId && !tb.pinned);
       for (const tb of toClose) {
+        recordClosedTab(tb);
         for (const pane of collectPanes(tb.root)) {
           void closeSession(pane.sessionId);
         }
       }
-      setZoomedPaneByTab((prev) => (prev[keepTabId] ? { [keepTabId]: prev[keepTabId] } : {}));
-      setBroadcastByTab((prev) => (prev[keepTabId] ? { [keepTabId]: prev[keepTabId] } : {}));
-      setTabs((prev) => prev.filter((tb) => tb.id === keepTabId));
+      const closedIds = new Set(toClose.map((tb) => tb.id));
+      setZoomedPaneByTab((prev) => {
+        const next: Record<string, string | null> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          if (!closedIds.has(k)) next[k] = v;
+        }
+        return next;
+      });
+      setBroadcastByTab((prev) => {
+        const next: Record<string, BroadcastTabState> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          if (!closedIds.has(k)) next[k] = v;
+        }
+        return next;
+      });
+      setTabs((prev) => prev.filter((tb) => !closedIds.has(tb.id)));
       setActiveTabId(keepTabId);
     },
-    [tabs],
+    [tabs, recordClosedTab],
   );
+
+  const handleCloseTabsToRight = useCallback(
+    (tabId: string) => {
+      const idx = tabs.findIndex((tb) => tb.id === tabId);
+      if (idx < 0) return;
+      const toClose = tabs.slice(idx + 1).filter((tb) => !tb.pinned);
+      if (toClose.length === 0) return;
+      for (const tb of toClose) {
+        recordClosedTab(tb);
+        for (const pane of collectPanes(tb.root)) {
+          void closeSession(pane.sessionId);
+        }
+      }
+      const closedIds = new Set(toClose.map((tb) => tb.id));
+      setZoomedPaneByTab((prev) => {
+        const next: Record<string, string | null> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          if (!closedIds.has(k)) next[k] = v;
+        }
+        return next;
+      });
+      setBroadcastByTab((prev) => {
+        const next: Record<string, BroadcastTabState> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          if (!closedIds.has(k)) next[k] = v;
+        }
+        return next;
+      });
+      setTabs((prev) => prev.filter((tb) => !closedIds.has(tb.id)));
+      if (closedIds.has(activeTabId)) {
+        setActiveTabId(tabId);
+      }
+    },
+    [tabs, activeTabId, recordClosedTab],
+  );
+
+  const handleTogglePinTab = useCallback((tabId: string) => {
+    setTabs((prev) => {
+      const updated = prev.map((tb) => (tb.id === tabId ? { ...tb, pinned: !tb.pinned } : tb));
+      return [...updated.filter((tb) => tb.pinned), ...updated.filter((tb) => !tb.pinned)];
+    });
+  }, []);
+
+  const handleDuplicateTab = useCallback(
+    async (tabId: string) => {
+      const tb = tabs.find((x) => x.id === tabId);
+      if (!tb) return;
+      const pane = findPane(tb.root, tb.activePaneId) ?? collectPanes(tb.root)[0];
+      const sess = pane ? sessionsRef.current[pane.sessionId] : undefined;
+      if (sess?.kind === 'ssh' && sess.hostId) {
+        await openSshTab({ hostId: sess.hostId });
+      } else {
+        await handleNewTab();
+      }
+    },
+    [tabs, openSshTab, handleNewTab],
+  );
+
+  const handleReopenClosedTab = useCallback(async () => {
+    const now = performance.now();
+    if (
+      lastMenuShortcutRef.current.key === 'reopen' &&
+      now - lastMenuShortcutRef.current.at < 80
+    ) {
+      return;
+    }
+    lastMenuShortcutRef.current = { key: 'reopen', at: now };
+    const entry = closedTabsRef.current.shift();
+    setClosedTabsCount(closedTabsRef.current.length);
+    if (!entry) return;
+    if (entry.kind === 'ssh' && entry.hostId) {
+      await openSshTab({ hostId: entry.hostId });
+    } else {
+      await handleNewTab();
+    }
+  }, [openSshTab, handleNewTab]);
+
+  const handleZoomTerminalFont = useCallback(
+    (delta: 1 | -1 | 0) => {
+      const now = performance.now();
+      const k = `zoom:${delta}`;
+      if (
+        lastMenuShortcutRef.current.key === k &&
+        now - lastMenuShortcutRef.current.at < 80
+      ) {
+        return;
+      }
+      lastMenuShortcutRef.current = { key: k, at: now };
+      const cur = settingsRef.current;
+      if (!cur) return;
+      const nextSize = delta === 0 ? 13 : Math.min(32, Math.max(9, cur.terminal.fontSize + delta));
+      if (nextSize !== cur.terminal.fontSize) {
+        void handleSaveSettings({
+          ...cur,
+          terminal: { ...cur.terminal, fontSize: nextSize },
+        });
+      }
+      setFontZoomHud(`${nextSize}px`);
+      if (fontZoomTimerRef.current !== null) window.clearTimeout(fontZoomTimerRef.current);
+      fontZoomTimerRef.current = window.setTimeout(() => setFontZoomHud(null), 950);
+    },
+    [handleSaveSettings],
+  );
+
+  const handleClearActiveBuffer = useCallback(() => {
+    const curTab = tabsRef.current.find((tb) => tb.id === activeTabIdRef.current);
+    const activePane = curTab ? findPane(curTab.root, curTab.activePaneId) : null;
+    if (activePane) {
+      paneHandlesRef.current.get(activePane.sessionId)?.clearBuffer();
+    }
+  }, []);
+
+  const handleFocusAdjacentPane = useCallback(
+    (dir: 'left' | 'right' | 'up' | 'down' | 'next' | 'prev') => {
+      const tid = activeTabIdRef.current;
+      const curTab = tabsRef.current.find((tb) => tb.id === tid);
+      if (!curTab) return;
+      const targetId =
+        dir === 'next'
+          ? cyclePaneId(curTab.root, curTab.activePaneId, 1)
+          : dir === 'prev'
+            ? cyclePaneId(curTab.root, curTab.activePaneId, -1)
+            : findAdjacentPaneId(curTab.root, curTab.activePaneId, dir);
+      if (!targetId || targetId === curTab.activePaneId) return;
+      setTabs((prev) =>
+        prev.map((tb) => (tb.id === tid ? { ...tb, activePaneId: targetId } : tb)),
+      );
+      const targetPane = findPane(curTab.root, targetId);
+      if (targetPane) {
+        requestAnimationFrame(() => {
+          paneHandlesRef.current.get(targetPane.sessionId)?.focus();
+        });
+      }
+    },
+    [],
+  );
+
+  const handlePaneBell = useCallback((sessionId: string) => {
+    if (settingsRef.current?.terminal.notifyBackgroundCommand === false) return;
+    const owner = tabsRef.current.find((tb) =>
+      collectPanes(tb.root).some((p) => p.sessionId === sessionId),
+    );
+    if (!owner) return;
+    if (owner.id !== activeTabIdRef.current || activeSectionRef.current !== 'terminals') {
+      setTabs((prev) =>
+        prev.map((tb) => (tb.id === owner.id ? { ...tb, bgAlert: 'bell' } : tb)),
+      );
+    }
+  }, []);
+
+  const handlePaneBackgroundOutput = useCallback((sessionId: string) => {
+    const owner = tabsRef.current.find((tb) =>
+      collectPanes(tb.root).some((p) => p.sessionId === sessionId),
+    );
+    if (!owner || owner.unreadActivity) return;
+    if (owner.id !== activeTabIdRef.current || activeSectionRef.current !== 'terminals') {
+      setTabs((prev) =>
+        prev.map((tb) =>
+          tb.id === owner.id && !tb.unreadActivity ? { ...tb, unreadActivity: true } : tb,
+        ),
+      );
+    }
+  }, []);
+
+  // Clear unread/background badges whenever the user switches to a tab
+  useEffect(() => {
+    if (activeSection !== 'terminals' || !activeTabId) return;
+    setTabs((prev) => {
+      const target = prev.find((tb) => tb.id === activeTabId);
+      if (!target || (!target.unreadActivity && !target.bgAlert)) return prev;
+      return prev.map((tb) =>
+        tb.id === activeTabId ? { ...tb, unreadActivity: false, bgAlert: null } : tb,
+      );
+    });
+  }, [activeTabId, activeSection]);
 
   const handleToggleZoomPane = useCallback(
     (tabId?: string, paneId?: string) => {
@@ -1308,6 +1566,110 @@ export const App: React.FC = () => {
     },
     [tabs, activeTabId],
   );
+
+  // Listen for native macOS menu bar events and active-session close/quit confirmation
+  useEffect(() => {
+    let unMenu: (() => void) | null = null;
+    let unClose: (() => void) | null = null;
+    let alive = true;
+
+    void Promise.all([
+      onMenuAction((actionId) => {
+        switch (actionId) {
+          case 'open_settings':
+            setSettingsTab('appearance');
+            setSettingsOpen(true);
+            break;
+          case 'check_updates':
+          case 'open_app_updates':
+            setSettingsTab('app');
+            setSettingsOpen(true);
+            break;
+          case 'open_history':
+            setHistoryOpen(true);
+            break;
+          case 'new_tab':
+            void handleNewTab();
+            break;
+          case 'reopen_closed_tab':
+            void handleReopenClosedTab();
+            break;
+          case 'split_right':
+            void handleSplitActivePane('horizontal');
+            break;
+          case 'split_down':
+            void handleSplitActivePane('vertical');
+            break;
+          case 'close_pane': {
+            const cur = tabsRef.current.find((tb) => tb.id === activeTabIdRef.current);
+            if (cur) handleClosePane(cur.activePaneId);
+            break;
+          }
+          case 'find':
+            setActiveSection('terminals');
+            setSearchOpen(true);
+            break;
+          case 'clear_buffer':
+            handleClearActiveBuffer();
+            break;
+          case 'command_palette':
+            setPaletteOpen((v) => !v);
+            break;
+          case 'toggle_sidebar':
+            handleToggleSidebar();
+            break;
+          case 'zoom_in':
+            handleZoomTerminalFont(1);
+            break;
+          case 'zoom_out':
+            handleZoomTerminalFont(-1);
+            break;
+          case 'zoom_reset':
+            handleZoomTerminalFont(0);
+            break;
+          case 'zoom_pane':
+            handleToggleZoomPane();
+            break;
+          case 'prev_tab':
+            handleSwitchTabDelta(-1);
+            break;
+          case 'next_tab':
+            handleSwitchTabDelta(1);
+            break;
+          default:
+            break;
+        }
+      }),
+      onConfirmCloseRequested((req) => {
+        setConfirmCloseDontAsk(false);
+        setConfirmCloseReq(req);
+      }),
+    ]).then(([u1, u2]) => {
+      if (!alive) {
+        u1();
+        u2();
+      } else {
+        unMenu = u1;
+        unClose = u2;
+      }
+    });
+
+    return () => {
+      alive = false;
+      unMenu?.();
+      unClose?.();
+    };
+  }, [
+    handleNewTab,
+    handleReopenClosedTab,
+    handleSplitActivePane,
+    handleClosePane,
+    handleClearActiveBuffer,
+    handleToggleSidebar,
+    handleZoomTerminalFont,
+    handleToggleZoomPane,
+    handleSwitchTabDelta,
+  ]);
 
   const activeSessionId = useMemo(() => {
     const curTab = tabs.find((tb) => tb.id === activeTabId);
@@ -1768,6 +2130,91 @@ export const App: React.FC = () => {
       ) {
         e.preventDefault();
         handleToggleZoomPane();
+      } else if (
+        !paletteOpen &&
+        !historyOpen &&
+        e.metaKey &&
+        e.shiftKey &&
+        !e.altKey &&
+        e.key.toLowerCase() === 'k'
+      ) {
+        e.preventDefault();
+        handleClearActiveBuffer();
+      } else if (
+        !paletteOpen &&
+        !historyOpen &&
+        e.metaKey &&
+        e.shiftKey &&
+        !e.altKey &&
+        e.key.toLowerCase() === 't'
+      ) {
+        e.preventDefault();
+        void handleReopenClosedTab();
+      } else if (
+        !paletteOpen &&
+        !historyOpen &&
+        e.metaKey &&
+        !e.altKey &&
+        !e.ctrlKey &&
+        (e.key === '=' || e.key === '+')
+      ) {
+        e.preventDefault();
+        handleZoomTerminalFont(1);
+      } else if (
+        !paletteOpen &&
+        !historyOpen &&
+        e.metaKey &&
+        !e.altKey &&
+        !e.ctrlKey &&
+        (e.key === '-' || e.key === '_')
+      ) {
+        e.preventDefault();
+        handleZoomTerminalFont(-1);
+      } else if (
+        !paletteOpen &&
+        !historyOpen &&
+        e.metaKey &&
+        !e.altKey &&
+        !e.shiftKey &&
+        !e.ctrlKey &&
+        e.key === '0'
+      ) {
+        e.preventDefault();
+        handleZoomTerminalFont(0);
+      } else if (
+        !paletteOpen &&
+        !historyOpen &&
+        e.metaKey &&
+        e.altKey &&
+        !e.shiftKey &&
+        (e.key === 'ArrowLeft' ||
+          e.key === 'ArrowRight' ||
+          e.key === 'ArrowUp' ||
+          e.key === 'ArrowDown')
+      ) {
+        e.preventDefault();
+        const dir =
+          e.key === 'ArrowLeft'
+            ? 'left'
+            : e.key === 'ArrowRight'
+              ? 'right'
+              : e.key === 'ArrowUp'
+                ? 'up'
+                : 'down';
+        handleFocusAdjacentPane(dir);
+      } else if (
+        !paletteOpen &&
+        !historyOpen &&
+        e.metaKey &&
+        !e.shiftKey &&
+        !e.altKey &&
+        (e.key === '[' || e.key === ']')
+      ) {
+        const curTab = tabs.find((tb) => tb.id === activeTabId);
+        if (curTab && collectPanes(curTab.root).length > 1) {
+          e.preventDefault();
+          handleFocusAdjacentPane(e.key === '[' ? 'prev' : 'next');
+        }
       } else if (e.metaKey && !e.shiftKey && !e.altKey && e.key >= '1' && e.key <= '9') {
         const idx = Number(e.key) - 1;
         if (idx < tabs.length) {
@@ -1800,6 +2247,10 @@ export const App: React.FC = () => {
     handleToggleSidebar,
     handleToggleZoomPane,
     handleCycleBroadcast,
+    handleClearActiveBuffer,
+    handleReopenClosedTab,
+    handleZoomTerminalFont,
+    handleFocusAdjacentPane,
   ]);
 
   const paletteCommands = useMemo<PaletteCommand[]>(() => {
@@ -1927,6 +2378,45 @@ export const App: React.FC = () => {
         keywords: 'zoom maximize restore split pane focus',
         run: () => handleToggleZoomPane(),
       },
+      {
+        id: 'clear-buffer',
+        label: t('palette.clearBuffer'),
+        shortcut: '⌘⇧K',
+        keywords: 'clear buffer screen scrollback reset terminal',
+        run: handleClearActiveBuffer,
+      },
+      {
+        id: 'font-zoom-in',
+        label: t('palette.zoomIn'),
+        shortcut: '⌘+',
+        keywords: 'zoom in font size larger terminal',
+        run: () => handleZoomTerminalFont(1),
+      },
+      {
+        id: 'font-zoom-out',
+        label: t('palette.zoomOut'),
+        shortcut: '⌘-',
+        keywords: 'zoom out font size smaller terminal',
+        run: () => handleZoomTerminalFont(-1),
+      },
+      {
+        id: 'font-zoom-reset',
+        label: t('palette.zoomReset'),
+        shortcut: '⌘0',
+        keywords: 'zoom reset default font size terminal',
+        run: () => handleZoomTerminalFont(0),
+      },
+      ...(closedTabsCount > 0
+        ? [
+            {
+              id: 'reopen-closed-tab',
+              label: t('palette.reopenTab'),
+              shortcut: '⌘⇧T',
+              keywords: 'reopen restore closed tab undo',
+              run: () => void handleReopenClosedTab(),
+            },
+          ]
+        : []),
       {
         id: 'toggle-broadcast',
         label: t('broadcast.title'),
@@ -2105,6 +2595,10 @@ export const App: React.FC = () => {
     handleLaunchPreset,
     workspacePresets,
     handleSaveSettings,
+    handleClearActiveBuffer,
+    handleZoomTerminalFont,
+    handleReopenClosedTab,
+    closedTabsCount,
   ]);
 
   const registerHandle = useCallback(
@@ -2194,6 +2688,11 @@ export const App: React.FC = () => {
           }}
           onCloseTab={handleCloseTab}
           onCloseOtherTabs={handleCloseOtherTabs}
+          onCloseTabsToRight={handleCloseTabsToRight}
+          onDuplicateTab={(tid) => void handleDuplicateTab(tid)}
+          onTogglePinTab={handleTogglePinTab}
+          onReopenClosedTab={() => void handleReopenClosedTab()}
+          canReopenClosedTab={closedTabsCount > 0}
           onReorderTabs={handleReorderTabs}
           onRenameTab={handleRenameTab}
           onNewTab={() => void handleNewTab()}
@@ -2310,8 +2809,19 @@ export const App: React.FC = () => {
 
           {tabs.length === 0 && activeSection === 'terminals' && (
             <div className="placeholder-view">
-              <div className="placeholder-card">
+              <div className="placeholder-card empty-stage-card">
+                <img
+                  className="empty-stage-logo"
+                  src="/flip-logo.png"
+                  alt="flip"
+                  width={44}
+                  height={44}
+                  draggable={false}
+                />
                 <h2>flip</h2>
+                <p className="muted-text" style={{ margin: '0 0 14px', fontSize: 12.5 }}>
+                  Local-first terminal &amp; SSH instrument
+                </p>
                 <div className="pane-ended-actions">
                   <button className="btn-primary" onClick={() => void handleNewTab()}>
                     + {t('nav.newLocal')} (⌘T)
@@ -2322,6 +2832,26 @@ export const App: React.FC = () => {
                   >
                     {t('nav.hosts')}
                   </button>
+                  <button
+                    className="btn-ghost"
+                    onClick={() => setPaletteOpen(true)}
+                  >
+                    {t('tab.commandPalette')} (⌘K)
+                  </button>
+                  {closedTabsCount > 0 && (
+                    <button
+                      className="btn-ghost"
+                      onClick={() => void handleReopenClosedTab()}
+                    >
+                      {t('tab.reopenClosed')} (⌘⇧T)
+                    </button>
+                  )}
+                </div>
+                <div className="empty-stage-kbs">
+                  <span><kbd>⌘T</kbd> {t('tab.new')}</span>
+                  <span><kbd>⌘K</kbd> {t('tab.commandPalette')}</span>
+                  <span><kbd>⌘D</kbd> {t('tab.splitRight')}</span>
+                  <span><kbd>⌘,</kbd> {t('nav.settings')}</span>
                 </div>
               </div>
             </div>
@@ -2386,6 +2916,11 @@ export const App: React.FC = () => {
                     setActiveSection('sftp');
                   }}
                   onToggleRecording={(sid) => void handleToggleRecording(sid)}
+                  onSplitRight={() => void handleSplitActivePane('horizontal', tab.id)}
+                  onSplitDown={() => void handleSplitActivePane('vertical', tab.id)}
+                  onOpenSearch={() => setSearchOpen(true)}
+                  onBell={handlePaneBell}
+                  onBackgroundOutput={handlePaneBackgroundOutput}
                   onNotify={pushToast}
                   onRegisterHandle={registerHandle}
                   onFirstOutput={handleFirstOutput}
@@ -2567,6 +3102,72 @@ export const App: React.FC = () => {
               </div>
             </form>
           </div>
+        </div>
+      )}
+
+      {confirmCloseReq && (
+        <div className="modal-backdrop" onMouseDown={() => setConfirmCloseReq(null)}>
+          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h3>{t('closeGuard.title')}</h3>
+            </div>
+            <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <p className="muted-text" style={{ margin: 0, fontSize: 12.5 }}>
+                {t('closeGuard.desc')}
+              </p>
+              <div className="warn-box mono-xs">
+                {confirmCloseReq.activeSshCount > 0 && (
+                  <div>• {t('closeGuard.activeSsh')}: {confirmCloseReq.activeSshCount}</div>
+                )}
+                {confirmCloseReq.activeTunnelCount > 0 && (
+                  <div>• {t('closeGuard.activeTunnels')}: {confirmCloseReq.activeTunnelCount}</div>
+                )}
+              </div>
+              <label className="check-row" style={{ fontSize: 12 }}>
+                <input
+                  type="checkbox"
+                  checked={confirmCloseDontAsk}
+                  onChange={(e) => setConfirmCloseDontAsk(e.target.checked)}
+                />
+                <span>{t('closeGuard.dontAsk')}</span>
+              </label>
+            </div>
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => setConfirmCloseReq(null)}
+              >
+                {t('auth.cancel')}
+              </button>
+              <button
+                type="button"
+                className="btn-danger"
+                onClick={() => {
+                  const req = confirmCloseReq;
+                  setConfirmCloseReq(null);
+                  const persist =
+                    confirmCloseDontAsk && settings
+                      ? handleSaveSettings({
+                          ...settings,
+                          terminal: { ...settings.terminal, confirmOnClose: false },
+                        })
+                      : Promise.resolve();
+                  void persist.finally(() => {
+                    void confirmAppExit(req.isQuit);
+                  });
+                }}
+              >
+                {confirmCloseReq.isQuit ? t('closeGuard.confirmQuit') : t('closeGuard.confirm')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {fontZoomHud && (
+        <div className="font-zoom-hud tabular-nums" role="status">
+          {fontZoomHud}
         </div>
       )}
 

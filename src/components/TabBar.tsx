@@ -1,10 +1,12 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Bell,
   Columns2,
   LayoutGrid,
   Maximize2,
   Minimize2,
   PanelLeft,
+  Pin,
   Plus,
   Radio,
   Rows2,
@@ -29,6 +31,11 @@ interface TabBarProps {
   onSelectTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
   onCloseOtherTabs: (tabId: string) => void;
+  onCloseTabsToRight?: (tabId: string) => void;
+  onDuplicateTab?: (tabId: string) => void;
+  onTogglePinTab?: (tabId: string) => void;
+  onReopenClosedTab?: () => void;
+  canReopenClosedTab?: boolean;
   onReorderTabs: (fromId: string, toId: string) => void;
   onRenameTab: (tabId: string, nextTitle: string) => void;
   onNewTab: () => void;
@@ -57,6 +64,11 @@ export const TabBar: React.FC<TabBarProps> = ({
   onSelectTab,
   onCloseTab,
   onCloseOtherTabs,
+  onCloseTabsToRight,
+  onDuplicateTab,
+  onTogglePinTab,
+  onReopenClosedTab,
+  canReopenClosedTab = false,
   onReorderTabs,
   onRenameTab,
   onNewTab,
@@ -77,8 +89,36 @@ export const TabBar: React.FC<TabBarProps> = ({
   const [editValue, setEditValue] = useState('');
   const [ctxMenu, setCtxMenu] = useState<{ tabId: string; x: number; y: number } | null>(null);
   const [presetsPos, setPresetsPos] = useState<{ x: number; y: number } | null>(null);
+  const [fadeLeft, setFadeLeft] = useState(false);
+  const [fadeRight, setFadeRight] = useState(false);
+  const stripRef = useRef<HTMLDivElement | null>(null);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const renameCancelledRef = useRef(false);
+
+  const updateScrollFades = useCallback(() => {
+    const el = stripRef.current;
+    if (!el) return;
+    setFadeLeft(el.scrollLeft > 4);
+    setFadeRight(el.scrollLeft + el.clientWidth < el.scrollWidth - 4);
+  }, []);
+
+  useEffect(() => {
+    updateScrollFades();
+    const el = stripRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(updateScrollFades);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [tabs.length, sidebarCollapsed, updateScrollFades]);
+
+  useEffect(() => {
+    const el = stripRef.current;
+    if (!el) return;
+    const activeEl = el.querySelector<HTMLElement>('.tab-item.active');
+    activeEl?.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
+    const tmr = window.setTimeout(updateScrollFades, 180);
+    return () => window.clearTimeout(tmr);
+  }, [activeTabId, tabs.length, updateScrollFades]);
 
   useEffect(() => {
     if (!ctxMenu && !presetsPos) return;
@@ -147,7 +187,21 @@ export const TabBar: React.FC<TabBarProps> = ({
             <PanelLeft size={15} strokeWidth={1.65} />
           </button>
         )}
-        <div className="tabs-strip" role="tablist" data-tauri-drag-region>
+        <div
+          ref={stripRef}
+          className={`tabs-strip ${fadeLeft ? 'has-fade-left' : ''} ${fadeRight ? 'has-fade-right' : ''}`}
+          role="tablist"
+          data-tauri-drag-region
+          onScroll={updateScrollFades}
+          onWheel={(e) => {
+            const el = stripRef.current;
+            if (!el || el.scrollWidth <= el.clientWidth) return;
+            if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+              el.scrollLeft += e.deltaY;
+              updateScrollFades();
+            }
+          }}
+        >
           {tabs.map((tab) => {
             const panes = collectPanes(tab.root);
             const activePane = panes.find((p) => p.id === tab.activePaneId) ?? panes[0];
@@ -173,7 +227,7 @@ export const TabBar: React.FC<TabBarProps> = ({
                 role="tab"
                 aria-selected={isActive}
                 draggable={editingTabId !== tab.id}
-                className={`tab-item ${isActive ? 'active' : ''} ${dragOverId === tab.id ? 'drag-over' : ''}`}
+                className={`tab-item ${isActive ? 'active' : ''} ${tab.pinned ? 'is-pinned' : ''} ${dragOverId === tab.id ? 'drag-over' : ''}`}
                 onDragStart={() => setDragTabId(tab.id)}
                 onDragOver={(e) => {
                   e.preventDefault();
@@ -216,6 +270,7 @@ export const TabBar: React.FC<TabBarProps> = ({
                 }}
               >
                 <span className={dotClass} />
+                {tab.pinned && <Pin size={10} strokeWidth={2} className="tab-pin-icon" />}
                 {tab.mcpClientName && (
                   <span
                     className="tab-mcp-badge"
@@ -252,17 +307,30 @@ export const TabBar: React.FC<TabBarProps> = ({
                 {panes.length > 1 && (
                   <span className="tab-pane-count">{panes.length}</span>
                 )}
-                <button
-                  type="button"
-                  className="tab-close-btn"
-                  title={t('tab.close')}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onCloseTab(tab.id);
-                  }}
-                >
-                  <X size={11} strokeWidth={2} />
-                </button>
+                {!isActive && tab.bgAlert && (
+                  <span
+                    className={`tab-bg-badge tone-${tab.bgAlert}`}
+                    title={tab.bgAlert === 'bell' ? 'Bell' : tab.bgAlert === 'err' ? 'Command failed' : 'Command finished'}
+                  >
+                    {tab.bgAlert === 'bell' ? <Bell size={9} /> : null}
+                  </span>
+                )}
+                {!isActive && !tab.bgAlert && tab.unreadActivity && (
+                  <span className="tab-unread-dot" />
+                )}
+                {!tab.pinned && (
+                  <button
+                    type="button"
+                    className="tab-close-btn"
+                    title={t('tab.close')}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onCloseTab(tab.id);
+                    }}
+                  >
+                    <X size={11} strokeWidth={2} />
+                  </button>
+                )}
               </div>
             );
           })}
@@ -436,6 +504,30 @@ export const TabBar: React.FC<TabBarProps> = ({
           >
             <span>{t('tab.rename')}</span>
           </button>
+          {onDuplicateTab && (
+            <button
+              type="button"
+              className="ui-ctx-item"
+              onClick={() => {
+                onDuplicateTab(ctxTab.id);
+                setCtxMenu(null);
+              }}
+            >
+              <span>{t('tab.duplicate')}</span>
+            </button>
+          )}
+          {onTogglePinTab && (
+            <button
+              type="button"
+              className="ui-ctx-item"
+              onClick={() => {
+                onTogglePinTab(ctxTab.id);
+                setCtxMenu(null);
+              }}
+            >
+              <span>{ctxTab.pinned ? t('tab.unpin') : t('tab.pin')}</span>
+            </button>
+          )}
           {ctxSession?.kind === 'ssh' && ctxSession.hostId && onOpenSftpForTab && (
             <button
               type="button"
@@ -446,6 +538,19 @@ export const TabBar: React.FC<TabBarProps> = ({
               }}
             >
               <span>{t('tab.openSftpHere')}</span>
+            </button>
+          )}
+          {canReopenClosedTab && onReopenClosedTab && (
+            <button
+              type="button"
+              className="ui-ctx-item"
+              onClick={() => {
+                onReopenClosedTab();
+                setCtxMenu(null);
+              }}
+            >
+              <span>{t('tab.reopenClosed')}</span>
+              <kbd>⌘⇧T</kbd>
             </button>
           )}
           <div className="ui-ctx-sep" />
@@ -459,6 +564,18 @@ export const TabBar: React.FC<TabBarProps> = ({
               }}
             >
               <span>{t('tab.closeOthers')}</span>
+            </button>
+          )}
+          {onCloseTabsToRight && tabs.findIndex((tb) => tb.id === ctxTab.id) < tabs.length - 1 && (
+            <button
+              type="button"
+              className="ui-ctx-item"
+              onClick={() => {
+                onCloseTabsToRight(ctxTab.id);
+                setCtxMenu(null);
+              }}
+            >
+              <span>{t('tab.closeRight')}</span>
             </button>
           )}
           <button

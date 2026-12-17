@@ -1,14 +1,21 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  ArrowDown,
+  Check,
+  Columns2,
+  Copy,
   Cpu,
   Download,
+  Eraser,
   FolderOpen,
   Layers,
   Maximize2,
   Minimize2,
   Radio,
+  Rows2,
   ScrollText,
+  Search,
   Upload,
   X,
 } from 'lucide-react';
@@ -61,6 +68,7 @@ import { InlineSftpDrawer } from './InlineSftpDrawer';
 export interface TerminalPaneHandle {
   focus: () => void;
   pasteText: (text: string) => void;
+  clearBuffer: () => void;
   getDimensions: () => { cols: number; rows: number };
   getRendererMode: () => 'webgl' | 'dom';
   getLineText: (lineIndex: number) => string;
@@ -100,6 +108,11 @@ interface TerminalPaneProps {
   onClosePane: (paneId: string) => void;
   onOpenSftp?: (hostId: string, sessionId: string, cwd?: string | null) => void;
   onToggleRecording?: (sessionId: string) => void;
+  onSplitRight?: () => void;
+  onSplitDown?: () => void;
+  onOpenSearch?: () => void;
+  onBell?: (sessionId: string) => void;
+  onBackgroundOutput?: (sessionId: string) => void;
   onNotify?: (text: string, tone?: 'ok' | 'info' | 'warn' | 'danger') => void;
   onRegisterHandle?: (sessionId: string, handle: TerminalPaneHandle | null) => void;
   onFirstOutput?: (sessionId: string) => void;
@@ -107,6 +120,40 @@ interface TerminalPaneProps {
 
 const ACK_BATCH_BYTES = 64 * 1024;
 const URL_REGEX = /https?:\/\/[^\s<>"'`)\]]+/g;
+
+function formatCompactPath(raw: string, maxLen = 36): string {
+  if (!raw || raw.length <= maxLen) return raw;
+  const parts = raw.split('/').filter(Boolean);
+  if (parts.length <= 2) {
+    return `${raw.slice(0, 12)}…${raw.slice(-(maxLen - 13))}`;
+  }
+  const tail = parts.slice(-2).join('/');
+  const head = raw.startsWith('~') ? '~' : raw.startsWith('/') ? `/${parts[0]}` : parts[0];
+  const compact = `${head}/…/${tail}`;
+  if (compact.length <= maxLen) return compact;
+  return `…/${parts[parts.length - 1]}`.slice(0, maxLen);
+}
+
+const SSH_HANDSHAKE_STEPS: Array<{ key: string; label: string; stages: string[] }> = [
+  { key: 'dns', label: 'DNS', stages: ['resolving'] },
+  { key: 'tcp', label: 'TCP', stages: ['tcp_connecting', 'proxy_tunnel'] },
+  { key: 'kex', label: 'KEX', stages: ['handshaking', 'host_key_verify'] },
+  { key: 'auth', label: 'AUTH', stages: ['authenticating'] },
+  { key: 'shell', label: 'SHELL', stages: ['opening_shell', 'connected'] },
+];
+
+function sshStageIndex(stage?: string | null): number {
+  if (!stage) return 0;
+  const idx = SSH_HANDSHAKE_STEPS.findIndex((s) => s.stages.includes(stage));
+  return idx >= 0 ? idx : 0;
+}
+
+function statBarTone(pct: number | null): string {
+  if (pct === null) return 'ok';
+  if (pct >= 85) return 'danger';
+  if (pct >= 65) return 'warn';
+  return 'ok';
+}
 
 export const TerminalPane: React.FC<TerminalPaneProps> = ({
   paneId,
@@ -138,6 +185,11 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   onClosePane,
   onOpenSftp,
   onToggleRecording,
+  onSplitRight,
+  onSplitDown,
+  onOpenSearch,
+  onBell,
+  onBackgroundOutput,
   onNotify,
   onRegisterHandle,
   onFirstOutput,
@@ -157,6 +209,10 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   onFirstOutputRef.current = onFirstOutput;
   const onNotifyRef = useRef(onNotify);
   onNotifyRef.current = onNotify;
+  const onBellRef = useRef(onBell);
+  onBellRef.current = onBell;
+  const onBackgroundOutputRef = useRef(onBackgroundOutput);
+  onBackgroundOutputRef.current = onBackgroundOutput;
   const tRef = useRef(t);
   tRef.current = t;
 
@@ -387,12 +443,27 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [searchRegex, setSearchRegex] = useState(false);
   const [searchCase, setSearchCase] = useState(false);
+  const [searchWholeWord, setSearchWholeWord] = useState(false);
+  const [searchResults, setSearchResults] = useState<{ index: number; count: number } | null>(null);
+  const [scrolledUp, setScrolledUp] = useState(false);
+  const [hasNewOutput, setHasNewOutput] = useState(false);
+  const [bellFlash, setBellFlash] = useState(false);
+  const [termCtxMenu, setTermCtxMenu] = useState<{
+    x: number;
+    y: number;
+    hasSelection: boolean;
+  } | null>(null);
+  const [connectElapsedSec, setConnectElapsedSec] = useState(0);
 
+  const scrolledUpRef = useRef(false);
+  const lastSentDimsRef = useRef<{ cols: number; rows: number }>({ cols: 0, rows: 0 });
   const receivedBytesRef = useRef(0);
   const recentTextRef = useRef('');
   const firstOutputFiredRef = useRef(false);
   const osc52BlockedNotifiedRef = useRef(false);
   const chunkListenersRef = useRef<Set<(text: string) => void>>(new Set());
+  const themeRef = useRef(theme);
+  themeRef.current = theme;
 
   const handlePasteFromClipboard = useCallback(async () => {
     const term = termRef.current;
@@ -468,9 +539,9 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
     let disposed = false;
     let unackedBytes = 0;
-    let lastCols = 0;
-    let lastRows = 0;
     let resizeRaf = 0;
+    let resizeSendTimer: number | null = null;
+    lastSentDimsRef.current = { cols: 0, rows: 0 };
     const decoder = new TextDecoder('utf-8', { fatal: false });
     receivedBytesRef.current = 0;
     recentTextRef.current = '';
@@ -486,6 +557,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       cursorBlink: curSettings.terminal.cursorBlink,
       macOptionIsMeta: curSettings.terminal.macOptionIsMeta,
       allowProposedApi: true,
+      overviewRuler: { width: 8 },
       theme: buildXtermTheme(theme),
     });
 
@@ -494,6 +566,35 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     term.loadAddon(fitAddon);
     term.loadAddon(searchAddon);
     term.open(host);
+
+    const searchResDisposable = searchAddon.onDidChangeResults((ev) => {
+      if (!disposed) {
+        setSearchResults({ index: ev.resultIndex, count: ev.resultCount });
+      }
+    });
+
+    let bellTimer: number | null = null;
+    const bellDisposable = term.onBell(() => {
+      if (disposed) return;
+      onBellRef.current?.(sessionId);
+      if (settingsRef.current.terminal.bell !== false || isTabActiveRef.current) {
+        setBellFlash(true);
+        if (bellTimer !== null) window.clearTimeout(bellTimer);
+        bellTimer = window.setTimeout(() => setBellFlash(false), 240);
+      }
+    });
+
+    const updateScrollState = () => {
+      if (disposed) return;
+      const buf = term.buffer.active;
+      const isUp = buf.type === 'normal' && buf.baseY - buf.viewportY >= 2;
+      if (scrolledUpRef.current !== isUp) {
+        scrolledUpRef.current = isUp;
+        setScrolledUp(isUp);
+        if (!isUp) setHasNewOutput(false);
+      }
+    };
+    const scrollDisposable = term.onScroll(updateScrollState);
 
     termRef.current = term;
     fitRef.current = fitAddon;
@@ -644,6 +745,12 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           lower === ',' ||
           ev.key === '[' ||
           ev.key === ']' ||
+          ev.key === '=' ||
+          ev.key === '+' ||
+          ev.key === '-' ||
+          ev.key === '_' ||
+          ev.key === '0' ||
+          (ev.altKey && ev.key.startsWith('Arrow')) ||
           (ev.shiftKey && ev.key === 'Enter') ||
           (ev.key >= '1' && ev.key <= '9')
         ) {
@@ -705,15 +812,34 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       }
     });
 
-    const syncFit = () => {
+    const syncFit = (immediateSend = false) => {
       if (disposed || !host.offsetWidth || !host.offsetHeight) return;
       try {
         fitAddon.fit();
-        if (term.cols !== lastCols || term.rows !== lastRows) {
-          lastCols = term.cols;
-          lastRows = term.rows;
-          setTermDims({ cols: term.cols, rows: term.rows });
-          void resizeSession(sessionId, term.cols, term.rows);
+        const cols = term.cols;
+        const rows = term.rows;
+        if (cols !== lastSentDimsRef.current.cols || rows !== lastSentDimsRef.current.rows) {
+          setTermDims({ cols, rows });
+          if (immediateSend) {
+            if (resizeSendTimer !== null) {
+              window.clearTimeout(resizeSendTimer);
+              resizeSendTimer = null;
+            }
+            lastSentDimsRef.current = { cols, rows };
+            void resizeSession(sessionId, cols, rows);
+          } else {
+            if (resizeSendTimer !== null) window.clearTimeout(resizeSendTimer);
+            resizeSendTimer = window.setTimeout(() => {
+              resizeSendTimer = null;
+              if (disposed) return;
+              const c = term.cols;
+              const r = term.rows;
+              if (c !== lastSentDimsRef.current.cols || r !== lastSentDimsRef.current.rows) {
+                lastSentDimsRef.current = { cols: c, rows: r };
+                void resizeSession(sessionId, c, r);
+              }
+            }, 45);
+          }
         }
       } catch {
         // ignore transient layout errors
@@ -722,14 +848,14 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
     const resizeObserver = new ResizeObserver(() => {
       if (resizeRaf) cancelAnimationFrame(resizeRaf);
-      resizeRaf = requestAnimationFrame(syncFit);
+      resizeRaf = requestAnimationFrame(() => syncFit(false));
     });
     resizeObserver.observe(host);
 
     // Fit synchronously BEFORE attaching the session stream so xterm never renders
     // initial shell/PROMPT_SP bytes at its default 80x24 size before the first layout pass.
-    syncFit();
-    requestAnimationFrame(syncFit);
+    syncFit(true);
+    requestAnimationFrame(() => syncFit(true));
 
     void sessionAttach(sessionId, (chunk: Uint8Array) => {
       if (disposed || chunk.byteLength === 0) return;
@@ -748,6 +874,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       if (!firstOutputFiredRef.current) {
         firstOutputFiredRef.current = true;
         onFirstOutputRef.current?.(sessionId);
+      } else if (!isTabActiveRef.current) {
+        onBackgroundOutputRef.current?.(sessionId);
       }
 
       const activeRules = highlightRulesRef.current;
@@ -768,6 +896,9 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
       term.write(writePayload, () => {
         if (disposed) return;
+        if (scrolledUpRef.current) {
+          setHasNewOutput(true);
+        }
         unackedBytes += len;
         if (unackedBytes >= ACK_BATCH_BYTES) {
           const toAck = unackedBytes;
@@ -804,6 +935,13 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     onRegisterHandle?.(sessionId, {
       focus: () => term.focus(),
       pasteText: (text: string) => term.paste(text),
+      clearBuffer: () => {
+        term.clear();
+        term.scrollToBottom();
+        scrolledUpRef.current = false;
+        setScrolledUp(false);
+        setHasNewOutput(false);
+      },
       getDimensions: () => ({ cols: term.cols, rows: term.rows }),
       getRendererMode: () => rendererModeRef.current,
       getLineText: (idx: number) =>
@@ -836,9 +974,14 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       disposed = true;
       onRegisterHandle?.(sessionId, null);
       window.clearInterval(ackFlushTimer);
+      if (resizeSendTimer !== null) window.clearTimeout(resizeSendTimer);
+      if (bellTimer !== null) window.clearTimeout(bellTimer);
       if (resizeRaf) cancelAnimationFrame(resizeRaf);
       resizeObserver.disconnect();
       dismissAutocomplete();
+      searchResDisposable.dispose();
+      bellDisposable.dispose();
+      scrollDisposable.dispose();
       osc52Disposable.dispose();
       osc133Disposable.dispose();
       linkDisposable.dispose();
@@ -905,8 +1048,14 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       requestAnimationFrame(() => {
         try {
           fit.fit();
-          setTermDims({ cols: term.cols, rows: term.rows });
-          void resizeSession(sessionId, term.cols, term.rows);
+          if (
+            term.cols !== lastSentDimsRef.current.cols ||
+            term.rows !== lastSentDimsRef.current.rows
+          ) {
+            lastSentDimsRef.current = { cols: term.cols, rows: term.rows };
+            setTermDims({ cols: term.cols, rows: term.rows });
+            void resizeSession(sessionId, term.cols, term.rows);
+          }
         } catch {
           // ignore
         }
@@ -926,18 +1075,65 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     }
   }, [searchOpen, isPaneFocused, isTabActive]);
 
+  useEffect(() => {
+    if (!termCtxMenu) return;
+    const close = () => setTermCtxMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close();
+    };
+    window.addEventListener('click', close);
+    window.addEventListener('blur', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('blur', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [termCtxMenu]);
+
+  useEffect(() => {
+    if (sessionInfo?.kind !== 'ssh' || sessionInfo?.state !== 'starting') {
+      setConnectElapsedSec(0);
+      return;
+    }
+    const t0 = Date.now();
+    const timer = window.setInterval(() => {
+      setConnectElapsedSec(Number(((Date.now() - t0) / 1000).toFixed(1)));
+    }, 100);
+    return () => window.clearInterval(timer);
+  }, [sessionInfo?.kind, sessionInfo?.state]);
+
+  const buildSearchDecorations = useCallback(() => {
+    const accent = themeRef.current.colors.uiAccent || '#58a6ff';
+    return {
+      matchBackground: '#eab30844',
+      matchBorder: '#eab30888',
+      matchOverviewRuler: '#eab308aa',
+      activeMatchBackground: accent,
+      activeMatchBorder: accent,
+      activeMatchColorOverviewRuler: accent,
+    };
+  }, []);
+
   const runSearch = useCallback(
-    (direction: 'next' | 'prev', query = searchQuery) => {
+    (
+      direction: 'next' | 'prev',
+      query = searchQuery,
+      overrides?: { regex?: boolean; caseSensitive?: boolean; wholeWord?: boolean },
+    ) => {
       const addon = searchRef.current;
       if (!addon) return;
       if (!query) {
         addon.clearDecorations();
+        setSearchResults(null);
         return;
       }
       const opts = {
-        regex: searchRegex,
-        caseSensitive: searchCase,
+        regex: overrides?.regex ?? searchRegex,
+        caseSensitive: overrides?.caseSensitive ?? searchCase,
+        wholeWord: overrides?.wholeWord ?? searchWholeWord,
         incremental: direction === 'next',
+        decorations: buildSearchDecorations(),
       };
       if (direction === 'next') {
         addon.findNext(query, opts);
@@ -945,19 +1141,41 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         addon.findPrevious(query, opts);
       }
     },
-    [searchQuery, searchRegex, searchCase],
+    [searchQuery, searchRegex, searchCase, searchWholeWord, buildSearchDecorations],
   );
 
   const handleCloseSearch = () => {
     searchRef.current?.clearDecorations();
+    setSearchResults(null);
     onCloseSearch();
     termRef.current?.focus();
   };
 
   const handleContextMenu = (e: React.MouseEvent) => {
+    e.preventDefault();
     if (settings.terminal.rightClickPaste) {
-      e.preventDefault();
       void handlePasteFromClipboard();
+      return;
+    }
+    onFocusPane(paneId);
+    const hasSel = Boolean(termRef.current?.hasSelection());
+    setTermCtxMenu({
+      x: Math.max(8, Math.min(e.clientX, window.innerWidth - 220)),
+      y: Math.max(8, Math.min(e.clientY, window.innerHeight - 310)),
+      hasSelection: hasSel,
+    });
+  };
+
+  const handleHostMouseUp = () => {
+    if (!settingsRef.current.terminal.copyOnSelect) return;
+    const term = termRef.current;
+    if (term && term.hasSelection()) {
+      const sel = term.getSelection();
+      if (sel) {
+        void clipboardWriteText(sel).then(() => {
+          onNotifyRef.current?.(tRef.current('pane.copied'), 'ok');
+        });
+      }
     }
   };
 
@@ -1066,7 +1284,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
   return (
     <div
-      className={`terminal-pane ${isPaneFocused ? 'is-focused' : isSplitPane ? 'is-unfocused-split' : ''} ${isBroadcastTarget ? 'is-broadcast-target' : ''}`}
+      className={`terminal-pane ${isPaneFocused ? 'is-focused' : isSplitPane ? 'is-unfocused-split' : ''} ${isBroadcastTarget ? 'is-broadcast-target' : ''} ${bellFlash ? 'is-bell-flash' : ''}`}
       onMouseDown={() => onFocusPane(paneId)}
       onContextMenu={handleContextMenu}
     >
@@ -1138,31 +1356,65 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       )}
 
       {isSsh && isStarting && (
-        <div className="pane-banner pane-banner-info">
-          <span>
-            {sessionInfo?.connectionStage === 'reconnecting'
-              ? `${t('pane.reconnecting')} (#${sessionInfo.reconnectAttempt}/5)…`
-              : `${t('pane.connecting')} ${sessionInfo?.shell ?? ''} (${sessionInfo?.connectionStage ?? 'resolving'})…`}
-          </span>
-          <div className="pane-ended-actions">
-            <button
-              className="pane-banner-btn"
-              onClick={() => setLogsOpen((v) => !v)}
-            >
-              {t('pane.logs')} ({connectionLogs.length})
-            </button>
-            <button
-              className="pane-banner-btn"
-              onClick={() => onClosePane(paneId)}
-            >
-              {t('pane.cancelConnect')}
-            </button>
+        <div className="ssh-connect-overlay" onMouseDown={(e) => e.stopPropagation()}>
+          <div className="ssh-connect-card">
+            <div className="ssh-connect-head">
+              <div className="ssh-connect-title-wrap">
+                <span className="status-dot status-starting" />
+                <strong>
+                  {sessionInfo?.connectionStage === 'reconnecting'
+                    ? `${t('pane.reconnecting')} (#${sessionInfo.reconnectAttempt}/5)`
+                    : sessionInfo?.title || sessionInfo?.shell || 'SSH'}
+                </strong>
+              </div>
+              <span className="mono-xs muted-text tabular-nums">{connectElapsedSec.toFixed(1)}s</span>
+            </div>
+            {sessionInfo?.shell && (
+              <div className="ssh-connect-sub mono-xs muted-text">{sessionInfo.shell}</div>
+            )}
+            <div className="ssh-stage-stepper">
+              {SSH_HANDSHAKE_STEPS.map((st, idx) => {
+                const activeIdx = sshStageIndex(sessionInfo?.connectionStage);
+                const done = idx < activeIdx;
+                const active = idx === activeIdx;
+                return (
+                  <div
+                    key={st.key}
+                    className={`ssh-stage-pill ${done ? 'is-done' : active ? 'is-active' : ''}`}
+                  >
+                    <span className="ssh-stage-dot">
+                      {done ? <Check size={9} strokeWidth={2.6} /> : idx + 1}
+                    </span>
+                    <span>{st.label}</span>
+                  </div>
+                );
+              })}
+            </div>
+            <div className="ssh-connect-actions">
+              <button
+                type="button"
+                className="btn-ghost btn-xs"
+                onClick={() => setLogsOpen((v) => !v)}
+              >
+                <ScrollText size={12} /> {t('pane.logs')} ({connectionLogs.length})
+              </button>
+              <button
+                type="button"
+                className="btn-ghost btn-xs text-danger"
+                onClick={() => onClosePane(paneId)}
+              >
+                {t('pane.cancelConnect')}
+              </button>
+            </div>
           </div>
         </div>
       )}
 
       {searchOpen && isPaneFocused && (
-        <div className="pane-search-bar" onMouseDown={(e) => e.stopPropagation()}>
+        <div
+          className={`pane-search-bar ${searchQuery && searchResults && searchResults.count === 0 ? 'is-no-match' : ''}`}
+          onMouseDown={(e) => e.stopPropagation()}
+        >
           <input
             ref={searchInputRef}
             className="pane-search-input"
@@ -1183,35 +1435,53 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               }
             }}
           />
+          {searchQuery && searchResults && (
+            <span
+              className={`search-match-count tabular-nums ${searchResults.count === 0 ? 'is-empty' : ''}`}
+            >
+              {searchResults.count > 0
+                ? `${searchResults.index + 1} / ${searchResults.count}`
+                : '0 / 0'}
+            </span>
+          )}
           <button
+            type="button"
             className={`search-toggle ${searchCase ? 'active' : ''}`}
             title={t('pane.searchCase')}
             onClick={() => {
               const next = !searchCase;
               setSearchCase(next);
-              searchRef.current?.findNext(searchQuery, {
-                regex: searchRegex,
-                caseSensitive: next,
-              });
+              runSearch('next', searchQuery, { caseSensitive: next });
             }}
           >
             Aa
           </button>
           <button
+            type="button"
+            className={`search-toggle ${searchWholeWord ? 'active' : ''}`}
+            title={t('pane.searchWholeWord')}
+            onClick={() => {
+              const next = !searchWholeWord;
+              setSearchWholeWord(next);
+              runSearch('next', searchQuery, { wholeWord: next });
+            }}
+          >
+            W
+          </button>
+          <button
+            type="button"
             className={`search-toggle ${searchRegex ? 'active' : ''}`}
             title={t('pane.searchRegex')}
             onClick={() => {
               const next = !searchRegex;
               setSearchRegex(next);
-              searchRef.current?.findNext(searchQuery, {
-                regex: next,
-                caseSensitive: searchCase,
-              });
+              runSearch('next', searchQuery, { regex: next });
             }}
           >
             .*
           </button>
           <button
+            type="button"
             className="search-nav-btn"
             title={t('pane.searchPrev')}
             onClick={() => runSearch('prev')}
@@ -1219,13 +1489,19 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
             ↑
           </button>
           <button
+            type="button"
             className="search-nav-btn"
             title={t('pane.searchNext')}
             onClick={() => runSearch('next')}
           >
             ↓
           </button>
-          <button className="search-nav-btn" title={t('pane.close')} onClick={handleCloseSearch}>
+          <button
+            type="button"
+            className="search-nav-btn"
+            title={t('pane.close')}
+            onClick={handleCloseSearch}
+          >
             <X size={12} />
           </button>
         </div>
@@ -1234,10 +1510,166 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       <div
         className="terminal-host"
         ref={containerRef}
+        onMouseUp={handleHostMouseUp}
         onPaste={(e) => {
           e.preventDefault();
         }}
       />
+
+      {scrolledUp && !isEnded && (
+        <button
+          type="button"
+          className={`scroll-bottom-pill ${hasNewOutput ? 'has-new' : ''}`}
+          onMouseDown={(e) => e.stopPropagation()}
+          onClick={() => {
+            termRef.current?.scrollToBottom();
+            scrolledUpRef.current = false;
+            setScrolledUp(false);
+            setHasNewOutput(false);
+            termRef.current?.focus();
+          }}
+        >
+          {hasNewOutput && <span className="scroll-new-dot" />}
+          <ArrowDown size={12} strokeWidth={2.1} />
+          <span>{hasNewOutput ? t('pane.newOutput') : t('pane.scrollBottom')}</span>
+        </button>
+      )}
+
+      {termCtxMenu && (
+        <div
+          className="ui-ctx-menu"
+          style={{ left: termCtxMenu.x, top: termCtxMenu.y, minWidth: 204 }}
+          onMouseDown={(e) => e.stopPropagation()}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            className="ui-ctx-item"
+            disabled={!termCtxMenu.hasSelection}
+            onClick={() => {
+              const sel = termRef.current?.getSelection() ?? '';
+              if (sel) {
+                void clipboardWriteText(sel);
+                termRef.current?.clearSelection();
+                onNotify?.(t('pane.copied'), 'ok');
+              }
+              setTermCtxMenu(null);
+              termRef.current?.focus();
+            }}
+          >
+            <span className="ctx-item-label"><Copy size={12} /> {t('pane.ctxCopy')}</span>
+            <kbd className="ctx-kbd">⌘C</kbd>
+          </button>
+          <button
+            type="button"
+            className="ui-ctx-item"
+            onClick={() => {
+              setTermCtxMenu(null);
+              void handlePasteFromClipboard();
+              termRef.current?.focus();
+            }}
+          >
+            <span className="ctx-item-label">{t('pane.ctxPaste')}</span>
+            <kbd className="ctx-kbd">⌘V</kbd>
+          </button>
+          <button
+            type="button"
+            className="ui-ctx-item"
+            onClick={() => {
+              termRef.current?.selectAll();
+              setTermCtxMenu(null);
+            }}
+          >
+            <span className="ctx-item-label">{t('pane.ctxSelectAll')}</span>
+          </button>
+          <div className="ui-ctx-sep" />
+          {onOpenSearch && (
+            <button
+              type="button"
+              className="ui-ctx-item"
+              onClick={() => {
+                setTermCtxMenu(null);
+                onOpenSearch();
+              }}
+            >
+              <span className="ctx-item-label"><Search size={12} /> {t('pane.ctxFind')}</span>
+              <kbd className="ctx-kbd">⌘F</kbd>
+            </button>
+          )}
+          <button
+            type="button"
+            className="ui-ctx-item"
+            onClick={() => {
+              termRef.current?.clear();
+              termRef.current?.scrollToBottom();
+              scrolledUpRef.current = false;
+              setScrolledUp(false);
+              setHasNewOutput(false);
+              setTermCtxMenu(null);
+              termRef.current?.focus();
+            }}
+          >
+            <span className="ctx-item-label"><Eraser size={12} /> {t('pane.ctxClear')}</span>
+            <kbd className="ctx-kbd">⌘⇧K</kbd>
+          </button>
+          {(onSplitRight || onSplitDown) && <div className="ui-ctx-sep" />}
+          {onSplitRight && (
+            <button
+              type="button"
+              className="ui-ctx-item"
+              onClick={() => {
+                setTermCtxMenu(null);
+                onSplitRight();
+              }}
+            >
+              <span className="ctx-item-label"><Columns2 size={12} /> {t('pane.ctxSplitRight')}</span>
+              <kbd className="ctx-kbd">⌘D</kbd>
+            </button>
+          )}
+          {onSplitDown && (
+            <button
+              type="button"
+              className="ui-ctx-item"
+              onClick={() => {
+                setTermCtxMenu(null);
+                onSplitDown();
+              }}
+            >
+              <span className="ctx-item-label"><Rows2 size={12} /> {t('pane.ctxSplitDown')}</span>
+              <kbd className="ctx-kbd">⌘⇧D</kbd>
+            </button>
+          )}
+          {(sessionInfo?.cwd || (isSsh && sessionInfo?.hostId && onOpenSftp)) && (
+            <div className="ui-ctx-sep" />
+          )}
+          {sessionInfo?.cwd && (
+            <button
+              type="button"
+              className="ui-ctx-item"
+              onClick={() => {
+                void clipboardWriteText(sessionInfo.cwd!);
+                onNotify?.(`${t('pane.copy')}: ${sessionInfo.cwd}`, 'ok');
+                setTermCtxMenu(null);
+                termRef.current?.focus();
+              }}
+            >
+              <span className="ctx-item-label">{t('pane.copyCwd')}</span>
+            </button>
+          )}
+          {isSsh && sessionInfo?.hostId && onOpenSftp && (
+            <button
+              type="button"
+              className="ui-ctx-item"
+              onClick={() => {
+                setTermCtxMenu(null);
+                onOpenSftp(sessionInfo.hostId!, sessionId, sessionInfo.cwd);
+              }}
+            >
+              <span className="ctx-item-label"><FolderOpen size={12} /> {t('pane.ctxOpenSftp')}</span>
+            </button>
+          )}
+        </div>
+      )}
 
       {acState && acState.items.length > 0 && isPaneFocused && isTabActive && (
         <AutocompletePopup
@@ -1304,64 +1736,75 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
             ) : (
               [...effectiveBlocks].reverse().map((blk) => (
                 <div key={blk.id} className="timeline-row">
-                  <span
-                    className={`exit-pill ${blk.exitCode === null ? 'exit-running' : blk.exitCode === 0 ? 'exit-ok' : 'exit-err'}`}
-                  >
-                    {blk.exitCode === null ? '…' : blk.exitCode}
-                  </span>
-                  <code className="timeline-cmd">{blk.command || '(empty)'}</code>
-                  <span className="muted-text timeline-meta">
-                    {blk.cwd || ''} · {blk.durationMs}ms
-                  </span>
-                  {!blk.secretFiltered && blk.command && (
-                    <div className="sftp-row-actions">
-                      <button
-                        type="button"
-                        className="btn-ghost btn-xs"
-                        onClick={() => {
-                          void clipboardWriteText(blk.command);
-                          onNotify?.(`${t('pane.copy')}: ${blk.command.slice(0, 42)}`, 'ok');
-                        }}
-                      >
-                        {t('pane.copy')}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-ghost btn-xs"
-                        onClick={() => {
-                          const out = extractBlockOutput(blk.id);
-                          void clipboardWriteText(out || blk.command);
-                          onNotify?.(t('block.copyOutput'), 'ok');
-                        }}
-                      >
-                        {t('block.copyOutput')}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-ghost btn-xs"
-                        title={t('block.exportOutput')}
-                        onClick={() => {
-                          const out = extractBlockOutput(blk.id) || blk.command;
-                          const dest = `~/Downloads/flip-block-${blk.id.slice(0, 8)}.txt`;
-                          void exportTextFile(dest, `# ${blk.command}\n\n${out}\n`)
-                            .then((n) => onNotify?.(`Saved ${dest} (${n} B)`, 'ok'))
-                            .catch((e) => onNotify?.(String(e), 'danger'));
-                        }}
-                      >
-                        <Download size={11} />
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-secondary btn-xs"
-                        onClick={() => {
-                          void sendTerminalInput(sessionId, `${blk.command}\n`);
-                          termRef.current?.focus();
-                        }}
-                      >
-                        {t('pane.rerun')}
-                      </button>
-                    </div>
-                  )}
+                  <div className="timeline-top">
+                    <span
+                      className={`exit-pill ${blk.exitCode === null ? 'exit-running' : blk.exitCode === 0 ? 'exit-ok' : 'exit-err'}`}
+                    >
+                      {blk.exitCode === null ? '…' : blk.exitCode}
+                    </span>
+                    <code className="timeline-cmd" title={blk.command || ''}>
+                      {blk.command || '(empty)'}
+                    </code>
+                    <span className="muted-text timeline-dur tabular-nums">
+                      {blk.durationMs >= 1000
+                        ? `${(blk.durationMs / 1000).toFixed(1)}s`
+                        : `${blk.durationMs}ms`}
+                    </span>
+                  </div>
+                  <div className="timeline-bottom">
+                    <span className="muted-text timeline-cwd" title={blk.cwd || ''}>
+                      {blk.cwd ? formatCompactPath(blk.cwd, 26) : ''}
+                    </span>
+                    {!blk.secretFiltered && blk.command && (
+                      <div className="timeline-actions">
+                        <button
+                          type="button"
+                          className="btn-ghost btn-xs"
+                          onClick={() => {
+                            void clipboardWriteText(blk.command);
+                            onNotify?.(`${t('pane.copy')}: ${blk.command.slice(0, 42)}`, 'ok');
+                          }}
+                        >
+                          {t('pane.copy')}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-ghost btn-xs"
+                          onClick={() => {
+                            const out = extractBlockOutput(blk.id);
+                            void clipboardWriteText(out || blk.command);
+                            onNotify?.(t('block.copyOutput'), 'ok');
+                          }}
+                        >
+                          {t('block.copyOutput')}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-ghost btn-xs"
+                          title={t('block.exportOutput')}
+                          onClick={() => {
+                            const out = extractBlockOutput(blk.id) || blk.command;
+                            const dest = `~/Downloads/flip-block-${blk.id.slice(0, 8)}.txt`;
+                            void exportTextFile(dest, `# ${blk.command}\n\n${out}\n`)
+                              .then((n) => onNotify?.(`Saved ${dest} (${n} B)`, 'ok'))
+                              .catch((e) => onNotify?.(String(e), 'danger'));
+                          }}
+                        >
+                          <Download size={11} />
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-secondary btn-xs"
+                          onClick={() => {
+                            void sendTerminalInput(sessionId, `${blk.command}\n`);
+                            termRef.current?.focus();
+                          }}
+                        >
+                          {t('pane.rerun')}
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 </div>
               ))
             )}
@@ -1451,7 +1894,11 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               }}
             >
               <span className={envTag ? `env-dot env-dot-${envTag}` : `status-dot status-${sessionState}`} />
-              <span>{sessionInfo?.cwd || sessionInfo?.shell || sessionInfo?.title || 'shell'}</span>
+              <span>
+                {sessionInfo?.cwd
+                  ? formatCompactPath(sessionInfo.cwd, 34)
+                  : sessionInfo?.shell || sessionInfo?.title || 'shell'}
+              </span>
             </button>
             {sessionInfo?.kind === 'mosh' && (
               <>
@@ -1494,12 +1941,44 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               >
                 <Activity size={11} />
                 {statsEnabled && hostStats ? (
-                  <span>
-                    CPU {hostStats.cpuUsagePct !== null ? `${Math.round(hostStats.cpuUsagePct)}%` : '—'}
-                    {hostStats.memUsedMib !== null && hostStats.memTotalMib !== null
-                      ? ` · MEM ${(hostStats.memUsedMib / 1024).toFixed(1)}/${(hostStats.memTotalMib / 1024).toFixed(0)}G`
-                      : ''}
-                    {hostStats.diskRootPct !== null ? ` · / ${hostStats.diskRootPct}%` : ''}
+                  <span className="stats-inline-meters">
+                    <span className="stat-meter">
+                      <span>CPU</span>
+                      <span className="stat-bar">
+                        <span
+                          className={`stat-fill tone-${statBarTone(hostStats.cpuUsagePct)}`}
+                          style={{ width: `${Math.min(100, Math.max(4, hostStats.cpuUsagePct ?? 0))}%` }}
+                        />
+                      </span>
+                      <span>{hostStats.cpuUsagePct !== null ? `${Math.round(hostStats.cpuUsagePct)}%` : '—'}</span>
+                    </span>
+                    {hostStats.memUsedMib !== null && hostStats.memTotalMib !== null && hostStats.memTotalMib > 0 && (() => {
+                      const memPct = Math.round((hostStats.memUsedMib / hostStats.memTotalMib) * 100);
+                      return (
+                        <span className="stat-meter">
+                          <span>MEM</span>
+                          <span className="stat-bar">
+                            <span
+                              className={`stat-fill tone-${statBarTone(memPct)}`}
+                              style={{ width: `${Math.min(100, Math.max(4, memPct))}%` }}
+                            />
+                          </span>
+                          <span>{(hostStats.memUsedMib / 1024).toFixed(1)}/{(hostStats.memTotalMib / 1024).toFixed(0)}G</span>
+                        </span>
+                      );
+                    })()}
+                    {hostStats.diskRootPct !== null && (
+                      <span className="stat-meter">
+                        <span>/</span>
+                        <span className="stat-bar">
+                          <span
+                            className={`stat-fill tone-${statBarTone(hostStats.diskRootPct)}`}
+                            style={{ width: `${Math.min(100, Math.max(4, hostStats.diskRootPct))}%` }}
+                          />
+                        </span>
+                        <span>{hostStats.diskRootPct}%</span>
+                      </span>
+                    )}
                   </span>
                 ) : (
                   <span>Stats</span>

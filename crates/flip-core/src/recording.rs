@@ -40,6 +40,16 @@ pub struct SessionLogRecord {
     pub status: String,
     pub started_at: String,
     pub ended_at: Option<String>,
+    #[serde(default = "default_session_kind")]
+    pub session_kind: String,
+    #[serde(default)]
+    pub last_cwd: Option<String>,
+    #[serde(default)]
+    pub command_preview: Option<String>,
+}
+
+fn default_session_kind() -> String {
+    "local".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -192,15 +202,45 @@ pub struct SessionRecorder {
     utf8_carry: Vec<u8>,
     ssh_secret_prompt_active: bool,
     recent_ssh_tail: String,
+    preview_commands: Vec<String>,
+    last_cwd: Option<String>,
     finished: bool,
 }
 
 impl SessionRecorder {
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         store: Arc<Store>,
         data_dir: &Path,
         connection_id: &str,
         host_label: &str,
+        cols: u16,
+        rows: u16,
+        encrypted: bool,
+        record_input: bool,
+    ) -> FlipResult<Self> {
+        Self::start_with_meta(
+            store,
+            data_dir,
+            connection_id,
+            host_label,
+            "local",
+            None,
+            cols,
+            rows,
+            encrypted,
+            record_input,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_meta(
+        store: Arc<Store>,
+        data_dir: &Path,
+        connection_id: &str,
+        host_label: &str,
+        session_kind: &str,
+        initial_cwd: Option<&str>,
         cols: u16,
         rows: u16,
         encrypted: bool,
@@ -274,12 +314,16 @@ impl SessionRecorder {
 
         // Insert SQLite session_logs row (never storing nonce_prefix in SQLite per §6.10!)
         let started_at = now_iso_utc();
+        let norm_cwd = initial_cwd
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         {
             let conn = store.conn_lock();
             conn.execute(
                 "INSERT INTO session_logs
-                    (id, connection_id, host_label, file_name, size, encrypted, key_enc, checksum, command_count, status, started_at, ended_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, 0, 'recording', ?8, NULL)",
+                    (id, connection_id, host_label, file_name, size, encrypted, key_enc, checksum, command_count, status, started_at, ended_at, session_kind, last_cwd, command_preview)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, 0, 'recording', ?8, NULL, ?9, ?10, NULL)",
                 params![
                     log_id,
                     connection_id,
@@ -289,6 +333,8 @@ impl SessionRecorder {
                     if encrypted { 1i64 } else { 0i64 },
                     key_enc,
                     started_at,
+                    session_kind,
+                    norm_cwd,
                 ],
             )
             .map_err(|e| FlipError::Storage(e.to_string()))?;
@@ -331,6 +377,8 @@ impl SessionRecorder {
             utf8_carry: Vec::with_capacity(4),
             ssh_secret_prompt_active: false,
             recent_ssh_tail: String::new(),
+            preview_commands: Vec::new(),
+            last_cwd: norm_cwd,
             finished: false,
         })
     }
@@ -448,12 +496,40 @@ impl SessionRecorder {
         self.flush_frame(false)
     }
 
+    pub fn update_cwd(&mut self, cwd: &str) {
+        if self.finished {
+            return;
+        }
+        let trimmed = cwd.trim();
+        if trimmed.is_empty() || self.last_cwd.as_deref() == Some(trimmed) {
+            return;
+        }
+        self.last_cwd = Some(trimmed.to_string());
+        let conn = self.store.conn_lock();
+        let _ = conn.execute(
+            "UPDATE session_logs SET last_cwd = ?1 WHERE id = ?2",
+            params![trimmed, self.log_id],
+        );
+    }
+
     pub fn record_command_marker(&mut self, block: &CommandBlock) -> FlipResult<()> {
         if self.finished {
             return Ok(());
         }
         self.flush_frame(false)?;
         self.command_count += 1;
+        if !block.cwd.trim().is_empty() {
+            self.last_cwd = Some(block.cwd.trim().to_string());
+        }
+        if !block.secret_filtered {
+            let cmd_clean = block.command.trim();
+            if !cmd_clean.is_empty() && self.preview_commands.len() < 3 {
+                let clipped: String = cmd_clean.chars().take(48).collect();
+                if !self.preview_commands.contains(&clipped) {
+                    self.preview_commands.push(clipped);
+                }
+            }
+        }
         let elapsed_ms = self.started_instant.elapsed().as_millis() as u64;
         self.index_entries.push(RecordingIndexEntry {
             kind: "marker".into(),
@@ -482,7 +558,26 @@ impl SessionRecorder {
         })
         .to_string();
         self.push_event("m", &marker_json)?;
-        self.flush_frame(false)
+        self.flush_frame(false)?;
+        let preview = (!self.preview_commands.is_empty()).then(|| self.preview_commands.join(" · "));
+        let live_size = fs::metadata(&self.file_path)
+            .map(|m| m.len())
+            .unwrap_or(0)
+            .max(self.current_file_offset);
+        {
+            let conn = self.store.conn_lock();
+            let _ = conn.execute(
+                "UPDATE session_logs SET command_count = ?1, size = ?2, last_cwd = COALESCE(?3, last_cwd), command_preview = COALESCE(?4, command_preview) WHERE id = ?5",
+                params![
+                    self.command_count as i64,
+                    live_size as i64,
+                    self.last_cwd.as_deref(),
+                    preview.as_deref(),
+                    self.log_id
+                ],
+            );
+        }
+        Ok(())
     }
 
     /// Finalize recording with an authenticated `is_final=1` frame, persist encrypted/plaintext
@@ -674,8 +769,8 @@ pub fn list_session_logs(store: &Store) -> FlipResult<Vec<SessionLogRecord>> {
     let conn = store.conn_lock();
     let mut stmt = conn
         .prepare(
-            "SELECT id, connection_id, host_label, file_name, size, encrypted, checksum, command_count, status, started_at, ended_at
-             FROM session_logs ORDER BY started_at DESC",
+            "SELECT id, connection_id, host_label, file_name, size, encrypted, checksum, command_count, status, started_at, ended_at, session_kind, last_cwd, command_preview
+             FROM session_logs ORDER BY started_at DESC, id DESC",
         )
         .map_err(|e| FlipError::Storage(e.to_string()))?;
     let rows = stmt
@@ -692,6 +787,11 @@ pub fn list_session_logs(store: &Store) -> FlipResult<Vec<SessionLogRecord>> {
                 status: r.get(8)?,
                 started_at: r.get(9)?,
                 ended_at: r.get(10)?,
+                session_kind: r
+                    .get::<_, Option<String>>(11)?
+                    .unwrap_or_else(|| "local".into()),
+                last_cwd: r.get(12)?,
+                command_preview: r.get(13)?,
             })
         })
         .map_err(|e| FlipError::Storage(e.to_string()))?;
@@ -700,6 +800,42 @@ pub fn list_session_logs(store: &Store) -> FlipResult<Vec<SessionLogRecord>> {
         out.push(r.map_err(|e| FlipError::Storage(e.to_string()))?);
     }
     Ok(out)
+}
+
+pub fn rename_session_log(store: &Store, log_id: &str, host_label: &str) -> FlipResult<SessionLogRecord> {
+    let clean = host_label.trim();
+    if clean.is_empty() {
+        return Err(FlipError::InvalidArgument("recording title cannot be empty".into()));
+    }
+    if clean.chars().count() > 120 {
+        return Err(FlipError::InvalidArgument("recording title must be <= 120 characters".into()));
+    }
+    {
+        let conn = store.conn_lock();
+        let affected = conn
+            .execute(
+                "UPDATE session_logs SET host_label = ?1 WHERE id = ?2",
+                params![clean, log_id],
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        if affected == 0 {
+            return Err(FlipError::NotFound(format!("session log not found: {log_id}")));
+        }
+    }
+    get_session_log(store, log_id)
+}
+
+/// Remove completed/incomplete recordings that executed 0 commands (e.g. empty auto-recorded tabs).
+pub fn delete_empty_session_logs(store: &Store, data_dir: &Path) -> FlipResult<usize> {
+    let logs = list_session_logs(store)?;
+    let mut removed = 0usize;
+    for log in logs {
+        if log.status != "recording" && log.command_count == 0 {
+            delete_session_log(store, data_dir, &log.id)?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 pub fn get_session_log(store: &Store, log_id: &str) -> FlipResult<SessionLogRecord> {
@@ -1361,6 +1497,129 @@ mod tests {
             assert_eq!(fs::read(&target).unwrap(), b"keep");
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recording_metadata_live_counts_rename_and_cleanup_empty() {
+        let dir = std::env::temp_dir().join(format!("flip-rec-meta-{}", new_uuid_v7()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(
+            Store::open(
+                &FlipPaths::from_data_dir(dir.clone()),
+                Arc::new(InMemoryKeychain::default()),
+            )
+            .unwrap(),
+        );
+
+        // 1. Live SSH recording: metadata & command_count persist BEFORE finish()
+        let mut ssh_rec = SessionRecorder::start_with_meta(
+            Arc::clone(&store),
+            &dir,
+            "sess-ssh-1",
+            "gateway (root@10.0.0.1:22)",
+            "ssh",
+            Some("/var/log"),
+            120,
+            32,
+            true,
+            false,
+        )
+        .unwrap();
+        ssh_rec.update_cwd("/etc/nginx");
+        let live_before_cmd = get_session_log(&store, &ssh_rec.log_id).unwrap();
+        assert_eq!(live_before_cmd.session_kind, "ssh");
+        assert_eq!(live_before_cmd.last_cwd.as_deref(), Some("/etc/nginx"));
+        assert_eq!(live_before_cmd.command_count, 0);
+
+        let ok_blk = CommandBlock {
+            id: new_uuid_v7(),
+            block_seq: 1,
+            session_id: "sess-ssh-1".into(),
+            host_id: None,
+            command: "nginx -t".into(),
+            command_source: crate::shell_integration::osc::CommandSource::Osc1337,
+            cwd: "/etc/nginx".into(),
+            exit_code: Some(0),
+            started_at: now_iso_utc(),
+            ended_at: Some(now_iso_utc()),
+            duration_ms: 12,
+            shell: Some("bash".into()),
+            secret_filtered: false,
+        };
+        let secret_blk = CommandBlock {
+            id: new_uuid_v7(),
+            block_seq: 2,
+            session_id: "sess-ssh-1".into(),
+            host_id: None,
+            command: "export TOKEN=supersecret".into(),
+            command_source: crate::shell_integration::osc::CommandSource::Osc1337,
+            cwd: "/etc/nginx".into(),
+            exit_code: Some(0),
+            started_at: now_iso_utc(),
+            ended_at: Some(now_iso_utc()),
+            duration_ms: 4,
+            shell: Some("bash".into()),
+            secret_filtered: true,
+        };
+        ssh_rec.record_command_marker(&ok_blk).unwrap();
+        ssh_rec.record_command_marker(&secret_blk).unwrap();
+
+        let live_after_cmd = get_session_log(&store, &ssh_rec.log_id).unwrap();
+        assert_eq!(live_after_cmd.command_count, 2);
+        assert_eq!(live_after_cmd.command_preview.as_deref(), Some("nginx -t"));
+        assert!(live_after_cmd.size > 0);
+        let ssh_meta = ssh_rec.finish(Some(0)).unwrap();
+
+        // 2. Rename recording label (reject empty, persist trimmed)
+        assert!(rename_session_log(&store, &ssh_meta.id, "   ").is_err());
+        let renamed = rename_session_log(&store, &ssh_meta.id, "prod nginx check").unwrap();
+        assert_eq!(renamed.host_label, "prod nginx check");
+
+        // 3. Completed empty recording (0 cmds) + still-active recording (0 cmds)
+        let mut empty_done = SessionRecorder::start_with_meta(
+            Arc::clone(&store),
+            &dir,
+            "sess-local-empty",
+            "zsh",
+            "local",
+            Some("/tmp"),
+            80,
+            24,
+            true,
+            false,
+        )
+        .unwrap();
+        let empty_meta = empty_done.finish(Some(0)).unwrap();
+        let empty_file = recordings_dir(&dir).join(&empty_meta.file_name);
+        assert!(empty_file.exists());
+
+        let active_empty = SessionRecorder::start_with_meta(
+            Arc::clone(&store),
+            &dir,
+            "sess-local-live",
+            "zsh",
+            "local",
+            Some("/tmp"),
+            80,
+            24,
+            true,
+            false,
+        )
+        .unwrap();
+        let active_id = active_empty.log_id.clone();
+
+        // Cleanup removes completed empty recording only, preserves active & non-empty
+        let removed = delete_empty_session_logs(&store, &dir).unwrap();
+        assert_eq!(removed, 1);
+        assert!(!empty_file.exists());
+        let remaining = list_session_logs(&store).unwrap();
+        let ids: Vec<&str> = remaining.iter().map(|r| r.id.as_str()).collect();
+        assert!(ids.contains(&ssh_meta.id.as_str()));
+        assert!(ids.contains(&active_id.as_str()));
+        assert!(!ids.contains(&empty_meta.id.as_str()));
+
+        drop(active_empty);
         let _ = fs::remove_dir_all(&dir);
     }
 }

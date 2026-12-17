@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeftRight,
   Code2,
@@ -91,8 +91,39 @@ export const Sidebar: React.FC<SidebarProps> = ({
     .sort((a, b) => (b.lastUsedAt ?? '').localeCompare(a.lastUsedAt ?? ''))
     .slice(0, 5);
 
+  const [railTip, setRailTip] = useState<{ label: string; kbd?: string; top: number } | null>(null);
+  const tipTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!collapsed) {
+      if (tipTimerRef.current !== null) window.clearTimeout(tipTimerRef.current);
+      setRailTip(null);
+    }
+    return () => {
+      if (tipTimerRef.current !== null) window.clearTimeout(tipTimerRef.current);
+    };
+  }, [collapsed]);
+
+  const showRailTip = (el: HTMLElement, label: string, kbd?: string) => {
+    if (!collapsed) return;
+    if (tipTimerRef.current !== null) window.clearTimeout(tipTimerRef.current);
+    const rect = el.getBoundingClientRect();
+    const top = Math.round(rect.top + rect.height / 2);
+    tipTimerRef.current = window.setTimeout(() => {
+      setRailTip({ label, kbd, top });
+    }, 110);
+  };
+
+  const hideRailTip = () => {
+    if (tipTimerRef.current !== null) {
+      window.clearTimeout(tipTimerRef.current);
+      tipTimerRef.current = null;
+    }
+    setRailTip(null);
+  };
+
   return (
-    <aside className={`sidebar ${collapsed ? 'is-minimal' : ''}`}>
+    <aside className={`sidebar ${collapsed ? 'is-minimal' : ''}`} onMouseLeave={hideRailTip}>
       <div className="sidebar-top-row" data-tauri-drag-region>
         {!collapsed && (
           <>
@@ -123,8 +154,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <button
           type="button"
           className="sidebar-search-trigger"
-          title={t('tab.commandPalette')}
-          onClick={onOpenPalette}
+          title={collapsed ? undefined : t('tab.commandPalette')}
+          onMouseEnter={(e) => showRailTip(e.currentTarget, t('tab.commandPalette'), '⌘K')}
+          onMouseLeave={hideRailTip}
+          onClick={() => {
+            hideRailTip();
+            onOpenPalette();
+          }}
         >
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
             <Search size={13} strokeWidth={1.7} />
@@ -135,8 +171,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <button
           type="button"
           className="sidebar-new-btn"
-          title={`${t('nav.newLocal')} (⌘T)`}
-          onClick={onNewLocalTerminal}
+          title={collapsed ? undefined : `${t('nav.newLocal')} (⌘T)`}
+          onMouseEnter={(e) => showRailTip(e.currentTarget, t('nav.newLocal'), '⌘T')}
+          onMouseLeave={hideRailTip}
+          onClick={() => {
+            hideRailTip();
+            onNewLocalTerminal();
+          }}
         >
           <Plus size={15} strokeWidth={2} />
         </button>
@@ -149,8 +190,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
             key={item.id}
             type="button"
             className={`nav-item ${activeSection === item.id ? 'active' : ''}`}
-            title={t(item.labelKey)}
-            onClick={() => onSelectSection(item.id)}
+            title={collapsed ? undefined : t(item.labelKey)}
+            onMouseEnter={(e) =>
+              showRailTip(
+                e.currentTarget,
+                t(item.labelKey),
+                item.count && item.count > 0 ? String(item.count) : undefined,
+              )
+            }
+            onMouseLeave={hideRailTip}
+            onClick={() => {
+              hideRailTip();
+              onSelectSection(item.id);
+            }}
           >
             <span className="nav-icon">{item.icon}</span>
             <span className="nav-label hide-when-minimal">{t(item.labelKey)}</span>
@@ -193,10 +245,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <button
             type="button"
             className={`vault-pill ${vault.unlocked ? 'unlocked' : 'locked'}`}
-            onClick={() => onOpenSettings('security')}
+            onClick={() => {
+              hideRailTip();
+              onOpenSettings('security');
+            }}
+            onMouseEnter={(e) =>
+              showRailTip(
+                e.currentTarget,
+                vault.warning ?? (vault.unlocked ? t('nav.vaultUnlocked') : t('nav.vaultLocked')),
+              )
+            }
+            onMouseLeave={hideRailTip}
             title={
-              vault.warning ??
-              (vault.unlocked ? t('nav.vaultUnlocked') : t('nav.vaultLocked'))
+              collapsed
+                ? undefined
+                : (vault.warning ??
+                  (vault.unlocked ? t('nav.vaultUnlocked') : t('nav.vaultLocked')))
             }
           >
             <span className="vault-dot" />
@@ -207,8 +271,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <button
             type="button"
             className="vault-pill"
-            onClick={() => onOpenSettings('mcp')}
-            title={mcpEnabled ? 'MCP Server: ON' : 'MCP Server: OFF'}
+            onClick={() => {
+              hideRailTip();
+              onOpenSettings('mcp');
+            }}
+            onMouseEnter={(e) =>
+              showRailTip(e.currentTarget, mcpEnabled ? 'MCP Server: ON' : 'MCP Server: OFF')
+            }
+            onMouseLeave={hideRailTip}
+            title={collapsed ? undefined : mcpEnabled ? 'MCP Server: ON' : 'MCP Server: OFF'}
           >
             <Cpu
               size={12}
@@ -222,8 +293,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <button
           type="button"
           className="nav-item"
-          title={`${t('nav.settings')} (⌘,)`}
-          onClick={() => onOpenSettings('appearance')}
+          title={collapsed ? undefined : `${t('nav.settings')} (⌘,)`}
+          onMouseEnter={(e) => showRailTip(e.currentTarget, t('nav.settings'), '⌘,')}
+          onMouseLeave={hideRailTip}
+          onClick={() => {
+            hideRailTip();
+            onOpenSettings('appearance');
+          }}
         >
           <span className="nav-icon">
             <Settings size={15} strokeWidth={1.65} />
@@ -232,6 +308,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <span className="nav-count hide-when-minimal">⌘,</span>
         </button>
       </div>
+
+      {collapsed && railTip && (
+        <div className="rail-tooltip" style={{ top: railTip.top }} role="tooltip">
+          <span>{railTip.label}</span>
+          {railTip.kbd && <kbd>{railTip.kbd}</kbd>}
+        </div>
+      )}
     </aside>
   );
 };
