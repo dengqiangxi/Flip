@@ -12,6 +12,7 @@ import {
   Rows2,
   Search,
   Send,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
@@ -35,6 +36,7 @@ interface TabBarProps {
   onCloseOtherTabs: (tabId: string) => void;
   onCloseTabsToRight?: (tabId: string) => void;
   onDuplicateTab?: (tabId: string) => void;
+  onDetachTabToWindow?: (tabId: string) => void;
   onTogglePinTab?: (tabId: string) => void;
   onReopenClosedTab?: () => void;
   canReopenClosedTab?: boolean;
@@ -51,6 +53,8 @@ interface TabBarProps {
   onLaunchPreset?: (preset: WorkspacePresetRecord) => void;
   onDeletePreset?: (id: string) => void;
   onOpenSftpForTab?: (tabId: string) => void;
+  onOpenAiAssistant?: () => void;
+  aiEnabled?: boolean;
   onOpenPalette: () => void;
   onTabDragStart?: (tabId: string) => void;
   onTabDragEnd?: () => void;
@@ -72,6 +76,7 @@ export const TabBar: React.FC<TabBarProps> = ({
   onCloseOtherTabs,
   onCloseTabsToRight,
   onDuplicateTab,
+  onDetachTabToWindow,
   onTogglePinTab,
   onReopenClosedTab,
   canReopenClosedTab = false,
@@ -88,6 +93,8 @@ export const TabBar: React.FC<TabBarProps> = ({
   onLaunchPreset,
   onDeletePreset,
   onOpenSftpForTab,
+  onOpenAiAssistant,
+  aiEnabled = false,
   onOpenPalette,
   onTabDragStart,
   onTabDragEnd,
@@ -435,6 +442,16 @@ export const TabBar: React.FC<TabBarProps> = ({
             <LayoutGrid size={14} strokeWidth={1.65} />
           </button>
         )}
+        {onOpenAiAssistant && (
+          <button
+            type="button"
+            className={`icon-btn ${aiEnabled ? 'is-active' : ''}`}
+            title={`${t('palette.aiAssistant')} (⌘I)`}
+            onClick={onOpenAiAssistant}
+          >
+            <Sparkles size={13} strokeWidth={1.7} />
+          </button>
+        )}
         <button type="button" className="palette-trigger" onClick={onOpenPalette}>
           <Search size={12} strokeWidth={1.8} />
           <kbd>⌘K</kbd>
@@ -541,6 +558,18 @@ export const TabBar: React.FC<TabBarProps> = ({
               }}
             >
               <span>{t('tab.duplicate')}</span>
+            </button>
+          )}
+          {onDetachTabToWindow && (
+            <button
+              type="button"
+              className="ui-ctx-item"
+              onClick={() => {
+                onDetachTabToWindow(ctxTab.id);
+                setCtxMenu(null);
+              }}
+            >
+              <span>{t('tab.detachWindow')}</span>
             </button>
           )}
           {onTogglePinTab && (

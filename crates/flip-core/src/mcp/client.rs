@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use rmcp::ServiceExt;
-use rmcp::model::{ClientCapabilities, ClientConfig, Implementation};
+use rmcp::model::{CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation};
 use rmcp::transport::child_process::{TokioChildProcess, process_wrap::tokio::CommandWrap};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -13,11 +13,44 @@ use crate::error::{FlipError, FlipResult};
 use crate::mcp::store::McpServerInput;
 use crate::store::{McpServerRecord, Store};
 
+pub const MAX_EXTERNAL_TOOL_RESULT_BYTES: usize = 128 * 1024;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExternalMcpToolSummary {
     pub name: String,
     pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalMcpToolFull {
+    pub server_id: String,
+    pub server_name: String,
+    pub tool_name: String,
+    pub description: Option<String>,
+    pub input_schema: serde_json::Value,
+    pub read_only_hint: Option<bool>,
+    pub destructive_hint: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalMcpToolListResult {
+    pub tools: Vec<ExternalMcpToolFull>,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalMcpToolCallResult {
+    pub server_id: String,
+    pub server_name: String,
+    pub tool_name: String,
+    pub is_error: bool,
+    pub output_text: String,
+    pub truncated: bool,
+    pub latency_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -475,4 +508,490 @@ pub fn import_mcp_servers_json(store: &Store, raw_json: &str) -> FlipResult<(usi
     }
 
     Ok((count, warnings))
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> (String, bool) {
+    if s.len() <= max_bytes {
+        return (s.to_string(), false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    (format!("{}…[truncated]", &s[..end]), true)
+}
+
+fn extract_mcp_result_text(val: &serde_json::Value) -> (String, bool) {
+    let is_err = val
+        .get("isError")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(arr) = val.get("content").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(txt) = item.get("text").and_then(|v| v.as_str()) {
+                parts.push(txt.to_string());
+            } else if let Some(uri) = item.pointer("/resource/uri").and_then(|v| v.as_str()) {
+                let body = item
+                    .pointer("/resource/text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                parts.push(format!("[resource: {uri}]\n{body}"));
+            } else {
+                parts.push(item.to_string());
+            }
+        }
+    }
+    if parts.is_empty()
+        && let Some(sc) = val.get("structuredContent")
+        && !sc.is_null()
+    {
+        parts.push(serde_json::to_string_pretty(sc).unwrap_or_else(|_| sc.to_string()));
+    }
+    if parts.is_empty() {
+        parts.push(serde_json::to_string_pretty(val).unwrap_or_else(|_| val.to_string()));
+    }
+    (parts.join("\n"), is_err)
+}
+
+async fn post_loopback_streamable_http_rpc(
+    url: &str,
+    auth_header: Option<&Zeroizing<String>>,
+    session_id: Option<&str>,
+    payload: serde_json::Value,
+    timeout_secs: u64,
+) -> FlipResult<(serde_json::Value, Option<String>)> {
+    if !crate::mcp::is_strict_loopback_http_url(url) {
+        return Err(FlipError::InvalidArgument(
+            "streamable_http MCP tool calls require loopback http://127.0.0.1 / localhost / [::1] URLs"
+                .into(),
+        ));
+    }
+    let rest = &url["http://".len()..];
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let (connect_host, port) = if let Some(after_v6) = authority.strip_prefix("[::1]") {
+        let p = if let Some(ps) = after_v6.strip_prefix(':') {
+            ps.parse::<u16>().map_err(|_| {
+                FlipError::InvalidArgument(format!("invalid port in loopback URL '{url}'"))
+            })?
+        } else {
+            80u16
+        };
+        ("::1", p)
+    } else if let Some((_, ps)) = authority.split_once(':') {
+        let p = ps.parse::<u16>().map_err(|_| {
+            FlipError::InvalidArgument(format!("invalid port in loopback URL '{url}'"))
+        })?;
+        ("127.0.0.1", p)
+    } else {
+        ("127.0.0.1", 80u16)
+    };
+
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(5),
+        TcpStream::connect((connect_host, port)),
+    )
+    .await
+    .map_err(|_| FlipError::Cancelled("HTTP MCP connect timed out".into()))??;
+
+    let body = serde_json::to_vec(&payload).unwrap_or_default();
+    let mut req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    if let Some(sid) = session_id
+        && !sid.trim().is_empty()
+        && !sid.chars().any(|c| c == '\r' || c == '\n' || c == '\0')
+    {
+        req.push_str(&format!("Mcp-Session-Id: {}\r\n", sid.trim()));
+    }
+    if let Some(ah) = auth_header {
+        let raw = ah.as_str();
+        let val = if raw.to_ascii_lowercase().starts_with("bearer ") {
+            raw.to_string()
+        } else {
+            format!("Bearer {raw}")
+        };
+        req.push_str(&format!("Authorization: {val}\r\n"));
+    }
+    req.push_str("\r\n");
+    let mut frame = req.into_bytes();
+    frame.extend_from_slice(&body);
+    stream.write_all(&frame).await?;
+    stream.flush().await?;
+
+    const MAX_RESP_BYTES: usize = 2 * 1024 * 1024;
+    let mut resp = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    tokio::time::timeout(Duration::from_secs(timeout_secs), async {
+        loop {
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            if resp.len().saturating_add(n) > MAX_RESP_BYTES {
+                return Err(std::io::Error::other(
+                    "HTTP MCP response exceeded 2 MiB limit",
+                ));
+            }
+            resp.extend_from_slice(&chunk[..n]);
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    .map_err(|_| {
+        FlipError::Cancelled(format!(
+            "HTTP MCP response read timed out ({timeout_secs}s)"
+        ))
+    })??;
+
+    let split = resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| FlipError::Storage("malformed HTTP response".into()))?;
+    let head = String::from_utf8_lossy(&resp[..split]);
+    let resp_session_id = head.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        if k.eq_ignore_ascii_case("mcp-session-id") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        None
+    });
+    let status_code: u16 = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    if !(200..300).contains(&status_code) {
+        return Err(FlipError::Storage(format!(
+            "HTTP MCP endpoint returned HTTP {status_code}"
+        )));
+    }
+    let body_slice = &resp[split + 4..];
+    let val: serde_json::Value = match serde_json::from_slice(body_slice) {
+        Ok(v) => v,
+        Err(first_err) => {
+            // Streamable HTTP servers may return `text/event-stream` (`data: {...}\n\n`).
+            let text = String::from_utf8_lossy(body_slice);
+            let sse_json = text
+                .lines()
+                .rev()
+                .filter_map(|l| l.strip_prefix("data:").map(str::trim))
+                .find_map(|d| serde_json::from_str::<serde_json::Value>(d).ok());
+            sse_json.ok_or_else(|| FlipError::Storage(format!("invalid MCP HTTP JSON: {first_err}")))?
+        }
+    };
+    if let Some(err_obj) = val.get("error") {
+        let emsg = err_obj
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("JSON-RPC error");
+        return Err(FlipError::Storage(format!("MCP JSON-RPC error: {emsg}")));
+    }
+    Ok((val, resp_session_id))
+}
+
+async fn connect_stdio_server(
+    store: &Store,
+    server: &McpServerRecord,
+) -> FlipResult<rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>> {
+    let cmd_str = server
+        .command
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| FlipError::InvalidArgument("stdio server missing command".into()))?;
+    let args: Vec<String> = server
+        .args_json
+        .as_deref()
+        .and_then(|j| serde_json::from_str(j).ok())
+        .unwrap_or_default();
+    let env_refs: BTreeMap<String, String> = server
+        .env_refs_json
+        .as_deref()
+        .and_then(|j| serde_json::from_str(j).ok())
+        .unwrap_or_default();
+
+    let mut resolved_env: Vec<(String, Zeroizing<String>)> = Vec::new();
+    for (k, v) in env_refs {
+        let rv = resolve_secret_placeholders(store, &v)?;
+        resolved_env.push((k, rv));
+    }
+
+    let cmd_owned = cmd_str.to_string();
+    let cmd = CommandWrap::with_new(&cmd_owned, move |c| {
+        c.args(&args);
+        for (k, v) in &resolved_env {
+            c.env(k, v.as_str());
+        }
+    });
+
+    let transport = TokioChildProcess::new(cmd).map_err(|e| {
+        FlipError::Io(std::io::Error::other(format!(
+            "spawn stdio MCP server failed: {e}"
+        )))
+    })?;
+
+    let client_cfg = ClientConfig::new(
+        ClientCapabilities::default(),
+        Implementation::new("flip", env!("CARGO_PKG_VERSION")),
+    );
+
+    tokio::time::timeout(Duration::from_secs(12), client_cfg.serve(transport))
+        .await
+        .map_err(|_| FlipError::Cancelled("MCP stdio initialize timed out (12s)".into()))?
+        .map_err(|e| FlipError::Storage(format!("MCP stdio initialize failed: {e}")))
+}
+
+async fn list_tools_for_server(
+    store: &Store,
+    server: &McpServerRecord,
+) -> FlipResult<Vec<ExternalMcpToolFull>> {
+    match server.transport.as_str() {
+        "stdio" => {
+            let running = connect_stdio_server(store, server).await?;
+            let tools_res = tokio::time::timeout(Duration::from_secs(10), running.list_tools(None))
+                .await
+                .map_err(|_| FlipError::Cancelled("MCP stdio tools/list timed out (10s)".into()))?
+                .map_err(|e| FlipError::Storage(format!("MCP stdio tools/list failed: {e}")))?;
+            let tools = tools_res
+                .tools
+                .into_iter()
+                .map(|t| ExternalMcpToolFull {
+                    server_id: server.id.clone(),
+                    server_name: server.name.clone(),
+                    tool_name: t.name.to_string(),
+                    description: t.description.map(|d| d.to_string()),
+                    input_schema: serde_json::Value::Object((*t.input_schema).clone()),
+                    read_only_hint: t.annotations.as_ref().and_then(|a| a.read_only_hint),
+                    destructive_hint: t.annotations.as_ref().and_then(|a| a.destructive_hint),
+                })
+                .collect();
+            let _ = running.cancel().await;
+            Ok(tools)
+        }
+        "streamable_http" => {
+            let url = server
+                .url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    FlipError::InvalidArgument("streamable_http server missing url".into())
+                })?;
+            let auth_header = if let Some(ref aref) = server.auth_ref {
+                Some(resolve_secret_placeholders(store, aref)?)
+            } else {
+                None
+            };
+            let (_, mcp_sid) = post_loopback_streamable_http_rpc(
+                url,
+                auth_header.as_ref(),
+                None,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": { "name": "flip", "version": env!("CARGO_PKG_VERSION") }
+                    }
+                }),
+                10,
+            )
+            .await?;
+            let (list_resp, _) = post_loopback_streamable_http_rpc(
+                url,
+                auth_header.as_ref(),
+                mcp_sid.as_deref(),
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/list",
+                    "params": {}
+                }),
+                10,
+            )
+            .await?;
+            let tools_arr = list_resp
+                .pointer("/result/tools")
+                .and_then(|v| v.as_array())
+                .or_else(|| list_resp.pointer("/result").and_then(|v| v.as_array()));
+            let mut tools = Vec::new();
+            if let Some(arr) = tools_arr {
+                for t in arr {
+                    if let Some(n) = t.get("name").and_then(|v| v.as_str()) {
+                        tools.push(ExternalMcpToolFull {
+                            server_id: server.id.clone(),
+                            server_name: server.name.clone(),
+                            tool_name: n.to_string(),
+                            description: t
+                                .get("description")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string),
+                            input_schema: t
+                                .get("inputSchema")
+                                .cloned()
+                                .unwrap_or_else(|| serde_json::json!({"type": "object"})),
+                            read_only_hint: t
+                                .pointer("/annotations/readOnlyHint")
+                                .and_then(|v| v.as_bool()),
+                            destructive_hint: t
+                                .pointer("/annotations/destructiveHint")
+                                .and_then(|v| v.as_bool()),
+                        });
+                    }
+                }
+            }
+            Ok(tools)
+        }
+        other => Err(FlipError::InvalidArgument(format!(
+            "unsupported MCP transport '{other}'"
+        ))),
+    }
+}
+
+/// Discover tools exposed by all currently enabled external MCP servers.
+/// Per-server failures are returned in `errors` rather than aborting other servers.
+pub async fn list_enabled_external_mcp_tools(store: &Store) -> FlipResult<ExternalMcpToolListResult> {
+    let enabled_servers: Vec<McpServerRecord> = store
+        .list_mcp_servers()?
+        .into_iter()
+        .filter(|s| s.enabled)
+        .collect();
+
+    let mut tools = Vec::new();
+    let mut errors = Vec::new();
+    for server in enabled_servers {
+        match list_tools_for_server(store, &server).await {
+            Ok(mut server_tools) => tools.append(&mut server_tools),
+            Err(err) => errors.push(format!("{}: {}", server.name, err)),
+        }
+    }
+    Ok(ExternalMcpToolListResult { tools, errors })
+}
+
+/// Execute a single tool on an enabled external MCP server with bounded timeout and output size.
+/// Callers MUST obtain explicit human confirmation before invoking this function.
+pub async fn call_external_mcp_tool(
+    store: &Store,
+    server_id: &str,
+    tool_name: &str,
+    arguments: serde_json::Value,
+) -> FlipResult<ExternalMcpToolCallResult> {
+    let tool_trimmed = tool_name.trim();
+    if tool_trimmed.is_empty() {
+        return Err(FlipError::InvalidArgument("tool_name must not be empty".into()));
+    }
+    let server = store
+        .list_mcp_servers()?
+        .into_iter()
+        .find(|s| s.id == server_id)
+        .ok_or_else(|| FlipError::NotFound(format!("MCP server not found: {server_id}")))?;
+    if !server.enabled {
+        return Err(FlipError::Constraint(format!(
+            "MCP server '{}' is disabled; enable it in Settings -> MCP first",
+            server.name
+        )));
+    }
+
+    let args_obj = match arguments {
+        serde_json::Value::Object(map) => map,
+        serde_json::Value::Null => serde_json::Map::new(),
+        _ => {
+            return Err(FlipError::InvalidArgument(
+                "MCP tool arguments must be a JSON object".into(),
+            ));
+        }
+    };
+
+    let started = Instant::now();
+    let (raw_text, is_error) = match server.transport.as_str() {
+        "stdio" => {
+            let running = connect_stdio_server(store, &server).await?;
+            let params = CallToolRequestParams::new(tool_trimmed.to_string())
+                .with_arguments(args_obj);
+            let res = tokio::time::timeout(Duration::from_secs(30), running.call_tool(params))
+                .await
+                .map_err(|_| FlipError::Cancelled("MCP stdio tools/call timed out (30s)".into()))?
+                .map_err(|e| FlipError::Storage(format!("MCP stdio tools/call failed: {e}")))?;
+            let _ = running.cancel().await;
+            let as_val = serde_json::to_value(&res)
+                .map_err(|e| FlipError::Storage(format!("serialize CallToolResult failed: {e}")))?;
+            extract_mcp_result_text(&as_val)
+        }
+        "streamable_http" => {
+            let url = server
+                .url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    FlipError::InvalidArgument("streamable_http server missing url".into())
+                })?;
+            let auth_header = if let Some(ref aref) = server.auth_ref {
+                Some(resolve_secret_placeholders(store, aref)?)
+            } else {
+                None
+            };
+            let (_, mcp_sid) = post_loopback_streamable_http_rpc(
+                url,
+                auth_header.as_ref(),
+                None,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": { "name": "flip", "version": env!("CARGO_PKG_VERSION") }
+                    }
+                }),
+                10,
+            )
+            .await?;
+            let (resp, _) = post_loopback_streamable_http_rpc(
+                url,
+                auth_header.as_ref(),
+                mcp_sid.as_deref(),
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": tool_trimmed,
+                        "arguments": serde_json::Value::Object(args_obj)
+                    }
+                }),
+                30,
+            )
+            .await?;
+            let result_val = resp.get("result").unwrap_or(&resp);
+            extract_mcp_result_text(result_val)
+        }
+        other => {
+            return Err(FlipError::InvalidArgument(format!(
+                "unsupported MCP transport '{other}'"
+            )));
+        }
+    };
+
+    let (output_text, truncated) = truncate_utf8_bytes(&raw_text, MAX_EXTERNAL_TOOL_RESULT_BYTES);
+    Ok(ExternalMcpToolCallResult {
+        server_id: server.id,
+        server_name: server.name,
+        tool_name: tool_trimmed.to_string(),
+        is_error,
+        output_text,
+        truncated,
+        latency_ms: started.elapsed().as_millis() as u64,
+    })
 }

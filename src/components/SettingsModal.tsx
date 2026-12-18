@@ -14,6 +14,7 @@ import {
   Search,
   Server,
   Shield,
+  Sparkles,
   Terminal,
   Trash2,
   X,
@@ -86,6 +87,7 @@ import {
   type ShortcutAction,
 } from '../lib/shortcuts';
 import { DEFAULT_MCP_SETTINGS, McpSettingsPanel } from './McpSettingsPanel';
+import { AiSettingsPanel } from './AiSettingsPanel';
 
 export type SettingsTab =
   | 'terminal'
@@ -98,6 +100,7 @@ export type SettingsTab =
   | 'sync'
   | 'data'
   | 'mcp'
+  | 'ai'
   | 'security'
   | 'app';
 
@@ -451,6 +454,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       labelKey: 'settings.tab.mcp',
       icon: <Cpu size={14} strokeWidth={1.7} />,
       keywords: 'mcp ai claude cursor codex vscode server client audit scope token',
+    },
+    {
+      id: 'ai',
+      labelKey: 'settings.tab.ai',
+      icon: <Sparkles size={14} strokeWidth={1.7} />,
+      keywords: 'ai assistant byo-key openai anthropic claude ollama llm command explain mcp tools',
     },
     {
       id: 'security',
@@ -2246,6 +2255,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
           {tab === 'mcp' && (
             <McpSettingsPanel draft={draft} t={t} onCommitSettings={commit} />
+          )}
+
+          {tab === 'ai' && (
+            <AiSettingsPanel draft={draft} t={t} onCommitSettings={commit} />
           )}
 
           {tab === 'security' && (

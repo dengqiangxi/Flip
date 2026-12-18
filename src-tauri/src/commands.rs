@@ -6,6 +6,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+use flip_core::ai::{
+    AiExplainSelectionRequest, AiExplainSelectionResponse, AiGenerateCommandRequest,
+    AiGenerateCommandResponse, AiStatus, ai_clear_api_key, ai_explain_selection,
+    ai_generate_command, ai_get_status, ai_set_api_key, validate_ai_base_url,
+};
 use flip_core::bundle::{
     BundleValidationReport, ExportOptions, ExportResult, ExportSensitiveSummary,
     ImportExecutionResult, ImportPreviewReport, ImportStrategy, export_bundle, export_hosts_list,
@@ -21,11 +26,12 @@ use flip_core::discovery::{
     ContainerDiscoveryResult, ContainerExecRequest, SshAgentOption, TailscaleDiscoveryResult,
     discover_containers, discover_ssh_agents, discover_tailscale_peers,
 };
-use flip_core::error::{FlipError, FlipErrorPayload};
+use flip_core::error::{FlipError, FlipErrorPayload, FlipResult};
 use flip_core::mcp::ALL_MCP_SCOPES;
 use flip_core::mcp::client::{
-    McpServerHealthReport, export_mcp_servers_json, health_check_mcp_server,
-    import_mcp_servers_json,
+    ExternalMcpToolCallResult, ExternalMcpToolListResult, McpServerHealthReport,
+    call_external_mcp_tool, export_mcp_servers_json, health_check_mcp_server,
+    import_mcp_servers_json, list_enabled_external_mcp_tools,
 };
 use flip_core::mcp::config_gen::{McpClientConfigSnippet, generate_client_config_snippet};
 use flip_core::mcp::control::{McpApprovalDecision, McpRuntime, McpServerRuntimeStatus};
@@ -83,7 +89,7 @@ use flip_core::updater::{
 };
 use serde::Serialize;
 use tauri::ipc::{Channel, InvokeResponseBody};
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 
 pub struct AppState {
     pub boot_time: Instant,
@@ -151,6 +157,7 @@ pub struct BootstrapState {
 pub struct AttachSessionResponse {
     pub info: SessionInfo,
     pub snapshot: AttachSnapshotMeta,
+    pub attach_token: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -227,6 +234,7 @@ pub fn get_bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapState,
 #[tauri::command]
 pub fn save_settings(
     settings: AppSettings,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<AppSettings, FlipErrorPayload> {
     let mut normalized = settings;
@@ -262,7 +270,20 @@ pub fn save_settings(
         normalized.sftp.max_concurrent_transfers.clamp(1, 8);
     normalized.recording.retention_days = normalized.recording.retention_days.clamp(1, 3650);
     normalized.recording.max_total_mib = normalized.recording.max_total_mib.clamp(64, 102_400);
+    if !matches!(
+        normalized.ai.provider.as_str(),
+        "openai" | "anthropic" | "ollama" | "custom"
+    ) {
+        normalized.ai.provider = "openai".into();
+    }
+    if normalized.ai.api_key_secret_name.trim().is_empty() {
+        normalized.ai.api_key_secret_name = "FLIP_AI_API_KEY".into();
+    }
+    if normalized.ai.enabled {
+        normalized.ai.base_url = validate_ai_base_url(&normalized.ai.base_url).map_err(map_err)?;
+    }
     state.store.save_settings(&normalized).map_err(map_err)?;
+    let _ = app.emit("settings_changed", &normalized);
     Ok(normalized)
 }
 
@@ -607,12 +628,17 @@ pub fn get_connection_logs(
 pub async fn session_attach(
     session_id: String,
     on_output: Channel<InvokeResponseBody>,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<AttachSessionResponse, FlipErrorPayload> {
-    let handle = state.sessions.attach_session(&session_id).map_err(map_err)?;
+    let handle = state
+        .sessions
+        .attach_session_for_window(&session_id, Some(window.label()))
+        .map_err(map_err)?;
     let info = handle.info;
     let snapshot_meta = handle.snapshot.meta;
     let snapshot_bytes = handle.snapshot.bytes;
+    let attach_token = handle.attach_token;
     let mut rx = handle.receiver;
 
     if !snapshot_bytes.is_empty() {
@@ -623,10 +649,13 @@ pub async fn session_attach(
                 .send(InvokeResponseBody::Raw(snapshot_bytes[offset..end].to_vec()))
                 .is_err()
             {
-                let _ = state.sessions.detach_session(&session_id);
+                let _ = state
+                    .sessions
+                    .detach_session_with_token(&session_id, Some(attach_token));
                 return Ok(AttachSessionResponse {
                     info,
                     snapshot: snapshot_meta,
+                    attach_token,
                 });
             }
             offset = end;
@@ -638,7 +667,7 @@ pub async fn session_attach(
     tauri::async_runtime::spawn(async move {
         while let Some(chunk) = rx.recv().await {
             if on_output.send(InvokeResponseBody::Raw(chunk.bytes)).is_err() {
-                let _ = sessions.detach_session(&sid);
+                let _ = sessions.detach_session_with_token(&sid, Some(attach_token));
                 break;
             }
         }
@@ -647,15 +676,20 @@ pub async fn session_attach(
     Ok(AttachSessionResponse {
         info,
         snapshot: snapshot_meta,
+        attach_token,
     })
 }
 
 #[tauri::command]
 pub fn session_detach(
     session_id: String,
+    attach_token: Option<u64>,
     state: State<'_, AppState>,
 ) -> Result<(), FlipErrorPayload> {
-    state.sessions.detach_session(&session_id).map_err(map_err)
+    state
+        .sessions
+        .detach_session_with_token(&session_id, attach_token)
+        .map_err(map_err)
 }
 
 #[tauri::command]
@@ -2479,6 +2513,178 @@ pub fn show_main_window(window: tauri::WebviewWindow, state: State<'_, AppState>
 #[tauri::command]
 pub fn sync_window_theme(window: tauri::WebviewWindow, ui_bg: String, is_light: bool) {
     apply_native_window_chrome(&window, &ui_bg, Some(is_light));
+}
+
+fn encode_url_query_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Spawn a secondary flip window (either a fresh local terminal window or zero-disconnect
+/// attachment to an existing live `detach_session_id` in `SessionManager`).
+pub fn spawn_secondary_window(
+    app: &AppHandle,
+    store: &Store,
+    sessions: &SessionManager,
+    detach_session_id: Option<String>,
+    title: Option<String>,
+) -> FlipResult<String> {
+    let short_id = flip_core::store::new_uuid_v7()
+        .replace('-', "")
+        .chars()
+        .take(12)
+        .collect::<String>();
+    let label = format!("win-{short_id}");
+
+    let mut qs = vec!["windowMode=secondary".to_string()];
+    if let Some(ref sid) = detach_session_id
+        && !sid.trim().is_empty()
+    {
+        qs.push(format!("detachSession={}", encode_url_query_value(sid.trim())));
+    }
+    if let Some(ref ttl) = title
+        && !ttl.trim().is_empty()
+    {
+        qs.push(format!("detachTitle={}", encode_url_query_value(ttl.trim())));
+    }
+
+    let url = tauri::WebviewUrl::App(PathBuf::from(format!("index.html?{}", qs.join("&"))));
+    let win_title = title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("flip — {s}"))
+        .unwrap_or_else(|| "flip".to_string());
+
+    let mut builder = tauri::WebviewWindowBuilder::new(app, &label, url)
+        .title(&win_title)
+        .inner_size(1140.0, 740.0)
+        .min_inner_size(760.0, 480.0)
+        .visible(false)
+        .resizable(true);
+
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder
+            .title_bar_style(tauri::TitleBarStyle::Overlay)
+            .hidden_title(true)
+            .accept_first_mouse(true);
+    }
+
+    let win = builder
+        .build()
+        .map_err(|e| FlipError::Storage(format!("failed to create window: {e}")))?;
+
+    if let Some(ref sid) = detach_session_id
+        && !sid.trim().is_empty()
+    {
+        let _ = sessions.transfer_session_owner(sid.trim(), &label);
+    }
+
+    let saved_bg = store
+        .get_settings()
+        .ok()
+        .and_then(|cfg| {
+            let themes = store.list_themes().ok()?;
+            themes
+                .into_iter()
+                .find(|t| t.id == cfg.appearance.theme_id)
+                .map(|t| t.colors.ui_bg)
+        })
+        .unwrap_or_else(|| "#0c0d10".to_string());
+    apply_native_window_chrome(&win, &saved_bg, None);
+
+    let win_fallback = win.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        if !win_fallback.is_visible().unwrap_or(true) {
+            let _ = win_fallback.show();
+            let _ = win_fallback.set_focus();
+        }
+    });
+
+    Ok(label)
+}
+
+#[tauri::command]
+pub fn open_new_window_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    detach_session_id: Option<String>,
+    title: Option<String>,
+) -> Result<String, FlipErrorPayload> {
+    spawn_secondary_window(&app, &state.store, &state.sessions, detach_session_id, title)
+        .map_err(map_err)
+}
+
+// =========================================================================
+// Phase 3: Built-in BYO-Key AI Assistant & External MCP Tool Execution
+// =========================================================================
+
+#[tauri::command]
+pub fn ai_get_status_cmd(state: State<'_, AppState>) -> Result<AiStatus, FlipErrorPayload> {
+    ai_get_status(&state.store).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn ai_set_api_key_cmd(
+    api_key: String,
+    state: State<'_, AppState>,
+) -> Result<AiStatus, FlipErrorPayload> {
+    ai_set_api_key(&state.store, &api_key).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn ai_clear_api_key_cmd(state: State<'_, AppState>) -> Result<AiStatus, FlipErrorPayload> {
+    ai_clear_api_key(&state.store).map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn ai_generate_command_cmd(
+    request: AiGenerateCommandRequest,
+    state: State<'_, AppState>,
+) -> Result<AiGenerateCommandResponse, FlipErrorPayload> {
+    ai_generate_command(&state.store, request)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn ai_explain_selection_cmd(
+    request: AiExplainSelectionRequest,
+    state: State<'_, AppState>,
+) -> Result<AiExplainSelectionResponse, FlipErrorPayload> {
+    ai_explain_selection(&state.store, request)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn mcp_list_external_tools_cmd(
+    state: State<'_, AppState>,
+) -> Result<ExternalMcpToolListResult, FlipErrorPayload> {
+    list_enabled_external_mcp_tools(&state.store)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn mcp_call_external_tool_cmd(
+    server_id: String,
+    tool_name: String,
+    arguments: serde_json::Value,
+    state: State<'_, AppState>,
+) -> Result<ExternalMcpToolCallResult, FlipErrorPayload> {
+    call_external_mcp_tool(&state.store, &server_id, &tool_name, arguments)
+        .await
+        .map_err(map_err)
 }
 
 // =========================================================================

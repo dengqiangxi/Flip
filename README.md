@@ -178,7 +178,8 @@ All bindings are customizable with conflict detection in **Settings → Shortcut
 | Action | macOS Default |
 | :--- | :--- |
 | Command Palette | `⌘K` |
-| New Tab | `⌘T` |
+| AI Terminal Assistant (BYO-Key) | `⌘I` |
+| New Tab / New Window | `⌘T` / `⌘⇧N` |
 | Close Pane / Tab | `⌘W` |
 | Split Right (Vertical) | `⌘D` |
 | Split Down (Horizontal) | `⌘⇧D` |
@@ -193,8 +194,8 @@ All bindings are customizable with conflict detection in **Settings → Shortcut
 ## Roadmap
 
 - [x] **In-terminal file transfer (`trzsz`)**, **OpenSSH `ProxyCommand`**, **Tailscale peer discovery**, and **Vitest frontend test suite**
-- [ ] **Multi-window detach** (tear tabs/panes out into independent windows)
-- [ ] **Built-in BYO-Key AI assistant** leveraging flip's existing external MCP client registry
+- [x] **Multi-window & zero-disconnect Tab detach** (`⌘⇧N` independent windows & move live tabs/panes without dropping SSH)
+- [x] **Built-in BYO-Key AI assistant (`⌘I`)** (OpenAI / Anthropic / local Ollama / Custom, Vault-encrypted keys, danger checks, and per-call human-approved External MCP tool execution)
 - [ ] **Linux & Windows support** (Secret Service / Windows Credential Manager keychain backends, cross-platform file locks & serial ports, multi-OS release builds)
 - [ ] **Cross-platform E2EE sync backends** (Git private repo / WebDAV / S3-compatible storage alongside iCloud Drive)
 - [ ] **Native FIDO2/SK direct hardware signing**, **GSSAPI/Kerberos**, and `tmux -CC` integration

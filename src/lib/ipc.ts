@@ -1,6 +1,11 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type {
+  AiExplainSelectionRequest,
+  AiExplainSelectionResponse,
+  AiGenerateCommandRequest,
+  AiGenerateCommandResponse,
+  AiStatus,
   AppSettings,
   AttachSessionResponse,
   AuthPromptRequest,
@@ -14,6 +19,8 @@ import type {
   ConfirmCloseRequest,
   ConnectionLogEntry,
   ContainerDiscoveryResult,
+  ExternalMcpToolCallResult,
+  ExternalMcpToolListResult,
   TailscaleDiscoveryResult,
   TrzszProgressEvent,
   TrzszTransferRequest,
@@ -291,8 +298,14 @@ export function sessionAttach(
   });
 }
 
-export function sessionDetach(sessionId: string): Promise<void> {
-  return invoke<void>('session_detach', { sessionId });
+export function sessionDetach(
+  sessionId: string,
+  attachToken?: number | null,
+): Promise<void> {
+  return invoke<void>('session_detach', {
+    sessionId,
+    attachToken: attachToken ?? null,
+  });
 }
 
 export function ackTerminalOutput(sessionId: string, bytes: number): Promise<void> {
@@ -1072,6 +1085,16 @@ export function showMainWindow(): Promise<void> {
   return invoke<void>('show_main_window');
 }
 
+export function openNewWindow(opts?: {
+  detachSessionId?: string | null;
+  title?: string | null;
+}): Promise<string> {
+  return invoke<string>('open_new_window_cmd', {
+    detachSessionId: opts?.detachSessionId ?? null,
+    title: opts?.title ?? null,
+  });
+}
+
 export function syncWindowTheme(uiBg: string, isLight: boolean): Promise<void> {
   return invoke<void>('sync_window_theme', { uiBg, isLight });
 }
@@ -1126,6 +1149,10 @@ export function onMenuAction(handler: (actionId: string) => void): Promise<Unlis
   return listen<string>('menu_action', (ev) => handler(ev.payload));
 }
 
+export function onSettingsChanged(handler: (next: AppSettings) => void): Promise<UnlistenFn> {
+  return listen<AppSettings>('settings_changed', (ev) => handler(ev.payload));
+}
+
 export function pickLocalPaths(opts?: {
   title?: string;
   defaultDir?: string;
@@ -1162,6 +1189,48 @@ export function onTrzszProgress(
   handler: (ev: TrzszProgressEvent) => void,
 ): Promise<UnlistenFn> {
   return listen<TrzszProgressEvent>('trzsz_progress', (ev) => handler(ev.payload));
+}
+
+// ---- Phase 3: Built-in BYO-Key AI Assistant & External MCP Tools ----
+
+export function aiGetStatus(): Promise<AiStatus> {
+  return invoke<AiStatus>('ai_get_status_cmd');
+}
+
+export function aiSetApiKey(apiKey: string): Promise<AiStatus> {
+  return invoke<AiStatus>('ai_set_api_key_cmd', { apiKey });
+}
+
+export function aiClearApiKey(): Promise<AiStatus> {
+  return invoke<AiStatus>('ai_clear_api_key_cmd');
+}
+
+export function aiGenerateCommand(
+  request: AiGenerateCommandRequest,
+): Promise<AiGenerateCommandResponse> {
+  return invoke<AiGenerateCommandResponse>('ai_generate_command_cmd', { request });
+}
+
+export function aiExplainSelection(
+  request: AiExplainSelectionRequest,
+): Promise<AiExplainSelectionResponse> {
+  return invoke<AiExplainSelectionResponse>('ai_explain_selection_cmd', { request });
+}
+
+export function mcpListExternalTools(): Promise<ExternalMcpToolListResult> {
+  return invoke<ExternalMcpToolListResult>('mcp_list_external_tools_cmd');
+}
+
+export function mcpCallExternalTool(
+  serverId: string,
+  toolName: string,
+  args: Record<string, unknown>,
+): Promise<ExternalMcpToolCallResult> {
+  return invoke<ExternalMcpToolCallResult>('mcp_call_external_tool_cmd', {
+    serverId,
+    toolName,
+    arguments: args,
+  });
 }
 
 export function onConfirmCloseRequested(

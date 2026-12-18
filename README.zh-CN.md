@@ -177,7 +177,8 @@ flip update verify --manifest latest.json --pubkey release.pub
 | 功能 | macOS 默认 |
 | :--- | :--- |
 | 命令面板 | `⌘K` |
-| 新建标签页 | `⌘T` |
+| 内置 AI 终端助手（BYO-Key） | `⌘I` |
+| 新建标签页 / 新建独立窗口 | `⌘T` / `⌘⇧N` |
 | 关闭窗格 / 标签页 | `⌘W` |
 | 向右分屏（垂直分割） | `⌘D` |
 | 向下分屏（水平分割） | `⌘⇧D` |
@@ -192,8 +193,8 @@ flip update verify --manifest latest.json --pubkey release.pub
 ## 路线图
 
 - [x] **终端内文件传输（`trzsz`）**、**OpenSSH `ProxyCommand`**、**Tailscale 节点自动发现**与 **Vitest 前端测试套**
-- [ ] **多窗口拆离**（支持将标签页/窗格拖出为独立窗口）
-- [ ] **内置 BYO-Key AI 助手**（串联已有的外部 MCP Client 注册表）
+- [x] **多窗口与零断连 Tab 拆离**（`⌘⇧N` 独立窗口、右键将实时终端/SSH 会话无断连移入新窗口）
+- [x] **内置 BYO-Key AI 助手（`⌘I`）**（支持 OpenAI / Anthropic / 本地 Ollama / 自定义端点、Vault 加密 Key、危险命令兜底拦截与外部 MCP 工具逐次人工确认调用）
 - [ ] **Linux 与 Windows 支持**（Secret Service / Windows Credential Manager 密钥环、跨平台文件锁与串口、多平台 CI 构建）
 - [ ] **跨平台 E2EE 同步后端**（支持 Git 私有库 / WebDAV / S3 兼容存储，与 iCloud Drive 并行）
 - [ ] **原生 FIDO2/SK 硬件直连签名**、**GSSAPI/Kerberos** 与 `tmux -CC` 控制模式

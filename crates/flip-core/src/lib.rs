@@ -1,3 +1,4 @@
+pub mod ai;
 pub mod bundle;
 pub mod cli;
 pub mod cli_install;

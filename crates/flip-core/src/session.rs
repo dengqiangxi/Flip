@@ -92,6 +92,7 @@ pub struct SessionInfo {
     pub pid: Option<u32>,
     pub shell_integration_status: ShellIntegrationStatus,
     pub recording_log_id: Option<String>,
+    pub owner_window: Option<String>,
     pub created_at: String,
 }
 
@@ -136,6 +137,7 @@ pub struct AttachHandle {
     pub info: SessionInfo,
     pub snapshot: AttachSnapshot,
     pub receiver: mpsc::UnboundedReceiver<OutputChunk>,
+    pub attach_token: u64,
 }
 
 enum SessionTransport {
@@ -189,6 +191,8 @@ struct SessionRuntime {
     inflight_bytes: Arc<AtomicUsize>,
     ack_notify: Arc<Notify>,
     attached_flag: Arc<AtomicBool>,
+    attach_seq: AtomicU64,
+    owner_window: Mutex<Option<String>>,
     shutdown: Arc<Notify>,
     logs: Mutex<VecDeque<ConnectionLogEntry>>,
     osc_tracker: Mutex<CoreOscTracker>,
@@ -521,6 +525,7 @@ impl SessionManager {
             pid: spawned.pid,
             shell_integration_status: initial_si_status,
             recording_log_id: None,
+            owner_window: None,
             created_at: now_iso_utc(),
         };
 
@@ -549,6 +554,8 @@ impl SessionManager {
             inflight_bytes: Arc::clone(&inflight_bytes),
             ack_notify: Arc::clone(&ack_notify),
             attached_flag: Arc::clone(&attached_flag),
+            attach_seq: AtomicU64::new(0),
+            owner_window: Mutex::new(None),
             shutdown: Arc::clone(&shutdown),
             logs: Mutex::new(VecDeque::new()),
             osc_tracker: Mutex::new(osc_tracker),
@@ -808,6 +815,7 @@ impl SessionManager {
             pid: spawned.pid,
             shell_integration_status: ShellIntegrationStatus::Unsupported,
             recording_log_id: None,
+            owner_window: None,
             created_at: now_iso_utc(),
         };
 
@@ -840,6 +848,8 @@ impl SessionManager {
             inflight_bytes,
             ack_notify,
             attached_flag,
+            attach_seq: AtomicU64::new(0),
+            owner_window: Mutex::new(None),
             shutdown,
             logs: Mutex::new(VecDeque::new()),
             osc_tracker: Mutex::new(osc_tracker),
@@ -986,6 +996,7 @@ impl SessionManager {
             pid: None,
             shell_integration_status: ShellIntegrationStatus::Unsupported,
             recording_log_id: None,
+            owner_window: None,
             created_at: now_iso_utc(),
         };
 
@@ -1016,6 +1027,8 @@ impl SessionManager {
             inflight_bytes,
             ack_notify,
             attached_flag,
+            attach_seq: AtomicU64::new(0),
+            owner_window: Mutex::new(None),
             shutdown,
             logs: Mutex::new(VecDeque::new()),
             osc_tracker: Mutex::new(osc_tracker),
@@ -1175,6 +1188,7 @@ impl SessionManager {
             pid: None,
             shell_integration_status: initial_si_status,
             recording_log_id: None,
+            owner_window: None,
             created_at: now_iso_utc(),
         };
 
@@ -1203,6 +1217,8 @@ impl SessionManager {
             inflight_bytes: Arc::new(AtomicUsize::new(0)),
             ack_notify: Arc::new(Notify::new()),
             attached_flag: Arc::new(AtomicBool::new(false)),
+            attach_seq: AtomicU64::new(0),
+            owner_window: Mutex::new(None),
             shutdown: Arc::new(Notify::new()),
             logs: Mutex::new(VecDeque::new()),
             osc_tracker: Mutex::new(osc_tracker),
@@ -2010,7 +2026,20 @@ impl SessionManager {
     }
 
     pub fn attach_session(&self, session_id: &str) -> FlipResult<AttachHandle> {
+        self.attach_session_for_window(session_id, None)
+    }
+
+    pub fn attach_session_for_window(
+        &self,
+        session_id: &str,
+        window_label: Option<&str>,
+    ) -> FlipResult<AttachHandle> {
         let rt = self.get_runtime(session_id)?;
+        let attach_token = rt.attach_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Some(lbl) = window_label {
+            *rt.owner_window.lock().unwrap() = Some(lbl.to_string());
+            rt.info.lock().unwrap().owner_window = Some(lbl.to_string());
+        }
         let (snapshot, receiver) = rt.buffer.attach();
         rt.inflight_bytes.store(0, Ordering::Release);
         rt.attached_flag.store(true, Ordering::Release);
@@ -2029,11 +2058,62 @@ impl SessionManager {
             info,
             snapshot,
             receiver,
+            attach_token,
         })
     }
 
-    pub fn detach_session(&self, session_id: &str) -> FlipResult<()> {
+    pub fn transfer_session_owner(
+        &self,
+        session_id: &str,
+        new_window_label: &str,
+    ) -> FlipResult<()> {
         let rt = self.get_runtime(session_id)?;
+        *rt.owner_window.lock().unwrap() = Some(new_window_label.to_string());
+        rt.info.lock().unwrap().owner_window = Some(new_window_label.to_string());
+        Ok(())
+    }
+
+    pub fn close_sessions_for_window(&self, window_label: &str) -> usize {
+        let owned_ids: Vec<String> = {
+            let guard = self.sessions.lock().unwrap();
+            guard
+                .iter()
+                .filter_map(|(sid, rt)| {
+                    let owner = rt.owner_window.lock().unwrap();
+                    if owner.as_deref() == Some(window_label) {
+                        Some(sid.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        let mut closed = 0;
+        for sid in owned_ids {
+            if self.close_session(&sid).is_ok() {
+                closed += 1;
+            }
+        }
+        closed
+    }
+
+    pub fn detach_session(&self, session_id: &str) -> FlipResult<()> {
+        self.detach_session_with_token(session_id, None)
+    }
+
+    pub fn detach_session_with_token(
+        &self,
+        session_id: &str,
+        token: Option<u64>,
+    ) -> FlipResult<()> {
+        let rt = self.get_runtime(session_id)?;
+        if let Some(expected) = token
+            && rt.attach_seq.load(Ordering::Acquire) != expected
+        {
+            // A newer attachment (e.g. a secondary window taking over this session) already
+            // replaced this stream; ignore stale detach from the previous window.
+            return Ok(());
+        }
         rt.attached_flag.store(false, Ordering::Release);
         rt.buffer.detach();
         rt.inflight_bytes.store(0, Ordering::Release);
@@ -2672,5 +2752,69 @@ mod tests {
         }
         mgr.close_session(&healthy.session_id).unwrap();
         assert!(acc.contains("ALIVE_YES"), "healthy session impacted: {acc}");
+    }
+
+    #[tokio::test]
+    async fn multi_window_detach_token_and_owner_window_cleanup_are_race_safe() {
+        let mgr = SessionManager::new();
+        let s1 = mgr
+            .create_local_session(LocalPtyOptions {
+                shell: Some("/bin/sh".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let s2 = mgr
+            .create_local_session(LocalPtyOptions {
+                shell: Some("/bin/sh".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let h_main = mgr
+            .attach_session_for_window(&s1.session_id, Some("main"))
+            .unwrap();
+        let _h_main2 = mgr
+            .attach_session_for_window(&s2.session_id, Some("main"))
+            .unwrap();
+
+        // Simulate detaching s1 to secondary window win-sec1
+        mgr.transfer_session_owner(&s1.session_id, "win-sec1").unwrap();
+        let mut h_sec = mgr
+            .attach_session_for_window(&s1.session_id, Some("win-sec1"))
+            .unwrap();
+        assert!(h_sec.attach_token > h_main.attach_token);
+        assert_eq!(h_sec.info.owner_window.as_deref(), Some("win-sec1"));
+
+        // Stale detach from `main` arrives AFTER `win-sec1` already attached — MUST NOT detach `win-sec1`!
+        mgr.detach_session_with_token(&s1.session_id, Some(h_main.attach_token))
+            .unwrap();
+        mgr.send_input(&s1.session_id, b"printf 'DETACH_%s\\n' LIVE\n".to_vec())
+            .unwrap();
+        let mut acc = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(c)) =
+                tokio::time::timeout(Duration::from_millis(200), h_sec.receiver.recv()).await
+            {
+                acc.push_str(&String::from_utf8_lossy(&c.bytes));
+                if acc.contains("DETACH_LIVE") {
+                    break;
+                }
+            }
+        }
+        assert!(
+            acc.contains("DETACH_LIVE"),
+            "stale detach disrupted secondary window stream: {acc}"
+        );
+
+        // Closing secondary window win-sec1 closes ONLY s1, leaving s2 in main untouched
+        let closed = mgr.close_sessions_for_window("win-sec1");
+        assert_eq!(closed, 1);
+        let remaining = mgr.list_sessions();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].session_id, s2.session_id);
+        assert_eq!(remaining[0].owner_window.as_deref(), Some("main"));
+
+        mgr.close_session(&s2.session_id).unwrap();
     }
 }

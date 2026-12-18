@@ -1,10 +1,11 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capability for flip main window",
-  "windows": ["main"],
+  "description": "Default capability for flip main and detached windows",
+  "windows": ["*"],
   "permissions": [
     "core:default",
+    "core:window:allow-close",
     "core:window:allow-start-dragging",
     "core:window:allow-toggle-maximize"
   ]

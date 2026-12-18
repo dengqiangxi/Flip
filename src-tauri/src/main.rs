@@ -100,6 +100,11 @@ fn build_native_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<
     let file_menu = SubmenuBuilder::new(app, "File")
         .item(&MenuItemBuilder::with_id("new_tab", "New Tab").build(app)?)
         .item(
+            &MenuItemBuilder::with_id("new_window", "New Window")
+                .accelerator("CmdOrCtrl+Shift+N")
+                .build(app)?,
+        )
+        .item(
             &MenuItemBuilder::with_id("reopen_closed_tab", "Reopen Closed Tab")
                 .accelerator("CmdOrCtrl+Shift+T")
                 .build(app)?,
@@ -130,6 +135,11 @@ fn build_native_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<
 
     let view_menu = SubmenuBuilder::new(app, "View")
         .item(&MenuItemBuilder::with_id("command_palette", "Command Palette…").build(app)?)
+        .item(
+            &MenuItemBuilder::with_id("open_ai_assistant", "AI Assistant…")
+                .accelerator("CmdOrCtrl+I")
+                .build(app)?,
+        )
         .item(&MenuItemBuilder::with_id("toggle_sidebar", "Toggle Sidebar").build(app)?)
         .separator()
         .item(
@@ -286,8 +296,19 @@ fn main() {
         .menu(build_native_menu)
         .on_menu_event(|app, event| {
             let id = event.id().as_ref();
+            let focused_win = app
+                .webview_windows()
+                .into_values()
+                .find(|w| w.is_focused().unwrap_or(false))
+                .or_else(|| app.get_webview_window("main"));
+
+            if id == "new_window" {
+                let state = app.state::<AppState>();
+                let _ = commands::spawn_secondary_window(app, &state.store, &state.sessions, None, None);
+                return;
+            }
             if id == "close_window" {
-                if let Some(win) = app.get_webview_window("main") {
+                if let Some(win) = focused_win {
                     let _ = win.close();
                 }
                 return;
@@ -308,7 +329,8 @@ fn main() {
                         let _ = win.show();
                         let _ = win.set_focus();
                     }
-                    let _ = app.emit(
+                    let _ = app.emit_to(
+                        "main",
                         "confirm_close_requested",
                         serde_json::json!({
                             "activeSshCount": active_ssh,
@@ -327,7 +349,11 @@ fn main() {
                 }
                 return;
             }
-            let _ = app.emit("menu_action", id);
+            if let Some(win) = focused_win {
+                let _ = app.emit_to(win.label(), "menu_action", id);
+            } else {
+                let _ = app.emit("menu_action", id);
+            }
         })
         .on_window_event(move |window, event| {
             match event {
@@ -352,6 +378,10 @@ fn main() {
                     });
                 }
                 WindowEvent::CloseRequested { api, .. } => {
+                    // Secondary windows close independently without triggering app-wide exit guards.
+                    if window.label() != "main" {
+                        return;
+                    }
                     let app_handle = window.app_handle();
                     let state = app_handle.state::<AppState>();
                     if let Some(win) = app_handle.get_webview_window("main")
@@ -370,7 +400,8 @@ fn main() {
                     let (active_ssh, active_tunnels) = count_active_protected_work(&state);
                     if confirm_enabled && (active_ssh > 0 || active_tunnels > 0) {
                         api.prevent_close();
-                        let _ = app_handle.emit(
+                        let _ = app_handle.emit_to(
+                            "main",
                             "confirm_close_requested",
                             serde_json::json!({
                                 "activeSshCount": active_ssh,
@@ -378,6 +409,19 @@ fn main() {
                                 "isQuit": false,
                             }),
                         );
+                    }
+                }
+                WindowEvent::Destroyed => {
+                    if window.label() != "main" {
+                        let state = window.app_handle().state::<AppState>();
+                        let closed = state.sessions.close_sessions_for_window(window.label());
+                        if closed > 0 {
+                            tracing::info!(
+                                window = window.label(),
+                                closed_sessions = closed,
+                                "closed sessions owned by destroyed secondary window"
+                            );
+                        }
                     }
                 }
                 _ => {}
@@ -753,6 +797,14 @@ fn main() {
             commands::batch_delete_hosts_cmd,
             commands::show_main_window,
             commands::sync_window_theme,
+            commands::open_new_window_cmd,
+            commands::ai_get_status_cmd,
+            commands::ai_set_api_key_cmd,
+            commands::ai_clear_api_key_cmd,
+            commands::ai_generate_command_cmd,
+            commands::ai_explain_selection_cmd,
+            commands::mcp_list_external_tools_cmd,
+            commands::mcp_call_external_tool_cmd,
             commands::get_cli_install_status_cmd,
             commands::install_cli_entry_cmd,
             commands::uninstall_cli_entry_cmd,

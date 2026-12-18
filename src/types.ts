@@ -128,6 +128,17 @@ export interface UpdateSettings {
   lastKnownVersion: string | null;
 }
 
+export type AiProvider = 'openai' | 'anthropic' | 'ollama' | 'custom';
+
+export interface AiSettings {
+  enabled: boolean;
+  provider: AiProvider;
+  baseUrl: string;
+  model: string;
+  apiKeySecretName: string;
+  enableExternalMcpTools: boolean;
+}
+
 export interface AppSettings {
   terminal: TerminalSettings;
   appearance: AppearanceSettings;
@@ -139,6 +150,7 @@ export interface AppSettings {
   highlight?: HighlightSettings;
   icloudSync?: IcloudSyncSettings;
   updates?: UpdateSettings;
+  ai?: AiSettings;
 }
 
 export interface ThemeColors {
@@ -231,6 +243,7 @@ export interface SessionInfo {
   pid: number | null;
   shellIntegrationStatus: ShellIntegrationStatus;
   recordingLogId: string | null;
+  ownerWindow?: string | null;
   createdAt: string;
 }
 
@@ -272,6 +285,7 @@ export interface AttachSnapshotMeta {
 export interface AttachSessionResponse {
   info: SessionInfo;
   snapshot: AttachSnapshotMeta;
+  attachToken?: number;
 }
 
 export interface RuntimeMetrics {
@@ -1613,4 +1627,103 @@ export interface UpdateDownloadResult {
   sha256: string;
   bytes: number;
   signatureVerified: boolean;
+}
+
+// =========================================================================
+// Phase 3: Built-in BYO-Key AI Assistant & External MCP Tool Execution
+// =========================================================================
+
+export interface AiStatus {
+  enabled: boolean;
+  provider: AiProvider | string;
+  baseUrl: string;
+  model: string;
+  apiKeySecretName: string;
+  apiKeyConfigured: boolean;
+  enableExternalMcpTools: boolean;
+  vaultUnlocked: boolean;
+}
+
+export interface AiContextInput {
+  os?: string | null;
+  shell?: string | null;
+  cwd?: string | null;
+  sessionKind?: string | null;
+  hostLabel?: string | null;
+  language?: string | null;
+}
+
+export interface ExternalMcpToolFull {
+  serverId: string;
+  serverName: string;
+  toolName: string;
+  description: string | null;
+  inputSchema: Record<string, unknown>;
+  readOnlyHint: boolean | null;
+  destructiveHint: boolean | null;
+}
+
+export interface ExternalMcpToolListResult {
+  tools: ExternalMcpToolFull[];
+  errors: string[];
+}
+
+export interface ExternalMcpToolCallResult {
+  serverId: string;
+  serverName: string;
+  toolName: string;
+  isError: boolean;
+  outputText: string;
+  truncated: boolean;
+  latencyMs: number;
+}
+
+export interface AiToolResultInput {
+  serverId: string;
+  serverName: string;
+  toolName: string;
+  isError: boolean;
+  outputText: string;
+}
+
+export interface AiSuggestedToolCall {
+  serverId: string;
+  serverName: string;
+  toolName: string;
+  arguments: Record<string, unknown>;
+  reason: string | null;
+}
+
+export interface AiGenerateCommandRequest {
+  prompt: string;
+  context?: AiContextInput;
+  availableMcpTools?: ExternalMcpToolFull[];
+  toolResults?: AiToolResultInput[];
+}
+
+export interface AiGenerateCommandResponse {
+  command: string;
+  explanation: string;
+  isDangerous: boolean;
+  dangerReason: string | null;
+  suggestedToolCalls: AiSuggestedToolCall[];
+  contextSummary: string;
+  model: string;
+  provider: string;
+}
+
+export interface AiExplainSelectionRequest {
+  selection: string;
+  question?: string | null;
+  context?: AiContextInput;
+}
+
+export interface AiExplainSelectionResponse {
+  explanation: string;
+  suggestedCommand: string | null;
+  isDangerous: boolean;
+  dangerReason: string | null;
+  contextSummary: string;
+  model: string;
+  provider: string;
 }

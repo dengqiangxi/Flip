@@ -583,6 +583,59 @@ impl Default for UpdateSettings {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiSettings {
+    /// Strictly OFF by default (zero unsolicited network traffic; BYO-Key opt-in).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Provider protocol preset: "openai" | "anthropic" | "ollama" | "custom"
+    #[serde(default = "default_ai_provider")]
+    pub provider: String,
+    /// API base URL (HTTPS required for remote endpoints; plaintext http:// allowed for loopback only).
+    #[serde(default = "default_ai_base_url")]
+    pub base_url: String,
+    /// Model name (e.g. "gpt-4o-mini", "claude-3-5-sonnet-latest", "qwen2.5-coder:7b").
+    #[serde(default = "default_ai_model")]
+    pub model: String,
+    /// Vault secret name storing the provider API key (NEVER plaintext in settings JSON).
+    #[serde(default = "default_ai_secret_name")]
+    pub api_key_secret_name: String,
+    /// Allow AI assistant to discover enabled external MCP tools and suggest tool calls
+    /// (every external tool execution still requires explicit per-call user confirmation).
+    #[serde(default)]
+    pub enable_external_mcp_tools: bool,
+}
+
+fn default_ai_provider() -> String {
+    "openai".into()
+}
+
+fn default_ai_base_url() -> String {
+    "https://api.openai.com/v1".into()
+}
+
+fn default_ai_model() -> String {
+    "gpt-4o-mini".into()
+}
+
+fn default_ai_secret_name() -> String {
+    "FLIP_AI_API_KEY".into()
+}
+
+impl Default for AiSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: default_ai_provider(),
+            base_url: default_ai_base_url(),
+            model: default_ai_model(),
+            api_key_secret_name: default_ai_secret_name(),
+            enable_external_mcp_tools: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -606,6 +659,8 @@ pub struct AppSettings {
     pub icloud_sync: IcloudSyncSettings,
     #[serde(default)]
     pub updates: UpdateSettings,
+    #[serde(default)]
+    pub ai: AiSettings,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

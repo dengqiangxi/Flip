@@ -76,6 +76,7 @@ export interface TerminalPaneHandle {
   getLastBlockOutput: () => string;
   getTotalReceivedBytes: () => number;
   getRecentText: () => string;
+  getSelectedText: () => string;
   subscribeRawChunk: (cb: (text: string) => void) => () => void;
 }
 
@@ -869,6 +870,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     syncFit(true);
     requestAnimationFrame(() => syncFit(true));
 
+    let attachToken: number | null = null;
     void sessionAttach(sessionId, (chunk: Uint8Array) => {
       if (disposed || chunk.byteLength === 0) return;
       const len = chunk.byteLength;
@@ -928,7 +930,12 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       });
     })
       .then((res) => {
-        if (!disposed && res.snapshot.truncated) {
+        attachToken = res.attachToken ?? null;
+        if (disposed) {
+          void sessionDetach(sessionId, attachToken);
+          return;
+        }
+        if (res.snapshot.truncated) {
           setTruncatedBanner(true);
         }
       })
@@ -974,6 +981,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       },
       getTotalReceivedBytes: () => receivedBytesRef.current,
       getRecentText: () => recentTextRef.current,
+      getSelectedText: () => term.getSelection(),
       subscribeRawChunk: (cb: (text: string) => void) => {
         chunkListenersRef.current.add(cb);
         return () => {
@@ -1011,7 +1019,9 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       termRef.current = null;
       fitRef.current = null;
       searchRef.current = null;
-      void sessionDetach(sessionId);
+      if (attachToken !== null) {
+        void sessionDetach(sessionId, attachToken);
+      }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId]);

@@ -1,5 +1,6 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import type {
   AppSettings,
   AuthPromptRequest,
@@ -79,10 +80,12 @@ import {
   onMenuAction,
   onPfState,
   onSessionStateChanged,
+  onSettingsChanged,
   onSftpProgress,
   onShellEvent,
   onTrzszProgress,
   onTrzszRequested,
+  openNewWindow,
   pickLocalPaths,
   reconnectSshSession,
   resizeSession,
@@ -108,6 +111,7 @@ import {
   posixQuotePath,
 } from './lib/highlighter';
 import { applyThemeCssVars, isLightTheme, UI_STYLE_PRESETS } from './lib/theme';
+import { sanitizeAiCommandForInsert } from './lib/aiHelpers';
 import { ToastStack, type ToastMessage } from './components/ui/Controls';
 import { SnippetRunModal } from './components/SnippetRunModal';
 import {
@@ -172,9 +176,18 @@ const SessionLogsView = lazy(() =>
 const HistoryModal = lazy(() =>
   import('./components/HistoryModal').then((m) => ({ default: m.HistoryModal })),
 );
+const AiAssistantModal = lazy(() =>
+  import('./components/AiAssistantModal').then((m) => ({ default: m.AiAssistantModal })),
+);
 
 // Prefetch bootstrap state in parallel with React initial tree creation
 const initialBootstrapPromise = getBootstrapState();
+
+const WINDOW_SEARCH_PARAMS =
+  typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+const IS_SECONDARY_WINDOW = WINDOW_SEARCH_PARAMS?.get('windowMode') === 'secondary';
+const INITIAL_DETACH_SESSION_ID = WINDOW_SEARCH_PARAMS?.get('detachSession') || null;
+const INITIAL_DETACH_TITLE = WINDOW_SEARCH_PARAMS?.get('detachTitle') || null;
 
 function percentile(values: number[], p: number): number {
   if (values.length === 0) return 0;
@@ -220,6 +233,8 @@ export const App: React.FC = () => {
     remotePath?: string;
   } | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [aiModalOpen, setAiModalOpen] = useState(false);
+  const [aiInitialSelection, setAiInitialSelection] = useState('');
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -373,6 +388,7 @@ export const App: React.FC = () => {
   const openSshTab = useCallback(
     async (request: SshConnectRequest) => {
       const info = await connectSshSession(request);
+      sessionsRef.current = { ...sessionsRef.current, [info.sessionId]: info };
       setSessions((prev) => ({ ...prev, [info.sessionId]: info }));
       setConnectionLogs((prev) => ({ ...prev, [info.sessionId]: [] }));
       const matchedHost = request.hostId ? hosts.find((h) => h.id === request.hostId) : undefined;
@@ -572,7 +588,7 @@ export const App: React.FC = () => {
       curActiveTabId: string,
       curSessions: Record<string, SessionInfo>,
     ): Promise<void> => {
-      if (curTabs.length === 0) return Promise.resolve();
+      if (IS_SECONDARY_WINDOW || curTabs.length === 0) return Promise.resolve();
       const allPanesKnown = curTabs.every((tb) =>
         collectPanes(tb.root).every((p) => Boolean(curSessions[p.sessionId])),
       );
@@ -663,7 +679,7 @@ export const App: React.FC = () => {
             if (ev.connectionStage === 'connected') {
               void refreshEntities();
               // P1-3: Auto-start any enabled Port Forward rules marked `autoStart` for this host
-              if (ev.hostId) {
+              if (ev.hostId && Boolean(sessionsRef.current[ev.sessionId])) {
                 const targetHostId = ev.hostId;
                 void Promise.all([listPfRules(), listPfStates()])
                   .then(async ([rules, states]) => {
@@ -702,6 +718,17 @@ export const App: React.FC = () => {
             });
           }),
           onAuthPromptRequested((req) => {
+            const ownedHere =
+              Boolean(sessionsRef.current[req.sessionId]) ||
+              tabsRef.current.some((tb) =>
+                collectPanes(tb.root).some((p) => p.sessionId === req.sessionId),
+              );
+            const isMainNonTerminal =
+              !IS_SECONDARY_WINDOW &&
+              (!req.sessionId ||
+                req.sessionId.startsWith('sftp-') ||
+                req.sessionId.startsWith('pf-'));
+            if (!ownedHere && !isMainNonTerminal) return;
             setPromptQueue((prev) => [...prev, req]);
           }),
           onShellEvent((ev) => {
@@ -764,6 +791,7 @@ export const App: React.FC = () => {
             setSftpTransfers((prev) => ({ ...prev, [progress.transferId]: progress }));
           }),
           onTrzszRequested((req) => {
+            if (!sessionsRef.current[req.sessionId]) return;
             void (async () => {
               try {
                 const picked = await pickLocalPaths({
@@ -790,6 +818,7 @@ export const App: React.FC = () => {
             })();
           }),
           onTrzszProgress((ev) => {
+            if (!sessionsRef.current[ev.sessionId]) return;
             setTrzszProgress(ev);
             if (ev.state === 'done' || ev.state === 'cancelled' || ev.state === 'error') {
               if (ev.message) {
@@ -807,9 +836,11 @@ export const App: React.FC = () => {
             setPfStates((prev) => ({ ...prev, [st.ruleId]: st }));
           }),
           onMcpApprovalRequested((req) => {
+            if (IS_SECONDARY_WINDOW) return;
             setMcpApprovalQueue((prev) => [...prev, req]);
           }),
           onMcpSessionOpened((ev) => {
+            if (IS_SECONDARY_WINDOW) return;
             setSessions((prev) => ({ ...prev, [ev.info.sessionId]: ev.info }));
             setTabs((prev) => {
               const existingTab = prev.find((tb) =>
@@ -902,6 +933,7 @@ export const App: React.FC = () => {
             });
           }),
           onMcpSplitGroupOpened((ev) => {
+            if (IS_SECONDARY_WINDOW) return;
             if (!ev.sessions || ev.sessions.length === 0) return;
             setSessions((prev) => {
               const next = { ...prev };
@@ -1027,9 +1059,12 @@ export const App: React.FC = () => {
         }
 
         // M4 UI reload attach recovery (§7.7 / §10): if Rust core already has active sessions
-        // (e.g. after WebView reload), re-attach to them via SessionBuffer instead of spawning duplicates!
+        // owned by the main window (e.g. after WebView reload), re-attach to them without
+        // stealing sessions owned by open secondary windows.
         const existingCoreSessions = rawExistingSessions.filter(
-          (s) => s.state === 'running' || s.state === 'starting',
+          (s) =>
+            (s.state === 'running' || s.state === 'starting') &&
+            (!s.ownerWindow || s.ownerWindow === 'main'),
         );
 
         const persisted = boot.smokeMode
@@ -1037,7 +1072,53 @@ export const App: React.FC = () => {
           : parseWorkspaceLayout(boot.workspaceLayout);
         lastSavedWorkspaceJsonRef.current = boot.workspaceLayout ?? null;
 
-        if (existingCoreSessions.length > 0 && !cancelled) {
+        if (INITIAL_DETACH_SESSION_ID && !cancelled) {
+          const detached = rawExistingSessions.find(
+            (s) => s.sessionId === INITIAL_DETACH_SESSION_ID,
+          );
+          if (detached) {
+            const pane: PaneNode = {
+              kind: 'pane',
+              id: nextUiId('pane'),
+              sessionId: detached.sessionId,
+              title: detached.title,
+            };
+            const detachedTab: TabState = {
+              id: nextUiId('tab'),
+              title: INITIAL_DETACH_TITLE || detached.title,
+              root: pane,
+              activePaneId: pane.id,
+            };
+            sessionsRef.current = { [detached.sessionId]: detached };
+            setSessions({ [detached.sessionId]: detached });
+            setTabs([detachedTab]);
+            setActiveTabId(detachedTab.id);
+          } else {
+            const { pane, info } = await spawnLocalPane();
+            if (!cancelled) {
+              const fallbackTab: TabState = {
+                id: nextUiId('tab'),
+                title: info.title,
+                root: pane,
+                activePaneId: pane.id,
+              };
+              setTabs([fallbackTab]);
+              setActiveTabId(fallbackTab.id);
+            }
+          }
+        } else if (IS_SECONDARY_WINDOW && !cancelled) {
+          const { pane, info } = await spawnLocalPane();
+          if (!cancelled) {
+            const freshTab: TabState = {
+              id: nextUiId('tab'),
+              title: info.title,
+              root: pane,
+              activePaneId: pane.id,
+            };
+            setTabs([freshTab]);
+            setActiveTabId(freshTab.id);
+          }
+        } else if (existingCoreSessions.length > 0 && !cancelled) {
           const map: Record<string, SessionInfo> = {};
           const recoveredTabs: TabState[] = existingCoreSessions.map((info) => {
             map[info.sessionId] = info;
@@ -1452,6 +1533,112 @@ export const App: React.FC = () => {
     ];
     setClosedTabsCount(closedTabsRef.current.length);
   }, []);
+
+  const handleDetachTabToNewWindow = useCallback(
+    async (tabId: string) => {
+      const target = tabsRef.current.find((tb) => tb.id === tabId);
+      if (!target) return;
+      const panes = collectPanes(target.root);
+      const activePane = findPane(target.root, target.activePaneId) ?? panes[0];
+      if (!activePane) return;
+
+      const detachSessionId = activePane.sessionId;
+      const detachTitle =
+        panes.length === 1 ? target.customTitle || target.title : activePane.title;
+      const wasOnlyTab = tabsRef.current.length <= 1 && panes.length === 1;
+
+      try {
+        await openNewWindow({ detachSessionId, title: detachTitle });
+      } catch (err) {
+        pushToast(`Failed to open new window: ${String(err)}`, 'danger');
+        return;
+      }
+
+      if (panes.length > 1) {
+        setZoomedPaneByTab((prev) => {
+          if (panes.length - 1 <= 1 || prev[tabId] === activePane.id) {
+            if (!(tabId in prev)) return prev;
+            const copy = { ...prev };
+            delete copy[tabId];
+            return copy;
+          }
+          return prev;
+        });
+        setBroadcastByTab((prev) => {
+          const cur = prev[tabId];
+          if (!cur) return prev;
+          if (panes.length - 1 <= 1) {
+            const copy = { ...prev };
+            delete copy[tabId];
+            return copy;
+          }
+          return {
+            ...prev,
+            [tabId]: {
+              ...cur,
+              selectedPaneIds: cur.selectedPaneIds.filter((id) => id !== activePane.id),
+            },
+          };
+        });
+        setTabs((prev) =>
+          prev.map((tb) => {
+            if (tb.id !== tabId) return tb;
+            const nextRoot = removePane(tb.root, activePane.id);
+            if (!nextRoot) return tb;
+            const remaining = collectPanes(nextRoot);
+            const nextActive =
+              tb.activePaneId === activePane.id
+                ? findSiblingPaneId(tb.root, activePane.id) ?? remaining[0].id
+                : tb.activePaneId;
+            return { ...tb, root: nextRoot, activePaneId: nextActive };
+          }),
+        );
+      } else {
+        setZoomedPaneByTab((prev) => {
+          if (!(tabId in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[tabId];
+          return copy;
+        });
+        setBroadcastByTab((prev) => {
+          if (!(tabId in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[tabId];
+          return copy;
+        });
+        setTabs((prev) => {
+          const next = prev.filter((tb) => tb.id !== tabId);
+          if (activeTabIdRef.current === tabId) {
+            const idx = prev.findIndex((tb) => tb.id === tabId);
+            const fallback = next[Math.max(0, idx - 1)] ?? next[0];
+            setActiveTabId(fallback?.id ?? '');
+          }
+          return next;
+        });
+      }
+
+      setSessions((prev) => {
+        if (!(detachSessionId in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[detachSessionId];
+        return copy;
+      });
+      if (detachSessionId in sessionsRef.current) {
+        const nextRef = { ...sessionsRef.current };
+        delete nextRef[detachSessionId];
+        sessionsRef.current = nextRef;
+      }
+
+      if (wasOnlyTab) {
+        if (IS_SECONDARY_WINDOW) {
+          void getCurrentWindow().close().catch(() => window.close());
+        } else {
+          await handleNewTab();
+        }
+      }
+    },
+    [handleNewTab, pushToast],
+  );
 
   const handleCloseTab = useCallback(
     (tabId: string) => {
@@ -2065,6 +2252,7 @@ export const App: React.FC = () => {
   useEffect(() => {
     let unMenu: (() => void) | null = null;
     let unClose: (() => void) | null = null;
+    let unSettings: (() => void) | null = null;
     let alive = true;
 
     void Promise.all([
@@ -2109,6 +2297,16 @@ export const App: React.FC = () => {
           case 'command_palette':
             setPaletteOpen((v) => !v);
             break;
+          case 'open_ai_assistant': {
+            const curTab = tabsRef.current.find((tb) => tb.id === activeTabIdRef.current);
+            const pane = curTab
+              ? findPane(curTab.root, curTab.activePaneId) ?? collectPanes(curTab.root)[0]
+              : null;
+            const sel = pane ? paneHandlesRef.current.get(pane.sessionId)?.getSelectedText() ?? '' : '';
+            setAiInitialSelection(sel);
+            setAiModalOpen(true);
+            break;
+          }
           case 'toggle_sidebar':
             handleToggleSidebar();
             break;
@@ -2138,13 +2336,18 @@ export const App: React.FC = () => {
         setConfirmCloseDontAsk(false);
         setConfirmCloseReq(req);
       }),
-    ]).then(([u1, u2]) => {
+      onSettingsChanged((nextSettings) => {
+        setSettings(nextSettings);
+      }),
+    ]).then(([u1, u2, u3]) => {
       if (!alive) {
         u1();
         u2();
+        u3();
       } else {
         unMenu = u1;
         unClose = u2;
+        unSettings = u3;
       }
     });
 
@@ -2152,6 +2355,7 @@ export const App: React.FC = () => {
       alive = false;
       unMenu?.();
       unClose?.();
+      unSettings?.();
     };
   }, [
     handleNewTab,
@@ -2460,6 +2664,7 @@ export const App: React.FC = () => {
   // P1-1: Optional iCloud Drive Auto-Sync on Startup (zero blocking, Vault must be unlocked)
   useEffect(() => {
     if (
+      IS_SECONDARY_WINDOW ||
       autoSyncTriggeredRef.current ||
       !bootstrap ||
       bootstrap.smokeMode ||
@@ -2485,6 +2690,7 @@ export const App: React.FC = () => {
   // V1: Optional quiet update check on launch (strictly opt-in; default OFF for zero unsolicited traffic)
   useEffect(() => {
     if (
+      IS_SECONDARY_WINDOW ||
       autoUpdateCheckedRef.current ||
       !bootstrap ||
       bootstrap.smokeMode ||
@@ -2693,12 +2899,46 @@ export const App: React.FC = () => {
     [hydratePersistedNode, hosts, pushToast],
   );
 
+  const handleOpenAiAssistant = useCallback(() => {
+    const sel = activeSessionId
+      ? paneHandlesRef.current.get(activeSessionId)?.getSelectedText() ?? ''
+      : '';
+    setAiInitialSelection(sel);
+    setAiModalOpen(true);
+  }, [activeSessionId]);
+
+  const handleInsertAiCommand = useCallback(
+    (rawCommand: string) => {
+      if (!activeSessionId) return;
+      const plan = sanitizeAiCommandForInsert(rawCommand);
+      if (plan.kind === 'empty') return;
+      setAiModalOpen(false);
+      setActiveSection('terminals');
+      if (plan.kind === 'multi_line_confirm') {
+        setPasteRequest({
+          sessionId: activeSessionId,
+          text: plan.text,
+          byteLength: plan.byteLength,
+          lineCount: plan.lineCount,
+          bracketed: true,
+        });
+        return;
+      }
+      void sendTerminalInput(activeSessionId, plan.text);
+      requestAnimationFrame(() => {
+        paneHandlesRef.current.get(activeSessionId)?.focus();
+      });
+    },
+    [activeSessionId],
+  );
+
   // Global keyboard shortcuts (driven dynamically by settings.shortcuts, §6.12)
   useEffect(() => {
     const sc = { ...DEFAULT_SHORTCUTS, ...(settings?.shortcuts ?? {}) };
     const onKeyDown = (e: KeyboardEvent) => {
       if (
         settingsOpen ||
+        aiModalOpen ||
         pasteRequest ||
         promptQueue.length > 0 ||
         mcpApprovalQueue.length > 0 ||
@@ -2721,6 +2961,17 @@ export const App: React.FC = () => {
       if (matchesShortcut(e, sc.commandPalette)) {
         e.preventDefault();
         setPaletteOpen((v) => !v);
+      } else if (
+        !paletteOpen &&
+        !historyOpen &&
+        e.metaKey &&
+        !e.shiftKey &&
+        !e.altKey &&
+        !e.ctrlKey &&
+        e.key.toLowerCase() === 'i'
+      ) {
+        e.preventDefault();
+        handleOpenAiAssistant();
       } else if (matchesShortcut(e, sc.settings)) {
         e.preventDefault();
         setSettingsTab('appearance');
@@ -2886,8 +3137,10 @@ export const App: React.FC = () => {
   }, [
     settings?.shortcuts,
     settingsOpen,
+    aiModalOpen,
     paletteOpen,
     historyOpen,
+    handleOpenAiAssistant,
     pasteRequest,
     promptQueue.length,
     mcpApprovalQueue.length,
@@ -2918,6 +3171,20 @@ export const App: React.FC = () => {
         shortcut: formatShortcutDisplay(sc.newTab),
         keywords: 'new tab local shell terminal',
         run: () => void handleNewTab(),
+      },
+      {
+        id: 'new-window',
+        label: t('palette.newWindow'),
+        shortcut: '⌘⇧N',
+        keywords: 'new window multi window detach secondary',
+        run: () => void openNewWindow().catch((err) => pushToast(String(err), 'danger')),
+      },
+      {
+        id: 'open-ai-assistant',
+        label: t('palette.aiAssistant'),
+        shortcut: '⌘I',
+        keywords: 'ai assistant llm command generate explain byo-key mcp openai claude ollama',
+        run: () => handleOpenAiAssistant(),
       },
       {
         id: 'open-hosts',
@@ -3268,6 +3535,7 @@ export const App: React.FC = () => {
     handleClearActiveBuffer,
     handleZoomTerminalFont,
     handleReopenClosedTab,
+    handleOpenAiAssistant,
     closedTabsCount,
   ]);
 
@@ -3361,6 +3629,7 @@ export const App: React.FC = () => {
           onCloseOtherTabs={handleCloseOtherTabs}
           onCloseTabsToRight={handleCloseTabsToRight}
           onDuplicateTab={(tid) => void handleDuplicateTab(tid)}
+          onDetachTabToWindow={(tid) => void handleDetachTabToNewWindow(tid)}
           onTogglePinTab={handleTogglePinTab}
           onReopenClosedTab={() => void handleReopenClosedTab()}
           canReopenClosedTab={closedTabsCount > 0}
@@ -3387,6 +3656,8 @@ export const App: React.FC = () => {
           onLaunchPreset={(p) => void handleLaunchPreset(p)}
           onDeletePreset={(id) => void deleteWorkspacePreset(id).then(refreshEntities)}
           onOpenSftpForTab={handleOpenSftpForTab}
+          onOpenAiAssistant={handleOpenAiAssistant}
+          aiEnabled={Boolean(settings.ai?.enabled)}
           onOpenPalette={() => setPaletteOpen(true)}
           onTabDragStart={(tid) => {
             draggingTabIdRef.current = tid;
@@ -3724,6 +3995,35 @@ export const App: React.FC = () => {
             t={t}
             onClose={() => setHistoryOpen(false)}
             onRunCommand={handleRunSnippet}
+          />
+        </Suspense>
+      )}
+
+      {aiModalOpen && (
+        <Suspense fallback={null}>
+          <AiAssistantModal
+            open={aiModalOpen}
+            settings={settings}
+            activeSession={activeSessionId ? (sessions[activeSessionId] ?? null) : null}
+            activeHostLabel={activeSnippetContext.hostLabel}
+            initialSelection={aiInitialSelection}
+            t={t}
+            onClose={() => setAiModalOpen(false)}
+            onOpenAiSettings={() => {
+              setSettingsTab('ai');
+              setSettingsOpen(true);
+            }}
+            onInsertCommand={handleInsertAiCommand}
+            onGrabSelection={() =>
+              activeSessionId
+                ? (paneHandlesRef.current.get(activeSessionId)?.getSelectedText() ?? '')
+                : ''
+            }
+            onGrabLastOutput={() =>
+              activeSessionId
+                ? (paneHandlesRef.current.get(activeSessionId)?.getLastBlockOutput() ?? '')
+                : ''
+            }
           />
         </Suspense>
       )}
