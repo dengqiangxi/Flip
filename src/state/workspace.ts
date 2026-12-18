@@ -390,22 +390,25 @@ export function parseWorkspaceLayout(raw: string | null): PersistedWorkspace | n
   return null;
 }
 
-/** Build a split-recording layout tree mapping each actively recording pane to its `logId`. */
+/** Build a split-recording layout tree mapping each recording pane (active or recently finished in this split) to its `logId`. */
 export function buildSplitRecordingLayout(
   node: SplitNode,
   sessions: Record<string, { recordingLogId?: string | null; title?: string }>,
+  retainedPaneLogs?: Map<string, { logId: string; title: string }>,
 ): { layout: SplitRecordingLayoutNode | null; logIds: string[] } {
   if (node.kind === 'pane') {
     const sess = sessions[node.sessionId];
-    const logId = sess?.recordingLogId;
+    const activeLogId = sess?.recordingLogId ?? null;
+    const retained = retainedPaneLogs?.get(node.id);
+    const logId = activeLogId || retained?.logId || null;
     if (!logId) return { layout: null, logIds: [] };
     return {
-      layout: { kind: 'pane', logId, title: sess?.title || node.title },
+      layout: { kind: 'pane', logId, title: sess?.title || retained?.title || node.title },
       logIds: [logId],
     };
   }
-  const left = buildSplitRecordingLayout(node.first, sessions);
-  const right = buildSplitRecordingLayout(node.second, sessions);
+  const left = buildSplitRecordingLayout(node.first, sessions, retainedPaneLogs);
+  const right = buildSplitRecordingLayout(node.second, sessions, retainedPaneLogs);
   if (!left.layout && !right.layout) return { layout: null, logIds: [] };
   if (!left.layout) return right;
   if (!right.layout) return left;

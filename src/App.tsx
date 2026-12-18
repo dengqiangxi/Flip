@@ -259,9 +259,16 @@ export const App: React.FC = () => {
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
   const lastSavedWorkspaceJsonRef = useRef<string | null>(null);
-  const tabRecordingGroupRef = useRef<Map<string, { groupId: string; signature: string }>>(
-    new Map(),
-  );
+  const tabRecordingGroupRef = useRef<
+    Map<
+      string,
+      {
+        groupId: string;
+        signature: string;
+        paneLogs: Map<string, { logId: string; title: string }>;
+      }
+    >
+  >(new Map());
   const autoSyncTriggeredRef = useRef(false);
   const autoUpdateCheckedRef = useRef(false);
 
@@ -1167,29 +1174,42 @@ export const App: React.FC = () => {
           tabRecordingGroupRef.current.delete(tb.id);
           continue;
         }
-        const { layout, logIds } = buildSplitRecordingLayout(tb.root, sessions);
-        if (!layout || logIds.length < 2) {
-          if (logIds.length === 0) {
-            tabRecordingGroupRef.current.delete(tb.id);
+        const existing = tabRecordingGroupRef.current.get(tb.id);
+        const paneLogs = existing?.paneLogs ?? new Map<string, { logId: string; title: string }>();
+        // Drop paneLogs entries for panes no longer in this tab, and capture any active recordingLogId
+        const livePaneIds = new Set(panes.map((p) => p.id));
+        for (const pid of Array.from(paneLogs.keys())) {
+          if (!livePaneIds.has(pid)) paneLogs.delete(pid);
+        }
+        for (const p of panes) {
+          const sess = sessions[p.sessionId];
+          if (sess?.recordingLogId) {
+            paneLogs.set(p.id, { logId: sess.recordingLogId, title: sess.title || p.title });
           }
+        }
+        const { layout, logIds } = buildSplitRecordingLayout(tb.root, sessions, paneLogs);
+        if (!layout || logIds.length < 2) {
           continue;
         }
         const title = (tb.customTitle || tb.title || 'Split').trim();
         const layoutJson = JSON.stringify(layout);
         const signature = `${title}|${layoutJson}`;
-        const existing = tabRecordingGroupRef.current.get(tb.id);
         if (existing?.signature === signature) continue;
         const groupId =
           existing?.groupId ??
           (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
             ? crypto.randomUUID()
             : nextUiId('recgrp'));
-        tabRecordingGroupRef.current.set(tb.id, { groupId, signature });
+        tabRecordingGroupRef.current.set(tb.id, { groupId, signature, paneLogs });
         void upsertRecordingGroup({ groupId, title, layoutJson, logIds }).catch(() => {
           // Clear cached signature so a subsequent state tick can retry binding
           const cur = tabRecordingGroupRef.current.get(tb.id);
           if (cur && cur.signature === signature) {
-            tabRecordingGroupRef.current.set(tb.id, { groupId: cur.groupId, signature: '' });
+            tabRecordingGroupRef.current.set(tb.id, {
+              groupId: cur.groupId,
+              signature: '',
+              paneLogs: cur.paneLogs,
+            });
           }
         });
       }
@@ -1597,26 +1617,53 @@ export const App: React.FC = () => {
               'info',
             );
           } else {
-            const startedEntries = await Promise.all(
+            const settled = await Promise.allSettled(
               tabPanes.map(async (p) => {
                 const logId = await startSessionRecording(p.sessionId);
-                return [p.sessionId, logId] as const;
+                return [p.id, p.sessionId, logId] as const;
               }),
             );
+            const startedEntries: Array<readonly [string, string, string]> = [];
+            let vaultLocked = false;
+            for (const item of settled) {
+              if (item.status === 'fulfilled') {
+                startedEntries.push(item.value);
+              } else if ((item.reason as { code?: string })?.code === 'VAULT_LOCKED') {
+                vaultLocked = true;
+              }
+            }
+            if (vaultLocked) {
+              if (startedEntries.length > 0) {
+                await Promise.allSettled(
+                  startedEntries.map(([, sid]) => stopSessionRecording(sid)),
+                );
+              }
+              setSettingsTab('security');
+              setSettingsOpen(true);
+              return;
+            }
+            if (startedEntries.length === 0) return;
+
             const nextSessions = { ...sessionsRef.current };
-            for (const [sid, logId] of startedEntries) {
+            const paneLogs = new Map<string, { logId: string; title: string }>();
+            for (const [paneId, sid, logId] of startedEntries) {
               if (nextSessions[sid]) {
                 nextSessions[sid] = { ...nextSessions[sid], recordingLogId: logId };
+                paneLogs.set(paneId, { logId, title: nextSessions[sid].title });
               }
             }
             setSessions((prev) => {
               const next = { ...prev };
-              for (const [sid, logId] of startedEntries) {
+              for (const [, sid, logId] of startedEntries) {
                 if (next[sid]) next[sid] = { ...next[sid], recordingLogId: logId };
               }
               return next;
             });
-            const { layout, logIds } = buildSplitRecordingLayout(ownerTab.root, nextSessions);
+            const { layout, logIds } = buildSplitRecordingLayout(
+              ownerTab.root,
+              nextSessions,
+              paneLogs,
+            );
             if (layout && logIds.length >= 2) {
               const title = (ownerTab.customTitle || ownerTab.title || 'Split').trim();
               const layoutJson = JSON.stringify(layout);
@@ -1627,14 +1674,15 @@ export const App: React.FC = () => {
               tabRecordingGroupRef.current.set(ownerTab.id, {
                 groupId,
                 signature: `${title}|${layoutJson}`,
+                paneLogs,
               });
               void upsertRecordingGroup({ groupId, title, layoutJson, logIds }).catch(() => {});
             }
             pushToast(
               isEn
-                ? `Started unified split recording (${startedEntries.length} panes)`
-                : `已开始分屏整体录制（${startedEntries.length} 窗格）`,
-              'ok',
+                ? `Started unified split recording (${startedEntries.length}/${tabPanes.length} panes)`
+                : `已开始分屏整体录制（${startedEntries.length}/${tabPanes.length} 窗格）`,
+              startedEntries.length < tabPanes.length ? 'warn' : 'ok',
             );
           }
           return;

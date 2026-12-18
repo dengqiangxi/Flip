@@ -131,16 +131,51 @@ function buildFallbackSplitLayout(panes: SessionLogRecord[]): SplitRecordingLayo
   };
 }
 
+function pruneAndCollectLayout(
+  node: SplitRecordingLayoutNode,
+  validIds: Set<string>,
+  seen: Set<string>,
+): SplitRecordingLayoutNode | null {
+  if (node.kind === 'split' && node.first && node.second) {
+    const a = pruneAndCollectLayout(node.first, validIds, seen);
+    const b = pruneAndCollectLayout(node.second, validIds, seen);
+    if (a && b) {
+      return {
+        kind: 'split',
+        direction: node.direction === 'vertical' ? 'vertical' : 'horizontal',
+        ratio: node.ratio ?? 0.5,
+        first: a,
+        second: b,
+      };
+    }
+    return a ?? b;
+  }
+  const lid = node.logId || '';
+  if (!lid || !validIds.has(lid) || seen.has(lid)) return null;
+  seen.add(lid);
+  return node;
+}
+
 function parseGroupLayout(group: RecordingGroupRecord): SplitRecordingLayoutNode {
+  const validIds = new Set(group.panes.map((p) => p.id));
+  const seen = new Set<string>();
+  let root: SplitRecordingLayoutNode | null = null;
   try {
     const parsed = JSON.parse(group.layoutJson) as SplitRecordingLayoutNode;
     if (parsed && (parsed.kind === 'pane' || parsed.kind === 'split')) {
-      return parsed;
+      root = pruneAndCollectLayout(parsed, validIds, seen);
     }
   } catch {
     // Fall back to balanced horizontal layout
   }
-  return buildFallbackSplitLayout(group.panes);
+  for (const p of group.panes) {
+    if (seen.has(p.id)) continue;
+    const leaf: SplitRecordingLayoutNode = { kind: 'pane', logId: p.id, title: p.hostLabel };
+    root = root
+      ? { kind: 'split', direction: 'horizontal', ratio: 0.5, first: root, second: leaf }
+      : leaf;
+  }
+  return root ?? buildFallbackSplitLayout(group.panes);
 }
 
 interface SplitPlaybackPaneProps {
@@ -385,6 +420,12 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
     }
   }, [theme]);
 
+  // Keep single-pane terminal dimensions in sync when switching from split group -> single log
+  useEffect(() => {
+    if (isGroupMode || !indexData || !termRef.current) return;
+    termRef.current.resize(indexData.header.term.cols || 120, indexData.header.term.rows || 34);
+  }, [isGroupMode, indexData]);
+
   const stopPlaybackTimer = () => {
     if (playTimerRef.current !== null) {
       window.clearTimeout(playTimerRef.current);
@@ -501,6 +542,9 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
             allEvs.push(...slice.events);
             inc = inc || slice.incomplete;
             nextSeq = slice.nextFrameSeq;
+          }
+          if (nextSeq !== null) {
+            inc = true;
           }
           const offsetMs = Math.max(0, parseStartMs(pane) - minStartMs);
           return {
@@ -766,6 +810,11 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
           setIndexData(null);
           setEvents([]);
           termRef.current?.reset();
+        }
+        if (activeGroup?.trackById.has(target.log.id)) {
+          stopPlaybackTimer();
+          setPlaying(false);
+          setActiveGroup(null);
         }
       }
       await refresh();

@@ -1297,24 +1297,111 @@ pub fn delete_session_log(store: &Store, data_dir: &Path, log_id: &str) -> FlipR
     conn.execute("DELETE FROM session_logs WHERE id = ?1", params![log_id])
         .map_err(|e| FlipError::Storage(e.to_string()))?;
     // If deleting a member drops a split recording group below 2 panes, unwrap any lone survivor
-    // back into a standalone log and delete the now-obsolete group row.
+    // back into a standalone log and delete the now-obsolete group row; otherwise prune layout_json.
     if let Some(ref gid) = meta.recording_group_id {
-        let remaining: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM session_logs WHERE recording_group_id = ?1",
-                params![gid],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        if remaining < 2 {
+        let remaining_ids: Vec<(String, String)> = {
+            let mut stmt = conn
+                .prepare("SELECT id, host_label FROM session_logs WHERE recording_group_id = ?1")
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![gid], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            let mut list = Vec::new();
+            for row in rows {
+                list.push(row.map_err(|e| FlipError::Storage(e.to_string()))?);
+            }
+            list
+        };
+        if remaining_ids.len() < 2 {
             let _ = conn.execute(
                 "UPDATE session_logs SET recording_group_id = NULL WHERE recording_group_id = ?1",
                 params![gid],
             );
             let _ = conn.execute("DELETE FROM recording_groups WHERE id = ?1", params![gid]);
+        } else if let Ok(Some(old_layout)) = conn
+            .query_row(
+                "SELECT layout_json FROM recording_groups WHERE id = ?1",
+                params![gid],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+        {
+            let pruned = reconcile_layout_value(&old_layout, &remaining_ids);
+            if let Ok(pruned_json) = serde_json::to_string(&pruned) {
+                let _ = conn.execute(
+                    "UPDATE recording_groups SET layout_json = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![pruned_json, now_iso_utc(), gid],
+                );
+            }
         }
     }
     Ok(())
+}
+
+fn prune_layout_node(
+    node: &serde_json::Value,
+    valid_ids: &std::collections::HashSet<&str>,
+    seen: &mut std::collections::HashSet<String>,
+) -> Option<serde_json::Value> {
+    match node.get("kind").and_then(|v| v.as_str()) {
+        Some("split") => {
+            let first = node
+                .get("first")
+                .and_then(|n| prune_layout_node(n, valid_ids, seen));
+            let second = node
+                .get("second")
+                .and_then(|n| prune_layout_node(n, valid_ids, seen));
+            match (first, second) {
+                (Some(a), Some(b)) => Some(serde_json::json!({
+                    "kind": "split",
+                    "direction": node.get("direction").and_then(|v| v.as_str()).unwrap_or("horizontal"),
+                    "ratio": node.get("ratio").and_then(|v| v.as_f64()).unwrap_or(0.5),
+                    "first": a,
+                    "second": b,
+                })),
+                (Some(only), None) | (None, Some(only)) => Some(only),
+                (None, None) => None,
+            }
+        }
+        Some("pane") => {
+            let lid = node.get("logId").and_then(|v| v.as_str())?;
+            if !valid_ids.contains(lid) || !seen.insert(lid.to_string()) {
+                return None;
+            }
+            Some(node.clone())
+        }
+        _ => None,
+    }
+}
+
+fn reconcile_layout_value(layout_json: &str, valid_panes: &[(String, String)]) -> serde_json::Value {
+    let valid_ids: std::collections::HashSet<&str> =
+        valid_panes.iter().map(|(id, _)| id.as_str()).collect();
+    let mut seen = std::collections::HashSet::<String>::new();
+    let mut root = serde_json::from_str::<serde_json::Value>(layout_json)
+        .ok()
+        .and_then(|v| prune_layout_node(&v, &valid_ids, &mut seen));
+
+    for (id, label) in valid_panes {
+        if seen.contains(id) {
+            continue;
+        }
+        let leaf = serde_json::json!({ "kind": "pane", "logId": id, "title": label });
+        root = Some(match root {
+            None => leaf,
+            Some(existing) => serde_json::json!({
+                "kind": "split",
+                "direction": "horizontal",
+                "ratio": 0.5,
+                "first": existing,
+                "second": leaf,
+            }),
+        });
+    }
+
+    root.unwrap_or_else(|| serde_json::json!({ "kind": "pane", "logId": "", "title": "pane" }))
 }
 
 // =========================================================================
@@ -1675,8 +1762,12 @@ pub fn export_recording_group_html(
     dest_path: &Path,
 ) -> FlipResult<u64> {
     let group = get_recording_group(store, group_id)?;
-    let layout_val: serde_json::Value = serde_json::from_str(&group.layout_json)
-        .map_err(|e| FlipError::Storage(format!("corrupt recording group layout: {e}")))?;
+    let valid_pairs: Vec<(String, String)> = group
+        .panes
+        .iter()
+        .map(|p| (p.id.clone(), p.host_label.clone()))
+        .collect();
+    let layout_val = reconcile_layout_value(&group.layout_json, &valid_pairs);
 
     let min_start = group.started_at_ms;
     let mut tracks = Vec::new();
@@ -2013,7 +2104,17 @@ syncUI();
 "#
     );
 
-    if let Some(parent) = dest_path.parent() {
+    if let Ok(meta) = fs::symlink_metadata(dest_path)
+        && (meta.file_type().is_symlink() || meta.is_dir())
+    {
+        return Err(FlipError::InvalidArgument(format!(
+            "refusing to export split HTML to symlink or directory: {}",
+            dest_path.display()
+        )));
+    }
+    if let Some(parent) = dest_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent)?;
     }
     let tmp_name = format!(
@@ -2513,7 +2614,56 @@ mod tests {
         assert!(html_str.contains("hello <\\/script> world"));
         assert!(!html_str.contains("hello </script> world"));
 
-        // Delete entire group removes both member files and the group row
+        // Delete 1 pane from a 3-pane group -> group stays alive with 2 panes & pruned layout_json
+        let mut r3 = SessionRecorder::start_with_meta(
+            Arc::clone(&store),
+            &dir,
+            "sess-gw3",
+            "gateway",
+            "ssh",
+            Some("/root"),
+            100,
+            30,
+            true,
+            false,
+        )
+        .unwrap();
+        r3.record_output(b"pane 3\r\n", true).unwrap();
+        let m3 = r3.finish(Some(0)).unwrap();
+        let layout3 = serde_json::json!({
+            "kind": "split",
+            "direction": "horizontal",
+            "ratio": 0.5,
+            "first": { "kind": "pane", "logId": m1.id, "title": "ts-prod-ali" },
+            "second": {
+                "kind": "split",
+                "direction": "vertical",
+                "ratio": 0.5,
+                "first": { "kind": "pane", "logId": m2.id, "title": "ts-prod-ali2" },
+                "second": { "kind": "pane", "logId": m3.id, "title": "gateway" }
+            }
+        })
+        .to_string();
+        let grp3 = upsert_recording_group(
+            &store,
+            Some(&grp.id),
+            "ts-cluster-check",
+            &layout3,
+            &[m1.id.clone(), m2.id.clone(), m3.id.clone()],
+        )
+        .unwrap();
+        assert_eq!(grp3.pane_count, 3);
+        delete_session_log(&store, &dir, &m3.id).unwrap();
+        let after_prune = get_recording_group(&store, &grp.id).unwrap();
+        assert_eq!(after_prune.pane_count, 2);
+        assert!(!after_prune.layout_json.contains(&m3.id));
+        assert!(after_prune.layout_json.contains(&m1.id));
+        assert!(after_prune.layout_json.contains(&m2.id));
+
+        // Refuse HTML export to a directory
+        assert!(export_recording_group_html(&store, &dir, &grp.id, &dir).is_err());
+
+        // Delete entire group removes both remaining member files and the group row
         let deleted = delete_recording_group(&store, &dir, &grp.id).unwrap();
         assert_eq!(deleted, 2);
         assert!(list_recording_groups(&store).unwrap().is_empty());
