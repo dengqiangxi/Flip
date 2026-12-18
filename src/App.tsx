@@ -41,6 +41,7 @@ import type {
 import { createTranslator } from './lib/i18n';
 import {
   cancelTrzsz,
+  checkCursorOutsideWindow,
   checkForUpdates,
   clipboardWriteText,
   closeSession,
@@ -253,6 +254,8 @@ export const App: React.FC = () => {
   const [isDragOverTerminal, setIsDragOverTerminal] = useState(false);
   const [draggingTabId, setDraggingTabId] = useState<string | null>(null);
   const draggingTabIdRef = useRef<string | null>(null);
+  const tabDropHandledRef = useRef<boolean>(false);
+  const [tabDragOutsideWindow, setTabDragOutsideWindow] = useState(false);
   const nativeFileDragRef = useRef(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [trzszProgress, setTrzszProgress] = useState<TrzszProgressEvent | null>(null);
@@ -1535,7 +1538,7 @@ export const App: React.FC = () => {
   }, []);
 
   const handleDetachTabToNewWindow = useCallback(
-    async (tabId: string) => {
+    async (tabId: string, pos?: { x: number; y: number }) => {
       const target = tabsRef.current.find((tb) => tb.id === tabId);
       if (!target) return;
       const panes = collectPanes(target.root);
@@ -1548,7 +1551,12 @@ export const App: React.FC = () => {
       const wasOnlyTab = tabsRef.current.length <= 1 && panes.length === 1;
 
       try {
-        await openNewWindow({ detachSessionId, title: detachTitle });
+        await openNewWindow({
+          detachSessionId,
+          title: detachTitle,
+          x: pos?.x ?? null,
+          y: pos?.y ?? null,
+        });
       } catch (err) {
         pushToast(`Failed to open new window: ${String(err)}`, 'danger');
         return;
@@ -2506,8 +2514,10 @@ export const App: React.FC = () => {
       targetPaneId: string,
       placement: SplitDropPlacement,
     ) => {
+      tabDropHandledRef.current = true;
       draggingTabIdRef.current = null;
       setDraggingTabId(null);
+      setTabDragOutsideWindow(false);
       setIsDragOverTerminal(false);
       if (!sourceTabId || sourceTabId === targetTabId) return;
       setTabs((prev) => {
@@ -2898,6 +2908,52 @@ export const App: React.FC = () => {
     },
     [hydratePersistedNode, hosts, pushToast],
   );
+
+  // Show subtle tear-off hint while dragging a tab outside the window frame
+  useEffect(() => {
+    if (!draggingTabId) {
+      setTabDragOutsideWindow(false);
+      return;
+    }
+    const targetTab = tabsRef.current.find((tb) => tb.id === draggingTabId);
+    const canTearOff = Boolean(
+      targetTab && (tabsRef.current.length > 1 || collectPanes(targetTab.root).length > 1),
+    );
+    if (!canTearOff) return;
+
+    const onDragLeave = (e: DragEvent) => {
+      if (
+        e.relatedTarget === null ||
+        e.clientX <= 0 ||
+        e.clientY <= 0 ||
+        e.clientX >= window.innerWidth ||
+        e.clientY >= window.innerHeight
+      ) {
+        setTabDragOutsideWindow(true);
+      }
+    };
+    const onDragOver = (e: DragEvent) => {
+      if (
+        e.clientX > 4 &&
+        e.clientY > 4 &&
+        e.clientX < window.innerWidth - 4 &&
+        e.clientY < window.innerHeight - 4
+      ) {
+        setTabDragOutsideWindow(false);
+      }
+    };
+    const onDragEnd = () => {
+      setTabDragOutsideWindow(false);
+    };
+    window.addEventListener('dragleave', onDragLeave);
+    window.addEventListener('dragover', onDragOver);
+    window.addEventListener('dragend', onDragEnd);
+    return () => {
+      window.removeEventListener('dragleave', onDragLeave);
+      window.removeEventListener('dragover', onDragOver);
+      window.removeEventListener('dragend', onDragEnd);
+    };
+  }, [draggingTabId]);
 
   const handleOpenAiAssistant = useCallback(() => {
     const sel = activeSessionId
@@ -3660,14 +3716,35 @@ export const App: React.FC = () => {
           aiEnabled={Boolean(settings.ai?.enabled)}
           onOpenPalette={() => setPaletteOpen(true)}
           onTabDragStart={(tid) => {
+            tabDropHandledRef.current = false;
             draggingTabIdRef.current = tid;
             nativeFileDragRef.current = false;
             setIsDragOverTerminal(false);
+            setTabDragOutsideWindow(false);
             setDraggingTabId(tid);
           }}
-          onTabDragEnd={() => {
+          onTabDragEnd={(tid, handledByTabBar) => {
+            const handledInternally = Boolean(handledByTabBar || tabDropHandledRef.current);
+            tabDropHandledRef.current = false;
             draggingTabIdRef.current = null;
             setDraggingTabId(null);
+            setTabDragOutsideWindow(false);
+            if (handledInternally || !tid) return;
+            const targetTab = tabsRef.current.find((tb) => tb.id === tid);
+            const canTearOff = Boolean(
+              targetTab && (tabsRef.current.length > 1 || collectPanes(targetTab.root).length > 1),
+            );
+            if (!canTearOff) return;
+            void checkCursorOutsideWindow(24)
+              .then((chk) => {
+                if (chk.outside) {
+                  void handleDetachTabToNewWindow(tid, {
+                    x: Math.round(chk.cursorX - 140),
+                    y: Math.round(chk.cursorY - 22),
+                  });
+                }
+              })
+              .catch(() => {});
           }}
         />
 
@@ -4248,6 +4325,22 @@ export const App: React.FC = () => {
               </div>
             </div>
           )}
+        </div>
+      )}
+
+      {tabDragOutsideWindow && (
+        <div
+          className="font-zoom-hud"
+          role="status"
+          style={{
+            top: 54,
+            transform: 'translateX(-50%)',
+            pointerEvents: 'none',
+            fontSize: 12,
+            padding: '6px 14px',
+          }}
+        >
+          {t('tab.dragDetachHint')}
         </div>
       )}
 

@@ -2527,6 +2527,65 @@ fn encode_url_query_value(raw: &str) -> String {
     out
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CursorOutsideWindowCheck {
+    pub outside: bool,
+    pub cursor_x: f64,
+    pub cursor_y: f64,
+}
+
+/// Pure helper checking whether a physical cursor coordinate lies outside a window's outer rect
+/// by at least `margin_phys` pixels on any edge.
+pub fn is_cursor_outside_rect(
+    cursor_x: f64,
+    cursor_y: f64,
+    win_x: f64,
+    win_y: f64,
+    win_w: f64,
+    win_h: f64,
+    margin_phys: f64,
+) -> bool {
+    cursor_x < win_x - margin_phys
+        || cursor_x > win_x + win_w + margin_phys
+        || cursor_y < win_y - margin_phys
+        || cursor_y > win_y + win_h + margin_phys
+}
+
+#[tauri::command]
+pub fn check_cursor_outside_window_cmd(
+    window: tauri::WebviewWindow,
+    margin_px: Option<f64>,
+) -> Result<CursorOutsideWindowCheck, FlipErrorPayload> {
+    let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
+    let cursor = window
+        .cursor_position()
+        .map_err(|e| FlipError::Storage(format!("cursor_position failed: {e}")).to_payload())?;
+    let outer_pos = window
+        .outer_position()
+        .map_err(|e| FlipError::Storage(format!("outer_position failed: {e}")).to_payload())?;
+    let outer_size = window
+        .outer_size()
+        .map_err(|e| FlipError::Storage(format!("outer_size failed: {e}")).to_payload())?;
+
+    let margin_logical = margin_px.unwrap_or(24.0).clamp(0.0, 200.0);
+    let outside = is_cursor_outside_rect(
+        cursor.x,
+        cursor.y,
+        outer_pos.x as f64,
+        outer_pos.y as f64,
+        outer_size.width as f64,
+        outer_size.height as f64,
+        margin_logical * scale,
+    );
+
+    Ok(CursorOutsideWindowCheck {
+        outside,
+        cursor_x: cursor.x / scale,
+        cursor_y: cursor.y / scale,
+    })
+}
+
 /// Spawn a secondary flip window (either a fresh local terminal window or zero-disconnect
 /// attachment to an existing live `detach_session_id` in `SessionManager`).
 pub fn spawn_secondary_window(
@@ -2535,6 +2594,8 @@ pub fn spawn_secondary_window(
     sessions: &SessionManager,
     detach_session_id: Option<String>,
     title: Option<String>,
+    pos_x: Option<f64>,
+    pos_y: Option<f64>,
 ) -> FlipResult<String> {
     let short_id = flip_core::store::new_uuid_v7()
         .replace('-', "")
@@ -2569,6 +2630,13 @@ pub fn spawn_secondary_window(
         .min_inner_size(760.0, 480.0)
         .visible(false)
         .resizable(true);
+
+    if let (Some(x), Some(y)) = (pos_x, pos_y)
+        && x.is_finite()
+        && y.is_finite()
+    {
+        builder = builder.position(x, y);
+    }
 
     #[cfg(target_os = "macos")]
     {
@@ -2619,9 +2687,19 @@ pub fn open_new_window_cmd(
     state: State<'_, AppState>,
     detach_session_id: Option<String>,
     title: Option<String>,
+    x: Option<f64>,
+    y: Option<f64>,
 ) -> Result<String, FlipErrorPayload> {
-    spawn_secondary_window(&app, &state.store, &state.sessions, detach_session_id, title)
-        .map_err(map_err)
+    spawn_secondary_window(
+        &app,
+        &state.store,
+        &state.sessions,
+        detach_session_id,
+        title,
+        x,
+        y,
+    )
+    .map_err(map_err)
 }
 
 // =========================================================================
@@ -2838,4 +2916,26 @@ pub fn reveal_in_finder_cmd(path: String) -> Result<(), FlipErrorPayload> {
         let _ = p;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_cursor_outside_rect;
+
+    #[test]
+    fn cursor_outside_rect_respects_margin_and_negative_monitors() {
+        // Window at (200, 100), size 1200x740, margin 48px
+        assert!(!is_cursor_outside_rect(600.0, 400.0, 200.0, 100.0, 1200.0, 740.0, 48.0));
+        // Slight overshoot within margin should NOT tear off
+        assert!(!is_cursor_outside_rect(170.0, 400.0, 200.0, 100.0, 1200.0, 740.0, 48.0));
+        assert!(!is_cursor_outside_rect(600.0, 70.0, 200.0, 100.0, 1200.0, 740.0, 48.0));
+        // Clearly dragged outside any edge -> tear off
+        assert!(is_cursor_outside_rect(100.0, 400.0, 200.0, 100.0, 1200.0, 740.0, 48.0));
+        assert!(is_cursor_outside_rect(1500.0, 400.0, 200.0, 100.0, 1200.0, 740.0, 48.0));
+        assert!(is_cursor_outside_rect(600.0, 20.0, 200.0, 100.0, 1200.0, 740.0, 48.0));
+        assert!(is_cursor_outside_rect(600.0, 920.0, 200.0, 100.0, 1200.0, 740.0, 48.0));
+        // Negative X secondary monitor to the left of primary display
+        assert!(is_cursor_outside_rect(-300.0, 300.0, 200.0, 100.0, 1200.0, 740.0, 48.0));
+        assert!(!is_cursor_outside_rect(-500.0, 300.0, -1000.0, 100.0, 1200.0, 740.0, 48.0));
+    }
 }

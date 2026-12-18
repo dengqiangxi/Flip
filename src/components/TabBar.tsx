@@ -57,7 +57,7 @@ interface TabBarProps {
   aiEnabled?: boolean;
   onOpenPalette: () => void;
   onTabDragStart?: (tabId: string) => void;
-  onTabDragEnd?: () => void;
+  onTabDragEnd?: (tabId: string, handledInternally: boolean) => void;
 }
 
 export const TabBar: React.FC<TabBarProps> = ({
@@ -110,6 +110,7 @@ export const TabBar: React.FC<TabBarProps> = ({
   const stripRef = useRef<HTMLDivElement | null>(null);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const renameCancelledRef = useRef(false);
+  const dropHandledRef = useRef(false);
 
   const updateScrollFades = useCallback(() => {
     const el = stripRef.current;
@@ -209,6 +210,21 @@ export const TabBar: React.FC<TabBarProps> = ({
           role="tablist"
           data-tauri-drag-region
           onScroll={updateScrollFades}
+          onDragOver={(e) => {
+            if (dragTabId) {
+              e.preventDefault();
+            }
+          }}
+          onDrop={(e) => {
+            if (dragTabId) {
+              e.preventDefault();
+              dropHandledRef.current = true;
+              const droppedId = dragTabId;
+              setDragTabId(null);
+              setDragOverId(null);
+              onTabDragEnd?.(droppedId, true);
+            }
+          }}
           onWheel={(e) => {
             const el = stripRef.current;
             if (!el || el.scrollWidth <= el.clientWidth) return;
@@ -245,6 +261,7 @@ export const TabBar: React.FC<TabBarProps> = ({
                 draggable={editingTabId !== tab.id}
                 className={`tab-item ${isActive ? 'active' : ''} ${tab.pinned ? 'is-pinned' : ''} ${dragOverId === tab.id ? 'drag-over' : ''}`}
                 onDragStart={(e) => {
+                  dropHandledRef.current = false;
                   setDragTabId(tab.id);
                   e.dataTransfer.effectAllowed = 'move';
                   e.dataTransfer.setData('application/x-flip-tab', tab.id);
@@ -260,17 +277,21 @@ export const TabBar: React.FC<TabBarProps> = ({
                 }}
                 onDrop={(e) => {
                   e.preventDefault();
+                  e.stopPropagation();
+                  dropHandledRef.current = true;
                   if (dragTabId && dragTabId !== tab.id) {
                     onReorderTabs(dragTabId, tab.id);
                   }
                   setDragTabId(null);
                   setDragOverId(null);
-                  onTabDragEnd?.();
+                  onTabDragEnd?.(tab.id, true);
                 }}
                 onDragEnd={() => {
+                  const handled = dropHandledRef.current;
+                  dropHandledRef.current = false;
                   setDragTabId(null);
                   setDragOverId(null);
-                  onTabDragEnd?.();
+                  onTabDragEnd?.(tab.id, handled);
                 }}
                 onClick={() => onSelectTab(tab.id)}
                 onMouseDown={(e) => {

@@ -199,7 +199,7 @@ flip update verify --manifest latest.json --pubkey release.pub
 ## 路线图
 
 - [x] **终端内文件传输（`trzsz`）**、**OpenSSH `ProxyCommand`**、**Tailscale 节点自动发现**与 **Vitest 前端测试套**
-- [x] **多窗口与零断连 Tab 拆离**（`⌘⇧N` 独立窗口、右键将实时终端/SSH 会话无断连移入新窗口）
+- [x] **多窗口与零断连 Tab 拆离**（`⌘⇧N` 独立窗口、直接将 Tab 拖出窗口外部或右键无断连移入新窗口）
 - [x] **内置 BYO-Key AI 助手（`⌘I`）**（支持 OpenAI / Anthropic / 本地 Ollama / 自定义端点、Vault 加密 Key、危险命令兜底拦截与外部 MCP 工具逐次人工确认调用）
 - [ ] **Linux 与 Windows 支持**（Secret Service / Windows Credential Manager 密钥环、跨平台文件锁与串口、多平台 CI 构建）
 - [ ] **跨平台 E2EE 同步后端**（支持 Git 私有库 / WebDAV / S3 兼容存储，与 iCloud Drive 并行）

@@ -304,7 +304,15 @@ fn main() {
 
             if id == "new_window" {
                 let state = app.state::<AppState>();
-                let _ = commands::spawn_secondary_window(app, &state.store, &state.sessions, None, None);
+                let _ = commands::spawn_secondary_window(
+                    app,
+                    &state.store,
+                    &state.sessions,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
                 return;
             }
             if id == "close_window" {
@@ -798,6 +806,7 @@ fn main() {
             commands::show_main_window,
             commands::sync_window_theme,
             commands::open_new_window_cmd,
+            commands::check_cursor_outside_window_cmd,
             commands::ai_get_status_cmd,
             commands::ai_set_api_key_cmd,
             commands::ai_clear_api_key_cmd,

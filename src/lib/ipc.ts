@@ -1085,13 +1085,29 @@ export function showMainWindow(): Promise<void> {
   return invoke<void>('show_main_window');
 }
 
+export interface CursorOutsideWindowCheck {
+  outside: boolean;
+  cursorX: number;
+  cursorY: number;
+}
+
+export function checkCursorOutsideWindow(marginPx = 24): Promise<CursorOutsideWindowCheck> {
+  return invoke<CursorOutsideWindowCheck>('check_cursor_outside_window_cmd', {
+    marginPx,
+  });
+}
+
 export function openNewWindow(opts?: {
   detachSessionId?: string | null;
   title?: string | null;
+  x?: number | null;
+  y?: number | null;
 }): Promise<string> {
   return invoke<string>('open_new_window_cmd', {
     detachSessionId: opts?.detachSessionId ?? null,
     title: opts?.title ?? null,
+    x: opts?.x ?? null,
+    y: opts?.y ?? null,
   });
 }
 
