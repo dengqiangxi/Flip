@@ -30,7 +30,7 @@ Options:
   --require-signed            Fail if no fixed certificate identity is available (disallow ad-hoc fallback)
   --skip-frontend             Skip `npm run build`
   --skip-cargo                Skip `cargo build --release -p flip`
-  --install                   Atomically install signed flip.app into /Applications/flip.app
+  --install                   Atomically install signed Flip.app into /Applications/Flip.app
   --install-cli               Also install `/usr/local/bin/flip` symlink pointing to the built/installed app
   --update-secret-key <PATH>  Sign the built .dmg with Ed25519 secret key and emit dist-release/latest.json
   --download-base-url <URL>   Base URL prefix for latest.json asset URL (e.g. https://github.com/org/flip/releases/download/v0.1.0)
@@ -121,6 +121,9 @@ fi
 echo "[flip] 3/5 Assembling ${PRODUCT_NAME}.app bundle..."
 mkdir -p "$OUT_DIR"
 APP_DIR="${OUT_DIR}/${PRODUCT_NAME}.app"
+if [[ "$PRODUCT_NAME" != "flip" ]]; then
+  rm -rf "${OUT_DIR}/flip.app"
+fi
 rm -rf "$APP_DIR"
 mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
 
@@ -213,6 +216,9 @@ codesign -dr - "$APP_DIR" 2>&1 || true
 TAURI_MACOS_DIR="${ROOT_DIR}/target/release/bundle/macos"
 TAURI_DMG_DIR="${ROOT_DIR}/target/release/bundle/dmg"
 mkdir -p "$TAURI_MACOS_DIR" "$TAURI_DMG_DIR"
+if [[ "$PRODUCT_NAME" != "flip" ]]; then
+  rm -rf "${TAURI_MACOS_DIR}/flip.app"
+fi
 rm -rf "${TAURI_MACOS_DIR}/${PRODUCT_NAME}.app"
 ditto "$APP_DIR" "${TAURI_MACOS_DIR}/${PRODUCT_NAME}.app"
 
@@ -278,6 +284,9 @@ if [[ "$INSTALL_APP" -eq 1 ]]; then
   APP_TMP="/Applications/.${PRODUCT_NAME}.app.new.$$"
   rm -rf "$APP_TMP"
   ditto "$APP_DIR" "$APP_TMP"
+  if [[ "$PRODUCT_NAME" != "flip" ]]; then
+    rm -rf "/Applications/flip.app"
+  fi
   rm -rf "/Applications/${PRODUCT_NAME}.app"
   mv "$APP_TMP" "/Applications/${PRODUCT_NAME}.app"
   echo "[flip] Installed /Applications/${PRODUCT_NAME}.app"

@@ -78,8 +78,8 @@ fn capture_window_geometry(win: &tauri::WebviewWindow) -> Option<WindowGeometry>
 }
 
 fn build_native_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
-    let app_menu = SubmenuBuilder::new(app, "flip")
-        .item(&PredefinedMenuItem::about(app, Some("About flip"), None)?)
+    let app_menu = SubmenuBuilder::new(app, "Flip")
+        .item(&PredefinedMenuItem::about(app, Some("About Flip"), None)?)
         .separator()
         .item(&MenuItemBuilder::with_id("open_settings", "Settings…").build(app)?)
         .item(&MenuItemBuilder::with_id("check_updates", "Check for Updates…").build(app)?)
@@ -91,7 +91,7 @@ fn build_native_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<
         .item(&PredefinedMenuItem::show_all(app, None)?)
         .separator()
         .item(
-            &MenuItemBuilder::with_id("request_quit", "Quit flip")
+            &MenuItemBuilder::with_id("request_quit", "Quit Flip")
                 .accelerator("CmdOrCtrl+Q")
                 .build(app)?,
         )

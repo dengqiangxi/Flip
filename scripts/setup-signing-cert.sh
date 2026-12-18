@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Creates a stable, 10-year self-signed macOS Code Signing certificate in the user's
-# login Keychain so every rebuilt `flip.app` keeps the EXACT same Designated Requirement
+# login Keychain so every rebuilt `Flip.app` keeps the EXACT same Designated Requirement
 # and macOS Keychain ACL never re-prompts after rebuilds.
 
 CERT_NAME="${FLIP_SIGNING_IDENTITY:-Flip Code Signing}"

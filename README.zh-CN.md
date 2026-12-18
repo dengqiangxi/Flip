@@ -1,6 +1,6 @@
 <div align="center">
-  <img src="public/flip-logo.png" alt="flip logo" width="96" height="96" />
-  <h1>flip</h1>
+  <img src="public/flip-logo.png" alt="Flip logo" width="96" height="96" />
+  <h1>Flip</h1>
   <p><strong>本地优先、零遥测、原生支持 MCP 安全编排的现代 SSH 与终端工作台（Rust + Tauri 2）。</strong></p>
 
   <p>
@@ -17,7 +17,7 @@
 
 ---
 
-**flip** 采用纯 Rust 单进程协议核心 + 轻量 Tauri 2 / WebGL `xterm.js 6.0` 界面（macOS `.dmg` 安装包约 **8.7 MB**）。全部核心能力离线可用、无云端账号、零遥测；同时内置具备完整审批与审计护栏的 **Model Context Protocol (MCP)** 服务，让 Claude Desktop、Cursor、Codex、VS Code、Antigravity 等 AI Agent 能在你的实时可视化监督下连接主机、分屏巡检集群、执行命令或安全修补远程配置。
+**Flip** 采用纯 Rust 单进程协议核心 + 轻量 Tauri 2 / WebGL `xterm.js 6.0` 界面（macOS `.dmg` 安装包约 **8.7 MB**）。全部核心能力离线可用、无云端账号、零遥测；同时内置具备完整审批与审计护栏的 **Model Context Protocol (MCP)** 服务，让 Claude Desktop、Cursor、Codex、VS Code、Antigravity 等 AI Agent 能在你的实时可视化监督下连接主机、分屏巡检集群、执行命令或安全修补远程配置。
 
 > **当前平台状态**：首发预览版面向 **macOS 13+（Apple Silicon）**。Rust 核心已按跨平台分层设计，Linux 与 Windows 适配见下方 [路线图](#路线图)。
 
@@ -115,9 +115,9 @@ cargo test --workspace
 # 可选：首次创建固定本地签名证书，避免本地重复编译后触发 macOS 钥匙串重复弹窗
 npm run signing:setup
 
-# 打包已签名的 flip.app 与 .dmg 到 dist-release/
+# 打包已签名的 Flip.app 与 .dmg 到 dist-release/
 npm run package:macos
-# 或编译并直接安装到 /Applications/flip.app：
+# 或编译并直接安装到 /Applications/Flip.app：
 npm run package:install
 ```
 
@@ -125,9 +125,9 @@ npm run package:install
 
 1. 安装 `flip` CLI 软链（可在 **设置 → 应用与更新** 一键安装，或在终端运行）：
    ```bash
-   /Applications/flip.app/Contents/MacOS/flip cli install --user
+   /Applications/Flip.app/Contents/MacOS/Flip cli install --user
    ```
-2. 打开 **flip**，进入 **设置 → MCP** 开启 **启用 MCP Server**。
+2. 打开 **Flip**，进入 **设置 → MCP** 开启 **启用 MCP Server**。
 3. 生成不含任何密钥的客户端配置片段：
    ```bash
    flip mcp config --client claude       # Claude Desktop

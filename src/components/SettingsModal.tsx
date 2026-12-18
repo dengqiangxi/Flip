@@ -2922,8 +2922,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           {cliStatus.runningFromAppBundle
                             ? 'Running from .app bundle'
                             : cliStatus.appBundleInstalled
-                              ? `Dev binary (/Applications/flip.app installed)`
-                              : 'Standalone dev binary (not packaged in /Applications/flip.app)'}
+                              ? `Dev binary (/Applications/Flip.app installed)`
+                              : 'Standalone dev binary (not packaged in /Applications/Flip.app)'}
                         </span>
                       </div>
                       <div className="info-row">

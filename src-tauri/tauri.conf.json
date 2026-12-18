@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "flip",
+  "productName": "Flip",
   "version": "0.1.0",
   "identifier": "com.flip.terminal",
   "build": {
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "flip",
+        "title": "Flip",
         "width": 1240,
         "height": 800,
         "minWidth": 760,

@@ -131,7 +131,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <img
                 className="sidebar-brand-logo"
                 src="/flip-logo.png"
-                alt="flip"
+                alt="Flip"
                 width={20}
                 height={20}
                 draggable={false}

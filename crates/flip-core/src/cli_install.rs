@@ -7,7 +7,12 @@ use serde::{Deserialize, Serialize};
 use crate::error::{FlipError, FlipResult};
 
 pub const SYSTEM_CLI_PATH: &str = "/usr/local/bin/flip";
-pub const APP_BUNDLE_EXE_PATH: &str = "/Applications/flip.app/Contents/MacOS/flip";
+pub const APP_BUNDLE_EXE_PATH: &str = "/Applications/Flip.app/Contents/MacOS/Flip";
+const FALLBACK_APP_BUNDLE_EXE_PATHS: &[&str] = &[
+    "/Applications/Flip.app/Contents/MacOS/Flip",
+    "/Applications/Flip.app/Contents/MacOS/flip",
+    "/Applications/flip.app/Contents/MacOS/flip",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -307,13 +312,16 @@ pub fn get_cli_install_status() -> FlipResult<CliInstallStatus> {
     let current_str = current_exe_canon.display().to_string();
     let running_from_app_bundle = current_str.contains(".app/Contents/MacOS/");
 
-    let app_bundle_exe = PathBuf::from(APP_BUNDLE_EXE_PATH);
-    let app_bundle_installed = app_bundle_exe.is_file();
+    let app_bundle_exe = FALLBACK_APP_BUNDLE_EXE_PATHS
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file());
+    let app_bundle_installed = app_bundle_exe.is_some();
 
     let recommended_exe = if running_from_app_bundle {
         current_exe_canon.clone()
-    } else if app_bundle_installed {
-        app_bundle_exe.clone()
+    } else if let Some(ref bundle_exe) = app_bundle_exe {
+        bundle_exe.clone()
     } else {
         current_exe_canon.clone()
     };
@@ -330,7 +338,7 @@ pub fn get_cli_install_status() -> FlipResult<CliInstallStatus> {
         current_exe_path: current_str,
         running_from_app_bundle,
         app_bundle_installed,
-        app_bundle_exe_path: app_bundle_installed.then(|| APP_BUNDLE_EXE_PATH.to_string()),
+        app_bundle_exe_path: app_bundle_exe.map(|p| p.display().to_string()),
         recommended_exe_path: recommended_exe.display().to_string(),
         system_target,
         user_target,
@@ -461,7 +469,9 @@ pub fn uninstall_symlink_at(target_link: &Path, allow_elevation: bool) -> FlipRe
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or_default();
-        if name != "flip" && !dest.to_string_lossy().contains("flip") {
+        if !name.eq_ignore_ascii_case("flip")
+            && !dest.to_string_lossy().to_ascii_lowercase().contains("flip")
+        {
             return Err(FlipError::InvalidArgument(format!(
                 "refusing to delete symlink pointing to non-flip target: {}",
                 dest.display()
@@ -519,7 +529,8 @@ mod tests {
     fn symlink_install_update_and_uninstall_guard_regular_files() {
         let tmp = std::env::temp_dir().join(format!("flip-cli-inst-{}", crate::store::new_uuid_v7()));
         fs::create_dir_all(&tmp).unwrap();
-        let fake_exe = tmp.join("flip");
+        let fake_exe = tmp.join("Flip.app").join("Contents").join("MacOS").join("Flip");
+        fs::create_dir_all(fake_exe.parent().unwrap()).unwrap();
         fs::write(&fake_exe, b"#!/bin/sh\necho ok\n").unwrap();
 
         let link_path = tmp.join("bin").join("flip");
@@ -553,7 +564,7 @@ mod tests {
         assert_eq!(s1.designated_requirement.as_deref(), Some("cdhash H\"deadbeef\""));
         assert!(!s1.keychain_acl_stable);
 
-        let fixed_dv = "Executable=/Applications/flip.app/Contents/MacOS/flip\nIdentifier=com.flip.terminal\nAuthority=Flip Code Signing\nTeamIdentifier=not set\n";
+        let fixed_dv = "Executable=/Applications/Flip.app/Contents/MacOS/Flip\nIdentifier=com.flip.terminal\nAuthority=Flip Code Signing\nTeamIdentifier=not set\n";
         let fixed_dr = "designated => identifier \"com.flip.terminal\" and certificate leaf[subject.CN] = \"Flip Code Signing\"\n";
         let s2 = parse_codesign_outputs(fixed_dv, fixed_dr, true);
         assert!(s2.signed);

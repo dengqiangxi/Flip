@@ -1,7 +1,7 @@
 export type Locale = 'zh-CN' | 'en';
 
 const zhCN = {
-  'app.name': 'flip',
+  'app.name': 'Flip',
   'nav.terminals': '终端',
   'nav.hosts': '主机管理',
   'nav.portForwarding': '端口转发',
@@ -744,7 +744,7 @@ const zhCN = {
 export type I18nKey = keyof typeof zhCN;
 
 const en: Record<I18nKey, string> = {
-  'app.name': 'flip',
+  'app.name': 'Flip',
   'nav.terminals': 'Terminals',
   'nav.hosts': 'Hosts',
   'nav.portForwarding': 'Port Forwarding',

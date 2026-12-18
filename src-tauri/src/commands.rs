@@ -2622,7 +2622,7 @@ pub fn spawn_secondary_window(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| format!("flip — {s}"))
-        .unwrap_or_else(|| "flip".to_string());
+        .unwrap_or_else(|| "Flip".to_string());
 
     let mut builder = tauri::WebviewWindowBuilder::new(app, &label, url)
         .title(&win_title)

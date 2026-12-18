@@ -3849,12 +3849,12 @@ export const App: React.FC = () => {
                 <img
                   className="empty-stage-logo"
                   src="/flip-logo.png"
-                  alt="flip"
+                  alt="Flip"
                   width={44}
                   height={44}
                   draggable={false}
                 />
-                <h2>flip</h2>
+                <h2>Flip</h2>
                 <p className="muted-text" style={{ margin: '0 0 14px', fontSize: 12.5 }}>
                   Local-first terminal &amp; SSH instrument
                 </p>

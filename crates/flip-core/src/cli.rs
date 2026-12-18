@@ -82,7 +82,7 @@ enum CliManageAction {
         /// Install into user-writable `~/.local/bin/flip` (no admin password required)
         #[arg(long)]
         user: bool,
-        /// Override target binary path (defaults to `/Applications/flip.app/...` if present, else current exe)
+        /// Override target binary path (defaults to `/Applications/Flip.app/...` if present, else current exe)
         #[arg(long)]
         target_exe: Option<PathBuf>,
         /// Output machine-readable JSON
@@ -1127,7 +1127,7 @@ fn run_cli_manage(action: CliManageAction) -> i32 {
                 } else {
                     println!("flip CLI & Signing Status");
                     println!("  current_exe  : {}", st.current_exe_path);
-                    println!("  app_bundle   : {}", st.app_bundle_exe_path.as_deref().unwrap_or("not installed in /Applications/flip.app"));
+                    println!("  app_bundle   : {}", st.app_bundle_exe_path.as_deref().unwrap_or("not installed in /Applications/Flip.app"));
                     println!("  in_PATH      : {}", st.resolved_in_path.as_deref().unwrap_or("not found"));
                     println!(
                         "  /usr/local/bin/flip : exists={} target={}",

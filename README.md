@@ -1,6 +1,6 @@
 <div align="center">
-  <img src="public/flip-logo.png" alt="flip logo" width="96" height="96" />
-  <h1>flip</h1>
+  <img src="public/flip-logo.png" alt="Flip logo" width="96" height="96" />
+  <h1>Flip</h1>
   <p><strong>Local-first, zero-telemetry, MCP-native SSH &amp; terminal workbench built with Rust and Tauri 2.</strong></p>
 
   <p>
@@ -17,7 +17,7 @@
 
 ---
 
-**flip** combines a pure-Rust SSH/SFTP/PTY engine with a lightweight Tauri 2 + WebGL `xterm.js 6.0` interface (~8.7 MB macOS `.dmg`). Everything runs locally with zero cloud accounts and zero telemetry—while exposing a hardened, human-in-the-loop **Model Context Protocol (MCP)** server so AI agents (Claude Desktop, Cursor, Codex, VS Code, Antigravity) can inspect hosts, open live split-screen terminals, and patch remote configs under your real-time visual approval.
+**Flip** combines a pure-Rust SSH/SFTP/PTY engine with a lightweight Tauri 2 + WebGL `xterm.js 6.0` interface (~8.7 MB macOS `.dmg`). Everything runs locally with zero cloud accounts and zero telemetry—while exposing a hardened, human-in-the-loop **Model Context Protocol (MCP)** server so AI agents (Claude Desktop, Cursor, Codex, VS Code, Antigravity) can inspect hosts, open live split-screen terminals, and patch remote configs under your real-time visual approval.
 
 > **Platform status**: Currently a **macOS 13+ (Apple Silicon)** preview. The Rust core is structured for cross-platform expansion; Linux and Windows ports are on the [Roadmap](#roadmap).
 
@@ -116,9 +116,9 @@ cargo test --workspace
 # does not re-prompt across local rebuilds
 npm run signing:setup
 
-# Package signed flip.app & .dmg into dist-release/ (add -- --install-cli to link /usr/local/bin/flip)
+# Package signed Flip.app & .dmg into dist-release/ (add -- --install-cli to link /usr/local/bin/flip)
 npm run package:macos
-# Or build & install directly to /Applications/flip.app:
+# Or build & install directly to /Applications/Flip.app:
 npm run package:install
 ```
 
@@ -126,9 +126,9 @@ npm run package:install
 
 1. Install the `flip` CLI symlink (from **Settings → App & Updates**, or via terminal):
    ```bash
-   /Applications/flip.app/Contents/MacOS/flip cli install --user
+   /Applications/Flip.app/Contents/MacOS/Flip cli install --user
    ```
-2. Open **flip** and enable **Settings → MCP → Enable MCP Server**.
+2. Open **Flip** and enable **Settings → MCP → Enable MCP Server**.
 3. Generate a zero-secret client configuration snippet:
    ```bash
    flip mcp config --client claude       # Claude Desktop
