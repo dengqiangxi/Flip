@@ -36,12 +36,15 @@ jobs:
         run: npm ci
 
       - name: Import Apple signing certificate (optional)
-        if: ${{ secrets.MACOS_CERT_P12_BASE64 != '' && secrets.MACOS_CERT_PASSWORD != '' }}
         env:
           MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
           MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
         run: |
           set -euo pipefail
+          if [[ -z "${MACOS_CERT_P12_BASE64:-}" || -z "${MACOS_CERT_PASSWORD:-}" ]]; then
+            echo "No Apple signing certificate secrets configured; continuing with ad-hoc signing."
+            exit 0
+          fi
           KEYCHAIN_PATH="${RUNNER_TEMP}/flip-signing.keychain-db"
           KEYCHAIN_PASS="$(openssl rand -hex 24)"
           CERT_PATH="${RUNNER_TEMP}/cert.p12"
