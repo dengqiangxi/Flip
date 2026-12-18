@@ -1249,6 +1249,7 @@ export interface McpSplitGroupOpenedEvent {
   bringToFront?: boolean;
   groupPath?: string | null;
   enableBroadcast?: boolean;
+  focusTab?: boolean;
 }
 
 export interface McpServerRuntimeStatus {

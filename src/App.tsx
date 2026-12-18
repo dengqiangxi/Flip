@@ -846,6 +846,30 @@ export const App: React.FC = () => {
               return next;
             });
             const incomingIds = new Set(ev.sessions.map((s) => s.sessionId));
+            const shouldFocus = ev.focusTab !== false;
+            const existingExactTab = tabsRef.current.find((tb) => {
+              const ep = collectPanes(tb.root);
+              return (
+                ep.length === incomingIds.size && ep.every((p) => incomingIds.has(p.sessionId))
+              );
+            });
+            if (existingExactTab) {
+              if (ev.enableBroadcast && incomingIds.size > 1) {
+                const ep = collectPanes(existingExactTab.root);
+                setBroadcastByTab((prev) => ({
+                  ...prev,
+                  [existingExactTab.id]: {
+                    mode: 'all',
+                    selectedPaneIds: ep.map((p) => p.id),
+                  },
+                }));
+              }
+              if (shouldFocus) {
+                setActiveTabId(existingExactTab.id);
+                setActiveSection('terminals');
+              }
+              return;
+            }
             const panes: PaneNode[] = ev.sessions.map((info) => ({
               kind: 'pane',
               id: nextUiId('pane'),
@@ -900,8 +924,10 @@ export const App: React.FC = () => {
                 },
               }));
             }
-            setActiveTabId(tab.id);
-            setActiveSection('terminals');
+            if (shouldFocus) {
+              setActiveTabId(tab.id);
+              setActiveSection('terminals');
+            }
           }),
           boot.smokeMode ? Promise.resolve([] as SessionInfo[]) : listSessions(),
         ]);

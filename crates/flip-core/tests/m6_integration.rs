@@ -695,7 +695,7 @@ async fn m6_rmcp_duplex_e2e_auth_scopes_read_exec_truncation_danger_and_audit() 
         .call_tool(tool_params(
             "broadcast_command",
             serde_json::json!({
-                "sessionIds": [session_id, session_id_2],
+                "sessionIds": [session_id, session_id_2, session_id],
                 "command": "echo CLUSTER_BROADCAST_OK",
                 "strategy": "parallel",
                 "bringToFront": false,

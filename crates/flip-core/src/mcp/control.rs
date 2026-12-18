@@ -196,6 +196,8 @@ pub struct McpSplitGroupOpenedEvent {
     pub group_path: Option<String>,
     #[serde(default)]
     pub enable_broadcast: bool,
+    #[serde(default = "default_true_mcp")]
+    pub focus_tab: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -412,6 +414,7 @@ impl McpRuntime {
         direction: &str,
         reuse_existing: bool,
         emit_split_tabs: bool,
+        only_emit_if_new: bool,
         bring_to_front: bool,
         enable_broadcast: bool,
         wait_ready_secs: u64,
@@ -448,7 +451,8 @@ impl McpRuntime {
         }
 
         let mut tabs_opened = 0usize;
-        if emit_split_tabs && !opened.is_empty() {
+        let all_reused = !opened.is_empty() && opened.iter().all(|(_, _, r)| *r);
+        if emit_split_tabs && !opened.is_empty() && !(only_emit_if_new && all_reused) {
             let chunk_size = panes_per_tab.clamp(1, 6);
             let total = opened.len();
             let base = group_arg
@@ -475,9 +479,16 @@ impl McpRuntime {
                     bring_to_front: bring_to_front && c_idx == 0,
                     group_path: group_arg.map(str::to_string),
                     enable_broadcast,
+                    focus_tab: c_idx == 0,
                 });
                 tabs_opened += 1;
             }
+        } else if bring_to_front && let Some((_, first_info, _)) = opened.first() {
+            let _ = self.mcp_focus_tx.send(McpFocusSessionEvent {
+                session_id: first_info.session_id.clone(),
+                bring_to_front: true,
+                client_name: client_name.to_string(),
+            });
         }
 
         // Concurrently wait up to wait_ready_secs for all newly created SSH sessions to settle
@@ -1747,24 +1758,31 @@ impl McpRuntime {
         };
 
         // Secondary least-privilege scope checks for composite cluster operations
-        let secondary_scope: Option<&str> = if tool_name == "broadcast_command"
-            && args.get("sessionIds").and_then(|v| v.as_array()).is_none_or(|a| a.is_empty())
-            && (args.get("group").is_some() || args.get("hostIds").is_some())
-            && args.get("autoConnect").and_then(|v| v.as_bool()).unwrap_or(true)
-        {
-            Some("sessions:write")
-        } else if tool_name == "broadcast_sftp_patch"
+        let mut secondary_scopes: Vec<&str> = Vec::new();
+        if tool_name == "broadcast_command"
             && args
+                .get("sessionIds")
+                .and_then(|v| v.as_array())
+                .is_none_or(|a| a.is_empty())
+            && (args.get("group").is_some() || args.get("hostIds").is_some())
+            && args
+                .get("autoConnect")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true)
+        {
+            secondary_scopes.push("sessions:write");
+        } else if tool_name == "broadcast_sftp_patch" {
+            secondary_scopes.push("sftp:read");
+            if args
                 .get("verifyCommand")
                 .and_then(|v| v.as_str())
                 .is_some_and(|s| !s.trim().is_empty())
-        {
-            Some("sessions:exec")
-        } else {
-            None
-        };
-        if let Some(sec_scope) = secondary_scope
-            && let Err((code, msg)) = self
+            {
+                secondary_scopes.push("sessions:exec");
+            }
+        }
+        for sec_scope in secondary_scopes {
+            if let Err((code, msg)) = self
                 .ensure_authorized_with_scope(
                     caller,
                     tool_name,
@@ -1772,15 +1790,16 @@ impl McpRuntime {
                     settings.approval_timeout_secs,
                 )
                 .await
-        {
-            let _ = self.store.append_mcp_audit_log(
-                &caller.client_name,
-                tool_name,
-                &args_str,
-                &format!("denied:{code}"),
-                session_id_opt.as_deref(),
-            );
-            return McpControlRpcResponse::err(code, msg);
+            {
+                let _ = self.store.append_mcp_audit_log(
+                    &caller.client_name,
+                    tool_name,
+                    &args_str,
+                    &format!("denied:{code}"),
+                    session_id_opt.as_deref(),
+                );
+                return McpControlRpcResponse::err(code, msg);
+            }
         }
 
         let outcome = self
@@ -2154,16 +2173,7 @@ impl McpRuntime {
                 }
             }
             "get_group_stats" => {
-                let explicit_sids: Vec<String> = args
-                    .get("sessionIds")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
-                            .filter(|s| !s.is_empty())
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let explicit_sids: Vec<String> = dedup_non_empty_strings(args.get("sessionIds"));
 
                 let mut targets: Vec<(String, Option<String>, String)> = Vec::new();
                 let mut unconnected: Vec<serde_json::Value> = Vec::new();
@@ -2698,6 +2708,7 @@ impl McpRuntime {
                         direction,
                         reuse_existing,
                         true,
+                        false,
                         bring_to_front,
                         enable_broadcast,
                         wait_ready_secs,
@@ -3013,16 +3024,7 @@ impl McpRuntime {
                     .unwrap_or(15)
                     .min(60);
 
-                let explicit_sids: Vec<String> = args
-                    .get("sessionIds")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
-                            .filter(|s| !s.is_empty())
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let explicit_sids: Vec<String> = dedup_non_empty_strings(args.get("sessionIds"));
 
                 // Resolve target preview BEFORE approval so the single merged approval card shows exact hosts
                 let mut target_preview_lines: Vec<String> = Vec::new();
@@ -3036,7 +3038,9 @@ impl McpRuntime {
                 if !explicit_sids.is_empty() {
                     let mut valid_count = 0usize;
                     for sid in &explicit_sids {
-                        if let Ok(info) = self.sessions.get_session(sid) {
+                        if let Ok(info) = self.sessions.get_session(sid)
+                            && matches!(info.state, SessionState::Running)
+                        {
                             valid_count += 1;
                             target_preview_lines
                                 .push(format!("  - {} (session {})", info.title, &sid[..sid.len().min(8)]));
@@ -3045,7 +3049,7 @@ impl McpRuntime {
                     if valid_count == 0 {
                         return McpControlRpcResponse::err(
                             "SESSION_CLOSED",
-                            "none of the provided sessionIds are active",
+                            "none of the provided sessionIds are currently running",
                         );
                     }
                     target_title = format!("Broadcast ({valid_count} session(s))");
@@ -3138,6 +3142,7 @@ impl McpRuntime {
                                 direction,
                                 true,
                                 auto_split,
+                                true,
                                 bring_to_front,
                                 false,
                                 wait_ready_secs,
@@ -3173,6 +3178,13 @@ impl McpRuntime {
                                     "error": "host has no running SSH session (set autoConnect=true or call open_group_split first)",
                                 }));
                             }
+                        }
+                        if bring_to_front && let Some((first_sid, _, _)) = exec_targets.first() {
+                            let _ = self.mcp_focus_tx.send(McpFocusSessionEvent {
+                                session_id: first_sid.clone(),
+                                bring_to_front: true,
+                                client_name: client_name.to_string(),
+                            });
                         }
                     }
                 }
@@ -3906,57 +3918,51 @@ impl McpRuntime {
                         None => h.label.clone(),
                     };
                     precheck_set.spawn(async move {
-                        let sftp_id = match open_or_reuse_host_sftp(
-                            store_arc,
-                            sessions_arc,
-                            Arc::clone(&sftp_arc),
-                            &h.id,
-                        )
-                        .await
-                        {
-                            Ok(id) => id,
-                            Err(e) => return (idx, h, display_name, Err(format!("SFTP open failed: {e}"))),
-                        };
-                        let (old_bytes, truncated) = match sftp_arc
-                            .read_remote_bytes_bounded(&sftp_id, &remote_path_owned, 4 * 1024 * 1024)
+                        let res: Result<PreparedHostPatch, String> = async {
+                            let (sftp_id, created_new) = open_or_reuse_host_sftp(
+                                store_arc,
+                                sessions_arc,
+                                Arc::clone(&sftp_arc),
+                                &h.id,
+                            )
                             .await
-                        {
-                            Ok(v) => v,
-                            Err(e) => return (idx, h, display_name, Err(format!("SFTP read failed: {e}"))),
-                        };
-                        if truncated {
-                            return (
-                                idx,
-                                h,
-                                display_name,
-                                Err("remote file exceeds 4 MiB safe patch limit".into()),
-                            );
+                            .map_err(|e| format!("SFTP open failed: {e}"))?;
+
+                            let inner: Result<PreparedHostPatch, String> = async {
+                                let (old_bytes, truncated) = sftp_arc
+                                    .read_remote_bytes_bounded(
+                                        &sftp_id,
+                                        &remote_path_owned,
+                                        4 * 1024 * 1024,
+                                    )
+                                    .await
+                                    .map_err(|e| format!("SFTP read failed: {e}"))?;
+                                if truncated {
+                                    return Err("remote file exceeds 4 MiB safe patch limit".into());
+                                }
+                                let old_str = String::from_utf8(old_bytes.clone())
+                                    .map_err(|_| "remote file is not valid UTF-8 text".to_string())?;
+                                let (patched_str, replacements) =
+                                    apply_text_patches(&old_str, &hunks_cloned)?;
+                                let diff = build_compact_diff_preview(&old_str, &patched_str, 45);
+                                Ok(PreparedHostPatch {
+                                    sftp_id: sftp_id.clone(),
+                                    created_new,
+                                    old_bytes,
+                                    patched_str,
+                                    replacements,
+                                    diff,
+                                })
+                            }
+                            .await;
+
+                            if inner.is_err() && created_new {
+                                let _ = sftp_arc.close_sftp_session(&sftp_id);
+                            }
+                            inner
                         }
-                        let Ok(old_str) = String::from_utf8(old_bytes.clone()) else {
-                            return (
-                                idx,
-                                h,
-                                display_name,
-                                Err("remote file is not valid UTF-8 text".into()),
-                            );
-                        };
-                        let (patched_str, replacements) = match apply_text_patches(&old_str, &hunks_cloned) {
-                            Ok(r) => r,
-                            Err(e) => return (idx, h, display_name, Err(e)),
-                        };
-                        let diff = build_compact_diff_preview(&old_str, &patched_str, 45);
-                        (
-                            idx,
-                            h,
-                            display_name,
-                            Ok(PreparedHostPatch {
-                                sftp_id,
-                                old_bytes,
-                                patched_str,
-                                replacements,
-                                diff,
-                            }),
-                        )
+                        .await;
+                        (idx, h, display_name, res)
                     });
                 }
 
@@ -4059,6 +4065,12 @@ impl McpRuntime {
                     )
                     .await
                 {
+                    // Never leak freshly opened SFTP channels when user declines or times out
+                    for (_, _, prep) in &ready_patches {
+                        if prep.created_new {
+                            let _ = self.sftp.close_sftp_session(&prep.sftp_id);
+                        }
+                    }
                     return McpControlRpcResponse::err(code, msg);
                 }
 
@@ -4479,6 +4491,21 @@ fn host_matches_group_opts(
         || (include_subgroups && gpath_low.starts_with(&format!("{gf_low}/")))
 }
 
+fn dedup_non_empty_strings(val: Option<&serde_json::Value>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::<String>::new();
+    let mut out = Vec::new();
+    if let Some(arr) = val.and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                && seen.insert(s.to_string())
+            {
+                out.push(s.to_string());
+            }
+        }
+    }
+    out
+}
+
 fn select_cluster_hosts_from_args(
     store: &Store,
     args: &serde_json::Value,
@@ -4498,16 +4525,7 @@ fn select_cluster_hosts_from_args(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let host_ids_arg: Vec<String> = args
-        .get("hostIds")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
+    let host_ids_arg: Vec<String> = dedup_non_empty_strings(args.get("hostIds"));
     let include_subgroups = args
         .get("includeSubgroups")
         .and_then(|v| v.as_bool())
@@ -4603,6 +4621,7 @@ struct ClusterOpenOutcome {
 #[derive(Clone)]
 struct PreparedHostPatch {
     sftp_id: String,
+    created_new: bool,
     old_bytes: Vec<u8>,
     patched_str: String,
     replacements: usize,
@@ -4783,13 +4802,13 @@ async fn open_or_reuse_host_sftp(
     sessions: Arc<SessionManager>,
     sftp: Arc<SftpManager>,
     host_id: &str,
-) -> Result<String, String> {
+) -> Result<(String, bool), String> {
     if let Some(existing) = sftp
         .list_sessions()
         .into_iter()
         .find(|s| s.host_id.as_deref() == Some(host_id))
     {
-        return Ok(existing.sftp_id);
+        return Ok((existing.sftp_id, false));
     }
     let reuse_handle = sessions
         .list_sessions()
@@ -4805,7 +4824,7 @@ async fn open_or_reuse_host_sftp(
     };
     sftp.open_sftp_session(store, req, reuse_handle, prompt_req)
         .await
-        .map(|info| info.sftp_id)
+        .map(|info| (info.sftp_id, true))
         .map_err(|e| e.to_string())
 }
 
@@ -5603,6 +5622,17 @@ mod tests {
         .unwrap();
         assert_eq!(total_excl, 1);
         assert_eq!(sel_excl[0].id, h_es_node.id);
+
+        // Verify duplicate hostIds are deduplicated while preserving first-seen order
+        let (sel_dedup, total_dedup, _, _) = select_cluster_hosts_from_args(
+            &store,
+            &serde_json::json!({ "hostIds": [h_es_node.id, h_ts_gw.id, h_es_node.id] }),
+            12,
+        )
+        .unwrap();
+        assert_eq!(total_dedup, 2);
+        assert_eq!(sel_dedup[0].id, h_es_node.id);
+        assert_eq!(sel_dedup[1].id, h_ts_gw.id);
 
         let res_uris: Vec<String> = rt.resource_catalog().into_iter().map(|r| r.uri).collect();
         for uri in ["flip://hosts", "flip://groups", "flip://sessions", "flip://sftp", "flip://port-forwards"] {
