@@ -46,7 +46,11 @@ interface BatchCommandBarProps {
   groups: GroupRecord[];
   snippets: SnippetRecord[];
   t: (key: I18nKey) => string;
-  onSendBatch: (sessionIds: string[], payload: string, summaryLabel: string) => Promise<void>;
+  onSendBatch: (
+    sessionIds: string[],
+    payload: string,
+    summaryLabel: string,
+  ) => Promise<{ ok: number; failed: number }>;
   onClose: () => void;
 }
 
@@ -116,6 +120,7 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const wasOpenRef = useRef(false);
+  const draftBeforeHistoryRef = useRef('');
 
   const hostMap = useMemo(() => new Map(hosts.map((h) => [h.id, h])), [hosts]);
   const groupPathMap = useMemo(() => buildGroupPathMap(groups), [groups]);
@@ -126,15 +131,17 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
     const list: TargetSessionEntry[] = [];
     for (const tb of tabs) {
       const tabTitle = tb.customTitle || tb.title;
-      for (const pane of collectPanes(tb.root)) {
+      const panes = collectPanes(tb.root);
+      for (const pane of panes) {
         const sess = sessions[pane.sessionId];
         if (!sess || sess.state !== 'running' || seen.has(sess.sessionId)) continue;
         seen.add(sess.sessionId);
         const host = sess.hostId ? hostMap.get(sess.hostId) : undefined;
         const isSsh = sess.kind === 'ssh' || sess.kind === 'mosh';
-        const isProd =
-          tb.envTag === 'prod' ||
-          (host ? inferHostEnv(host) === 'prod' : inferEnvFromText(sess.title) === 'prod');
+        const isProd = host
+          ? inferHostEnv(host) === 'prod'
+          : (panes.length === 1 && tb.envTag === 'prod') ||
+            inferEnvFromText(sess.title) === 'prod';
         const groupPath = host?.groupId
           ? (groupPathMap.get(host.groupId) ?? null)
           : (tb.mcpGroupPath ?? null);
@@ -160,10 +167,9 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
     if (!activeTab) return [];
     const bc = broadcastByTab[activeTab.id];
     const inTab = allTargets.filter((x) => x.tabId === activeTab.id);
-    if (bc?.mode === 'selected' && bc.selectedPaneIds.length > 0) {
+    if (bc?.mode === 'selected') {
       const sel = new Set(bc.selectedPaneIds);
-      const filtered = inTab.filter((x) => sel.has(x.paneId));
-      return filtered.length > 0 ? filtered : inTab;
+      return inTab.filter((x) => sel.has(x.paneId));
     }
     return inTab;
   }, [tabs, activeTabId, allTargets, broadcastByTab]);
@@ -230,12 +236,13 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
     () => resolvedTargets.filter((x) => x.isProd),
     [resolvedTargets],
   );
+  const willExecuteLine = sendEnter || command.includes('\n') || command.includes('\r');
   const needsSafetyConfirm =
     resolvedTargets.length > 0 &&
-    (sendEnter || command.includes('\n')) &&
-    (dangerousCmd || (prodTargets.length >= 2 && resolvedTargets.length >= 2));
+    willExecuteLine &&
+    (dangerousCmd || (prodTargets.length >= 1 && resolvedTargets.length >= 2));
 
-  const confirmKey = `${trimmedCmd}|${resolvedTargets.map((x) => x.sessionId).join(',')}|${sendEnter}`;
+  const confirmKey = `${command}|${resolvedTargets.map((x) => x.sessionId).join(',')}|${sendEnter}`;
   const awaitingConfirm = needsSafetyConfirm && confirmPendingKey === confirmKey;
 
   useEffect(() => {
@@ -265,11 +272,12 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
     }
     setSending(true);
     setConfirmPendingKey(null);
+    const normalized = command.replace(/\r\n/g, '\n').replace(/\n/g, '\r');
     const payload = sendEnter
-      ? command.endsWith('\n')
-        ? command
-        : `${command}\n`
-      : command;
+      ? normalized.endsWith('\r')
+        ? normalized
+        : `${normalized}\r`
+      : normalized;
     const targetIds = resolvedTargets.map((x) => x.sessionId);
     const labelPreview =
       resolvedTargets.length <= 3
@@ -279,12 +287,15 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
             .map((x) => x.label)
             .join(', ')} +${resolvedTargets.length - 2}`;
     try {
-      await onSendBatch(targetIds, payload, labelPreview);
-      const nextHist = [command, ...history.filter((h) => h !== command)].slice(0, 30);
-      setHistory(nextHist);
-      saveHistory(nextHist);
-      setHistoryIdx(-1);
-      setCommand('');
+      const res = await onSendBatch(targetIds, payload, labelPreview);
+      if (res.ok > 0) {
+        const nextHist = [command, ...history.filter((h) => h !== command)].slice(0, 30);
+        setHistory(nextHist);
+        saveHistory(nextHist);
+        setHistoryIdx(-1);
+        draftBeforeHistoryRef.current = '';
+        setCommand('');
+      }
       requestAnimationFrame(() => textareaRef.current?.focus());
     } finally {
       setSending(false);
@@ -317,6 +328,8 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
       e.stopPropagation();
       if (snippetMenuOpen) {
         setSnippetMenuOpen(false);
+      } else if (awaitingConfirm) {
+        setConfirmPendingKey(null);
       } else {
         onClose();
       }
@@ -327,12 +340,15 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
       void handleDispatch();
       return;
     }
-    // Up/Down history recall when cursor is on the first line (or input is empty)
+    // Up/Down history recall when cursor is on the first/last line
     if (e.key === 'ArrowUp' && history.length > 0) {
       const ta = e.currentTarget;
       const beforeCursor = ta.value.slice(0, ta.selectionStart);
       if (!beforeCursor.includes('\n')) {
         e.preventDefault();
+        if (historyIdx === -1) {
+          draftBeforeHistoryRef.current = command;
+        }
         const nextIdx = Math.min(history.length - 1, historyIdx + 1);
         setHistoryIdx(nextIdx);
         setCommand(history[nextIdx]);
@@ -344,7 +360,7 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
         e.preventDefault();
         const nextIdx = historyIdx - 1;
         setHistoryIdx(nextIdx);
-        setCommand(nextIdx >= 0 ? history[nextIdx] : '');
+        setCommand(nextIdx >= 0 ? history[nextIdx] : draftBeforeHistoryRef.current);
       }
     }
   };
@@ -412,7 +428,7 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
               </button>
               {snippetMenuOpen && (
                 <div className="batch-snippet-popover">
-                  {snippets.slice(0, 20).map((sn) => (
+                  {snippets.map((sn) => (
                     <button
                       key={sn.id}
                       type="button"
@@ -534,7 +550,10 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
           rows={2}
           value={command}
           placeholder={t('batch.placeholder')}
-          onChange={(e) => setCommand(e.target.value)}
+          onChange={(e) => {
+            setCommand(e.target.value);
+            if (historyIdx !== -1) setHistoryIdx(-1);
+          }}
           onKeyDown={handleKeyDown}
         />
         <div className="batch-compose-send-col">

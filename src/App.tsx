@@ -2129,64 +2129,92 @@ export const App: React.FC = () => {
     };
   }, [activeSessionId, sessions, hosts, identities]);
 
+  const resolveSnippetTargets = useCallback(
+    (tab: TabState | null | undefined): { sessionIds: string[]; hasProd: boolean } => {
+      if (!tab) return { sessionIds: activeSessionId ? [activeSessionId] : [], hasProd: false };
+      const panes = collectPanes(tab.root);
+      const bc = broadcastByTab[tab.id];
+      const targetPanes =
+        bc && bc.mode !== 'off'
+          ? bc.mode === 'all'
+            ? panes
+            : bc.selectedPaneIds.includes(tab.activePaneId)
+              ? panes.filter((p) => bc.selectedPaneIds.includes(p.id))
+              : panes.filter((p) => p.id === tab.activePaneId)
+          : panes.filter((p) => p.id === tab.activePaneId);
+      const livePanes = targetPanes.filter((p) => {
+        const st = sessions[p.sessionId]?.state;
+        return st !== 'exited' && st !== 'failed' && st !== 'closed';
+      });
+      const hasProd = livePanes.some((p) => {
+        const s = sessions[p.sessionId];
+        const h = s?.hostId ? hosts.find((x) => x.id === s.hostId) : undefined;
+        return h
+          ? inferHostEnv(h) === 'prod'
+          : (panes.length === 1 && tab.envTag === 'prod') ||
+              (s ? inferEnvFromText(s.title) === 'prod' : false);
+      });
+      return {
+        sessionIds: livePanes.map((p) => p.sessionId),
+        hasProd,
+      };
+    },
+    [activeSessionId, broadcastByTab, sessions, hosts],
+  );
+
   const handleSendSnippet = useCallback(
     (script: string, executeEnter: boolean) => {
       if (!activeSessionId) return;
+      const normalized = script.replace(/\r\n/g, '\n').replace(/\n/g, '\r');
       const payload = executeEnter
-        ? script.endsWith('\n')
-          ? script
-          : `${script}\n`
-        : script;
+        ? normalized.endsWith('\r')
+          ? normalized
+          : `${normalized}\r`
+        : normalized;
       const curTab = tabs.find((tb) => tb.id === activeTabId);
-      const bc = curTab ? broadcastByTab[curTab.id] : undefined;
-      let targetIds: string[] = [];
-      if (curTab && bc && bc.mode !== 'off') {
-        const panes = collectPanes(curTab.root);
-        const bcPanes =
-          bc.mode === 'all'
-            ? panes
-            : bc.selectedPaneIds.includes(curTab.activePaneId)
-              ? panes.filter((p) => bc.selectedPaneIds.includes(p.id))
-              : [];
-        targetIds = bcPanes
-          .filter((p) => {
-            const st = sessions[p.sessionId]?.state;
-            return st !== 'exited' && st !== 'failed' && st !== 'closed';
-          })
-          .map((p) => p.sessionId);
-      }
+      const { sessionIds: targetIds } = resolveSnippetTargets(curTab);
       if (targetIds.length > 1) {
         void Promise.allSettled(targetIds.map((sid) => sendTerminalInput(sid, payload))).then(
           (results) => {
             const okCount = results.filter((r) => r.status === 'fulfilled').length;
             const failCount = results.length - okCount;
             pushToast(
-              `${t('batch.snippetBroadcastToast')} ${okCount}${failCount > 0 ? ` (${failCount} failed)` : ''}`,
-              failCount > 0 ? 'warn' : 'ok',
+              okCount > 0
+                ? `${t('batch.snippetBroadcastToast')} ${okCount}${failCount > 0 ? ` (${failCount} failed)` : ''}`
+                : `${t('batch.sendFailedToast')} (${failCount} failed)`,
+              okCount === 0 ? 'danger' : failCount > 0 ? 'warn' : 'ok',
             );
           },
         );
       } else {
-        void sendTerminalInput(activeSessionId, payload);
+        const singleTarget = targetIds[0] ?? activeSessionId;
+        void sendTerminalInput(singleTarget, payload);
       }
       setActiveSection('terminals');
       paneHandlesRef.current.get(activeSessionId)?.focus();
     },
-    [activeSessionId, tabs, activeTabId, broadcastByTab, sessions, pushToast, t],
+    [activeSessionId, tabs, activeTabId, resolveSnippetTargets, pushToast, t],
   );
 
   const handleSendBatchCommand = useCallback(
-    async (sessionIds: string[], payload: string, summaryLabel: string) => {
-      if (sessionIds.length === 0) return;
+    async (
+      sessionIds: string[],
+      payload: string,
+      summaryLabel: string,
+    ): Promise<{ ok: number; failed: number }> => {
+      if (sessionIds.length === 0) return { ok: 0, failed: 0 };
       const results = await Promise.allSettled(
         sessionIds.map((sid) => sendTerminalInput(sid, payload)),
       );
-      const okCount = results.filter((r) => r.status === 'fulfilled').length;
-      const failCount = results.length - okCount;
+      const ok = results.filter((r) => r.status === 'fulfilled').length;
+      const failed = results.length - ok;
       pushToast(
-        `${t('batch.sentToast')} ${okCount} (${summaryLabel})${failCount > 0 ? ` · ${failCount} failed` : ''}`,
-        failCount > 0 ? 'warn' : 'ok',
+        ok > 0
+          ? `${t('batch.sentToast')} ${ok} (${summaryLabel})${failed > 0 ? ` · ${failed} failed` : ''}`
+          : `${t('batch.sendFailedToast')} (${summaryLabel})`,
+        ok === 0 ? 'danger' : failed > 0 ? 'warn' : 'ok',
       );
+      return { ok, failed };
     },
     [pushToast, t],
   );
@@ -2517,11 +2545,14 @@ export const App: React.FC = () => {
         return;
       }
       const activeTabObj = tabs.find((tb) => tb.id === activeTabId);
+      const { sessionIds: targetIds, hasProd } = resolveSnippetTargets(activeTabObj);
       const needsInteractiveModal =
         extractSnippetCustomVars(sn.script).length > 0 ||
         Boolean(sn.confirmBeforeRun) ||
         isDangerousSnippet(sn.script) ||
-        activeTabObj?.envTag === 'prod';
+        hasProd ||
+        activeTabObj?.envTag === 'prod' ||
+        targetIds.length > 1;
       if (needsInteractiveModal) {
         setSnippetToRun(sn);
       } else {
@@ -2530,7 +2561,14 @@ export const App: React.FC = () => {
         });
       }
     },
-    [activeSessionId, tabs, activeTabId, activeSnippetContext, handleSendSnippet],
+    [
+      activeSessionId,
+      tabs,
+      activeTabId,
+      resolveSnippetTargets,
+      activeSnippetContext,
+      handleSendSnippet,
+    ],
   );
 
   const handleSaveCurrentPreset = useCallback(async () => {
@@ -3633,14 +3671,20 @@ export const App: React.FC = () => {
         </Suspense>
       )}
 
-      <SnippetRunModal
-        snippet={snippetToRun}
-        context={activeSnippetContext}
-        targetEnvTag={activeTabObj?.envTag ?? null}
-        t={t}
-        onExecute={(expanded, enter) => handleSendSnippet(expanded, enter)}
-        onClose={() => setSnippetToRun(null)}
-      />
+      {snippetToRun && (() => {
+        const targetInfo = resolveSnippetTargets(activeTabObj);
+        return (
+          <SnippetRunModal
+            snippet={snippetToRun}
+            context={activeSnippetContext}
+            targetEnvTag={targetInfo.hasProd ? 'prod' : (activeTabObj?.envTag ?? null)}
+            broadcastTargetCount={targetInfo.sessionIds.length}
+            t={t}
+            onExecute={(expanded, enter) => handleSendSnippet(expanded, enter)}
+            onClose={() => setSnippetToRun(null)}
+          />
+        );
+      })()}
 
       {broadcastProdConfirmTabId && (
         <div className="modal-backdrop" onMouseDown={() => setBroadcastProdConfirmTabId(null)}>

@@ -17,6 +17,7 @@ interface SnippetRunModalProps {
     sessionCwd?: string | null;
   };
   targetEnvTag?: EnvTag | null;
+  broadcastTargetCount?: number;
   t: (key: I18nKey) => string;
   onExecute: (expandedScript: string, executeEnter: boolean) => void;
   onClose: () => void;
@@ -45,6 +46,7 @@ export const SnippetRunModal: React.FC<SnippetRunModalProps> = ({
   snippet,
   context,
   targetEnvTag,
+  broadcastTargetCount = 1,
   t,
   onExecute,
   onClose,
@@ -110,6 +112,15 @@ export const SnippetRunModal: React.FC<SnippetRunModalProps> = ({
           }}
         >
           <div className="modal-body form-grid">
+            {broadcastTargetCount > 1 && (
+              <div className="warn-box" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <AlertTriangle size={15} style={{ flexShrink: 0, color: 'var(--ui-accent)' }} />
+                <span>
+                  {t('batch.snippetModalBroadcastWarn')} ({broadcastTargetCount})
+                </span>
+              </div>
+            )}
+
             {dangerous && (
               <div className="warn-box" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <AlertTriangle size={15} style={{ flexShrink: 0, color: 'var(--ui-warn)' }} />
