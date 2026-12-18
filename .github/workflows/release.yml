@@ -1,0 +1,101 @@
+name: Release (macOS)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name (e.g. v0.1.0)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos-arm64:
+    name: Build macOS (arm64)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Import Apple signing certificate (optional)
+        if: ${{ secrets.MACOS_CERT_P12_BASE64 != '' && secrets.MACOS_CERT_PASSWORD != '' }}
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="${RUNNER_TEMP}/flip-signing.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+          CERT_PATH="${RUNNER_TEMP}/cert.p12"
+
+          echo "$MACOS_CERT_P12_BASE64" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          rm -f "$CERT_PATH"
+
+      - name: Build & package macOS release (.app + .dmg)
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          FLIP_UPDATE_PUBKEY: ${{ secrets.FLIP_UPDATE_PUBKEY }}
+          FLIP_UPDATE_SECRET_KEY: ${{ secrets.FLIP_UPDATE_SECRET_KEY }}
+          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          ARGS=()
+          if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+            ARGS+=(--identity "$APPLE_SIGNING_IDENTITY" --require-signed)
+          fi
+          if [[ -n "${FLIP_UPDATE_SECRET_KEY:-}" ]]; then
+            KEY_FILE="${RUNNER_TEMP}/flip-update.key"
+            printf '%s' "$FLIP_UPDATE_SECRET_KEY" > "$KEY_FILE"
+            chmod 600 "$KEY_FILE"
+            ARGS+=(
+              --update-secret-key "$KEY_FILE"
+              --download-base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG_NAME}"
+            )
+          fi
+          bash scripts/build-macos-release.sh "${ARGS[@]}"
+          rm -f "${RUNNER_TEMP}/flip-update.key"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: flip-macos-arm64
+          path: |
+            dist-release/*.dmg
+            dist-release/*.sha256
+            dist-release/latest.json
+          if-no-files-found: ignore
+
+      - name: Publish GitHub Release (Draft)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: true
+          files: |
+            dist-release/*.dmg
+            dist-release/*.sha256
+            dist-release/latest.json

@@ -1,0 +1,88 @@
+# Contributing to flip
+
+Thank you for your interest in contributing to **flip**!
+
+## Repository Layout
+
+```text
+flip/
+├── crates/flip-core/     # Pure Rust core engine (SSH, SFTP, PTY, Port Forward, Vault, SQLite, Recording, Bundles, MCP, CLI)
+│   ├── src/
+│   └── tests/            # Integration test suites (SSH, SFTP/PF/Shell, Jump/Recording, Bundles, MCP)
+├── src-tauri/            # Tauri 2 desktop shell, native menus, macOS AppKit bridge, IPC commands
+├── src/                  # React 19 + TypeScript + xterm.js 6.0 UI
+├── public/               # Static assets & zero-flash boot theme hydration script
+└── scripts/              # Local code signing & macOS release packaging scripts
+```
+
+## Prerequisites
+
+- **OS**: macOS 13+ (Apple Silicon primary target; Linux & Windows ports are welcome—see Roadmap below)
+- **Rust**: Stable toolchain supporting **Rust edition 2024** (`rustc 1.85+`, tested on `1.100+`)
+- **Node.js**: `v20+` (tested on `v24`) and `npm`
+- **macOS**: Xcode Command Line Tools (`xcode-select --install`)
+
+## Local Development
+
+```bash
+# 1. Install frontend dependencies
+npm install
+
+# 2. Typecheck & build frontend bundle
+npm run build
+
+# 3. Run the desktop app in development mode (Vite + Cargo)
+# Terminal A:
+npm run dev
+# Terminal B:
+cargo run -p flip
+
+# Or build and run the optimized release binary:
+cargo build --release -p flip
+```
+
+### Local Signed macOS Packaging
+
+Because macOS Keychain ACLs bind to the app's signing identity, creating a fixed local self-signed certificate once avoids repeated Keychain prompts across rebuilds:
+
+```bash
+npm run signing:setup
+npm run package:macos        # Builds dist-release/flip.app and .dmg
+npm run package:install      # Builds and installs to /Applications/flip.app
+```
+
+## Running Tests & Checks
+
+Before opening a pull request, please verify:
+
+```bash
+# Frontend TypeScript check & Vite production bundle
+npm run typecheck
+npm run build
+
+# Full Rust workspace unit + integration tests (63 tests)
+cargo test --workspace
+```
+
+> Note: `ssh_integration` and `m3/m4_integration` spawn real local `sshd` / PTY processes on macOS/Unix environments.
+
+## Guidelines
+
+- **Keep protocol logic in `crates/flip-core`**: The UI layer (`src/`) should remain thin—never hold SSH sockets, plaintext private keys, or credentials in frontend state.
+- **Respect security invariants**: Review [SECURITY.md](./SECURITY.md) before changing anything in Vault/crypto, `known_hosts`, SFTP path handling, OSC handling, or MCP approval/scope logic.
+- **No silent data loss & no telemetry**: Terminal backpressure must remain ack-driven and lossless while attached; never add analytics or background network calls.
+- **Focused PRs**: Keep changes tightly scoped, include tests for core behavior, and use Conventional Commits (`feat(...)`, `fix(...)`, `refactor(...)`, `docs(...)`).
+
+## High-Impact Areas Looking for Help
+
+1. **Cross-platform support (Linux & Windows)**:
+   - OS Keychain backends (`secret-service` / Windows Credential Manager) in `crates/flip-core/src/keychain.rs`.
+   - Cross-platform advisory locking (`crates/flip-core/src/paths.rs`) and serial console enumeration (`crates/flip-core/src/serial.rs`).
+2. **Cross-platform E2EE sync backends**: Git / WebDAV / S3-compatible sync reusing `.flip` encrypted bundles.
+3. **Frontend test coverage**: Vitest unit tests for workspace split-tree layout, shortcuts, and PROD broadcast guards.
+4. **Module decomposition**: Splitting large files (`crates/flip-core/src/mcp/control.rs`, `src/App.tsx`, `src/components/HostsView.tsx`, `src/components/SettingsModal.tsx`) cleanly without behavior regressions.
+5. **Power-user protocols**: `trzsz` / Zmodem in-terminal transfer, `ProxyCommand`, multi-window detach, and `tmux -CC`.
+
+## License
+
+By contributing, you agree that your contributions will be licensed under the [Apache License 2.0](./LICENSE).
