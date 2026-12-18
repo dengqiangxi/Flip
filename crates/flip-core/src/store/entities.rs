@@ -74,6 +74,9 @@ pub struct SshConfigData {
     pub host_chain_id: Option<String>,
     #[serde(default)]
     pub proxy: Option<ProxyConfig>,
+    /// Optional OpenSSH `ProxyCommand` template supporting `%h`, `%p`, `%r`, `%%` (or `"none"` to cancel inherited command).
+    #[serde(default)]
+    pub proxy_command: Option<String>,
     #[serde(default)]
     pub keepalive_interval_secs: Option<u32>,
     #[serde(default)]
@@ -197,6 +200,8 @@ pub struct MergedHostConfig {
     pub host_key_alias: Option<String>,
     pub host_chain_id: Option<String>,
     pub proxy: Option<ProxyConfig>,
+    #[serde(default)]
+    pub proxy_command: Option<String>,
     pub has_proxy_password: bool,
     pub proxy_password_source_table: Option<(String, String)>, // (table, row_id)
     pub keepalive_interval_secs: u32,
@@ -1072,6 +1077,14 @@ impl Store {
         let host_key_alias = merge_opt!(host_key_alias, "hostKeyAlias");
         let host_chain_id = merge_opt!(host_chain_id, "hostChainId");
         let proxy = merge_opt!(proxy, "proxy");
+        let proxy_command = merge_opt!(proxy_command, "proxyCommand").and_then(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        });
         let charset = merge_opt!(charset, "charset");
         let startup_snippet_id = merge_opt!(startup_snippet_id, "startupSnippetId");
         let identity_agent = merge_opt!(identity_agent, "identityAgent");
@@ -1187,6 +1200,7 @@ impl Store {
             host_key_alias,
             host_chain_id,
             proxy,
+            proxy_command,
             has_proxy_password,
             proxy_password_source_table,
             keepalive_interval_secs,

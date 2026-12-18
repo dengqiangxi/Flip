@@ -33,11 +33,13 @@ import type {
   SshKeyRecord,
   TabState,
   ThemeDefinition,
+  TrzszProgressEvent,
   VaultStatus,
   WorkspacePresetRecord,
 } from './types';
 import { createTranslator } from './lib/i18n';
 import {
+  cancelTrzsz,
   checkForUpdates,
   clipboardWriteText,
   closeSession,
@@ -79,9 +81,13 @@ import {
   onSessionStateChanged,
   onSftpProgress,
   onShellEvent,
+  onTrzszProgress,
+  onTrzszRequested,
+  pickLocalPaths,
   reconnectSshSession,
   resizeSession,
   respondAuthPrompt,
+  respondTrzsz,
   saveSettings,
   saveWorkspace,
   saveWorkspacePreset,
@@ -234,6 +240,7 @@ export const App: React.FC = () => {
   const draggingTabIdRef = useRef<string | null>(null);
   const nativeFileDragRef = useRef(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [trzszProgress, setTrzszProgress] = useState<TrzszProgressEvent | null>(null);
   const [fontZoomHud, setFontZoomHud] = useState<string | null>(null);
   const [confirmCloseReq, setConfirmCloseReq] = useState<ConfirmCloseRequest | null>(null);
   const [confirmCloseDontAsk, setConfirmCloseDontAsk] = useState(false);
@@ -586,6 +593,8 @@ export const App: React.FC = () => {
     let unlistenPrompt: (() => void) | null = null;
     let unlistenShell: (() => void) | null = null;
     let unlistenSftp: (() => void) | null = null;
+    let unlistenTrzszReq: (() => void) | null = null;
+    let unlistenTrzszProg: (() => void) | null = null;
     let unlistenPf: (() => void) | null = null;
     let unlistenMcpApproval: (() => void) | null = null;
     let unlistenMcpSession: (() => void) | null = null;
@@ -617,6 +626,8 @@ export const App: React.FC = () => {
           uPrompt,
           uShell,
           uSftp,
+          uTrzszReq,
+          uTrzszProg,
           uPf,
           uMcpApproval,
           uMcpSession,
@@ -751,6 +762,46 @@ export const App: React.FC = () => {
           }),
           onSftpProgress((progress) => {
             setSftpTransfers((prev) => ({ ...prev, [progress.transferId]: progress }));
+          }),
+          onTrzszRequested((req) => {
+            void (async () => {
+              try {
+                const picked = await pickLocalPaths({
+                  title:
+                    req.mode === 'download'
+                      ? 'trzsz — Choose Save Directory'
+                      : req.mode === 'upload_dir'
+                        ? 'trzsz — Choose Files or Directories to Upload'
+                        : 'trzsz — Choose Files to Upload',
+                  defaultDir:
+                    req.mode === 'download'
+                      ? (settingsRef.current?.sftp?.defaultLocalDir || '~/Downloads')
+                      : '~',
+                  directoryOnly: req.mode === 'download',
+                  allowBoth: req.mode === 'upload_dir',
+                  allowMultiple: req.mode !== 'download',
+                  showHidden: true,
+                });
+                await respondTrzsz(req.requestId, picked);
+              } catch (err) {
+                await respondTrzsz(req.requestId, null).catch(() => {});
+                pushToast(`trzsz dialog error: ${String(err)}`, 'danger');
+              }
+            })();
+          }),
+          onTrzszProgress((ev) => {
+            setTrzszProgress(ev);
+            if (ev.state === 'done' || ev.state === 'cancelled' || ev.state === 'error') {
+              if (ev.message) {
+                pushToast(
+                  `trzsz: ${ev.message}`,
+                  ev.state === 'done' ? 'ok' : ev.state === 'error' ? 'danger' : 'info',
+                );
+              }
+              window.setTimeout(() => {
+                setTrzszProgress((cur) => (cur?.requestId === ev.requestId ? null : cur));
+              }, 2600);
+            }
           }),
           onPfState((st) => {
             setPfStates((prev) => ({ ...prev, [st.ruleId]: st }));
@@ -951,6 +1002,8 @@ export const App: React.FC = () => {
         unlistenPrompt = uPrompt;
         unlistenShell = uShell;
         unlistenSftp = uSftp;
+        unlistenTrzszReq = uTrzszReq;
+        unlistenTrzszProg = uTrzszProg;
         unlistenPf = uPf;
         unlistenMcpApproval = uMcpApproval;
         unlistenMcpSession = uMcpSession;
@@ -963,6 +1016,8 @@ export const App: React.FC = () => {
           unlistenPrompt();
           unlistenShell();
           unlistenSftp();
+          unlistenTrzszReq();
+          unlistenTrzszProg();
           unlistenPf();
           unlistenMcpApproval();
           unlistenMcpSession();
@@ -1071,6 +1126,8 @@ export const App: React.FC = () => {
       unlistenPrompt?.();
       unlistenShell?.();
       unlistenSftp?.();
+      unlistenTrzszReq?.();
+      unlistenTrzszProg?.();
       unlistenPf?.();
       unlistenMcpApproval?.();
       unlistenMcpSession?.();
@@ -3828,6 +3885,69 @@ export const App: React.FC = () => {
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {trzszProgress && (
+        <div
+          className="info-card"
+          style={{
+            position: 'fixed',
+            right: 18,
+            bottom: 44,
+            zIndex: 920,
+            minWidth: 280,
+            maxWidth: 380,
+            padding: '10px 12px',
+            boxShadow: '0 8px 28px rgba(0, 0, 0, 0.35)',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <strong style={{ fontSize: 12 }}>
+              trzsz {trzszProgress.mode === 'download' ? '↓ Download' : '↑ Upload'}
+              {trzszProgress.totalFiles > 0
+                ? ` (${trzszProgress.fileIndex}/${trzszProgress.totalFiles})`
+                : ''}
+            </strong>
+            {trzszProgress.state === 'picking' || trzszProgress.state === 'transferring' ? (
+              <button
+                type="button"
+                className="btn-ghost btn-xs"
+                onClick={() => void cancelTrzsz(trzszProgress.sessionId)}
+              >
+                Cancel
+              </button>
+            ) : null}
+          </div>
+          <div className="mono-xs muted-text" style={{ marginTop: 4, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            {trzszProgress.state === 'picking'
+              ? 'Waiting for file selection…'
+              : trzszProgress.fileName || trzszProgress.message || trzszProgress.state}
+          </div>
+          {trzszProgress.bytesTotal > 0 && (
+            <div style={{ marginTop: 6 }}>
+              <div
+                style={{
+                  height: 4,
+                  borderRadius: 2,
+                  background: 'var(--border)',
+                  overflow: 'hidden',
+                }}
+              >
+                <div
+                  style={{
+                    height: '100%',
+                    width: `${Math.min(100, Math.round((trzszProgress.bytesDone / trzszProgress.bytesTotal) * 100))}%`,
+                    background: 'var(--accent)',
+                    transition: 'width 120ms linear',
+                  }}
+                />
+              </div>
+              <div className="mono-xs muted-text" style={{ marginTop: 3, textAlign: 'right' }}>
+                {Math.min(100, Math.round((trzszProgress.bytesDone / trzszProgress.bytesTotal) * 100))}%
+              </div>
+            </div>
+          )}
         </div>
       )}
 

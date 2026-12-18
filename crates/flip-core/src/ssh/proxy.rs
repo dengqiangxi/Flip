@@ -1,12 +1,334 @@
+use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use data_encoding::BASE64;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::{TcpStream, lookup_host};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::Notify;
 
 use crate::error::{FlipError, FlipResult};
+use crate::ssh::types::redact_sensitive;
 use crate::store::entities::{ProxyConfig, ProxyType};
+
+const MAX_PROXY_CMD_STDERR_BYTES: usize = 4096;
+
+/// Unified SSH transport stream supporting direct TCP, HTTP/SOCKS proxy tunnels,
+/// and OpenSSH-style `ProxyCommand` child process stdio pipes.
+pub enum SshTransportStream {
+    Tcp(TcpStream),
+    ProxyCommand(ProxyCommandStream),
+}
+
+impl SshTransportStream {
+    /// Returns captured stderr output & completion notifier when backed by a `ProxyCommand` process.
+    pub fn stderr_tail_handle(&self) -> Option<(Arc<Mutex<String>>, Arc<Notify>)> {
+        match self {
+            SshTransportStream::Tcp(_) => None,
+            SshTransportStream::ProxyCommand(pc) => {
+                Some((Arc::clone(&pc.stderr_tail), Arc::clone(&pc.stderr_done)))
+            }
+        }
+    }
+}
+
+impl AsyncRead for SshTransportStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match &mut *self {
+            SshTransportStream::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+            SshTransportStream::ProxyCommand(pc) => Pin::new(pc).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for SshTransportStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match &mut *self {
+            SshTransportStream::Tcp(s) => Pin::new(s).poll_write(cx, buf),
+            SshTransportStream::ProxyCommand(pc) => Pin::new(pc).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut *self {
+            SshTransportStream::Tcp(s) => Pin::new(s).poll_flush(cx),
+            SshTransportStream::ProxyCommand(pc) => Pin::new(pc).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut *self {
+            SshTransportStream::Tcp(s) => Pin::new(s).poll_shutdown(cx),
+            SshTransportStream::ProxyCommand(pc) => Pin::new(pc).poll_shutdown(cx),
+        }
+    }
+}
+
+/// Async stdio stream wrapping a `ProxyCommand` child process with `kill_on_drop(true)`
+/// and bounded background stderr draining to prevent pipe deadlocks.
+pub struct ProxyCommandStream {
+    _child: Child,
+    stdin: ChildStdin,
+    stdout: ChildStdout,
+    stderr_tail: Arc<Mutex<String>>,
+    stderr_done: Arc<Notify>,
+}
+
+impl ProxyCommandStream {
+    pub fn stderr_summary(&self) -> String {
+        self.stderr_tail.lock().unwrap().trim().to_string()
+    }
+}
+
+impl AsyncRead for ProxyCommandStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stdout).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for ProxyCommandStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stdin).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stdin).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stdin).poll_shutdown(cx)
+    }
+}
+
+fn validate_proxy_token(val: &str, label: &str) -> FlipResult<()> {
+    if val.is_empty() {
+        return Err(FlipError::InvalidArgument(format!(
+            "ProxyCommand expansion failed: empty {label}"
+        )));
+    }
+    // Reject shell metacharacters, whitespace, quotes, and control chars in `%h` / `%r`
+    // to prevent command injection via untrusted hostnames or usernames.
+    if !val
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':' | b'[' | b']' | b'@' | b'+'))
+    {
+        return Err(FlipError::InvalidArgument(format!(
+            "ProxyCommand expansion rejected unsafe characters in {label}: {val}"
+        )));
+    }
+    Ok(())
+}
+
+/// Expand OpenSSH `ProxyCommand` tokens: `%h` (target host), `%p` (target port),
+/// `%r` (remote username), and `%%` (literal `%`).
+pub fn expand_proxy_command(
+    template: &str,
+    target_host: &str,
+    target_port: u16,
+    username: Option<&str>,
+) -> FlipResult<String> {
+    let trimmed = template.trim();
+    if trimmed.is_empty() {
+        return Err(FlipError::InvalidArgument("ProxyCommand cannot be empty".into()));
+    }
+    if trimmed.chars().any(|c| c == '\0' || c == '\n' || c == '\r') {
+        return Err(FlipError::InvalidArgument(
+            "ProxyCommand must be a single-line command without control characters".into(),
+        ));
+    }
+
+    let mut out = String::with_capacity(trimmed.len() + 32);
+    let mut chars = trimmed.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '%' {
+            match chars.next() {
+                Some('h') => {
+                    validate_proxy_token(target_host, "target host (%h)")?;
+                    out.push_str(target_host);
+                }
+                Some('p') => {
+                    out.push_str(&target_port.to_string());
+                }
+                Some('r') => {
+                    let user = username
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            FlipError::InvalidArgument(
+                                "ProxyCommand uses %r but SSH username is not set".into(),
+                            )
+                        })?;
+                    validate_proxy_token(user, "username (%r)")?;
+                    out.push_str(user);
+                }
+                Some('%') => out.push('%'),
+                Some(other) => {
+                    out.push('%');
+                    out.push(other);
+                }
+                None => out.push('%'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Ok(out)
+}
+
+fn build_enriched_path() -> String {
+    let current = std::env::var("PATH").unwrap_or_default();
+    let mut parts: Vec<String> = current
+        .split(':')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect();
+    for extra in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
+        if !parts.iter().any(|p| p == extra) {
+            parts.push(extra.to_string());
+        }
+    }
+    parts.join(":")
+}
+
+/// Spawn an OpenSSH `ProxyCommand` child process (`sh -c <expanded>`) and return its stdio stream.
+pub async fn spawn_proxy_command(
+    template: &str,
+    target_host: &str,
+    target_port: u16,
+    username: Option<&str>,
+) -> FlipResult<ProxyCommandStream> {
+    let expanded = expand_proxy_command(template, target_host, target_port, username)?;
+
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(&expanded)
+        .env("PATH", build_enriched_path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd.spawn().map_err(|e| FlipError::SshNetwork {
+        stage: "proxy_tunnel".into(),
+        message: format!("failed to spawn ProxyCommand: {e}"),
+    })?;
+
+    let stdin = child.stdin.take().ok_or_else(|| FlipError::SshNetwork {
+        stage: "proxy_tunnel".into(),
+        message: "ProxyCommand stdin pipe unavailable".into(),
+    })?;
+    let stdout = child.stdout.take().ok_or_else(|| FlipError::SshNetwork {
+        stage: "proxy_tunnel".into(),
+        message: "ProxyCommand stdout pipe unavailable".into(),
+    })?;
+    let stderr = child.stderr.take();
+    let stderr_tail = Arc::new(Mutex::new(String::new()));
+    let stderr_done = Arc::new(Notify::new());
+
+    if let Some(mut err_pipe) = stderr {
+        let tail_ref = Arc::clone(&stderr_tail);
+        let done_ref = Arc::clone(&stderr_done);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            let mut collected = Vec::new();
+            loop {
+                match err_pipe.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if collected.len() < MAX_PROXY_CMD_STDERR_BYTES {
+                            let take = n.min(MAX_PROXY_CMD_STDERR_BYTES - collected.len());
+                            collected.extend_from_slice(&buf[..take]);
+                            let text = redact_sensitive(&String::from_utf8_lossy(&collected));
+                            *tail_ref.lock().unwrap() = text;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            done_ref.notify_waiters();
+        });
+    } else {
+        stderr_done.notify_waiters();
+    }
+
+    // Brief yield to catch immediate command-not-found / syntax errors before SSH handshake
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    if let Ok(Some(status)) = child.try_wait()
+        && !status.success()
+    {
+        let _ = tokio::time::timeout(Duration::from_millis(80), stderr_done.notified()).await;
+        let err_msg = stderr_tail.lock().unwrap().trim().to_string();
+        let detail = if err_msg.is_empty() {
+            format!("ProxyCommand exited immediately with {status}")
+        } else {
+            format!("ProxyCommand exited with {status}: {err_msg}")
+        };
+        return Err(FlipError::SshNetwork {
+            stage: "proxy_tunnel".into(),
+            message: detail,
+        });
+    }
+
+    Ok(ProxyCommandStream {
+        _child: child,
+        stdin,
+        stdout,
+        stderr_tail,
+        stderr_done,
+    })
+}
+
+/// Establish the underlying SSH transport stream:
+/// 1. When `proxy_command` is set (and not `"none"`), spawns the `ProxyCommand` child process.
+/// 2. Otherwise falls back to direct TCP or HTTP/SOCKS5/SOCKS4 proxy tunneling.
+pub async fn connect_transport(
+    target_host: &str,
+    target_port: u16,
+    username: Option<&str>,
+    proxy_command: Option<&str>,
+    proxy: Option<&ProxyConfig>,
+    proxy_password: Option<&str>,
+    timeout: Duration,
+) -> FlipResult<SshTransportStream> {
+    if let Some(cmd) = proxy_command
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+    {
+        let pc = tokio::time::timeout(
+            timeout,
+            spawn_proxy_command(cmd, target_host, target_port, username),
+        )
+        .await
+        .map_err(|_| FlipError::SshNetwork {
+            stage: "proxy_tunnel".into(),
+            message: "ProxyCommand startup timed out".into(),
+        })??;
+        return Ok(SshTransportStream::ProxyCommand(pc));
+    }
+    let tcp = connect_tcp_or_proxy(target_host, target_port, proxy, proxy_password, timeout).await?;
+    Ok(SshTransportStream::Tcp(tcp))
+}
 
 /// Establish either a direct TCP connection or a pre-tunneled proxy stream
 /// (HTTP CONNECT / SOCKS5 / SOCKS4) for `russh::client::connect_stream` (§6.9/E1.8).
@@ -323,4 +645,77 @@ async fn connect_via_socks4_proxy(
         });
     }
     Ok(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn expand_proxy_command_replaces_tokens_and_rejects_injection() {
+        let out = expand_proxy_command(
+            "cloudflared access ssh --hostname %h --port %p --user %r --literal %%",
+            "prod-api.example.com",
+            2222,
+            Some("deploy"),
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            "cloudflared access ssh --hostname prod-api.example.com --port 2222 --user deploy --literal %"
+        );
+
+        // Reject shell injection via host or user
+        assert!(expand_proxy_command("nc %h %p", "evil;rm -rf /", 22, None).is_err());
+        assert!(expand_proxy_command("nc %h %p", "ok.host", 22, Some("bad$(id)")).is_ok()); // %r unused
+        assert!(expand_proxy_command("my-proxy %r@%h", "ok.host", 22, Some("bad$(id)")).is_err());
+        assert!(expand_proxy_command("nc %h %p\necho pwned", "ok.host", 22, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn proxy_command_stream_tunnels_bytes_and_captures_stderr_on_failure() {
+        // 1. Failing ProxyCommand captures stderr
+        let bad = spawn_proxy_command("echo 'boom-proxy-err' >&2; exit 42", "127.0.0.1", 22, None).await;
+        let err_text = match bad {
+            Ok(_) => panic!("expected failing ProxyCommand to error"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err_text.contains("boom-proxy-err"), "got: {err_text}");
+
+        // 2. Real TCP echo tunnel through ProxyCommand (`nc %h %p` or fallback python3)
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 64];
+            let n = sock.read(&mut buf).await.unwrap();
+            sock.write_all(&buf[..n]).await.unwrap();
+        });
+
+        let template = "python3 -u -c \"import socket,sys,threading; s=socket.create_connection(('%h',%p)); t=threading.Thread(target=lambda: [s.sendall(d) for d in iter(lambda: sys.stdin.buffer.read(4096), b'')], daemon=True); t.start();\n\"";
+        let _ = template; // single-line Python TCP relay (works with zero external nc flags difference)
+        let relay = "python3 -u -c \"import socket,sys,selectors; s=socket.create_connection(('%h',%p)); sel=selectors.DefaultSelector(); sel.register(sys.stdin.buffer, selectors.EVENT_READ); sel.register(s, selectors.EVENT_READ); [ (s.sendall(d) if (d:=sys.stdin.buffer.read1(4096)) else sys.exit(0)) if k.fileobj is sys.stdin.buffer else (sys.stdout.buffer.write(d) or sys.stdout.buffer.flush() if (d:=s.recv(4096)) else sys.exit(0)) for _ in iter(int,1) for k,_ in sel.select() ]\"";
+
+        let mut stream = connect_transport(
+            "127.0.0.1",
+            port,
+            None,
+            Some(relay),
+            None,
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+
+        stream.write_all(b"HELLO_PROXY_CMD").await.unwrap();
+        stream.flush().await.unwrap();
+        let mut reply = [0u8; 15];
+        stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"HELLO_PROXY_CMD");
+
+        drop(stream);
+        server_task.await.unwrap();
+    }
 }

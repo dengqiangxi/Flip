@@ -41,7 +41,7 @@
 ### 2. Rust 协议核心与高吞吐终端
 - **现代 SSH 协议栈（`russh`）**：支持密码、公钥（Ed25519 / ECDSA / RSA / 传统 PKCS#1 / PKCS#8 / SEC1 / PuTTY PPK）、Keyboard-Interactive（OTP/2FA）、OpenSSH 用户证书、`ssh-agent`（`IdentitiesOnly` + 可选 Agent Forwarding）、1Password 与 Secretive（Touch ID）Agent 自动发现、FIDO2 `sk-*` 触碰提示，并默认支持 **后量子密钥交换（`mlkem768x25519-sha256`）**。
 - **分层 `known_hosts` 严格校验**：基于 `ssh-key` 自建校验器，支持 `@revoked` 硬拒绝、`@cert-authority`、哈希主机名；多跳跳板链始终校验逻辑目标主机/别名。
-- **跳板机链与前置代理**：支持最多 8 跳跳板链（含环检测、逐跳独立认证与错误归因、级联回收）及 SOCKS4 / SOCKS5 / HTTP CONNECT 连接代理。
+- **跳板机链、前置代理与 `ProxyCommand`**：支持最多 8 跳跳板链（含环检测、逐跳独立认证与错误归因、级联回收）、SOCKS4 / SOCKS5 / HTTP CONNECT 连接代理，以及 OpenSSH `ProxyCommand`（支持 `%h` / `%p` / `%r` 展开，无缝适配 AWS SSM、Cloudflare Access、Teleport 等）。
 - **无损背压流控**：Tauri 2 原始二进制 Channel + ack 驱动背压 + WebGL 加速 `xterm.js 6.0`（支持 DOM 自动回退）；UI 重载后可无感 attach 恢复现有核心会话，不断开 SSH。
 - **Shell 集成与命令块**：支持本地/远端 bash、zsh、fish、sh、tcsh 的 OSC 133/7/1337（兼容 OSC 4545）。远端连接先 `exec` 探测后关闭通道（兼容 `MaxSessions=1`），遇到堡垒机选单或禁用 `exec` 时 **0 字节盲注**；自动记录退出码、耗时、工作目录与敏感词过滤后的 SQLite FTS5 命令历史。
 
@@ -49,7 +49,7 @@
 - **多窗格广播与底部批量命令栏**：支持多窗格同步键入（Broadcast）以及底部停靠式批量命令编排条（按当前分屏 / 全部 SSH / 全部标签 / 自定义勾选发送），内置 **PROD 生产环境自动识别与二次确认护栏**。
 - **SFTP（双栏视图 + 终端内联抽屉）**：并发传输队列、支持符号链接防逃逸保护的递归上传/下载/删除、内置轻量代码编辑器（带冲突检测）、外部编辑器自动同步监听、Finder 拖拽上传，以及 `MaxSessions=1` 自动回退独立连接。
 - **端口转发**：支持 Local、Remote 与内置 Dynamic SOCKS5 服务端（RFC 1928 CONNECT，默认仅监听回环、可选鉴权），支持连接时自动启动与可视化拓扑展示。
-- **多环境接入**：本地 Docker / Kubernetes Pod 自动发现与一键 `exec`、Mosh 弱网漫游会话、POSIX 串口控制台、按需零 Agent 远端主机状态采样（CPU / 负载 / 内存 / 磁盘）。
+- **多环境接入与终端内传文件**：本地 Docker / Kubernetes Pod 自动发现与一键 `exec`、**Tailscale 节点自动发现**（`tailscale status --json`）、**纯 Rust `trzsz` 终端内文件/目录传输**（穿透 SSH / 跳板机 / 容器 / tmux）、Mosh 弱网漫游会话、POSIX 串口控制台、按需零 Agent 远端主机状态采样（CPU / 负载 / 内存 / 磁盘）。
 - **加密分屏同步录制与离线 HTML 回放**：默认关闭、默认加密的 `FLIPCAST1` 录制格式（XChaCha20-Poly1305 + HKDF 派生索引 sidecar），支持**分屏整 Tab 同步录制、单主时钟多窗格同步回放剧场**、标准 `asciicast v3`（`.cast`）导出与零依赖离线 HTML 导出。
 - **精密外观系统**：4 套可自由组合的 UI 风格（`Obsidian` / `Quartz` / `Tactile Braun` / `Zen Void`）+ 内置深浅色主题 + 自定义 JSON 主题导入导出 + 中英双语切换。
 
@@ -191,13 +191,12 @@ flip update verify --manifest latest.json --pubkey release.pub
 
 ## 路线图
 
+- [x] **终端内文件传输（`trzsz`）**、**OpenSSH `ProxyCommand`**、**Tailscale 节点自动发现**与 **Vitest 前端测试套**
+- [ ] **多窗口拆离**（支持将标签页/窗格拖出为独立窗口）
+- [ ] **内置 BYO-Key AI 助手**（串联已有的外部 MCP Client 注册表）
 - [ ] **Linux 与 Windows 支持**（Secret Service / Windows Credential Manager 密钥环、跨平台文件锁与串口、多平台 CI 构建）
 - [ ] **跨平台 E2EE 同步后端**（支持 Git 私有库 / WebDAV / S3 兼容存储，与 iCloud Drive 并行）
-- [ ] **多窗口拆离**（支持将标签页/窗格拖出为独立窗口）
-- [ ] **终端内文件传输（`trzsz` / Zmodem）** 与 OpenSSH `ProxyCommand` 支持
-- [ ] **内置 BYO-Key AI 助手**（串联已有的外部 MCP Client 注册表）
 - [ ] **原生 FIDO2/SK 硬件直连签名**、**GSSAPI/Kerberos** 与 `tmux -CC` 控制模式
-- [ ] **前端自动化测试套件**（Vitest + E2E）与大模块持续解耦
 
 ---
 

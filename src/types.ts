@@ -313,6 +313,7 @@ export interface SshConfigData {
   hostKeyAlias?: string | null;
   hostChainId?: string | null;
   proxy?: ProxyConfig | null;
+  proxyCommand?: string | null;
   keepaliveIntervalSecs?: number | null;
   keepaliveCountMax?: number | null;
   autoReconnect?: boolean | null;
@@ -393,6 +394,7 @@ export interface MergedHostConfig {
   hostKeyAlias: string | null;
   hostChainId: string | null;
   proxy: ProxyConfig | null;
+  proxyCommand?: string | null;
   hasProxyPassword: boolean;
   keepaliveIntervalSecs: number;
   keepaliveCountMax: number;
@@ -515,6 +517,7 @@ export interface ImportHostCandidate {
   strictHostKeyChecking: boolean | null;
   keepaliveIntervalSecs: number | null;
   proxyJump: string[];
+  proxyCommand?: string | null;
   forwards: ImportForwardCandidate[];
   skippedProxyCommand: string | null;
 }
@@ -1427,6 +1430,51 @@ export interface ContainerDiscoveryResult {
   kubectlAvailable: boolean;
   targets: ContainerTarget[];
   warnings: string[];
+}
+
+export interface TailscalePeer {
+  id: string;
+  hostName: string;
+  dnsName: string;
+  tailscaleIps: string[];
+  os: string;
+  online: boolean;
+  active: boolean;
+  isSelf: boolean;
+  exitNode: boolean;
+  sshHostKeysPresent: boolean;
+  tags: string[];
+}
+
+export interface TailscaleDiscoveryResult {
+  tailscaleAvailable: boolean;
+  backendState: string | null;
+  magicDnsSuffix: string | null;
+  selfHost: string | null;
+  peers: TailscalePeer[];
+  warnings: string[];
+}
+
+export type TrzszMode = 'download' | 'upload' | 'upload_dir';
+
+export interface TrzszTransferRequest {
+  requestId: string;
+  sessionId: string;
+  mode: TrzszMode;
+  uniqueId: string;
+}
+
+export interface TrzszProgressEvent {
+  sessionId: string;
+  requestId: string;
+  mode: TrzszMode;
+  state: 'picking' | 'transferring' | 'done' | 'cancelled' | 'error';
+  fileIndex: number;
+  totalFiles: number;
+  fileName: string;
+  bytesDone: number;
+  bytesTotal: number;
+  message: string | null;
 }
 
 export interface ContainerExecRequest {

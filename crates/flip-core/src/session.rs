@@ -32,6 +32,9 @@ use crate::ssh::types::{
     AuthPromptRequest, AuthPromptResponse, ConnectionLogEntry, ConnectionStage, SshConnectRequest,
 };
 use crate::store::{Store, new_uuid_v7, now_iso_utc};
+use crate::trzsz::{
+    TrzszClient, TrzszDetector, TrzszMode, TrzszProgressEvent, TrzszTransferRequest, TrzszTrigger,
+};
 
 /// E4-calibrated backpressure & streaming constants (§6.2 / §6.4 v1.6).
 pub const MAX_FRAME_BYTES: usize = 128 * 1024;
@@ -153,6 +156,30 @@ enum SessionTransport {
     },
 }
 
+struct ActiveTrzsz {
+    rx_tx: mpsc::UnboundedSender<Vec<u8>>,
+    cancel: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
+}
+
+struct TrzszHub {
+    pending_requests: Mutex<HashMap<String, (String, oneshot::Sender<Option<Vec<PathBuf>>>)>>,
+    requests_tx: broadcast::Sender<TrzszTransferRequest>,
+    progress_tx: broadcast::Sender<TrzszProgressEvent>,
+}
+
+impl TrzszHub {
+    fn new() -> Self {
+        let (requests_tx, _) = broadcast::channel(64);
+        let (progress_tx, _) = broadcast::channel(256);
+        Self {
+            pending_requests: Mutex::new(HashMap::new()),
+            requests_tx,
+            progress_tx,
+        }
+    }
+}
+
 struct SessionRuntime {
     info: Mutex<SessionInfo>,
     buffer: Arc<SessionBuffer>,
@@ -168,6 +195,9 @@ struct SessionRuntime {
     recorder: Mutex<Option<SessionRecorder>>,
     store: Option<Arc<Store>>,
     metrics: Arc<SessionMetrics>,
+    trzsz_detector: Mutex<TrzszDetector>,
+    trzsz_active: Mutex<Option<ActiveTrzsz>>,
+    trzsz_hub: Arc<TrzszHub>,
 }
 
 /// Manages local PTY and SSH sessions with per-session panic isolation,
@@ -181,6 +211,7 @@ pub struct SessionManager {
     logs_tx: broadcast::Sender<SessionLogEvent>,
     prompts_tx: broadcast::Sender<AuthPromptRequest>,
     shell_events_tx: broadcast::Sender<SessionShellEvent>,
+    trzsz_hub: Arc<TrzszHub>,
     store: Mutex<Option<Arc<Store>>>,
     data_dir: Mutex<Option<PathBuf>>,
     integration_assets: Mutex<Option<LocalIntegrationAssets>>,
@@ -206,6 +237,7 @@ impl SessionManager {
             logs_tx,
             prompts_tx,
             shell_events_tx,
+            trzsz_hub: Arc::new(TrzszHub::new()),
             store: Mutex::new(None),
             data_dir: Mutex::new(None),
             integration_assets: Mutex::new(None),
@@ -325,6 +357,43 @@ impl SessionManager {
 
     pub fn subscribe_shell_events(&self) -> broadcast::Receiver<SessionShellEvent> {
         self.shell_events_tx.subscribe()
+    }
+
+    pub fn subscribe_trzsz_requests(&self) -> broadcast::Receiver<TrzszTransferRequest> {
+        self.trzsz_hub.requests_tx.subscribe()
+    }
+
+    pub fn subscribe_trzsz_progress(&self) -> broadcast::Receiver<TrzszProgressEvent> {
+        self.trzsz_hub.progress_tx.subscribe()
+    }
+
+    pub fn respond_trzsz_request(
+        &self,
+        request_id: &str,
+        paths: Option<Vec<PathBuf>>,
+    ) -> FlipResult<()> {
+        let entry = self
+            .trzsz_hub
+            .pending_requests
+            .lock()
+            .unwrap()
+            .remove(request_id);
+        let Some((_sid, tx)) = entry else {
+            return Err(FlipError::NotFound(format!(
+                "trzsz request not found or expired: {request_id}"
+            )));
+        };
+        let _ = tx.send(paths);
+        Ok(())
+    }
+
+    pub fn cancel_trzsz_session(&self, session_id: &str) -> FlipResult<()> {
+        let rt = self.get_runtime(session_id)?;
+        if let Some(active) = rt.trzsz_active.lock().unwrap().as_ref() {
+            active.cancel.store(true, Ordering::Relaxed);
+            active.cancel_notify.notify_waiters();
+        }
+        Ok(())
     }
 
     /// Build a reusable interactive `PromptRequester` bridged to the same `auth_prompt_requested`
@@ -486,6 +555,9 @@ impl SessionManager {
             recorder: Mutex::new(None),
             store,
             metrics: Arc::clone(&metrics),
+            trzsz_detector: Mutex::new(TrzszDetector::new()),
+            trzsz_active: Mutex::new(None),
+            trzsz_hub: Arc::clone(&self.trzsz_hub),
         });
 
         self.sessions
@@ -774,6 +846,9 @@ impl SessionManager {
             recorder: Mutex::new(None),
             store,
             metrics: Arc::clone(&metrics),
+            trzsz_detector: Mutex::new(TrzszDetector::new()),
+            trzsz_active: Mutex::new(None),
+            trzsz_hub: Arc::clone(&self.trzsz_hub),
         });
 
         self.sessions
@@ -947,6 +1022,9 @@ impl SessionManager {
             recorder: Mutex::new(None),
             store,
             metrics: Arc::clone(&metrics),
+            trzsz_detector: Mutex::new(TrzszDetector::new()),
+            trzsz_active: Mutex::new(None),
+            trzsz_hub: Arc::clone(&self.trzsz_hub),
         });
 
         self.sessions
@@ -1131,6 +1209,9 @@ impl SessionManager {
             recorder: Mutex::new(None),
             store: Some(Arc::clone(&store)),
             metrics: Arc::new(SessionMetrics::default()),
+            trzsz_detector: Mutex::new(TrzszDetector::new()),
+            trzsz_active: Mutex::new(None),
+            trzsz_hub: Arc::clone(&self.trzsz_hub),
         });
 
         self.sessions
@@ -1979,6 +2060,14 @@ impl SessionManager {
             return Ok(());
         }
         let rt = self.get_runtime(session_id)?;
+        // Intercept keyboard input while a trzsz transfer owns the stream; Ctrl+C cancels cleanly.
+        if let Some(active) = rt.trzsz_active.lock().unwrap().as_ref() {
+            if data.contains(&0x03) {
+                active.cancel.store(true, Ordering::Relaxed);
+                active.cancel_notify.notify_waiters();
+            }
+            return Ok(());
+        }
         let len = data.len();
         let reserved = rt
             .input_queued_bytes
@@ -2223,11 +2312,155 @@ fn ingest_osc_only(
     }
 }
 
+fn start_trzsz_transfer_task(
+    rt: Arc<SessionRuntime>,
+    trigger: TrzszTrigger,
+    initial_trailing: Vec<u8>,
+) {
+    let session_id = rt.info.lock().unwrap().session_id.clone();
+    let request_id = new_uuid_v7();
+    let (rx_tx, rx_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    if !initial_trailing.is_empty() {
+        let _ = rx_tx.send(initial_trailing);
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_notify = Arc::new(Notify::new());
+
+    {
+        let mut guard = rt.trzsz_active.lock().unwrap();
+        if guard.is_some() {
+            return;
+        }
+        *guard = Some(ActiveTrzsz {
+            rx_tx,
+            cancel: Arc::clone(&cancel),
+            cancel_notify: Arc::clone(&cancel_notify),
+        });
+    }
+
+    let (resp_tx, resp_rx) = oneshot::channel::<Option<Vec<PathBuf>>>();
+    rt.trzsz_hub
+        .pending_requests
+        .lock()
+        .unwrap()
+        .insert(request_id.clone(), (session_id.clone(), resp_tx));
+
+    let _ = rt.trzsz_hub.progress_tx.send(TrzszProgressEvent {
+        session_id: session_id.clone(),
+        request_id: request_id.clone(),
+        mode: trigger.mode,
+        state: "picking".into(),
+        file_index: 0,
+        total_files: 0,
+        file_name: String::new(),
+        bytes_done: 0,
+        bytes_total: 0,
+        message: None,
+    });
+    let _ = rt.trzsz_hub.requests_tx.send(TrzszTransferRequest {
+        request_id: request_id.clone(),
+        session_id: session_id.clone(),
+        mode: trigger.mode,
+        unique_id: trigger.unique_id.clone(),
+    });
+
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            struct TrzszActiveGuard {
+                rt: Arc<SessionRuntime>,
+                request_id: String,
+            }
+            impl Drop for TrzszActiveGuard {
+                fn drop(&mut self) {
+                    *self.rt.trzsz_active.lock().unwrap() = None;
+                    self.rt
+                        .trzsz_hub
+                        .pending_requests
+                        .lock()
+                        .unwrap()
+                        .remove(&self.request_id);
+                }
+            }
+            let _guard = TrzszActiveGuard {
+                rt: Arc::clone(&rt),
+                request_id: request_id.clone(),
+            };
+
+            let picked: Option<Vec<PathBuf>> = tokio::select! {
+                res = tokio::time::timeout(Duration::from_secs(600), resp_rx) => {
+                    match res {
+                        Ok(Ok(paths)) => paths,
+                        _ => None,
+                    }
+                }
+                _ = cancel_notify.notified() => None,
+                _ = rt.shutdown.notified() => None,
+            };
+
+            let write_rt = Arc::clone(&rt);
+            let prog_hub = Arc::clone(&rt.trzsz_hub);
+            let mut client = TrzszClient::new(
+                session_id.clone(),
+                request_id.clone(),
+                trigger.mode,
+                rx_rx,
+                Arc::clone(&cancel),
+                trigger.remote_is_windows,
+                move |bytes| {
+                    let len = bytes.len();
+                    write_rt.input_queued_bytes.fetch_add(len, Ordering::AcqRel);
+                    if write_rt.input_tx.lock().unwrap().send(bytes).is_err() {
+                        write_rt.input_queued_bytes.fetch_sub(len, Ordering::AcqRel);
+                        return Err(FlipError::Pty(
+                            "session input channel closed during trzsz".into(),
+                        ));
+                    }
+                    Ok(())
+                },
+                move |ev| {
+                    let _ = prog_hub.progress_tx.send(ev);
+                },
+            );
+
+            let Some(paths) = picked.filter(|p| !p.is_empty()) else {
+                let _ = client.send_cancel(trigger.remote_is_windows).await;
+                return;
+            };
+
+            let result = match trigger.mode {
+                TrzszMode::Download => client.run_download(&paths[0], trigger.remote_is_windows).await,
+                TrzszMode::Upload | TrzszMode::UploadDir => {
+                    client.run_upload(&paths, trigger.remote_is_windows).await
+                }
+            };
+            if let Err(err) = result {
+                client.send_client_error(&err.to_string()).await;
+            }
+        });
+    } else {
+        *rt.trzsz_active.lock().unwrap() = None;
+        rt.trzsz_hub.pending_requests.lock().unwrap().remove(&request_id);
+    }
+}
+
 fn push_batched_output(
-    rt: &SessionRuntime,
+    rt: &Arc<SessionRuntime>,
     shell_events_tx: &broadcast::Sender<SessionShellEvent>,
     batch: &[u8],
 ) {
+    // Route bytes directly to active trzsz transfer without polluting xterm scrollback.
+    if let Some(active) = rt.trzsz_active.lock().unwrap().as_ref() {
+        let _ = active.rx_tx.send(batch.to_vec());
+        return;
+    }
+
+    // Detect `::TRZSZ:TRANSFER:` trigger line and hand off to async trzsz worker.
+    let maybe_trigger = rt.trzsz_detector.lock().unwrap().feed(batch);
+    if let Some((trigger, trailing)) = maybe_trigger {
+        start_trzsz_transfer_task(Arc::clone(rt), trigger, trailing);
+        return;
+    }
+
     let mut offset = 0;
     while offset < batch.len() {
         let end = (offset + MAX_FRAME_BYTES).min(batch.len());

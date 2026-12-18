@@ -14,6 +14,9 @@ import type {
   ConfirmCloseRequest,
   ConnectionLogEntry,
   ContainerDiscoveryResult,
+  TailscaleDiscoveryResult,
+  TrzszProgressEvent,
+  TrzszTransferRequest,
   ContainerExecRequest,
   ExportOptions,
   ExportResult,
@@ -930,6 +933,10 @@ export function discoverContainers(): Promise<ContainerDiscoveryResult> {
   return invoke<ContainerDiscoveryResult>('discover_containers_cmd');
 }
 
+export function discoverTailscale(): Promise<TailscaleDiscoveryResult> {
+  return invoke<TailscaleDiscoveryResult>('discover_tailscale_cmd');
+}
+
 export function connectContainerSession(request: ContainerExecRequest): Promise<SessionInfo> {
   return invoke<SessionInfo>('connect_container_session_cmd', { request });
 }
@@ -1117,6 +1124,44 @@ export function confirmAppExit(quit: boolean): Promise<void> {
 
 export function onMenuAction(handler: (actionId: string) => void): Promise<UnlistenFn> {
   return listen<string>('menu_action', (ev) => handler(ev.payload));
+}
+
+export function pickLocalPaths(opts?: {
+  title?: string;
+  defaultDir?: string;
+  directoryOnly?: boolean;
+  allowBoth?: boolean;
+  allowMultiple?: boolean;
+  showHidden?: boolean;
+}): Promise<string[] | null> {
+  return invoke<string[] | null>('pick_local_paths_cmd', {
+    title: opts?.title ?? null,
+    defaultDir: opts?.defaultDir ?? null,
+    directoryOnly: opts?.directoryOnly ?? false,
+    allowBoth: opts?.allowBoth ?? false,
+    allowMultiple: opts?.allowMultiple ?? false,
+    showHidden: opts?.showHidden ?? true,
+  });
+}
+
+export function respondTrzsz(requestId: string, paths: string[] | null): Promise<void> {
+  return invoke<void>('respond_trzsz_cmd', { requestId, paths });
+}
+
+export function cancelTrzsz(sessionId: string): Promise<void> {
+  return invoke<void>('cancel_trzsz_cmd', { sessionId });
+}
+
+export function onTrzszRequested(
+  handler: (req: TrzszTransferRequest) => void,
+): Promise<UnlistenFn> {
+  return listen<TrzszTransferRequest>('trzsz_requested', (ev) => handler(ev.payload));
+}
+
+export function onTrzszProgress(
+  handler: (ev: TrzszProgressEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<TrzszProgressEvent>('trzsz_progress', (ev) => handler(ev.payload));
 }
 
 export function onConfirmCloseRequested(

@@ -440,6 +440,210 @@ pub fn build_container_exec_command(
     }
 }
 
+// =========================================================================
+// Tailscale Peer Auto-Discovery (`tailscale status --json`)
+// =========================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TailscalePeer {
+    pub id: String,
+    pub host_name: String,
+    pub dns_name: String,
+    pub tailscale_ips: Vec<String>,
+    pub os: String,
+    pub online: bool,
+    pub active: bool,
+    pub is_self: bool,
+    pub exit_node: bool,
+    pub ssh_host_keys_present: bool,
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TailscaleDiscoveryResult {
+    pub tailscale_available: bool,
+    pub backend_state: Option<String>,
+    pub magic_dns_suffix: Option<String>,
+    pub self_host: Option<String>,
+    pub peers: Vec<TailscalePeer>,
+    pub warnings: Vec<String>,
+}
+
+fn find_tailscale_binary() -> Option<PathBuf> {
+    if let Some(bin) = find_cli_binary("tailscale") {
+        return Some(bin);
+    }
+    let app_bin = Path::new("/Applications/Tailscale.app/Contents/MacOS/Tailscale");
+    if app_bin.is_file() {
+        return Some(app_bin.to_path_buf());
+    }
+    None
+}
+
+fn parse_tailscale_peer_node(
+    key: &str,
+    node: &serde_json::Value,
+    is_self: bool,
+) -> Option<TailscalePeer> {
+    let host_name = node["HostName"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let dns_name = node["DNSName"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches('.')
+        .to_string();
+    let tailscale_ips: Vec<String> = node["TailscaleIPs"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::trim))
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if host_name.is_empty() && dns_name.is_empty() && tailscale_ips.is_empty() {
+        return None;
+    }
+
+    let id = node["ID"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(key)
+        .to_string();
+    let os = node["OS"].as_str().unwrap_or("unknown").to_string();
+    let online = node["Online"].as_bool().unwrap_or(is_self);
+    let active = node["Active"].as_bool().unwrap_or(false);
+    let exit_node = node["ExitNodeOption"].as_bool().unwrap_or(false)
+        || node["ExitNode"].as_bool().unwrap_or(false);
+    let ssh_host_keys_present = node["sshHostKeys"]
+        .as_array()
+        .is_some_and(|arr| !arr.is_empty());
+    let tags: Vec<String> = node["Tags"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .map(|s| s.strip_prefix("tag:").unwrap_or(s).to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let display_host = if !host_name.is_empty() {
+        host_name
+    } else if !dns_name.is_empty() {
+        dns_name.split('.').next().unwrap_or(&dns_name).to_string()
+    } else {
+        tailscale_ips[0].clone()
+    };
+
+    Some(TailscalePeer {
+        id,
+        host_name: display_host,
+        dns_name,
+        tailscale_ips,
+        os,
+        online,
+        active,
+        is_self,
+        exit_node,
+        ssh_host_keys_present,
+        tags,
+    })
+}
+
+pub fn parse_tailscale_status_json(raw: &str) -> FlipResult<TailscaleDiscoveryResult> {
+    let val: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|e| FlipError::Storage(format!("failed to parse tailscale status JSON: {e}")))?;
+
+    let backend_state = val["BackendState"].as_str().map(|s| s.to_string());
+    let magic_dns_suffix = val["MagicDNSSuffix"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let mut warnings = Vec::new();
+    if let Some(ref st) = backend_state
+        && st != "Running"
+    {
+        warnings.push(format!("Tailscale backend state is '{st}' (expected Running)."));
+    }
+
+    let self_host = val["Self"]["HostName"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+
+    let mut peers = Vec::new();
+    if let Some(peer_map) = val["Peer"].as_object() {
+        for (k, node) in peer_map {
+            if let Some(peer) = parse_tailscale_peer_node(k, node, false) {
+                peers.push(peer);
+            }
+        }
+    }
+
+    // Sort online peers first, then active, then alphabetically by hostname
+    peers.sort_by(|a, b| {
+        b.online
+            .cmp(&a.online)
+            .then_with(|| b.active.cmp(&a.active))
+            .then_with(|| a.host_name.to_lowercase().cmp(&b.host_name.to_lowercase()))
+    });
+
+    Ok(TailscaleDiscoveryResult {
+        tailscale_available: true,
+        backend_state,
+        magic_dns_suffix,
+        self_host,
+        peers,
+        warnings,
+    })
+}
+
+pub fn discover_tailscale_peers() -> TailscaleDiscoveryResult {
+    let Some(bin) = find_tailscale_binary() else {
+        return TailscaleDiscoveryResult {
+            tailscale_available: false,
+            backend_state: None,
+            magic_dns_suffix: None,
+            self_host: None,
+            peers: Vec::new(),
+            warnings: Vec::new(),
+        };
+    };
+
+    match run_command_bounded(&bin, &["status", "--json"], Duration::from_secs(3)) {
+        Ok(stdout) => match parse_tailscale_status_json(&stdout) {
+            Ok(res) => res,
+            Err(e) => TailscaleDiscoveryResult {
+                tailscale_available: true,
+                backend_state: None,
+                magic_dns_suffix: None,
+                self_host: None,
+                peers: Vec::new(),
+                warnings: vec![format!("Tailscale: {e}")],
+            },
+        },
+        Err(e) => TailscaleDiscoveryResult {
+            tailscale_available: true,
+            backend_state: None,
+            magic_dns_suffix: None,
+            self_host: None,
+            peers: Vec::new(),
+            warnings: vec![format!("Tailscale: {e}")],
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -490,5 +694,52 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out.len(), 200_000);
+    }
+
+    #[test]
+    fn tailscale_status_json_parser_sorts_online_first_and_extracts_metadata() {
+        let sample = r#"{
+            "BackendState": "Running",
+            "MagicDNSSuffix": "tailnet-1234.ts.net",
+            "Self": { "HostName": "macbook-pro", "Online": true, "TailscaleIPs": ["100.64.0.1"] },
+            "Peer": {
+                "nodekey:offline": {
+                    "ID": "n2",
+                    "HostName": "archive-box",
+                    "DNSName": "archive-box.tailnet-1234.ts.net.",
+                    "TailscaleIPs": ["100.64.0.22"],
+                    "OS": "linux",
+                    "Online": false,
+                    "Active": false
+                },
+                "nodekey:prod": {
+                    "ID": "n1",
+                    "HostName": "prod-gateway",
+                    "DNSName": "prod-gateway.tailnet-1234.ts.net.",
+                    "TailscaleIPs": ["100.64.0.10", "fd7a:115c:a1e0::10"],
+                    "OS": "linux",
+                    "Online": true,
+                    "Active": true,
+                    "ExitNodeOption": true,
+                    "Tags": ["tag:prod", "tag:ssh"],
+                    "sshHostKeys": ["ssh-ed25519 AAAA..."]
+                }
+            }
+        }"#;
+        let res = parse_tailscale_status_json(sample).unwrap();
+        assert!(res.tailscale_available);
+        assert_eq!(res.backend_state.as_deref(), Some("Running"));
+        assert_eq!(res.magic_dns_suffix.as_deref(), Some("tailnet-1234.ts.net"));
+        assert_eq!(res.self_host.as_deref(), Some("macbook-pro"));
+        assert!(res.warnings.is_empty());
+        assert_eq!(res.peers.len(), 2);
+        assert_eq!(res.peers[0].host_name, "prod-gateway");
+        assert!(res.peers[0].online);
+        assert!(res.peers[0].ssh_host_keys_present);
+        assert!(res.peers[0].exit_node);
+        assert_eq!(res.peers[0].tags, vec!["prod", "ssh"]);
+        assert_eq!(res.peers[0].dns_name, "prod-gateway.tailnet-1234.ts.net");
+        assert_eq!(res.peers[1].host_name, "archive-box");
+        assert!(!res.peers[1].online);
     }
 }

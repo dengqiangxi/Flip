@@ -145,6 +145,8 @@ pub struct SshConnectRequest {
     pub strict_host_key_checking: Option<bool>,
     pub host_key_alias: Option<String>,
     pub proxy: Option<ProxyConfig>,
+    #[serde(default)]
+    pub proxy_command: Option<String>,
     pub proxy_password: Option<String>,
     pub keepalive_interval_secs: Option<u32>,
     pub keepalive_count_max: Option<u32>,
@@ -189,6 +191,7 @@ impl Default for SshConnectRequest {
             strict_host_key_checking: None,
             host_key_alias: None,
             proxy: None,
+            proxy_command: None,
             proxy_password: None,
             keepalive_interval_secs: None,
             keepalive_count_max: None,

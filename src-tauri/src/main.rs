@@ -484,6 +484,23 @@ fn main() {
                 }
             });
 
+            // 4b. Forward trzsz in-terminal file transfer requests & live progress
+            let handle_trzsz_req = app.handle().clone();
+            let mut rx_trzsz_req = sessions.subscribe_trzsz_requests();
+            tauri::async_runtime::spawn(async move {
+                while let Ok(req) = rx_trzsz_req.recv().await {
+                    let _ = handle_trzsz_req.emit("trzsz_requested", req);
+                }
+            });
+
+            let handle_trzsz_prog = app.handle().clone();
+            let mut rx_trzsz_prog = sessions.subscribe_trzsz_progress();
+            tauri::async_runtime::spawn(async move {
+                while let Ok(ev) = rx_trzsz_prog.recv().await {
+                    let _ = handle_trzsz_prog.emit("trzsz_progress", ev);
+                }
+            });
+
             // 5. Forward SFTP transfer progress & external-editor auto-sync updates
             let handle_sftp = app.handle().clone();
             let mut rx_sftp = sftp.subscribe_progress();
@@ -709,6 +726,7 @@ fn main() {
             commands::list_ssh_agents_cmd,
             commands::list_ssh_certificate_summaries_cmd,
             commands::discover_containers_cmd,
+            commands::discover_tailscale_cmd,
             commands::connect_container_session_cmd,
             commands::list_serial_ports_cmd,
             commands::connect_serial_session_cmd,
@@ -725,6 +743,9 @@ fn main() {
             commands::icloud_sync_now_cmd,
             commands::apply_group_defaults_to_members_cmd,
             commands::pick_local_path_cmd,
+            commands::pick_local_paths_cmd,
+            commands::respond_trzsz_cmd,
+            commands::cancel_trzsz_cmd,
             commands::preview_termius_csv_import_cmd,
             commands::apply_termius_csv_import_cmd,
             commands::export_ssh_private_key_cmd,

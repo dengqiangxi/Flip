@@ -13,10 +13,12 @@ clap = { version = "4", features = ["derive"] }
 data-encoding = "2"
 dirs = "7"
 ed25519-dalek = "3.0"
+flate2 = "1"
 getrandom = "0.4"
 hkdf = "0.13"
 hmac = "0.13"
 libc = "0.2"
+md5 = "0.8"
 portable-pty = "0.9"
 rmcp = { version = "3", default-features = false, features = ["server", "client", "transport-io", "transport-child-process", "transport-async-rw", "schemars"] }
 rusqlite = { version = "0.44", features = ["bundled"] }

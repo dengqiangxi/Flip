@@ -18,8 +18,8 @@ use flip_core::cli_install::{
 };
 use flip_core::crypto::VaultStatus;
 use flip_core::discovery::{
-    ContainerDiscoveryResult, ContainerExecRequest, SshAgentOption, discover_containers,
-    discover_ssh_agents,
+    ContainerDiscoveryResult, ContainerExecRequest, SshAgentOption, TailscaleDiscoveryResult,
+    discover_containers, discover_ssh_agents, discover_tailscale_peers,
 };
 use flip_core::error::{FlipError, FlipErrorPayload};
 use flip_core::mcp::ALL_MCP_SCOPES;
@@ -1939,6 +1939,13 @@ pub async fn discover_containers_cmd() -> Result<ContainerDiscoveryResult, FlipE
 }
 
 #[tauri::command]
+pub async fn discover_tailscale_cmd() -> Result<TailscaleDiscoveryResult, FlipErrorPayload> {
+    tauri::async_runtime::spawn_blocking(discover_tailscale_peers)
+        .await
+        .map_err(|e| FlipError::Storage(format!("Tailscale discovery task failed: {e}")).to_payload())
+}
+
+#[tauri::command]
 pub fn connect_container_session_cmd(
     request: ContainerExecRequest,
     state: State<'_, AppState>,
@@ -2235,6 +2242,131 @@ pub async fn pick_local_path_cmd(
         )
         .to_payload())
     }
+}
+
+/// Multi-select native OS file/folder picker (used by `trzsz` uploads & downloads).
+#[tauri::command]
+pub async fn pick_local_paths_cmd(
+    app: AppHandle,
+    title: Option<String>,
+    default_dir: Option<String>,
+    directory_only: Option<bool>,
+    allow_both: Option<bool>,
+    allow_multiple: Option<bool>,
+    show_hidden: Option<bool>,
+) -> Result<Option<Vec<String>>, FlipErrorPayload> {
+    let dir_only = directory_only.unwrap_or(false);
+    let both = allow_both.unwrap_or(false);
+    let multiple = allow_multiple.unwrap_or(false);
+    let hidden = show_hidden.unwrap_or(true);
+    let resolved_dir: Option<PathBuf> = default_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            if raw == "~" {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(raw))
+            } else if let Some(rest) = raw.strip_prefix("~/")
+                && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+            {
+                home.join(rest)
+            } else {
+                PathBuf::from(raw)
+            }
+        })
+        .and_then(|p| {
+            if p.is_dir() {
+                Some(p)
+            } else {
+                std::env::var_os("HOME").map(PathBuf::from)
+            }
+        });
+
+    #[cfg(target_os = "macos")]
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<Option<Vec<String>>, String>>();
+        app.run_on_main_thread(move || {
+            use objc2::MainThreadMarker;
+            use objc2_app_kit::{NSModalResponseOK, NSOpenPanel};
+            use objc2_foundation::{NSString, NSURL};
+
+            let Some(mtm) = MainThreadMarker::new() else {
+                let _ = tx.send(Err("NSOpenPanel must run on the main thread".into()));
+                return;
+            };
+            let panel = NSOpenPanel::openPanel(mtm);
+            panel.setCanChooseFiles(both || !dir_only);
+            panel.setCanChooseDirectories(both || dir_only);
+            panel.setAllowsMultipleSelection(multiple);
+            panel.setShowsHiddenFiles(hidden);
+            panel.setTreatsFilePackagesAsDirectories(true);
+            panel.setCanCreateDirectories(both || dir_only);
+            if let Some(ref t) = title
+                && !t.trim().is_empty()
+            {
+                let ns_title = NSString::from_str(t.trim());
+                panel.setTitle(Some(&ns_title));
+            }
+            if let Some(ref dir) = resolved_dir {
+                let ns_dir = NSString::from_str(&dir.to_string_lossy());
+                let url = NSURL::fileURLWithPath_isDirectory(&ns_dir, true);
+                panel.setDirectoryURL(Some(&url));
+            }
+            let response = panel.runModal();
+            if response == NSModalResponseOK {
+                let urls = panel.URLs();
+                let mut out = Vec::new();
+                for u in urls.iter() {
+                    if let Some(p) = u.path() {
+                        out.push(p.to_string());
+                    }
+                }
+                let _ = tx.send(Ok(if out.is_empty() { None } else { Some(out) }));
+            } else {
+                let _ = tx.send(Ok(None));
+            }
+        })
+        .map_err(|e| FlipError::Storage(format!("failed to open file dialog: {e}")).to_payload())?;
+
+        rx.await
+            .map_err(|e| FlipError::Storage(format!("file dialog channel closed: {e}")).to_payload())?
+            .map_err(|e| FlipError::Storage(e).to_payload())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, title, resolved_dir, dir_only, both, multiple, hidden);
+        Err(FlipError::InvalidArgument(
+            "native file picker is currently implemented for macOS".into(),
+        )
+        .to_payload())
+    }
+}
+
+#[tauri::command]
+pub fn respond_trzsz_cmd(
+    request_id: String,
+    paths: Option<Vec<String>>,
+    state: State<'_, AppState>,
+) -> Result<(), FlipErrorPayload> {
+    let resolved = paths.map(|list| list.into_iter().map(PathBuf::from).collect());
+    state
+        .sessions
+        .respond_trzsz_request(&request_id, resolved)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn cancel_trzsz_cmd(
+    session_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), FlipErrorPayload> {
+    state
+        .sessions
+        .cancel_trzsz_session(&session_id)
+        .map_err(map_err)
 }
 
 #[tauri::command]

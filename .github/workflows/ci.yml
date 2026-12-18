@@ -27,6 +27,9 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
+      - name: Run frontend unit tests
+        run: npm test
+
       - name: Build production bundle
         run: npm run build
 

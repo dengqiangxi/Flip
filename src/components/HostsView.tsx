@@ -40,6 +40,7 @@ import type {
   SshConfigImportResult,
   SshConnectRequest,
   SshKeyRecord,
+  TailscaleDiscoveryResult,
   TermiusImportPreview,
   TermiusImportResult,
 } from '../types';
@@ -55,6 +56,7 @@ import {
   deleteHost,
   deleteHostChain,
   discoverContainers,
+  discoverTailscale,
   importSshKey,
   listSerialPorts,
   listSshAgents,
@@ -124,7 +126,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
   onQuickConnect,
   onDismissQuickBanner,
 }) => {
-  const [viewMode, setViewMode] = useState<'hosts' | 'containers' | 'serial'>('hosts');
+  const [viewMode, setViewMode] = useState<'hosts' | 'containers' | 'tailscale' | 'serial'>('hosts');
   const [quickInput, setQuickInput] = useState('');
   const [search, setSearch] = useState('');
   const [selectedGroupId, setSelectedGroupId] = useState<string>('ALL');
@@ -139,6 +141,13 @@ export const HostsView: React.FC<HostsViewProps> = ({
   const [containers, setContainers] = useState<ContainerDiscoveryResult | null>(null);
   const [containersBusy, setContainersBusy] = useState(false);
   const [containerFilter, setContainerFilter] = useState('');
+
+  // Tailscale peer discovery state
+  const [tailscale, setTailscale] = useState<TailscaleDiscoveryResult | null>(null);
+  const [tailscaleBusy, setTailscaleBusy] = useState(false);
+  const [tailscaleFilter, setTailscaleFilter] = useState('');
+  const [tailscaleOnlineOnly, setTailscaleOnlineOnly] = useState(false);
+  const [tailscaleUser, setTailscaleUser] = useState('');
 
   // Serial console state
   const [serialPorts, setSerialPorts] = useState<SerialPortInfo[]>([]);
@@ -178,6 +187,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
   const [hProxyPort, setHProxyPort] = useState(1080);
   const [hProxyUser, setHProxyUser] = useState('');
   const [hProxyPass, setHProxyPass] = useState('');
+  const [hProxyCommand, setHProxyCommand] = useState('');
   const [hStartupSnippetId, setHStartupSnippetId] = useState('');
   const [hChainId, setHChainId] = useState('');
   const [hTags, setHTags] = useState('');
@@ -225,6 +235,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
   const [gKeyId, setGKeyId] = useState('');
   const [gIdentityAgent, setGIdentityAgent] = useState('');
   const [gKeepalive, setGKeepalive] = useState('');
+  const [gProxyCommand, setGProxyCommand] = useState('');
   const [gCharset, setGCharset] = useState('');
   const [gEnvVarsText, setGEnvVarsText] = useState('');
   const [gApplyToMembers, setGApplyToMembers] = useState(false);
@@ -283,6 +294,18 @@ export const HostsView: React.FC<HostsViewProps> = ({
     }
   }, []);
 
+  const refreshTailscale = useCallback(async () => {
+    setTailscaleBusy(true);
+    setErrorMsg(null);
+    try {
+      setTailscale(await discoverTailscale());
+    } catch (err) {
+      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+    } finally {
+      setTailscaleBusy(false);
+    }
+  }, []);
+
   const refreshSerial = useCallback(
     async (inclBt = serialIncludeBt) => {
       try {
@@ -303,8 +326,9 @@ export const HostsView: React.FC<HostsViewProps> = ({
 
   useEffect(() => {
     if (viewMode === 'containers' && !containers) void refreshContainers();
+    if (viewMode === 'tailscale' && !tailscale) void refreshTailscale();
     if (viewMode === 'serial') void refreshSerial(serialIncludeBt);
-  }, [viewMode, containers, refreshContainers, refreshSerial, serialIncludeBt]);
+  }, [viewMode, containers, tailscale, refreshContainers, refreshTailscale, refreshSerial, serialIncludeBt]);
 
   const openNewHostModal = (prefill?: { label?: string; address?: string; port?: number; username?: string }) => {
     setErrorMsg(null);
@@ -338,6 +362,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
     setHProxyPort(1080);
     setHProxyUser('');
     setHProxyPass('');
+    setHProxyCommand('');
     setHStartupSnippetId('');
     setHChainId('');
     setHTags('');
@@ -378,6 +403,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
     setHProxyPort(host.sshConfig.proxy?.port ?? 1080);
     setHProxyUser(host.sshConfig.proxy?.username ?? '');
     setHProxyPass('');
+    setHProxyCommand(host.sshConfig.proxyCommand ?? '');
     setHStartupSnippetId(host.sshConfig.startupSnippetId ?? '');
     setHChainId(host.sshConfig.hostChainId ?? '');
     setHTags(host.tags.join(', '));
@@ -436,6 +462,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
               username: hProxyUser.trim() || null,
             }
           : null,
+        proxyCommand: hProxyCommand.trim() || null,
       },
       password: hPassword ? hPassword : null,
       clearPassword: hClearPassword,
@@ -470,6 +497,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
     setGKeyId('');
     setGIdentityAgent('');
     setGKeepalive('');
+    setGProxyCommand('');
     setGCharset('');
     setGEnvVarsText('');
     setGApplyToMembers(false);
@@ -494,6 +522,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
     setGKeepalive(
       g.sshConfig.keepaliveIntervalSecs != null ? String(g.sshConfig.keepaliveIntervalSecs) : '',
     );
+    setGProxyCommand(g.sshConfig.proxyCommand ?? '');
     setGCharset(g.sshConfig.charset ?? '');
     setGEnvVarsText(formatEnvLines(g.sshConfig.envVariables));
     setGApplyToMembers(false);
@@ -570,6 +599,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
         sshKeyId: gKeyId || null,
         identityAgent: gIdentityAgent.trim() || null,
         keepaliveIntervalSecs: gKeepalive ? Number(gKeepalive) : null,
+        proxyCommand: gProxyCommand.trim() || null,
         charset: gCharset.trim() || null,
         envVariables: parseEnvLines(gEnvVarsText),
       },
@@ -915,11 +945,12 @@ export const HostsView: React.FC<HostsViewProps> = ({
       <div className="page-header">
         <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
           <h2>{t('hosts.title')}</h2>
-          <Segmented<'hosts' | 'containers' | 'serial'>
+          <Segmented<'hosts' | 'containers' | 'tailscale' | 'serial'>
             value={viewMode}
             options={[
               { value: 'hosts', label: t('runtime.hostsTab') },
               { value: 'containers', label: t('runtime.containers') },
+              { value: 'tailscale', label: t('runtime.tailscale') },
               { value: 'serial', label: t('runtime.serial') },
             ]}
             onChange={setViewMode}
@@ -968,7 +999,9 @@ export const HostsView: React.FC<HostsViewProps> = ({
               onClick={() =>
                 viewMode === 'containers'
                   ? void refreshContainers()
-                  : void refreshSerial(serialIncludeBt)
+                  : viewMode === 'tailscale'
+                    ? void refreshTailscale()
+                    : void refreshSerial(serialIncludeBt)
               }
             >
               <RefreshCw size={12} style={{ verticalAlign: -2, marginRight: 5 }} />
@@ -1048,6 +1081,155 @@ export const HostsView: React.FC<HostsViewProps> = ({
                     </div>
                   </div>
                 ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {viewMode === 'tailscale' && (
+        <div className="form-grid" style={{ flex: 1, minHeight: 0, overflowY: 'auto' }}>
+          <div
+            className="info-card"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              flexWrap: 'wrap',
+            }}
+          >
+            <div className="tag-filter-row">
+              <span className="mini-tag">
+                <span
+                  className={`status-dot ${tailscale?.tailscaleAvailable && tailscale.backendState === 'Running' ? 'status-running' : 'dot-stopped'}`}
+                  style={{ marginRight: 5 }}
+                />
+                Tailscale{' '}
+                {!tailscale?.tailscaleAvailable
+                  ? 'Not found'
+                  : (tailscale.backendState ?? 'Detected')}
+              </span>
+              {tailscale?.selfHost && <span className="mini-tag">Self: {tailscale.selfHost}</span>}
+              {tailscale?.magicDnsSuffix && (
+                <span className="mini-tag mono-xs">{tailscale.magicDnsSuffix}</span>
+              )}
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <input
+                className="filter-input"
+                style={{ maxWidth: 140, padding: '5px 8px' }}
+                placeholder="SSH user (opt)"
+                value={tailscaleUser}
+                onChange={(e) => setTailscaleUser(e.target.value)}
+              />
+              <input
+                className="filter-input"
+                style={{ maxWidth: 220, padding: '5px 10px' }}
+                placeholder="Filter Tailscale peers…"
+                value={tailscaleFilter}
+                onChange={(e) => setTailscaleFilter(e.target.value)}
+              />
+              <label className="checkbox-row" style={{ fontSize: 12 }}>
+                <input
+                  type="checkbox"
+                  checked={tailscaleOnlineOnly}
+                  onChange={(e) => setTailscaleOnlineOnly(e.target.checked)}
+                />
+                <span>Online only</span>
+              </label>
+            </div>
+          </div>
+
+          {tailscale?.warnings.map((w, i) => (
+            <div key={i} className="warn-box mono-xs">
+              {w}
+            </div>
+          ))}
+
+          {tailscaleBusy ? (
+            <div className="empty-state muted-text">Discovering Tailscale peers…</div>
+          ) : !tailscale || !tailscale.tailscaleAvailable ? (
+            <div className="empty-state muted-text">
+              Tailscale CLI not found. Install Tailscale (macOS app or Homebrew) and sign in to discover peers.
+            </div>
+          ) : tailscale.peers.length === 0 ? (
+            <div className="empty-state muted-text">No Tailscale peers discovered in current tailnet.</div>
+          ) : (
+            <div className="entity-grid">
+              {tailscale.peers
+                .filter((p) => {
+                  if (tailscaleOnlineOnly && !p.online) return false;
+                  const q = tailscaleFilter.trim().toLowerCase();
+                  if (!q) return true;
+                  return (
+                    p.hostName.toLowerCase().includes(q) ||
+                    p.dnsName.toLowerCase().includes(q) ||
+                    p.os.toLowerCase().includes(q) ||
+                    p.tailscaleIps.some((ip) => ip.toLowerCase().includes(q)) ||
+                    p.tags.some((tg) => tg.toLowerCase().includes(q))
+                  );
+                })
+                .map((peer) => {
+                  const ipv4 = peer.tailscaleIps.find((ip) => !ip.includes(':'));
+                  const targetAddr = ipv4 || peer.tailscaleIps[0] || peer.dnsName;
+                  const qcHost =
+                    targetAddr.includes(':') && !targetAddr.startsWith('[')
+                      ? `[${targetAddr}]`
+                      : targetAddr;
+                  const userPrefix = tailscaleUser.trim() ? `${tailscaleUser.trim()}@` : '';
+                  return (
+                    <div key={peer.id} className="entity-card">
+                      <div className="entity-card-main">
+                        <div className="entity-card-title">
+                          <span
+                            className={`status-dot ${peer.online ? 'status-running' : 'dot-stopped'}`}
+                          />
+                          <strong>{peer.hostName}</strong>
+                          <span className="mini-tag">{peer.os}</span>
+                          {peer.sshHostKeysPresent && (
+                            <span className="pill-badge">Tailscale SSH</span>
+                          )}
+                          {peer.exitNode && <span className="mini-tag">exit-node</span>}
+                          {peer.tags.map((tg) => (
+                            <span key={tg} className="mini-tag">
+                              #{tg}
+                            </span>
+                          ))}
+                        </div>
+                        <div className="mono-xs muted-text">
+                          {peer.tailscaleIps.join(', ')}
+                          {peer.dnsName ? ` · ${peer.dnsName}` : ''}
+                        </div>
+                      </div>
+                      <div className="entity-card-actions">
+                        <button
+                          type="button"
+                          className="btn-secondary btn-xs"
+                          onClick={() => {
+                            setViewMode('hosts');
+                            openNewHostModal({
+                              label: peer.hostName,
+                              address: targetAddr,
+                              port: 22,
+                              username: tailscaleUser.trim() || undefined,
+                            });
+                          }}
+                        >
+                          + Save
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-primary btn-xs"
+                          disabled={!targetAddr}
+                          onClick={() => onQuickConnect(`${userPrefix}${qcHost}`)}
+                        >
+                          <Terminal size={12} style={{ verticalAlign: -2, marginRight: 4 }} />
+                          SSH
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
             </div>
           )}
         </div>
@@ -1730,6 +1912,12 @@ export const HostsView: React.FC<HostsViewProps> = ({
                         </code>
                       </div>
                     )}
+                    {inspectorConfig.proxyCommand && (
+                      <div className="info-kv">
+                        <span className="muted-text">ProxyCommand</span>
+                        <code title={inspectorConfig.proxyCommand}>{inspectorConfig.proxyCommand}</code>
+                      </div>
+                    )}
                     {inspectorConfig.hostKeyAlias && (
                       <div className="info-kv">
                         <span className="muted-text">HostKey Alias</span>
@@ -2085,6 +2273,21 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   </div>
                 )}
 
+                <label className="form-row">
+                  <span>
+                    {t('hosts.proxyCommand')}
+                    {mergedPreview?.fieldSources.proxyCommand && (
+                      <em className="source-badge">{mergedPreview.fieldSources.proxyCommand}</em>
+                    )}
+                  </span>
+                  <input
+                    className="mono-xs"
+                    value={hProxyCommand}
+                    placeholder="e.g. cloudflared access ssh --hostname %h  /  nc %h %p"
+                    onChange={(e) => setHProxyCommand(e.target.value)}
+                  />
+                </label>
+
                 <div className="form-split-2">
                   <label className="form-row">
                     <span>{t('hosts.startupSnippet')}</span>
@@ -2157,6 +2360,16 @@ export const HostsView: React.FC<HostsViewProps> = ({
                     </datalist>
                   </label>
                 </div>
+
+                <label className="form-row">
+                  <span>{t('hosts.proxyCommand')}</span>
+                  <input
+                    className="mono-xs"
+                    value={gProxyCommand}
+                    placeholder="e.g. cloudflared access ssh --hostname %h  /  nc %h %p"
+                    onChange={(e) => setGProxyCommand(e.target.value)}
+                  />
+                </label>
 
                 <label className="form-row">
                   <span>{t('hosts.envVariables')}</span>
@@ -2473,6 +2686,16 @@ export const HostsView: React.FC<HostsViewProps> = ({
                     />
                   </label>
                 </div>
+
+                <label className="form-row">
+                  <span>{t('hosts.proxyCommand')}</span>
+                  <input
+                    className="mono-xs"
+                    value={gProxyCommand}
+                    placeholder="e.g. cloudflared access ssh --hostname %h  /  nc %h %p"
+                    onChange={(e) => setGProxyCommand(e.target.value)}
+                  />
+                </label>
 
                 <label className="form-row">
                   <span>{t('hosts.envVariables')}</span>
@@ -2812,6 +3035,11 @@ export const HostsView: React.FC<HostsViewProps> = ({
                           {h.proxyJump.length > 0 && (
                             <span className="tag-pill">
                               ProxyJump: {h.proxyJump.join(' → ')}
+                            </span>
+                          )}
+                          {h.proxyCommand && (
+                            <span className="tag-pill" title={h.proxyCommand}>
+                              ProxyCommand
                             </span>
                           )}
                           {h.forwards.length > 0 && (

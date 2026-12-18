@@ -1,0 +1,979 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+
+use crate::mcp::{BroadcastHostCommandResult, clean_run_command_output};
+use crate::session::{SessionInfo, SessionManager, SessionState};
+use crate::sftp::SftpManager;
+use crate::ssh::types::SshConnectRequest;
+use crate::store::{Store, new_uuid_v7, now_iso_utc};
+
+use super::{McpFocusSessionEvent, McpRuntime, McpSplitGroupOpenedEvent};
+
+impl McpRuntime {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn open_cluster_sessions_and_split(
+        &self,
+        targets: Vec<crate::store::entities::HostRecord>,
+        _gmap: &HashMap<String, (String, String)>,
+        group_arg: Option<&str>,
+        client_name: &str,
+        panes_per_tab: usize,
+        direction: &str,
+        reuse_existing: bool,
+        emit_split_tabs: bool,
+        only_emit_if_new: bool,
+        bring_to_front: bool,
+        enable_broadcast: bool,
+        wait_ready_secs: u64,
+    ) -> ClusterOpenOutcome {
+        let existing_sessions = self.sessions.list_sessions();
+        let mut opened: Vec<(crate::store::entities::HostRecord, SessionInfo, bool)> = Vec::new();
+        let mut failed_hosts: Vec<serde_json::Value> = Vec::new();
+
+        for target in targets {
+            if reuse_existing
+                && let Some(ex) = existing_sessions.iter().find(|s| {
+                    s.host_id.as_deref() == Some(target.id.as_str())
+                        && matches!(s.state, SessionState::Running)
+                })
+            {
+                opened.push((target, ex.clone(), true));
+                continue;
+            }
+            let req = SshConnectRequest {
+                host_id: Some(target.id.clone()),
+                enable_shell_integration: true,
+                cols: 100,
+                rows: 30,
+                ..Default::default()
+            };
+            match self.sessions.create_ssh_session(Arc::clone(&self.store), req) {
+                Ok(info) => opened.push((target, info, false)),
+                Err(e) => failed_hosts.push(serde_json::json!({
+                    "hostId": target.id,
+                    "hostLabel": target.label,
+                    "error": e.to_string(),
+                })),
+            }
+        }
+
+        let mut tabs_opened = 0usize;
+        let all_reused = !opened.is_empty() && opened.iter().all(|(_, _, r)| *r);
+        if emit_split_tabs && !opened.is_empty() && !(only_emit_if_new && all_reused) {
+            let chunk_size = panes_per_tab.clamp(1, 6);
+            let total = opened.len();
+            let base = group_arg
+                .map(str::to_string)
+                .unwrap_or_else(|| "Cluster".to_string());
+            let chunks: Vec<&[(crate::store::entities::HostRecord, SessionInfo, bool)]> =
+                opened.chunks(chunk_size).collect();
+            let num_chunks = chunks.len();
+            for (c_idx, chunk) in chunks.into_iter().enumerate() {
+                let start_num = c_idx * chunk_size + 1;
+                let end_num = (start_num + chunk.len() - 1).min(total);
+                let title = if num_chunks == 1 {
+                    format!("{base} ({total})")
+                } else {
+                    format!("{base} ({start_num}-{end_num})")
+                };
+                let session_infos: Vec<SessionInfo> =
+                    chunk.iter().map(|(_, info, _)| info.clone()).collect();
+                let _ = self.mcp_split_groups_tx.send(McpSplitGroupOpenedEvent {
+                    title,
+                    sessions: session_infos,
+                    direction: direction.to_string(),
+                    client_name: client_name.to_string(),
+                    bring_to_front: bring_to_front && c_idx == 0,
+                    group_path: group_arg.map(str::to_string),
+                    enable_broadcast,
+                    focus_tab: c_idx == 0,
+                });
+                tabs_opened += 1;
+            }
+        } else if bring_to_front && let Some((_, first_info, _)) = opened.first() {
+            let _ = self.mcp_focus_tx.send(McpFocusSessionEvent {
+                session_id: first_info.session_id.clone(),
+                bring_to_front: true,
+                client_name: client_name.to_string(),
+            });
+        }
+
+        // Concurrently wait up to wait_ready_secs for all newly created SSH sessions to settle
+        if wait_ready_secs > 0 && opened.iter().any(|(_, info, _)| info.state == SessionState::Starting) {
+            let deadline = Instant::now() + Duration::from_secs(wait_ready_secs);
+            while Instant::now() < deadline {
+                let mut all_settled = true;
+                for (_, info, _) in &mut opened {
+                    if let Ok(cur) = self.sessions.get_session(&info.session_id) {
+                        *info = cur;
+                    }
+                    if info.state == SessionState::Starting {
+                        all_settled = false;
+                    }
+                }
+                if all_settled {
+                    tokio::time::sleep(Duration::from_millis(220)).await;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+
+        ClusterOpenOutcome {
+            opened,
+            failed_hosts,
+            tabs_opened,
+        }
+    }
+
+}
+
+/// Compute `group_id -> (group_name, full_hierarchical_path)` (e.g. `"ts/es"`) with cycle protection.
+pub(super) fn build_group_path_map(
+    groups: &[crate::store::entities::GroupRecord],
+) -> HashMap<String, (String, String)> {
+    let by_id: HashMap<&str, &crate::store::entities::GroupRecord> =
+        groups.iter().map(|g| (g.id.as_str(), g)).collect();
+    let mut out = HashMap::with_capacity(groups.len());
+    for g in groups {
+        let mut parts = vec![g.label.clone()];
+        let mut cur = g.parent_group_id.as_deref();
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(g.id.as_str());
+        while let Some(pid) = cur {
+            if !seen.insert(pid) {
+                break;
+            }
+            if let Some(parent) = by_id.get(pid) {
+                parts.push(parent.label.clone());
+                cur = parent.parent_group_id.as_deref();
+            } else {
+                break;
+            }
+        }
+        parts.reverse();
+        out.insert(g.id.clone(), (g.label.clone(), parts.join("/")));
+    }
+    out
+}
+
+pub(super) fn host_matches_group(
+    h: &crate::store::entities::HostRecord,
+    group_filter: &str,
+    gmap: &HashMap<String, (String, String)>,
+) -> bool {
+    host_matches_group_opts(h, group_filter, gmap, true)
+}
+
+pub(super) fn host_matches_group_opts(
+    h: &crate::store::entities::HostRecord,
+    group_filter: &str,
+    gmap: &HashMap<String, (String, String)>,
+    include_subgroups: bool,
+) -> bool {
+    let gf = group_filter.trim().trim_matches('/');
+    if gf.is_empty() {
+        return true;
+    }
+    let Some(gid) = h.group_id.as_deref() else {
+        return false;
+    };
+    if gid == gf {
+        return true;
+    }
+    let Some((gname, gpath)) = gmap.get(gid) else {
+        return false;
+    };
+    let gf_low = gf.to_ascii_lowercase();
+    let gname_low = gname.to_ascii_lowercase();
+    let gpath_low = gpath.to_ascii_lowercase();
+    let direct_name_match = !gf_low.contains('/') && gname_low == gf_low;
+    direct_name_match
+        || gpath_low == gf_low
+        || (include_subgroups && gpath_low.starts_with(&format!("{gf_low}/")))
+}
+
+pub(super) fn dedup_non_empty_strings(val: Option<&serde_json::Value>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::<String>::new();
+    let mut out = Vec::new();
+    if let Some(arr) = val.and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                && seen.insert(s.to_string())
+            {
+                out.push(s.to_string());
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn select_cluster_hosts_from_args(
+    store: &Store,
+    args: &serde_json::Value,
+    default_max: u64,
+) -> Result<
+    (
+        Vec<crate::store::entities::HostRecord>,
+        usize,
+        HashMap<String, (String, String)>,
+        Option<String>,
+    ),
+    (&'static str, String),
+> {
+    let group_arg = args
+        .get("group")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let host_ids_arg: Vec<String> = dedup_non_empty_strings(args.get("hostIds"));
+    let include_subgroups = args
+        .get("includeSubgroups")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let query_low = args
+        .get("query")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let tag_low = args
+        .get("tag")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let exclude_low: std::collections::HashSet<String> = args
+        .get("excludeLabels")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.trim().to_ascii_lowercase()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let max_hosts = args
+        .get("maxHosts")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(default_max)
+        .clamp(1, 24) as usize;
+
+    if group_arg.is_none() && host_ids_arg.is_empty() {
+        return Err((
+            "INVALID_ARGUMENT",
+            "provide either 'group' or non-empty 'hostIds'".into(),
+        ));
+    }
+
+    let groups = store.list_groups().unwrap_or_default();
+    let gmap = build_group_path_map(&groups);
+    let all_hosts = store
+        .list_hosts()
+        .map_err(|e| ("STORAGE_ERROR", e.to_string()))?;
+
+    let mut targets: Vec<crate::store::entities::HostRecord> = if !host_ids_arg.is_empty() {
+        let mut picked = Vec::new();
+        for id in &host_ids_arg {
+            if let Some(h) = all_hosts.iter().find(|x| &x.id == id) {
+                picked.push(h.clone());
+            }
+        }
+        picked
+    } else {
+        let gf = group_arg.as_deref().unwrap_or("");
+        let mut matched: Vec<_> = all_hosts
+            .into_iter()
+            .filter(|h| host_matches_group_opts(h, gf, &gmap, include_subgroups))
+            .collect();
+        matched.sort_by(|a, b| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()));
+        matched
+    };
+
+    if let Some(ref q) = query_low {
+        targets.retain(|h| {
+            h.label.to_ascii_lowercase().contains(q)
+                || h.address.to_ascii_lowercase().contains(q)
+                || h.tags.iter().any(|t| t.to_ascii_lowercase().contains(q))
+        });
+    }
+    if let Some(ref tg) = tag_low {
+        targets.retain(|h| h.tags.iter().any(|t| t.to_ascii_lowercase() == *tg));
+    }
+    if !exclude_low.is_empty() {
+        targets.retain(|h| !exclude_low.contains(&h.label.to_ascii_lowercase()));
+    }
+
+    let total_matched = targets.len();
+    if total_matched == 0 {
+        return Err((
+            "NOT_FOUND",
+            "no saved hosts matched the requested cluster filter".into(),
+        ));
+    }
+    targets.truncate(max_hosts);
+    Ok((targets, total_matched, gmap, group_arg))
+}
+
+pub(super) struct ClusterOpenOutcome {
+    pub(super) opened: Vec<(crate::store::entities::HostRecord, SessionInfo, bool)>,
+    pub(super) failed_hosts: Vec<serde_json::Value>,
+    pub(super) tabs_opened: usize,
+}
+
+#[derive(Clone)]
+pub(super) struct PreparedHostPatch {
+    pub(super) sftp_id: String,
+    pub(super) created_new: bool,
+    pub(super) old_bytes: Vec<u8>,
+    pub(super) patched_str: String,
+    pub(super) replacements: usize,
+    pub(super) diff: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct HostPatchOutcome {
+    pub(super) host_id: String,
+    pub(super) host_label: String,
+    pub(super) sftp_id: String,
+    pub(super) ok: bool,
+    pub(super) status: String,
+    pub(super) replacements: usize,
+    pub(super) bytes_written: u64,
+    pub(super) backup_path: Option<String>,
+    pub(super) verify_exit_code: Option<i32>,
+    pub(super) verify_output: Option<String>,
+    pub(super) rolled_back: bool,
+    pub(super) error: Option<String>,
+}
+
+pub(super) async fn run_command_in_session_arc(
+    sessions: Arc<SessionManager>,
+    write_lock: Arc<tokio::sync::Mutex<()>>,
+    sid: String,
+    host_id: Option<String>,
+    host_label: String,
+    cmd_trim: String,
+    timeout_secs: u64,
+    max_bytes: usize,
+    strip_ansi: bool,
+) -> BroadcastHostCommandResult {
+    let started = Instant::now();
+    let _guard = write_lock.lock().await;
+
+    let mk_err = |msg: String| BroadcastHostCommandResult {
+        session_id: sid.clone(),
+        host_id: host_id.clone(),
+        host_label: host_label.clone(),
+        exit_code: None,
+        output: String::new(),
+        bytes: 0,
+        truncated: false,
+        timed_out: false,
+        duration_ms: started.elapsed().as_millis() as u64,
+        error: Some(msg),
+    };
+
+    let start_off = match sessions.session_output_offset(&sid) {
+        Ok(o) => o,
+        Err(_) => return mk_err("session closed".into()),
+    };
+    let cmd_exec = cmd_trim.trim_end_matches([';', '\r', '\n', ' ']);
+    if cmd_exec.is_empty() {
+        return mk_err("command cannot be empty".into());
+    }
+    let raw_id = new_uuid_v7().replace('-', "");
+    let marker_id = raw_id
+        .get(raw_id.len().saturating_sub(16)..)
+        .unwrap_or(&raw_id);
+    let start_marker = format!("__FS_{marker_id}__");
+    let end_marker = format!("__FE_{marker_id}__");
+    // Format sentinels with `%s` so the echoed command line NEVER matches literal
+    // runtime markers even under PTY right-margin wrapping or readline redraws;
+    // leading space also honors HISTCONTROL=ignorespace / HIST_IGNORE_SPACE.
+    let wrapped = format!(
+        " printf '\\n__FS_%s__\\n' '{marker_id}'; {cmd_exec}; printf '\\n__FE_%s__:%d\\n' '{marker_id}' $?\r"
+    );
+    if let Err(e) = sessions.send_input(&sid, wrapped.as_bytes().to_vec()) {
+        return mk_err(e.to_string());
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let mut offset = start_off;
+    let mut collected = Vec::<u8>::new();
+    let mut truncated = false;
+
+    while Instant::now() < deadline {
+        if let Ok(cur) = sessions.get_session(&sid)
+            && matches!(
+                cur.state,
+                SessionState::Closed | SessionState::Exited | SessionState::Failed
+            )
+        {
+            return mk_err("session ended while running command".into());
+        }
+        if let Ok((chunk, next_off, gap)) = sessions.read_output_since(&sid, offset) {
+            offset = next_off;
+            if gap {
+                truncated = true;
+            }
+            if !chunk.is_empty() {
+                collected.extend_from_slice(&chunk);
+                let text_now = String::from_utf8_lossy(&collected);
+                let needle = format!("\n{end_marker}:");
+                if let Some(pos) = text_now.rfind(&needle) {
+                    let after = &text_now[pos + needle.len()..];
+                    if let Some(nl) = after.find('\n') {
+                        let code_str = after[..nl].trim();
+                        if let Ok(parsed_code) = code_str.parse::<i32>() {
+                            let slice_end =
+                                if pos > 0 && text_now.as_bytes()[pos - 1] == b'\r' {
+                                    pos - 1
+                                } else {
+                                    pos
+                                };
+                            let mut final_out = clean_run_command_output(
+                                &text_now[..slice_end],
+                                Some(&start_marker),
+                                &end_marker,
+                                strip_ansi,
+                            );
+                            if final_out.len() > max_bytes {
+                                let mut cut = max_bytes;
+                                while cut > 0 && !final_out.is_char_boundary(cut) {
+                                    cut -= 1;
+                                }
+                                final_out.truncate(cut);
+                                truncated = true;
+                            }
+                            let bytes = final_out.len();
+                            return BroadcastHostCommandResult {
+                                session_id: sid,
+                                host_id,
+                                host_label,
+                                exit_code: Some(parsed_code),
+                                output: final_out,
+                                bytes,
+                                truncated,
+                                timed_out: false,
+                                duration_ms: started.elapsed().as_millis() as u64,
+                                error: None,
+                            };
+                        }
+                    }
+                }
+                if collected.len() > max_bytes.saturating_add(4096) {
+                    let keep = max_bytes.saturating_add(1024);
+                    let drop_n = collected.len().saturating_sub(keep);
+                    collected.drain(..drop_n);
+                    truncated = true;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    let raw_str = String::from_utf8_lossy(&collected);
+    let mut out_str =
+        clean_run_command_output(&raw_str, Some(&start_marker), &end_marker, strip_ansi);
+    if out_str.len() > max_bytes {
+        let mut cut = max_bytes;
+        while cut > 0 && !out_str.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out_str.truncate(cut);
+        truncated = true;
+    }
+    let bytes = out_str.len();
+    BroadcastHostCommandResult {
+        session_id: sid,
+        host_id,
+        host_label,
+        exit_code: None,
+        output: out_str,
+        bytes,
+        truncated,
+        timed_out: true,
+        duration_ms: started.elapsed().as_millis() as u64,
+        error: None,
+    }
+}
+
+pub(super) async fn open_or_reuse_host_sftp(
+    store: Arc<Store>,
+    sessions: Arc<SessionManager>,
+    sftp: Arc<SftpManager>,
+    host_id: &str,
+) -> Result<(String, bool), String> {
+    if let Some(existing) = sftp
+        .list_sessions()
+        .into_iter()
+        .find(|s| s.host_id.as_deref() == Some(host_id))
+    {
+        return Ok((existing.sftp_id, false));
+    }
+    let reuse_handle = sessions
+        .list_sessions()
+        .into_iter()
+        .find(|s| {
+            s.host_id.as_deref() == Some(host_id) && matches!(s.state, SessionState::Running)
+        })
+        .and_then(|s| sessions.get_ssh_handle(&s.session_id));
+    let prompt_req = sessions.make_prompt_requester(format!("mcp-sftp-{}", new_uuid_v7()));
+    let req = SshConnectRequest {
+        host_id: Some(host_id.to_string()),
+        ..Default::default()
+    };
+    sftp.open_sftp_session(store, req, reuse_handle, prompt_req)
+        .await
+        .map(|info| (info.sftp_id, true))
+        .map_err(|e| e.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn apply_and_verify_single_host_patch(
+    store: Arc<Store>,
+    sessions: Arc<SessionManager>,
+    sftp: Arc<SftpManager>,
+    data_dir: PathBuf,
+    write_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    host_id: String,
+    host_label: String,
+    remote_path: String,
+    prep: PreparedHostPatch,
+    do_backup: bool,
+    verify_cmd: Option<String>,
+    rollback_on_verify_fail: bool,
+    verify_timeout_secs: u64,
+) -> HostPatchOutcome {
+    let tmp_dir = data_dir
+        .join("tmp")
+        .join(format!("mcp-bpatch-{}", new_uuid_v7()));
+    if let Err(e) = std::fs::create_dir_all(&tmp_dir) {
+        return HostPatchOutcome {
+            host_id,
+            host_label,
+            sftp_id: prep.sftp_id,
+            ok: false,
+            status: "io_error".into(),
+            replacements: prep.replacements,
+            bytes_written: 0,
+            backup_path: None,
+            verify_exit_code: None,
+            verify_output: None,
+            rolled_back: false,
+            error: Some(e.to_string()),
+        };
+    }
+
+    let mut saved_backup_path: Option<String> = None;
+    if do_backup {
+        let bp = format!("{remote_path}.bak.{}", now_iso_utc());
+        let bak_tmp = tmp_dir.join("backup.tmp");
+        if let Err(e) = crate::bundle::write_atomic_0600(&bak_tmp, &prep.old_bytes) {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return HostPatchOutcome {
+                host_id,
+                host_label,
+                sftp_id: prep.sftp_id,
+                ok: false,
+                status: "backup_failed".into(),
+                replacements: prep.replacements,
+                bytes_written: 0,
+                backup_path: None,
+                verify_exit_code: None,
+                verify_output: None,
+                rolled_back: false,
+                error: Some(format!("failed to stage backup temp file: {e}")),
+            };
+        }
+        match sftp
+            .upload_file(&prep.sftp_id, &bak_tmp.display().to_string(), &bp)
+            .await
+        {
+            Ok(_) => saved_backup_path = Some(bp),
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return HostPatchOutcome {
+                    host_id,
+                    host_label,
+                    sftp_id: prep.sftp_id,
+                    ok: false,
+                    status: "backup_failed".into(),
+                    replacements: prep.replacements,
+                    bytes_written: 0,
+                    backup_path: None,
+                    verify_exit_code: None,
+                    verify_output: None,
+                    rolled_back: false,
+                    error: Some(format!("refused to patch without backup: {e}")),
+                };
+            }
+        }
+    }
+
+    let tmp_file = tmp_dir.join("patched.tmp");
+    let bytes_written = match crate::bundle::write_atomic_0600(&tmp_file, prep.patched_str.as_bytes())
+    {
+        Ok(_) => match sftp
+            .upload_file(&prep.sftp_id, &tmp_file.display().to_string(), &remote_path)
+            .await
+        {
+            Ok(prog) => prog.bytes_transferred,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return HostPatchOutcome {
+                    host_id,
+                    host_label,
+                    sftp_id: prep.sftp_id,
+                    ok: false,
+                    status: "upload_failed".into(),
+                    replacements: prep.replacements,
+                    bytes_written: 0,
+                    backup_path: saved_backup_path,
+                    verify_exit_code: None,
+                    verify_output: None,
+                    rolled_back: false,
+                    error: Some(e.to_string()),
+                };
+            }
+        },
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return HostPatchOutcome {
+                host_id,
+                host_label,
+                sftp_id: prep.sftp_id,
+                ok: false,
+                status: "io_error".into(),
+                replacements: prep.replacements,
+                bytes_written: 0,
+                backup_path: saved_backup_path,
+                verify_exit_code: None,
+                verify_output: None,
+                rolled_back: false,
+                error: Some(e.to_string()),
+            };
+        }
+    };
+
+    let mut verify_exit_code: Option<i32> = None;
+    let mut verify_output: Option<String> = None;
+    let mut verify_ok = true;
+    let mut verify_err: Option<String> = None;
+
+    if let Some(vcmd) = verify_cmd {
+        let mut temp_sid: Option<String> = None;
+        let active_sid = sessions
+            .list_sessions()
+            .into_iter()
+            .find(|s| {
+                s.host_id.as_deref() == Some(host_id.as_str())
+                    && matches!(s.state, SessionState::Running)
+            })
+            .map(|s| s.session_id);
+
+        let sid_to_use = if let Some(existing) = active_sid {
+            Ok(existing)
+        } else {
+            let req = SshConnectRequest {
+                host_id: Some(host_id.clone()),
+                enable_shell_integration: true,
+                cols: 100,
+                rows: 30,
+                ..Default::default()
+            };
+            match sessions.create_ssh_session(store, req) {
+                Ok(info) => {
+                    let sid = info.session_id.clone();
+                    temp_sid = Some(sid.clone());
+                    let deadline = Instant::now() + Duration::from_secs(15);
+                    let mut ready = false;
+                    while Instant::now() < deadline {
+                        if let Ok(cur) = sessions.get_session(&sid) {
+                            if cur.state == SessionState::Running {
+                                tokio::time::sleep(Duration::from_millis(220)).await;
+                                ready = true;
+                                break;
+                            }
+                            if matches!(
+                                cur.state,
+                                SessionState::Failed
+                                    | SessionState::Closed
+                                    | SessionState::Exited
+                            ) {
+                                break;
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    if ready {
+                        Ok(sid)
+                    } else {
+                        Err("temporary SSH verify session did not become ready".into())
+                    }
+                }
+                Err(e) => Err(format!("failed to open SSH session for verifyCommand: {e}")),
+            }
+        };
+
+        match sid_to_use {
+            Ok(sid) => {
+                let lock = {
+                    let mut map = write_locks.lock().unwrap();
+                    Arc::clone(
+                        map.entry(sid.clone())
+                            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+                    )
+                };
+                let vres = run_command_in_session_arc(
+                    Arc::clone(&sessions),
+                    lock,
+                    sid,
+                    Some(host_id.clone()),
+                    host_label.clone(),
+                    vcmd,
+                    verify_timeout_secs,
+                    16_384,
+                    true,
+                )
+                .await;
+                verify_exit_code = vres.exit_code;
+                verify_output = Some(vres.output);
+                verify_ok = vres.error.is_none() && !vres.timed_out && vres.exit_code == Some(0);
+                if !verify_ok {
+                    verify_err = vres.error.or_else(|| {
+                        if vres.timed_out {
+                            Some("verifyCommand timed out".into())
+                        } else {
+                            Some(format!(
+                                "verifyCommand exited with code {:?}",
+                                vres.exit_code
+                            ))
+                        }
+                    });
+                }
+            }
+            Err(msg) => {
+                verify_ok = false;
+                verify_err = Some(msg);
+            }
+        }
+
+        if let Some(tsid) = temp_sid {
+            let _ = sessions.close_session(&tsid);
+        }
+    }
+
+    let mut rolled_back = false;
+    let mut final_error = verify_err;
+    let status = if verify_ok {
+        "patched".to_string()
+    } else if rollback_on_verify_fail {
+        let rb_tmp = tmp_dir.join("rollback.tmp");
+        match crate::bundle::write_atomic_0600(&rb_tmp, &prep.old_bytes) {
+            Ok(_) => match sftp
+                .upload_file(&prep.sftp_id, &rb_tmp.display().to_string(), &remote_path)
+                .await
+            {
+                Ok(_) => {
+                    rolled_back = true;
+                    "rolled_back".to_string()
+                }
+                Err(e) => {
+                    final_error = Some(format!(
+                        "{}; rollback upload ALSO failed: {e}",
+                        final_error.unwrap_or_default()
+                    ));
+                    "verify_failed_rollback_error".to_string()
+                }
+            },
+            Err(e) => {
+                final_error = Some(format!(
+                    "{}; rollback temp file write failed: {e}",
+                    final_error.unwrap_or_default()
+                ));
+                "verify_failed_rollback_error".to_string()
+            }
+        }
+    } else {
+        "verify_failed".to_string()
+    };
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    HostPatchOutcome {
+        host_id,
+        host_label,
+        sftp_id: prep.sftp_id,
+        ok: verify_ok,
+        status,
+        replacements: prep.replacements,
+        bytes_written,
+        backup_path: saved_backup_path,
+        verify_exit_code,
+        verify_output,
+        rolled_back,
+        error: final_error,
+    }
+}
+
+pub(super) fn summarize_groups_for_mcp(
+    groups: &[crate::store::entities::GroupRecord],
+    hosts: &[crate::store::entities::HostRecord],
+) -> Vec<serde_json::Value> {
+    let gmap = build_group_path_map(groups);
+    let mut direct_counts: HashMap<&str, usize> = HashMap::new();
+    for h in hosts {
+        if let Some(gid) = h.group_id.as_deref() {
+            *direct_counts.entry(gid).or_insert(0) += 1;
+        }
+    }
+    let mut items: Vec<(String, serde_json::Value)> = groups
+        .iter()
+        .map(|g| {
+            let path = gmap
+                .get(&g.id)
+                .map(|(_, p)| p.clone())
+                .unwrap_or_else(|| g.label.clone());
+            let direct = direct_counts.get(g.id.as_str()).copied().unwrap_or(0);
+            let total = hosts
+                .iter()
+                .filter(|h| host_matches_group(h, &path, &gmap))
+                .count();
+            (
+                path.to_ascii_lowercase(),
+                serde_json::json!({
+                    "id": g.id,
+                    "name": g.label,
+                    "path": path,
+                    "parentId": g.parent_group_id,
+                    "directHostCount": direct,
+                    "totalHostCount": total,
+                }),
+            )
+        })
+        .collect();
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    items.into_iter().map(|(_, v)| v).collect()
+}
+
+pub(super) fn summarize_pf_rules_for_mcp(
+    rules: Vec<crate::store::entities::PortForwardRuleRecord>,
+    states: &[crate::pf::PortForwardState],
+) -> Vec<serde_json::Value> {
+    let st_map: HashMap<&str, &crate::pf::PortForwardState> =
+        states.iter().map(|s| (s.rule_id.as_str(), s)).collect();
+    rules
+        .into_iter()
+        .map(|r| {
+            let st = st_map.get(r.id.as_str());
+            serde_json::json!({
+                "id": r.id,
+                "hostId": r.host_id,
+                "ruleType": r.rule_type,
+                "bindAddress": r.bind_address,
+                "localPort": r.local_port,
+                "targetHost": r.target_host,
+                "targetPort": r.target_port,
+                "autoStart": r.auto_start,
+                "status": st.map(|s| serde_json::to_value(&s.status).unwrap_or_default()).unwrap_or_else(|| serde_json::json!("stopped")),
+                "activeConnections": st.map(|s| s.active_connections).unwrap_or(0),
+                "lastError": st.and_then(|s| s.error.clone()),
+            })
+        })
+        .collect()
+}
+
+pub(super) fn resolve_host_for_mcp(
+    store: &Store,
+    host_id: Option<&str>,
+    label: Option<&str>,
+    group: Option<&str>,
+    gmap: &HashMap<String, (String, String)>,
+) -> Result<crate::store::entities::HostRecord, (&'static str, String)> {
+    let hosts = store
+        .list_hosts()
+        .map_err(|e| ("STORAGE_ERROR", e.to_string()))?;
+    if let Some(id) = host_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return hosts
+            .into_iter()
+            .find(|h| h.id == id)
+            .ok_or(("NOT_FOUND", format!("saved host not found for hostId '{id}'")));
+    }
+    let Some(lbl) = label.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(("INVALID_ARGUMENT", "provide hostId or label".into()));
+    };
+    let group_trim = group.map(str::trim).filter(|s| !s.is_empty());
+    let matches: Vec<crate::store::entities::HostRecord> = hosts
+        .into_iter()
+        .filter(|h| {
+            h.label.eq_ignore_ascii_case(lbl)
+                && group_trim.is_none_or(|gf| host_matches_group(h, gf, gmap))
+        })
+        .collect();
+    match matches.len() {
+        0 => Err((
+            "NOT_FOUND",
+            match group_trim {
+                Some(g) => format!("saved host '{lbl}' not found in group '{g}'"),
+                None => format!("saved host '{lbl}' not found"),
+            },
+        )),
+        1 => Ok(matches.into_iter().next().unwrap()),
+        _ => {
+            let candidates: Vec<String> = matches
+                .iter()
+                .map(|h| {
+                    let gp = h
+                        .group_id
+                        .as_deref()
+                        .and_then(|gid| gmap.get(gid))
+                        .map(|(_, p)| p.as_str())
+                        .unwrap_or("ungrouped");
+                    format!("{gp}/{} (id={})", h.label, h.id)
+                })
+                .collect();
+            Err((
+                "AMBIGUOUS_HOST",
+                format!(
+                    "multiple hosts match label '{lbl}'; specify 'group' or 'hostId': {}",
+                    candidates.join(", ")
+                ),
+            ))
+        }
+    }
+}
+
+/// Strictly sanitized Host summary for MCP responses — NEVER exposes passwords, keys, or tokens!
+pub(super) fn sanitize_host_for_mcp(
+    h: crate::store::entities::HostRecord,
+    gmap: &HashMap<String, (String, String)>,
+) -> serde_json::Value {
+    let (group_name, group_path) = h
+        .group_id
+        .as_deref()
+        .and_then(|gid| gmap.get(gid))
+        .map(|(n, p)| (Some(n.clone()), Some(p.clone())))
+        .unwrap_or((None, None));
+    serde_json::json!({
+        "id": h.id,
+        "label": h.label,
+        "address": h.address,
+        "port": h.port,
+        "groupId": h.group_id,
+        "groupName": group_name,
+        "groupPath": group_path,
+        "osName": h.os_name,
+        "username": h.ssh_config.username,
+        "hasJumpChain": h.ssh_config.host_chain_id.is_some(),
+        "hasProxy": h.ssh_config.proxy.is_some(),
+        "tags": h.tags,
+        "lastUsedAt": h.last_used_at,
+    })
+}
+

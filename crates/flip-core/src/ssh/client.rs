@@ -20,7 +20,7 @@ use crate::ssh::known_hosts::{
     LayeredHostKeyDecision, default_system_known_hosts_path, persist_accepted_host_key,
     verify_host_key_layered,
 };
-use crate::ssh::proxy::connect_tcp_or_proxy;
+use crate::ssh::proxy::connect_transport;
 use crate::ssh::types::{
     AuthPromptKind, AuthPromptRequest, AuthPromptResponse, ConnectionLogEntry, ConnectionStage,
     KbdIntPromptItem, SshConnectRequest, parse_quick_connect, redact_sensitive,
@@ -52,6 +52,7 @@ pub struct ResolvedConnectTarget {
     pub strict_host_key_checking: bool,
     pub sync_system_known_hosts: bool,
     pub proxy: Option<ProxyConfig>,
+    pub proxy_command: Option<String>,
     pub proxy_password: Option<Zeroizing<String>>,
     pub keepalive_interval_secs: u32,
     pub keepalive_count_max: u32,
@@ -278,6 +279,18 @@ pub fn resolve_connect_target(
                 .unwrap_or(merged.strict_host_key_checking),
             sync_system_known_hosts: global.sync_system_known_hosts,
             proxy: req.proxy.clone().or(merged.proxy),
+            proxy_command: req
+                .proxy_command
+                .clone()
+                .or(merged.proxy_command)
+                .and_then(|s| {
+                    let t = s.trim();
+                    if t.is_empty() || t.eq_ignore_ascii_case("none") {
+                        None
+                    } else {
+                        Some(t.to_string())
+                    }
+                }),
             proxy_password,
             keepalive_interval_secs: req
                 .keepalive_interval_secs
@@ -343,6 +356,14 @@ pub fn resolve_connect_target(
             .unwrap_or(global.strict_host_key_checking),
         sync_system_known_hosts: global.sync_system_known_hosts,
         proxy: req.proxy.clone(),
+        proxy_command: req.proxy_command.clone().and_then(|s| {
+            let t = s.trim();
+            if t.is_empty() || t.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        }),
         proxy_password: req.proxy_password.as_ref().map(|p| Zeroizing::new(p.clone())),
         keepalive_interval_secs: req
             .keepalive_interval_secs
@@ -952,13 +973,33 @@ async fn open_single_hop_authenticated_handle(
         .filter(|u| !u.is_empty())
         .ok_or_else(|| FlipError::InvalidArgument("SSH username is required".into()))?;
 
-    // 1. TCP / Pre-tunnel Proxy (or jump-host local loopback tunnel if chained)
+    // 1. TCP / ProxyCommand / Pre-tunnel Proxy (or jump-host local loopback tunnel if chained)
     let (dial_host, dial_port) = target
         .dial_endpoint
         .clone()
         .unwrap_or_else(|| (target.address.clone(), target.port));
 
-    if target.proxy.is_some() {
+    // When connected via an active jump-host local tunnel (`dial_endpoint.is_some()`),
+    // dial that loopback tunnel directly instead of re-invoking target's ProxyCommand.
+    let active_proxy_command = if target.dial_endpoint.is_some() {
+        None
+    } else {
+        target.proxy_command.as_deref()
+    };
+
+    if let Some(pc) = active_proxy_command {
+        ctx.stage(ConnectionStage::ProxyTunnel);
+        ctx.log(
+            ConnectionStage::ProxyTunnel,
+            "info",
+            format!(
+                "Launching ProxyCommand for {}:{} ({})",
+                target.address,
+                target.port,
+                redact_sensitive(pc)
+            ),
+        );
+    } else if target.proxy.is_some() {
         ctx.stage(ConnectionStage::ProxyTunnel);
         let px = target.proxy.as_ref().unwrap();
         ctx.log(
@@ -983,9 +1024,11 @@ async fn open_single_hop_authenticated_handle(
     }
 
     let stream = tokio::select! {
-        res = connect_tcp_or_proxy(
+        res = connect_transport(
             &dial_host,
             dial_port,
+            Some(&username),
+            active_proxy_command,
             target.proxy.as_ref(),
             target.proxy_password.as_deref().map(|z| z.as_str()),
             Duration::from_secs(CONNECT_TIMEOUT_SECS),
@@ -994,6 +1037,7 @@ async fn open_single_hop_authenticated_handle(
             return Err(FlipError::Cancelled("connection cancelled during TCP connect".into()));
         }
     };
+    let proxy_stderr_tail = stream.stderr_tail_handle();
 
     // 2. SSH Handshake + Host Key Verify
     ctx.stage(ConnectionStage::Handshaking);
@@ -1040,9 +1084,20 @@ async fn open_single_hop_authenticated_handle(
             if let Some(hk_err) = host_key_error.lock().unwrap().take() {
                 return Err(hk_err);
             }
+            let pc_stderr = if let Some((ref tail, ref done)) = proxy_stderr_tail {
+                let _ = tokio::time::timeout(Duration::from_millis(80), done.notified()).await;
+                let s = tail.lock().unwrap().trim().to_string();
+                if s.is_empty() { None } else { Some(s) }
+            } else {
+                None
+            };
+            let detail = match pc_stderr {
+                Some(se) => format!("SSH handshake failed: {e} (ProxyCommand stderr: {se})"),
+                None => format!("SSH handshake failed: {e}"),
+            };
             return Err(FlipError::SshNetwork {
                 stage: "handshaking".into(),
-                message: format!("SSH handshake failed: {e}"),
+                message: detail,
             });
         }
     };

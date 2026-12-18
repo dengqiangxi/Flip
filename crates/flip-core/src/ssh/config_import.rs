@@ -35,6 +35,8 @@ pub struct ImportHostCandidate {
     pub strict_host_key_checking: Option<bool>,
     pub keepalive_interval_secs: Option<u32>,
     pub proxy_jump: Vec<String>,
+    #[serde(default)]
+    pub proxy_command: Option<String>,
     pub forwards: Vec<ImportForwardCandidate>,
     pub skipped_proxy_command: Option<String>,
 }
@@ -83,9 +85,9 @@ fn resolve_key_path(p: &Path, home_dir: &Path) -> String {
     }
 }
 
-/// Read-only `~/.ssh/config` preview powered by `ssh2-config 0.10` (§6.1 / E1.11).
+/// Read-only `~/.ssh/config` preview powered by `ssh2-config 0.10`.
 /// Covers `Include`, wildcards/first-match, `IdentityFile`, `IdentitiesOnly`, `ProxyJump`,
-/// `LocalForward`/`RemoteForward`, and explicitly warns & skips `Match` / `ProxyCommand`.
+/// `ProxyCommand`, `LocalForward`/`RemoteForward`, and warns & skips `Match`.
 pub fn preview_ssh_config(
     config_path: Option<&Path>,
     home_override: Option<&Path>,
@@ -162,14 +164,13 @@ pub fn preview_ssh_config(
             }
         }
 
-        let skipped_proxy_command = params.proxy_command.clone();
-        if let Some(ref pc) = skipped_proxy_command {
-            warnings.push(ImportWarning {
-                host: Some(alias.clone()),
-                directive: "ProxyCommand".into(),
-                message: format!("Unsupported `ProxyCommand` skipped: {pc}"),
-            });
-        }
+        let proxy_command = params
+            .proxy_command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+            .map(|s| s.to_string());
+        let skipped_proxy_command = None;
 
         let mut forwards = Vec::new();
         for lf in &params.local_forward {
@@ -243,6 +244,7 @@ pub fn preview_ssh_config(
             strict_host_key_checking,
             keepalive_interval_secs,
             proxy_jump: params.proxy_jump.clone().unwrap_or_default(),
+            proxy_command,
             forwards,
             skipped_proxy_command,
         });
@@ -351,6 +353,7 @@ pub fn apply_ssh_config_import(
                 agent_forwarding: Some(h.agent_forwarding),
                 strict_host_key_checking: h.strict_host_key_checking,
                 keepalive_interval_secs: h.keepalive_interval_secs,
+                proxy_command: h.proxy_command.clone(),
                 ..Default::default()
             },
             proxy_password: None,
@@ -511,7 +514,10 @@ mod tests {
 
         let preview = preview_ssh_config(Some(&main_cfg), Some(&home)).unwrap();
         assert!(preview.warnings.iter().any(|w| w.directive == "Match"));
-        assert!(preview.warnings.iter().any(|w| w.directive == "ProxyCommand"));
+        assert!(!preview.warnings.iter().any(|w| w.directive == "ProxyCommand"));
+
+        let legacy = preview.hosts.iter().find(|h| h.alias == "legacy").unwrap();
+        assert_eq!(legacy.proxy_command.as_deref(), Some("nc %h %p"));
 
         let prod = preview.hosts.iter().find(|h| h.alias == "prod-web").unwrap();
         assert_eq!(prod.address, "10.0.1.10");
@@ -533,6 +539,18 @@ mod tests {
         assert_eq!(res.keys_imported, 1);
         assert_eq!(res.chains_created, 1);
         assert_eq!(res.forwards_created, 1);
+
+        // Verify ProxyCommand was persisted onto the imported host
+        let saved_legacy = store
+            .list_hosts()
+            .unwrap()
+            .into_iter()
+            .find(|h| h.label == "legacy")
+            .unwrap();
+        assert_eq!(
+            saved_legacy.ssh_config.proxy_command.as_deref(),
+            Some("nc %h %p")
+        );
 
         // Verify file_ref mode did NOT embed private key bytes into SQLite
         let keys = store.list_ssh_keys().unwrap();

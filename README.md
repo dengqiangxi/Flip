@@ -41,7 +41,7 @@ Unlike headless `ssh-mcp` wrappers that run blind without credentials management
 ### 2. Rust Protocol Core & High-Throughput Terminal
 - **Modern SSH (`russh`)**: Password, public key (Ed25519 / ECDSA / RSA / legacy PKCS#1 / PKCS#8 / SEC1 / PuTTY PPK), keyboard-interactive (OTP/2FA), OpenSSH user certificates, `ssh-agent` (`IdentitiesOnly` + optional Agent Forwarding), 1Password & Secretive (Touch ID) agent auto-discovery, FIDO2 `sk-*` prompts, and **post-quantum key exchange (`mlkem768x25519-sha256`)** out of the box.
 - **Layered `known_hosts` verification**: Built on `ssh-key` with `@revoked` hard-deny, `@cert-authority`, hashed hostnames, and logical destination host verification across jump chains.
-- **Jump-Host Chains & Proxies**: Up to 8 hops with cycle detection, per-hop auth/attribution, cascading teardown, and SOCKS4 / SOCKS5 / HTTP CONNECT pre-tunnels.
+- **Jump-Host Chains, Proxies & `ProxyCommand`**: Up to 8 hops with cycle detection, per-hop auth/attribution, cascading teardown, SOCKS4 / SOCKS5 / HTTP CONNECT pre-tunnels, and OpenSSH `ProxyCommand` (`%h` / `%p` / `%r` expansion for AWS SSM, Cloudflare Access, Teleport, etc.).
 - **Lossless Backpressure**: Binary Tauri 2 `ipc::Channel` streaming with ack-driven flow control and WebGL-accelerated `xterm.js 6.0` (automatic DOM fallback); UI reloads re-attach to live core sessions without dropping SSH connections.
 - **Shell Integration & Command Blocks**: OSC 133 / 7 / 1337 (+ OSC 4545 compatibility) for local & remote bash/zsh/fish/sh/tcsh. Remote sessions probe via `exec` first and inject **0 bytes** on bastion menus or restricted hosts. Tracks exit code, duration, cwd, and secret-filtered SQLite FTS5 command history.
 
@@ -49,7 +49,7 @@ Unlike headless `ssh-mcp` wrappers that run blind without credentials management
 - **Broadcast Input & Batch Command Bar**: Multi-pane broadcast input and a docked batch command compose bar targeting the active split, all SSH sessions, all tabs, or custom selections—with automatic **PROD** environment detection and confirmation guards.
 - **SFTP (Dual-Pane + Inline Drawer)**: Concurrent transfers, recursive folder upload/download/delete with symlink-escape guards, built-in lightweight text editor with conflict detection, external-editor auto-sync watcher, Finder drag-and-drop, and `MaxSessions=1` independent-connection fallback.
 - **Port Forwarding**: Local, Remote, and built-in Dynamic SOCKS5 server (RFC 1928 CONNECT, loopback default, optional auth) with visual topology and auto-start on connect.
-- **Beyond SSH**: Local Docker & Kubernetes Pod discovery and one-click `exec`, Mosh UDP roaming sessions, POSIX Serial console, and opt-in zero-agent remote host telemetry (CPU / Load / Memory / Disk).
+- **Beyond SSH**: Local Docker & Kubernetes Pod discovery and one-click `exec`, **Tailscale peer auto-discovery** (`tailscale status --json`), **pure-Rust `trzsz` in-terminal file transfer** (upload/download/directories over SSH, jump chains, Docker, or tmux), Mosh UDP roaming sessions, POSIX Serial console, and opt-in zero-agent remote host telemetry (CPU / Load / Memory / Disk).
 - **Encrypted Split-Screen Recording & Offline Replay**: Default-OFF, encrypted `FLIPCAST1` recordings (XChaCha20-Poly1305 + HKDF-derived sidecar seek index), whole-tab split-screen synchronized recording & multi-pane playback theater, `asciicast v3` (`.cast`) export, and zero-dependency offline HTML export.
 - **Precision Appearance System**: 4 composable UI styles (`Obsidian`, `Quartz`, `Tactile Braun`, `Zen Void`) paired with built-in dark/light themes, custom JSON theme import/export, and bilingual UI (`zh-CN` / `en`).
 
@@ -192,13 +192,12 @@ All bindings are customizable with conflict detection in **Settings → Shortcut
 
 ## Roadmap
 
+- [x] **In-terminal file transfer (`trzsz`)**, **OpenSSH `ProxyCommand`**, **Tailscale peer discovery**, and **Vitest frontend test suite**
+- [ ] **Multi-window detach** (tear tabs/panes out into independent windows)
+- [ ] **Built-in BYO-Key AI assistant** leveraging flip's existing external MCP client registry
 - [ ] **Linux & Windows support** (Secret Service / Windows Credential Manager keychain backends, cross-platform file locks & serial ports, multi-OS release builds)
 - [ ] **Cross-platform E2EE sync backends** (Git private repo / WebDAV / S3-compatible storage alongside iCloud Drive)
-- [ ] **Multi-window detach** (tear tabs/panes out into independent windows)
-- [ ] **In-terminal file transfer** (`trzsz` / Zmodem) & OpenSSH `ProxyCommand` support
-- [ ] **Built-in BYO-Key AI assistant** leveraging flip's existing external MCP client registry
 - [ ] **Native FIDO2/SK direct hardware signing**, **GSSAPI/Kerberos**, and `tmux -CC` integration
-- [ ] **Frontend test suite** (Vitest + E2E) & modular refactoring of large UI/control files
 
 ---
 
