@@ -55,3 +55,8 @@ flip enforces the following security boundaries by default:
 ### 4. Encrypted Bundles & Signed Updates
 - `.flip` secret exports require passphrase encryption (Argon2id + HKDF-SHA256 domain separation for `secrets.enc` XChaCha20-Poly1305 and `manifest.json` HMAC-SHA256) and reject tampered or path-traversing archives atomically.
 - Update verification uses Ed25519 manifest signatures and SHA-256 artifact digests; automatic update checks are OFF by default.
+
+### 5. Built-in BYO-Key AI Assistant & External MCP Tool Bridge
+- **Strictly opt-in (OFF by default)**: Zero outbound AI traffic until explicitly enabled in **Settings → AI Assistant** and submitted by the user (`⌘I`). Terminal history is never uploaded automatically—only minimal session metadata or user-selected excerpts are sent.
+- **Credential & transport isolation**: Provider API keys are encrypted in the local Vault (`secrets` table) and never written to settings JSON or passed via CLI arguments. Remote endpoints must use `https://` (plaintext `http://` is restricted to strict loopback for local Ollama), and HTTP redirects are not followed to prevent credential leakage.
+- **No auto-execution & prompt-injection defense**: Generated commands are independently scanned for destructive patterns and inserted without trailing newlines (multi-line commands route through paste confirmation). External MCP tool calls are allowlisted against enabled servers, require explicit per-call user approval, cap responses at 128 KiB, and isolate outputs as untrusted data.

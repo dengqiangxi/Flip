@@ -98,7 +98,7 @@ The same single `flip` binary dispatches CLI subcommands (`doctor`, `config`, `m
 Prerequisites: **macOS 13+**, **Rust stable (edition 2024, `rustc 1.85+`)**, **Node.js 20+**, and Xcode Command Line Tools.
 
 ```bash
-git clone https://github.com/<your-org>/flip.git
+git clone https://github.com/dengqiangxi/flip.git
 cd flip
 npm install
 

@@ -3070,7 +3070,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <label>{t('app.updateEndpoint')}</label>
                     <input
                       value={upd.endpointUrl}
-                      placeholder="https://github.com/<owner>/flip/releases/latest/download/latest.json"
+                      placeholder="https://github.com/dengqiangxi/flip/releases/latest/download/latest.json"
                       onChange={(e) =>
                         setDraft({
                           ...draft,

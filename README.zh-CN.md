@@ -98,7 +98,7 @@ GUI 与 CLI 共用同一个 `flip` 二进制：入口在初始化 Tauri/AppKit �
 前置依赖：**macOS 13+**、**Rust stable（支持 edition 2024，`rustc 1.85+`）**、**Node.js 20+** 与 Xcode Command Line Tools。
 
 ```bash
-git clone https://github.com/<your-org>/flip.git
+git clone https://github.com/dengqiangxi/flip.git
 cd flip
 npm install
 
