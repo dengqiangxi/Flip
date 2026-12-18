@@ -4,9 +4,6 @@ members = [
     "crates/flip-core",
     "src-tauri",
 ]
-exclude = [
-    "probes",
-]
 
 [profile.release]
 # Preserve default `panic = "unwind"` for per-session Tokio JoinHandle panic isolation.

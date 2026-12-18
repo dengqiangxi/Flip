@@ -12,7 +12,7 @@ dist/
 dist-release/
 *.log
 
-# Local env / secrets / temp probe data
+# Local env / secrets
 .env
 .env.*
 *.flip
@@ -22,4 +22,3 @@ dist-release/
 *.db
 *.db-wal
 *.db-shm
-probes/**/tmp/
