@@ -54,6 +54,7 @@ import type {
   PortForwardState,
   PuttyImportPreview,
   PuttyImportResult,
+  RecordingGroupRecord,
   RecordingIndexResult,
   RecordingPlaybackSlice,
   RemoteEditHandle,
@@ -635,6 +636,39 @@ export function renameSessionLog(logId: string, hostLabel: string): Promise<Sess
 
 export function deleteEmptySessionLogs(): Promise<number> {
   return invoke<number>('delete_empty_session_logs_cmd');
+}
+
+export function upsertRecordingGroup(opts: {
+  groupId?: string | null;
+  title: string;
+  layoutJson: string;
+  logIds: string[];
+}): Promise<RecordingGroupRecord> {
+  return invoke<RecordingGroupRecord>('upsert_recording_group_cmd', {
+    groupId: opts.groupId ?? null,
+    title: opts.title,
+    layoutJson: opts.layoutJson,
+    logIds: opts.logIds,
+  });
+}
+
+export function listRecordingGroups(): Promise<RecordingGroupRecord[]> {
+  return invoke<RecordingGroupRecord[]>('list_recording_groups_cmd');
+}
+
+export function renameRecordingGroup(
+  groupId: string,
+  title: string,
+): Promise<RecordingGroupRecord> {
+  return invoke<RecordingGroupRecord>('rename_recording_group_cmd', { groupId, title });
+}
+
+export function deleteRecordingGroup(groupId: string): Promise<number> {
+  return invoke<number>('delete_recording_group_cmd', { groupId });
+}
+
+export function exportRecordingGroupHtml(groupId: string, destPath: string): Promise<number> {
+  return invoke<number>('export_recording_group_html_cmd', { groupId, destPath });
 }
 
 // ---- M5 Encrypted Config Bundle (.flip), PuTTY/KnownHosts Import, Themes, Certs, Snippets ----

@@ -1926,6 +1926,129 @@ button:disabled {
   border-color: var(--ui-accent);
 }
 
+.logs-kind-tag.is-split {
+  background: color-mix(in srgb, var(--ui-accent) 16%, transparent);
+  color: var(--ui-accent);
+  border: 1px solid color-mix(in srgb, var(--ui-accent) 32%, transparent);
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.logs-group-members {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 2px;
+}
+
+.logs-member-chip {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--ui-surface-alt);
+  border: 1px solid var(--ui-border);
+  color: var(--ui-text-muted);
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.logs-group-sublist {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--ui-border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.logs-group-subitem {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 5px;
+  background: var(--ui-surface-alt);
+  border: 1px solid transparent;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.logs-group-subitem:hover,
+.logs-group-subitem.active {
+  border-color: var(--ui-accent);
+}
+
+.logs-split-stage {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.logs-split-branch {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  gap: 6px;
+}
+
+.logs-split-branch.is-horizontal {
+  flex-direction: row;
+}
+
+.logs-split-branch.is-vertical {
+  flex-direction: column;
+}
+
+.logs-split-cell {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border: 1px solid var(--ui-border);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--term-bg, #0d1017);
+}
+
+.logs-split-cell-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 8px;
+  background: var(--ui-surface);
+  border-bottom: 1px solid var(--ui-border);
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+.logs-split-cell-term {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  padding: 4px 6px;
+  overflow: hidden;
+}
+
+.logs-marker-host {
+  font-size: 10px;
+  color: var(--ui-accent);
+  font-weight: 600;
+  max-width: 72px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 /* =========================================================================
    M5 Shortcuts, Bundle Import Diffs & Snippet Preview
    ========================================================================= */

@@ -497,6 +497,63 @@ impl Store {
             .map_err(|e| FlipError::Storage(e.to_string()))?;
         }
 
+        // Schema v5: split-screen recording groups & millisecond start timestamps
+        let applied_v5: Option<i64> = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE version = 5",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+
+        if applied_v5.is_none() {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(session_logs)")
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| FlipError::Storage(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            drop(stmt);
+            if !cols.iter().any(|c| c == "recording_group_id") {
+                conn.execute(
+                    "ALTER TABLE session_logs ADD COLUMN recording_group_id TEXT",
+                    [],
+                )
+                .map_err(|e| {
+                    FlipError::Storage(format!("schema v5 recording_group_id failed: {e}"))
+                })?;
+            }
+            if !cols.iter().any(|c| c == "started_at_ms") {
+                conn.execute(
+                    "ALTER TABLE session_logs ADD COLUMN started_at_ms INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .map_err(|e| FlipError::Storage(format!("schema v5 started_at_ms failed: {e}")))?;
+            }
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS recording_groups (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    layout_json TEXT NOT NULL,
+                    started_at TEXT NOT NULL,
+                    started_at_ms INTEGER NOT NULL DEFAULT 0,
+                    ended_at TEXT,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_session_logs_group ON session_logs(recording_group_id);",
+            )
+            .map_err(|e| FlipError::Storage(format!("schema v5 recording_groups failed: {e}")))?;
+
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (5, ?1)",
+                params![now_iso_utc()],
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        }
+
         Ok(fresh_install)
     }
 

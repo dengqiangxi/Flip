@@ -46,6 +46,27 @@ pub struct SessionLogRecord {
     pub last_cwd: Option<String>,
     #[serde(default)]
     pub command_preview: Option<String>,
+    #[serde(default)]
+    pub recording_group_id: Option<String>,
+    #[serde(default)]
+    pub started_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingGroupRecord {
+    pub id: String,
+    pub title: String,
+    pub layout_json: String,
+    pub started_at: String,
+    pub started_at_ms: i64,
+    pub ended_at: Option<String>,
+    pub pane_count: usize,
+    pub total_size: u64,
+    pub total_command_count: u64,
+    pub status: String,
+    pub encrypted: bool,
+    pub panes: Vec<SessionLogRecord>,
 }
 
 fn default_session_kind() -> String {
@@ -314,6 +335,10 @@ impl SessionRecorder {
 
         // Insert SQLite session_logs row (never storing nonce_prefix in SQLite per §6.10!)
         let started_at = now_iso_utc();
+        let started_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
         let norm_cwd = initial_cwd
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -322,8 +347,8 @@ impl SessionRecorder {
             let conn = store.conn_lock();
             conn.execute(
                 "INSERT INTO session_logs
-                    (id, connection_id, host_label, file_name, size, encrypted, key_enc, checksum, command_count, status, started_at, ended_at, session_kind, last_cwd, command_preview)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, 0, 'recording', ?8, NULL, ?9, ?10, NULL)",
+                    (id, connection_id, host_label, file_name, size, encrypted, key_enc, checksum, command_count, status, started_at, ended_at, session_kind, last_cwd, command_preview, recording_group_id, started_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, 0, 'recording', ?8, NULL, ?9, ?10, NULL, NULL, ?11)",
                 params![
                     log_id,
                     connection_id,
@@ -335,6 +360,7 @@ impl SessionRecorder {
                     started_at,
                     session_kind,
                     norm_cwd,
+                    started_at_ms,
                 ],
             )
             .map_err(|e| FlipError::Storage(e.to_string()))?;
@@ -769,12 +795,19 @@ pub fn list_session_logs(store: &Store) -> FlipResult<Vec<SessionLogRecord>> {
     let conn = store.conn_lock();
     let mut stmt = conn
         .prepare(
-            "SELECT id, connection_id, host_label, file_name, size, encrypted, checksum, command_count, status, started_at, ended_at, session_kind, last_cwd, command_preview
-             FROM session_logs ORDER BY started_at DESC, id DESC",
+            "SELECT id, connection_id, host_label, file_name, size, encrypted, checksum, command_count, status, started_at, ended_at, session_kind, last_cwd, command_preview, recording_group_id, started_at_ms
+             FROM session_logs ORDER BY started_at_ms DESC, started_at DESC, id DESC",
         )
         .map_err(|e| FlipError::Storage(e.to_string()))?;
     let rows = stmt
         .query_map([], |r| {
+            let started_at: String = r.get(9)?;
+            let raw_ms: i64 = r.get::<_, Option<i64>>(15)?.unwrap_or(0);
+            let started_at_ms = if raw_ms > 0 {
+                raw_ms
+            } else {
+                started_at.parse::<i64>().unwrap_or(0).saturating_mul(1000)
+            };
             Ok(SessionLogRecord {
                 id: r.get(0)?,
                 connection_id: r.get(1)?,
@@ -785,13 +818,15 @@ pub fn list_session_logs(store: &Store) -> FlipResult<Vec<SessionLogRecord>> {
                 checksum: r.get(6)?,
                 command_count: r.get::<_, i64>(7)?.max(0) as u64,
                 status: r.get(8)?,
-                started_at: r.get(9)?,
+                started_at,
                 ended_at: r.get(10)?,
                 session_kind: r
                     .get::<_, Option<String>>(11)?
                     .unwrap_or_else(|| "local".into()),
                 last_cwd: r.get(12)?,
                 command_preview: r.get(13)?,
+                recording_group_id: r.get(14)?,
+                started_at_ms,
             })
         })
         .map_err(|e| FlipError::Storage(e.to_string()))?;
@@ -826,10 +861,24 @@ pub fn rename_session_log(store: &Store, log_id: &str, host_label: &str) -> Flip
 }
 
 /// Remove completed/incomplete recordings that executed 0 commands (e.g. empty auto-recorded tabs).
+/// For split recording groups, only clean up a group when ALL panes in the group have 0 commands
+/// and none are actively recording, so idle helper panes are never ripped out of an active split cast.
 pub fn delete_empty_session_logs(store: &Store, data_dir: &Path) -> FlipResult<usize> {
     let logs = list_session_logs(store)?;
+    let groups = list_recording_groups(store)?;
+    let mut non_empty_group_ids = std::collections::HashSet::<String>::new();
+    for g in &groups {
+        if g.status == "recording" || g.total_command_count > 0 {
+            non_empty_group_ids.insert(g.id.clone());
+        }
+    }
     let mut removed = 0usize;
     for log in logs {
+        if let Some(ref gid) = log.recording_group_id
+            && non_empty_group_ids.contains(gid)
+        {
+            continue;
+        }
         if log.status != "recording" && log.command_count == 0 {
             delete_session_log(store, data_dir, &log.id)?;
             removed += 1;
@@ -1247,7 +1296,747 @@ pub fn delete_session_log(store: &Store, data_dir: &Path, log_id: &str) -> FlipR
     let conn = store.conn_lock();
     conn.execute("DELETE FROM session_logs WHERE id = ?1", params![log_id])
         .map_err(|e| FlipError::Storage(e.to_string()))?;
+    // If deleting a member drops a split recording group below 2 panes, unwrap any lone survivor
+    // back into a standalone log and delete the now-obsolete group row.
+    if let Some(ref gid) = meta.recording_group_id {
+        let remaining: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM session_logs WHERE recording_group_id = ?1",
+                params![gid],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if remaining < 2 {
+            let _ = conn.execute(
+                "UPDATE session_logs SET recording_group_id = NULL WHERE recording_group_id = ?1",
+                params![gid],
+            );
+            let _ = conn.execute("DELETE FROM recording_groups WHERE id = ?1", params![gid]);
+        }
+    }
     Ok(())
+}
+
+// =========================================================================
+// Split-Screen Whole-Tab Recording Groups & Self-Contained HTML Export
+// =========================================================================
+
+fn assemble_recording_group(
+    id: String,
+    title: String,
+    layout_json: String,
+    stored_started_at: String,
+    stored_started_at_ms: i64,
+    stored_ended_at: Option<String>,
+    mut panes: Vec<SessionLogRecord>,
+) -> RecordingGroupRecord {
+    panes.sort_by(|a, b| {
+        a.started_at_ms
+            .cmp(&b.started_at_ms)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let pane_count = panes.len();
+    let total_size: u64 = panes.iter().map(|p| p.size).sum();
+    let total_command_count: u64 = panes.iter().map(|p| p.command_count).sum();
+    let encrypted = panes.iter().any(|p| p.encrypted);
+
+    let (started_at, started_at_ms) = panes
+        .iter()
+        .min_by_key(|p| p.started_at_ms)
+        .map(|p| (p.started_at.clone(), p.started_at_ms))
+        .unwrap_or((stored_started_at, stored_started_at_ms));
+
+    let status = if panes.iter().any(|p| p.status == "recording") {
+        "recording".to_string()
+    } else if panes.iter().any(|p| p.status == "incomplete") {
+        "incomplete".to_string()
+    } else {
+        "completed".to_string()
+    };
+
+    let ended_at = if status == "recording" {
+        None
+    } else {
+        panes
+            .iter()
+            .filter_map(|p| p.ended_at.clone())
+            .max()
+            .or(stored_ended_at)
+    };
+
+    RecordingGroupRecord {
+        id,
+        title,
+        layout_json,
+        started_at,
+        started_at_ms,
+        ended_at,
+        pane_count,
+        total_size,
+        total_command_count,
+        status,
+        encrypted,
+        panes,
+    }
+}
+
+pub fn upsert_recording_group(
+    store: &Store,
+    group_id: Option<&str>,
+    title: &str,
+    layout_json: &str,
+    log_ids: &[String],
+) -> FlipResult<RecordingGroupRecord> {
+    let clean_title = title.trim();
+    if clean_title.is_empty() {
+        return Err(FlipError::InvalidArgument(
+            "recording group title cannot be empty".into(),
+        ));
+    }
+    let clean_title: String = clean_title.chars().take(120).collect();
+
+    // Validate layout_json is valid JSON
+    serde_json::from_str::<serde_json::Value>(layout_json)
+        .map_err(|e| FlipError::InvalidArgument(format!("invalid layoutJson: {e}")))?;
+
+    // Deduplicate log_ids preserving order
+    let mut seen = std::collections::HashSet::<String>::new();
+    let unique_ids: Vec<String> = log_ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && seen.insert(s.clone()))
+        .collect();
+    if unique_ids.len() < 2 {
+        return Err(FlipError::InvalidArgument(
+            "recording group requires at least 2 distinct session logs".into(),
+        ));
+    }
+
+    let all_logs = list_session_logs(store)?;
+    let members: Vec<SessionLogRecord> = unique_ids
+        .iter()
+        .filter_map(|id| all_logs.iter().find(|l| &l.id == id).cloned())
+        .collect();
+    if members.len() < 2 {
+        return Err(FlipError::NotFound(
+            "fewer than 2 valid session logs found for recording group".into(),
+        ));
+    }
+
+    let gid = group_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(new_uuid_v7);
+
+    let (started_at, started_at_ms) = members
+        .iter()
+        .min_by_key(|p| p.started_at_ms)
+        .map(|p| (p.started_at.clone(), p.started_at_ms))
+        .unwrap_or_else(|| {
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as i64;
+            (now_iso_utc(), now_ms)
+        });
+    let ended_at = if members.iter().any(|p| p.status == "recording") {
+        None
+    } else {
+        members.iter().filter_map(|p| p.ended_at.clone()).max()
+    };
+    let updated_at = now_iso_utc();
+
+    {
+        let conn = store.conn_lock();
+        conn.execute(
+            "INSERT INTO recording_groups (id, title, layout_json, started_at, started_at_ms, ended_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+               title = excluded.title,
+               layout_json = excluded.layout_json,
+               started_at = excluded.started_at,
+               started_at_ms = excluded.started_at_ms,
+               ended_at = excluded.ended_at,
+               updated_at = excluded.updated_at",
+            params![
+                gid,
+                clean_title,
+                layout_json,
+                started_at,
+                started_at_ms,
+                ended_at,
+                updated_at
+            ],
+        )
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+
+        // Track any previous group IDs whose logs are moving into `gid` so stale 1-pane groups are pruned
+        let mut touched_old_groups = std::collections::HashSet::<String>::new();
+        for m in &members {
+            if let Some(ref prev_gid) = m.recording_group_id
+                && prev_gid != &gid
+            {
+                touched_old_groups.insert(prev_gid.clone());
+            }
+            conn.execute(
+                "UPDATE session_logs SET recording_group_id = ?1 WHERE id = ?2",
+                params![gid, m.id],
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        }
+        for old_gid in touched_old_groups {
+            let rem: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM session_logs WHERE recording_group_id = ?1",
+                    params![old_gid],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if rem < 2 {
+                let _ = conn.execute(
+                    "UPDATE session_logs SET recording_group_id = NULL WHERE recording_group_id = ?1",
+                    params![old_gid],
+                );
+                let _ = conn.execute("DELETE FROM recording_groups WHERE id = ?1", params![old_gid]);
+            }
+        }
+    }
+
+    get_recording_group(store, &gid)
+}
+
+pub fn list_recording_groups(store: &Store) -> FlipResult<Vec<RecordingGroupRecord>> {
+    let all_logs = list_session_logs(store)?;
+    let mut by_group: std::collections::HashMap<String, Vec<SessionLogRecord>> =
+        std::collections::HashMap::new();
+    for log in all_logs {
+        if let Some(ref gid) = log.recording_group_id {
+            by_group.entry(gid.clone()).or_default().push(log);
+        }
+    }
+
+    let raw_rows: Vec<(String, String, String, String, i64, Option<String>)> = {
+        let conn = store.conn_lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, title, layout_json, started_at, started_at_ms, ended_at
+                 FROM recording_groups
+                 ORDER BY started_at_ms DESC, started_at DESC, id DESC",
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let mapped = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                    r.get::<_, Option<String>>(5)?,
+                ))
+            })
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let mut list = Vec::new();
+        for item in mapped {
+            list.push(item.map_err(|e| FlipError::Storage(e.to_string()))?);
+        }
+        list
+    };
+
+    let mut groups = Vec::new();
+    let mut orphan_ids = Vec::new();
+    for (id, title, layout_json, started_at, started_at_ms, ended_at) in raw_rows {
+        let panes = by_group.remove(&id).unwrap_or_default();
+        if panes.len() < 2 {
+            orphan_ids.push(id);
+            continue;
+        }
+        groups.push(assemble_recording_group(
+            id,
+            title,
+            layout_json,
+            started_at,
+            started_at_ms,
+            ended_at,
+            panes,
+        ));
+    }
+
+    if !orphan_ids.is_empty() {
+        let conn = store.conn_lock();
+        for oid in orphan_ids {
+            let _ = conn.execute(
+                "UPDATE session_logs SET recording_group_id = NULL WHERE recording_group_id = ?1",
+                params![oid],
+            );
+            let _ = conn.execute("DELETE FROM recording_groups WHERE id = ?1", params![oid]);
+        }
+    }
+
+    groups.sort_by(|a, b| {
+        b.started_at_ms
+            .cmp(&a.started_at_ms)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    Ok(groups)
+}
+
+pub fn get_recording_group(store: &Store, group_id: &str) -> FlipResult<RecordingGroupRecord> {
+    list_recording_groups(store)?
+        .into_iter()
+        .find(|g| g.id == group_id)
+        .ok_or_else(|| FlipError::NotFound(format!("recording group not found: {group_id}")))
+}
+
+pub fn rename_recording_group(
+    store: &Store,
+    group_id: &str,
+    title: &str,
+) -> FlipResult<RecordingGroupRecord> {
+    let clean = title.trim();
+    if clean.is_empty() {
+        return Err(FlipError::InvalidArgument(
+            "recording group title cannot be empty".into(),
+        ));
+    }
+    if clean.chars().count() > 120 {
+        return Err(FlipError::InvalidArgument(
+            "recording group title must be <= 120 characters".into(),
+        ));
+    }
+    {
+        let conn = store.conn_lock();
+        let affected = conn
+            .execute(
+                "UPDATE recording_groups SET title = ?1, updated_at = ?2 WHERE id = ?3",
+                params![clean, now_iso_utc(), group_id],
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        if affected == 0 {
+            return Err(FlipError::NotFound(format!(
+                "recording group not found: {group_id}"
+            )));
+        }
+    }
+    get_recording_group(store, group_id)
+}
+
+pub fn delete_recording_group(store: &Store, data_dir: &Path, group_id: &str) -> FlipResult<usize> {
+    let group = get_recording_group(store, group_id)?;
+    let mut removed = 0usize;
+    for pane in &group.panes {
+        if delete_session_log(store, data_dir, &pane.id).is_ok() {
+            removed += 1;
+        }
+    }
+    let conn = store.conn_lock();
+    let _ = conn.execute(
+        "DELETE FROM recording_groups WHERE id = ?1",
+        params![group_id],
+    );
+    Ok(removed)
+}
+
+fn read_all_events_for_export(
+    store: &Store,
+    data_dir: &Path,
+    log_id: &str,
+) -> FlipResult<(AsciicastHeader, Vec<RecordingEvent>, Vec<RecordingIndexEntry>)> {
+    let idx = read_session_log_index(store, data_dir, log_id)?;
+    let mut all_events = Vec::new();
+    let mut next_seq: Option<u64> = Some(0);
+    let mut guard = 0usize;
+    while let Some(seq) = next_seq {
+        guard += 1;
+        if guard > 10_000 {
+            break;
+        }
+        let slice = read_session_log_events(store, data_dir, log_id, Some(seq), None, Some(256))?;
+        all_events.extend(slice.events);
+        next_seq = slice.next_frame_seq;
+    }
+    Ok((idx.header, all_events, idx.entries))
+}
+
+fn html_escape_text(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Export an entire split-screen recording group as a single self-contained offline HTML replay file.
+/// Zero external CDN dependencies; safely escapes embedded JSON and renders terminal streams via DOM text nodes.
+pub fn export_recording_group_html(
+    store: &Store,
+    data_dir: &Path,
+    group_id: &str,
+    dest_path: &Path,
+) -> FlipResult<u64> {
+    let group = get_recording_group(store, group_id)?;
+    let layout_val: serde_json::Value = serde_json::from_str(&group.layout_json)
+        .map_err(|e| FlipError::Storage(format!("corrupt recording group layout: {e}")))?;
+
+    let min_start = group.started_at_ms;
+    let mut tracks = Vec::new();
+    let mut total_duration_ms: u64 = 0;
+
+    for pane in &group.panes {
+        let (header, events, entries) = read_all_events_for_export(store, data_dir, &pane.id)?;
+        let offset_ms = pane.started_at_ms.saturating_sub(min_start).max(0) as u64;
+        let last_ev_ms = events.last().map(|e| e.elapsed_ms).unwrap_or(0);
+        total_duration_ms = total_duration_ms.max(offset_ms.saturating_add(last_ev_ms));
+
+        let compact_events: Vec<serde_json::Value> = events
+            .into_iter()
+            .filter(|e| e.kind == "o" || e.kind == "r")
+            .map(|e| serde_json::json!([e.elapsed_ms, e.kind, e.data]))
+            .collect();
+        let markers: Vec<serde_json::Value> = entries
+            .into_iter()
+            .filter(|e| e.kind == "marker")
+            .map(|e| {
+                serde_json::json!({
+                    "elapsedMs": offset_ms.saturating_add(e.elapsed_ms),
+                    "command": e.command.unwrap_or_default(),
+                    "exitCode": e.exit_code,
+                    "hostLabel": pane.host_label,
+                })
+            })
+            .collect();
+
+        tracks.push(serde_json::json!({
+            "logId": pane.id,
+            "hostLabel": pane.host_label,
+            "sessionKind": pane.session_kind,
+            "offsetMs": offset_ms,
+            "cols": header.term.cols,
+            "rows": header.term.rows,
+            "events": compact_events,
+            "markers": markers,
+        }));
+    }
+
+    let payload = serde_json::json!({
+        "title": group.title,
+        "startedAt": group.started_at,
+        "totalDurationMs": total_duration_ms,
+        "layout": layout_val,
+        "tracks": tracks,
+    });
+    let safe_json = serde_json::to_string(&payload)
+        .map_err(|e| FlipError::Storage(e.to_string()))?
+        .replace("</", "<\\/")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
+    let safe_title = html_escape_text(&group.title);
+
+    let html = format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>flip Split Cast — {safe_title}</title>
+<style>
+  :root {{ color-scheme: dark; --bg: #0b0d12; --surface: #131720; --border: #232a36; --text: #e6edf3; --muted: #8b949e; --accent: #3b82f6; }}
+  * {{ box-sizing: border-box; }}
+  html, body {{ margin: 0; height: 100%; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; display: flex; flex-direction: column; overflow: hidden; }}
+  header {{ display: flex; align-items: center; gap: 10px; padding: 10px 14px; background: var(--surface); border-bottom: 1px solid var(--border); flex-shrink: 0; }}
+  header h1 {{ font-size: 13px; margin: 0; font-weight: 600; }}
+  .badge {{ font-size: 11px; padding: 2px 7px; border-radius: 999px; background: rgba(59,130,246,.16); color: #93c5fd; }}
+  .controls {{ display: flex; align-items: center; gap: 8px; flex: 1; margin-left: 12px; }}
+  button, select {{ background: #1c2230; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 4px 10px; font-size: 12px; cursor: pointer; }}
+  button.primary {{ background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }}
+  input[type=range] {{ flex: 1; accent-color: var(--accent); }}
+  .time {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; color: var(--muted); min-width: 96px; text-align: right; }}
+  main {{ flex: 1; display: flex; min-height: 0; padding: 10px; gap: 10px; }}
+  #stage {{ flex: 1; display: flex; min-width: 0; min-height: 0; }}
+  aside {{ width: 250px; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; display: flex; flex-direction: column; overflow: hidden; flex-shrink: 0; }}
+  aside h2 {{ font-size: 11.5px; margin: 0; padding: 8px 10px; border-bottom: 1px solid var(--border); color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }}
+  #markers {{ flex: 1; overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 4px; }}
+  .marker {{ text-align: left; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; padding: 6px 8px; border-radius: 6px; background: #0f131b; border: 1px solid var(--border); display: flex; flex-direction: column; gap: 2px; }}
+  .marker:hover {{ border-color: var(--accent); }}
+  .marker-meta {{ display: flex; justify-content: space-between; color: var(--muted); font-size: 10.5px; }}
+  .split {{ display: flex; flex: 1; min-width: 0; min-height: 0; gap: 6px; }}
+  .split.horizontal {{ flex-direction: row; }}
+  .split.vertical {{ flex-direction: column; }}
+  .pane {{ display: flex; flex-direction: column; min-width: 0; min-height: 0; background: #0a0c10; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }}
+  .pane-head {{ display: flex; align-items: center; justify-content: space-between; padding: 5px 10px; background: var(--surface); border-bottom: 1px solid var(--border); font-size: 11.5px; font-weight: 600; flex-shrink: 0; }}
+  .pane-body {{ flex: 1; overflow: auto; margin: 0; padding: 8px 10px; font-family: "SF Mono", Menlo, Monaco, Consolas, monospace; font-size: 12px; line-height: 1.42; white-space: pre-wrap; word-break: break-all; user-select: text; }}
+</style>
+</head>
+<body>
+<header>
+  <h1>{safe_title}</h1>
+  <span class="badge" id="paneCount"></span>
+  <div class="controls">
+    <button id="playBtn" class="primary">Play</button>
+    <button id="replayBtn">Replay</button>
+    <select id="speedSel">
+      <option value="0.5">0.5x</option>
+      <option value="1" selected>1x</option>
+      <option value="2">2x</option>
+      <option value="4">4x</option>
+    </select>
+    <input id="scrubber" type="range" min="0" max="1000" value="0" />
+    <span class="time" id="timeLabel">00:00 / 00:00</span>
+  </div>
+</header>
+<main>
+  <div id="stage"></div>
+  <aside>
+    <h2>Commands</h2>
+    <div id="markers"></div>
+  </aside>
+</main>
+<script>
+const CAST = {safe_json};
+const SGR_COLORS = {{
+  30:'#4b5563',31:'#f87171',32:'#4ade80',33:'#facc15',34:'#60a5fa',35:'#c084fc',36:'#22d3ee',37:'#e5e7eb',
+  90:'#6b7280',91:'#fca5a5',92:'#86efac',93:'#fde047',94:'#93c5fd',95:'#d8b4fe',96:'#67e8f9',97:'#ffffff'
+}};
+function fmtMs(ms) {{
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const m = Math.floor(s / 60);
+  return String(m).padStart(2,'0') + ':' + String(s % 60).padStart(2,'0');
+}}
+function stripAndApply(state, raw) {{
+  let i = 0;
+  while (i < raw.length) {{
+    const ch = raw[i];
+    if (ch === '\x1b') {{
+      const next = raw[i+1];
+      if (next === '[') {{
+        let j = i + 2;
+        while (j < raw.length && !((raw.charCodeAt(j) >= 0x40 && raw.charCodeAt(j) <= 0x7e))) j++;
+        const fin = raw[j] || '';
+        const params = raw.slice(i + 2, j);
+        if (fin === 'm') {{
+          const codes = params ? params.split(';').map(Number) : [0];
+          for (const c of codes) {{
+            if (c === 0) {{ state.color = null; state.bold = false; }}
+            else if (c === 1) state.bold = true;
+            else if (SGR_COLORS[c]) state.color = SGR_COLORS[c];
+          }}
+        }} else if (fin === 'J' && (params === '2' || params === '3')) {{
+          state.chunks = [];
+        }}
+        i = j + 1;
+        continue;
+      }} else if (next === ']' || next === 'P' || next === '_' || next === '^') {{
+        let j = i + 2;
+        while (j < raw.length) {{
+          if (raw.charCodeAt(j) === 7) {{ j += 1; break; }}
+          if (raw[j] === '\x1b' && raw[j+1] === '\\') {{ j += 2; break; }}
+          j++;
+        }}
+        i = j;
+        continue;
+      }}
+      i += 2; continue;
+    }}
+    if (ch === '\r') {{
+      if (raw[i+1] === '\n') {{ pushText(state, '\n'); i += 2; }} else {{ i += 1; }}
+      continue;
+    }}
+    if (ch === '\b') {{
+      if (state.chunks.length > 0) {{
+        const last = state.chunks[state.chunks.length - 1];
+        if (last.text.length > 0 && !last.text.endsWith('\n')) last.text = last.text.slice(0, -1);
+      }}
+      i++; continue;
+    }}
+    if (raw.charCodeAt(i) < 32 && ch !== '\n' && ch !== '\t') {{ i++; continue; }}
+    let start = i;
+    while (i < raw.length && raw.charCodeAt(i) >= 32) i++;
+    pushText(state, raw.slice(start, i));
+  }}
+}}
+function pushText(state, txt) {{
+  const last = state.chunks[state.chunks.length - 1];
+  if (last && last.color === state.color && last.bold === state.bold) last.text += txt;
+  else state.chunks.push({{ text: txt, color: state.color, bold: state.bold }});
+}}
+function renderState(pre, state) {{
+  const frag = document.createDocumentFragment();
+  for (const c of state.chunks) {{
+    if (!c.color && !c.bold) frag.appendChild(document.createTextNode(c.text));
+    else {{
+      const sp = document.createElement('span');
+      if (c.color) sp.style.color = c.color;
+      if (c.bold) sp.style.fontWeight = '600';
+      sp.textContent = c.text;
+      frag.appendChild(sp);
+    }}
+  }}
+  pre.replaceChildren(frag);
+  pre.scrollTop = pre.scrollHeight;
+}}
+
+const trackMap = new Map(CAST.tracks.map(t => [t.logId, t]));
+const paneEls = new Map();
+const paneStates = new Map();
+document.getElementById('paneCount').textContent = CAST.tracks.length + ' panes';
+
+function buildNode(node) {{
+  if (node.kind === 'split' && node.first && node.second) {{
+    const box = document.createElement('div');
+    box.className = 'split ' + (node.direction === 'vertical' ? 'vertical' : 'horizontal');
+    const a = buildNode(node.first);
+    const b = buildNode(node.second);
+    const r = Number(node.ratio || 0.5);
+    a.style.flex = String(r);
+    b.style.flex = String(1 - r);
+    box.appendChild(a);
+    box.appendChild(b);
+    return box;
+  }}
+  const tr = trackMap.get(node.logId);
+  const pane = document.createElement('div');
+  pane.className = 'pane';
+  const head = document.createElement('div');
+  head.className = 'pane-head';
+  const title = document.createElement('span');
+  title.textContent = (tr && tr.hostLabel) || node.title || 'pane';
+  const kind = document.createElement('span');
+  kind.className = 'badge';
+  kind.textContent = (tr && tr.sessionKind) || 'term';
+  head.appendChild(title);
+  head.appendChild(kind);
+  const body = document.createElement('pre');
+  body.className = 'pane-body';
+  pane.appendChild(head);
+  pane.appendChild(body);
+  if (tr) {{
+    paneEls.set(tr.logId, body);
+    paneStates.set(tr.logId, {{ chunks: [], color: null, bold: false, cursor: 0 }});
+  }}
+  return pane;
+}}
+
+document.getElementById('stage').appendChild(buildNode(CAST.layout));
+
+const allMarkers = CAST.tracks.flatMap(t => t.markers || []).sort((a,b) => a.elapsedMs - b.elapsedMs);
+const markersEl = document.getElementById('markers');
+for (const m of allMarkers) {{
+  const btn = document.createElement('button');
+  btn.className = 'marker';
+  const meta = document.createElement('div');
+  meta.className = 'marker-meta';
+  const h = document.createElement('span'); h.textContent = m.hostLabel;
+  const tm = document.createElement('span'); tm.textContent = fmtMs(m.elapsedMs);
+  meta.appendChild(h); meta.appendChild(tm);
+  const cmd = document.createElement('div'); cmd.textContent = '$ ' + (m.command || '(marker)');
+  btn.appendChild(meta); btn.appendChild(cmd);
+  btn.onclick = () => scrubTo(m.elapsedMs);
+  markersEl.appendChild(btn);
+}}
+
+const totalMs = Math.max(1, CAST.totalDurationMs || 1);
+const scrubber = document.getElementById('scrubber');
+const timeLabel = document.getElementById('timeLabel');
+const playBtn = document.getElementById('playBtn');
+const speedSel = document.getElementById('speedSel');
+scrubber.max = String(totalMs);
+
+let curMs = 0, playing = false, rafId = 0, lastWall = 0;
+
+function syncUI() {{
+  scrubber.value = String(Math.round(curMs));
+  timeLabel.textContent = fmtMs(curMs) + ' / ' + fmtMs(totalMs);
+  playBtn.textContent = playing ? 'Pause' : 'Play';
+}}
+
+function advanceTo(targetMs) {{
+  for (const tr of CAST.tracks) {{
+    const st = paneStates.get(tr.logId);
+    const el = paneEls.get(tr.logId);
+    if (!st || !el) continue;
+    let dirty = false;
+    while (st.cursor < tr.events.length) {{
+      const [evMs, kind, data] = tr.events[st.cursor];
+      if (tr.offsetMs + evMs > targetMs) break;
+      if (kind === 'o') {{ stripAndApply(st, data); dirty = true; }}
+      st.cursor++;
+    }}
+    if (dirty) renderState(el, st);
+  }}
+}}
+
+function scrubTo(targetMs) {{
+  playing = false;
+  cancelAnimationFrame(rafId);
+  curMs = Math.max(0, Math.min(totalMs, targetMs));
+  for (const tr of CAST.tracks) {{
+    const st = {{ chunks: [], color: null, bold: false, cursor: 0 }};
+    paneStates.set(tr.logId, st);
+    const el = paneEls.get(tr.logId);
+    if (el) el.replaceChildren();
+  }}
+  advanceTo(curMs);
+  syncUI();
+}}
+
+function step(now) {{
+  if (!playing) return;
+  const spd = Number(speedSel.value || 1);
+  const dt = lastWall ? Math.min(80, now - lastWall) : 16;
+  lastWall = now;
+  curMs = Math.min(totalMs, curMs + dt * spd);
+  advanceTo(curMs);
+  syncUI();
+  if (curMs >= totalMs) {{ playing = false; syncUI(); return; }}
+  rafId = requestAnimationFrame(step);
+}}
+
+playBtn.onclick = () => {{
+  if (curMs >= totalMs) scrubTo(0);
+  playing = !playing;
+  lastWall = 0;
+  syncUI();
+  if (playing) rafId = requestAnimationFrame(step);
+}};
+document.getElementById('replayBtn').onclick = () => {{
+  scrubTo(0);
+  playing = true;
+  lastWall = 0;
+  syncUI();
+  rafId = requestAnimationFrame(step);
+}};
+scrubber.oninput = (e) => scrubTo(Number(e.target.value));
+syncUI();
+</script>
+</body>
+</html>
+"#
+    );
+
+    if let Some(parent) = dest_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        dest_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("splitcast"),
+        new_uuid_v7()
+    );
+    let tmp = dest_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(tmp_name);
+    {
+        let mut f = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+        f.write_all(html.as_bytes())?;
+        f.flush()?;
+    }
+    set_mode_0600(&tmp)?;
+    fs::rename(&tmp, dest_path)?;
+    set_mode_0600(dest_path)?;
+    Ok(html.len() as u64)
 }
 
 /// Mark any recordings left in `'recording'` state from a previous crash as `'incomplete'` (§6.10).
@@ -1620,6 +2409,116 @@ mod tests {
         assert!(!ids.contains(&empty_meta.id.as_str()));
 
         drop(active_empty);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_recording_group_upsert_empty_guard_html_export_and_delete() {
+        let dir = std::env::temp_dir().join(format!("flip-rec-grp-{}", new_uuid_v7()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(
+            Store::open(
+                &FlipPaths::from_data_dir(dir.clone()),
+                Arc::new(InMemoryKeychain::default()),
+            )
+            .unwrap(),
+        );
+
+        let mut r1 = SessionRecorder::start_with_meta(
+            Arc::clone(&store),
+            &dir,
+            "sess-gw",
+            "ts-prod-ali",
+            "ssh",
+            Some("/root"),
+            100,
+            30,
+            true,
+            false,
+        )
+        .unwrap();
+        r1.record_output(b"hello </script> world\r\n", true).unwrap();
+        r1.record_command_marker(&CommandBlock {
+            id: new_uuid_v7(),
+            block_seq: 1,
+            session_id: "sess-gw".into(),
+            host_id: None,
+            command: "uptime".into(),
+            command_source: crate::shell_integration::osc::CommandSource::Osc1337,
+            cwd: "/root".into(),
+            exit_code: Some(0),
+            started_at: now_iso_utc(),
+            ended_at: Some(now_iso_utc()),
+            duration_ms: 15,
+            shell: Some("bash".into()),
+            secret_filtered: false,
+        })
+        .unwrap();
+        let m1 = r1.finish(Some(0)).unwrap();
+
+        let mut r2 = SessionRecorder::start_with_meta(
+            Arc::clone(&store),
+            &dir,
+            "sess-ali2",
+            "ts-prod-ali2",
+            "ssh",
+            Some("/root"),
+            100,
+            30,
+            true,
+            false,
+        )
+        .unwrap();
+        r2.record_output(b"pane 2 output\r\n", true).unwrap();
+        // Deliberately leave r2 with 0 commands to verify empty cleanup protects grouped panes
+        let m2 = r2.finish(Some(0)).unwrap();
+
+        let layout = serde_json::json!({
+            "kind": "split",
+            "direction": "horizontal",
+            "ratio": 0.5,
+            "first": { "kind": "pane", "logId": m1.id, "title": "ts-prod-ali" },
+            "second": { "kind": "pane", "logId": m2.id, "title": "ts-prod-ali2" }
+        })
+        .to_string();
+
+        let grp = upsert_recording_group(
+            &store,
+            None,
+            "ts (2)",
+            &layout,
+            &[m1.id.clone(), m2.id.clone()],
+        )
+        .unwrap();
+        assert_eq!(grp.pane_count, 2);
+        assert_eq!(grp.total_command_count, 1);
+        assert_eq!(grp.status, "completed");
+
+        // Cleanup empty logs MUST NOT strip m2 out of a non-empty split group!
+        let cleaned = delete_empty_session_logs(&store, &dir).unwrap();
+        assert_eq!(cleaned, 0);
+        assert_eq!(list_recording_groups(&store).unwrap().len(), 1);
+
+        // Rename group
+        let renamed = rename_recording_group(&store, &grp.id, "ts-cluster-check").unwrap();
+        assert_eq!(renamed.title, "ts-cluster-check");
+
+        // Export offline HTML and verify </script> is safely escaped
+        let html_path = dir.join("cluster.html");
+        let bytes = export_recording_group_html(&store, &dir, &grp.id, &html_path).unwrap();
+        assert!(bytes > 1000);
+        let html_str = fs::read_to_string(&html_path).unwrap();
+        assert!(html_str.contains("ts-cluster-check"));
+        assert!(html_str.contains("ts-prod-ali2"));
+        assert!(html_str.contains("hello <\\/script> world"));
+        assert!(!html_str.contains("hello </script> world"));
+
+        // Delete entire group removes both member files and the group row
+        let deleted = delete_recording_group(&store, &dir, &grp.id).unwrap();
+        assert_eq!(deleted, 2);
+        assert!(list_recording_groups(&store).unwrap().is_empty());
+        assert!(list_session_logs(&store).unwrap().is_empty());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

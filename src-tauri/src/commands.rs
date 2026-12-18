@@ -36,9 +36,10 @@ use flip_core::pf::{PortForwardManager, PortForwardState};
 use flip_core::pty::buffer::AttachSnapshotMeta;
 use flip_core::pty::{LocalPtyOptions, detect_default_shell, list_available_shells};
 use flip_core::recording::{
-    RecordingIndexResult, RecordingPlaybackSlice, SessionLogRecord, delete_empty_session_logs,
-    delete_session_log, export_asciicast_v3, list_session_logs, read_session_log_events,
-    read_session_log_index, rename_session_log,
+    RecordingGroupRecord, RecordingIndexResult, RecordingPlaybackSlice, SessionLogRecord,
+    delete_empty_session_logs, delete_recording_group, delete_session_log, export_asciicast_v3,
+    export_recording_group_html, list_recording_groups, list_session_logs, read_session_log_events,
+    read_session_log_index, rename_recording_group, rename_session_log, upsert_recording_group,
 };
 use flip_core::serial::{SerialConnectRequest, SerialPortInfo, list_serial_ports};
 use flip_core::session::{MAX_FRAME_BYTES, SessionInfo, SessionManager};
@@ -1238,6 +1239,70 @@ pub fn delete_empty_session_logs_cmd(
     state: State<'_, AppState>,
 ) -> Result<usize, FlipErrorPayload> {
     delete_empty_session_logs(&state.store, &state.paths.data_dir).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn upsert_recording_group_cmd(
+    group_id: Option<String>,
+    title: String,
+    layout_json: String,
+    log_ids: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<RecordingGroupRecord, FlipErrorPayload> {
+    upsert_recording_group(
+        &state.store,
+        group_id.as_deref(),
+        &title,
+        &layout_json,
+        &log_ids,
+    )
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn list_recording_groups_cmd(
+    state: State<'_, AppState>,
+) -> Result<Vec<RecordingGroupRecord>, FlipErrorPayload> {
+    list_recording_groups(&state.store).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn rename_recording_group_cmd(
+    group_id: String,
+    title: String,
+    state: State<'_, AppState>,
+) -> Result<RecordingGroupRecord, FlipErrorPayload> {
+    rename_recording_group(&state.store, &group_id, &title).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn delete_recording_group_cmd(
+    group_id: String,
+    state: State<'_, AppState>,
+) -> Result<usize, FlipErrorPayload> {
+    delete_recording_group(&state.store, &state.paths.data_dir, &group_id).map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn export_recording_group_html_cmd(
+    group_id: String,
+    dest_path: String,
+    state: State<'_, AppState>,
+) -> Result<u64, FlipErrorPayload> {
+    if dest_path.trim().is_empty() {
+        return Err(
+            FlipError::InvalidArgument("destination path cannot be empty".into()).to_payload(),
+        );
+    }
+    let store = Arc::clone(&state.store);
+    let data_dir = state.paths.data_dir.clone();
+    let dest = expand_user_path(&dest_path);
+    tauri::async_runtime::spawn_blocking(move || {
+        export_recording_group_html(&store, &data_dir, &group_id, &dest)
+    })
+    .await
+    .map_err(|e| FlipError::Io(std::io::Error::other(e.to_string())).to_payload())?
+    .map_err(map_err)
 }
 
 // =========================================================================

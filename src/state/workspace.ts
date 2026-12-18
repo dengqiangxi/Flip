@@ -4,6 +4,7 @@ import type {
   SplitDirection,
   SplitDropPlacement,
   SplitNode,
+  SplitRecordingLayoutNode,
   TabState,
 } from '../types';
 
@@ -387,4 +388,35 @@ export function parseWorkspaceLayout(raw: string | null): PersistedWorkspace | n
     // Ignore corrupt workspace snapshot
   }
   return null;
+}
+
+/** Build a split-recording layout tree mapping each actively recording pane to its `logId`. */
+export function buildSplitRecordingLayout(
+  node: SplitNode,
+  sessions: Record<string, { recordingLogId?: string | null; title?: string }>,
+): { layout: SplitRecordingLayoutNode | null; logIds: string[] } {
+  if (node.kind === 'pane') {
+    const sess = sessions[node.sessionId];
+    const logId = sess?.recordingLogId;
+    if (!logId) return { layout: null, logIds: [] };
+    return {
+      layout: { kind: 'pane', logId, title: sess?.title || node.title },
+      logIds: [logId],
+    };
+  }
+  const left = buildSplitRecordingLayout(node.first, sessions);
+  const right = buildSplitRecordingLayout(node.second, sessions);
+  if (!left.layout && !right.layout) return { layout: null, logIds: [] };
+  if (!left.layout) return right;
+  if (!right.layout) return left;
+  return {
+    layout: {
+      kind: 'split',
+      direction: node.direction,
+      ratio: Number(node.ratio.toFixed(3)),
+      first: left.layout,
+      second: right.layout,
+    },
+    logIds: [...left.logIds, ...right.logIds],
+  };
 }

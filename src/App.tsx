@@ -93,6 +93,7 @@ import {
   startPfRule,
   startSessionRecording,
   stopSessionRecording,
+  upsertRecordingGroup,
 } from './lib/ipc';
 import {
   DEFAULT_HIGHLIGHT_SETTINGS,
@@ -110,6 +111,7 @@ import {
 } from './lib/shortcuts';
 import {
   buildBalancedSplitTree,
+  buildSplitRecordingLayout,
   collectPanes,
   cyclePaneId,
   findAdjacentPaneId,
@@ -257,6 +259,9 @@ export const App: React.FC = () => {
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
   const lastSavedWorkspaceJsonRef = useRef<string | null>(null);
+  const tabRecordingGroupRef = useRef<Map<string, { groupId: string; signature: string }>>(
+    new Map(),
+  );
   const autoSyncTriggeredRef = useRef(false);
   const autoUpdateCheckedRef = useRef(false);
 
@@ -1146,6 +1151,52 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
   }, [bootstrap, persistWorkspaceNow]);
 
+  // Automatically bind split-pane tabs with >=2 actively recording sessions into ONE split recording group
+  useEffect(() => {
+    if (!bootstrap || bootstrap.smokeMode || tabs.length === 0) return;
+    const timer = window.setTimeout(() => {
+      const liveTabIds = new Set(tabs.map((tb) => tb.id));
+      for (const knownId of Array.from(tabRecordingGroupRef.current.keys())) {
+        if (!liveTabIds.has(knownId)) {
+          tabRecordingGroupRef.current.delete(knownId);
+        }
+      }
+      for (const tb of tabs) {
+        const panes = collectPanes(tb.root);
+        if (panes.length < 2) {
+          tabRecordingGroupRef.current.delete(tb.id);
+          continue;
+        }
+        const { layout, logIds } = buildSplitRecordingLayout(tb.root, sessions);
+        if (!layout || logIds.length < 2) {
+          if (logIds.length === 0) {
+            tabRecordingGroupRef.current.delete(tb.id);
+          }
+          continue;
+        }
+        const title = (tb.customTitle || tb.title || 'Split').trim();
+        const layoutJson = JSON.stringify(layout);
+        const signature = `${title}|${layoutJson}`;
+        const existing = tabRecordingGroupRef.current.get(tb.id);
+        if (existing?.signature === signature) continue;
+        const groupId =
+          existing?.groupId ??
+          (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : nextUiId('recgrp'));
+        tabRecordingGroupRef.current.set(tb.id, { groupId, signature });
+        void upsertRecordingGroup({ groupId, title, layoutJson, logIds }).catch(() => {
+          // Clear cached signature so a subsequent state tick can retry binding
+          const cur = tabRecordingGroupRef.current.get(tb.id);
+          if (cur && cur.signature === signature) {
+            tabRecordingGroupRef.current.set(tb.id, { groupId: cur.groupId, signature: '' });
+          }
+        });
+      }
+    }, 260);
+    return () => window.clearTimeout(timer);
+  }, [tabs, sessions, bootstrap]);
+
   // Automated M1/M2 release GUI smoke benchmark when FLIP_M1_SMOKE=1
   useEffect(() => {
     if (!bootstrap?.smokeMode || smokeStartedRef.current || tabs.length === 0) return;
@@ -1515,9 +1566,80 @@ export const App: React.FC = () => {
 
   const handleToggleRecording = useCallback(
     async (sessionId: string) => {
-      const cur = sessions[sessionId];
+      const cur = sessionsRef.current[sessionId];
       if (!cur) return;
+      const ownerTab = tabsRef.current.find((tb) =>
+        collectPanes(tb.root).some((p) => p.sessionId === sessionId),
+      );
+      const tabPanes = ownerTab ? collectPanes(ownerTab.root) : [];
+      const isSplitTab = Boolean(ownerTab && tabPanes.length > 1);
+      const isEn = settingsRef.current?.appearance.language === 'en';
+
       try {
+        if (isSplitTab && ownerTab) {
+          const recordingSids = tabPanes
+            .map((p) => p.sessionId)
+            .filter((sid) => Boolean(sessionsRef.current[sid]?.recordingLogId));
+          if (recordingSids.length > 0) {
+            await Promise.allSettled(recordingSids.map((sid) => stopSessionRecording(sid)));
+            setSessions((prev) => {
+              const next = { ...prev };
+              for (const sid of recordingSids) {
+                if (next[sid]) next[sid] = { ...next[sid], recordingLogId: null };
+              }
+              return next;
+            });
+            tabRecordingGroupRef.current.delete(ownerTab.id);
+            pushToast(
+              isEn
+                ? `Stopped split recording (${recordingSids.length} panes)`
+                : `已停止分屏整体录制（${recordingSids.length} 窗格）`,
+              'info',
+            );
+          } else {
+            const startedEntries = await Promise.all(
+              tabPanes.map(async (p) => {
+                const logId = await startSessionRecording(p.sessionId);
+                return [p.sessionId, logId] as const;
+              }),
+            );
+            const nextSessions = { ...sessionsRef.current };
+            for (const [sid, logId] of startedEntries) {
+              if (nextSessions[sid]) {
+                nextSessions[sid] = { ...nextSessions[sid], recordingLogId: logId };
+              }
+            }
+            setSessions((prev) => {
+              const next = { ...prev };
+              for (const [sid, logId] of startedEntries) {
+                if (next[sid]) next[sid] = { ...next[sid], recordingLogId: logId };
+              }
+              return next;
+            });
+            const { layout, logIds } = buildSplitRecordingLayout(ownerTab.root, nextSessions);
+            if (layout && logIds.length >= 2) {
+              const title = (ownerTab.customTitle || ownerTab.title || 'Split').trim();
+              const layoutJson = JSON.stringify(layout);
+              const groupId =
+                typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+                  ? crypto.randomUUID()
+                  : nextUiId('recgrp');
+              tabRecordingGroupRef.current.set(ownerTab.id, {
+                groupId,
+                signature: `${title}|${layoutJson}`,
+              });
+              void upsertRecordingGroup({ groupId, title, layoutJson, logIds }).catch(() => {});
+            }
+            pushToast(
+              isEn
+                ? `Started unified split recording (${startedEntries.length} panes)`
+                : `已开始分屏整体录制（${startedEntries.length} 窗格）`,
+              'ok',
+            );
+          }
+          return;
+        }
+
         if (cur.recordingLogId) {
           await stopSessionRecording(sessionId);
           setSessions((prev) => {
@@ -1541,7 +1663,7 @@ export const App: React.FC = () => {
         }
       }
     },
-    [sessions],
+    [pushToast],
   );
 
   const handleSaveSettings = useCallback(async (next: AppSettings) => {

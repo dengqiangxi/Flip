@@ -875,6 +875,33 @@ export interface SessionLogRecord {
   sessionKind?: 'local' | 'ssh' | 'mosh' | 'container' | 'serial' | string;
   lastCwd?: string | null;
   commandPreview?: string | null;
+  recordingGroupId?: string | null;
+  startedAtMs?: number;
+}
+
+export interface SplitRecordingLayoutNode {
+  kind: 'pane' | 'split';
+  logId?: string;
+  title?: string;
+  direction?: SplitDirection;
+  ratio?: number;
+  first?: SplitRecordingLayoutNode;
+  second?: SplitRecordingLayoutNode;
+}
+
+export interface RecordingGroupRecord {
+  id: string;
+  title: string;
+  layoutJson: string;
+  startedAt: string;
+  startedAtMs: number;
+  endedAt: string | null;
+  paneCount: number;
+  totalSize: number;
+  totalCommandCount: number;
+  status: string;
+  encrypted: boolean;
+  panes: SessionLogRecord[];
 }
 
 export interface AsciicastTerm {
