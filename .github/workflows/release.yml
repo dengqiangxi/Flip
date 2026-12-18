@@ -79,7 +79,11 @@ jobs:
               --download-base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG_NAME}"
             )
           fi
-          bash scripts/build-macos-release.sh "${ARGS[@]}"
+          if [[ ${#ARGS[@]} -gt 0 ]]; then
+            bash scripts/build-macos-release.sh "${ARGS[@]}"
+          else
+            bash scripts/build-macos-release.sh
+          fi
           rm -f "${RUNNER_TEMP}/flip-update.key"
 
       - name: Upload build artifacts
