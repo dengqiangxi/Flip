@@ -107,7 +107,7 @@ export type SettingsTab =
 const DEFAULT_UPDATE_SETTINGS: UpdateSettings = {
   enabled: true,
   autoCheckOnLaunch: false,
-  endpointUrl: '',
+  endpointUrl: 'https://github.com/dengqiangxi/flip/releases/latest/download/latest.json',
   publicKey: '',
   skippedVersion: null,
   lastCheckedAt: null,
@@ -3082,10 +3082,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
 
                   <div className="form-field">
-                    <label>{t('app.updatePublicKey')}</label>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                      <label>{t('app.updatePublicKey')}</label>
+                      {!upd.publicKey.trim() && (
+                        <span className="pill pill-ok" style={{ fontSize: 11 }}>
+                          Built-in Ed25519 Key
+                        </span>
+                      )}
+                    </div>
                     <input
                       value={upd.publicKey}
-                      placeholder="Base64 Ed25519 public key or Minisign RW... key"
+                      placeholder="Leave empty to use built-in official Ed25519 release key"
                       onChange={(e) =>
                         setDraft({
                           ...draft,
@@ -3100,7 +3107,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <button
                       type="button"
                       className="btn-primary btn-xs"
-                      disabled={!upd.enabled || updateChecking || !upd.endpointUrl.trim()}
+                      disabled={!upd.enabled || updateChecking}
                       onClick={() => void handleCheckUpdates()}
                     >
                       <RefreshCw size={12} /> {updateChecking ? 'Checking...' : t('app.updateCheckNow')}

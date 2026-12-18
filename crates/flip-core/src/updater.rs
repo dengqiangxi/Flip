@@ -21,7 +21,15 @@ const ASSET_DOMAIN_PREFIX: &[u8] = b"flip-update-asset-sha256-v1\n";
 const MAX_MANIFEST_BYTES: usize = 512 * 1024;
 const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 
-/// Optional build-time embedded Ed25519 release public key (raw 32B Base64 or Minisign format).
+/// Official GitHub Releases signed manifest endpoint used when no custom endpoint is set.
+pub const DEFAULT_UPDATE_ENDPOINT: &str =
+    "https://github.com/dengqiangxi/flip/releases/latest/download/latest.json";
+
+/// Built-in default Ed25519 release verification public key (corresponding private key lives
+/// exclusively in GitHub Actions Secret `FLIP_UPDATE_SECRET_KEY`).
+pub const DEFAULT_UPDATE_PUBLIC_KEY: &str = "ZV4zRyVF5UTbL+blzvWnknQA+OZwx0Bvgd8fTVBvffQ=";
+
+/// Optional build-time override Ed25519 release public key (raw 32B Base64 or Minisign format).
 pub const EMBEDDED_UPDATE_PUBLIC_KEY: Option<&str> = option_env!("FLIP_UPDATE_PUBKEY");
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -456,6 +464,71 @@ fn parse_file_url(url: &str) -> FlipResult<PathBuf> {
     Ok(path)
 }
 
+fn parse_scutil_proxy_output(raw: &str) -> Option<String> {
+    let mut map = BTreeMap::<String, String>::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some((k, v)) = trimmed.split_once(':') {
+            map.insert(k.trim().to_string(), v.trim().to_string());
+        }
+    }
+    if map.get("HTTPSEnable").map(String::as_str) == Some("1")
+        && let (Some(host), Some(port)) = (map.get("HTTPSProxy"), map.get("HTTPSPort"))
+        && !host.is_empty()
+        && port.parse::<u16>().is_ok()
+    {
+        return Some(format!("http://{host}:{port}"));
+    }
+    if map.get("HTTPEnable").map(String::as_str) == Some("1")
+        && let (Some(host), Some(port)) = (map.get("HTTPProxy"), map.get("HTTPPort"))
+        && !host.is_empty()
+        && port.parse::<u16>().is_ok()
+    {
+        return Some(format!("http://{host}:{port}"));
+    }
+    if map.get("SOCKSEnable").map(String::as_str) == Some("1")
+        && let (Some(host), Some(port)) = (map.get("SOCKSProxy"), map.get("SOCKSPort"))
+        && !host.is_empty()
+        && port.parse::<u16>().is_ok()
+    {
+        return Some(format!("socks5h://{host}:{port}"));
+    }
+    None
+}
+
+fn detect_system_proxy_for_url(url: &str) -> Option<String> {
+    if url.starts_with("file://") || is_loopback_http(url) {
+        return None;
+    }
+    for key in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        if std::env::var(key)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+        {
+            return None;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("/usr/sbin/scutil").arg("--proxy").output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        parse_scutil_proxy_output(&String::from_utf8_lossy(&out.stdout))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 fn fetch_bytes_bounded(url: &str, max_bytes: usize) -> FlipResult<Vec<u8>> {
     validate_update_url(url, true)?;
     if url.starts_with("file://") {
@@ -470,25 +543,28 @@ fn fetch_bytes_bounded(url: &str, max_bytes: usize) -> FlipResult<Vec<u8>> {
     }
 
     let ua = format!("flip/{}", env!("CARGO_PKG_VERSION"));
-    let out = Command::new("/usr/bin/curl")
-        .args([
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--location",
-            "--max-redirs",
-            "5",
-            "--connect-timeout",
-            "10",
-            "--max-time",
-            "20",
-            "--max-filesize",
-            &max_bytes.to_string(),
-            "--user-agent",
-            &ua,
-            "--",
-            url,
-        ])
+    let mut cmd = Command::new("/usr/bin/curl");
+    cmd.args([
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--location",
+        "--max-redirs",
+        "5",
+        "--connect-timeout",
+        "10",
+        "--max-time",
+        "20",
+        "--max-filesize",
+        &max_bytes.to_string(),
+        "--user-agent",
+        &ua,
+    ]);
+    if let Some(proxy) = detect_system_proxy_for_url(url) {
+        cmd.args(["--proxy", &proxy]);
+    }
+    let out = cmd
+        .args(["--", url])
         .output()
         .map_err(|e| FlipError::Storage(format!("failed to invoke curl: {e}")))?;
 
@@ -519,24 +595,28 @@ fn download_to_file(url: &str, dest_tmp: &Path, max_bytes: u64) -> FlipResult<()
     }
 
     let ua = format!("flip/{}", env!("CARGO_PKG_VERSION"));
-    let out = Command::new("/usr/bin/curl")
-        .args([
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--location",
-            "--max-redirs",
-            "5",
-            "--connect-timeout",
-            "15",
-            "--max-time",
-            "600",
-            "--max-filesize",
-            &max_bytes.to_string(),
-            "--user-agent",
-            &ua,
-            "--output",
-        ])
+    let mut cmd = Command::new("/usr/bin/curl");
+    cmd.args([
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--location",
+        "--max-redirs",
+        "5",
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        "600",
+        "--max-filesize",
+        &max_bytes.to_string(),
+        "--user-agent",
+        &ua,
+    ]);
+    if let Some(proxy) = detect_system_proxy_for_url(url) {
+        cmd.args(["--proxy", &proxy]);
+    }
+    let out = cmd
+        .arg("--output")
         .arg(dest_tmp)
         .args(["--", url])
         .output()
@@ -550,6 +630,15 @@ fn download_to_file(url: &str, dest_tmp: &Path, max_bytes: u64) -> FlipResult<()
     Ok(())
 }
 
+pub fn resolve_effective_endpoint(configured_endpoint: &str) -> String {
+    let trimmed = configured_endpoint.trim();
+    if trimmed.is_empty() {
+        DEFAULT_UPDATE_ENDPOINT.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 pub fn resolve_effective_public_key(configured_key: &str) -> FlipResult<VerifyingKey> {
     let trimmed = configured_key.trim();
     if !trimmed.is_empty() {
@@ -559,6 +648,9 @@ pub fn resolve_effective_public_key(configured_key: &str) -> FlipResult<Verifyin
         && !embedded.trim().is_empty()
     {
         return parse_public_key(embedded);
+    }
+    if !DEFAULT_UPDATE_PUBLIC_KEY.trim().is_empty() {
+        return parse_public_key(DEFAULT_UPDATE_PUBLIC_KEY);
     }
     Err(FlipError::Crypto(
         "未配置更新验签 Ed25519 公钥，请在设置中填写公钥或使用内置公钥重新打包".into(),
@@ -571,7 +663,8 @@ pub fn check_for_updates(
     current_version: &str,
     skipped_version: Option<&str>,
 ) -> FlipResult<UpdateCheckResult> {
-    let endpoint = endpoint_url.trim();
+    let endpoint_owned = resolve_effective_endpoint(endpoint_url);
+    let endpoint = endpoint_owned.as_str();
     validate_update_url(endpoint, true)?;
     let verifying_key = resolve_effective_public_key(configured_public_key)?;
     let raw_bytes = fetch_bytes_bounded(endpoint, MAX_MANIFEST_BYTES)?;
@@ -813,5 +906,43 @@ mod tests {
         assert!(!dl_dir2.join("flip_0.2.0_aarch64.dmg").exists());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_scutil_proxy_prefers_https_and_falls_back_to_socks() {
+        let https_out = r#"
+<dictionary> {
+  HTTPEnable : 1
+  HTTPPort : 7890
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7890
+  HTTPSProxy : 127.0.0.1
+}
+"#;
+        assert_eq!(
+            parse_scutil_proxy_output(https_out).as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+
+        let socks_only = r#"
+<dictionary> {
+  HTTPSEnable : 0
+  SOCKSEnable : 1
+  SOCKSPort : 1080
+  SOCKSProxy : 127.0.0.1
+}
+"#;
+        assert_eq!(
+            parse_scutil_proxy_output(socks_only).as_deref(),
+            Some("socks5h://127.0.0.1:1080")
+        );
+
+        let disabled = "HTTPEnable : 0\nHTTPSEnable : 0\nSOCKSEnable : 0\n";
+        assert_eq!(parse_scutil_proxy_output(disabled), None);
+
+        // Built-in public key and default endpoint must always parse validly
+        assert!(resolve_effective_public_key("").is_ok());
+        assert_eq!(resolve_effective_endpoint(""), DEFAULT_UPDATE_ENDPOINT);
     }
 }

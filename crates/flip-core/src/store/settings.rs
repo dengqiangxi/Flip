@@ -574,7 +574,7 @@ impl Default for UpdateSettings {
         Self {
             enabled: true,
             auto_check_on_launch: false,
-            endpoint_url: String::new(),
+            endpoint_url: crate::updater::DEFAULT_UPDATE_ENDPOINT.into(),
             public_key: String::new(),
             skipped_version: None,
             last_checked_at: None,

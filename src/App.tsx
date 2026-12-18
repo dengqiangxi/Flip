@@ -2705,8 +2705,7 @@ export const App: React.FC = () => {
       !bootstrap ||
       bootstrap.smokeMode ||
       !settings?.updates?.enabled ||
-      !settings?.updates?.autoCheckOnLaunch ||
-      !settings?.updates?.endpointUrl?.trim()
+      !settings?.updates?.autoCheckOnLaunch
     ) {
       return;
     }
