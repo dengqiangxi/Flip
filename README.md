@@ -21,6 +21,12 @@
 
 > **Platform status**: Currently a **macOS 13+ (Apple Silicon)** preview. The Rust core is structured for cross-platform expansion; Linux and Windows ports are on the [Roadmap](#roadmap).
 
+<p align="center">
+  <img src="docs/assets/demo.gif" alt="flip demo: MCP 2x2 cluster split, interactive approval modal, outlier highlight, and batch broadcast with PROD guard" width="960" />
+  <br />
+  <sub><em>Live demo: MCP <code>open_group_split</code> (4-node cluster) → interactive approval modal → parallel reload with outlier highlight → docked Batch Command Bar with PROD guard.</em></sub>
+</p>
+
 ---
 
 ## Highlights

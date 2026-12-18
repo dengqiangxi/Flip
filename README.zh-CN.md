@@ -21,6 +21,12 @@
 
 > **当前平台状态**：首发预览版面向 **macOS 13+（Apple Silicon）**。Rust 核心已按跨平台分层设计，Linux 与 Windows 适配见下方 [路线图](#路线图)。
 
+<p align="center">
+  <img src="docs/assets/demo.gif" alt="flip 实机演示：MCP 触发 2×2 集群分屏、人工审批弹窗、异常节点高亮与 PROD 批量广播护栏" width="960" />
+  <br />
+  <sub><em>实机录屏：MCP <code>open_group_split</code> 一键 4 节点分屏 → 人工写操作审批弹窗 → 并发重载与异常节点高亮 → 底部批量命令栏与 PROD 生产二次确认护栏。</em></sub>
+</p>
+
 ---
 
 ## 核心特性
