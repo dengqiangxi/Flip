@@ -654,6 +654,108 @@ async fn m6_rmcp_duplex_e2e_auth_scopes_read_exec_truncation_danger_and_audit() 
         "truncated output exceeded maxBytes: {tail_val}"
     );
 
+    // 17b. Cluster `broadcast_command` across 2 live PTY sessions:
+    //   (a) parallel execution groups identical outputs cleanly (`allIdentical=true`)
+    //   (b) canary + failFast halts immediately after node #0 fails and skips node #1
+    let session2 = sessions
+        .create_local_session(flip_core::pty::LocalPtyOptions {
+            shell: Some("/bin/sh".into()),
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        })
+        .unwrap();
+    let session_id_2 = session2.session_id.clone();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let mut rx_appr_bc1 = mcp.subscribe_approvals();
+    let mcp_c = Arc::clone(&mcp);
+    let bc1_task = tokio::spawn(async move {
+        let req = tokio::time::timeout(Duration::from_secs(5), rx_appr_bc1.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match req.detail {
+            McpApprovalKind::ToolConfirm { tool, .. } => {
+                assert_eq!(tool, "broadcast_command");
+                mcp_c.respond_approval(
+                    &req.request_id,
+                    McpApprovalDecision {
+                        approved: true,
+                        granted_scopes: vec![],
+                        allow_session_prefix: None,
+                        trust_client_for_run: false,
+                    },
+                );
+            }
+            other => panic!("expected broadcast_command ToolConfirm, got {other:?}"),
+        }
+    });
+    let bc_ok_res = client
+        .call_tool(tool_params(
+            "broadcast_command",
+            serde_json::json!({
+                "sessionIds": [session_id, session_id_2],
+                "command": "echo CLUSTER_BROADCAST_OK",
+                "strategy": "parallel",
+                "bringToFront": false,
+                "timeoutSecs": 8
+            }),
+        ))
+        .await
+        .unwrap();
+    bc1_task.await.unwrap();
+    let (is_err, bc_ok_val) = extract_tool_json(&bc_ok_res);
+    assert!(!is_err, "broadcast_command parallel failed: {bc_ok_val}");
+    assert_eq!(bc_ok_val["summary"]["total"], 2);
+    assert_eq!(bc_ok_val["summary"]["succeeded"], 2);
+    assert_eq!(bc_ok_val["summary"]["allIdentical"], true);
+    assert_eq!(bc_ok_val["summary"]["uniqueOutputGroups"], 1);
+    assert_eq!(bc_ok_val["outputGroups"][0]["count"], 2);
+    assert_eq!(bc_ok_val["outputGroups"][0]["sampleOutput"], "CLUSTER_BROADCAST_OK");
+    assert_eq!(bc_ok_val["outliers"].as_array().unwrap().len(), 0);
+
+    let mut rx_appr_bc2 = mcp.subscribe_approvals();
+    let mcp_c = Arc::clone(&mcp);
+    let bc2_task = tokio::spawn(async move {
+        let req = tokio::time::timeout(Duration::from_secs(5), rx_appr_bc2.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(req.detail, McpApprovalKind::ToolConfirm { .. }));
+        mcp_c.respond_approval(
+            &req.request_id,
+            McpApprovalDecision {
+                approved: true,
+                granted_scopes: vec![],
+                allow_session_prefix: None,
+                trust_client_for_run: false,
+            },
+        );
+    });
+    let bc_canary_res = client
+        .call_tool(tool_params(
+            "broadcast_command",
+            serde_json::json!({
+                "sessionIds": [session_id, session_id_2],
+                "command": "false",
+                "strategy": "canary",
+                "failFast": true,
+                "bringToFront": false,
+                "timeoutSecs": 8
+            }),
+        ))
+        .await
+        .unwrap();
+    bc2_task.await.unwrap();
+    let (is_err, bc_canary_val) = extract_tool_json(&bc_canary_res);
+    assert!(!is_err, "broadcast_command canary call errored: {bc_canary_val}");
+    assert_eq!(bc_canary_val["summary"]["total"], 1);
+    assert_eq!(bc_canary_val["summary"]["failed"], 1);
+    assert_eq!(bc_canary_val["summary"]["skipped"], 1);
+    assert_eq!(bc_canary_val["summary"]["abortedByFailFast"], true);
+    assert_eq!(bc_canary_val["skipped"][0]["sessionId"], session_id_2);
+
     // 18. Audit log records every call with <= 1 KiB redacted summary and ZERO secrets
     let audits = store.list_mcp_audit_logs(100).unwrap();
     assert!(audits.len() >= 6, "expected >=6 audit rows, got {}", audits.len());

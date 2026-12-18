@@ -1248,6 +1248,7 @@ export interface McpSplitGroupOpenedEvent {
   clientName: string;
   bringToFront?: boolean;
   groupPath?: string | null;
+  enableBroadcast?: boolean;
 }
 
 export interface McpServerRuntimeStatus {

@@ -163,7 +163,7 @@ impl ServerHandler for FlipMcpProxy {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "flip local-first terminal & SSH MCP server. Credentials are never exposed. Prefer sftp_patch_file (with backup=true) for remote config edits. When operating on multiple hosts in the same group, prefer open_group_split (or sequential connect_host calls, which flip auto-splits into one shared tab).",
+                "flip local-first terminal & SSH MCP server. Credentials are never exposed. For single-host config edits prefer sftp_patch_file (backup=true). For cluster / multi-host group workflows: use open_group_split to connect and tile hosts side-by-side (auto-paginated into readable split tabs), get_group_stats for concurrent CPU/memory/disk health summaries, broadcast_command for concurrent cluster checks or canary/serial rollouts with automatic output-group diffing, and broadcast_sftp_patch for cluster-wide config patches with unified Diff approval, .bak backup, canary rollout, and verifyCommand auto-rollback.",
             )
     }
 

@@ -273,7 +273,10 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
             )}
           </div>
 
-          {(d.tool === 'sftp_write_file' || d.tool === 'sftp_patch_file') && d.summary.includes('\n') ? (
+          {(d.tool === 'sftp_write_file' ||
+            d.tool === 'sftp_patch_file' ||
+            d.tool === 'broadcast_sftp_patch') &&
+          d.summary.includes('\n') ? (
             <div className="mcp-diff-preview mono-sm" role="region" aria-label="Diff preview">
               {d.summary.split('\n').map((line, idx) => {
                 const cls = line.startsWith('+ ')
@@ -282,7 +285,11 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
                     ? 'is-del'
                     : line.startsWith('@@ ')
                       ? 'is-hunk'
-                      : line.startsWith('File: ') || line.startsWith('Backup: ')
+                      : line.startsWith('File: ') ||
+                          line.startsWith('Backup: ') ||
+                          line.startsWith('Verify: ') ||
+                          line.startsWith('Targets:') ||
+                          line.startsWith('Pre-check ')
                         ? 'is-meta'
                         : '';
                 return (

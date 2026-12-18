@@ -1040,6 +1040,147 @@ pub fn apply_text_patches(original: &str, hunks: &[TextPatchHunk]) -> Result<(St
     Ok((current, total_replacements))
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BroadcastHostCommandResult {
+    pub session_id: String,
+    pub host_id: Option<String>,
+    pub host_label: String,
+    pub exit_code: Option<i32>,
+    pub output: String,
+    pub bytes: usize,
+    pub truncated: bool,
+    pub timed_out: bool,
+    pub duration_ms: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BroadcastOutputGroup {
+    pub count: usize,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub hosts: Vec<String>,
+    pub sample_output: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BroadcastExecutionSummary {
+    pub total: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub timed_out: usize,
+    pub skipped: usize,
+    pub all_identical: bool,
+    pub unique_output_groups: usize,
+    pub strategy: String,
+    pub aborted_by_fail_fast: bool,
+}
+
+/// Group multi-host command outputs by `(exit_code, timed_out, normalized_output)` so AI and
+/// operators immediately see whether a cluster is consistent and which outlier hosts diverged.
+pub fn summarize_broadcast_results(
+    results: &[BroadcastHostCommandResult],
+    strategy: &str,
+    skipped_count: usize,
+    aborted_by_fail_fast: bool,
+) -> (
+    BroadcastExecutionSummary,
+    Vec<BroadcastOutputGroup>,
+    Vec<String>,
+) {
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    let mut timed_out = 0usize;
+
+    // Key: (exit_code, timed_out, error_or_trimmed_output) -> index in `groups`
+    let mut group_index: std::collections::HashMap<(Option<i32>, bool, String), usize> =
+        std::collections::HashMap::new();
+    let mut groups: Vec<BroadcastOutputGroup> = Vec::new();
+
+    for r in results {
+        let is_ok = r.error.is_none() && !r.timed_out && r.exit_code == Some(0);
+        if r.timed_out {
+            timed_out += 1;
+            failed += 1;
+        } else if is_ok {
+            succeeded += 1;
+        } else {
+            failed += 1;
+        }
+
+        let norm = if let Some(ref err) = r.error {
+            format!("[error] {}", err.trim())
+        } else {
+            r.output.trim().to_string()
+        };
+        let key = (r.exit_code, r.timed_out, norm.clone());
+        if let Some(&idx) = group_index.get(&key) {
+            groups[idx].count += 1;
+            groups[idx].hosts.push(r.host_label.clone());
+        } else {
+            let idx = groups.len();
+            group_index.insert(key, idx);
+            let mut sample = norm;
+            if sample.len() > 2048 {
+                let mut cut = 2048;
+                while cut > 0 && !sample.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                sample.truncate(cut);
+                sample.push_str("…");
+            }
+            groups.push(BroadcastOutputGroup {
+                count: 1,
+                exit_code: r.exit_code,
+                timed_out: r.timed_out,
+                hosts: vec![r.host_label.clone()],
+                sample_output: sample,
+            });
+        }
+    }
+
+    // Sort descending by count, preferring exit_code == Some(0) on ties, then host name
+    groups.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| (b.exit_code == Some(0)).cmp(&(a.exit_code == Some(0))))
+            .then_with(|| a.hosts.first().cmp(&b.hosts.first()))
+    });
+
+    // Outliers: any host outside the majority group (when > 1 distinct group) OR any failed/timed_out host
+    let mut outlier_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    if groups.len() > 1 {
+        for g in groups.iter().skip(1) {
+            for h in &g.hosts {
+                outlier_set.insert(h.clone());
+            }
+        }
+    }
+    for r in results {
+        if r.error.is_some() || r.timed_out || r.exit_code != Some(0) {
+            outlier_set.insert(r.host_label.clone());
+        }
+    }
+
+    let all_identical = !results.is_empty() && groups.len() == 1 && failed == 0 && skipped_count == 0;
+    let summary = BroadcastExecutionSummary {
+        total: results.len(),
+        succeeded,
+        failed,
+        timed_out,
+        skipped: skipped_count,
+        all_identical,
+        unique_output_groups: groups.len(),
+        strategy: strategy.to_string(),
+        aborted_by_fail_fast,
+    };
+
+    (summary, groups, outlier_set.into_iter().collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1177,5 +1318,40 @@ mod tests {
         assert!(is_catastrophic_command("reboot"));
         assert!(!is_catastrophic_command("nginx -t && nginx -s reload"));
         assert!(!is_catastrophic_command("curl -sI http://127.0.0.1"));
+    }
+
+    #[test]
+    fn summarize_broadcast_results_groups_identical_outputs_and_flags_outliers() {
+        let mk = |label: &str, code: Option<i32>, out: &str, timed_out: bool| {
+            BroadcastHostCommandResult {
+                session_id: format!("sid-{label}"),
+                host_id: Some(format!("hid-{label}")),
+                host_label: label.into(),
+                exit_code: code,
+                output: out.into(),
+                bytes: out.len(),
+                truncated: false,
+                timed_out,
+                duration_ms: 42,
+                error: None,
+            }
+        };
+        let results = vec![
+            mk("es-01", Some(0), "green 3 nodes\n", false),
+            mk("es-02", Some(0), "green 3 nodes", false),
+            mk("es-03", Some(1), "disk 96% full", false),
+            mk("es-04", None, "", true),
+        ];
+        let (summary, groups, outliers) =
+            summarize_broadcast_results(&results, "parallel", 0, false);
+        assert_eq!(summary.total, 4);
+        assert_eq!(summary.succeeded, 2);
+        assert_eq!(summary.failed, 2);
+        assert_eq!(summary.timed_out, 1);
+        assert!(!summary.all_identical);
+        assert_eq!(summary.unique_output_groups, 3);
+        assert_eq!(groups[0].count, 2);
+        assert_eq!(groups[0].hosts, vec!["es-01", "es-02"]);
+        assert_eq!(outliers, vec!["es-03", "es-04"]);
     }
 }

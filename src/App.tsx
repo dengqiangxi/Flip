@@ -10,6 +10,7 @@ import type {
   ConfirmCloseRequest,
   ConnectionLogEntry,
   ContainerTarget,
+  EnvTag,
   GroupRecord,
   HostChainRecord,
   HostRecord,
@@ -852,6 +853,16 @@ export const App: React.FC = () => {
               title: info.title,
             }));
             const root = buildBalancedSplitTree(panes, ev.direction);
+            const inferredEnvs = ev.sessions
+              .map((s) => inferEnvFromText(`${ev.groupPath ?? ''} ${s.title}`))
+              .filter((e): e is EnvTag => Boolean(e));
+            const derivedEnv: EnvTag | undefined = inferredEnvs.includes('prod')
+              ? 'prod'
+              : inferredEnvs.includes('staging')
+                ? 'staging'
+                : inferredEnvs.includes('dev')
+                  ? 'dev'
+                  : (inferredEnvs[0] ?? inferEnvFromText(ev.title));
             const tab: TabState = {
               id: nextUiId('tab'),
               title: ev.title,
@@ -859,6 +870,7 @@ export const App: React.FC = () => {
               activePaneId: panes[0].id,
               mcpClientName: ev.clientName,
               mcpGroupPath: ev.groupPath?.trim() || null,
+              envTag: derivedEnv,
             };
             // Ensure each sessionId is mounted in at most ONE TerminalPane across all tabs
             setTabs((prev) => {
@@ -879,6 +891,15 @@ export const App: React.FC = () => {
               }
               return [...cleaned, tab];
             });
+            if (ev.enableBroadcast && panes.length > 1) {
+              setBroadcastByTab((prev) => ({
+                ...prev,
+                [tab.id]: {
+                  mode: 'all',
+                  selectedPaneIds: panes.map((p) => p.id),
+                },
+              }));
+            }
             setActiveTabId(tab.id);
             setActiveSection('terminals');
           }),
