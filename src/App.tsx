@@ -130,6 +130,7 @@ import {
 import { Sidebar, inferEnvFromText, inferHostEnv } from './components/Sidebar';
 import { TabBar } from './components/TabBar';
 import { SplitView } from './components/SplitView';
+import { BatchCommandBar } from './components/BatchCommandBar';
 import { CommandPalette, type PaletteCommand } from './components/CommandPalette';
 import type { SettingsTab } from './components/SettingsModal';
 import { PasteConfirmModal } from './components/PasteConfirmModal';
@@ -223,6 +224,7 @@ export const App: React.FC = () => {
   const [zoomedPaneByTab, setZoomedPaneByTab] = useState<Record<string, string | null>>({});
   const [broadcastByTab, setBroadcastByTab] = useState<Record<string, BroadcastTabState>>({});
   const [broadcastProdConfirmTabId, setBroadcastProdConfirmTabId] = useState<string | null>(null);
+  const [batchBarOpen, setBatchBarOpen] = useState(false);
   const [snippetToRun, setSnippetToRun] = useState<SnippetRecord | null>(null);
   const [workspacePresets, setWorkspacePresets] = useState<WorkspacePresetRecord[]>([]);
   const [savePresetOpen, setSavePresetOpen] = useState(false);
@@ -2135,11 +2137,58 @@ export const App: React.FC = () => {
           ? script
           : `${script}\n`
         : script;
-      void sendTerminalInput(activeSessionId, payload);
+      const curTab = tabs.find((tb) => tb.id === activeTabId);
+      const bc = curTab ? broadcastByTab[curTab.id] : undefined;
+      let targetIds: string[] = [];
+      if (curTab && bc && bc.mode !== 'off') {
+        const panes = collectPanes(curTab.root);
+        const bcPanes =
+          bc.mode === 'all'
+            ? panes
+            : bc.selectedPaneIds.includes(curTab.activePaneId)
+              ? panes.filter((p) => bc.selectedPaneIds.includes(p.id))
+              : [];
+        targetIds = bcPanes
+          .filter((p) => {
+            const st = sessions[p.sessionId]?.state;
+            return st !== 'exited' && st !== 'failed' && st !== 'closed';
+          })
+          .map((p) => p.sessionId);
+      }
+      if (targetIds.length > 1) {
+        void Promise.allSettled(targetIds.map((sid) => sendTerminalInput(sid, payload))).then(
+          (results) => {
+            const okCount = results.filter((r) => r.status === 'fulfilled').length;
+            const failCount = results.length - okCount;
+            pushToast(
+              `${t('batch.snippetBroadcastToast')} ${okCount}${failCount > 0 ? ` (${failCount} failed)` : ''}`,
+              failCount > 0 ? 'warn' : 'ok',
+            );
+          },
+        );
+      } else {
+        void sendTerminalInput(activeSessionId, payload);
+      }
       setActiveSection('terminals');
       paneHandlesRef.current.get(activeSessionId)?.focus();
     },
-    [activeSessionId],
+    [activeSessionId, tabs, activeTabId, broadcastByTab, sessions, pushToast, t],
+  );
+
+  const handleSendBatchCommand = useCallback(
+    async (sessionIds: string[], payload: string, summaryLabel: string) => {
+      if (sessionIds.length === 0) return;
+      const results = await Promise.allSettled(
+        sessionIds.map((sid) => sendTerminalInput(sid, payload)),
+      );
+      const okCount = results.filter((r) => r.status === 'fulfilled').length;
+      const failCount = results.length - okCount;
+      pushToast(
+        `${t('batch.sentToast')} ${okCount} (${summaryLabel})${failCount > 0 ? ` · ${failCount} failed` : ''}`,
+        failCount > 0 ? 'warn' : 'ok',
+      );
+    },
+    [pushToast, t],
   );
 
   const handleRunSnippet = useCallback(
@@ -2624,6 +2673,20 @@ export const App: React.FC = () => {
         !historyOpen &&
         (e.metaKey || e.ctrlKey) &&
         e.shiftKey &&
+        e.key.toLowerCase() === 'e'
+      ) {
+        e.preventDefault();
+        if (activeSectionRef.current !== 'terminals') {
+          setActiveSection('terminals');
+          setBatchBarOpen(true);
+        } else {
+          setBatchBarOpen((v) => !v);
+        }
+      } else if (
+        !paletteOpen &&
+        !historyOpen &&
+        (e.metaKey || e.ctrlKey) &&
+        e.shiftKey &&
         e.key === 'Enter'
       ) {
         e.preventDefault();
@@ -2923,6 +2986,20 @@ export const App: React.FC = () => {
         run: () => handleCycleBroadcast(),
       },
       {
+        id: 'toggle-batch-bar',
+        label: t('batch.title'),
+        shortcut: '⌘⇧E',
+        keywords: 'batch compose broadcast send multi command 批量 群发 撰写栏',
+        run: () => {
+          if (activeSectionRef.current !== 'terminals') {
+            setActiveSection('terminals');
+            setBatchBarOpen(true);
+          } else {
+            setBatchBarOpen((v) => !v);
+          }
+        },
+      },
+      {
         id: 'toggle-highlight',
         label: t('highlight.enable'),
         keywords: 'highlight keyword regex color error warn',
@@ -3178,6 +3255,7 @@ export const App: React.FC = () => {
           isActiveTabSplit={isActiveTabSplit}
           isActivePaneZoomed={isActivePaneZoomed}
           broadcastMode={activeTabObj ? (broadcastByTab[activeTabObj.id]?.mode ?? 'off') : 'off'}
+          batchBarOpen={activeSection === 'terminals' && batchBarOpen}
           presets={workspacePresets}
           t={t}
           onSelectTab={(id) => {
@@ -3199,6 +3277,14 @@ export const App: React.FC = () => {
           onToggleSidebar={handleToggleSidebar}
           onToggleZoom={() => handleToggleZoomPane()}
           onCycleBroadcast={() => handleCycleBroadcast()}
+          onToggleBatchBar={() => {
+            if (activeSection !== 'terminals') {
+              setActiveSection('terminals');
+              setBatchBarOpen(true);
+            } else {
+              setBatchBarOpen((v) => !v);
+            }
+          }}
           onSavePreset={() => {
             setSavePresetName('');
             setSavePresetOpen(true);
@@ -3440,6 +3526,24 @@ export const App: React.FC = () => {
               </div>
             );
           })}
+          <BatchCommandBar
+            open={activeSection === 'terminals' && batchBarOpen}
+            tabs={tabs}
+            activeTabId={activeTabId}
+            sessions={sessions}
+            broadcastByTab={broadcastByTab}
+            hosts={hosts}
+            groups={groups}
+            snippets={snippets}
+            t={t}
+            onSendBatch={handleSendBatchCommand}
+            onClose={() => {
+              setBatchBarOpen(false);
+              if (activeSessionId) {
+                requestAnimationFrame(() => paneHandlesRef.current.get(activeSessionId)?.focus());
+              }
+            }}
+          />
           </div>
         </div>
       </main>

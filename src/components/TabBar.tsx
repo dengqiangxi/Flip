@@ -11,6 +11,7 @@ import {
   Radio,
   Rows2,
   Search,
+  Send,
   Trash2,
   X,
 } from 'lucide-react';
@@ -26,6 +27,7 @@ interface TabBarProps {
   isActiveTabSplit: boolean;
   isActivePaneZoomed: boolean;
   broadcastMode?: 'off' | 'all' | 'selected';
+  batchBarOpen?: boolean;
   presets?: WorkspacePresetRecord[];
   t: (key: I18nKey) => string;
   onSelectTab: (tabId: string) => void;
@@ -44,6 +46,7 @@ interface TabBarProps {
   onToggleSidebar: () => void;
   onToggleZoom: () => void;
   onCycleBroadcast?: () => void;
+  onToggleBatchBar?: () => void;
   onSavePreset?: () => void;
   onLaunchPreset?: (preset: WorkspacePresetRecord) => void;
   onDeletePreset?: (id: string) => void;
@@ -61,6 +64,7 @@ export const TabBar: React.FC<TabBarProps> = ({
   isActiveTabSplit,
   isActivePaneZoomed,
   broadcastMode = 'off',
+  batchBarOpen = false,
   presets = [],
   t,
   onSelectTab,
@@ -79,6 +83,7 @@ export const TabBar: React.FC<TabBarProps> = ({
   onToggleSidebar,
   onToggleZoom,
   onCycleBroadcast,
+  onToggleBatchBar,
   onSavePreset,
   onLaunchPreset,
   onDeletePreset,
@@ -382,6 +387,16 @@ export const TabBar: React.FC<TabBarProps> = ({
             onClick={onCycleBroadcast}
           >
             <Radio size={14} strokeWidth={1.7} />
+          </button>
+        )}
+        {onToggleBatchBar && (
+          <button
+            type="button"
+            className={`icon-btn ${batchBarOpen ? 'is-active' : ''}`}
+            title={t('batch.shortcutHint')}
+            onClick={onToggleBatchBar}
+          >
+            <Send size={13} strokeWidth={1.7} />
           </button>
         )}
         {(isActiveTabSplit || isActivePaneZoomed) && (

@@ -1,0 +1,561 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  Check,
+  Code2,
+  CornerDownLeft,
+  Radio,
+  Send,
+  X,
+} from 'lucide-react';
+import type {
+  BroadcastTabState,
+  GroupRecord,
+  HostRecord,
+  SessionInfo,
+  SnippetRecord,
+  TabState,
+} from '../types';
+import type { I18nKey } from '../lib/i18n';
+import { collectPanes } from '../state/workspace';
+import { isDangerousSnippet } from '../lib/highlighter';
+import { inferEnvFromText, inferHostEnv } from './Sidebar';
+
+export type BatchTargetScope = 'currentSplit' | 'allSsh' | 'allTabs' | 'custom';
+
+interface TargetSessionEntry {
+  sessionId: string;
+  paneId: string;
+  tabId: string;
+  tabTitle: string;
+  label: string;
+  kind: SessionInfo['kind'];
+  isSsh: boolean;
+  isProd: boolean;
+  hostId: string | null;
+  groupPath: string | null;
+}
+
+interface BatchCommandBarProps {
+  open: boolean;
+  tabs: TabState[];
+  activeTabId: string;
+  sessions: Record<string, SessionInfo>;
+  broadcastByTab: Record<string, BroadcastTabState>;
+  hosts: HostRecord[];
+  groups: GroupRecord[];
+  snippets: SnippetRecord[];
+  t: (key: I18nKey) => string;
+  onSendBatch: (sessionIds: string[], payload: string, summaryLabel: string) => Promise<void>;
+  onClose: () => void;
+}
+
+const HISTORY_STORAGE_KEY = 'flip.batchCommandHistory.v1';
+
+function loadHistory(): string[] {
+  try {
+    const raw = window.localStorage.getItem(HISTORY_STORAGE_KEY);
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr.filter((x): x is string => typeof x === 'string').slice(0, 30) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveHistory(items: string[]): void {
+  try {
+    window.localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(items.slice(0, 30)));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function buildGroupPathMap(groups: GroupRecord[]): Map<string, string> {
+  const byId = new Map(groups.map((g) => [g.id, g]));
+  const out = new Map<string, string>();
+  for (const g of groups) {
+    const parts: string[] = [g.label];
+    let cur = g.parentGroupId;
+    let depth = 0;
+    while (cur && depth < 10) {
+      const parent = byId.get(cur);
+      if (!parent) break;
+      parts.push(parent.label);
+      cur = parent.parentGroupId;
+      depth += 1;
+    }
+    parts.reverse();
+    out.set(g.id, parts.join('/'));
+  }
+  return out;
+}
+
+export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
+  open,
+  tabs,
+  activeTabId,
+  sessions,
+  broadcastByTab,
+  hosts,
+  groups,
+  snippets,
+  t,
+  onSendBatch,
+  onClose,
+}) => {
+  const [scope, setScope] = useState<BatchTargetScope>('currentSplit');
+  const [customIds, setCustomIds] = useState<string[]>([]);
+  const [command, setCommand] = useState('');
+  const [sendEnter, setSendEnter] = useState(true);
+  const [snippetMenuOpen, setSnippetMenuOpen] = useState(false);
+  const [confirmPendingKey, setConfirmPendingKey] = useState<string | null>(null);
+  const [sending, setSending] = useState(false);
+  const [history, setHistory] = useState<string[]>(() => loadHistory());
+  const [historyIdx, setHistoryIdx] = useState<number>(-1);
+
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const wasOpenRef = useRef(false);
+
+  const hostMap = useMemo(() => new Map(hosts.map((h) => [h.id, h])), [hosts]);
+  const groupPathMap = useMemo(() => buildGroupPathMap(groups), [groups]);
+
+  // Enumerate all running sessions across all open tabs
+  const allTargets = useMemo<TargetSessionEntry[]>(() => {
+    const seen = new Set<string>();
+    const list: TargetSessionEntry[] = [];
+    for (const tb of tabs) {
+      const tabTitle = tb.customTitle || tb.title;
+      for (const pane of collectPanes(tb.root)) {
+        const sess = sessions[pane.sessionId];
+        if (!sess || sess.state !== 'running' || seen.has(sess.sessionId)) continue;
+        seen.add(sess.sessionId);
+        const host = sess.hostId ? hostMap.get(sess.hostId) : undefined;
+        const isSsh = sess.kind === 'ssh' || sess.kind === 'mosh';
+        const isProd =
+          tb.envTag === 'prod' ||
+          (host ? inferHostEnv(host) === 'prod' : inferEnvFromText(sess.title) === 'prod');
+        const groupPath = host?.groupId
+          ? (groupPathMap.get(host.groupId) ?? null)
+          : (tb.mcpGroupPath ?? null);
+        list.push({
+          sessionId: sess.sessionId,
+          paneId: pane.id,
+          tabId: tb.id,
+          tabTitle,
+          label: sess.title || pane.title,
+          kind: sess.kind,
+          isSsh,
+          isProd,
+          hostId: sess.hostId,
+          groupPath,
+        });
+      }
+    }
+    return list;
+  }, [tabs, sessions, hostMap, groupPathMap]);
+
+  const activeTabTargets = useMemo(() => {
+    const activeTab = tabs.find((tb) => tb.id === activeTabId);
+    if (!activeTab) return [];
+    const bc = broadcastByTab[activeTab.id];
+    const inTab = allTargets.filter((x) => x.tabId === activeTab.id);
+    if (bc?.mode === 'selected' && bc.selectedPaneIds.length > 0) {
+      const sel = new Set(bc.selectedPaneIds);
+      const filtered = inTab.filter((x) => sel.has(x.paneId));
+      return filtered.length > 0 ? filtered : inTab;
+    }
+    return inTab;
+  }, [tabs, activeTabId, allTargets, broadcastByTab]);
+
+  const allSshTargets = useMemo(() => allTargets.filter((x) => x.isSsh), [allTargets]);
+
+  // Distinct active host groups for one-click group selection in custom mode
+  const activeHostGroups = useMemo(() => {
+    const byGroup = new Map<string, string[]>();
+    for (const item of allTargets) {
+      if (!item.groupPath) continue;
+      const arr = byGroup.get(item.groupPath) ?? [];
+      arr.push(item.sessionId);
+      byGroup.set(item.groupPath, arr);
+    }
+    return Array.from(byGroup.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+  }, [allTargets]);
+
+  // Choose the smartest default scope when opening the bar & focus editor
+  useEffect(() => {
+    if (open && !wasOpenRef.current) {
+      if (activeTabTargets.length >= 2) {
+        setScope('currentSplit');
+      } else if (allSshTargets.length >= 2) {
+        setScope('allSsh');
+      } else if (allTargets.length >= 2) {
+        setScope('allTabs');
+      } else {
+        setScope('currentSplit');
+      }
+      setCustomIds((prev) => {
+        const live = new Set(allTargets.map((x) => x.sessionId));
+        const kept = prev.filter((id) => live.has(id));
+        return kept.length > 0 ? kept : allTargets.map((x) => x.sessionId);
+      });
+      setConfirmPendingKey(null);
+      setSnippetMenuOpen(false);
+      setHistoryIdx(-1);
+      requestAnimationFrame(() => textareaRef.current?.focus());
+    }
+    wasOpenRef.current = open;
+  }, [open, activeTabTargets.length, allSshTargets.length, allTargets]);
+
+  // Prune customIds whenever sessions close
+  useEffect(() => {
+    const live = new Set(allTargets.map((x) => x.sessionId));
+    setCustomIds((prev) => {
+      const next = prev.filter((id) => live.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [allTargets]);
+
+  const resolvedTargets = useMemo<TargetSessionEntry[]>(() => {
+    if (scope === 'currentSplit') return activeTabTargets;
+    if (scope === 'allSsh') return allSshTargets;
+    if (scope === 'allTabs') return allTargets;
+    const picked = new Set(customIds);
+    return allTargets.filter((x) => picked.has(x.sessionId));
+  }, [scope, activeTabTargets, allSshTargets, allTargets, customIds]);
+
+  const trimmedCmd = command.trim();
+  const dangerousCmd = trimmedCmd.length > 0 && isDangerousSnippet(trimmedCmd);
+  const prodTargets = useMemo(
+    () => resolvedTargets.filter((x) => x.isProd),
+    [resolvedTargets],
+  );
+  const needsSafetyConfirm =
+    resolvedTargets.length > 0 &&
+    (sendEnter || command.includes('\n')) &&
+    (dangerousCmd || (prodTargets.length >= 2 && resolvedTargets.length >= 2));
+
+  const confirmKey = `${trimmedCmd}|${resolvedTargets.map((x) => x.sessionId).join(',')}|${sendEnter}`;
+  const awaitingConfirm = needsSafetyConfirm && confirmPendingKey === confirmKey;
+
+  useEffect(() => {
+    setConfirmPendingKey(null);
+  }, [confirmKey]);
+
+  useEffect(() => {
+    if (!snippetMenuOpen) return;
+    const onDocDown = () => setSnippetMenuOpen(false);
+    document.addEventListener('mousedown', onDocDown);
+    return () => document.removeEventListener('mousedown', onDocDown);
+  }, [snippetMenuOpen]);
+
+  if (!open) return null;
+
+  const toggleCustomId = (sid: string) => {
+    setCustomIds((prev) =>
+      prev.includes(sid) ? prev.filter((id) => id !== sid) : [...prev, sid],
+    );
+  };
+
+  const handleDispatch = async () => {
+    if (!trimmedCmd || resolvedTargets.length === 0 || sending) return;
+    if (needsSafetyConfirm && confirmPendingKey !== confirmKey) {
+      setConfirmPendingKey(confirmKey);
+      return;
+    }
+    setSending(true);
+    setConfirmPendingKey(null);
+    const payload = sendEnter
+      ? command.endsWith('\n')
+        ? command
+        : `${command}\n`
+      : command;
+    const targetIds = resolvedTargets.map((x) => x.sessionId);
+    const labelPreview =
+      resolvedTargets.length <= 3
+        ? resolvedTargets.map((x) => x.label).join(', ')
+        : `${resolvedTargets
+            .slice(0, 2)
+            .map((x) => x.label)
+            .join(', ')} +${resolvedTargets.length - 2}`;
+    try {
+      await onSendBatch(targetIds, payload, labelPreview);
+      const nextHist = [command, ...history.filter((h) => h !== command)].slice(0, 30);
+      setHistory(nextHist);
+      saveHistory(nextHist);
+      setHistoryIdx(-1);
+      setCommand('');
+      requestAnimationFrame(() => textareaRef.current?.focus());
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleBroadcastCtrlC = async () => {
+    if (resolvedTargets.length === 0 || sending) return;
+    setSending(true);
+    try {
+      await onSendBatch(
+        resolvedTargets.map((x) => x.sessionId),
+        '\x03',
+        `Ctrl+C → ${resolvedTargets.length}`,
+      );
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'e') {
+      e.preventDefault();
+      e.stopPropagation();
+      onClose();
+      return;
+    }
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      if (snippetMenuOpen) {
+        setSnippetMenuOpen(false);
+      } else {
+        onClose();
+      }
+      return;
+    }
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      void handleDispatch();
+      return;
+    }
+    // Up/Down history recall when cursor is on the first line (or input is empty)
+    if (e.key === 'ArrowUp' && history.length > 0) {
+      const ta = e.currentTarget;
+      const beforeCursor = ta.value.slice(0, ta.selectionStart);
+      if (!beforeCursor.includes('\n')) {
+        e.preventDefault();
+        const nextIdx = Math.min(history.length - 1, historyIdx + 1);
+        setHistoryIdx(nextIdx);
+        setCommand(history[nextIdx]);
+      }
+    } else if (e.key === 'ArrowDown' && historyIdx >= 0) {
+      const ta = e.currentTarget;
+      const afterCursor = ta.value.slice(ta.selectionEnd);
+      if (!afterCursor.includes('\n')) {
+        e.preventDefault();
+        const nextIdx = historyIdx - 1;
+        setHistoryIdx(nextIdx);
+        setCommand(nextIdx >= 0 ? history[nextIdx] : '');
+      }
+    }
+  };
+
+  return (
+    <div className="batch-compose-bar" role="region" aria-label={t('batch.title')}>
+      <div className="batch-compose-header">
+        <div className="batch-compose-title-row">
+          <span className="batch-compose-badge">
+            <Radio size={11} strokeWidth={2} />
+            <span>{t('batch.title')}</span>
+          </span>
+
+          <div className="batch-scope-seg" role="tablist">
+            <button
+              type="button"
+              className={`batch-scope-btn ${scope === 'currentSplit' ? 'active' : ''}`}
+              onClick={() => setScope('currentSplit')}
+            >
+              {t('batch.scopeCurrentSplit')} ({activeTabTargets.length})
+            </button>
+            <button
+              type="button"
+              className={`batch-scope-btn ${scope === 'allSsh' ? 'active' : ''}`}
+              onClick={() => setScope('allSsh')}
+            >
+              {t('batch.scopeAllSsh')} ({allSshTargets.length})
+            </button>
+            <button
+              type="button"
+              className={`batch-scope-btn ${scope === 'allTabs' ? 'active' : ''}`}
+              onClick={() => setScope('allTabs')}
+            >
+              {t('batch.scopeAllTabs')} ({allTargets.length})
+            </button>
+            <button
+              type="button"
+              className={`batch-scope-btn ${scope === 'custom' ? 'active' : ''}`}
+              onClick={() => setScope('custom')}
+            >
+              {t('batch.scopeCustom')} ({scope === 'custom' ? resolvedTargets.length : customIds.length})
+            </button>
+          </div>
+        </div>
+
+        <div className="batch-compose-tools">
+          <label className="batch-check-opt" title={t('batch.sendEnterHint')}>
+            <input
+              type="checkbox"
+              checked={sendEnter}
+              onChange={(e) => setSendEnter(e.target.checked)}
+            />
+            <span>{t('batch.sendEnter')}</span>
+          </label>
+
+          {snippets.length > 0 && (
+            <div className="batch-snippet-wrap" onMouseDown={(e) => e.stopPropagation()}>
+              <button
+                type="button"
+                className={`btn-ghost btn-xs ${snippetMenuOpen ? 'is-active' : ''}`}
+                onClick={() => setSnippetMenuOpen((v) => !v)}
+              >
+                <Code2 size={12} />
+                <span>{t('batch.insertSnippet')}</span>
+              </button>
+              {snippetMenuOpen && (
+                <div className="batch-snippet-popover">
+                  {snippets.slice(0, 20).map((sn) => (
+                    <button
+                      key={sn.id}
+                      type="button"
+                      className="batch-snippet-item"
+                      onClick={() => {
+                        setCommand((prev) =>
+                          prev.trim() ? `${prev.trimEnd()}\n${sn.script}` : sn.script,
+                        );
+                        setSnippetMenuOpen(false);
+                        requestAnimationFrame(() => textareaRef.current?.focus());
+                      }}
+                    >
+                      <strong>{sn.label}</strong>
+                      <span className="mono-xs truncate">{sn.script}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          <button
+            type="button"
+            className="btn-ghost btn-xs"
+            disabled={resolvedTargets.length === 0 || sending}
+            title={t('batch.ctrlCHint')}
+            onClick={() => void handleBroadcastCtrlC()}
+          >
+            ^C
+          </button>
+
+          <button
+            type="button"
+            className="icon-btn"
+            style={{ width: 24, height: 24 }}
+            title={`${t('auth.cancel')} (Esc)`}
+            onClick={onClose}
+          >
+            <X size={13} />
+          </button>
+        </div>
+      </div>
+
+      {scope === 'custom' && (
+        <div className="batch-custom-picker">
+          <div className="batch-custom-quick">
+            <button
+              type="button"
+              className="tag-chip"
+              onClick={() => setCustomIds(allTargets.map((x) => x.sessionId))}
+            >
+              {t('batch.selectAll')}
+            </button>
+            <button
+              type="button"
+              className="tag-chip"
+              onClick={() => setCustomIds(allSshTargets.map((x) => x.sessionId))}
+            >
+              {t('batch.onlySsh')}
+            </button>
+            <button
+              type="button"
+              className="tag-chip"
+              onClick={() => setCustomIds(activeTabTargets.map((x) => x.sessionId))}
+            >
+              {t('batch.scopeCurrentSplit')}
+            </button>
+            {activeHostGroups.map(([gp, sids]) => (
+              <button
+                key={gp}
+                type="button"
+                className="tag-chip"
+                onClick={() => setCustomIds(sids)}
+              >
+                {gp} ({sids.length})
+              </button>
+            ))}
+            <button type="button" className="tag-chip" onClick={() => setCustomIds([])}>
+              {t('batch.clearSelection')}
+            </button>
+          </div>
+          <div className="batch-target-chips">
+            {allTargets.map((item) => {
+              const checked = customIds.includes(item.sessionId);
+              return (
+                <button
+                  key={item.sessionId}
+                  type="button"
+                  className={`batch-target-chip ${checked ? 'active' : ''} ${item.isProd ? 'is-prod' : ''}`}
+                  onClick={() => toggleCustomId(item.sessionId)}
+                  title={`${item.tabTitle} · ${item.label}`}
+                >
+                  {checked && <Check size={10} strokeWidth={2.5} />}
+                  <span className={`batch-dot ${item.isSsh ? 'is-ssh' : 'is-local'}`} />
+                  <span className="truncate">{item.label}</span>
+                  {item.isProd && <span className="batch-prod-tag">PROD</span>}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {awaitingConfirm && (
+        <div className="batch-warn-bar">
+          <AlertTriangle size={13} />
+          <span>
+            {dangerousCmd
+              ? t('batch.dangerConfirmMsg')
+              : `${t('batch.prodConfirmMsg')} (${prodTargets.length} PROD / ${resolvedTargets.length})`}
+          </span>
+        </div>
+      )}
+
+      <div className="batch-compose-input-row">
+        <textarea
+          ref={textareaRef}
+          className="batch-compose-textarea mono-sm"
+          rows={2}
+          value={command}
+          placeholder={t('batch.placeholder')}
+          onChange={(e) => setCommand(e.target.value)}
+          onKeyDown={handleKeyDown}
+        />
+        <div className="batch-compose-send-col">
+          <button
+            type="button"
+            className={`${awaitingConfirm ? 'btn-danger' : 'btn-primary'} batch-send-btn`}
+            disabled={!trimmedCmd || resolvedTargets.length === 0 || sending}
+            onClick={() => void handleDispatch()}
+          >
+            <Send size={12} />
+            <span>
+              {awaitingConfirm
+                ? t('batch.confirmSend')
+                : `${t('batch.send')} (${resolvedTargets.length})`}
+            </span>
+          </button>
+          <span className="batch-kbd-hint muted-text">
+            <CornerDownLeft size={10} /> {t('batch.enterHint')}
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+};
