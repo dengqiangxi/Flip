@@ -199,6 +199,12 @@ pub struct SftpSettings {
     pub max_concurrent_transfers: u8,
     #[serde(default = "default_editor_cmd")]
     pub editor_command: String,
+    /// Remote auto-backup policy for editor saves: `"prod_and_unknown"` (default) | `"prod_only"` | `"always"` | `"never"`.
+    #[serde(default = "default_auto_backup_on_edit")]
+    pub auto_backup_on_edit: String,
+    /// Maximum number of `.flip-bak.<name>.<ts>` backups retained per edited file (default 5).
+    #[serde(default = "default_max_remote_backups")]
+    pub max_remote_backups_per_file: u8,
 }
 
 fn default_sftp_concurrency() -> u8 {
@@ -209,6 +215,14 @@ fn default_editor_cmd() -> String {
     "open -t".into()
 }
 
+fn default_auto_backup_on_edit() -> String {
+    "prod_and_unknown".into()
+}
+
+fn default_max_remote_backups() -> u8 {
+    5
+}
+
 impl Default for SftpSettings {
     fn default() -> Self {
         Self {
@@ -216,6 +230,8 @@ impl Default for SftpSettings {
             follow_cwd: true,
             max_concurrent_transfers: 4,
             editor_command: "open -t".into(),
+            auto_backup_on_edit: default_auto_backup_on_edit(),
+            max_remote_backups_per_file: default_max_remote_backups(),
         }
     }
 }

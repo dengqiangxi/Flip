@@ -181,12 +181,23 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
     const fileName = local.split('/').filter(Boolean).pop() || 'upload.bin';
     try {
       const summary = await sftpUploadPath(sftpSession.sftpId, local, cwd);
-      onNotify?.(
-        summary.dirsCreated > 0
-          ? `Uploaded ${fileName} (${summary.filesTransferred} files, ${summary.dirsCreated} dirs) -> ${cwd}`
-          : `Uploaded ${fileName} -> ${cwd}`,
-        'ok',
-      );
+      if (summary.outcome === 'cancelled') {
+        onNotify?.(`Upload cancelled: ${fileName} (existing remote files preserved)`, 'info');
+      } else if (summary.outcome === 'failed') {
+        setError(summary.failures?.[0]?.error || `Upload failed: ${fileName}`);
+      } else if (summary.outcome === 'partial_completed') {
+        onNotify?.(
+          `Uploaded ${summary.filesTransferred} file(s), ${summary.failedCount} failed -> ${cwd}`,
+          'warn',
+        );
+      } else {
+        onNotify?.(
+          summary.dirsCreated > 0
+            ? `Uploaded ${fileName} (${summary.filesTransferred} files, ${summary.dirsCreated} dirs) -> ${cwd}`
+            : `Uploaded ${fileName} -> ${cwd}`,
+          'ok',
+        );
+      }
       setUploadPath('');
       setShowUploadRow(false);
       void loadDir(sftpSession.sftpId, cwd);
@@ -213,12 +224,23 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
     try {
       const destDir = '~/Downloads';
       const summary = await sftpDownloadPath(sftpSession.sftpId, entry.path, destDir);
-      onNotify?.(
-        summary.dirsCreated > 0
-          ? `Downloaded ${entry.name} (${summary.filesTransferred} files) -> ${destDir}`
-          : `Downloaded ${entry.name} -> ${destDir}`,
-        'ok',
-      );
+      if (summary.outcome === 'cancelled') {
+        onNotify?.(`Download cancelled: ${entry.name} (existing local files preserved)`, 'info');
+      } else if (summary.outcome === 'failed') {
+        setError(summary.failures?.[0]?.error || `Download failed: ${entry.name}`);
+      } else if (summary.outcome === 'partial_completed') {
+        onNotify?.(
+          `Downloaded ${summary.filesTransferred} file(s), ${summary.failedCount} failed -> ${destDir}`,
+          'warn',
+        );
+      } else {
+        onNotify?.(
+          summary.dirsCreated > 0
+            ? `Downloaded ${entry.name} (${summary.filesTransferred} files) -> ${destDir}`
+            : `Downloaded ${entry.name} -> ${destDir}`,
+          'ok',
+        );
+      }
     } catch (err) {
       setError((err as FlipErrorPayload)?.detail || String(err));
     }

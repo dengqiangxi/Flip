@@ -21,6 +21,9 @@ import type {
   HostRecord,
   RemoteEditHandle,
   SessionInfo,
+  SftpBatchTransferResult,
+  SftpConflictEntry,
+  SftpConflictPolicy,
   SftpEntry,
   SftpSessionInfo,
   SftpTransferProgress,
@@ -30,10 +33,12 @@ import {
   onSftpEditSync,
   pickLocalPath,
   sftpCancelTransfer,
+  sftpCheckConflicts,
   sftpChmod,
   sftpClose,
   sftpDelete,
   sftpDiscardEdit,
+  sftpDownload,
   sftpDownloadPath,
   sftpListLocal,
   sftpListRemote,
@@ -44,6 +49,7 @@ import {
   sftpRename,
   sftpSaveEdit,
   sftpSetEditAutoSync,
+  sftpUpload,
   sftpUploadPath,
 } from '../lib/ipc';
 import { SftpEditorModal } from './SftpEditorModal';
@@ -123,6 +129,23 @@ export const SftpView: React.FC<SftpViewProps> = ({
     originalSize: number;
   } | null>(null);
 
+  // Pre-transfer conflict resolution modal (v0.2 M1)
+  const [pendingConflictTransfer, setPendingConflictTransfer] = useState<{
+    sftpId: string;
+    direction: 'upload' | 'download';
+    sourcePaths: string[];
+    destDir: string;
+    conflicts: SftpConflictEntry[];
+    clearSelectionOnDone?: boolean;
+  } | null>(null);
+
+  // Explicit risk confirmation modal for Dev/Staging non-atomic fallback or non-Prod ownership change
+  const [riskConfirm, setRiskConfirm] = useState<{
+    kind: 'fallback' | 'ownership';
+    detail: string;
+    retry: (opts: { allowNonAtomicFallback?: boolean; allowOwnershipChange?: boolean }) => Promise<void>;
+  } | null>(null);
+
   // In-app action dialog (replaces WKWebView-unsupported window.prompt / window.confirm)
   const [actionDialog, setActionDialog] = useState<
     | { kind: 'mkdir'; value: string }
@@ -162,7 +185,19 @@ export const SftpView: React.FC<SftpViewProps> = ({
   const activeEditsRef = useRef(activeEdits);
   activeEditsRef.current = activeEdits;
   const modalOpenRef = useRef(false);
-  modalOpenRef.current = Boolean(editorTarget || actionDialog || conflictEdit);
+  modalOpenRef.current = Boolean(
+    editorTarget || actionDialog || conflictEdit || pendingConflictTransfer || riskConfirm,
+  );
+  const triggerTransferRef = useRef<
+    | ((
+        sftpId: string,
+        direction: 'upload' | 'download',
+        sourcePaths: string[],
+        destDir: string,
+        clearSelectionOnDone: boolean,
+      ) => Promise<void>)
+    | null
+  >(null);
 
   const refreshLocal = useCallback(
     async (targetPath?: string) => {
@@ -260,27 +295,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
           const paths = payload.paths;
           if (!paths || paths.length === 0) return;
           const destDir = remotePathRef.current || '/';
-          setErrorMsg(null);
-          setInfoMsg(`Uploading ${paths.length} item(s) -> ${destDir}…`);
-          void (async () => {
-            try {
-              let files = 0;
-              let dirs = 0;
-              for (const p of paths) {
-                const summary = await sftpUploadPath(cur.sftpId, p, destDir);
-                files += summary.filesTransferred;
-                dirs += summary.dirsCreated;
-              }
-              setInfoMsg(
-                dirs > 0
-                  ? `Uploaded ${files} file(s) across ${dirs} folder(s) to ${destDir}`
-                  : `Uploaded ${files} file(s) to ${destDir}`,
-              );
-              await refreshRemote(cur.sftpId, destDir);
-            } catch (err) {
-              setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
-            }
-          })();
+          void triggerTransferRef.current?.(cur.sftpId, 'upload', paths, destDir, false);
         }
       })
       .then((fn) => {
@@ -375,55 +390,197 @@ export const SftpView: React.FC<SftpViewProps> = ({
     }
   };
 
+  const executeTransfers = useCallback(
+    async (
+      sftpId: string,
+      direction: 'upload' | 'download',
+      sourcePaths: string[],
+      destDir: string,
+      conflictPolicy: SftpConflictPolicy,
+      clearSelectionOnDone: boolean,
+      overrideOpts?: { allowNonAtomicFallback?: boolean; allowOwnershipChange?: boolean },
+    ) => {
+      setErrorMsg(null);
+      setBusy(true);
+      let files = 0;
+      let dirs = 0;
+      let skipped = 0;
+      let failedCount = 0;
+      let cancelled = false;
+      const failureMsgs: string[] = [];
+
+      try {
+        for (const src of sourcePaths) {
+          let summary: SftpBatchTransferResult;
+          if (direction === 'upload') {
+            summary = await sftpUploadPath(sftpId, src, destDir, {
+              conflictPolicy,
+              allowNonAtomicFallback: overrideOpts?.allowNonAtomicFallback ?? false,
+              allowOwnershipChange: overrideOpts?.allowOwnershipChange ?? false,
+            });
+          } else {
+            summary = await sftpDownloadPath(sftpId, src, destDir, conflictPolicy);
+          }
+          files += summary.filesTransferred;
+          dirs += summary.dirsCreated;
+          skipped += summary.skipped;
+          failedCount += summary.failedCount;
+          if (summary.cancelled) cancelled = true;
+          for (const f of summary.failures ?? []) {
+            failureMsgs.push(`${f.path}: ${f.error}`);
+          }
+          if (cancelled) break;
+        }
+
+        const verb = direction === 'upload' ? 'Uploaded' : 'Downloaded';
+        if (cancelled) {
+          setInfoMsg(
+            `${verb} cancelled (${files} completed, ${skipped} skipped — existing destination files preserved)`,
+          );
+        } else if (failedCount > 0 && files === 0) {
+          setErrorMsg(
+            `${verb} failed (${failedCount} error(s))${failureMsgs[0] ? `: ${failureMsgs[0]}` : ''}`,
+          );
+        } else if (failedCount > 0) {
+          setErrorMsg(
+            `${verb} partially completed: ${files} ok, ${failedCount} failed${skipped > 0 ? `, ${skipped} skipped` : ''}${failureMsgs[0] ? ` (${failureMsgs[0]})` : ''}`,
+          );
+        } else {
+          const skipPart = skipped > 0 ? `, ${skipped} skipped` : '';
+          setInfoMsg(
+            dirs > 0
+              ? `${verb} ${files} file(s), ${dirs} dir(s)${skipPart} → ${destDir}`
+              : `${verb} ${files} file(s)${skipPart} → ${destDir}`,
+          );
+        }
+
+        if (clearSelectionOnDone && failedCount === 0 && !cancelled) {
+          if (direction === 'upload') setSelectedLocalPaths(new Set());
+          else setSelectedRemotePaths(new Set());
+        }
+      } catch (err) {
+        const payload = err as FlipErrorPayload;
+        const code = payload?.code;
+        if (
+          direction === 'upload' &&
+          sourcePaths.length === 1 &&
+          (code === 'SFTP_ATOMIC_REPLACE_UNSUPPORTED' || code === 'SFTP_PARENT_DIR_NOT_WRITABLE')
+        ) {
+          setRiskConfirm({
+            kind: 'fallback',
+            detail: payload.detail || String(err),
+            retry: async (opts) => {
+              await executeTransfers(
+                sftpId,
+                direction,
+                sourcePaths,
+                destDir,
+                conflictPolicy,
+                clearSelectionOnDone,
+                opts,
+              );
+            },
+          });
+        } else if (
+          direction === 'upload' &&
+          sourcePaths.length === 1 &&
+          code === 'SFTP_OWNERSHIP_PRESERVE_FAILED'
+        ) {
+          setRiskConfirm({
+            kind: 'ownership',
+            detail: payload.detail || String(err),
+            retry: async (opts) => {
+              await executeTransfers(
+                sftpId,
+                direction,
+                sourcePaths,
+                destDir,
+                conflictPolicy,
+                clearSelectionOnDone,
+                opts,
+              );
+            },
+          });
+        } else {
+          setErrorMsg(payload?.detail || String(err));
+        }
+      } finally {
+        if (direction === 'upload') {
+          await refreshRemote(sftpId, destDir);
+        } else {
+          await refreshLocal(destDir);
+        }
+        setBusy(false);
+      }
+    },
+    [refreshLocal, refreshRemote],
+  );
+
+  const triggerTransferWithConflictCheck = useCallback(
+    async (
+      sftpId: string,
+      direction: 'upload' | 'download',
+      sourcePaths: string[],
+      destDir: string,
+      clearSelectionOnDone: boolean,
+    ) => {
+      if (sourcePaths.length === 0) return;
+      setErrorMsg(null);
+      try {
+        const conflicts = await sftpCheckConflicts(
+          sftpId,
+          direction,
+          sourcePaths.map((sourcePath) => ({ sourcePath, destDir })),
+        );
+        if (conflicts.length > 0) {
+          setPendingConflictTransfer({
+            sftpId,
+            direction,
+            sourcePaths,
+            destDir,
+            conflicts,
+            clearSelectionOnDone,
+          });
+          return;
+        }
+      } catch {
+        // If conflict precheck fails transiently, proceed with atomic transfer (backend still guards safety)
+      }
+      await executeTransfers(
+        sftpId,
+        direction,
+        sourcePaths,
+        destDir,
+        'overwrite',
+        clearSelectionOnDone,
+      );
+    },
+    [executeTransfers],
+  );
+  triggerTransferRef.current = triggerTransferWithConflictCheck;
+
   const handleUpload = async (entry: SftpEntry) => {
     if (!activeSftp) return;
-    setErrorMsg(null);
-    setBusy(true);
-    try {
-      const summary = await sftpUploadPath(activeSftp.sftpId, entry.path, remotePath);
-      setInfoMsg(
-        summary.dirsCreated > 0
-          ? `Uploaded ${entry.name} (${summary.filesTransferred} files, ${summary.dirsCreated} dirs)`
-          : `Uploaded ${entry.name}`,
-      );
-      await refreshRemote(activeSftp.sftpId, remotePath);
-    } catch (err) {
-      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
-    } finally {
-      setBusy(false);
-    }
+    await triggerTransferWithConflictCheck(
+      activeSftp.sftpId,
+      'upload',
+      [entry.path],
+      remotePath,
+      false,
+    );
   };
 
   const handleBatchUpload = async () => {
     if (!activeSftp || selectedLocalPaths.size === 0) return;
     const targets = localEntries.filter((e) => selectedLocalPaths.has(e.path));
     if (targets.length === 0) return;
-    setErrorMsg(null);
-    setBusy(true);
-    let transferredAny = false;
-    try {
-      let files = 0;
-      let dirs = 0;
-      for (const entry of targets) {
-        const summary = await sftpUploadPath(activeSftp.sftpId, entry.path, remotePath);
-        files += summary.filesTransferred;
-        dirs += summary.dirsCreated;
-        if (summary.filesTransferred > 0 || summary.dirsCreated > 0) transferredAny = true;
-      }
-      setInfoMsg(
-        dirs > 0
-          ? `Batch uploaded ${files} file(s), ${dirs} folder(s) -> ${remotePath}`
-          : `Batch uploaded ${files} file(s) -> ${remotePath}`,
-      );
-      setSelectedLocalPaths(new Set());
-    } catch (err) {
-      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
-    } finally {
-      if (transferredAny) {
-        await refreshRemote(activeSftp.sftpId, remotePath);
-      }
-      setBusy(false);
-    }
+    await triggerTransferWithConflictCheck(
+      activeSftp.sftpId,
+      'upload',
+      targets.map((e) => e.path),
+      remotePath,
+      true,
+    );
   };
 
   const handlePickUpload = async () => {
@@ -437,19 +594,15 @@ export const SftpView: React.FC<SftpViewProps> = ({
         showHidden: true,
       });
       if (!picked) return;
-      setBusy(true);
-      const summary = await sftpUploadPath(activeSftp.sftpId, picked, remotePath);
-      const base = picked.split('/').filter(Boolean).pop() ?? picked;
-      setInfoMsg(
-        summary.dirsCreated > 0
-          ? `Uploaded ${base} (${summary.filesTransferred} files, ${summary.dirsCreated} dirs)`
-          : `Uploaded ${base}`,
+      await triggerTransferWithConflictCheck(
+        activeSftp.sftpId,
+        'upload',
+        [picked],
+        remotePath,
+        false,
       );
-      await refreshRemote(activeSftp.sftpId, remotePath);
     } catch (err) {
       setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
-    } finally {
-      setBusy(false);
     }
   };
 
@@ -471,51 +624,73 @@ export const SftpView: React.FC<SftpViewProps> = ({
 
   const handleDownload = async (entry: SftpEntry) => {
     if (!activeSftp) return;
-    setErrorMsg(null);
-    setBusy(true);
-    try {
-      const summary = await sftpDownloadPath(activeSftp.sftpId, entry.path, localPath);
-      setInfoMsg(
-        summary.dirsCreated > 0
-          ? `Downloaded ${entry.name} (${summary.filesTransferred} files, ${summary.dirsCreated} dirs)`
-          : `Downloaded ${entry.name}`,
-      );
-      await refreshLocal(localPath);
-    } catch (err) {
-      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
-    } finally {
-      setBusy(false);
-    }
+    await triggerTransferWithConflictCheck(
+      activeSftp.sftpId,
+      'download',
+      [entry.path],
+      localPath,
+      false,
+    );
   };
 
   const handleBatchDownload = async () => {
     if (!activeSftp || selectedRemotePaths.size === 0) return;
     const targets = remoteEntries.filter((e) => selectedRemotePaths.has(e.path));
     if (targets.length === 0) return;
+    await triggerTransferWithConflictCheck(
+      activeSftp.sftpId,
+      'download',
+      targets.map((e) => e.path),
+      localPath,
+      true,
+    );
+  };
+
+  const handleRetryTransfer = async (
+    tr: SftpTransferProgress,
+    overrideOpts?: { allowNonAtomicFallback?: boolean; allowOwnershipChange?: boolean },
+  ) => {
     setErrorMsg(null);
     setBusy(true);
-    let transferredAny = false;
     try {
-      let files = 0;
-      let dirs = 0;
-      for (const entry of targets) {
-        const summary = await sftpDownloadPath(activeSftp.sftpId, entry.path, localPath);
-        files += summary.filesTransferred;
-        dirs += summary.dirsCreated;
-        if (summary.filesTransferred > 0 || summary.dirsCreated > 0) transferredAny = true;
-      }
-      setInfoMsg(
-        dirs > 0
-          ? `Batch downloaded ${files} file(s), ${dirs} folder(s) -> ${localPath}`
-          : `Batch downloaded ${files} file(s) -> ${localPath}`,
-      );
-      setSelectedRemotePaths(new Set());
-    } catch (err) {
-      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
-    } finally {
-      if (transferredAny) {
+      if (tr.direction === 'upload') {
+        await sftpUpload(tr.sftpId, tr.localPath, tr.remotePath, {
+          conflictPolicy: 'overwrite',
+          allowNonAtomicFallback: overrideOpts?.allowNonAtomicFallback ?? false,
+          allowOwnershipChange: overrideOpts?.allowOwnershipChange ?? false,
+        });
+        setInfoMsg(`Retried upload: ${tr.remotePath}`);
+        if (activeSftp && activeSftp.sftpId === tr.sftpId) {
+          await refreshRemote(activeSftp.sftpId, remotePath);
+        }
+      } else {
+        const destDir = parentDir(tr.localPath);
+        await sftpDownload(tr.sftpId, tr.remotePath, destDir, 'overwrite');
+        setInfoMsg(`Retried download: ${tr.remotePath}`);
         await refreshLocal(localPath);
       }
+    } catch (err) {
+      const payload = err as FlipErrorPayload;
+      const code = payload?.code;
+      if (
+        tr.direction === 'upload' &&
+        (code === 'SFTP_ATOMIC_REPLACE_UNSUPPORTED' || code === 'SFTP_PARENT_DIR_NOT_WRITABLE')
+      ) {
+        setRiskConfirm({
+          kind: 'fallback',
+          detail: payload.detail || String(err),
+          retry: async (opts) => handleRetryTransfer(tr, opts),
+        });
+      } else if (tr.direction === 'upload' && code === 'SFTP_OWNERSHIP_PRESERVE_FAILED') {
+        setRiskConfirm({
+          kind: 'ownership',
+          detail: payload.detail || String(err),
+          retry: async (opts) => handleRetryTransfer(tr, opts),
+        });
+      } else {
+        setErrorMsg(payload?.detail || String(err));
+      }
+    } finally {
       setBusy(false);
     }
   };
@@ -618,10 +793,14 @@ export const SftpView: React.FC<SftpViewProps> = ({
     }
   };
 
-  const handleSaveEdit = async (handle: RemoteEditHandle, forceOverwrite = false) => {
+  const handleSaveEdit = async (
+    handle: RemoteEditHandle,
+    forceOverwrite = false,
+    overrideOpts?: { allowNonAtomicFallback?: boolean; allowOwnershipChange?: boolean },
+  ) => {
     setErrorMsg(null);
     try {
-      const res = await sftpSaveEdit(handle.editId, forceOverwrite);
+      const res = await sftpSaveEdit(handle.editId, forceOverwrite, overrideOpts);
       if (res.outcome === 'conflict') {
         setConflictEdit({
           handle,
@@ -636,7 +815,23 @@ export const SftpView: React.FC<SftpViewProps> = ({
         }
       }
     } catch (err) {
-      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+      const payload = err as FlipErrorPayload;
+      const code = payload?.code;
+      if (code === 'SFTP_ATOMIC_REPLACE_UNSUPPORTED' || code === 'SFTP_PARENT_DIR_NOT_WRITABLE') {
+        setRiskConfirm({
+          kind: 'fallback',
+          detail: payload.detail || String(err),
+          retry: async (opts) => handleSaveEdit(handle, forceOverwrite, opts),
+        });
+      } else if (code === 'SFTP_OWNERSHIP_PRESERVE_FAILED') {
+        setRiskConfirm({
+          kind: 'ownership',
+          detail: payload.detail || String(err),
+          retry: async (opts) => handleSaveEdit(handle, forceOverwrite, opts),
+        });
+      } else {
+        setErrorMsg(payload?.detail || String(err));
+      }
     }
   };
 
@@ -1210,7 +1405,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
                 <div className="progress-track">
                   <div className="progress-fill" style={{ width: `${pct}%` }} />
                 </div>
-                <span className="muted-text">
+                <span className="muted-text" title={tr.error ?? undefined}>
                   {formatBytes(tr.bytesTransferred)} / {formatBytes(tr.totalBytes)} ({tr.status})
                 </span>
                 {tr.status === 'running' && (
@@ -1221,6 +1416,17 @@ export const SftpView: React.FC<SftpViewProps> = ({
                     {t('sftp.cancel')}
                   </button>
                 )}
+                {(tr.status === 'failed' || tr.status === 'cancelled') &&
+                  !(tr.error && tr.error.includes('SFTP_REPLACE_OUTCOME_UNKNOWN')) &&
+                  sftpSessions.some((s) => s.sftpId === tr.sftpId) && (
+                    <button
+                      className="btn-secondary btn-xs"
+                      disabled={busy}
+                      onClick={() => void handleRetryTransfer(tr)}
+                    >
+                      <RefreshCw size={11} /> {t('sftp.retryTransfer')}
+                    </button>
+                  )}
               </div>
             );
           })}
@@ -1322,6 +1528,155 @@ export const SftpView: React.FC<SftpViewProps> = ({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Pre-Transfer Conflict Resolution Modal */}
+      {pendingConflictTransfer && (
+        <div
+          className="modal-backdrop"
+          onMouseDown={() => setPendingConflictTransfer(null)}
+        >
+          <div className="modal-card" onMouseDown={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h3>{t('sftp.conflictModalTitle')}</h3>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setPendingConflictTransfer(null)}
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <div className="modal-body form-grid">
+              <p style={{ margin: 0, fontSize: 12.5 }}>{t('sftp.conflictModalDesc')}</p>
+              <div className="diff-list" style={{ maxHeight: 220 }}>
+                {pendingConflictTransfer.conflicts.map((c) => (
+                  <div
+                    key={c.destPath}
+                    className="diff-row mono-xs"
+                    style={{ justifyContent: 'space-between', gap: 10 }}
+                  >
+                    <span className="truncate">
+                      {c.isDir ? '📁' : '📄'} {c.name} ({formatBytes(c.existingSize)})
+                    </span>
+                    <span className="muted-text truncate">→ {c.suggestedRename}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+            <div className="modal-footer" style={{ flexWrap: 'wrap', gap: 8 }}>
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => setPendingConflictTransfer(null)}
+              >
+                {t('auth.cancel')}
+              </button>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => {
+                  const req = pendingConflictTransfer;
+                  setPendingConflictTransfer(null);
+                  void executeTransfers(
+                    req.sftpId,
+                    req.direction,
+                    req.sourcePaths,
+                    req.destDir,
+                    'skip',
+                    Boolean(req.clearSelectionOnDone),
+                  );
+                }}
+              >
+                {t('sftp.conflictSkip')}
+              </button>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => {
+                  const req = pendingConflictTransfer;
+                  setPendingConflictTransfer(null);
+                  void executeTransfers(
+                    req.sftpId,
+                    req.direction,
+                    req.sourcePaths,
+                    req.destDir,
+                    'rename',
+                    Boolean(req.clearSelectionOnDone),
+                  );
+                }}
+              >
+                {t('sftp.conflictRename')}
+              </button>
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() => {
+                  const req = pendingConflictTransfer;
+                  setPendingConflictTransfer(null);
+                  void executeTransfers(
+                    req.sftpId,
+                    req.direction,
+                    req.sourcePaths,
+                    req.destDir,
+                    'overwrite',
+                    Boolean(req.clearSelectionOnDone),
+                  );
+                }}
+              >
+                {t('sftp.conflictOverwrite')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Explicit Risk Confirmation Modal (Dev/Staging non-atomic fallback or non-Prod ownership change) */}
+      {riskConfirm && (
+        <div className="modal-backdrop" onMouseDown={() => setRiskConfirm(null)}>
+          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h3 className="text-danger">
+                {riskConfirm.kind === 'fallback'
+                  ? t('sftp.riskFallbackTitle')
+                  : t('sftp.riskOwnershipTitle')}
+              </h3>
+            </div>
+            <div className="modal-body form-grid">
+              <div className="warn-box">
+                {riskConfirm.kind === 'fallback'
+                  ? t('sftp.riskFallbackBody')
+                  : t('sftp.riskOwnershipBody')}
+              </div>
+              <div className="muted-text mono-xs" style={{ wordBreak: 'break-all' }}>
+                {riskConfirm.detail}
+              </div>
+            </div>
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => setRiskConfirm(null)}
+              >
+                {t('auth.cancel')}
+              </button>
+              <button
+                type="button"
+                className="btn-danger"
+                onClick={() => {
+                  const cur = riskConfirm;
+                  setRiskConfirm(null);
+                  void cur.retry({
+                    allowNonAtomicFallback: cur.kind === 'fallback',
+                    allowOwnershipChange: cur.kind === 'ownership',
+                  });
+                }}
+              >
+                {t('sftp.riskProceed')}
+              </button>
+            </div>
           </div>
         </div>
       )}

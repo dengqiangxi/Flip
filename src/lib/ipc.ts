@@ -85,6 +85,9 @@ import type {
   SessionLogRecord,
   SessionShellEvent,
   SftpBatchTransferResult,
+  SftpConflictCheckItem,
+  SftpConflictEntry,
+  SftpConflictPolicy,
   SftpDirListing,
   SftpEditSyncEvent,
   SftpSessionInfo,
@@ -495,36 +498,84 @@ export function sftpChmod(sftpId: string, path: string, mode: number): Promise<v
   return invoke<void>('sftp_chmod', { sftpId, path, mode });
 }
 
+export function sftpCheckConflicts(
+  sftpId: string,
+  direction: 'upload' | 'download',
+  items: SftpConflictCheckItem[],
+): Promise<SftpConflictEntry[]> {
+  return invoke<SftpConflictEntry[]>('sftp_check_conflicts', {
+    sftpId,
+    direction,
+    items,
+  });
+}
+
 export function sftpUpload(
   sftpId: string,
   localPath: string,
   remotePath: string,
+  opts?: {
+    conflictPolicy?: SftpConflictPolicy;
+    allowNonAtomicFallback?: boolean;
+    allowOwnershipChange?: boolean;
+  },
 ): Promise<SftpTransferProgress> {
-  return invoke<SftpTransferProgress>('sftp_upload', { sftpId, localPath, remotePath });
+  return invoke<SftpTransferProgress>('sftp_upload', {
+    sftpId,
+    localPath,
+    remotePath,
+    conflictPolicy: opts?.conflictPolicy ?? null,
+    allowNonAtomicFallback: opts?.allowNonAtomicFallback ?? null,
+    allowOwnershipChange: opts?.allowOwnershipChange ?? null,
+  });
 }
 
 export function sftpDownload(
   sftpId: string,
   remotePath: string,
   localDir: string,
+  conflictPolicy?: SftpConflictPolicy,
 ): Promise<SftpTransferProgress> {
-  return invoke<SftpTransferProgress>('sftp_download', { sftpId, remotePath, localDir });
+  return invoke<SftpTransferProgress>('sftp_download', {
+    sftpId,
+    remotePath,
+    localDir,
+    conflictPolicy: conflictPolicy ?? null,
+  });
 }
 
 export function sftpUploadPath(
   sftpId: string,
   localPath: string,
   remoteDir: string,
+  opts?: {
+    conflictPolicy?: SftpConflictPolicy;
+    allowNonAtomicFallback?: boolean;
+    allowOwnershipChange?: boolean;
+  },
 ): Promise<SftpBatchTransferResult> {
-  return invoke<SftpBatchTransferResult>('sftp_upload_path', { sftpId, localPath, remoteDir });
+  return invoke<SftpBatchTransferResult>('sftp_upload_path', {
+    sftpId,
+    localPath,
+    remoteDir,
+    conflictPolicy: opts?.conflictPolicy ?? null,
+    allowNonAtomicFallback: opts?.allowNonAtomicFallback ?? null,
+    allowOwnershipChange: opts?.allowOwnershipChange ?? null,
+  });
 }
 
 export function sftpDownloadPath(
   sftpId: string,
   remotePath: string,
   localDir: string,
+  conflictPolicy?: SftpConflictPolicy,
 ): Promise<SftpBatchTransferResult> {
-  return invoke<SftpBatchTransferResult>('sftp_download_path', { sftpId, remotePath, localDir });
+  return invoke<SftpBatchTransferResult>('sftp_download_path', {
+    sftpId,
+    remotePath,
+    localDir,
+    conflictPolicy: conflictPolicy ?? null,
+  });
 }
 
 export function sftpReadText(
@@ -545,7 +596,10 @@ export function sftpWriteText(opts: {
   content: string;
   expectedMtime?: number | null;
   expectedSize?: number | null;
+  expectedSha256?: string | null;
   forceOverwrite?: boolean;
+  allowNonAtomicFallback?: boolean;
+  allowOwnershipChange?: boolean;
 }): Promise<WriteRemoteTextResult> {
   return invoke<WriteRemoteTextResult>('sftp_write_text', {
     sftpId: opts.sftpId,
@@ -553,7 +607,10 @@ export function sftpWriteText(opts: {
     content: opts.content,
     expectedMtime: opts.expectedMtime ?? null,
     expectedSize: opts.expectedSize ?? null,
+    expectedSha256: opts.expectedSha256 ?? null,
     forceOverwrite: opts.forceOverwrite ?? false,
+    allowNonAtomicFallback: opts.allowNonAtomicFallback ?? null,
+    allowOwnershipChange: opts.allowOwnershipChange ?? null,
   });
 }
 
@@ -586,8 +643,17 @@ export function sftpPrepareEdit(
 export function sftpSaveEdit(
   editId: string,
   forceOverwrite: boolean,
+  opts?: {
+    allowNonAtomicFallback?: boolean;
+    allowOwnershipChange?: boolean;
+  },
 ): Promise<SaveRemoteEditResult> {
-  return invoke<SaveRemoteEditResult>('sftp_save_edit', { editId, forceOverwrite });
+  return invoke<SaveRemoteEditResult>('sftp_save_edit', {
+    editId,
+    forceOverwrite,
+    allowNonAtomicFallback: opts?.allowNonAtomicFallback ?? null,
+    allowOwnershipChange: opts?.allowOwnershipChange ?? null,
+  });
 }
 
 export function sftpDiscardEdit(editId: string): Promise<void> {

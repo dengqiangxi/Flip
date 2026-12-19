@@ -56,8 +56,9 @@ use flip_core::session::{
 };
 use flip_core::sftp::{
     DEFAULT_EDITOR_MAX_BYTES, RemoteEditHandle, RemoteTextFile, SaveRemoteEditResult,
-    SftpBatchTransferResult, SftpEntry, SftpManager, SftpSessionInfo, SftpTransferProgress,
-    WriteRemoteTextResult,
+    SftpBatchTransferResult, SftpConflictCheckItem, SftpConflictEntry, SftpConflictPolicy,
+    SftpEntry, SftpManager, SftpSafeWriteOptions, SftpSessionInfo, SftpTransferProgress,
+    SftpWriteCaller, TransferDirection, WriteRemoteTextResult,
 };
 use flip_core::shell_integration::osc::CommandBlock;
 use flip_core::ssh::config_import::{
@@ -976,16 +977,57 @@ fn expand_tilde_str(raw: &str) -> String {
 }
 
 #[tauri::command]
+pub async fn sftp_check_conflicts(
+    sftp_id: String,
+    direction: TransferDirection,
+    items: Vec<SftpConflictCheckItem>,
+    state: State<'_, AppState>,
+) -> Result<Vec<SftpConflictEntry>, FlipErrorPayload> {
+    let expanded: Vec<SftpConflictCheckItem> = items
+        .into_iter()
+        .map(|it| match direction {
+            TransferDirection::Upload => SftpConflictCheckItem {
+                source_path: expand_tilde_str(&it.source_path),
+                dest_dir: it.dest_dir,
+            },
+            TransferDirection::Download => SftpConflictCheckItem {
+                source_path: it.source_path,
+                dest_dir: expand_tilde_str(&it.dest_dir),
+            },
+        })
+        .collect();
+    state
+        .sftp
+        .check_conflicts(&sftp_id, direction, &expanded)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
 pub async fn sftp_upload(
     sftp_id: String,
     local_path: String,
     remote_path: String,
+    conflict_policy: Option<SftpConflictPolicy>,
+    allow_non_atomic_fallback: Option<bool>,
+    allow_ownership_change: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<SftpTransferProgress, FlipErrorPayload> {
     let expanded_local = expand_tilde_str(&local_path);
     state
         .sftp
-        .upload_file(&sftp_id, &expanded_local, &remote_path)
+        .upload_file_with_options(
+            &sftp_id,
+            &expanded_local,
+            &remote_path,
+            SftpSafeWriteOptions {
+                conflict_policy: conflict_policy.unwrap_or_default(),
+                allow_non_atomic_fallback: allow_non_atomic_fallback.unwrap_or(false),
+                allow_ownership_change: allow_ownership_change.unwrap_or(false),
+                caller: SftpWriteCaller::InteractiveGui,
+                ..Default::default()
+            },
+        )
         .await
         .map_err(map_err)
 }
@@ -995,12 +1037,18 @@ pub async fn sftp_download(
     sftp_id: String,
     remote_path: String,
     local_dir: String,
+    conflict_policy: Option<SftpConflictPolicy>,
     state: State<'_, AppState>,
 ) -> Result<SftpTransferProgress, FlipErrorPayload> {
     let expanded_dir = expand_tilde_str(&local_dir);
     state
         .sftp
-        .download_file_to_dir(&sftp_id, &remote_path, &expanded_dir)
+        .download_file_to_dir_with_options(
+            &sftp_id,
+            &remote_path,
+            &expanded_dir,
+            conflict_policy.unwrap_or_default(),
+        )
         .await
         .map_err(map_err)
 }
@@ -1056,12 +1104,22 @@ pub async fn sftp_upload_path(
     sftp_id: String,
     local_path: String,
     remote_dir: String,
+    conflict_policy: Option<SftpConflictPolicy>,
+    allow_non_atomic_fallback: Option<bool>,
+    allow_ownership_change: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<SftpBatchTransferResult, FlipErrorPayload> {
     let expanded_local = expand_tilde_str(&local_path);
     state
         .sftp
-        .upload_path(&sftp_id, &expanded_local, &remote_dir)
+        .upload_path_with_options(
+            &sftp_id,
+            &expanded_local,
+            &remote_dir,
+            conflict_policy.unwrap_or_default(),
+            allow_non_atomic_fallback.unwrap_or(false),
+            allow_ownership_change.unwrap_or(false),
+        )
         .await
         .map_err(map_err)
 }
@@ -1071,12 +1129,18 @@ pub async fn sftp_download_path(
     sftp_id: String,
     remote_path: String,
     local_dir: String,
+    conflict_policy: Option<SftpConflictPolicy>,
     state: State<'_, AppState>,
 ) -> Result<SftpBatchTransferResult, FlipErrorPayload> {
     let expanded_dir = expand_tilde_str(&local_dir);
     state
         .sftp
-        .download_path_to_dir(&sftp_id, &remote_path, &expanded_dir)
+        .download_path_to_dir_with_options(
+            &sftp_id,
+            &remote_path,
+            &expanded_dir,
+            conflict_policy.unwrap_or_default(),
+        )
         .await
         .map_err(map_err)
 }
@@ -1099,24 +1163,31 @@ pub async fn sftp_read_text(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn sftp_write_text(
     sftp_id: String,
     remote_path: String,
     content: String,
     expected_mtime: Option<u64>,
     expected_size: Option<u64>,
+    expected_sha256: Option<String>,
     force_overwrite: bool,
+    allow_non_atomic_fallback: Option<bool>,
+    allow_ownership_change: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<WriteRemoteTextResult, FlipErrorPayload> {
     state
         .sftp
-        .write_remote_text_file(
+        .write_remote_text_file_with_options(
             &sftp_id,
             &remote_path,
             &content,
             expected_mtime,
             expected_size,
+            expected_sha256.as_deref(),
             force_overwrite,
+            allow_non_atomic_fallback.unwrap_or(false),
+            allow_ownership_change.unwrap_or(false),
         )
         .await
         .map_err(map_err)
@@ -1126,11 +1197,18 @@ pub async fn sftp_write_text(
 pub async fn sftp_save_edit(
     edit_id: String,
     force_overwrite: bool,
+    allow_non_atomic_fallback: Option<bool>,
+    allow_ownership_change: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<SaveRemoteEditResult, FlipErrorPayload> {
     state
         .sftp
-        .save_remote_edit(&edit_id, force_overwrite)
+        .save_remote_edit_with_options(
+            &edit_id,
+            force_overwrite,
+            allow_non_atomic_fallback.unwrap_or(false),
+            allow_ownership_change.unwrap_or(false),
+        )
         .await
         .map_err(map_err)
 }

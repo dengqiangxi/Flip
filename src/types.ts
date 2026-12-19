@@ -30,6 +30,8 @@ export interface SftpSettings {
   followCwd: boolean;
   maxConcurrentTransfers: number;
   editorCommand: string;
+  autoBackupOnEdit?: 'prod_and_unknown' | 'prod_only' | 'always' | 'never';
+  maxRemoteBackupsPerFile?: number;
 }
 
 export interface AppearanceSettings {
@@ -771,6 +773,30 @@ export interface SftpDirListing {
   entries: SftpEntry[];
 }
 
+export type SftpConflictPolicy = 'overwrite' | 'skip' | 'rename';
+
+export interface SftpConflictCheckItem {
+  sourcePath: string;
+  destDir: string;
+}
+
+export interface SftpConflictEntry {
+  sourcePath: string;
+  destPath: string;
+  name: string;
+  isDir: boolean;
+  existingSize: number;
+  existingMtime: number | null;
+  suggestedRename: string;
+}
+
+export type SftpBatchOutcome = 'completed' | 'partial_completed' | 'cancelled' | 'failed';
+
+export interface SftpTransferFailureItem {
+  path: string;
+  error: string;
+}
+
 export interface SftpTransferProgress {
   transferId: string;
   sftpId: string;
@@ -779,7 +805,7 @@ export interface SftpTransferProgress {
   remotePath: string;
   bytesTransferred: number;
   totalBytes: number;
-  status: 'running' | 'completed' | 'failed' | 'cancelled';
+  status: 'running' | 'completed' | 'skipped' | 'failed' | 'cancelled';
   error: string | null;
 }
 
@@ -787,9 +813,11 @@ export interface RemoteEditHandle {
   editId: string;
   sftpId: string;
   remotePath: string;
+  resolvedPath?: string;
   localTempPath: string;
   originalMtime: number | null;
   originalSize: number;
+  originalSha256?: string | null;
   autoSync?: boolean;
 }
 
@@ -804,18 +832,24 @@ export type SaveRemoteEditResult =
     };
 
 export interface SftpBatchTransferResult {
+  outcome: SftpBatchOutcome;
   filesTransferred: number;
   dirsCreated: number;
   totalBytes: number;
   skipped: number;
+  failedCount: number;
+  cancelled: boolean;
+  failures: SftpTransferFailureItem[];
 }
 
 export interface RemoteTextFile {
   sftpId: string;
   remotePath: string;
+  resolvedPath?: string;
   content: string;
   originalMtime: number | null;
   originalSize: number;
+  originalSha256?: string | null;
   permissions: number;
   sizeBytes: number;
   lossyUtf8: boolean;
@@ -826,6 +860,9 @@ export type WriteRemoteTextResult =
       outcome: 'saved';
       newMtime: number | null;
       newSize: number;
+      resolvedPath?: string;
+      newSha256?: string | null;
+      backupPath?: string | null;
     }
   | {
       outcome: 'conflict';

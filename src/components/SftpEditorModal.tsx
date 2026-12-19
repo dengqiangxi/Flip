@@ -47,11 +47,18 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
   const [savedContent, setSavedContent] = useState('');
   const [mtime, setMtime] = useState<number | null>(null);
   const [origSize, setOrigSize] = useState<number>(0);
+  const [origSha256, setOrigSha256] = useState<string | null>(null);
+  const [lastBackupPath, setLastBackupPath] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [savedFlash, setSavedFlash] = useState(false);
   const [conflict, setConflict] = useState<{ remoteSize: number; originalSize: number } | null>(null);
+  const [riskPrompt, setRiskPrompt] = useState<{
+    kind: 'fallback' | 'ownership';
+    forceOverwrite: boolean;
+    detail: string;
+  } | null>(null);
   const [wordWrap, setWordWrap] = useState(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
 
@@ -80,6 +87,8 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
     setLoading(true);
     setError(null);
     setConflict(null);
+    setRiskPrompt(null);
+    setLastBackupPath(null);
     setConfirmDiscard(false);
     try {
       const res = await sftpReadText(sftpId, remotePath);
@@ -88,6 +97,7 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
       setSavedContent(res.content);
       setMtime(res.originalMtime);
       setOrigSize(res.originalSize);
+      setOrigSha256(res.originalSha256 ?? null);
       requestAnimationFrame(() => textareaRef.current?.focus());
     } catch (err) {
       setError((err as FlipErrorPayload)?.detail || String(err));
@@ -101,11 +111,15 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
   }, [loadFile]);
 
   const handleSave = useCallback(
-    async (forceOverwrite = false) => {
+    async (
+      forceOverwrite = false,
+      overrideOpts?: { allowNonAtomicFallback?: boolean; allowOwnershipChange?: boolean },
+    ) => {
       if (saving || loading || !file) return;
-      if (!isDirty && !forceOverwrite) return;
+      if (!isDirty && !forceOverwrite && !overrideOpts) return;
       setSaving(true);
       setError(null);
+      setRiskPrompt(null);
       try {
         const res = await sftpWriteText({
           sftpId,
@@ -113,7 +127,10 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
           content: draft,
           expectedMtime: mtime,
           expectedSize: origSize,
+          expectedSha256: origSha256,
           forceOverwrite,
+          allowNonAtomicFallback: overrideOpts?.allowNonAtomicFallback ?? false,
+          allowOwnershipChange: overrideOpts?.allowOwnershipChange ?? false,
         });
         if (res.outcome === 'conflict') {
           setConflict({
@@ -125,17 +142,50 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
           setSavedContent(draft);
           setMtime(res.newMtime);
           setOrigSize(res.newSize);
+          setOrigSha256(res.newSha256 ?? null);
+          setLastBackupPath(res.backupPath ?? null);
           setSavedFlash(true);
           window.setTimeout(() => setSavedFlash(false), 1800);
-          onSaved?.(remotePath, res.newSize);
+          onSaved?.(res.resolvedPath || remotePath, res.newSize);
         }
       } catch (err) {
-        setError((err as FlipErrorPayload)?.detail || String(err));
+        const payload = err as FlipErrorPayload;
+        const code = payload?.code;
+        if (
+          code === 'SFTP_ATOMIC_REPLACE_UNSUPPORTED' ||
+          code === 'SFTP_PARENT_DIR_NOT_WRITABLE'
+        ) {
+          setRiskPrompt({
+            kind: 'fallback',
+            forceOverwrite,
+            detail: payload.detail || String(err),
+          });
+        } else if (code === 'SFTP_OWNERSHIP_PRESERVE_FAILED') {
+          setRiskPrompt({
+            kind: 'ownership',
+            forceOverwrite,
+            detail: payload.detail || String(err),
+          });
+        } else {
+          setError(payload?.detail || String(err));
+        }
       } finally {
         setSaving(false);
       }
     },
-    [saving, loading, file, isDirty, sftpId, remotePath, draft, mtime, origSize, onSaved],
+    [
+      saving,
+      loading,
+      file,
+      isDirty,
+      sftpId,
+      remotePath,
+      draft,
+      mtime,
+      origSize,
+      origSha256,
+      onSaved,
+    ],
   );
 
   const attemptClose = useCallback(() => {
@@ -240,12 +290,73 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
         </div>
 
         <div className="sftp-editor-subbar mono-xs muted-text">
-          <span className="truncate">{remotePath}</span>
+          <span className="truncate">
+            {remotePath}
+            {file?.resolvedPath && file.resolvedPath !== remotePath
+              ? ` → ${t('sftp.editorResolvedLink')}: ${file.resolvedPath}`
+              : ''}
+          </span>
           <span style={{ flexShrink: 0 }}>
             {lineCount} lines · {byteSize} B
             {file ? ` · ${(file.permissions & 0o7777).toString(8).padStart(4, '0')}` : ''}
           </span>
         </div>
+
+        {lastBackupPath && (
+          <div className="info-card mono-xs" style={{ margin: '8px 14px 0', padding: '6px 10px' }}>
+            {t('sftp.editorBackupCreated')}: {lastBackupPath}
+          </div>
+        )}
+
+        {riskPrompt && (
+          <div
+            className="warn-box"
+            style={{
+              margin: '8px 14px 0',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
+              fontSize: 12,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600 }}>
+              <AlertTriangle size={14} />
+              <span>
+                {riskPrompt.kind === 'fallback'
+                  ? t('sftp.riskFallbackTitle')
+                  : t('sftp.riskOwnershipTitle')}
+              </span>
+            </div>
+            <div>
+              {riskPrompt.kind === 'fallback'
+                ? t('sftp.riskFallbackBody')
+                : t('sftp.riskOwnershipBody')}
+            </div>
+            <div className="muted-text mono-xs">{riskPrompt.detail}</div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+              <button
+                type="button"
+                className="btn-ghost btn-xs"
+                onClick={() => setRiskPrompt(null)}
+              >
+                {t('auth.cancel')}
+              </button>
+              <button
+                type="button"
+                className="btn-danger btn-xs"
+                disabled={saving}
+                onClick={() =>
+                  void handleSave(riskPrompt.forceOverwrite, {
+                    allowNonAtomicFallback: riskPrompt.kind === 'fallback',
+                    allowOwnershipChange: riskPrompt.kind === 'ownership',
+                  })
+                }
+              >
+                {t('sftp.riskProceed')}
+              </button>
+            </div>
+          </div>
+        )}
 
         {file?.lossyUtf8 && (
           <div className="warn-box" style={{ margin: '8px 14px 0', fontSize: 12 }}>
@@ -342,7 +453,10 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
                 autoCorrect="off"
                 autoCapitalize="off"
                 value={draft}
-                onChange={(e) => setDraft(e.target.value)}
+                onChange={(e) => {
+                  setDraft(e.target.value);
+                  if (riskPrompt) setRiskPrompt(null);
+                }}
                 onKeyDown={handleKeyDownInEditor}
                 onScroll={(e) => {
                   if (gutterRef.current) {

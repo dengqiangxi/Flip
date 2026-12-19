@@ -266,6 +266,7 @@ fn main() {
         let _ = enforce_recording_retention(&store, &paths.data_dir, &cfg.recording);
     }
     let sftp = Arc::new(SftpManager::new());
+    sftp.set_data_dir(paths.data_dir.clone());
     let pf = Arc::new(PortForwardManager::new());
     let mcp = McpRuntime::new(
         Arc::clone(&store),
@@ -820,6 +821,7 @@ fn main() {
             commands::list_batch_command_history,
             commands::clear_command_history,
             commands::redact_check_text,
+            commands::sftp_check_conflicts,
             commands::mcp_list_external_tools_cmd,
             commands::mcp_call_external_tool_cmd,
             commands::get_cli_install_status_cmd,
