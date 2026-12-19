@@ -26,6 +26,8 @@ pub struct LocalPtyOptions {
     pub enable_shell_integration: bool,
     #[serde(default)]
     pub skip_runtime_shells: bool,
+    #[serde(default)]
+    pub private_mode: bool,
     #[serde(skip)]
     pub integration_assets: Option<LocalIntegrationAssets>,
 }
@@ -53,6 +55,7 @@ impl Default for LocalPtyOptions {
             bash_rcfile: None,
             enable_shell_integration: false,
             skip_runtime_shells: false,
+            private_mode: false,
             integration_assets: None,
         }
     }

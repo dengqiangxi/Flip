@@ -278,6 +278,7 @@ fn main() {
     let store_boot = Arc::clone(&store);
     let allow_exit = Arc::new(AtomicBool::new(false));
     let geo_save_seq = Arc::new(AtomicU64::new(0));
+    let ai_gate = Arc::new(flip_core::ai::AiOutboundGate::new());
     let state = AppState {
         boot_time,
         baseline_webkit_pids,
@@ -288,6 +289,7 @@ fn main() {
         sftp: Arc::clone(&sftp),
         pf: Arc::clone(&pf),
         mcp: Arc::clone(&mcp),
+        ai_gate: Arc::clone(&ai_gate),
         allow_exit: Arc::clone(&allow_exit),
     };
 
@@ -810,8 +812,14 @@ fn main() {
             commands::ai_get_status_cmd,
             commands::ai_set_api_key_cmd,
             commands::ai_clear_api_key_cmd,
+            commands::ai_preview_outbound_cmd,
             commands::ai_generate_command_cmd,
             commands::ai_explain_selection_cmd,
+            commands::dispatch_automated_input,
+            commands::set_session_private_mode,
+            commands::list_batch_command_history,
+            commands::clear_command_history,
+            commands::redact_check_text,
             commands::mcp_list_external_tools_cmd,
             commands::mcp_call_external_tool_cmd,
             commands::get_cli_install_status_cmd,

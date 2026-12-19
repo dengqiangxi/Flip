@@ -1,8 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { X } from 'lucide-react';
+import { Trash2, X } from 'lucide-react';
 import type { CommandHistoryRecord } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import {
+  clearCommandHistory,
   clipboardWriteText,
   deleteCommandHistoryEntry,
   searchCommandHistory,
@@ -25,10 +26,14 @@ export const HistoryModal: React.FC<HistoryModalProps> = ({
 }) => {
   const [query, setQuery] = useState('');
   const [items, setItems] = useState<CommandHistoryRecord[]>([]);
+  const [confirmClearAll, setConfirmClearAll] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setConfirmClearAll(false);
+      return;
+    }
     requestAnimationFrame(() => inputRef.current?.focus());
     const timer = window.setTimeout(() => {
       void searchCommandHistory(query, null, 80)
@@ -57,14 +62,56 @@ export const HistoryModal: React.FC<HistoryModalProps> = ({
     setItems((prev) => prev.filter((x) => x.id !== id));
   };
 
+  const handleClearAll = async () => {
+    try {
+      await clearCommandHistory('all');
+      setItems([]);
+      setConfirmClearAll(false);
+    } catch {
+      setConfirmClearAll(false);
+    }
+  };
+
   return (
     <div className="modal-backdrop" onMouseDown={onClose}>
       <div className="modal-card modal-lg" onMouseDown={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <h3>{t('history.title')}</h3>
-          <button className="icon-btn" onClick={onClose}>
-            <X size={14} />
-          </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            {items.length > 0 && !confirmClearAll && (
+              <button
+                type="button"
+                className="btn-danger-ghost btn-xs"
+                onClick={() => setConfirmClearAll(true)}
+                style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+              >
+                <Trash2 size={12} />
+                <span>{t('history.clearAll')}</span>
+              </button>
+            )}
+            {confirmClearAll && (
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
+                <span className="text-danger">{t('history.clearAllConfirm')}</span>
+                <button
+                  type="button"
+                  className="btn-danger btn-xs"
+                  onClick={() => void handleClearAll()}
+                >
+                  {t('history.clearAll')}
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost btn-xs"
+                  onClick={() => setConfirmClearAll(false)}
+                >
+                  {t('auth.cancel')}
+                </button>
+              </div>
+            )}
+            <button className="icon-btn" onClick={onClose}>
+              <X size={14} />
+            </button>
+          </div>
         </div>
         <div className="modal-body">
           <input

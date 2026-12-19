@@ -50,6 +50,10 @@ pub struct SessionLogRecord {
     pub recording_group_id: Option<String>,
     #[serde(default)]
     pub started_at_ms: i64,
+    #[serde(default)]
+    pub host_id: Option<String>,
+    #[serde(default)]
+    pub environment: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -267,6 +271,37 @@ impl SessionRecorder {
         encrypted: bool,
         record_input: bool,
     ) -> FlipResult<Self> {
+        Self::start_with_governance(
+            store,
+            data_dir,
+            connection_id,
+            host_label,
+            session_kind,
+            initial_cwd,
+            None,
+            None,
+            cols,
+            rows,
+            encrypted,
+            record_input,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_governance(
+        store: Arc<Store>,
+        data_dir: &Path,
+        connection_id: &str,
+        host_label: &str,
+        session_kind: &str,
+        initial_cwd: Option<&str>,
+        host_id: Option<&str>,
+        environment: Option<&str>,
+        cols: u16,
+        rows: u16,
+        encrypted: bool,
+        record_input: bool,
+    ) -> FlipResult<Self> {
         let rec_dir = recordings_dir(data_dir);
         fs::create_dir_all(&rec_dir)?;
         set_mode_0700(&rec_dir)?;
@@ -347,8 +382,8 @@ impl SessionRecorder {
             let conn = store.conn_lock();
             conn.execute(
                 "INSERT INTO session_logs
-                    (id, connection_id, host_label, file_name, size, encrypted, key_enc, checksum, command_count, status, started_at, ended_at, session_kind, last_cwd, command_preview, recording_group_id, started_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, 0, 'recording', ?8, NULL, ?9, ?10, NULL, NULL, ?11)",
+                    (id, connection_id, host_label, file_name, size, encrypted, key_enc, checksum, command_count, status, started_at, ended_at, session_kind, last_cwd, command_preview, recording_group_id, started_at_ms, host_id, environment)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, 0, 'recording', ?8, NULL, ?9, ?10, NULL, NULL, ?11, ?12, ?13)",
                 params![
                     log_id,
                     connection_id,
@@ -361,6 +396,8 @@ impl SessionRecorder {
                     session_kind,
                     norm_cwd,
                     started_at_ms,
+                    host_id,
+                    environment,
                 ],
             )
             .map_err(|e| FlipError::Storage(e.to_string()))?;
@@ -795,7 +832,7 @@ pub fn list_session_logs(store: &Store) -> FlipResult<Vec<SessionLogRecord>> {
     let conn = store.conn_lock();
     let mut stmt = conn
         .prepare(
-            "SELECT id, connection_id, host_label, file_name, size, encrypted, checksum, command_count, status, started_at, ended_at, session_kind, last_cwd, command_preview, recording_group_id, started_at_ms
+            "SELECT id, connection_id, host_label, file_name, size, encrypted, checksum, command_count, status, started_at, ended_at, session_kind, last_cwd, command_preview, recording_group_id, started_at_ms, host_id, environment
              FROM session_logs ORDER BY started_at_ms DESC, started_at DESC, id DESC",
         )
         .map_err(|e| FlipError::Storage(e.to_string()))?;
@@ -827,6 +864,8 @@ pub fn list_session_logs(store: &Store) -> FlipResult<Vec<SessionLogRecord>> {
                 command_preview: r.get(13)?,
                 recording_group_id: r.get(14)?,
                 started_at_ms,
+                host_id: r.get(16)?,
+                environment: r.get(17)?,
             })
         })
         .map_err(|e| FlipError::Storage(e.to_string()))?;

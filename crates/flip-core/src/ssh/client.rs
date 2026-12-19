@@ -66,6 +66,7 @@ pub struct ResolvedConnectTarget {
     pub enable_shell_integration: bool,
     pub system_known_hosts_path: Option<PathBuf>,
     pub agent_sock_path: Option<PathBuf>,
+    pub private_mode: bool,
 }
 
 /// Active jump-host hop runtime kept alive for the lifetime of the final-hop SSH connection.
@@ -304,6 +305,7 @@ pub fn resolve_connect_target(
             enable_shell_integration: req.enable_shell_integration && global.remote_shell_integration,
             system_known_hosts_path: system_kh,
             agent_sock_path: host_agent_sock,
+            private_mode: req.private_mode,
         });
     }
 
@@ -377,6 +379,7 @@ pub fn resolve_connect_target(
         enable_shell_integration: req.enable_shell_integration && global.remote_shell_integration,
         system_known_hosts_path: system_kh,
         agent_sock_path: agent_sock,
+        private_mode: req.private_mode,
     })
 }
 
@@ -1261,7 +1264,9 @@ pub async fn open_ssh_shell_connection(
             message: format!("request_shell failed: {e}"),
         })?;
 
-    if let Some(ref hid) = target.host_id {
+    if !target.private_mode
+        && let Some(ref hid) = target.host_id
+    {
         let _ = ctx.store.touch_host_last_used(hid);
     }
 

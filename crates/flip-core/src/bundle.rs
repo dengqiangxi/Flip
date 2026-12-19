@@ -2346,11 +2346,13 @@ fn build_import_plan(
                 let nid = new_uuid_v7();
                 id_mappings_count += 1;
                 bump("session_logs", "add", format!("{} ({})", l.host_label, l.started_at), None);
+                let mut item = l.clone();
+                item.host_id = l.host_id.as_ref().and_then(|old| host_map.get(old).cloned());
                 planned_logs.push(PlannedEntity {
                     old_id: l.id.clone(),
                     target_id: nid,
                     action: PlanAction::Insert,
-                    item: l.clone(),
+                    item,
                 });
             }
         }
@@ -3277,8 +3279,8 @@ pub fn import_bundle(
         // 17. Command History + FTS5
         for h in &plan.history_inserts {
             tx.execute(
-                "INSERT INTO command_history (id, command, host_id, cwd, exit_code, duration_ms, started_at, source, session_id, shell)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                "INSERT INTO command_history (id, command, host_id, cwd, exit_code, duration_ms, started_at, source, session_id, shell, environment)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     h.id,
                     h.command,
@@ -3290,6 +3292,7 @@ pub fn import_bundle(
                     h.source,
                     h.session_id,
                     h.shell,
+                    h.environment,
                 ],
             )
             .map_err(|e| FlipError::Storage(e.to_string()))?;
@@ -3336,8 +3339,8 @@ pub fn import_bundle(
                 None
             };
             tx.execute(
-                "INSERT INTO session_logs (id, connection_id, host_label, file_name, size, encrypted, key_enc, checksum, command_count, status, started_at, ended_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                "INSERT INTO session_logs (id, connection_id, host_label, file_name, size, encrypted, key_enc, checksum, command_count, status, started_at, ended_at, host_id, environment)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     pl.target_id,
                     pl.item.connection_id,
@@ -3351,6 +3354,8 @@ pub fn import_bundle(
                     pl.item.status,
                     pl.item.started_at,
                     pl.item.ended_at,
+                    pl.item.host_id,
+                    pl.item.environment,
                 ],
             )
             .map_err(|e| FlipError::Storage(e.to_string()))?;

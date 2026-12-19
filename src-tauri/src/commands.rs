@@ -8,8 +8,9 @@ use std::time::Instant;
 
 use flip_core::ai::{
     AiExplainSelectionRequest, AiExplainSelectionResponse, AiGenerateCommandRequest,
-    AiGenerateCommandResponse, AiStatus, ai_clear_api_key, ai_explain_selection,
-    ai_generate_command, ai_get_status, ai_set_api_key, validate_ai_base_url,
+    AiGenerateCommandResponse, AiOutboundGate, AiOutboundPreviewResponse, AiPreviewOutboundRequest,
+    AiStatus, ai_clear_api_key, ai_explain_selection_with_gate, ai_generate_command_with_gate,
+    ai_get_status, ai_preview_outbound, ai_set_api_key, validate_ai_base_url,
 };
 use flip_core::bundle::{
     BundleValidationReport, ExportOptions, ExportResult, ExportSensitiveSummary,
@@ -47,8 +48,12 @@ use flip_core::recording::{
     export_recording_group_html, list_recording_groups, list_session_logs, read_session_log_events,
     read_session_log_index, rename_recording_group, rename_session_log, upsert_recording_group,
 };
+use flip_core::redact::{RedactionResult, redact_text};
 use flip_core::serial::{SerialConnectRequest, SerialPortInfo, list_serial_ports};
-use flip_core::session::{MAX_FRAME_BYTES, SessionInfo, SessionManager};
+use flip_core::session::{
+    AutomatedInputDispatchResult, AutomatedInputOrigin, MAX_FRAME_BYTES, SessionInfo,
+    SessionManager,
+};
 use flip_core::sftp::{
     DEFAULT_EDITOR_MAX_BYTES, RemoteEditHandle, RemoteTextFile, SaveRemoteEditResult,
     SftpBatchTransferResult, SftpEntry, SftpManager, SftpSessionInfo, SftpTransferProgress,
@@ -101,6 +106,7 @@ pub struct AppState {
     pub sftp: Arc<SftpManager>,
     pub pf: Arc<PortForwardManager>,
     pub mcp: Arc<McpRuntime>,
+    pub ai_gate: Arc<AiOutboundGate>,
     pub allow_exit: Arc<AtomicBool>,
 }
 
@@ -538,6 +544,7 @@ pub async fn create_local_session(
     cwd: Option<String>,
     cols: Option<u16>,
     rows: Option<u16>,
+    private_mode: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<SessionInfo, FlipErrorPayload> {
     let settings = state.store.get_settings().ok();
@@ -565,6 +572,7 @@ pub async fn create_local_session(
         bash_rcfile: None,
         enable_shell_integration: enable_si,
         skip_runtime_shells: skip_runtime,
+        private_mode: private_mode.unwrap_or(false),
         integration_assets: None,
     };
     let info = state.sessions.create_local_session(opts).map_err(map_err)?;
@@ -714,6 +722,33 @@ pub fn send_terminal_input(
 }
 
 #[tauri::command]
+pub fn dispatch_automated_input(
+    session_ids: Vec<String>,
+    data: Vec<u8>,
+    origin: AutomatedInputOrigin,
+    record_command_text: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<AutomatedInputDispatchResult, FlipErrorPayload> {
+    state
+        .sessions
+        .dispatch_automated_input(&session_ids, &data, origin, record_command_text.as_deref())
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn set_session_private_mode(
+    session_id: String,
+    enabled: bool,
+    delete_prior_recording: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<SessionInfo, FlipErrorPayload> {
+    state
+        .sessions
+        .set_session_private_mode(&session_id, enabled, delete_prior_recording.unwrap_or(false))
+        .map_err(map_err)
+}
+
+#[tauri::command]
 pub fn resize_session(
     session_id: String,
     cols: u16,
@@ -783,6 +818,33 @@ pub fn delete_command_history_entry(
         .store
         .delete_command_history_entry(&id)
         .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn list_batch_command_history(
+    limit: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<Vec<String>, FlipErrorPayload> {
+    state
+        .store
+        .list_batch_command_history(limit.unwrap_or(30))
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn clear_command_history(
+    scope: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<usize, FlipErrorPayload> {
+    state
+        .store
+        .clear_command_history(scope.as_deref().unwrap_or("all"))
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn redact_check_text(text: String) -> RedactionResult {
+    redact_text(&text, &[])
 }
 
 // =========================================================================
@@ -2725,11 +2787,19 @@ pub fn ai_clear_api_key_cmd(state: State<'_, AppState>) -> Result<AiStatus, Flip
 }
 
 #[tauri::command]
+pub fn ai_preview_outbound_cmd(
+    request: AiPreviewOutboundRequest,
+    state: State<'_, AppState>,
+) -> Result<AiOutboundPreviewResponse, FlipErrorPayload> {
+    ai_preview_outbound(&state.store, &state.ai_gate, request).map_err(map_err)
+}
+
+#[tauri::command]
 pub async fn ai_generate_command_cmd(
     request: AiGenerateCommandRequest,
     state: State<'_, AppState>,
 ) -> Result<AiGenerateCommandResponse, FlipErrorPayload> {
-    ai_generate_command(&state.store, request)
+    ai_generate_command_with_gate(&state.store, Some(&state.ai_gate), request)
         .await
         .map_err(map_err)
 }
@@ -2739,7 +2809,7 @@ pub async fn ai_explain_selection_cmd(
     request: AiExplainSelectionRequest,
     state: State<'_, AppState>,
 ) -> Result<AiExplainSelectionResponse, FlipErrorPayload> {
-    ai_explain_selection(&state.store, request)
+    ai_explain_selection_with_gate(&state.store, Some(&state.ai_gate), request)
         .await
         .map_err(map_err)
 }

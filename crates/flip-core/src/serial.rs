@@ -30,6 +30,8 @@ pub struct SerialConnectRequest {
     pub cols: u16,
     #[serde(default = "default_rows")]
     pub rows: u16,
+    #[serde(default)]
+    pub private_mode: bool,
 }
 
 fn default_baud() -> u32 {
@@ -213,6 +215,7 @@ mod tests {
             stop_bits: 1,
             cols: 80,
             rows: 24,
+            private_mode: false,
         };
         assert!(open_serial_port(&bad_path).is_err());
         assert!(baud_to_speed(12345).is_err());
@@ -252,6 +255,7 @@ mod tests {
             stop_bits: 1,
             cols: 80,
             rows: 24,
+            private_mode: false,
         };
         let (mut ser_reader, mut ser_writer) = open_serial_port(&req).unwrap();
 

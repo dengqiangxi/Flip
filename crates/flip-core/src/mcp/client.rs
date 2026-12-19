@@ -50,6 +50,8 @@ pub struct ExternalMcpToolCallResult {
     pub is_error: bool,
     pub output_text: String,
     pub truncated: bool,
+    #[serde(default)]
+    pub redacted: bool,
     pub latency_ms: u64,
 }
 
@@ -508,17 +510,6 @@ pub fn import_mcp_servers_json(store: &Store, raw_json: &str) -> FlipResult<(usi
     }
 
     Ok((count, warnings))
-}
-
-fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> (String, bool) {
-    if s.len() <= max_bytes {
-        return (s.to_string(), false);
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    (format!("{}…[truncated]", &s[..end]), true)
 }
 
 fn extract_mcp_result_text(val: &serde_json::Value) -> (String, bool) {
@@ -984,7 +975,16 @@ pub async fn call_external_mcp_tool(
         }
     };
 
-    let (output_text, truncated) = truncate_utf8_bytes(&raw_text, MAX_EXTERNAL_TOOL_RESULT_BYTES);
+    // Redact sensitive material BEFORE applying the 128 KiB byte truncation so multi-line
+    // secrets (e.g. PEM private keys or tokens crossing the truncation boundary) are never sliced open.
+    let redaction = crate::redact::redact_text(&raw_text, &[]);
+    let (mut output_text, truncated) = crate::redact::truncate_preserving_redaction(
+        &redaction.redacted_text,
+        MAX_EXTERNAL_TOOL_RESULT_BYTES,
+    );
+    if truncated {
+        output_text.push_str("…[truncated]");
+    }
     Ok(ExternalMcpToolCallResult {
         server_id: server.id,
         server_name: server.name,
@@ -992,6 +992,7 @@ pub async fn call_external_mcp_tool(
         is_error,
         output_text,
         truncated,
+        redacted: redaction.had_secrets,
         latency_ms: started.elapsed().as_millis() as u64,
     })
 }

@@ -12,6 +12,7 @@ pub mod paths;
 pub mod pf;
 pub mod pty;
 pub mod recording;
+pub mod redact;
 pub mod serial;
 pub mod session;
 pub mod sftp;

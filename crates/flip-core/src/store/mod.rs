@@ -351,7 +351,7 @@ impl Store {
     }
 
     fn run_migrations(&self) -> FlipResult<bool> {
-        let conn = self.conn.lock().unwrap();
+        let mut conn = self.conn.lock().unwrap();
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS schema_migrations (
                 version INTEGER PRIMARY KEY,
@@ -552,6 +552,110 @@ impl Store {
                 params![now_iso_utc()],
             )
             .map_err(|e| FlipError::Storage(e.to_string()))?;
+        }
+
+        // Schema v6 (v0.2): formal environment & protection_mode columns, MCP policy_json,
+        // historical environment snapshots on command_history & session_logs, and legal indexes.
+        // Wrapped in a single SQLite transaction so interrupted migrations roll back atomically.
+        let applied_v6: Option<i64> = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE version = 6",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+
+        if applied_v6.is_none() {
+            let tx = conn
+                .transaction()
+                .map_err(|e| FlipError::Storage(format!("schema v6 begin tx failed: {e}")))?;
+
+            let table_has_col = |tx: &rusqlite::Transaction<'_>, table: &str, col: &str| -> FlipResult<bool> {
+                let pragma = format!("PRAGMA table_info({table})");
+                let mut stmt = tx
+                    .prepare(&pragma)
+                    .map_err(|e| FlipError::Storage(e.to_string()))?;
+                let cols: Vec<String> = stmt
+                    .query_map([], |r| r.get::<_, String>(1))
+                    .map_err(|e| FlipError::Storage(e.to_string()))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| FlipError::Storage(e.to_string()))?;
+                Ok(cols.iter().any(|c| c == col))
+            };
+
+            for table in ["groups", "hosts"] {
+                if !table_has_col(&tx, table, "environment")? {
+                    tx.execute(&format!("ALTER TABLE {table} ADD COLUMN environment TEXT"), [])
+                        .map_err(|e| {
+                            FlipError::Storage(format!("schema v6 {table}.environment failed: {e}"))
+                        })?;
+                }
+                if !table_has_col(&tx, table, "protection_mode")? {
+                    tx.execute(
+                        &format!("ALTER TABLE {table} ADD COLUMN protection_mode TEXT"),
+                        [],
+                    )
+                    .map_err(|e| {
+                        FlipError::Storage(format!(
+                            "schema v6 {table}.protection_mode failed: {e}"
+                        ))
+                    })?;
+                }
+            }
+
+            if !table_has_col(&tx, "mcp_clients", "policy_json")? {
+                tx.execute(
+                    "ALTER TABLE mcp_clients ADD COLUMN policy_json TEXT NOT NULL DEFAULT '{}'",
+                    [],
+                )
+                .map_err(|e| {
+                    FlipError::Storage(format!("schema v6 mcp_clients.policy_json failed: {e}"))
+                })?;
+            }
+
+            if !table_has_col(&tx, "command_history", "environment")? {
+                tx.execute(
+                    "ALTER TABLE command_history ADD COLUMN environment TEXT",
+                    [],
+                )
+                .map_err(|e| {
+                    FlipError::Storage(format!(
+                        "schema v6 command_history.environment failed: {e}"
+                    ))
+                })?;
+            }
+
+            if !table_has_col(&tx, "session_logs", "host_id")? {
+                tx.execute("ALTER TABLE session_logs ADD COLUMN host_id TEXT", [])
+                    .map_err(|e| {
+                        FlipError::Storage(format!("schema v6 session_logs.host_id failed: {e}"))
+                    })?;
+            }
+            if !table_has_col(&tx, "session_logs", "environment")? {
+                tx.execute("ALTER TABLE session_logs ADD COLUMN environment TEXT", [])
+                    .map_err(|e| {
+                        FlipError::Storage(format!(
+                            "schema v6 session_logs.environment failed: {e}"
+                        ))
+                    })?;
+            }
+
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_command_history_source ON command_history(source);
+                 CREATE INDEX IF NOT EXISTS idx_command_history_env ON command_history(environment);
+                 CREATE INDEX IF NOT EXISTS idx_session_logs_host_id ON session_logs(host_id);",
+            )
+            .map_err(|e| FlipError::Storage(format!("schema v6 indexes failed: {e}")))?;
+
+            tx.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (6, ?1)",
+                params![now_iso_utc()],
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+
+            tx.commit()
+                .map_err(|e| FlipError::Storage(format!("schema v6 commit failed: {e}")))?;
         }
 
         Ok(fresh_install)
@@ -1260,6 +1364,164 @@ mod tests {
             store2.get_secret("MCP_TOKEN").unwrap().unwrap().as_slice(),
             b"tok-123"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schema_v6_migration_upgrade_rollback_idempotency_and_index_plan() {
+        let dir = std::env::temp_dir().join(format!("flip-v6-mig-test-{}", new_uuid_v7()));
+        let paths = FlipPaths::from_data_dir(dir.clone());
+        paths.ensure_dirs().unwrap();
+
+        // 1. Construct a genuine v5 database (no v6 columns or indexes yet)
+        {
+            let mut conn = Connection::open(&paths.db_path).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            // Apply v2..v5 columns & tables
+            conn.execute_batch(
+                "ALTER TABLE snippets ADD COLUMN folder TEXT;
+                 ALTER TABLE snippets ADD COLUMN confirm_before_run INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE groups ADD COLUMN password_enc BLOB;
+                 ALTER TABLE hosts ADD COLUMN password_enc BLOB;
+                 ALTER TABLE session_logs ADD COLUMN session_kind TEXT NOT NULL DEFAULT 'local';
+                 ALTER TABLE session_logs ADD COLUMN last_cwd TEXT;
+                 ALTER TABLE session_logs ADD COLUMN command_preview TEXT;
+                 ALTER TABLE session_logs ADD COLUMN recording_group_id TEXT;
+                 ALTER TABLE session_logs ADD COLUMN started_at_ms INTEGER NOT NULL DEFAULT 0;
+                 CREATE TABLE IF NOT EXISTS recording_groups (
+                     id TEXT PRIMARY KEY,
+                     title TEXT NOT NULL,
+                     layout_json TEXT NOT NULL,
+                     started_at TEXT NOT NULL,
+                     started_at_ms INTEGER NOT NULL DEFAULT 0,
+                     ended_at TEXT,
+                     updated_at TEXT NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_session_logs_group ON session_logs(recording_group_id);",
+            )
+            .unwrap();
+            let now = now_iso_utc();
+            for v in 1..=5 {
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+                    params![v, now],
+                )
+                .unwrap();
+            }
+            // Insert legacy v5 rows to ensure zero data loss across upgrade
+            conn.execute(
+                "INSERT INTO groups (id, label, created_at, updated_at) VALUES ('g1', 'Prod', ?1, ?1)",
+                params![now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO hosts (id, label, address, port, group_id, created_at, updated_at)
+                 VALUES ('h1', 'web-01', '10.0.0.1', 22, 'g1', ?1, ?1)",
+                params![now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO command_history (id, command, started_at, source)
+                 VALUES ('c1', 'uptime', ?1, 'batch')",
+                params![now],
+            )
+            .unwrap();
+
+            // 2. Simulate an interrupted migration transaction -> rollback leaves zero v6 columns
+            {
+                let tx = conn.transaction().unwrap();
+                tx.execute("ALTER TABLE groups ADD COLUMN environment TEXT", []).unwrap();
+                // Drop without commit => automatic rollback
+            }
+            let mut stmt = conn.prepare("PRAGMA table_info(groups)").unwrap();
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert!(
+                !cols.iter().any(|c| c == "environment"),
+                "rolled-back v6 transaction must leave zero v6 columns"
+            );
+        }
+
+        // 3. Open with Store::open -> upgrades v5 -> v6 cleanly in single transaction
+        let kc: Arc<dyn KeychainBackend> = Arc::new(InMemoryKeychain::default());
+        let store = Store::open(&paths, Arc::clone(&kc)).unwrap();
+        {
+            let conn = store.conn_lock();
+            let v6: Option<i64> = conn
+                .query_row(
+                    "SELECT version FROM schema_migrations WHERE version = 6",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap();
+            assert_eq!(v6, Some(6));
+
+            let has_col = |table: &str, col: &str| -> bool {
+                let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})")).unwrap();
+                let cols: Vec<String> = stmt
+                    .query_map([], |r| r.get::<_, String>(1))
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                cols.iter().any(|c| c == col)
+            };
+            for (table, col) in [
+                ("groups", "environment"),
+                ("groups", "protection_mode"),
+                ("hosts", "environment"),
+                ("hosts", "protection_mode"),
+                ("mcp_clients", "policy_json"),
+                ("command_history", "environment"),
+                ("session_logs", "host_id"),
+                ("session_logs", "environment"),
+            ] {
+                assert!(has_col(table, col), "missing v6 column {table}.{col}");
+            }
+
+            // Legacy data preserved
+            let host_label: String = conn
+                .query_row("SELECT label FROM hosts WHERE id = 'h1'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(host_label, "web-01");
+
+            // 4. Verify SQLite query planner uses idx_command_history_source
+            let mut plan_stmt = conn
+                .prepare(
+                    "EXPLAIN QUERY PLAN SELECT command FROM command_history WHERE source = 'batch' ORDER BY rowid DESC LIMIT 30",
+                )
+                .unwrap();
+            let plan_lines: Vec<String> = plan_stmt
+                .query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert!(
+                plan_lines
+                    .iter()
+                    .any(|line| line.contains("idx_command_history_source")),
+                "expected query plan to use idx_command_history_source, got: {plan_lines:?}"
+            );
+        }
+        drop(store);
+
+        // 5. Reopen normally (idempotent no-op)
+        let store2 = Store::open(&paths, Arc::clone(&kc)).unwrap();
+        // 6. Delete schema_migrations version=6 marker and reopen -> verifies per-column guards are idempotent
+        {
+            let conn = store2.conn_lock();
+            conn.execute("DELETE FROM schema_migrations WHERE version = 6", [])
+                .unwrap();
+        }
+        drop(store2);
+
+        let store3 = Store::open(&paths, kc).unwrap();
+        let batch_hist = store3.list_batch_command_history(10).unwrap();
+        assert_eq!(batch_hist, vec!["uptime".to_string()]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

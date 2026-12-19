@@ -244,7 +244,37 @@ export interface SessionInfo {
   shellIntegrationStatus: ShellIntegrationStatus;
   recordingLogId: string | null;
   ownerWindow?: string | null;
+  privateMode?: boolean;
   createdAt: string;
+}
+
+export type AutomatedInputOrigin =
+  | 'batch_command'
+  | 'broadcast_input'
+  | 'snippet'
+  | 'block_rerun';
+
+export interface AutomatedInputSessionFailure {
+  sessionId: string;
+  error: string;
+}
+
+export interface AutomatedInputDispatchResult {
+  okSessionIds: string[];
+  failed: AutomatedInputSessionFailure[];
+  recordedHistory: boolean;
+  redactedHistory: boolean;
+}
+
+export interface RedactionHit {
+  kind: string;
+  count: number;
+}
+
+export interface RedactionResult {
+  redactedText: string;
+  hadSecrets: boolean;
+  hits: RedactionHit[];
 }
 
 export interface SessionEvent {
@@ -652,6 +682,7 @@ export interface SshConnectRequest {
   keepaliveCountMax?: number | null;
   autoReconnect?: boolean | null;
   enableShellIntegration?: boolean;
+  privateMode?: boolean;
   cols?: number;
   rows?: number;
 }
@@ -712,6 +743,7 @@ export interface CommandHistoryRecord {
   source: string;
   sessionId: string | null;
   shell: string | null;
+  environment?: string | null;
 }
 
 export interface SftpSessionInfo {
@@ -894,6 +926,8 @@ export interface SessionLogRecord {
   commandPreview?: string | null;
   recordingGroupId?: string | null;
   startedAtMs?: number;
+  hostId?: string | null;
+  environment?: string | null;
 }
 
 export interface SplitRecordingLayoutNode {
@@ -1405,6 +1439,7 @@ export interface MoshConnectRequest {
   predictMode?: 'adaptive' | 'always' | 'never' | null;
   cols?: number;
   rows?: number;
+  privateMode?: boolean;
 }
 
 export interface SshAgentOption {
@@ -1500,6 +1535,7 @@ export interface ContainerExecRequest {
   shell?: string | null;
   cols?: number;
   rows?: number;
+  privateMode?: boolean;
 }
 
 export interface SerialPortInfo {
@@ -1516,6 +1552,7 @@ export interface SerialConnectRequest {
   stopBits?: number;
   cols?: number;
   rows?: number;
+  privateMode?: boolean;
 }
 
 export interface RemoteHostStats {
@@ -1675,6 +1712,7 @@ export interface ExternalMcpToolCallResult {
   isError: boolean;
   outputText: string;
   truncated: boolean;
+  redacted?: boolean;
   latencyMs: number;
 }
 
@@ -1684,6 +1722,7 @@ export interface AiToolResultInput {
   toolName: string;
   isError: boolean;
   outputText: string;
+  truncated?: boolean;
 }
 
 export interface AiSuggestedToolCall {
@@ -1699,6 +1738,7 @@ export interface AiGenerateCommandRequest {
   context?: AiContextInput;
   availableMcpTools?: ExternalMcpToolFull[];
   toolResults?: AiToolResultInput[];
+  confirmationToken?: string | null;
 }
 
 export interface AiGenerateCommandResponse {
@@ -1710,12 +1750,14 @@ export interface AiGenerateCommandResponse {
   contextSummary: string;
   model: string;
   provider: string;
+  redactionHits?: RedactionHit[];
 }
 
 export interface AiExplainSelectionRequest {
   selection: string;
   question?: string | null;
   context?: AiContextInput;
+  confirmationToken?: string | null;
 }
 
 export interface AiExplainSelectionResponse {
@@ -1726,4 +1768,34 @@ export interface AiExplainSelectionResponse {
   contextSummary: string;
   model: string;
   provider: string;
+  redactionHits?: RedactionHit[];
+}
+
+export type AiPreviewOutboundRequest =
+  | {
+      mode: 'generate';
+      request: AiGenerateCommandRequest;
+      editedUserMessage?: string | null;
+      keepManualEdit?: boolean;
+    }
+  | {
+      mode: 'explain';
+      request: AiExplainSelectionRequest;
+      editedUserMessage?: string | null;
+      keepManualEdit?: boolean;
+    };
+
+export interface AiOutboundPreviewResponse {
+  confirmationToken: string;
+  mode: string;
+  provider: string;
+  endpointUrl: string;
+  model: string;
+  userMessage: string;
+  contextSummary: string;
+  payloadSha256: string;
+  hadSecrets: boolean;
+  manualUnredacted: boolean;
+  redactionHits: RedactionHit[];
+  expiresInSecs: number;
 }

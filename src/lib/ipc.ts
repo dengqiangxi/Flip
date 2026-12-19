@@ -5,11 +5,15 @@ import type {
   AiExplainSelectionResponse,
   AiGenerateCommandRequest,
   AiGenerateCommandResponse,
+  AiOutboundPreviewResponse,
+  AiPreviewOutboundRequest,
   AiStatus,
   AppSettings,
   AttachSessionResponse,
   AuthPromptRequest,
   AuthPromptResponse,
+  AutomatedInputDispatchResult,
+  AutomatedInputOrigin,
   BootstrapState,
   BundleValidationReport,
   CliInstallScope,
@@ -67,6 +71,7 @@ import type {
   RecordingGroupRecord,
   RecordingIndexResult,
   RecordingPlaybackSlice,
+  RedactionResult,
   RemoteEditHandle,
   RemoteHostStats,
   RemoteTextFile,
@@ -249,12 +254,14 @@ export function createLocalSession(opts?: {
   cwd?: string | null;
   cols?: number;
   rows?: number;
+  privateMode?: boolean;
 }): Promise<SessionInfo> {
   return invoke<SessionInfo>('create_local_session', {
     shell: opts?.shell ?? null,
     cwd: opts?.cwd ?? null,
     cols: opts?.cols ?? 120,
     rows: opts?.rows ?? 34,
+    privateMode: opts?.privateMode ?? false,
   });
 }
 
@@ -320,6 +327,33 @@ export function sendTerminalInput(
   return invoke<void>('send_terminal_input', {
     sessionId,
     data: Array.from(bytes),
+  });
+}
+
+export function dispatchAutomatedInput(
+  sessionIds: string[],
+  input: string | Uint8Array,
+  origin: AutomatedInputOrigin,
+  recordCommandText?: string | null,
+): Promise<AutomatedInputDispatchResult> {
+  const bytes = typeof input === 'string' ? textEncoder.encode(input) : input;
+  return invoke<AutomatedInputDispatchResult>('dispatch_automated_input', {
+    sessionIds,
+    data: Array.from(bytes),
+    origin,
+    recordCommandText: recordCommandText ?? null,
+  });
+}
+
+export function setSessionPrivateMode(
+  sessionId: string,
+  enabled: boolean,
+  deletePriorRecording = false,
+): Promise<SessionInfo> {
+  return invoke<SessionInfo>('set_session_private_mode', {
+    sessionId,
+    enabled,
+    deletePriorRecording,
   });
 }
 
@@ -401,6 +435,18 @@ export function searchCommandHistory(
 
 export function deleteCommandHistoryEntry(id: string): Promise<void> {
   return invoke<void>('delete_command_history_entry', { id });
+}
+
+export function listBatchCommandHistory(limit = 30): Promise<string[]> {
+  return invoke<string[]>('list_batch_command_history', { limit });
+}
+
+export function clearCommandHistory(scope: 'all' | 'batch' | 'terminal' = 'all'): Promise<number> {
+  return invoke<number>('clear_command_history', { scope });
+}
+
+export function redactCheckText(text: string): Promise<RedactionResult> {
+  return invoke<RedactionResult>('redact_check_text', { text });
 }
 
 export function sftpOpen(
@@ -1219,6 +1265,12 @@ export function aiSetApiKey(apiKey: string): Promise<AiStatus> {
 
 export function aiClearApiKey(): Promise<AiStatus> {
   return invoke<AiStatus>('ai_clear_api_key_cmd');
+}
+
+export function aiPreviewOutbound(
+  request: AiPreviewOutboundRequest,
+): Promise<AiOutboundPreviewResponse> {
+  return invoke<AiOutboundPreviewResponse>('ai_preview_outbound_cmd', { request });
 }
 
 export function aiGenerateCommand(

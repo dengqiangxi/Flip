@@ -8,6 +8,7 @@ import {
   Cpu,
   Download,
   Eraser,
+  EyeOff,
   FolderOpen,
   Layers,
   Maximize2,
@@ -42,6 +43,7 @@ import {
   ackTerminalOutput,
   clipboardReadText,
   clipboardWriteText,
+  dispatchAutomatedInput,
   exportTextFile,
   getCommandBlocks,
   getSessionHostStats,
@@ -112,6 +114,7 @@ interface TerminalPaneProps {
   onClosePane: (paneId: string) => void;
   onOpenSftp?: (hostId: string, sessionId: string, cwd?: string | null) => void;
   onToggleRecording?: (sessionId: string) => void;
+  onTogglePrivateMode?: (sessionId: string) => void;
   onSplitRight?: () => void;
   onSplitDown?: () => void;
   onOpenSearch?: () => void;
@@ -191,6 +194,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   onClosePane,
   onOpenSftp,
   onToggleRecording,
+  onTogglePrivateMode,
   onSplitRight,
   onSplitDown,
   onOpenSearch,
@@ -1866,7 +1870,11 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                           type="button"
                           className="btn-secondary btn-xs"
                           onClick={() => {
-                            void sendTerminalInput(sessionId, `${blk.command}\n`);
+                            void dispatchAutomatedInput(
+                              [sessionId],
+                              `${blk.command}\n`,
+                              'block_rerun',
+                            );
                             termRef.current?.focus();
                           }}
                         >
@@ -2109,7 +2117,18 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                 <span>SFTP</span>
               </button>
             )}
-            {onToggleRecording && !isEnded && (
+            {onTogglePrivateMode && !isEnded && (
+              <button
+                type="button"
+                className={`statusbar-btn ${sessionInfo?.privateMode ? 'is-active' : ''}`}
+                title={t('pane.privateModeHint')}
+                onClick={() => onTogglePrivateMode(sessionId)}
+              >
+                <EyeOff size={11} />
+                <span>{t('pane.privateMode')}</span>
+              </button>
+            )}
+            {onToggleRecording && !isEnded && !sessionInfo?.privateMode && (
               <button
                 type="button"
                 className={`statusbar-btn ${sessionInfo?.recordingLogId ? 'is-rec' : ''}`}

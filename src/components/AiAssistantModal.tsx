@@ -4,10 +4,12 @@ import {
   Check,
   Copy,
   CornerDownLeft,
+  Eye,
   Play,
   RefreshCw,
   Settings,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Wrench,
   X,
@@ -16,6 +18,7 @@ import type {
   AiContextInput,
   AiExplainSelectionResponse,
   AiGenerateCommandResponse,
+  AiOutboundPreviewResponse,
   AiSuggestedToolCall,
   AiToolResultInput,
   AppSettings,
@@ -28,6 +31,7 @@ import type { I18nKey } from '../lib/i18n';
 import {
   aiExplainSelection,
   aiGenerateCommand,
+  aiPreviewOutbound,
   clipboardWriteText,
   mcpCallExternalTool,
   mcpListExternalTools,
@@ -79,6 +83,12 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
   const [explainResp, setExplainResp] = useState<AiExplainSelectionResponse | null>(null);
   const [copiedFlag, setCopiedFlag] = useState(false);
 
+  // Stateful outbound preview & single-use confirmation token state (v0.2 M3)
+  const [previewData, setPreviewData] = useState<AiOutboundPreviewResponse | null>(null);
+  const [previewDraft, setPreviewDraft] = useState('');
+  const [previewKeepManual, setPreviewKeepManual] = useState(false);
+  const [previewBusy, setPreviewBusy] = useState(false);
+
   // External MCP tool discovery & human-approved execution state
   const [availableTools, setAvailableTools] = useState<ExternalMcpToolFull[]>([]);
   const [loadingTools, setLoadingTools] = useState(false);
@@ -91,6 +101,9 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
     if (!open) return;
     setError(null);
     setCopiedFlag(false);
+    setPreviewData(null);
+    setPreviewDraft('');
+    setPreviewKeepManual(false);
     if (initialSelection.trim()) {
       setSelection(initialSelection.trim());
       setMode('explain');
@@ -158,30 +171,95 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
     return chips;
   }, [contextPayload]);
 
+  useEffect(() => {
+    setPreviewData(null);
+    setPreviewDraft('');
+    setPreviewKeepManual(false);
+  }, [prompt, selection, question, toolOutputs, includeCwd, includeHost]);
+
   if (!open) return null;
 
-  const handleGenerate = async (withToolOutputs?: ExternalMcpToolCallResult[]) => {
+  const buildAttachedToolResults = (
+    outputs?: ExternalMcpToolCallResult[],
+  ): AiToolResultInput[] =>
+    (outputs ?? []).map((r) => ({
+      serverId: r.serverId,
+      serverName: r.serverName,
+      toolName: r.toolName,
+      isError: r.isError,
+      outputText: r.outputText,
+      truncated: r.truncated,
+    }));
+
+  const handleRequestPreview = async (
+    targetMode: 'generate' | 'explain',
+    opts?: {
+      withToolOutputs?: ExternalMcpToolCallResult[];
+      editedUserMessage?: string | null;
+      keepManualEdit?: boolean;
+    },
+  ) => {
+    if (previewBusy || busy) return;
+    if (targetMode === 'generate' && !prompt.trim()) return;
+    if (targetMode === 'explain' && !selection.trim()) return;
+    setPreviewBusy(true);
+    setError(null);
+    try {
+      const resp =
+        targetMode === 'generate'
+          ? await aiPreviewOutbound({
+              mode: 'generate',
+              request: {
+                prompt: prompt.trim(),
+                context: contextPayload,
+                availableMcpTools: mcpBridgeEnabled ? availableTools : [],
+                toolResults: buildAttachedToolResults(opts?.withToolOutputs ?? toolOutputs),
+              },
+              editedUserMessage: opts?.editedUserMessage ?? null,
+              keepManualEdit: Boolean(opts?.keepManualEdit),
+            })
+          : await aiPreviewOutbound({
+              mode: 'explain',
+              request: {
+                selection: selection.trim(),
+                question: question.trim() || null,
+                context: contextPayload,
+              },
+              editedUserMessage: opts?.editedUserMessage ?? null,
+              keepManualEdit: Boolean(opts?.keepManualEdit),
+            });
+      setPreviewData(resp);
+      setPreviewDraft(resp.userMessage);
+    } catch (e) {
+      setError((e as FlipErrorPayload)?.detail || String(e));
+    } finally {
+      setPreviewBusy(false);
+    }
+  };
+
+  const handleGenerate = async (
+    withToolOutputs?: ExternalMcpToolCallResult[],
+    confirmationToken?: string | null,
+  ) => {
     const p = prompt.trim();
-    if (!p || busy) return;
+    if ((!p && !confirmationToken) || busy) return;
     setBusy(true);
     setError(null);
     setCopiedFlag(false);
     try {
-      const attachedResults: AiToolResultInput[] = (withToolOutputs ?? []).map((r) => ({
-        serverId: r.serverId,
-        serverName: r.serverName,
-        toolName: r.toolName,
-        isError: r.isError,
-        outputText: r.outputText,
-      }));
+      const attachedResults = buildAttachedToolResults(withToolOutputs);
       const res = await aiGenerateCommand({
         prompt: p,
         context: contextPayload,
         availableMcpTools: mcpBridgeEnabled ? availableTools : [],
         toolResults: attachedResults,
+        confirmationToken: confirmationToken ?? null,
       });
       setGenResp(res);
       setEditableCmd(res.command);
+      setPreviewData(null);
+      setPreviewDraft('');
+      setPreviewKeepManual(false);
       if (!withToolOutputs) {
         setToolOutputs([]);
       }
@@ -192,9 +270,9 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
     }
   };
 
-  const handleExplain = async () => {
+  const handleExplain = async (confirmationToken?: string | null) => {
     const sel = selection.trim();
-    if (!sel || busy) return;
+    if ((!sel && !confirmationToken) || busy) return;
     setBusy(true);
     setError(null);
     setCopiedFlag(false);
@@ -203,14 +281,23 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
         selection: sel,
         question: question.trim() || null,
         context: contextPayload,
+        confirmationToken: confirmationToken ?? null,
       });
       setExplainResp(res);
+      setPreviewData(null);
+      setPreviewDraft('');
+      setPreviewKeepManual(false);
     } catch (e) {
       setError((e as FlipErrorPayload)?.detail || String(e));
     } finally {
       setBusy(false);
     }
   };
+
+  const previewDirty = Boolean(previewData && previewDraft !== previewData.userMessage);
+  const previewRedactedCount = previewData
+    ? previewData.redactionHits.reduce((acc, h) => acc + h.count, 0)
+    : 0;
 
   const handleApproveAndRunTool = async (call: AiSuggestedToolCall, idx: number) => {
     const key = `${call.serverId}:${call.toolName}:${idx}`;
@@ -297,14 +384,20 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                 <button
                   type="button"
                   className={mode === 'generate' ? 'btn-primary btn-xs' : 'btn-secondary btn-xs'}
-                  onClick={() => setMode('generate')}
+                  onClick={() => {
+                    setMode('generate');
+                    setPreviewData(null);
+                  }}
                 >
                   {t('ai.tabGenerate')}
                 </button>
                 <button
                   type="button"
                   className={mode === 'explain' ? 'btn-primary btn-xs' : 'btn-secondary btn-xs'}
-                  onClick={() => setMode('explain')}
+                  onClick={() => {
+                    setMode('explain');
+                    setPreviewData(null);
+                  }}
                 >
                   {t('ai.tabExplain')}
                 </button>
@@ -378,13 +471,95 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                   <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
                     <button
                       type="button"
+                      className="btn-secondary"
+                      disabled={busy || previewBusy || !prompt.trim()}
+                      onClick={() => void handleRequestPreview('generate')}
+                    >
+                      <Eye size={13} /> {previewBusy ? '...' : t('ai.previewBtn')}
+                    </button>
+                    <button
+                      type="button"
                       className="btn-primary"
-                      disabled={busy || !prompt.trim()}
+                      disabled={busy || previewBusy || !prompt.trim()}
                       onClick={() => void handleGenerate()}
                     >
                       <Sparkles size={13} /> {busy ? '...' : t('ai.generateBtn')}
                     </button>
                   </div>
+
+                  {previewData && previewData.mode === 'generate' && (
+                    <div className="info-card form-grid" style={{ padding: '10px 12px', gap: 8 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                        <strong style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                          <ShieldCheck size={13} /> {t('ai.previewTitle')}
+                        </strong>
+                        <span
+                          className={`mini-tag ${previewData.manualUnredacted ? 'text-danger' : ''}`}
+                        >
+                          {previewData.manualUnredacted
+                            ? `${t('ai.previewUnredactedWarn')} (${previewRedactedCount})`
+                            : previewData.hadSecrets
+                              ? `${t('ai.previewRedactedBadge')} (${previewRedactedCount})`
+                              : t('ai.previewNoSecrets')}
+                        </span>
+                      </div>
+                      <div className="muted-text mono-xs" style={{ wordBreak: 'break-all' }}>
+                        {t('ai.previewTarget')}: {previewData.provider} · {previewData.model} · {previewData.endpointUrl}
+                      </div>
+                      <div className="muted-text" style={{ fontSize: 11 }}>
+                        {t('ai.previewEditHint')}
+                      </div>
+                      <textarea
+                        rows={6}
+                        value={previewDraft}
+                        onChange={(e) => setPreviewDraft(e.target.value)}
+                        style={{ fontFamily: 'var(--term-font-family, monospace)', fontSize: 11.5 }}
+                      />
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5, cursor: 'pointer' }}>
+                        <input
+                          type="checkbox"
+                          checked={previewKeepManual}
+                          onChange={(e) => setPreviewKeepManual(e.target.checked)}
+                        />
+                        <span>{t('ai.previewKeepManual')}</span>
+                      </label>
+                      <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          className="btn-ghost btn-xs"
+                          onClick={() => {
+                            setPreviewData(null);
+                            setPreviewKeepManual(false);
+                          }}
+                        >
+                          {t('auth.cancel')}
+                        </button>
+                        {previewDirty && (
+                          <button
+                            type="button"
+                            className="btn-secondary btn-xs"
+                            disabled={previewBusy}
+                            onClick={() =>
+                              void handleRequestPreview('generate', {
+                                editedUserMessage: previewDraft,
+                                keepManualEdit: previewKeepManual,
+                              })
+                            }
+                          >
+                            <RefreshCw size={11} /> {t('ai.previewRefresh')}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn-primary btn-xs"
+                          disabled={busy || previewBusy || previewDirty}
+                          onClick={() => void handleGenerate(toolOutputs, previewData.confirmationToken)}
+                        >
+                          <Sparkles size={11} /> {t('ai.previewConfirmSend')}
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                   {genResp && (
                     <div className="settings-subcard" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -594,16 +769,98 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                       }}
                     />
                   </div>
-                  <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      disabled={busy || previewBusy || !selection.trim()}
+                      onClick={() => void handleRequestPreview('explain')}
+                    >
+                      <Eye size={13} /> {previewBusy ? '...' : t('ai.previewBtn')}
+                    </button>
                     <button
                       type="button"
                       className="btn-primary"
-                      disabled={busy || !selection.trim()}
+                      disabled={busy || previewBusy || !selection.trim()}
                       onClick={() => void handleExplain()}
                     >
                       <Sparkles size={13} /> {busy ? '...' : t('ai.explainBtn')}
                     </button>
                   </div>
+
+                  {previewData && previewData.mode === 'explain' && (
+                    <div className="info-card form-grid" style={{ padding: '10px 12px', gap: 8 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                        <strong style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                          <ShieldCheck size={13} /> {t('ai.previewTitle')}
+                        </strong>
+                        <span
+                          className={`mini-tag ${previewData.manualUnredacted ? 'text-danger' : ''}`}
+                        >
+                          {previewData.manualUnredacted
+                            ? `${t('ai.previewUnredactedWarn')} (${previewRedactedCount})`
+                            : previewData.hadSecrets
+                              ? `${t('ai.previewRedactedBadge')} (${previewRedactedCount})`
+                              : t('ai.previewNoSecrets')}
+                        </span>
+                      </div>
+                      <div className="muted-text mono-xs" style={{ wordBreak: 'break-all' }}>
+                        {t('ai.previewTarget')}: {previewData.provider} · {previewData.model} · {previewData.endpointUrl}
+                      </div>
+                      <div className="muted-text" style={{ fontSize: 11 }}>
+                        {t('ai.previewEditHint')}
+                      </div>
+                      <textarea
+                        rows={6}
+                        value={previewDraft}
+                        onChange={(e) => setPreviewDraft(e.target.value)}
+                        style={{ fontFamily: 'var(--term-font-family, monospace)', fontSize: 11.5 }}
+                      />
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5, cursor: 'pointer' }}>
+                        <input
+                          type="checkbox"
+                          checked={previewKeepManual}
+                          onChange={(e) => setPreviewKeepManual(e.target.checked)}
+                        />
+                        <span>{t('ai.previewKeepManual')}</span>
+                      </label>
+                      <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          className="btn-ghost btn-xs"
+                          onClick={() => {
+                            setPreviewData(null);
+                            setPreviewKeepManual(false);
+                          }}
+                        >
+                          {t('auth.cancel')}
+                        </button>
+                        {previewDirty && (
+                          <button
+                            type="button"
+                            className="btn-secondary btn-xs"
+                            disabled={previewBusy}
+                            onClick={() =>
+                              void handleRequestPreview('explain', {
+                                editedUserMessage: previewDraft,
+                                keepManualEdit: previewKeepManual,
+                              })
+                            }
+                          >
+                            <RefreshCw size={11} /> {t('ai.previewRefresh')}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn-primary btn-xs"
+                          disabled={busy || previewBusy || previewDirty}
+                          onClick={() => void handleExplain(previewData.confirmationToken)}
+                        >
+                          <Sparkles size={11} /> {t('ai.previewConfirmSend')}
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                   {explainResp && (
                     <div className="settings-subcard" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>

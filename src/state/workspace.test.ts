@@ -159,4 +159,83 @@ describe('workspace split-tree operations', () => {
       logIds: ['log-1'],
     });
   });
+
+  it('excludes private sessions from serialized workspace layout and omits pure-private tabs', () => {
+    const mixedRoot: SplitNode = {
+      kind: 'split',
+      id: 'sp-mix',
+      direction: 'horizontal',
+      ratio: 0.5,
+      first: makePane('p-norm', 's-norm', 'web-01'),
+      second: makePane('p-priv', 's-priv', 'secret-shell'),
+    };
+    const tabs: TabState[] = [
+      {
+        id: 'tab-mixed',
+        title: 'Mixed',
+        root: mixedRoot,
+        activePaneId: 'p-priv',
+      },
+      {
+        id: 'tab-pure-private',
+        title: 'Incognito',
+        root: makePane('p-only-priv', 's-priv-2', 'incognito'),
+        activePaneId: 'p-only-priv',
+      },
+    ];
+    const sessions: Record<string, SessionInfo> = {
+      's-norm': makeSession({
+        sessionId: 's-norm',
+        kind: 'ssh',
+        hostId: 'host-1',
+        title: 'web-01',
+        privateMode: false,
+      }),
+      's-priv': makeSession({
+        sessionId: 's-priv',
+        kind: 'local',
+        cwd: '/secret/dir',
+        title: 'secret-shell',
+        privateMode: true,
+      }),
+      's-priv-2': makeSession({
+        sessionId: 's-priv-2',
+        kind: 'ssh',
+        hostId: 'host-secret',
+        title: 'incognito',
+        privateMode: true,
+      }),
+    };
+
+    const json = serializeWorkspaceLayout(tabs, 'tab-pure-private', sessions);
+    const parsed = parseWorkspaceLayout(json);
+    expect(parsed).not.toBeNull();
+    expect(parsed?.tabs).toHaveLength(1);
+    expect(parsed?.tabs[0].root).toEqual({
+      kind: 'pane',
+      hostId: 'host-1',
+      useMosh: false,
+    });
+    expect(json).not.toContain('/secret/dir');
+    expect(json).not.toContain('host-secret');
+  });
+
+  it('excludes private panes from split recording layout', () => {
+    const root: SplitNode = {
+      kind: 'split',
+      id: 'sp-rec-priv',
+      direction: 'horizontal',
+      ratio: 0.5,
+      first: makePane('p1', 's1', 'web-1'),
+      second: makePane('p2', 's2', 'priv-2'),
+    };
+    const res = buildSplitRecordingLayout(root, {
+      s1: { recordingLogId: 'log-1', title: 'web-1', privateMode: false },
+      s2: { recordingLogId: 'log-2', title: 'priv-2', privateMode: true },
+    });
+    expect(res).toEqual({
+      layout: { kind: 'pane', logId: 'log-1', title: 'web-1' },
+      logIds: ['log-1'],
+    });
+  });
 });

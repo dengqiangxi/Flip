@@ -363,19 +363,9 @@ fn is_internal_noise(cmd: &str) -> bool {
 }
 
 pub fn filter_secret_command(cmd: &str) -> (String, bool) {
-    let lower = cmd.to_ascii_lowercase();
-    let sensitive = lower.contains("password=")
-        || lower.contains("passwd=")
-        || lower.contains("api_key=")
-        || lower.contains("apikey=")
-        || lower.contains("secret=")
-        || lower.contains("token=")
-        || lower.contains("aws_secret_access_key")
-        || lower.contains("authorization: bearer")
-        || cmd.contains("-----BEGIN ")
-        || cmd.contains("AKIA");
-    if sensitive {
-        ("[REDACTED: sensitive command]".to_string(), true)
+    let res = crate::redact::inspect_command(cmd);
+    if res.had_secrets {
+        (res.redacted_text, true)
     } else {
         (cmd.to_string(), false)
     }

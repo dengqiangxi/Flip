@@ -33,6 +33,8 @@ pub struct MoshConnectRequest {
     pub cols: u16,
     #[serde(default = "default_rows")]
     pub rows: u16,
+    #[serde(default)]
+    pub private_mode: bool,
 }
 
 fn default_cols() -> u16 {

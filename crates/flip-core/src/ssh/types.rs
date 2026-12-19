@@ -162,6 +162,9 @@ pub struct SshConnectRequest {
     pub agent_sock_override: Option<String>,
     #[serde(default = "default_shell_int")]
     pub enable_shell_integration: bool,
+    /// Ephemeral private session: suppresses command history, FTS5, auto-recording, workspace persistence, and host `last_used_at` updates.
+    #[serde(default)]
+    pub private_mode: bool,
 }
 
 fn default_shell_int() -> bool {
@@ -201,6 +204,7 @@ impl Default for SshConnectRequest {
             system_known_hosts_override: None,
             agent_sock_override: None,
             enable_shell_integration: true,
+            private_mode: false,
         }
     }
 }
@@ -283,24 +287,7 @@ pub fn parse_quick_connect(raw: &str) -> Option<QuickConnectTarget> {
 
 /// Scrub sensitive tokens/passwords/private-key material before writing connection logs (§6.15).
 pub fn redact_sensitive(msg: &str) -> String {
-    if msg.contains("PRIVATE KEY") {
-        return "[REDACTED PRIVATE KEY MATERIAL]".to_string();
-    }
-    let mut out = msg.to_string();
-    for needle in [
-        "password=",
-        "passphrase=",
-        "token=",
-        "Authorization:",
-        "Proxy-Authorization:",
-        "Cookie:",
-    ] {
-        if let Some(idx) = out.to_ascii_lowercase().find(&needle.to_ascii_lowercase()) {
-            let prefix = &out[..idx + needle.len()];
-            out = format!("{prefix} ***");
-        }
-    }
-    out
+    crate::redact::redact_text(msg, &[]).redacted_text
 }
 
 #[cfg(test)]
@@ -337,13 +324,11 @@ mod tests {
 
     #[test]
     fn log_redaction_masks_secrets() {
-        assert_eq!(
-            redact_sensitive("Proxy-Authorization: Basic dXNlcjpwYXNz"),
-            "Proxy-Authorization: ***"
-        );
-        assert_eq!(
-            redact_sensitive("-----BEGIN OPENSSH PRIVATE KEY-----abc"),
-            "[REDACTED PRIVATE KEY MATERIAL]"
-        );
+        let auth = redact_sensitive("Proxy-Authorization: Basic dXNlcjpwYXNz");
+        assert!(!auth.contains("dXNlcjpwYXNz"));
+        assert!(auth.contains("[REDACTED:AUTH_HEADER]"));
+        let pem = redact_sensitive("-----BEGIN OPENSSH PRIVATE KEY-----abc");
+        assert!(!pem.contains("abc"));
+        assert!(pem.contains("[REDACTED:PRIVATE_KEY"));
     }
 }

@@ -50,6 +50,13 @@ pub enum FlipError {
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
 
+    #[error("policy denied ({code}): {message}")]
+    PolicyDenied {
+        code: String,
+        stage: String,
+        message: String,
+    },
+
     #[error("ssh network error ({stage}): {message}")]
     SshNetwork { stage: String, message: String },
 
@@ -113,6 +120,12 @@ impl FlipError {
                 "INVALID_ARGUMENT",
                 "validation",
                 "err.invalid_argument",
+                false,
+            ),
+            FlipError::PolicyDenied { code, stage, .. } => (
+                code.as_str(),
+                stage.as_str(),
+                "err.policy_denied",
                 false,
             ),
             FlipError::SshNetwork { stage, .. } => {

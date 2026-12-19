@@ -15,7 +15,9 @@ use crate::error::{FlipError, FlipErrorPayload, FlipResult};
 use crate::mosh::{MoshConnectRequest, build_mosh_launch_spec};
 use crate::pty::buffer::{AttachSnapshot, DEFAULT_RING_CAPACITY, OutputChunk, SessionBuffer};
 use crate::pty::{LocalPtyOptions, is_password_prompt_fd, spawn_command_pty, spawn_local_pty};
-use crate::recording::{SessionLogRecord, SessionRecorder, enforce_recording_retention};
+use crate::recording::{
+    SessionLogRecord, SessionRecorder, delete_session_log, enforce_recording_retention,
+};
 use crate::serial::{SerialConnectRequest, open_serial_port};
 use crate::shell_integration::osc::{
     CommandBlock, CoreOscTracker, ShellEvent, ShellIntegrationStatus,
@@ -93,7 +95,34 @@ pub struct SessionInfo {
     pub shell_integration_status: ShellIntegrationStatus,
     pub recording_log_id: Option<String>,
     pub owner_window: Option<String>,
+    #[serde(default)]
+    pub private_mode: bool,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutomatedInputOrigin {
+    BatchCommand,
+    BroadcastInput,
+    Snippet,
+    BlockRerun,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomatedInputSessionFailure {
+    pub session_id: String,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomatedInputDispatchResult {
+    pub ok_session_ids: Vec<String>,
+    pub failed: Vec<AutomatedInputSessionFailure>,
+    pub recorded_history: bool,
+    pub redacted_history: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -269,8 +298,18 @@ impl SessionManager {
         record_input_override: Option<bool>,
     ) -> FlipResult<String> {
         let rt = self.get_runtime(session_id)?;
-        if let Some(existing) = rt.info.lock().unwrap().recording_log_id.clone() {
-            return Ok(existing);
+        {
+            let info = rt.info.lock().unwrap();
+            if info.private_mode {
+                return Err(FlipError::PolicyDenied {
+                    code: "PRIVATE_SESSION_RECORDING_BLOCKED".into(),
+                    stage: "recording".into(),
+                    message: "Cannot start recording on a private session".into(),
+                });
+            }
+            if let Some(existing) = info.recording_log_id.clone() {
+                return Ok(existing);
+            }
         }
         let store = rt
             .store
@@ -286,7 +325,7 @@ impl SessionManager {
         let rec_settings = store.get_settings().map(|s| s.recording).unwrap_or_default();
         let encrypted = encrypted_override.unwrap_or(rec_settings.encrypt);
         let record_input = record_input_override.unwrap_or(rec_settings.record_input);
-        let (label, kind_str, initial_cwd, cols, rows) = {
+        let (label, kind_str, initial_cwd, host_id, cols, rows) = {
             let info = rt.info.lock().unwrap();
             let k = match info.kind {
                 SessionKind::Local => "local",
@@ -303,15 +342,24 @@ impl SessionManager {
             } else {
                 info.title.clone()
             };
-            (lbl, k, info.cwd.clone(), info.cols, info.rows)
+            (
+                lbl,
+                k,
+                info.cwd.clone(),
+                info.host_id.clone(),
+                info.cols,
+                info.rows,
+            )
         };
-        let recorder = SessionRecorder::start_with_meta(
+        let recorder = SessionRecorder::start_with_governance(
             store,
             &data_dir,
             session_id,
             &label,
             kind_str,
             initial_cwd.as_deref(),
+            host_id.as_deref(),
+            None,
             cols,
             rows,
             encrypted,
@@ -321,6 +369,44 @@ impl SessionManager {
         *rt.recorder.lock().unwrap() = Some(recorder);
         rt.info.lock().unwrap().recording_log_id = Some(log_id.clone());
         Ok(log_id)
+    }
+
+    /// Toggle ephemeral private mode on a running session.
+    /// When enabling private mode: immediately stops any active recording (optionally deleting the
+    /// prior partial recording file + SQLite row), clears in-memory command blocks & connection logs,
+    /// and suppresses all subsequent history persistence and recordings for this session.
+    pub fn set_session_private_mode(
+        &self,
+        session_id: &str,
+        enabled: bool,
+        delete_prior_recording: bool,
+    ) -> FlipResult<SessionInfo> {
+        let rt = self.get_runtime(session_id)?;
+        {
+            let mut info = rt.info.lock().unwrap();
+            info.private_mode = enabled;
+        }
+        // Keep SSH reconnect request in sync so subsequent auto/manual reconnects preserve private_mode
+        if let SessionTransport::Ssh { request, .. } = &rt.transport {
+            request.lock().unwrap().private_mode = enabled;
+        }
+        if enabled {
+            let stopped = self.stop_recording(session_id)?;
+            if delete_prior_recording
+                && let Some(meta) = stopped
+                && let (Some(store), Some(data_dir)) = (
+                    rt.store
+                        .clone()
+                        .or_else(|| self.store.lock().unwrap().clone()),
+                    self.data_dir.lock().unwrap().clone(),
+                )
+            {
+                let _ = delete_session_log(&store, &data_dir, &meta.id);
+            }
+            rt.osc_tracker.lock().unwrap().blocks.clear();
+            rt.logs.lock().unwrap().clear();
+        }
+        Ok(rt.info.lock().unwrap().clone())
     }
 
     pub fn stop_recording(&self, session_id: &str) -> FlipResult<Option<SessionLogRecord>> {
@@ -526,6 +612,7 @@ impl SessionManager {
             shell_integration_status: initial_si_status,
             recording_log_id: None,
             owner_window: None,
+            private_mode: opts.private_mode,
             created_at: now_iso_utc(),
         };
 
@@ -572,8 +659,9 @@ impl SessionManager {
             .unwrap()
             .insert(session_id.clone(), Arc::clone(&rt));
 
-        // Auto-start recording ONLY if explicitly enabled in settings (default OFF, §6.10)
-        if let Some(ref st) = self.store.lock().unwrap().clone()
+        // Auto-start recording ONLY if explicitly enabled in settings (default OFF, §6.10) and NOT private
+        if !opts.private_mode
+            && let Some(ref st) = self.store.lock().unwrap().clone()
             && let Ok(cfg) = st.get_settings()
             && cfg.recording.enabled
         {
@@ -761,6 +849,7 @@ impl SessionManager {
             Some(req.host_id),
             req.cols,
             req.rows,
+            req.private_mode,
         )
     }
 
@@ -777,6 +866,7 @@ impl SessionManager {
             None,
             req.cols,
             req.rows,
+            req.private_mode,
         )
     }
 
@@ -792,6 +882,7 @@ impl SessionManager {
         host_id: Option<String>,
         cols: u16,
         rows: u16,
+        private_mode: bool,
     ) -> FlipResult<SessionInfo> {
         let spawned = spawn_command_pty(program, args, env, cwd, cols, rows)?;
         let session_id = new_uuid_v7();
@@ -816,6 +907,7 @@ impl SessionManager {
             shell_integration_status: ShellIntegrationStatus::Unsupported,
             recording_log_id: None,
             owner_window: None,
+            private_mode,
             created_at: now_iso_utc(),
         };
 
@@ -866,7 +958,8 @@ impl SessionManager {
             .unwrap()
             .insert(session_id.clone(), Arc::clone(&rt));
 
-        if let Some(ref st) = self.store.lock().unwrap().clone()
+        if !private_mode
+            && let Some(ref st) = self.store.lock().unwrap().clone()
             && let Ok(cfg) = st.get_settings()
             && cfg.recording.enabled
         {
@@ -997,6 +1090,7 @@ impl SessionManager {
             shell_integration_status: ShellIntegrationStatus::Unsupported,
             recording_log_id: None,
             owner_window: None,
+            private_mode: req.private_mode,
             created_at: now_iso_utc(),
         };
 
@@ -1045,7 +1139,8 @@ impl SessionManager {
             .unwrap()
             .insert(session_id.clone(), Arc::clone(&rt));
 
-        if let Some(ref st) = self.store.lock().unwrap().clone()
+        if !req.private_mode
+            && let Some(ref st) = self.store.lock().unwrap().clone()
             && let Ok(cfg) = st.get_settings()
             && cfg.recording.enabled
         {
@@ -1189,6 +1284,7 @@ impl SessionManager {
             shell_integration_status: initial_si_status,
             recording_log_id: None,
             owner_window: None,
+            private_mode: req.private_mode,
             created_at: now_iso_utc(),
         };
 
@@ -1235,7 +1331,9 @@ impl SessionManager {
             .unwrap()
             .insert(session_id.clone(), Arc::clone(&rt));
 
-        if let Ok(cfg) = store.get_settings()
+        let is_private = rt.info.lock().unwrap().private_mode;
+        if !is_private
+            && let Ok(cfg) = store.get_settings()
             && cfg.recording.enabled
             && self.data_dir.lock().unwrap().is_some()
         {
@@ -1272,7 +1370,7 @@ impl SessionManager {
                     }
                     let (new_resize_tx, new_resize_rx) = mpsc::unbounded_channel::<(u16, u16)>();
                     *resize_tx.lock().unwrap() = new_resize_tx;
-                    let (cols, rows) = {
+                    let (cols, rows, is_private) = {
                         let mut info = rt.info.lock().unwrap();
                         info.state = SessionState::Starting;
                         info.connection_stage = Some(ConnectionStage::Resolving);
@@ -1280,12 +1378,13 @@ impl SessionManager {
                         info.error_payload = None;
                         info.exit_code = None;
                         info.reconnect_attempt = 0;
-                        (info.cols, info.rows)
+                        (info.cols, info.rows, info.private_mode)
                     };
                     {
                         let mut req = request.lock().unwrap();
                         req.cols = cols;
                         req.rows = rows;
+                        req.private_mode = is_private;
                     }
                     (new_in_rx, new_resize_rx)
                 }
@@ -2135,6 +2234,86 @@ impl SessionManager {
         Ok(())
     }
 
+    /// Dedicated backend entry point for automated/batch inputs (BatchCommandBar, Broadcast,
+    /// Snippet execution, Command block rerun). Enforces privacy isolation (forbids mixing normal
+    /// and private sessions in a single batch so normal sessions cannot leak the shared command
+    /// into SQLite history) and authoritatively records batch command history in Rust.
+    pub fn dispatch_automated_input(
+        &self,
+        session_ids: &[String],
+        data: &[u8],
+        origin: AutomatedInputOrigin,
+        record_command_text: Option<&str>,
+    ) -> FlipResult<AutomatedInputDispatchResult> {
+        let mut unique_ids = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for sid in session_ids {
+            let clean = sid.trim();
+            if !clean.is_empty() && seen.insert(clean.to_string()) {
+                unique_ids.push(clean.to_string());
+            }
+        }
+        if unique_ids.is_empty() || data.is_empty() {
+            return Ok(AutomatedInputDispatchResult::default());
+        }
+
+        let mut private_count = 0usize;
+        let mut normal_count = 0usize;
+        for sid in &unique_ids {
+            if let Ok(rt) = self.get_runtime(sid) {
+                if rt.info.lock().unwrap().private_mode {
+                    private_count += 1;
+                } else {
+                    normal_count += 1;
+                }
+            }
+        }
+        if private_count > 0 && normal_count > 0 {
+            return Err(FlipError::PolicyDenied {
+                code: "MIXED_PRIVATE_BATCH_DENIED".into(),
+                stage: "dispatch".into(),
+                message: "Cannot mix private and normal sessions in a single automated/batch dispatch; send to them separately.".into(),
+            });
+        }
+
+        let mut ok_session_ids = Vec::new();
+        let mut failed = Vec::new();
+        for sid in &unique_ids {
+            match self.send_input(sid, data.to_vec()) {
+                Ok(()) => ok_session_ids.push(sid.clone()),
+                Err(e) => failed.push(AutomatedInputSessionFailure {
+                    session_id: sid.clone(),
+                    error: e.to_string(),
+                }),
+            }
+        }
+
+        let mut recorded_history = false;
+        let mut redacted_history = false;
+        let effective_store = self.store.lock().unwrap().clone().or_else(|| {
+            ok_session_ids
+                .iter()
+                .find_map(|sid| self.get_runtime(sid).ok().and_then(|rt| rt.store.clone()))
+        });
+        if origin == AutomatedInputOrigin::BatchCommand
+            && !ok_session_ids.is_empty()
+            && private_count == 0
+            && let Some(cmd_raw) = record_command_text.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(store) = effective_store
+            && let Ok((rec_id, had_secrets)) = store.record_batch_command(cmd_raw, None)
+        {
+            recorded_history = rec_id.is_some();
+            redacted_history = had_secrets;
+        }
+
+        Ok(AutomatedInputDispatchResult {
+            ok_session_ids,
+            failed,
+            recorded_history,
+            redacted_history,
+        })
+    }
+
     pub fn send_input(&self, session_id: &str, data: Vec<u8>) -> FlipResult<()> {
         if data.is_empty() {
             return Ok(());
@@ -2249,6 +2428,11 @@ impl SessionManager {
         let fallback_store = self.store.lock().unwrap().clone();
         let data_dir = self.data_dir.lock().unwrap().clone();
         finalize_session_recorder(&rt, fallback_store.as_ref(), data_dir.as_ref(), None);
+
+        if rt.info.lock().unwrap().private_mode {
+            rt.osc_tracker.lock().unwrap().blocks.clear();
+            rt.logs.lock().unwrap().clear();
+        }
 
         emit_state_event(
             &self.events_tx,
@@ -2382,8 +2566,11 @@ fn ingest_osc_only(
                 rt.info.lock().unwrap().shell_integration_status = *status;
             }
             ShellEvent::CommandFinished { block } => {
-                if let Some(ref store) = rt.store {
-                    let _ = store.record_command_block(block);
+                let is_private = rt.info.lock().unwrap().private_mode;
+                if !is_private
+                    && let Some(ref store) = rt.store
+                {
+                    let _ = store.record_command_block_with_env(block, None);
                 }
             }
             ShellEvent::CommandStarted { .. } => {}
@@ -2574,8 +2761,11 @@ fn push_batched_output(
                     rt.info.lock().unwrap().shell_integration_status = *status;
                 }
                 ShellEvent::CommandFinished { block } => {
-                    if let Some(ref store) = rt.store {
-                        let _ = store.record_command_block(block);
+                    let is_private = rt.info.lock().unwrap().private_mode;
+                    if !is_private
+                        && let Some(ref store) = rt.store
+                    {
+                        let _ = store.record_command_block_with_env(block, None);
                     }
                     if let Some(ref mut rec) = *rt.recorder.lock().unwrap() {
                         let _ = rec.record_command_marker(block);

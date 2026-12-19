@@ -46,6 +46,7 @@ interface SplitViewProps {
   onClosePane: (paneId: string) => void;
   onOpenSftp?: (hostId: string, sessionId: string, cwd?: string | null) => void;
   onToggleRecording?: (sessionId: string) => void;
+  onTogglePrivateMode?: (sessionId: string) => void;
   onSplitRight?: () => void;
   onSplitDown?: () => void;
   onOpenSearch?: () => void;
@@ -92,6 +93,7 @@ export const SplitView: React.FC<SplitViewProps> = ({
   onClosePane,
   onOpenSftp,
   onToggleRecording,
+  onTogglePrivateMode,
   onSplitRight,
   onSplitDown,
   onOpenSearch,
@@ -147,6 +149,7 @@ export const SplitView: React.FC<SplitViewProps> = ({
         onClosePane={onClosePane}
         onOpenSftp={onOpenSftp}
         onToggleRecording={onToggleRecording}
+        onTogglePrivateMode={onTogglePrivateMode}
         onSplitRight={onSplitRight}
         onSplitDown={onSplitDown}
         onOpenSearch={onOpenSearch}
@@ -235,6 +238,7 @@ export const SplitView: React.FC<SplitViewProps> = ({
           onClosePane={onClosePane}
           onOpenSftp={onOpenSftp}
           onToggleRecording={onToggleRecording}
+          onTogglePrivateMode={onTogglePrivateMode}
           onSplitRight={onSplitRight}
           onSplitDown={onSplitDown}
           onOpenSearch={onOpenSearch}
@@ -296,6 +300,7 @@ export const SplitView: React.FC<SplitViewProps> = ({
           onClosePane={onClosePane}
           onOpenSftp={onOpenSftp}
           onToggleRecording={onToggleRecording}
+          onTogglePrivateMode={onTogglePrivateMode}
           onSplitRight={onSplitRight}
           onSplitDown={onSplitDown}
           onOpenSearch={onOpenSearch}

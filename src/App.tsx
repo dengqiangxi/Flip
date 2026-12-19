@@ -52,6 +52,7 @@ import {
   connectSshSession,
   createLocalSession,
   deleteWorkspacePreset,
+  dispatchAutomatedInput,
   expandSnippetPreview,
   finishSmokeTest,
   getBootstrapState,
@@ -96,6 +97,7 @@ import {
   saveWorkspace,
   saveWorkspacePreset,
   sendTerminalInput,
+  setSessionPrivateMode,
   sftpClose,
   sftpOpen,
   sftpUploadPath,
@@ -113,6 +115,7 @@ import {
 } from './lib/highlighter';
 import { applyThemeCssVars, isLightTheme, UI_STYLE_PRESETS } from './lib/theme';
 import { sanitizeAiCommandForInsert } from './lib/aiHelpers';
+import { runLegacyPrivacyStorageCleanup } from './lib/privacy';
 import { ToastStack, type ToastMessage } from './components/ui/Controls';
 import { SnippetRunModal } from './components/SnippetRunModal';
 import {
@@ -246,6 +249,7 @@ export const App: React.FC = () => {
   const [zoomedPaneByTab, setZoomedPaneByTab] = useState<Record<string, string | null>>({});
   const [broadcastByTab, setBroadcastByTab] = useState<Record<string, BroadcastTabState>>({});
   const [broadcastProdConfirmTabId, setBroadcastProdConfirmTabId] = useState<string | null>(null);
+  const [privateStopRecSessionId, setPrivateStopRecSessionId] = useState<string | null>(null);
   const [batchBarOpen, setBatchBarOpen] = useState(false);
   const [snippetToRun, setSnippetToRun] = useState<SnippetRecord | null>(null);
   const [workspacePresets, setWorkspacePresets] = useState<WorkspacePresetRecord[]>([]);
@@ -266,6 +270,7 @@ export const App: React.FC = () => {
 
   const fontZoomTimerRef = useRef<number | null>(null);
   const lastMenuShortcutRef = useRef<{ key: string; at: number }>({ key: '', at: 0 });
+  const lastBroadcastErrRef = useRef<{ code: string; at: number }>({ code: '', at: 0 });
   const closedTabsRef = useRef<
     Array<{ title: string; hostId?: string | null; kind: string }>
   >([]);
@@ -366,7 +371,12 @@ export const App: React.FC = () => {
   }, []);
 
   const spawnLocalPane = useCallback(
-    async (dims?: { cols?: number; rows?: number; cwd?: string | null }): Promise<{
+    async (dims?: {
+      cols?: number;
+      rows?: number;
+      cwd?: string | null;
+      privateMode?: boolean;
+    }): Promise<{
       pane: PaneNode;
       info: SessionInfo;
     }> => {
@@ -375,6 +385,7 @@ export const App: React.FC = () => {
         cols: target.cols,
         rows: target.rows,
         cwd: dims?.cwd ?? null,
+        privateMode: dims?.privateMode ?? false,
       });
       setSessions((prev) => ({ ...prev, [info.sessionId]: info }));
       const pane: PaneNode = {
@@ -622,6 +633,8 @@ export const App: React.FC = () => {
 
     const init = async () => {
       try {
+        // v0.2 M3: one-time cleanup of legacy localStorage batch history & sensitive snippet vars
+        runLegacyPrivacyStorageCleanup();
         const boot = await initialBootstrapPromise;
         if (cancelled) return;
 
@@ -1523,9 +1536,24 @@ export const App: React.FC = () => {
     setActiveSection('terminals');
   }, [spawnLocalPane]);
 
+  const handleNewPrivateLocalTerminal = useCallback(async () => {
+    const { pane, info } = await spawnLocalPane({ privateMode: true });
+    const tab: TabState = {
+      id: nextUiId('tab'),
+      title: info.title,
+      root: pane,
+      activePaneId: pane.id,
+    };
+    setTabs((prev) => [...prev, tab]);
+    setActiveTabId(tab.id);
+    setActiveSection('terminals');
+    pushToast(t('pane.privateModeEnabled'), 'ok');
+  }, [spawnLocalPane, pushToast, t]);
+
   const recordClosedTab = useCallback((tb: TabState) => {
     const pane = findPane(tb.root, tb.activePaneId) ?? collectPanes(tb.root)[0];
     const sess = pane ? sessionsRef.current[pane.sessionId] : undefined;
+    if (sess?.privateMode) return;
     closedTabsRef.current = [
       {
         title: tb.customTitle || tb.title,
@@ -1771,6 +1799,20 @@ export const App: React.FC = () => {
             continue;
           }
           void closeSession(found.sessionId);
+          if (sessionsRef.current[found.sessionId]?.privateMode) {
+            setCommandBlocks((prev) => {
+              if (!(found.sessionId in prev)) return prev;
+              const next = { ...prev };
+              delete next[found.sessionId];
+              return next;
+            });
+            setConnectionLogs((prev) => {
+              if (!(found.sessionId in prev)) return prev;
+              const next = { ...prev };
+              delete next[found.sessionId];
+              return next;
+            });
+          }
           const nextRoot = removePane(tb.root, paneId);
           if (!nextRoot) {
             if (activeTabId === tb.id) nextActive = '';
@@ -1871,8 +1913,16 @@ export const App: React.FC = () => {
               'info',
             );
           } else {
+            const recordablePanes = tabPanes.filter(
+              (p) => !sessionsRef.current[p.sessionId]?.privateMode,
+            );
+            const skippedPrivateCount = tabPanes.length - recordablePanes.length;
+            if (recordablePanes.length === 0) {
+              pushToast(t('pane.privateModeRecordingBlocked'), 'warn');
+              return;
+            }
             const settled = await Promise.allSettled(
-              tabPanes.map(async (p) => {
+              recordablePanes.map(async (p) => {
                 const logId = await startSessionRecording(p.sessionId);
                 return [p.id, p.sessionId, logId] as const;
               }),
@@ -1932,11 +1982,19 @@ export const App: React.FC = () => {
               });
               void upsertRecordingGroup({ groupId, title, layoutJson, logIds }).catch(() => {});
             }
+            const skippedNote =
+              skippedPrivateCount > 0
+                ? isEn
+                  ? ` (${skippedPrivateCount} private skipped)`
+                  : `（已跳过 ${skippedPrivateCount} 个隐私窗格）`
+                : '';
             pushToast(
               isEn
-                ? `Started unified split recording (${startedEntries.length}/${tabPanes.length} panes)`
-                : `已开始分屏整体录制（${startedEntries.length}/${tabPanes.length} 窗格）`,
-              startedEntries.length < tabPanes.length ? 'warn' : 'ok',
+                ? `Started unified split recording (${startedEntries.length}/${recordablePanes.length} panes)${skippedNote}`
+                : `已开始分屏整体录制（${startedEntries.length}/${recordablePanes.length} 窗格）${skippedNote}`,
+              startedEntries.length < recordablePanes.length || skippedPrivateCount > 0
+                ? 'warn'
+                : 'ok',
             );
           }
           return;
@@ -1950,6 +2008,10 @@ export const App: React.FC = () => {
             return { ...prev, [sessionId]: { ...s, recordingLogId: null } };
           });
         } else {
+          if (cur.privateMode) {
+            pushToast(t('pane.privateModeRecordingBlocked'), 'warn');
+            return;
+          }
           const logId = await startSessionRecording(sessionId);
           setSessions((prev) => {
             const s = prev[sessionId];
@@ -1962,10 +2024,54 @@ export const App: React.FC = () => {
         if (code === 'VAULT_LOCKED') {
           setSettingsTab('security');
           setSettingsOpen(true);
+        } else if (code === 'PRIVATE_SESSION_RECORDING_BLOCKED') {
+          pushToast(t('pane.privateModeRecordingBlocked'), 'warn');
         }
       }
     },
-    [pushToast],
+    [pushToast, t],
+  );
+
+  const applyPrivateMode = useCallback(
+    async (sessionId: string, enabled: boolean, deletePriorRecording: boolean) => {
+      try {
+        const updated = await setSessionPrivateMode(sessionId, enabled, deletePriorRecording);
+        sessionsRef.current = { ...sessionsRef.current, [sessionId]: updated };
+        setSessions((prev) => ({ ...prev, [sessionId]: updated }));
+        if (enabled) {
+          setCommandBlocks((prev) => ({ ...prev, [sessionId]: [] }));
+          setConnectionLogs((prev) => ({ ...prev, [sessionId]: [] }));
+        }
+        pushToast(
+          enabled ? t('pane.privateModeEnabled') : t('pane.privateModeDisabled'),
+          enabled ? 'ok' : 'info',
+        );
+      } catch (err) {
+        const msg =
+          (err as { detail?: string; message?: string })?.detail ||
+          (err as { message?: string })?.message ||
+          String(err);
+        pushToast(msg, 'danger');
+      }
+    },
+    [pushToast, t],
+  );
+
+  const handleTogglePrivateMode = useCallback(
+    async (sessionId: string) => {
+      const cur = sessionsRef.current[sessionId];
+      if (!cur) return;
+      if (cur.privateMode) {
+        await applyPrivateMode(sessionId, false, false);
+        return;
+      }
+      if (cur.recordingLogId) {
+        setPrivateStopRecSessionId(sessionId);
+        return;
+      }
+      await applyPrivateMode(sessionId, true, false);
+    },
+    [applyPrivateMode],
   );
 
   const handleSaveSettings = useCallback(async (next: AppSettings) => {
@@ -2442,23 +2548,32 @@ export const App: React.FC = () => {
         : normalized;
       const curTab = tabs.find((tb) => tb.id === activeTabId);
       const { sessionIds: targetIds } = resolveSnippetTargets(curTab);
-      if (targetIds.length > 1) {
-        void Promise.allSettled(targetIds.map((sid) => sendTerminalInput(sid, payload))).then(
-          (results) => {
-            const okCount = results.filter((r) => r.status === 'fulfilled').length;
-            const failCount = results.length - okCount;
+      const effectiveTargets = targetIds.length > 0 ? targetIds : [activeSessionId];
+      void dispatchAutomatedInput(effectiveTargets, payload, 'snippet')
+        .then((res) => {
+          if (effectiveTargets.length > 1) {
+            const okCount = res.okSessionIds.length;
+            const failCount = res.failed.length;
             pushToast(
               okCount > 0
                 ? `${t('batch.snippetBroadcastToast')} ${okCount}${failCount > 0 ? ` (${failCount} failed)` : ''}`
                 : `${t('batch.sendFailedToast')} (${failCount} failed)`,
               okCount === 0 ? 'danger' : failCount > 0 ? 'warn' : 'ok',
             );
-          },
-        );
-      } else {
-        const singleTarget = targetIds[0] ?? activeSessionId;
-        void sendTerminalInput(singleTarget, payload);
-      }
+          } else if (res.failed.length > 0) {
+            pushToast(res.failed[0].error || t('batch.sendFailedToast'), 'danger');
+          }
+        })
+        .catch((err) => {
+          const code = (err as { code?: string })?.code;
+          const msg =
+            code === 'MIXED_PRIVATE_BATCH_DENIED'
+              ? t('batch.mixedPrivateWarn')
+              : (err as { detail?: string; message?: string })?.detail ||
+                (err as { message?: string })?.message ||
+                String(err);
+          pushToast(msg, 'danger');
+        });
       setActiveSection('terminals');
       paneHandlesRef.current.get(activeSessionId)?.focus();
     },
@@ -2470,20 +2585,36 @@ export const App: React.FC = () => {
       sessionIds: string[],
       payload: string,
       summaryLabel: string,
+      rawCommand?: string | null,
     ): Promise<{ ok: number; failed: number }> => {
       if (sessionIds.length === 0) return { ok: 0, failed: 0 };
-      const results = await Promise.allSettled(
-        sessionIds.map((sid) => sendTerminalInput(sid, payload)),
-      );
-      const ok = results.filter((r) => r.status === 'fulfilled').length;
-      const failed = results.length - ok;
-      pushToast(
-        ok > 0
-          ? `${t('batch.sentToast')} ${ok} (${summaryLabel})${failed > 0 ? ` · ${failed} failed` : ''}`
-          : `${t('batch.sendFailedToast')} (${summaryLabel})`,
-        ok === 0 ? 'danger' : failed > 0 ? 'warn' : 'ok',
-      );
-      return { ok, failed };
+      try {
+        const res = await dispatchAutomatedInput(
+          sessionIds,
+          payload,
+          'batch_command',
+          rawCommand ?? null,
+        );
+        const ok = res.okSessionIds.length;
+        const failed = res.failed.length;
+        pushToast(
+          ok > 0
+            ? `${t('batch.sentToast')} ${ok} (${summaryLabel})${failed > 0 ? ` · ${failed} failed` : ''}`
+            : `${t('batch.sendFailedToast')} (${summaryLabel})`,
+          ok === 0 ? 'danger' : failed > 0 ? 'warn' : 'ok',
+        );
+        return { ok, failed };
+      } catch (err) {
+        const code = (err as { code?: string })?.code;
+        const msg =
+          code === 'MIXED_PRIVATE_BATCH_DENIED'
+            ? t('batch.mixedPrivateWarn')
+            : (err as { detail?: string; message?: string })?.detail ||
+              (err as { message?: string })?.message ||
+              String(err);
+        pushToast(msg, 'danger');
+        return { ok: 0, failed: sessionIds.length };
+      }
     },
     [pushToast, t],
   );
@@ -2742,13 +2873,36 @@ export const App: React.FC = () => {
           : bc?.mode === 'selected'
             ? panes.filter((p) => bc.selectedPaneIds.includes(p.id))
             : panes.filter((p) => p.id === sourcePaneId);
-      for (const p of targets) {
-        const st = sessions[p.sessionId]?.state;
-        if (st === 'exited' || st === 'failed' || st === 'closed') continue;
-        void sendTerminalInput(p.sessionId, data);
+      const liveTargetIds = targets
+        .filter((p) => {
+          const st = sessions[p.sessionId]?.state;
+          return st !== 'exited' && st !== 'failed' && st !== 'closed';
+        })
+        .map((p) => p.sessionId);
+      if (liveTargetIds.length === 0) return;
+      if (liveTargetIds.length > 1) {
+        void dispatchAutomatedInput(liveTargetIds, data, 'broadcast_input').catch((err) => {
+          const code = (err as { code?: string })?.code ?? 'BROADCAST_ERR';
+          const now = Date.now();
+          if (
+            lastBroadcastErrRef.current.code !== code ||
+            now - lastBroadcastErrRef.current.at > 2500
+          ) {
+            lastBroadcastErrRef.current = { code, at: now };
+            const msg =
+              code === 'MIXED_PRIVATE_BATCH_DENIED'
+                ? t('batch.mixedPrivateWarn')
+                : (err as { detail?: string; message?: string })?.detail ||
+                  (err as { message?: string })?.message ||
+                  String(err);
+            pushToast(msg, 'warn');
+          }
+        });
+      } else {
+        void sendTerminalInput(liveTargetIds[0], data);
       }
     },
-    [tabs, broadcastByTab, sessions],
+    [tabs, broadcastByTab, sessions, pushToast, t],
   );
 
   const enableBroadcastForTab = useCallback(
@@ -3228,6 +3382,12 @@ export const App: React.FC = () => {
         run: () => void handleNewTab(),
       },
       {
+        id: 'action-new-private-local',
+        label: t('cmd.newPrivateLocal'),
+        keywords: 'private incognito privacy local shell terminal 隐私 临时会话',
+        run: () => void handleNewPrivateLocalTerminal(),
+      },
+      {
         id: 'new-window',
         label: t('palette.newWindow'),
         shortcut: '⌘⇧N',
@@ -3573,6 +3733,7 @@ export const App: React.FC = () => {
     activeSessionId,
     activeSnippetContext,
     handleNewTab,
+    handleNewPrivateLocalTerminal,
     openSshTab,
     handleSendSnippet,
     handleSplitActivePane,
@@ -3956,6 +4117,7 @@ export const App: React.FC = () => {
                     setActiveSection('sftp');
                   }}
                   onToggleRecording={(sid) => void handleToggleRecording(sid)}
+                  onTogglePrivateMode={(sid) => void handleTogglePrivateMode(sid)}
                   onSplitRight={() => void handleSplitActivePane('horizontal', tab.id)}
                   onSplitDown={() => void handleSplitActivePane('vertical', tab.id)}
                   onOpenSearch={() => setSearchOpen(true)}
@@ -4112,12 +4274,57 @@ export const App: React.FC = () => {
             context={activeSnippetContext}
             targetEnvTag={targetInfo.hasProd ? 'prod' : (activeTabObj?.envTag ?? null)}
             broadcastTargetCount={targetInfo.sessionIds.length}
+            isPrivateTarget={targetInfo.sessionIds.some((sid) => Boolean(sessions[sid]?.privateMode))}
             t={t}
             onExecute={(expanded, enter) => handleSendSnippet(expanded, enter)}
             onClose={() => setSnippetToRun(null)}
           />
         );
       })()}
+
+      {privateStopRecSessionId && (
+        <div className="modal-backdrop" onMouseDown={() => setPrivateStopRecSessionId(null)}>
+          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h3>{t('pane.privateModeStopRecTitle')}</h3>
+            </div>
+            <div className="modal-body">
+              <div className="warn-box">{t('pane.privateModeStopRecBody')}</div>
+            </div>
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => setPrivateStopRecSessionId(null)}
+              >
+                {t('auth.cancel')}
+              </button>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => {
+                  const sid = privateStopRecSessionId;
+                  setPrivateStopRecSessionId(null);
+                  void applyPrivateMode(sid, true, false);
+                }}
+              >
+                {t('pane.privateModeKeepPrior')}
+              </button>
+              <button
+                type="button"
+                className="btn-danger"
+                onClick={() => {
+                  const sid = privateStopRecSessionId;
+                  setPrivateStopRecSessionId(null);
+                  void applyPrivateMode(sid, true, true);
+                }}
+              >
+                {t('pane.privateModeDeletePrior')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {broadcastProdConfirmTabId && (
         <div className="modal-backdrop" onMouseDown={() => setBroadcastProdConfirmTabId(null)}>

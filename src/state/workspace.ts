@@ -273,6 +273,7 @@ export interface PersistableSession {
   shell?: string;
   title?: string;
   cwd?: string | null;
+  privateMode?: boolean;
 }
 
 export interface PersistedLayoutNode {
@@ -327,9 +328,13 @@ function deriveQuickConnectTarget(sess: PersistableSession): string | null {
 function stripNode(
   node: SplitNode,
   sessions?: Record<string, PersistableSession>,
-): PersistedLayoutNode {
+): PersistedLayoutNode | null {
   if (node.kind === 'pane') {
     const sess = sessions?.[node.sessionId];
+    // Never persist ephemeral private sessions into workspace recovery JSON
+    if (sess?.privateMode) {
+      return null;
+    }
     if (sess && sess.hostId && (sess.kind === 'ssh' || sess.kind === 'mosh')) {
       return { kind: 'pane', hostId: sess.hostId, useMosh: sess.kind === 'mosh' };
     }
@@ -344,12 +349,17 @@ function stripNode(
     }
     return { kind: 'pane' };
   }
+  const first = stripNode(node.first, sessions);
+  const second = stripNode(node.second, sessions);
+  if (!first && !second) return null;
+  if (!first) return second;
+  if (!second) return first;
   return {
     kind: 'split',
     direction: node.direction,
     ratio: Number(node.ratio.toFixed(3)),
-    first: stripNode(node.first, sessions),
-    second: stripNode(node.second, sessions),
+    first,
+    second,
   };
 }
 
@@ -358,21 +368,27 @@ export function serializeWorkspaceLayout(
   activeTabId: string,
   sessions?: Record<string, PersistableSession>,
 ): string {
-  const activeTabIndex = Math.max(
-    0,
-    tabs.findIndex((t) => t.id === activeTabId),
-  );
-  const payload: PersistedWorkspace = {
-    version: 1,
-    activeTabIndex,
-    tabs: tabs.map((t) => ({
+  const persistedTabs: PersistedWorkspace['tabs'] = [];
+  let nextActiveIdx = 0;
+  for (const t of tabs) {
+    const stripped = stripNode(t.root, sessions);
+    if (!stripped) continue;
+    if (t.id === activeTabId) {
+      nextActiveIdx = persistedTabs.length;
+    }
+    persistedTabs.push({
       title: t.customTitle || t.title,
       ...(t.customTitle ? { customTitle: t.customTitle } : {}),
       ...(t.envTag ? { envTag: t.envTag } : {}),
       ...(t.pinned ? { pinned: true } : {}),
       ...(t.mcpGroupPath ? { groupPath: t.mcpGroupPath } : {}),
-      root: stripNode(t.root, sessions),
-    })),
+      root: stripped,
+    });
+  }
+  const payload: PersistedWorkspace = {
+    version: 1,
+    activeTabIndex: persistedTabs.length > 0 ? Math.min(nextActiveIdx, persistedTabs.length - 1) : 0,
+    tabs: persistedTabs,
   };
   return JSON.stringify(payload);
 }
@@ -393,11 +409,12 @@ export function parseWorkspaceLayout(raw: string | null): PersistedWorkspace | n
 /** Build a split-recording layout tree mapping each recording pane (active or recently finished in this split) to its `logId`. */
 export function buildSplitRecordingLayout(
   node: SplitNode,
-  sessions: Record<string, { recordingLogId?: string | null; title?: string }>,
+  sessions: Record<string, { recordingLogId?: string | null; title?: string; privateMode?: boolean }>,
   retainedPaneLogs?: Map<string, { logId: string; title: string }>,
 ): { layout: SplitRecordingLayoutNode | null; logIds: string[] } {
   if (node.kind === 'pane') {
     const sess = sessions[node.sessionId];
+    if (sess?.privateMode) return { layout: null, logIds: [] };
     const activeLogId = sess?.recordingLogId ?? null;
     const retained = retainedPaneLogs?.get(node.id);
     const logId = activeLogId || retained?.logId || null;

@@ -1372,6 +1372,7 @@ dependencies = [
  "libc",
  "md5",
  "portable-pty",
+ "regex",
  "rmcp",
  "rusqlite",
  "russh",

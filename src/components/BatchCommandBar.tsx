@@ -4,8 +4,10 @@ import {
   Check,
   Code2,
   CornerDownLeft,
+  EyeOff,
   Radio,
   Send,
+  Trash2,
   X,
 } from 'lucide-react';
 import type {
@@ -17,6 +19,7 @@ import type {
   TabState,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import { clearCommandHistory, listBatchCommandHistory } from '../lib/ipc';
 import { collectPanes } from '../state/workspace';
 import { isDangerousSnippet } from '../lib/highlighter';
 import { inferEnvFromText, inferHostEnv } from './Sidebar';
@@ -32,6 +35,7 @@ interface TargetSessionEntry {
   kind: SessionInfo['kind'];
   isSsh: boolean;
   isProd: boolean;
+  isPrivate: boolean;
   hostId: string | null;
   groupPath: string | null;
 }
@@ -50,29 +54,9 @@ interface BatchCommandBarProps {
     sessionIds: string[],
     payload: string,
     summaryLabel: string,
+    rawCommand?: string | null,
   ) => Promise<{ ok: number; failed: number }>;
   onClose: () => void;
-}
-
-const HISTORY_STORAGE_KEY = 'flip.batchCommandHistory.v1';
-
-function loadHistory(): string[] {
-  try {
-    const raw = window.localStorage.getItem(HISTORY_STORAGE_KEY);
-    if (!raw) return [];
-    const arr = JSON.parse(raw);
-    return Array.isArray(arr) ? arr.filter((x): x is string => typeof x === 'string').slice(0, 30) : [];
-  } catch {
-    return [];
-  }
-}
-
-function saveHistory(items: string[]): void {
-  try {
-    window.localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(items.slice(0, 30)));
-  } catch {
-    // Ignore storage quota errors
-  }
 }
 
 function buildGroupPathMap(groups: GroupRecord[]): Map<string, string> {
@@ -115,7 +99,7 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
   const [snippetMenuOpen, setSnippetMenuOpen] = useState(false);
   const [confirmPendingKey, setConfirmPendingKey] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
-  const [history, setHistory] = useState<string[]>(() => loadHistory());
+  const [history, setHistory] = useState<string[]>([]);
   const [historyIdx, setHistoryIdx] = useState<number>(-1);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -154,6 +138,7 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
           kind: sess.kind,
           isSsh,
           isProd,
+          isPrivate: Boolean(sess.privateMode),
           hostId: sess.hostId,
           groupPath,
         });
@@ -208,6 +193,9 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
       setConfirmPendingKey(null);
       setSnippetMenuOpen(false);
       setHistoryIdx(-1);
+      void listBatchCommandHistory(30)
+        .then(setHistory)
+        .catch(() => setHistory([]));
       requestAnimationFrame(() => textareaRef.current?.focus());
     }
     wasOpenRef.current = open;
@@ -236,6 +224,12 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
     () => resolvedTargets.filter((x) => x.isProd),
     [resolvedTargets],
   );
+  const privateTargets = useMemo(
+    () => resolvedTargets.filter((x) => x.isPrivate),
+    [resolvedTargets],
+  );
+  const hasMixedPrivacy =
+    privateTargets.length > 0 && privateTargets.length < resolvedTargets.length;
   const willExecuteLine = sendEnter || command.includes('\n') || command.includes('\r');
   const needsSafetyConfirm =
     resolvedTargets.length > 0 &&
@@ -265,7 +259,7 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
   };
 
   const handleDispatch = async () => {
-    if (!trimmedCmd || resolvedTargets.length === 0 || sending) return;
+    if (!trimmedCmd || resolvedTargets.length === 0 || sending || hasMixedPrivacy) return;
     if (needsSafetyConfirm && confirmPendingKey !== confirmKey) {
       setConfirmPendingKey(confirmKey);
       return;
@@ -287,11 +281,11 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
             .map((x) => x.label)
             .join(', ')} +${resolvedTargets.length - 2}`;
     try {
-      const res = await onSendBatch(targetIds, payload, labelPreview);
+      const res = await onSendBatch(targetIds, payload, labelPreview, command);
       if (res.ok > 0) {
-        const nextHist = [command, ...history.filter((h) => h !== command)].slice(0, 30);
-        setHistory(nextHist);
-        saveHistory(nextHist);
+        void listBatchCommandHistory(30)
+          .then(setHistory)
+          .catch(() => {});
         setHistoryIdx(-1);
         draftBeforeHistoryRef.current = '';
         setCommand('');
@@ -303,17 +297,24 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
   };
 
   const handleBroadcastCtrlC = async () => {
-    if (resolvedTargets.length === 0 || sending) return;
+    if (resolvedTargets.length === 0 || sending || hasMixedPrivacy) return;
     setSending(true);
     try {
       await onSendBatch(
         resolvedTargets.map((x) => x.sessionId),
         '\x03',
         `Ctrl+C → ${resolvedTargets.length}`,
+        null,
       );
     } finally {
       setSending(false);
     }
+  };
+
+  const handleClearBatchHistory = async () => {
+    await clearCommandHistory('batch').catch(() => {});
+    setHistory([]);
+    setHistoryIdx(-1);
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -450,10 +451,21 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
             </div>
           )}
 
+          {history.length > 0 && (
+            <button
+              type="button"
+              className="btn-ghost btn-xs"
+              title={t('batch.clearHistory')}
+              onClick={() => void handleClearBatchHistory()}
+            >
+              <Trash2 size={11} />
+            </button>
+          )}
+
           <button
             type="button"
             className="btn-ghost btn-xs"
-            disabled={resolvedTargets.length === 0 || sending}
+            disabled={resolvedTargets.length === 0 || sending || hasMixedPrivacy}
             title={t('batch.ctrlCHint')}
             onClick={() => void handleBroadcastCtrlC()}
           >
@@ -524,6 +536,11 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
                   {checked && <Check size={10} strokeWidth={2.5} />}
                   <span className={`batch-dot ${item.isSsh ? 'is-ssh' : 'is-local'}`} />
                   <span className="truncate">{item.label}</span>
+                  {item.isPrivate && (
+                    <span className="mini-tag" style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                      <EyeOff size={9} /> {t('batch.privateBadge')}
+                    </span>
+                  )}
                   {item.isProd && <span className="batch-prod-tag">PROD</span>}
                 </button>
               );
@@ -532,7 +549,14 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
         </div>
       )}
 
-      {awaitingConfirm && (
+      {hasMixedPrivacy && (
+        <div className="batch-warn-bar">
+          <EyeOff size={13} />
+          <span>{t('batch.mixedPrivateWarn')}</span>
+        </div>
+      )}
+
+      {!hasMixedPrivacy && awaitingConfirm && (
         <div className="batch-warn-bar">
           <AlertTriangle size={13} />
           <span>
@@ -560,7 +584,7 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
           <button
             type="button"
             className={`${awaitingConfirm ? 'btn-danger' : 'btn-primary'} batch-send-btn`}
-            disabled={!trimmedCmd || resolvedTargets.length === 0 || sending}
+            disabled={!trimmedCmd || resolvedTargets.length === 0 || sending || hasMixedPrivacy}
             onClick={() => void handleDispatch()}
           >
             <Send size={12} />

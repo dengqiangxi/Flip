@@ -16,7 +16,6 @@ use sha2::{Digest, Sha256};
 use crate::crypto::random_bytes;
 use crate::error::{FlipError, FlipResult};
 use crate::paths::set_mode_0600;
-use crate::ssh::types::redact_sensitive;
 use crate::store::{new_uuid_v7, now_iso_utc};
 
 pub const ALL_MCP_SCOPES: &[&str] = &[
@@ -441,8 +440,8 @@ pub fn is_dangerous_command(cmd: &str) -> bool {
 
 /// Redact secrets and enforce `<= 1024 bytes` on MCP audit parameter summaries (§6.16A).
 pub fn redact_audit_summary(raw: &str) -> String {
-    let mut cleaned = redact_sensitive(raw);
-    // Also mask JSON password/token/passphrase/key/cookie/secret fields
+    // 1. Mask sensitive JSON fields by key name first while JSON structure is intact
+    let mut cleaned = raw.to_string();
     for key in [
         "password",
         "passphrase",
@@ -462,13 +461,14 @@ pub fn redact_audit_summary(raw: &str) -> String {
             cleaned = mask_json_string_field(&cleaned, key);
         }
     }
+    // 2. Apply unified value-level redaction across the entire summary
+    cleaned = crate::redact::redact_text(&cleaned, &[]).redacted_text;
     if cleaned.len() > MAX_AUDIT_SUMMARY_BYTES {
-        let mut cut = MAX_AUDIT_SUMMARY_BYTES.saturating_sub(3);
-        while cut > 0 && !cleaned.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        cleaned.truncate(cut);
-        cleaned.push_str("...");
+        let (cut, _) = crate::redact::truncate_preserving_redaction(
+            &cleaned,
+            MAX_AUDIT_SUMMARY_BYTES.saturating_sub(3),
+        );
+        cleaned = format!("{cut}...");
     }
     cleaned
 }

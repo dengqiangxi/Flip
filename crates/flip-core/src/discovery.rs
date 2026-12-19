@@ -165,6 +165,8 @@ pub struct ContainerExecRequest {
     pub cols: u16,
     #[serde(default = "default_rows")]
     pub rows: u16,
+    #[serde(default)]
+    pub private_mode: bool,
 }
 
 fn default_cols() -> u16 {
@@ -669,6 +671,7 @@ mod tests {
             shell: None,
             cols: 80,
             rows: 24,
+            private_mode: false,
         };
         assert!(build_container_exec_command(&bad).is_err());
 
@@ -681,6 +684,7 @@ mod tests {
             shell: None,
             cols: 80,
             rows: 24,
+            private_mode: false,
         };
         assert!(build_container_exec_command(&bad_ns).is_err());
     }
