@@ -2,16 +2,30 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Code2,
   Command,
+  EyeOff,
+  History,
+  LayoutGrid,
   Palette,
   Search,
   Server,
   Sparkles,
+  Star,
+  Terminal,
   Zap,
 } from 'lucide-react';
-import type { EnvTag } from '../types';
+import type { CommandHistoryRecord, EnvTag } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import { parsePaletteQuery } from '../lib/paletteSearch';
 
-export type PaletteCategory = 'quick' | 'host' | 'snippet' | 'appearance' | 'action';
+export type PaletteCategory =
+  | 'quick'
+  | 'pane'
+  | 'host'
+  | 'history'
+  | 'snippet'
+  | 'preset'
+  | 'action'
+  | 'appearance';
 
 export interface PaletteCommand {
   id: string;
@@ -21,27 +35,49 @@ export interface PaletteCommand {
   keywords?: string;
   category?: PaletteCategory;
   envTag?: EnvTag;
+  isFavorite?: boolean;
+  isPrivate?: boolean;
+  badge?: string;
+  historyRecord?: CommandHistoryRecord;
   run: () => void;
 }
 
 interface CommandPaletteProps {
   open: boolean;
   commands: PaletteCommand[];
+  hostLabelsById?: Record<string, { label: string; envTag: EnvTag }>;
   t: (key: I18nKey) => string;
   onQuickConnect?: (raw: string) => void;
+  onSearchHistory?: (query: string) => Promise<CommandHistoryRecord[]>;
+  onSelectHistory?: (rec: CommandHistoryRecord, copyOnly: boolean) => void;
   onClose: () => void;
 }
 
-const CATEGORY_ORDER: PaletteCategory[] = ['quick', 'host', 'snippet', 'action', 'appearance'];
+const CATEGORY_ORDER: PaletteCategory[] = [
+  'quick',
+  'pane',
+  'host',
+  'history',
+  'snippet',
+  'preset',
+  'action',
+  'appearance',
+];
 
 function categoryTitle(cat: PaletteCategory, t: (key: I18nKey) => string): string {
   switch (cat) {
     case 'quick':
       return t('palette.groupQuick');
+    case 'pane':
+      return t('palette.groupPanes');
     case 'host':
       return t('palette.groupHosts');
+    case 'history':
+      return t('palette.groupHistory');
     case 'snippet':
       return t('palette.groupSnippets');
+    case 'preset':
+      return t('palette.groupPresets');
     case 'appearance':
       return t('palette.groupAppearance');
     default:
@@ -49,17 +85,34 @@ function categoryTitle(cat: PaletteCategory, t: (key: I18nKey) => string): strin
   }
 }
 
-function categoryIcon(cat: PaletteCategory, envTag?: EnvTag): React.ReactNode {
-  if (cat === 'host' && envTag) {
-    return <span className={`env-dot env-dot-${envTag}`} />;
+function categoryIcon(cat: PaletteCategory, cmd: PaletteCommand): React.ReactNode {
+  if (cat === 'host') {
+    if (cmd.isFavorite) {
+      return <Star size={12} fill="currentColor" style={{ color: 'var(--ui-warn)' }} />;
+    }
+    if (cmd.envTag) {
+      return <span className={`env-dot env-dot-${cmd.envTag}`} />;
+    }
+    return <Server size={13} strokeWidth={1.7} />;
+  }
+  if (cat === 'pane') {
+    if (cmd.isPrivate) {
+      return <EyeOff size={12} style={{ color: 'var(--ui-warn)' }} />;
+    }
+    if (cmd.envTag) {
+      return <span className={`env-dot env-dot-${cmd.envTag}`} />;
+    }
+    return <Terminal size={13} strokeWidth={1.7} />;
   }
   switch (cat) {
     case 'quick':
       return <Zap size={13} strokeWidth={1.8} style={{ color: 'var(--ui-accent)' }} />;
-    case 'host':
-      return <Server size={13} strokeWidth={1.7} />;
+    case 'history':
+      return <History size={13} strokeWidth={1.7} />;
     case 'snippet':
       return <Code2 size={13} strokeWidth={1.7} />;
+    case 'preset':
+      return <LayoutGrid size={13} strokeWidth={1.7} />;
     case 'appearance':
       return <Palette size={13} strokeWidth={1.7} />;
     default:
@@ -76,65 +129,196 @@ function looksLikeQuickConnect(q: string): boolean {
   return false;
 }
 
+function formatHistoryTime(iso: string): string {
+  const secs = Number(iso);
+  if (Number.isFinite(secs) && secs > 1_000_000_000) {
+    const d = new Date(secs * 1000);
+    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  }
+  return '';
+}
+
 export const CommandPalette: React.FC<CommandPaletteProps> = ({
   open,
   commands,
+  hostLabelsById,
   t,
   onQuickConnect,
+  onSearchHistory,
+  onSelectHistory,
   onClose,
 }) => {
   const [query, setQuery] = useState('');
   const [selectedIdx, setSelectedIdx] = useState(0);
+  const [historyHits, setHistoryHits] = useState<CommandHistoryRecord[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const activeRowRef = useRef<HTMLButtonElement | null>(null);
+  const historySeqRef = useRef(0);
+
+  const parsed = useMemo(() => parsePaletteQuery(query), [query]);
+
+  // Debounced async FTS5 history lookup (120ms, cancels stale responses via monotonic seq)
+  useEffect(() => {
+    if (!open || !onSearchHistory) {
+      setHistoryHits([]);
+      setHistoryLoading(false);
+      return;
+    }
+    const shouldQuery =
+      parsed.mode === 'history' || (parsed.mode === 'all' && parsed.term.length >= 2);
+    if (!shouldQuery) {
+      setHistoryHits([]);
+      setHistoryLoading(false);
+      return;
+    }
+
+    const reqSeq = ++historySeqRef.current;
+    setHistoryLoading(true);
+    const timer = window.setTimeout(() => {
+      void onSearchHistory(parsed.term)
+        .then((rows) => {
+          if (historySeqRef.current !== reqSeq) return;
+          setHistoryHits(rows);
+        })
+        .catch(() => {
+          if (historySeqRef.current !== reqSeq) return;
+          setHistoryHits([]);
+        })
+        .finally(() => {
+          if (historySeqRef.current === reqSeq) {
+            setHistoryLoading(false);
+          }
+        });
+    }, 120);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [open, onSearchHistory, parsed.mode, parsed.term]);
 
   const groupedAndFlat = useMemo(() => {
-    const q = query.trim();
-    const ql = q.toLowerCase();
-    const matched = commands.filter((c) => {
-      if (!ql) return true;
-      return (
-        c.label.toLowerCase().includes(ql) ||
-        (c.subtitle && c.subtitle.toLowerCase().includes(ql)) ||
-        (c.keywords && c.keywords.toLowerCase().includes(ql))
-      );
-    });
+    const { mode, term } = parsed;
+    const ql = term.toLowerCase();
+    const isEmptyUnfiltered = mode === 'all' && !ql;
+
+    const categoryAllowed = (cat: PaletteCategory): boolean => {
+      switch (mode) {
+        case 'pane':
+          return cat === 'pane';
+        case 'host':
+          return cat === 'host';
+        case 'history':
+          return cat === 'history';
+        case 'snippet':
+          return cat === 'snippet' || cat === 'preset';
+        case 'action':
+          return cat === 'action' || cat === 'appearance';
+        default:
+          return true;
+      }
+    };
 
     const buckets = new Map<PaletteCategory, PaletteCommand[]>();
-    if (onQuickConnect && looksLikeQuickConnect(q)) {
+
+    if (mode === 'all' && onQuickConnect && looksLikeQuickConnect(term)) {
       buckets.set('quick', [
         {
           id: '__quick-connect__',
-          label: `${t('palette.quickConnect')}: ${q}`,
+          label: `${t('palette.quickConnect')}: ${term}`,
           shortcut: '↵',
           category: 'quick',
-          run: () => onQuickConnect(q),
+          run: () => onQuickConnect(term),
         },
       ]);
     }
 
-    for (const cmd of matched) {
-      const cat: PaletteCategory =
-        cmd.category ??
-        (cmd.id.startsWith('host-')
-          ? 'host'
-          : cmd.id.startsWith('snippet-')
-            ? 'snippet'
-            : cmd.id.startsWith('theme-') || cmd.id.startsWith('uistyle-')
-              ? 'appearance'
-              : 'action');
-      const list = buckets.get(cat) ?? [];
-      list.push({ ...cmd, category: cat });
-      buckets.set(cat, list);
+    if (mode !== 'history') {
+      for (const cmd of commands) {
+        const cat: PaletteCategory =
+          cmd.category ??
+          (cmd.id.startsWith('pane-')
+            ? 'pane'
+            : cmd.id.startsWith('host-')
+              ? 'host'
+              : cmd.id.startsWith('preset-')
+                ? 'preset'
+                : cmd.id.startsWith('snippet-')
+                  ? 'snippet'
+                  : cmd.id.startsWith('theme-') || cmd.id.startsWith('uistyle-')
+                    ? 'appearance'
+                    : 'action');
+        if (!categoryAllowed(cat)) continue;
+        if (
+          ql &&
+          !(
+            cmd.label.toLowerCase().includes(ql) ||
+            (cmd.subtitle && cmd.subtitle.toLowerCase().includes(ql)) ||
+            (cmd.keywords && cmd.keywords.toLowerCase().includes(ql))
+          )
+        ) {
+          continue;
+        }
+        const list = buckets.get(cat) ?? [];
+        list.push({ ...cmd, category: cat });
+        buckets.set(cat, list);
+      }
     }
 
-    const sections: Array<{ category: PaletteCategory; items: Array<PaletteCommand & { flatIndex: number }> }> = [];
+    if ((mode === 'history' || (mode === 'all' && term.length >= 2)) && historyHits.length > 0) {
+      const cap = mode === 'history' ? 15 : 6;
+      const hItems: PaletteCommand[] = historyHits.slice(0, cap).map((rec) => {
+        const hostMeta = rec.hostId ? hostLabelsById?.[rec.hostId] : undefined;
+        const parts: string[] = [];
+        if (hostMeta) {
+          parts.push(
+            hostMeta.envTag === 'prod' ? `${hostMeta.label} [PROD]` : hostMeta.label,
+          );
+        } else if (rec.source === 'batch') {
+          parts.push('batch');
+        } else if (rec.hostId) {
+          parts.push('ssh');
+        }
+        if (rec.cwd) parts.push(rec.cwd);
+        const ts = formatHistoryTime(rec.startedAt);
+        if (ts) parts.push(ts);
+        return {
+          id: `hist-${rec.id}`,
+          label: rec.command,
+          subtitle: parts.join(' · '),
+          shortcut: '↵ / ⇧↵',
+          category: 'history',
+          envTag: hostMeta?.envTag,
+          badge: rec.exitCode !== null && rec.exitCode !== undefined ? `exit ${rec.exitCode}` : undefined,
+          historyRecord: rec,
+          run: () => onSelectHistory?.(rec, false),
+        };
+      });
+      buckets.set('history', hItems);
+    }
+
+    const sections: Array<{
+      category: PaletteCategory;
+      items: Array<PaletteCommand & { flatIndex: number }>;
+    }> = [];
     const flat: PaletteCommand[] = [];
+
     for (const cat of CATEGORY_ORDER) {
       const list = buckets.get(cat);
       if (!list || list.length === 0) continue;
-      // Keep default unfiltered list snappy by showing top items per group
-      const capped = !ql && cat === 'appearance' ? list.slice(0, 6) : list;
+
+      // Smart empty default view (v0.3 M2): Active Panes -> Favorite/Recent Hosts (Top 6) -> Common Actions (Top 8);
+      // skip flooding default view with dozens of themes/snippets until user types or selects a prefix.
+      let capped = list;
+      if (isEmptyUnfiltered) {
+        if (cat === 'appearance') continue;
+        if (cat === 'pane') capped = list.slice(0, 8);
+        else if (cat === 'host') capped = list.slice(0, 6);
+        else if (cat === 'snippet') capped = list.slice(0, 4);
+        else if (cat === 'preset') capped = list.slice(0, 3);
+        else if (cat === 'action') capped = list.slice(0, 8);
+      }
+
       const indexed = capped.map((item) => {
         const flatIndex = flat.length;
         flat.push(item);
@@ -143,12 +327,13 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       sections.push({ category: cat, items: indexed });
     }
     return { sections, flat };
-  }, [commands, query, onQuickConnect, t]);
+  }, [commands, hostLabelsById, parsed, historyHits, onQuickConnect, onSelectHistory, t]);
 
   useEffect(() => {
     if (open) {
       setQuery('');
       setSelectedIdx(0);
+      setHistoryHits([]);
       requestAnimationFrame(() => inputRef.current?.focus());
     }
   }, [open]);
@@ -165,10 +350,32 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
   if (!open) return null;
 
-  const execute = (cmd: PaletteCommand | undefined) => {
+  const execute = (cmd: PaletteCommand | undefined, shiftKey = false) => {
     if (!cmd) return;
     onClose();
+    if (cmd.historyRecord && onSelectHistory) {
+      onSelectHistory(cmd.historyRecord, shiftKey);
+      return;
+    }
     cmd.run();
+  };
+
+  const prefixChips: Array<{ prefix: '/' | '@' | '!' | '#' | '>'; label: string }> = [
+    { prefix: '/', label: t('palette.prefixPanes') },
+    { prefix: '@', label: t('palette.prefixHosts') },
+    { prefix: '!', label: t('palette.prefixHistory') },
+    { prefix: '#', label: t('palette.prefixSnippets') },
+    { prefix: '>', label: t('palette.prefixActions') },
+  ];
+
+  const applyPrefixChip = (prefix: '/' | '@' | '!' | '#' | '>') => {
+    if (parsed.prefix === prefix) {
+      setQuery(parsed.term);
+    } else {
+      setQuery(`${prefix}${parsed.term ? ` ${parsed.term}` : ''}`);
+    }
+    setSelectedIdx(0);
+    inputRef.current?.focus();
   };
 
   return (
@@ -180,7 +387,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             ref={inputRef}
             className="palette-input"
             value={query}
-            placeholder={t('palette.placeholder')}
+            placeholder={t('palette.unifiedPlaceholder')}
             onChange={(e) => {
               setQuery(e.target.value);
               setSelectedIdx(0);
@@ -198,11 +405,45 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                 setSelectedIdx((i) => (len ? (i - 1 + len) % len : 0));
               } else if (e.key === 'Enter') {
                 e.preventDefault();
-                execute(groupedAndFlat.flat[selectedIdx]);
+                execute(groupedAndFlat.flat[selectedIdx], e.shiftKey);
               }
             }}
           />
           <kbd>ESC</kbd>
+        </div>
+
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 5,
+            padding: '5px 12px',
+            borderBottom: '1px solid var(--ui-border)',
+            flexWrap: 'wrap',
+          }}
+        >
+          {prefixChips.map((chip) => {
+            const active = parsed.prefix === chip.prefix;
+            return (
+              <button
+                key={chip.prefix}
+                type="button"
+                className={active ? 'btn-primary btn-xs' : 'btn-ghost btn-xs'}
+                style={{ fontSize: 11, height: 21, padding: '0 7px' }}
+                onClick={() => applyPrefixChip(chip.prefix)}
+              >
+                <span className="mono-xs" style={{ fontWeight: 700, marginRight: 3 }}>
+                  {chip.prefix}
+                </span>
+                {chip.label}
+              </button>
+            );
+          })}
+          {historyLoading && (
+            <span className="muted-text mono-xs" style={{ marginLeft: 'auto', fontSize: 10.5 }}>
+              {t('palette.searchingHistory')}
+            </span>
+          )}
         </div>
 
         <div className="palette-list">
@@ -221,13 +462,33 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                       type="button"
                       className={`palette-row ${isSel ? 'selected' : ''}`}
                       onMouseEnter={() => setSelectedIdx(cmd.flatIndex)}
-                      onClick={() => execute(cmd)}
+                      onClick={(e) => execute(cmd, e.shiftKey)}
                     >
                       <span className="palette-row-left">
                         <span className="palette-row-icon">
-                          {categoryIcon(sec.category, cmd.envTag)}
+                          {categoryIcon(sec.category, cmd)}
                         </span>
-                        <span className="palette-row-label">{cmd.label}</span>
+                        <span
+                          className={`palette-row-label ${sec.category === 'history' ? 'mono-xs' : ''}`}
+                        >
+                          {cmd.label}
+                        </span>
+                        {cmd.badge && (
+                          <span
+                            className="mini-tag"
+                            style={{
+                              fontSize: 10,
+                              color:
+                                cmd.historyRecord &&
+                                cmd.historyRecord.exitCode !== null &&
+                                cmd.historyRecord.exitCode !== 0
+                                  ? 'var(--ui-danger)'
+                                  : undefined,
+                            }}
+                          >
+                            {cmd.badge}
+                          </span>
+                        )}
                         {cmd.subtitle && (
                           <span className="palette-row-sub mono-xs">{cmd.subtitle}</span>
                         )}
@@ -244,7 +505,11 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         <div className="palette-footer">
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
             <Sparkles size={11} />
-            <span>{t('palette.footerHint')}</span>
+            <span>
+              {parsed.mode === 'history'
+                ? t('palette.historySafeHint')
+                : t('palette.unifiedFooterHint')}
+            </span>
           </span>
           <span className="mono-xs">flip ⌘K</span>
         </div>

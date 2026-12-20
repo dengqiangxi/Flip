@@ -57,6 +57,8 @@ interface SplitViewProps {
   onBell?: (sessionId: string) => void;
   onBackgroundOutput?: (sessionId: string) => void;
   onNotify?: (text: string, tone?: 'ok' | 'info' | 'warn' | 'danger') => void;
+  onExplainError?: (structuredContext: string) => void;
+  onSnippetSaved?: () => void;
   onRegisterHandle?: (sessionId: string, handle: TerminalPaneHandle | null) => void;
   onFirstOutput?: (sessionId: string) => void;
 }
@@ -105,6 +107,8 @@ export const SplitView: React.FC<SplitViewProps> = ({
   onBell,
   onBackgroundOutput,
   onNotify,
+  onExplainError,
+  onSnippetSaved,
   onRegisterHandle,
   onFirstOutput,
 }) => {
@@ -171,6 +175,8 @@ export const SplitView: React.FC<SplitViewProps> = ({
         onBell={onBell}
         onBackgroundOutput={onBackgroundOutput}
         onNotify={onNotify}
+        onExplainError={onExplainError}
+        onSnippetSaved={onSnippetSaved}
         onRegisterHandle={onRegisterHandle}
         onFirstOutput={onFirstOutput}
       />
@@ -261,6 +267,8 @@ export const SplitView: React.FC<SplitViewProps> = ({
           onBell={onBell}
           onBackgroundOutput={onBackgroundOutput}
           onNotify={onNotify}
+          onExplainError={onExplainError}
+          onSnippetSaved={onSnippetSaved}
           onRegisterHandle={onRegisterHandle}
           onFirstOutput={onFirstOutput}
         />
@@ -324,6 +332,8 @@ export const SplitView: React.FC<SplitViewProps> = ({
           onBell={onBell}
           onBackgroundOutput={onBackgroundOutput}
           onNotify={onNotify}
+          onExplainError={onExplainError}
+          onSnippetSaved={onSnippetSaved}
           onRegisterHandle={onRegisterHandle}
           onFirstOutput={onFirstOutput}
         />

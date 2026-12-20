@@ -1,7 +1,9 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   ArrowDown,
+  BookmarkPlus,
   Check,
   Columns2,
   Copy,
@@ -10,6 +12,7 @@ import {
   Eraser,
   EyeOff,
   FolderOpen,
+  GitCompare,
   Layers,
   Lock,
   Maximize2,
@@ -19,6 +22,7 @@ import {
   ScrollText,
   Search,
   Shield,
+  Sparkles,
   Unlock,
   Upload,
   X,
@@ -55,8 +59,10 @@ import {
   getSessionTempUnlock,
   grantSessionTempUnlock,
   openExternalUrl,
+  redactCheckText,
   resizeSession,
   revokeSessionTempUnlock,
+  saveSnippet,
   searchCommandHistory,
   sendTerminalInput,
   sessionAttach,
@@ -73,6 +79,11 @@ import {
   normalizeStaleZshPromptSp,
 } from '../lib/highlighter';
 import { buildXtermTheme } from '../lib/theme';
+import {
+  buildFailedBlockExplainContext,
+  computeLineDiff,
+  formatFoldedBlockPreview,
+} from '../lib/commandBlocks';
 import { AutocompletePopup } from './AutocompletePopup';
 import { InlineSftpDrawer } from './InlineSftpDrawer';
 
@@ -130,6 +141,8 @@ interface TerminalPaneProps {
   onBell?: (sessionId: string) => void;
   onBackgroundOutput?: (sessionId: string) => void;
   onNotify?: (text: string, tone?: 'ok' | 'info' | 'warn' | 'danger') => void;
+  onExplainError?: (structuredContext: string) => void;
+  onSnippetSaved?: () => void;
   onRegisterHandle?: (sessionId: string, handle: TerminalPaneHandle | null) => void;
   onFirstOutput?: (sessionId: string) => void;
 }
@@ -211,6 +224,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   onBell,
   onBackgroundOutput,
   onNotify,
+  onExplainError,
+  onSnippetSaved,
   onRegisterHandle,
   onFirstOutput,
 }) => {
@@ -525,6 +540,58 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     commandBlocks.length >= (hydratedBlocks?.length ?? 0)
       ? commandBlocks
       : (hydratedBlocks ?? commandBlocks);
+
+  // v0.3 M3: Failed command block floating action bar, drawer filter/fold/diff, and Save-as-Snippet guard
+  const [dismissedFailedBlockId, setDismissedFailedBlockId] = useState<string | null>(null);
+  const [drawerFilterMode, setDrawerFilterMode] = useState<'all' | 'failed'>('all');
+  const [drawerSearch, setDrawerSearch] = useState('');
+  const [previewedBlockIds, setPreviewedBlockIds] = useState<Record<string, boolean>>({});
+  const [expandedFullBlockIds, setExpandedFullBlockIds] = useState<Record<string, boolean>>({});
+  const [compareMode, setCompareMode] = useState(false);
+  const [compareBlockIds, setCompareBlockIds] = useState<string[]>([]);
+  const [saveSnippetDraft, setSaveSnippetDraft] = useState<{
+    label: string;
+    script: string;
+    secretRules: string[];
+    checking: boolean;
+    saving: boolean;
+  } | null>(null);
+
+  const latestCompletedFailedBlock = useMemo(() => {
+    if (sessionInfo?.privateMode || effectiveBlocks.length === 0) return null;
+    const latest = effectiveBlocks[effectiveBlocks.length - 1];
+    if (
+      !latest ||
+      latest.exitCode === null ||
+      latest.exitCode === 0 ||
+      latest.secretFiltered ||
+      !latest.command.trim() ||
+      dismissedFailedBlockId === latest.id
+    ) {
+      return null;
+    }
+    return latest;
+  }, [effectiveBlocks, sessionInfo?.privateMode, dismissedFailedBlockId]);
+
+  const failedBlocksCount = useMemo(
+    () =>
+      effectiveBlocks.filter((b) => b.exitCode !== null && b.exitCode !== 0).length,
+    [effectiveBlocks],
+  );
+
+  const filteredDrawerBlocks = useMemo(() => {
+    const q = drawerSearch.trim().toLowerCase();
+    return [...effectiveBlocks].reverse().filter((blk) => {
+      if (drawerFilterMode === 'failed' && (blk.exitCode === null || blk.exitCode === 0)) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        blk.command.toLowerCase().includes(q) ||
+        (blk.cwd?.toLowerCase().includes(q) ?? false)
+      );
+    });
+  }, [effectiveBlocks, drawerFilterMode, drawerSearch]);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [searchRegex, setSearchRegex] = useState(false);
@@ -1373,14 +1440,38 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     };
   }, [statsEnabled, isSsh, sessionState, isTabActive, sessionId]);
 
+  const extractBlockOutputWithMeta = (blockId: string): { text: string; evicted: boolean } => {
+    const term = termRef.current;
+    if (!term) return { text: '', evicted: true };
+    const buf = term.buffer.active;
+    const range = blockLinesRef.current.get(blockId);
+    if (!range) {
+      return { text: '', evicted: true };
+    }
+    const total = buf.baseY + buf.cursorY;
+    if (range.start >= buf.length) {
+      return { text: '', evicted: true };
+    }
+    const start = Math.max(0, range.start);
+    const end =
+      range.end !== undefined ? Math.min(buf.length - 1, range.end) : Math.min(buf.length - 1, total);
+    const lines: string[] = [];
+    for (let i = start; i <= end; i += 1) {
+      const ln = buf.getLine(i)?.translateToString(true);
+      if (ln !== undefined) lines.push(ln);
+    }
+    return { text: lines.join('\n').trim(), evicted: false };
+  };
+
   const extractBlockOutput = (blockId: string): string => {
+    const meta = extractBlockOutputWithMeta(blockId);
+    if (!meta.evicted) return meta.text;
     const term = termRef.current;
     if (!term) return '';
     const buf = term.buffer.active;
-    const range = blockLinesRef.current.get(blockId);
     const total = buf.baseY + buf.cursorY;
-    const start = range ? Math.max(0, range.start) : Math.max(0, total - 40);
-    const end = range?.end !== undefined ? Math.min(buf.length - 1, range.end) : Math.min(buf.length - 1, total);
+    const start = Math.max(0, total - 40);
+    const end = Math.min(buf.length - 1, total);
     const lines: string[] = [];
     for (let i = start; i <= end; i += 1) {
       const ln = buf.getLine(i)?.translateToString(true);
@@ -1388,6 +1479,104 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     }
     return lines.join('\n').trim();
   };
+
+  const handleOpenSaveBlockAsSnippet = async (blk: CommandBlock) => {
+    const cmd = blk.command.trim();
+    if (!cmd) return;
+    const defaultLabel = cmd.split(/\s+/).slice(0, 4).join(' ').slice(0, 48);
+    setSaveSnippetDraft({
+      label: defaultLabel,
+      script: cmd,
+      secretRules: [],
+      checking: true,
+      saving: false,
+    });
+    try {
+      const check = await redactCheckText(cmd);
+      setSaveSnippetDraft((cur) =>
+        cur
+          ? {
+              ...cur,
+              checking: false,
+              secretRules: check.hadSecrets ? check.hits.map((h) => h.kind) : [],
+            }
+          : null,
+      );
+    } catch {
+      setSaveSnippetDraft((cur) => (cur ? { ...cur, checking: false } : null));
+    }
+  };
+
+  const handleConfirmSaveBlockSnippet = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!saveSnippetDraft) return;
+    const label = saveSnippetDraft.label.trim();
+    const script = saveSnippetDraft.script.trim();
+    if (!label || !script) return;
+    setSaveSnippetDraft((cur) => (cur ? { ...cur, checking: true } : null));
+    try {
+      const check = await redactCheckText(script);
+      if (check.hadSecrets) {
+        setSaveSnippetDraft((cur) =>
+          cur
+            ? {
+                ...cur,
+                checking: false,
+                secretRules: check.hits.map((h) => h.kind),
+              }
+            : null,
+        );
+        return;
+      }
+      setSaveSnippetDraft((cur) => (cur ? { ...cur, checking: false, saving: true } : null));
+      await saveSnippet({
+        label,
+        script,
+        folder: null,
+        tags: ['from-block'],
+      });
+      setSaveSnippetDraft(null);
+      onSnippetSaved?.();
+      onNotify?.(`${t('block.saveSnippetSaved')}: ${label}`, 'ok');
+    } catch (err) {
+      setSaveSnippetDraft((cur) =>
+        cur ? { ...cur, checking: false, saving: false } : null,
+      );
+      onNotify?.((err as { detail?: string })?.detail || String(err), 'danger');
+    }
+  };
+
+  // Close M3 Diff / Save-as-Snippet modals cleanly on Escape
+  useEffect(() => {
+    if (!saveSnippetDraft && compareBlockIds.length !== 2) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (saveSnippetDraft) setSaveSnippetDraft(null);
+        else setCompareBlockIds([]);
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [saveSnippetDraft, compareBlockIds.length]);
+
+  const comparePair = useMemo(() => {
+    if (compareBlockIds.length !== 2) return null;
+    const blkA = effectiveBlocks.find((b) => b.id === compareBlockIds[0]);
+    const blkB = effectiveBlocks.find((b) => b.id === compareBlockIds[1]);
+    if (!blkA || !blkB) return null;
+    const outA = extractBlockOutputWithMeta(blkA.id);
+    const outB = extractBlockOutputWithMeta(blkB.id);
+    return {
+      blkA,
+      blkB,
+      outA,
+      outB,
+      diff: computeLineDiff(outA.text, outB.text),
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [compareBlockIds, effectiveBlocks]);
 
   const copyLogsAndError = () => {
     const lines = connectionLogs.map(
@@ -1913,110 +2102,565 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
       {timelineOpen && (
         <div className="pane-blocks-drawer" onMouseDown={(e) => e.stopPropagation()}>
-          <div className="conn-log-header">
+          <div className="conn-log-header" style={{ gap: 6, flexWrap: 'wrap' }}>
             <strong>
               {t('pane.timeline')} — {sessionInfo?.title} ({effectiveBlocks.length})
             </strong>
-            <button
-              type="button"
-              className="btn-ghost btn-xs"
-              onClick={() => setTimelineOpen(false)}
-            >
-              <X size={13} />
-            </button>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginLeft: 'auto' }}>
+              <button
+                type="button"
+                className={drawerFilterMode === 'all' ? 'btn-primary btn-xs' : 'btn-ghost btn-xs'}
+                onClick={() => setDrawerFilterMode('all')}
+              >
+                {t('block.filterAll')} ({effectiveBlocks.length})
+              </button>
+              <button
+                type="button"
+                className={drawerFilterMode === 'failed' ? 'btn-primary btn-xs' : 'btn-ghost btn-xs'}
+                onClick={() => setDrawerFilterMode('failed')}
+              >
+                {t('block.filterFailed')} ({failedBlocksCount})
+              </button>
+              <button
+                type="button"
+                className={compareMode ? 'btn-primary btn-xs' : 'btn-secondary btn-xs'}
+                onClick={() => {
+                  setCompareMode((v) => !v);
+                  setCompareBlockIds([]);
+                }}
+              >
+                <GitCompare size={11} />
+                {compareMode ? t('block.compareExit') : t('block.compareToggle')}
+              </button>
+              <button
+                type="button"
+                className="btn-ghost btn-xs"
+                onClick={() => {
+                  setTimelineOpen(false);
+                  setCompareMode(false);
+                  setCompareBlockIds([]);
+                }}
+              >
+                <X size={13} />
+              </button>
+            </div>
+          </div>
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 6,
+              padding: '5px 10px',
+              borderBottom: '1px solid var(--ui-border)',
+            }}
+          >
+            <input
+              style={{ flex: 1, height: 24, fontSize: 11.5 }}
+              placeholder={t('block.filterPlaceholder')}
+              value={drawerSearch}
+              onChange={(e) => setDrawerSearch(e.target.value)}
+            />
+            {compareMode && (
+              <span className="muted-text" style={{ fontSize: 11 }}>
+                {t('block.comparePickHint')} ({compareBlockIds.length}/2)
+              </span>
+            )}
           </div>
           <div className="conn-log-list">
-            {effectiveBlocks.length === 0 ? (
+            {filteredDrawerBlocks.length === 0 ? (
               <div className="muted-text">{t('pane.timelineEmpty')}</div>
             ) : (
-              [...effectiveBlocks].reverse().map((blk) => (
-                <div key={blk.id} className="timeline-row">
-                  <div className="timeline-top">
-                    <span
-                      className={`exit-pill ${blk.exitCode === null ? 'exit-running' : blk.exitCode === 0 ? 'exit-ok' : 'exit-err'}`}
-                    >
-                      {blk.exitCode === null ? '…' : blk.exitCode}
-                    </span>
-                    <code className="timeline-cmd" title={blk.command || ''}>
-                      {blk.command || '(empty)'}
-                    </code>
-                    <span className="muted-text timeline-dur tabular-nums">
-                      {blk.durationMs >= 1000
-                        ? `${(blk.durationMs / 1000).toFixed(1)}s`
-                        : `${blk.durationMs}ms`}
-                    </span>
-                  </div>
-                  <div className="timeline-bottom">
-                    <span className="muted-text timeline-cwd" title={blk.cwd || ''}>
-                      {blk.cwd ? formatCompactPath(blk.cwd, 26) : ''}
-                    </span>
-                    {!blk.secretFiltered && blk.command && (
-                      <div className="timeline-actions">
-                        <button
-                          type="button"
-                          className="btn-ghost btn-xs"
-                          onClick={() => {
-                            void clipboardWriteText(blk.command);
-                            onNotify?.(`${t('pane.copy')}: ${blk.command.slice(0, 42)}`, 'ok');
+              filteredDrawerBlocks.map((blk) => {
+                const isPreviewOpen = Boolean(previewedBlockIds[blk.id]);
+                const isExpandedFull = Boolean(expandedFullBlockIds[blk.id]);
+                const compareIdx = compareBlockIds.indexOf(blk.id);
+                const outputMeta = isPreviewOpen ? extractBlockOutputWithMeta(blk.id) : null;
+                const foldedPreview =
+                  outputMeta && !outputMeta.evicted
+                    ? formatFoldedBlockPreview(outputMeta.text)
+                    : null;
+                return (
+                  <div
+                    key={blk.id}
+                    className="timeline-row"
+                    style={
+                      compareIdx >= 0
+                        ? {
+                            borderColor: 'var(--ui-accent)',
+                            background: 'color-mix(in srgb, var(--ui-accent) 10%, transparent)',
+                          }
+                        : undefined
+                    }
+                    onClick={() => {
+                      if (!compareMode) return;
+                      setCompareBlockIds((prev) => {
+                        if (prev.includes(blk.id)) return prev.filter((id) => id !== blk.id);
+                        if (prev.length >= 2) return [prev[1], blk.id];
+                        return [...prev, blk.id];
+                      });
+                    }}
+                  >
+                    <div className="timeline-top">
+                      {compareMode && (
+                        <span
+                          className="mini-tag"
+                          style={{
+                            minWidth: 18,
+                            textAlign: 'center',
+                            background: compareIdx >= 0 ? 'var(--ui-accent)' : undefined,
+                            color: compareIdx >= 0 ? '#fff' : undefined,
                           }}
                         >
-                          {t('pane.copy')}
-                        </button>
-                        <button
-                          type="button"
-                          className="btn-ghost btn-xs"
-                          onClick={() => {
-                            const out = extractBlockOutput(blk.id);
-                            void clipboardWriteText(out || blk.command);
-                            onNotify?.(t('block.copyOutput'), 'ok');
-                          }}
-                        >
-                          {t('block.copyOutput')}
-                        </button>
-                        <button
-                          type="button"
-                          className="btn-ghost btn-xs"
-                          title={t('block.exportOutput')}
-                          onClick={() => {
-                            const out = extractBlockOutput(blk.id) || blk.command;
-                            const dest = `~/Downloads/flip-block-${blk.id.slice(0, 8)}.txt`;
-                            void exportTextFile(dest, `# ${blk.command}\n\n${out}\n`)
-                              .then((n) => onNotify?.(`Saved ${dest} (${n} B)`, 'ok'))
-                              .catch((e) => onNotify?.(String(e), 'danger'));
-                          }}
-                        >
-                          <Download size={11} />
-                        </button>
-                        <button
-                          type="button"
-                          className="btn-secondary btn-xs"
-                          onClick={() => {
-                            void dispatchAutomatedInput(
-                              [sessionId],
-                              `${blk.command}\n`,
-                              'block_rerun',
-                            ).catch((err) => {
-                              const code = (err as { code?: string })?.code;
-                              const msg =
-                                code === 'HOST_STRICT_READONLY_DENIED'
-                                  ? t('protect.blockedStrict')
-                                  : code === 'HOST_PROTECTED_DENIED'
-                                    ? t('protect.blockedGuarded')
-                                    : (err as { detail?: string })?.detail || String(err);
-                              onNotify?.(msg, 'warn');
-                            });
-                            termRef.current?.focus();
-                          }}
-                        >
-                          {t('pane.rerun')}
-                        </button>
+                          {compareIdx === 0 ? 'A' : compareIdx === 1 ? 'B' : '·'}
+                        </span>
+                      )}
+                      <span
+                        className={`exit-pill ${blk.exitCode === null ? 'exit-running' : blk.exitCode === 0 ? 'exit-ok' : 'exit-err'}`}
+                      >
+                        {blk.exitCode === null ? '…' : blk.exitCode}
+                      </span>
+                      <code className="timeline-cmd" title={blk.command || ''}>
+                        {blk.command || '(empty)'}
+                      </code>
+                      <span className="muted-text timeline-dur tabular-nums">
+                        {blk.durationMs >= 1000
+                          ? `${(blk.durationMs / 1000).toFixed(1)}s`
+                          : `${blk.durationMs}ms`}
+                      </span>
+                    </div>
+                    <div className="timeline-bottom">
+                      <span className="muted-text timeline-cwd" title={blk.cwd || ''}>
+                        {blk.cwd ? formatCompactPath(blk.cwd, 26) : ''}
+                      </span>
+                      {!blk.secretFiltered && blk.command && (
+                        <div className="timeline-actions" onClick={(e) => e.stopPropagation()}>
+                          <button
+                            type="button"
+                            className="btn-ghost btn-xs"
+                            onClick={() =>
+                              setPreviewedBlockIds((prev) => ({
+                                ...prev,
+                                [blk.id]: !prev[blk.id],
+                              }))
+                            }
+                          >
+                            {isPreviewOpen ? t('block.hideOutput') : t('block.previewOutput')}
+                          </button>
+                          {blk.exitCode !== null && blk.exitCode !== 0 && onExplainError && (
+                            <button
+                              type="button"
+                              className="btn-ghost btn-xs"
+                              onClick={() => {
+                                onFocusPane(paneId);
+                                const out = extractBlockOutput(blk.id);
+                                onExplainError(buildFailedBlockExplainContext(blk, out));
+                              }}
+                            >
+                              <Sparkles size={11} />
+                              {t('block.aiExplain')}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="btn-ghost btn-xs"
+                            onClick={() => void handleOpenSaveBlockAsSnippet(blk)}
+                          >
+                            <BookmarkPlus size={11} />
+                            {t('block.saveSnippet')}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-ghost btn-xs"
+                            onClick={() => {
+                              void clipboardWriteText(blk.command);
+                              onNotify?.(`${t('pane.copy')}: ${blk.command.slice(0, 42)}`, 'ok');
+                            }}
+                          >
+                            {t('pane.copy')}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-ghost btn-xs"
+                            onClick={() => {
+                              const out = extractBlockOutput(blk.id);
+                              void clipboardWriteText(out || blk.command);
+                              onNotify?.(t('block.copyOutput'), 'ok');
+                            }}
+                          >
+                            {t('block.copyOutput')}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-ghost btn-xs"
+                            title={t('block.exportOutput')}
+                            onClick={() => {
+                              const out = extractBlockOutput(blk.id) || blk.command;
+                              const dest = `~/Downloads/flip-block-${blk.id.slice(0, 8)}.txt`;
+                              void exportTextFile(dest, `# ${blk.command}\n\n${out}\n`)
+                                .then((n) => onNotify?.(`Saved ${dest} (${n} B)`, 'ok'))
+                                .catch((e) => onNotify?.(String(e), 'danger'));
+                            }}
+                          >
+                            <Download size={11} />
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-secondary btn-xs"
+                            onClick={() => {
+                              void dispatchAutomatedInput(
+                                [sessionId],
+                                `${blk.command}\n`,
+                                'block_rerun',
+                              ).catch((err) => {
+                                const code = (err as { code?: string })?.code;
+                                const msg =
+                                  code === 'HOST_STRICT_READONLY_DENIED'
+                                    ? t('protect.blockedStrict')
+                                    : code === 'HOST_PROTECTED_DENIED'
+                                      ? t('protect.blockedGuarded')
+                                      : (err as { detail?: string })?.detail || String(err);
+                                onNotify?.(msg, 'warn');
+                              });
+                              termRef.current?.focus();
+                            }}
+                          >
+                            {t('pane.rerun')}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                    {isPreviewOpen && (
+                      <div
+                        style={{
+                          marginTop: 6,
+                          padding: '6px 8px',
+                          borderRadius: 6,
+                          background: 'var(--ui-bg)',
+                          border: '1px solid var(--ui-border)',
+                        }}
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        {outputMeta?.evicted ? (
+                          <div className="muted-text" style={{ fontSize: 11 }}>
+                            {t('block.outputEvicted')}
+                          </div>
+                        ) : (
+                          <>
+                            <pre
+                              className="mono-xs"
+                              style={{
+                                margin: 0,
+                                whiteSpace: 'pre-wrap',
+                                wordBreak: 'break-word',
+                                maxHeight: isExpandedFull ? 280 : 140,
+                                overflowY: 'auto',
+                                fontSize: 11,
+                              }}
+                            >
+                              {isExpandedFull
+                                ? outputMeta?.text || '(empty)'
+                                : foldedPreview?.previewText || '(empty)'}
+                            </pre>
+                            {foldedPreview?.folded && (
+                              <button
+                                type="button"
+                                className="btn-ghost btn-xs"
+                                style={{ marginTop: 4 }}
+                                onClick={() =>
+                                  setExpandedFullBlockIds((prev) => ({
+                                    ...prev,
+                                    [blk.id]: !prev[blk.id],
+                                  }))
+                                }
+                              >
+                                {isExpandedFull
+                                  ? t('block.collapseOutput')
+                                  : `${t('block.expandAll')} (${foldedPreview.totalLines})`}
+                              </button>
+                            )}
+                          </>
+                        )}
                       </div>
                     )}
                   </div>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
+        </div>
+      )}
+
+      {latestCompletedFailedBlock && !timelineOpen && !logsOpen && !inlineSftpOpen && (
+        <div
+          onMouseDown={(e) => e.stopPropagation()}
+          style={{
+            position: 'absolute',
+            right: 12,
+            bottom: showStatusBar ? 34 : 10,
+            zIndex: 18,
+            display: 'flex',
+            alignItems: 'center',
+            gap: 6,
+            padding: '5px 8px',
+            borderRadius: 8,
+            background: 'var(--ui-surface)',
+            border: '1px solid color-mix(in srgb, var(--ui-danger) 50%, var(--ui-border))',
+            boxShadow: '0 6px 18px rgba(0,0,0,0.28)',
+            maxWidth: 'min(92%, 620px)',
+            fontSize: 11.5,
+          }}
+        >
+          <span className="exit-pill exit-err">exit {latestCompletedFailedBlock.exitCode}</span>
+          <code
+            className="mono-xs truncate"
+            style={{ maxWidth: 180 }}
+            title={latestCompletedFailedBlock.command}
+          >
+            {latestCompletedFailedBlock.command}
+          </code>
+          {onExplainError && (
+            <button
+              type="button"
+              className="btn-primary btn-xs"
+              onClick={() => {
+                onFocusPane(paneId);
+                const out = extractBlockOutput(latestCompletedFailedBlock.id);
+                onExplainError(buildFailedBlockExplainContext(latestCompletedFailedBlock, out));
+              }}
+            >
+              <Sparkles size={11} />
+              {t('block.aiExplain')}
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn-secondary btn-xs"
+            onClick={() => {
+              const out = extractBlockOutput(latestCompletedFailedBlock.id);
+              const payload = `# ${latestCompletedFailedBlock.command} (exit ${latestCompletedFailedBlock.exitCode})\n${out}`;
+              void clipboardWriteText(payload);
+              onNotify?.(t('block.copyError'), 'ok');
+            }}
+          >
+            <Copy size={11} />
+            {t('block.copyError')}
+          </button>
+          <button
+            type="button"
+            className="btn-ghost btn-xs"
+            onClick={() => void handleOpenSaveBlockAsSnippet(latestCompletedFailedBlock)}
+          >
+            <BookmarkPlus size={11} />
+            {t('block.saveSnippet')}
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            style={{ width: 20, height: 20 }}
+            onClick={() => setDismissedFailedBlockId(latestCompletedFailedBlock.id)}
+          >
+            <X size={11} />
+          </button>
+        </div>
+      )}
+
+      {comparePair && (
+        <div
+          className="modal-backdrop"
+          onMouseDown={(e) => {
+            e.stopPropagation();
+            setCompareBlockIds([]);
+          }}
+        >
+          <div
+            className="modal-card"
+            style={{ width: 'min(860px, 92vw)', maxHeight: '82vh', display: 'flex', flexDirection: 'column' }}
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header">
+              <strong>{t('block.compareDiffTitle')}</strong>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setCompareBlockIds([])}
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <div
+              className="modal-body"
+              style={{ display: 'flex', flexDirection: 'column', gap: 8, overflow: 'hidden' }}
+            >
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, fontSize: 11.5 }}>
+                <div className="info-card" style={{ padding: '6px 8px' }}>
+                  <div>
+                    <strong>A</strong>{' '}
+                    <span className={`exit-pill ${comparePair.blkA.exitCode === 0 ? 'exit-ok' : 'exit-err'}`}>
+                      exit {comparePair.blkA.exitCode ?? '…'}
+                    </span>{' '}
+                    <span className="muted-text">{comparePair.blkA.durationMs}ms</span>
+                  </div>
+                  <code className="mono-xs truncate" style={{ display: 'block', marginTop: 3 }}>
+                    {comparePair.blkA.command}
+                  </code>
+                </div>
+                <div className="info-card" style={{ padding: '6px 8px' }}>
+                  <div>
+                    <strong>B</strong>{' '}
+                    <span className={`exit-pill ${comparePair.blkB.exitCode === 0 ? 'exit-ok' : 'exit-err'}`}>
+                      exit {comparePair.blkB.exitCode ?? '…'}
+                    </span>{' '}
+                    <span className="muted-text">{comparePair.blkB.durationMs}ms</span>
+                  </div>
+                  <code className="mono-xs truncate" style={{ display: 'block', marginTop: 3 }}>
+                    {comparePair.blkB.command}
+                  </code>
+                </div>
+              </div>
+              <div style={{ display: 'flex', gap: 10, fontSize: 11.5 }}>
+                <span style={{ color: 'var(--ui-ok)' }}>+{comparePair.diff.added}</span>
+                <span style={{ color: 'var(--ui-danger)' }}>-{comparePair.diff.removed}</span>
+                <span className="muted-text">{comparePair.diff.unchanged} unchanged</span>
+                {comparePair.diff.truncated && (
+                  <span style={{ color: 'var(--ui-warn)' }}>{t('block.compareTruncated')}</span>
+                )}
+                {(comparePair.outA.evicted || comparePair.outB.evicted) && (
+                  <span style={{ color: 'var(--ui-warn)' }}>{t('block.outputEvicted')}</span>
+                )}
+              </div>
+              <div
+                className="mono-xs"
+                style={{
+                  flex: 1,
+                  overflowY: 'auto',
+                  background: 'var(--ui-bg)',
+                  border: '1px solid var(--ui-border)',
+                  borderRadius: 6,
+                  padding: '6px 0',
+                  fontSize: 11.5,
+                }}
+              >
+                {comparePair.diff.added === 0 && comparePair.diff.removed === 0 ? (
+                  <div className="muted-text" style={{ padding: '8px 12px' }}>
+                    {t('block.compareIdentical')}
+                  </div>
+                ) : (
+                  comparePair.diff.lines.map((ln, idx) => (
+                    <div
+                      key={idx}
+                      style={{
+                        padding: '1px 10px',
+                        whiteSpace: 'pre-wrap',
+                        wordBreak: 'break-word',
+                        background:
+                          ln.kind === 'add'
+                            ? 'color-mix(in srgb, var(--ui-ok) 14%, transparent)'
+                            : ln.kind === 'del'
+                              ? 'color-mix(in srgb, var(--ui-danger) 14%, transparent)'
+                              : 'transparent',
+                        color:
+                          ln.kind === 'add'
+                            ? 'var(--ui-ok)'
+                            : ln.kind === 'del'
+                              ? 'var(--ui-danger)'
+                              : 'var(--ui-text-muted)',
+                      }}
+                    >
+                      <span style={{ display: 'inline-block', width: 14, userSelect: 'none' }}>
+                        {ln.kind === 'add' ? '+' : ln.kind === 'del' ? '-' : ' '}
+                      </span>
+                      {ln.text}
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {saveSnippetDraft && (
+        <div
+          className="modal-backdrop"
+          onMouseDown={(e) => {
+            e.stopPropagation();
+            setSaveSnippetDraft(null);
+          }}
+        >
+          <form
+            className="modal-card modal-sm"
+            onMouseDown={(e) => e.stopPropagation()}
+            onSubmit={(e) => void handleConfirmSaveBlockSnippet(e)}
+          >
+            <div className="modal-header">
+              <strong>{t('block.saveSnippetTitle')}</strong>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setSaveSnippetDraft(null)}
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              {saveSnippetDraft.secretRules.length > 0 && (
+                <div className="danger-box" style={{ display: 'flex', gap: 8, alignItems: 'flex-start', fontSize: 12 }}>
+                  <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 2 }} />
+                  <div>
+                    <div>{t('block.saveSnippetSecretBlocked')}</div>
+                    <div className="mono-xs" style={{ marginTop: 4, opacity: 0.85 }}>
+                      Rules: {saveSnippetDraft.secretRules.join(', ')}
+                    </div>
+                  </div>
+                </div>
+              )}
+              <label className="form-row">
+                <span>{t('block.saveSnippetName')}</span>
+                <input
+                  required
+                  value={saveSnippetDraft.label}
+                  onChange={(e) =>
+                    setSaveSnippetDraft((cur) => (cur ? { ...cur, label: e.target.value } : null))
+                  }
+                />
+              </label>
+              <label className="form-row">
+                <span>{t('block.saveSnippetScript')}</span>
+                <textarea
+                  rows={3}
+                  required
+                  className="mono-xs"
+                  value={saveSnippetDraft.script}
+                  onChange={(e) => {
+                    const nextScript = e.target.value;
+                    setSaveSnippetDraft((cur) =>
+                      cur ? { ...cur, script: nextScript, secretRules: [] } : null,
+                    );
+                  }}
+                />
+              </label>
+            </div>
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => setSaveSnippetDraft(null)}
+              >
+                {t('sftp.cancel')}
+              </button>
+              <button
+                type="submit"
+                className="btn-primary"
+                disabled={
+                  saveSnippetDraft.checking ||
+                  saveSnippetDraft.saving ||
+                  saveSnippetDraft.secretRules.length > 0
+                }
+              >
+                {t('block.saveSnippet')}
+              </button>
+            </div>
+          </form>
         </div>
       )}
 

@@ -103,6 +103,7 @@ import {
   saveSettings,
   saveWorkspace,
   saveWorkspacePreset,
+  searchCommandHistory,
   sendTerminalInput,
   setSessionPrivateMode,
   sftpClose,
@@ -124,6 +125,7 @@ import {
 } from './lib/highlighter';
 import { applyThemeCssVars, isLightTheme, UI_STYLE_PRESETS } from './lib/theme';
 import { sanitizeAiCommandForInsert } from './lib/aiHelpers';
+import { planPaletteHistoryInsert } from './lib/paletteSearch';
 import { runLegacyPrivacyStorageCleanup } from './lib/privacy';
 import { ToastStack, type ToastMessage } from './components/ui/Controls';
 import { SnippetRunModal } from './components/SnippetRunModal';
@@ -3354,10 +3356,13 @@ export const App: React.FC = () => {
     };
   }, [draggingTabId]);
 
-  const handleOpenAiAssistant = useCallback(() => {
-    const sel = activeSessionId
-      ? paneHandlesRef.current.get(activeSessionId)?.getSelectedText() ?? ''
-      : '';
+  const handleOpenAiAssistant = useCallback((prefillContext?: string) => {
+    const sel =
+      typeof prefillContext === 'string'
+        ? prefillContext
+        : activeSessionId
+          ? (paneHandlesRef.current.get(activeSessionId)?.getSelectedText() ?? '')
+          : '';
     setAiInitialSelection(sel);
     setAiModalOpen(true);
   }, [activeSessionId]);
@@ -3613,6 +3618,7 @@ export const App: React.FC = () => {
     broadcastProdConfirmTabId,
     savePresetOpen,
     tabs,
+    sessions,
     activeTabId,
     handleNewTab,
     handleClosePane,
@@ -3910,22 +3916,90 @@ export const App: React.FC = () => {
       },
     ];
 
-    for (const h of hosts) {
+    // Active panes & tabs in the current window (`/`) — jumping switches tab, focuses exact pane, and clears conflicting zoom
+    for (const tb of tabs) {
+      const panesInTab = collectPanes(tb.root);
+      const tabTitle = tb.customTitle || tb.title;
+      panesInTab.forEach((pane, idx) => {
+        const sess = sessions[pane.sessionId];
+        const paneHost = sess?.hostId ? hosts.find((h) => h.id === sess.hostId) : undefined;
+        const paneEnv: EnvTag = paneHost
+          ? inferHostEnv(paneHost)
+          : sess?.kind === 'local'
+            ? 'local'
+            : (tb.envTag ?? 'unknown');
+        const splitBadge =
+          panesInTab.length > 1 ? `${idx + 1}/${panesInTab.length}` : undefined;
+        const subParts: string[] = [];
+        if (sess?.title && sess.title !== tabTitle) subParts.push(sess.title);
+        if (sess?.cwd) subParts.push(sess.cwd);
+        if (sess?.privateMode) subParts.push('Private');
+        cmds.push({
+          id: `pane-${tb.id}-${pane.id}`,
+          label: panesInTab.length > 1 ? `${tabTitle} · ${sess?.title || pane.id.slice(0, 6)}` : tabTitle,
+          subtitle: subParts.join(' · ') || undefined,
+          category: 'pane',
+          envTag: paneEnv,
+          isPrivate: Boolean(sess?.privateMode),
+          badge: splitBadge,
+          keywords: `pane tab split window active ${tabTitle} ${sess?.title ?? ''} ${sess?.cwd ?? ''} ${paneHost?.address ?? ''} ${paneEnv}`,
+          run: () => {
+            setActiveSection('terminals');
+            setActiveTabId(tb.id);
+            setTabs((prev) =>
+              prev.map((x) => (x.id === tb.id ? { ...x, activePaneId: pane.id } : x)),
+            );
+            setZoomedPaneByTab((prev) => {
+              const curZoom = prev[tb.id];
+              if (curZoom && curZoom !== pane.id) {
+                return { ...prev, [tb.id]: null };
+              }
+              return prev;
+            });
+            requestAnimationFrame(() => {
+              paneHandlesRef.current.get(pane.sessionId)?.focus();
+            });
+          },
+        });
+      });
+    }
+
+    const sortedHosts = [...hosts].sort((a, b) => {
+      const favDiff = Number(Boolean(b.isFavorite)) - Number(Boolean(a.isFavorite));
+      if (favDiff !== 0) return favDiff;
+      return (b.lastUsedAt ?? '').localeCompare(a.lastUsedAt ?? '') || a.label.localeCompare(b.label);
+    });
+
+    for (const h of sortedHosts) {
+      const endpoint = `${h.sshConfig.username ? `${h.sshConfig.username}@` : ''}${h.address}:${h.port}`;
+      const assetSummary = [h.owner, h.purpose].filter(Boolean).join(' · ');
       cmds.push({
         id: `host-${h.id}`,
         label: h.label,
-        subtitle: `${h.sshConfig.username ? `${h.sshConfig.username}@` : ''}${h.address}:${h.port}`,
+        subtitle: assetSummary ? `${endpoint} · ${assetSummary}` : endpoint,
         category: 'host',
         envTag: inferHostEnv(h),
-        keywords: `ssh host ${h.label} ${h.address} ${h.tags.join(' ')}`,
+        isFavorite: Boolean(h.isFavorite),
+        keywords: `ssh host ${h.label} ${h.address} ${h.tags.join(' ')} ${h.owner ?? ''} ${h.purpose ?? ''} ${h.notes ?? ''}`,
         run: () => void openSshTab({ hostId: h.id }),
       });
     }
 
     for (const pr of workspacePresets) {
+      let tabCountSub: string | undefined;
+      try {
+        const parsedLayout = JSON.parse(pr.layoutJson) as { tabs?: unknown[] };
+        if (Array.isArray(parsedLayout?.tabs)) {
+          tabCountSub = `${parsedLayout.tabs.length} tab(s)`;
+        }
+      } catch {
+        // ignore malformed preset json
+      }
       cmds.push({
         id: `preset-${pr.id}`,
         label: `${t('presets.launch')}: ${pr.name}`,
+        subtitle: tabCountSub,
+        category: 'preset',
         keywords: `preset workspace layout ${pr.name}`,
         run: () => void handleLaunchPreset(pr),
       });
@@ -3991,6 +4065,7 @@ export const App: React.FC = () => {
     themes,
     settings,
     tabs,
+    sessions,
     activeTabId,
     activeSessionId,
     activeSnippetContext,
@@ -4402,6 +4477,8 @@ export const App: React.FC = () => {
                   onBell={handlePaneBell}
                   onBackgroundOutput={handlePaneBackgroundOutput}
                   onNotify={pushToast}
+                  onExplainError={(ctx) => handleOpenAiAssistant(ctx)}
+                  onSnippetSaved={() => void refreshEntities()}
                   onRegisterHandle={registerHandle}
                   onFirstOutput={handleFirstOutput}
                 />
@@ -4433,10 +4510,67 @@ export const App: React.FC = () => {
       <CommandPalette
         open={paletteOpen}
         commands={paletteCommands}
+        hostLabelsById={Object.fromEntries(
+          hosts.map((h) => [h.id, { label: h.label, envTag: inferHostEnv(h) }]),
+        )}
         t={t}
         onQuickConnect={(raw) => {
           setLastQuickConnect(raw);
           void openSshTab({ quickConnect: raw });
+        }}
+        onSearchHistory={(q) => searchCommandHistory(q, null, 15)}
+        onSelectHistory={(rec, copyOnly) => {
+          const activeSess = activeSessionId ? sessions[activeSessionId] : undefined;
+          const activeHost = activeSess?.hostId
+            ? hosts.find((h) => h.id === activeSess.hostId)
+            : undefined;
+          const isStrictReadonly = activeHost?.effectiveProtectionMode === 'strict_readonly';
+          const plan = planPaletteHistoryInsert(rec.command, {
+            copyOnly,
+            isStrictReadonly,
+            hasActiveTerminal: Boolean(activeSessionId),
+          });
+          if (plan.action === 'noop') return;
+          if (plan.action === 'copy_clipboard') {
+            void clipboardWriteText(plan.text);
+            pushToast(
+              plan.reason === 'strict_readonly'
+                ? t('palette.historyCopiedStrict')
+                : t('palette.historyCopied'),
+              plan.reason === 'strict_readonly' ? 'warn' : 'ok',
+            );
+            return;
+          }
+          if (plan.action === 'paste_confirm' && activeSessionId) {
+            setActiveSection('terminals');
+            setPasteRequest({
+              sessionId: activeSessionId,
+              text: plan.text,
+              byteLength: plan.byteLength,
+              lineCount: plan.lineCount,
+              bracketed: true,
+            });
+            return;
+          }
+          if (plan.action === 'insert_terminal' && activeSessionId) {
+            setActiveSection('terminals');
+            void sendTerminalInput(activeSessionId, plan.text)
+              .then(() => {
+                pushToast(t('palette.historyInserted'), 'info');
+              })
+              .catch((err) => {
+                const code = (err as { code?: string })?.code;
+                if (code === 'HOST_STRICT_READONLY_DENIED') {
+                  void clipboardWriteText(plan.text);
+                  pushToast(t('palette.historyCopiedStrict'), 'warn');
+                } else {
+                  pushToast((err as { detail?: string })?.detail || String(err), 'warn');
+                }
+              });
+            requestAnimationFrame(() => {
+              paneHandlesRef.current.get(activeSessionId)?.focus();
+            });
+          }
         }}
         onClose={() => setPaletteOpen(false)}
       />
