@@ -16,6 +16,8 @@ import {
 import type {
   FlipErrorPayload,
   RemoteEditHandle,
+  SftpConflictEntry,
+  SftpConflictPolicy,
   SftpEntry,
   SftpSessionInfo,
 } from '../types';
@@ -23,6 +25,7 @@ import type { I18nKey } from '../lib/i18n';
 import {
   onSftpEditSync,
   pickLocalPath,
+  sftpCheckConflicts,
   sftpClose,
   sftpDelete,
   sftpDiscardEdit,
@@ -86,6 +89,13 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
   const [showUploadRow, setShowUploadRow] = useState(false);
   const [showMkdirRow, setShowMkdirRow] = useState(false);
   const [confirmDeletePath, setConfirmDeletePath] = useState<string | null>(null);
+  const [pendingConflict, setPendingConflict] = useState<{
+    direction: 'upload' | 'download';
+    sourcePath: string;
+    destDir: string;
+    label: string;
+    conflicts: SftpConflictEntry[];
+  } | null>(null);
   const [activeEdit, setActiveEdit] = useState<RemoteEditHandle | null>(null);
   const [editConflict, setEditConflict] = useState(false);
   const [editBusy, setEditBusy] = useState(false);
@@ -99,6 +109,7 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
     setLoading(true);
     setError(null);
     setConfirmDeletePath(null);
+    setPendingConflict(null);
     try {
       const listing = await sftpListRemote(sftpId, dir);
       setCwd(listing.path);
@@ -174,36 +185,68 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
     };
   }, [loadDir, onNotify]);
 
-  const handleUpload = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!sftpSession || !uploadPath.trim()) return;
-    const local = uploadPath.trim();
+  const executeUpload = async (
+    local: string,
+    destDir: string,
+    conflictPolicy: SftpConflictPolicy,
+  ) => {
+    if (!sftpSession) return;
     const fileName = local.split('/').filter(Boolean).pop() || 'upload.bin';
     try {
-      const summary = await sftpUploadPath(sftpSession.sftpId, local, cwd);
+      const summary = await sftpUploadPath(sftpSession.sftpId, local, destDir, { conflictPolicy });
       if (summary.outcome === 'cancelled') {
         onNotify?.(`Upload cancelled: ${fileName} (existing remote files preserved)`, 'info');
       } else if (summary.outcome === 'failed') {
         setError(summary.failures?.[0]?.error || `Upload failed: ${fileName}`);
       } else if (summary.outcome === 'partial_completed') {
         onNotify?.(
-          `Uploaded ${summary.filesTransferred} file(s), ${summary.failedCount} failed -> ${cwd}`,
+          `Uploaded ${summary.filesTransferred} file(s), ${summary.failedCount} failed -> ${destDir}`,
           'warn',
         );
+      } else if (summary.skipped > 0 && summary.filesTransferred === 0) {
+        onNotify?.(`Skipped existing file: ${fileName}`, 'info');
       } else {
         onNotify?.(
           summary.dirsCreated > 0
-            ? `Uploaded ${fileName} (${summary.filesTransferred} files, ${summary.dirsCreated} dirs) -> ${cwd}`
-            : `Uploaded ${fileName} -> ${cwd}`,
+            ? `Uploaded ${fileName} (${summary.filesTransferred} files, ${summary.dirsCreated} dirs) -> ${destDir}`
+            : `Uploaded ${fileName} -> ${destDir}`,
           'ok',
         );
       }
       setUploadPath('');
       setShowUploadRow(false);
-      void loadDir(sftpSession.sftpId, cwd);
+      void loadDir(sftpSession.sftpId, destDir);
     } catch (err) {
       setError((err as FlipErrorPayload)?.detail || String(err));
     }
+  };
+
+  const handleUpload = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!sftpSession || !uploadPath.trim()) return;
+    const local = uploadPath.trim();
+    const targetDir = cwd;
+    const fileName = local.split('/').filter(Boolean).pop() || 'upload.bin';
+    setError(null);
+    try {
+      const conflicts = await sftpCheckConflicts(sftpSession.sftpId, 'upload', [
+        { sourcePath: local, destDir: targetDir },
+      ]);
+      if (conflicts.length > 0) {
+        setPendingConflict({
+          direction: 'upload',
+          sourcePath: local,
+          destDir: targetDir,
+          label: fileName,
+          conflicts,
+        });
+        return;
+      }
+    } catch (err) {
+      setError((err as FlipErrorPayload)?.detail || String(err));
+      return;
+    }
+    await executeUpload(local, targetDir, 'overwrite');
   };
 
   const handleMkdir = async (e: React.FormEvent) => {
@@ -219,31 +262,62 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
     }
   };
 
-  const handleDownload = async (entry: SftpEntry) => {
+  const executeDownload = async (
+    remotePath: string,
+    label: string,
+    destDir: string,
+    conflictPolicy: SftpConflictPolicy,
+  ) => {
     if (!sftpSession) return;
     try {
-      const destDir = '~/Downloads';
-      const summary = await sftpDownloadPath(sftpSession.sftpId, entry.path, destDir);
+      const summary = await sftpDownloadPath(sftpSession.sftpId, remotePath, destDir, conflictPolicy);
       if (summary.outcome === 'cancelled') {
-        onNotify?.(`Download cancelled: ${entry.name} (existing local files preserved)`, 'info');
+        onNotify?.(`Download cancelled: ${label} (existing local files preserved)`, 'info');
       } else if (summary.outcome === 'failed') {
-        setError(summary.failures?.[0]?.error || `Download failed: ${entry.name}`);
+        setError(summary.failures?.[0]?.error || `Download failed: ${label}`);
       } else if (summary.outcome === 'partial_completed') {
         onNotify?.(
           `Downloaded ${summary.filesTransferred} file(s), ${summary.failedCount} failed -> ${destDir}`,
           'warn',
         );
+      } else if (summary.skipped > 0 && summary.filesTransferred === 0) {
+        onNotify?.(`Skipped existing file: ${label}`, 'info');
       } else {
         onNotify?.(
           summary.dirsCreated > 0
-            ? `Downloaded ${entry.name} (${summary.filesTransferred} files) -> ${destDir}`
-            : `Downloaded ${entry.name} -> ${destDir}`,
+            ? `Downloaded ${label} (${summary.filesTransferred} files) -> ${destDir}`
+            : `Downloaded ${label} -> ${destDir}`,
           'ok',
         );
       }
     } catch (err) {
       setError((err as FlipErrorPayload)?.detail || String(err));
     }
+  };
+
+  const handleDownload = async (entry: SftpEntry) => {
+    if (!sftpSession) return;
+    const destDir = '~/Downloads';
+    setError(null);
+    try {
+      const conflicts = await sftpCheckConflicts(sftpSession.sftpId, 'download', [
+        { sourcePath: entry.path, destDir },
+      ]);
+      if (conflicts.length > 0) {
+        setPendingConflict({
+          direction: 'download',
+          sourcePath: entry.path,
+          destDir,
+          label: entry.name,
+          conflicts,
+        });
+        return;
+      }
+    } catch (err) {
+      setError((err as FlipErrorPayload)?.detail || String(err));
+      return;
+    }
+    await executeDownload(entry.path, entry.name, destDir, 'overwrite');
   };
 
   const handleEdit = async (entry: SftpEntry) => {
@@ -430,6 +504,61 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
             OK
           </button>
         </form>
+      )}
+
+      {pendingConflict && (
+        <div
+          className="warn-box"
+          style={{
+            margin: '6px 8px',
+            padding: '7px 9px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 6,
+            fontSize: 11.5,
+          }}
+        >
+          <strong>
+            {t('sftp.drawerConflictTitle')}: {pendingConflict.label}
+          </strong>
+          <div className="mono-xs muted-text truncate" title={pendingConflict.conflicts[0]?.destPath}>
+            {pendingConflict.conflicts[0]?.destPath} ({formatSize(pendingConflict.conflicts[0]?.existingSize ?? 0)})
+            {pendingConflict.conflicts.length > 1
+              ? ` (+${pendingConflict.conflicts.length - 1})`
+              : ''}
+          </div>
+          <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+            {(['overwrite', 'rename', 'skip'] as SftpConflictPolicy[]).map((pol) => (
+              <button
+                key={pol}
+                type="button"
+                className={pol === 'overwrite' ? 'btn-primary btn-xs' : 'btn-secondary btn-xs'}
+                onClick={() => {
+                  const cur = pendingConflict;
+                  setPendingConflict(null);
+                  if (cur.direction === 'upload') {
+                    void executeUpload(cur.sourcePath, cur.destDir, pol);
+                  } else {
+                    void executeDownload(cur.sourcePath, cur.label, cur.destDir, pol);
+                  }
+                }}
+              >
+                {pol === 'overwrite'
+                  ? t('sftp.drawerConflictOverwrite')
+                  : pol === 'rename'
+                    ? t('sftp.drawerConflictRename')
+                    : t('sftp.drawerConflictSkip')}
+              </button>
+            ))}
+            <button
+              type="button"
+              className="btn-ghost btn-xs"
+              onClick={() => setPendingConflict(null)}
+            >
+              {t('sftp.cancel')}
+            </button>
+          </div>
+        </div>
       )}
 
       {activeEdit && (

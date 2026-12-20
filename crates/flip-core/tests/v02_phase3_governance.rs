@@ -665,6 +665,7 @@ fn t1_bundle_and_sync_governance_guards() {
             proxy_password: None,
             clear_proxy_password: false,
             tags: vec!["pay".into()],
+            ..Default::default()
         })
         .unwrap();
 
@@ -688,6 +689,7 @@ fn t1_bundle_and_sync_governance_guards() {
             proxy_password: None,
             clear_proxy_password: false,
             tags: vec![],
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(inherited_host.effective_environment, HostEnvironment::Prod);
@@ -869,6 +871,7 @@ fn t1_bundle_and_sync_governance_guards() {
             proxy_password: None,
             clear_proxy_password: false,
             tags: vec![],
+            ..Default::default()
         })
         .unwrap();
     let h2 = store_2
@@ -891,6 +894,7 @@ fn t1_bundle_and_sync_governance_guards() {
             proxy_password: None,
             clear_proxy_password: false,
             tags: vec![],
+            ..Default::default()
         })
         .unwrap();
 
@@ -999,6 +1003,7 @@ async fn t4_dual_protection_modes_and_subject_scoped_temp_unlock() {
             proxy_password: None,
             clear_proxy_password: false,
             tags: vec![],
+            ..Default::default()
         })
         .unwrap();
 
@@ -1023,6 +1028,7 @@ async fn t4_dual_protection_modes_and_subject_scoped_temp_unlock() {
             proxy_password: None,
             clear_proxy_password: false,
             tags: vec![],
+            ..Default::default()
         })
         .unwrap();
 
@@ -1292,6 +1298,7 @@ async fn t4_mcp_full_entry_prod_policies_history_isolation_and_toctou() {
             proxy_password: None,
             clear_proxy_password: false,
             tags: vec!["web".into()],
+            ..Default::default()
         })
         .unwrap();
     let guarded_prod_host = store
@@ -1314,6 +1321,7 @@ async fn t4_mcp_full_entry_prod_policies_history_isolation_and_toctou() {
             proxy_password: None,
             clear_proxy_password: false,
             tags: vec![],
+            ..Default::default()
         })
         .unwrap();
     let dev_host = store
@@ -1336,6 +1344,7 @@ async fn t4_mcp_full_entry_prod_policies_history_isolation_and_toctou() {
             proxy_password: None,
             clear_proxy_password: false,
             tags: vec!["dev".into()],
+            ..Default::default()
         })
         .unwrap();
 
@@ -1357,6 +1366,7 @@ async fn t4_mcp_full_entry_prod_policies_history_isolation_and_toctou() {
             proxy_password: None,
             clear_proxy_password: false,
             tags: vec![],
+            ..Default::default()
         })
         .unwrap();
 
@@ -1431,6 +1441,7 @@ async fn t4_mcp_full_entry_prod_policies_history_isolation_and_toctou() {
             proxy_password: None,
             clear_proxy_password: false,
             tags: vec![],
+            ..Default::default()
         })
         .unwrap();
 
@@ -1939,6 +1950,7 @@ async fn t4_mcp_full_entry_prod_policies_history_isolation_and_toctou() {
                     proxy_password: None,
                     clear_proxy_password: false,
                     tags: vec![],
+                    ..Default::default()
                 })
                 .unwrap();
             mcp_t.respond_approval(
@@ -1984,6 +1996,7 @@ async fn t4_mcp_full_entry_prod_policies_history_isolation_and_toctou() {
             proxy_password: None,
             clear_proxy_password: false,
             tags: vec![],
+            ..Default::default()
         })
         .unwrap();
 
@@ -2016,6 +2029,7 @@ async fn t4_mcp_full_entry_prod_policies_history_isolation_and_toctou() {
                     proxy_password: None,
                     clear_proxy_password: false,
                     tags: vec![],
+                    ..Default::default()
                 })
                 .unwrap();
             mcp_t.respond_approval(

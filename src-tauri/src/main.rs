@@ -808,6 +808,8 @@ fn main() {
             commands::export_ssh_private_key_cmd,
             commands::batch_move_hosts_to_group_cmd,
             commands::batch_delete_hosts_cmd,
+            commands::toggle_host_favorite_cmd,
+            commands::batch_update_host_tags_cmd,
             commands::show_main_window,
             commands::sync_window_theme,
             commands::open_new_window_cmd,

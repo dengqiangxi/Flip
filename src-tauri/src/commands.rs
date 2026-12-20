@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -64,7 +64,8 @@ use flip_core::sftp::{
 };
 use flip_core::shell_integration::osc::CommandBlock;
 use flip_core::ssh::config_import::{
-    SshConfigImportPreview, SshConfigImportResult, apply_ssh_config_import, preview_ssh_config,
+    SshConfigImportPreview, SshConfigImportResult, SshImportDuplicateStrategy,
+    apply_ssh_config_import_with_options, preview_ssh_config_with_store,
 };
 use flip_core::ssh::known_hosts::{
     KnownHostsImportPreview, KnownHostsImportResult, apply_known_hosts_file_import,
@@ -517,14 +518,16 @@ pub fn delete_snippet(id: String, state: State<'_, AppState>) -> Result<(), Flip
 #[tauri::command]
 pub async fn preview_ssh_config_import(
     path: Option<String>,
+    state: State<'_, AppState>,
 ) -> Result<SshConfigImportPreview, FlipErrorPayload> {
+    let store = Arc::clone(&state.store);
     tauri::async_runtime::spawn_blocking(move || {
         let pb = path
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
-        preview_ssh_config(pb.as_deref(), None)
+        preview_ssh_config_with_store(&store, pb.as_deref(), None)
     })
     .await
     .map_err(|e| FlipError::Io(std::io::Error::other(e.to_string())).to_payload())?
@@ -536,6 +539,8 @@ pub async fn apply_ssh_config_import_cmd(
     path: Option<String>,
     selected_aliases: Option<Vec<String>>,
     key_storage_mode: KeyStorageMode,
+    duplicate_strategy: Option<SshImportDuplicateStrategy>,
+    per_alias_strategy: Option<BTreeMap<String, SshImportDuplicateStrategy>>,
     state: State<'_, AppState>,
 ) -> Result<SshConfigImportResult, FlipErrorPayload> {
     let store = Arc::clone(&state.store);
@@ -545,12 +550,14 @@ pub async fn apply_ssh_config_import_cmd(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
-        apply_ssh_config_import(
+        apply_ssh_config_import_with_options(
             &store,
             pb.as_deref(),
             None,
             selected_aliases.as_deref(),
             key_storage_mode,
+            duplicate_strategy.unwrap_or(SshImportDuplicateStrategy::Skip),
+            per_alias_strategy.as_ref(),
         )
     })
     .await
@@ -2723,6 +2730,31 @@ pub fn batch_delete_hosts_cmd(
     state: State<'_, AppState>,
 ) -> Result<usize, FlipErrorPayload> {
     state.store.batch_delete_hosts(&host_ids).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn toggle_host_favorite_cmd(
+    host_id: String,
+    is_favorite: bool,
+    state: State<'_, AppState>,
+) -> Result<HostRecord, FlipErrorPayload> {
+    state
+        .store
+        .toggle_host_favorite(&host_id, is_favorite)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn batch_update_host_tags_cmd(
+    host_ids: Vec<String>,
+    add_tags: Vec<String>,
+    remove_tags: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<usize, FlipErrorPayload> {
+    state
+        .store
+        .batch_update_host_tags(&host_ids, &add_tags, &remove_tags)
+        .map_err(map_err)
 }
 
 pub fn parse_hex_rgb(raw: &str) -> Option<(u8, u8, u8)> {

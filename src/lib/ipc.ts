@@ -105,6 +105,7 @@ import type {
   SshCertificateSummary,
   SshConfigImportPreview,
   SshConfigImportResult,
+  SshImportDuplicateStrategy,
   SshConnectRequest,
   SshKeyGenerateInput,
   SshKeyImportInput,
@@ -258,11 +259,15 @@ export function applySshConfigImport(opts: {
   path?: string | null;
   selectedAliases?: string[] | null;
   keyStorageMode: KeyStorageMode;
+  duplicateStrategy?: SshImportDuplicateStrategy;
+  perAliasStrategy?: Record<string, SshImportDuplicateStrategy> | null;
 }): Promise<SshConfigImportResult> {
   return invoke<SshConfigImportResult>('apply_ssh_config_import_cmd', {
     path: opts.path ?? null,
     selectedAliases: opts.selectedAliases ?? null,
     keyStorageMode: opts.keyStorageMode,
+    duplicateStrategy: opts.duplicateStrategy ?? 'skip',
+    perAliasStrategy: opts.perAliasStrategy ?? null,
   });
 }
 
@@ -1254,6 +1259,18 @@ export function batchMoveHostsToGroup(
 
 export function batchDeleteHosts(hostIds: string[]): Promise<number> {
   return invoke<number>('batch_delete_hosts_cmd', { hostIds });
+}
+
+export function toggleHostFavorite(hostId: string, isFavorite: boolean): Promise<HostRecord> {
+  return invoke<HostRecord>('toggle_host_favorite_cmd', { hostId, isFavorite });
+}
+
+export function batchUpdateHostTags(
+  hostIds: string[],
+  addTags: string[],
+  removeTags: string[],
+): Promise<number> {
+  return invoke<number>('batch_update_host_tags_cmd', { hostIds, addTags, removeTags });
 }
 
 export function showMainWindow(): Promise<void> {

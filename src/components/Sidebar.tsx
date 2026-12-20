@@ -12,6 +12,7 @@ import {
   Server,
   Settings,
   ShieldCheck,
+  Star,
   Terminal,
 } from 'lucide-react';
 import type { EnvTag, HostRecord, NavSection, VaultStatus } from '../types';
@@ -105,9 +106,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
     { id: 'logs', icon: <Film size={15} strokeWidth={1.65} />, labelKey: 'nav.logs' },
   ];
 
-  const recentHosts = [...hosts]
+  const favoriteHosts = hosts.filter((h) => h.isFavorite);
+  const recentHosts = hosts
+    .filter((h) => !h.isFavorite)
     .sort((a, b) => (b.lastUsedAt ?? '').localeCompare(a.lastUsedAt ?? ''))
     .slice(0, 5);
+  const [favsCollapsed, setFavsCollapsed] = useState(false);
 
   const [railTip, setRailTip] = useState<{ label: string; kbd?: string; top: number } | null>(null);
   const tipTimerRef = useRef<number | null>(null);
@@ -234,6 +238,53 @@ export const Sidebar: React.FC<SidebarProps> = ({
             )}
           </button>
         ))}
+
+        {!collapsed && favoriteHosts.length > 0 && (
+          <>
+            <button
+              type="button"
+              className="sidebar-group-title"
+              style={{
+                background: 'none',
+                border: 'none',
+                width: '100%',
+                textAlign: 'left',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                cursor: 'pointer',
+              }}
+              onClick={() => setFavsCollapsed((v) => !v)}
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <Star size={10} fill="currentColor" style={{ color: 'var(--ui-warn)' }} />
+                {t('hosts.favorites')} ({favoriteHosts.length})
+              </span>
+              <span>{favsCollapsed ? '+' : '−'}</span>
+            </button>
+            {!favsCollapsed &&
+              favoriteHosts.map((host) => {
+                const env = inferHostEnv(host);
+                return (
+                  <button
+                    key={host.id}
+                    type="button"
+                    className="sidebar-quick-host"
+                    title={`${host.label} (${host.address}:${host.port})${host.purpose ? ` · ${host.purpose}` : ''}`}
+                    onClick={() => onQuickConnectHost(host)}
+                  >
+                    <span className={`env-dot env-dot-${env}`} />
+                    <span className="sidebar-quick-host-label">{host.label}</span>
+                    <Star
+                      size={10}
+                      fill="currentColor"
+                      style={{ color: 'var(--ui-warn)', flexShrink: 0 }}
+                    />
+                  </button>
+                );
+              })}
+          </>
+        )}
 
         {!collapsed && recentHosts.length > 0 && (
           <>

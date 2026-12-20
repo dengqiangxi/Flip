@@ -8,7 +8,7 @@ use ssh2_config::{ForwardAgent, ForwardDestination, ForwardListen, ParseRule, Ss
 
 use crate::error::{FlipError, FlipResult};
 use crate::store::entities::{
-    HostInput, KeyStorageMode, PortForwardRuleRecord, SshConfigData, SshKeyImportInput,
+    HostInput, HostRecord, KeyStorageMode, PortForwardRuleRecord, SshConfigData, SshKeyImportInput,
 };
 use crate::store::{Store, new_uuid_v7};
 
@@ -20,6 +20,27 @@ pub struct ImportForwardCandidate {
     pub bind_port: u16,
     pub target_host: String,
     pub target_port: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SshImportDuplicateStrategy {
+    #[default]
+    Skip,
+    Merge,
+    Overwrite,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportDuplicateMatch {
+    pub existing_host_id: String,
+    pub existing_label: String,
+    pub match_kind: String, // "label" | "endpoint"
+    pub existing_address: String,
+    pub existing_port: u16,
+    pub existing_username: Option<String>,
+    pub diff_fields: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,6 +60,8 @@ pub struct ImportHostCandidate {
     pub proxy_command: Option<String>,
     pub forwards: Vec<ImportForwardCandidate>,
     pub skipped_proxy_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplicate_match: Option<ImportDuplicateMatch>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,6 +85,12 @@ pub struct SshConfigImportPreview {
 #[serde(rename_all = "camelCase")]
 pub struct SshConfigImportResult {
     pub hosts_imported: usize,
+    #[serde(default)]
+    pub hosts_merged: usize,
+    #[serde(default)]
+    pub hosts_overwritten: usize,
+    #[serde(default)]
+    pub hosts_skipped: usize,
     pub keys_imported: usize,
     pub chains_created: usize,
     pub forwards_created: usize,
@@ -247,6 +276,7 @@ pub fn preview_ssh_config(
             proxy_command,
             forwards,
             skipped_proxy_command,
+            duplicate_match: None,
         });
     }
 
@@ -258,6 +288,114 @@ pub fn preview_ssh_config(
     })
 }
 
+fn find_duplicate_match(
+    candidate: &ImportHostCandidate,
+    existing_hosts: &[HostRecord],
+    identity_usernames: &BTreeMap<String, String>,
+) -> Option<ImportDuplicateMatch> {
+    let norm_user = |u: Option<&str>| {
+        u.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+    };
+    let resolve_host_user = |e: &HostRecord| -> Option<String> {
+        norm_user(e.ssh_config.username.as_deref()).or_else(|| {
+            e.ssh_config
+                .identity_id
+                .as_deref()
+                .and_then(|iid| identity_usernames.get(iid))
+                .and_then(|u| norm_user(Some(u.as_str())))
+        })
+    };
+    let cand_user = norm_user(candidate.username.as_deref());
+
+    let matched = existing_hosts
+        .iter()
+        .find(|e| e.label == candidate.alias)
+        .map(|e| (e, "label"))
+        .or_else(|| {
+            existing_hosts
+                .iter()
+                .find(|e| {
+                    e.address.eq_ignore_ascii_case(&candidate.address)
+                        && e.port == candidate.port
+                        && resolve_host_user(e) == cand_user
+                })
+                .map(|e| (e, "endpoint"))
+        });
+
+    let (ex, kind) = matched?;
+    let ex_user = resolve_host_user(ex);
+    let mut diff_fields = Vec::new();
+    if !ex.address.eq_ignore_ascii_case(&candidate.address) {
+        diff_fields.push("address".into());
+    }
+    if ex.port != candidate.port {
+        diff_fields.push("port".into());
+    }
+    if ex_user != cand_user {
+        diff_fields.push("username".into());
+    }
+    if !candidate.identity_files.is_empty() && ex.ssh_config.ssh_key_id.is_none() {
+        diff_fields.push("identityFile".into());
+    }
+    if candidate.keepalive_interval_secs != ex.ssh_config.keepalive_interval_secs
+        && candidate.keepalive_interval_secs.is_some()
+    {
+        diff_fields.push("keepalive".into());
+    }
+    if candidate.proxy_command != ex.ssh_config.proxy_command && candidate.proxy_command.is_some() {
+        diff_fields.push("proxyCommand".into());
+    }
+    if !candidate.proxy_jump.is_empty() && ex.ssh_config.host_chain_id.is_none() {
+        diff_fields.push("proxyJump".into());
+    }
+    if !candidate.forwards.is_empty() {
+        diff_fields.push("forwards".into());
+    }
+
+    Some(ImportDuplicateMatch {
+        existing_host_id: ex.id.clone(),
+        existing_label: ex.label.clone(),
+        match_kind: kind.to_string(),
+        existing_address: ex.address.clone(),
+        existing_port: ex.port,
+        existing_username: ex
+            .ssh_config
+            .username
+            .clone()
+            .or_else(|| {
+                ex.ssh_config
+                    .identity_id
+                    .as_deref()
+                    .and_then(|iid| identity_usernames.get(iid).cloned())
+            }),
+        diff_fields,
+    })
+}
+
+/// Preview `~/.ssh/config` and annotate every host candidate with duplicate matches against
+/// existing hosts in `store` (matching by label first, then normalized `(address, port, username)`).
+pub fn preview_ssh_config_with_store(
+    store: &Store,
+    config_path: Option<&Path>,
+    home_override: Option<&Path>,
+) -> FlipResult<SshConfigImportPreview> {
+    let mut preview = preview_ssh_config(config_path, home_override)?;
+    let existing = store.list_hosts()?;
+    let identity_usernames: BTreeMap<String, String> = store
+        .list_identities()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|i| !i.username.trim().is_empty())
+        .map(|i| (i.id, i.username))
+        .collect();
+    for cand in &mut preview.hosts {
+        cand.duplicate_match = find_duplicate_match(cand, &existing, &identity_usernames);
+    }
+    Ok(preview)
+}
+
 /// Apply user-confirmed `~/.ssh/config` import into SQLite, preserving `file_ref` vs `embedded` choice
 /// for private keys (NEVER auto-copying private keys when `file_ref` is selected, §6.1).
 pub fn apply_ssh_config_import(
@@ -267,7 +405,30 @@ pub fn apply_ssh_config_import(
     selected_aliases: Option<&[String]>,
     key_storage_mode: KeyStorageMode,
 ) -> FlipResult<SshConfigImportResult> {
-    let preview = preview_ssh_config(config_path, home_override)?;
+    apply_ssh_config_import_with_options(
+        store,
+        config_path,
+        home_override,
+        selected_aliases,
+        key_storage_mode,
+        SshImportDuplicateStrategy::Skip,
+        None,
+    )
+}
+
+/// Apply user-confirmed `~/.ssh/config` import with explicit duplicate handling (`skip` | `merge` | `overwrite`)
+/// and optional per-alias overrides. Governance attributes (`environment`, `protection_mode`) and host asset
+/// metadata (`is_favorite`, `notes`, `owner`, `purpose`) on existing hosts are ALWAYS preserved.
+pub fn apply_ssh_config_import_with_options(
+    store: &Store,
+    config_path: Option<&Path>,
+    home_override: Option<&Path>,
+    selected_aliases: Option<&[String]>,
+    key_storage_mode: KeyStorageMode,
+    duplicate_strategy: SshImportDuplicateStrategy,
+    per_alias_strategy: Option<&BTreeMap<String, SshImportDuplicateStrategy>>,
+) -> FlipResult<SshConfigImportResult> {
+    let preview = preview_ssh_config_with_store(store, config_path, home_override)?;
     let selected_set: Option<BTreeSet<&str>> =
         selected_aliases.map(|list| list.iter().map(String::as_str).collect());
 
@@ -323,14 +484,35 @@ pub fn apply_ssh_config_import(
         }
     }
 
-    // First pass: create/update hosts
+    // First pass: create / merge / overwrite / skip hosts
     let mut alias_to_host_id: BTreeMap<String, String> = BTreeMap::new();
     for existing in store.list_hosts()? {
         alias_to_host_id.insert(existing.label.clone(), existing.id);
     }
 
     let mut hosts_imported = 0usize;
+    let mut hosts_merged = 0usize;
+    let mut hosts_overwritten = 0usize;
+    let mut hosts_skipped = 0usize;
     let mut forwards_created = 0usize;
+    let mut skipped_aliases: BTreeSet<String> = BTreeSet::new();
+    let mut merged_aliases: BTreeSet<String> = BTreeSet::new();
+    let mut existing_forwards: BTreeSet<(String, String, String, u16, Option<String>, Option<u16>)> =
+        store
+            .list_port_forward_rules()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| {
+                (
+                    r.host_id,
+                    r.rule_type,
+                    r.bind_address,
+                    r.local_port,
+                    r.target_host,
+                    r.target_port,
+                )
+            })
+            .collect();
 
     for h in &chosen_hosts {
         let ssh_key_id = h
@@ -338,38 +520,162 @@ pub fn apply_ssh_config_import(
             .iter()
             .find_map(|p| key_path_to_id.get(p).cloned());
 
-        let existing_host = alias_to_host_id
-            .get(&h.alias)
-            .and_then(|eid| store.get_host(eid).ok());
-        let saved = store.save_host(&HostInput {
-            id: alias_to_host_id.get(&h.alias).cloned(),
-            label: h.alias.clone(),
-            address: h.address.clone(),
-            port: h.port,
-            group_id: existing_host.as_ref().and_then(|e| e.group_id.clone()),
-            environment: existing_host.as_ref().and_then(|e| e.environment),
-            protection_mode: existing_host.as_ref().and_then(|e| e.protection_mode),
-            ip_version: None,
-            os_name: None,
-            ssh_config: SshConfigData {
-                username: h.username.clone(),
-                ssh_key_id,
-                identities_only: Some(h.identities_only),
-                agent_forwarding: Some(h.agent_forwarding),
-                strict_host_key_checking: h.strict_host_key_checking,
-                keepalive_interval_secs: h.keepalive_interval_secs,
-                proxy_command: h.proxy_command.clone(),
+        let existing_host = h
+            .duplicate_match
+            .as_ref()
+            .and_then(|dm| store.get_host(&dm.existing_host_id).ok())
+            .or_else(|| {
+                alias_to_host_id
+                    .get(&h.alias)
+                    .and_then(|eid| store.get_host(eid).ok())
+            });
+
+        let saved = if let Some(ex) = existing_host {
+            let eff_strategy = per_alias_strategy
+                .and_then(|m| m.get(&h.alias).copied())
+                .unwrap_or(duplicate_strategy);
+            match eff_strategy {
+                SshImportDuplicateStrategy::Skip => {
+                    hosts_skipped += 1;
+                    skipped_aliases.insert(h.alias.clone());
+                    alias_to_host_id.insert(h.alias.clone(), ex.id.clone());
+                    continue;
+                }
+                SshImportDuplicateStrategy::Merge => {
+                    let mut merged_cfg = ex.ssh_config.clone();
+                    if merged_cfg.username.is_none() {
+                        merged_cfg.username = h.username.clone();
+                    }
+                    if merged_cfg.ssh_key_id.is_none() {
+                        merged_cfg.ssh_key_id = ssh_key_id;
+                    }
+                    if merged_cfg.identities_only.is_none() && h.identities_only {
+                        merged_cfg.identities_only = Some(true);
+                    }
+                    if merged_cfg.agent_forwarding.is_none() && h.agent_forwarding {
+                        merged_cfg.agent_forwarding = Some(true);
+                    }
+                    if merged_cfg.strict_host_key_checking.is_none() {
+                        merged_cfg.strict_host_key_checking = h.strict_host_key_checking;
+                    }
+                    if merged_cfg.keepalive_interval_secs.is_none() {
+                        merged_cfg.keepalive_interval_secs = h.keepalive_interval_secs;
+                    }
+                    if merged_cfg.proxy_command.is_none() {
+                        merged_cfg.proxy_command = h.proxy_command.clone();
+                    }
+                    let mut tags = ex.tags.clone();
+                    if !tags.iter().any(|t| t == "ssh-config") {
+                        tags.push("ssh-config".into());
+                    }
+                    let rec = store.save_host(&HostInput {
+                        id: Some(ex.id.clone()),
+                        label: ex.label.clone(),
+                        address: ex.address.clone(),
+                        port: ex.port,
+                        group_id: ex.group_id.clone(),
+                        environment: ex.environment,
+                        protection_mode: ex.protection_mode,
+                        ip_version: ex.ip_version.clone(),
+                        os_name: ex.os_name.clone(),
+                        is_favorite: ex.is_favorite,
+                        notes: ex.notes.clone(),
+                        owner: ex.owner.clone(),
+                        purpose: ex.purpose.clone(),
+                        ssh_config: merged_cfg,
+                        tags,
+                        ..Default::default()
+                    })?;
+                    hosts_merged += 1;
+                    merged_aliases.insert(h.alias.clone());
+                    rec
+                }
+                SshImportDuplicateStrategy::Overwrite => {
+                    let mut tags = ex.tags.clone();
+                    if !tags.iter().any(|t| t == "ssh-config") {
+                        tags.push("ssh-config".into());
+                    }
+                    let mut over_cfg = ex.ssh_config.clone();
+                    if h.username.is_some() {
+                        over_cfg.username = h.username.clone();
+                    }
+                    if ssh_key_id.is_some() {
+                        over_cfg.ssh_key_id = ssh_key_id;
+                    }
+                    over_cfg.identities_only = Some(h.identities_only);
+                    over_cfg.agent_forwarding = Some(h.agent_forwarding);
+                    if h.strict_host_key_checking.is_some() {
+                        over_cfg.strict_host_key_checking = h.strict_host_key_checking;
+                    }
+                    if h.keepalive_interval_secs.is_some() {
+                        over_cfg.keepalive_interval_secs = h.keepalive_interval_secs;
+                    }
+                    if h.proxy_command.is_some() {
+                        over_cfg.proxy_command = h.proxy_command.clone();
+                    }
+                    let rec = store.save_host(&HostInput {
+                        id: Some(ex.id.clone()),
+                        label: ex.label.clone(),
+                        address: h.address.clone(),
+                        port: h.port,
+                        group_id: ex.group_id.clone(),
+                        environment: ex.environment,
+                        protection_mode: ex.protection_mode,
+                        ip_version: ex.ip_version.clone(),
+                        os_name: ex.os_name.clone(),
+                        is_favorite: ex.is_favorite,
+                        notes: ex.notes.clone(),
+                        owner: ex.owner.clone(),
+                        purpose: ex.purpose.clone(),
+                        ssh_config: over_cfg,
+                        tags,
+                        ..Default::default()
+                    })?;
+                    hosts_overwritten += 1;
+                    rec
+                }
+            }
+        } else {
+            let rec = store.save_host(&HostInput {
+                id: None,
+                label: h.alias.clone(),
+                address: h.address.clone(),
+                port: h.port,
+                group_id: None,
+                environment: None,
+                protection_mode: None,
+                ip_version: None,
+                os_name: None,
+                ssh_config: SshConfigData {
+                    username: h.username.clone(),
+                    ssh_key_id,
+                    identities_only: Some(h.identities_only),
+                    agent_forwarding: Some(h.agent_forwarding),
+                    strict_host_key_checking: h.strict_host_key_checking,
+                    keepalive_interval_secs: h.keepalive_interval_secs,
+                    proxy_command: h.proxy_command.clone(),
+                    ..Default::default()
+                },
+                tags: vec!["ssh-config".into()],
                 ..Default::default()
-            },
-            proxy_password: None,
-            clear_proxy_password: false,
-            tags: vec!["ssh-config".into()],
-            ..Default::default()
-        })?;
+            })?;
+            hosts_imported += 1;
+            rec
+        };
         alias_to_host_id.insert(h.alias.clone(), saved.id.clone());
-        hosts_imported += 1;
 
         for f in &h.forwards {
+            let key = (
+                saved.id.clone(),
+                f.rule_type.clone(),
+                f.bind_address.clone(),
+                f.bind_port,
+                Some(f.target_host.clone()),
+                Some(f.target_port),
+            );
+            if !existing_forwards.insert(key) {
+                continue;
+            }
             store.save_port_forward_rule(&PortForwardRuleRecord {
                 id: new_uuid_v7(),
                 host_id: saved.id.clone(),
@@ -388,7 +694,7 @@ pub fn apply_ssh_config_import(
     // Second pass: resolve `ProxyJump` into `host_chains` + `host_chain_hops`
     let mut chains_created = 0usize;
     for h in &chosen_hosts {
-        if h.proxy_jump.is_empty() {
+        if h.proxy_jump.is_empty() || skipped_aliases.contains(&h.alias) {
             continue;
         }
         let mut hop_ids = Vec::new();
@@ -439,6 +745,15 @@ pub fn apply_ssh_config_import(
         if let Some(target_host_id) = alias_to_host_id.get(&h.alias)
             && !hop_ids.is_empty()
         {
+            if merged_aliases.contains(&h.alias)
+                && store
+                    .get_host(target_host_id)
+                    .ok()
+                    .and_then(|hr| hr.ssh_config.host_chain_id)
+                    .is_some()
+            {
+                continue;
+            }
             if let Ok(chain) = store.save_host_chain(
                 None,
                 &format!("{} via {}", h.alias, h.proxy_jump.join(" → ")),
@@ -456,6 +771,10 @@ pub fn apply_ssh_config_import(
                         protection_mode: host_rec.protection_mode,
                         ip_version: host_rec.ip_version,
                         os_name: host_rec.os_name,
+                        is_favorite: host_rec.is_favorite,
+                        notes: host_rec.notes,
+                        owner: host_rec.owner,
+                        purpose: host_rec.purpose,
                         ssh_config: host_rec.ssh_config,
                         proxy_password: None,
                         clear_proxy_password: false,
@@ -470,6 +789,9 @@ pub fn apply_ssh_config_import(
 
     Ok(SshConfigImportResult {
         hosts_imported,
+        hosts_merged,
+        hosts_overwritten,
+        hosts_skipped,
         keys_imported,
         chains_created,
         forwards_created,

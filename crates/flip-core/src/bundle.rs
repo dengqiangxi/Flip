@@ -2250,26 +2250,82 @@ fn build_import_plan_with_options(
                     PlanAction::KeepLocal
                 }
                 ImportStrategy::Merge => {
-                    if preserve_strictest_governance_on_merge && gov_differs {
+                    if preserve_strictest_governance_on_merge {
                         let strict_env = max_opt_ord(ex.environment, h.environment);
                         let strict_prot = max_opt_ord(ex.protection_mode, h.protection_mode);
-                        let msg = format!(
-                            "sync governance conflict on host '{}': local ({}) vs remote ({}) -> kept strictest ({})",
-                            h.label,
-                            format_gov_pair(ex.environment, ex.protection_mode),
-                            format_gov_pair(h.environment, h.protection_mode),
-                            format_gov_pair(strict_env, strict_prot),
-                        );
-                        extra_warnings.push(msg.clone());
-                        bump(
-                            "hosts",
-                            "conflict_keep_local",
-                            format!("{} ({}:{})", h.label, h.address, h.port),
-                            Some(msg),
-                        );
-                        if strict_env != ex.environment || strict_prot != ex.protection_mode {
+                        let remote_newer = match (
+                            h.updated_at.parse::<u64>(),
+                            ex.updated_at.parse::<u64>(),
+                        ) {
+                            (Ok(a), Ok(b)) => a > b,
+                            _ => h.updated_at > ex.updated_at,
+                        };
+                        let merged_fav = ex.is_favorite || h.is_favorite;
+                        let merged_notes = if h.notes.is_some() && (remote_newer || ex.notes.is_none()) {
+                            h.notes.clone()
+                        } else {
+                            ex.notes.clone()
+                        };
+                        let merged_owner = if h.owner.is_some() && (remote_newer || ex.owner.is_none()) {
+                            h.owner.clone()
+                        } else {
+                            ex.owner.clone()
+                        };
+                        let merged_purpose = if h.purpose.is_some() && (remote_newer || ex.purpose.is_none()) {
+                            h.purpose.clone()
+                        } else {
+                            ex.purpose.clone()
+                        };
+                        let gov_upgraded =
+                            strict_env != ex.environment || strict_prot != ex.protection_mode;
+                        let asset_updated = merged_fav != ex.is_favorite
+                            || merged_notes != ex.notes
+                            || merged_owner != ex.owner
+                            || merged_purpose != ex.purpose;
+
+                        if gov_differs {
+                            let msg = format!(
+                                "sync governance conflict on host '{}': local ({}) vs remote ({}) -> kept strictest ({})",
+                                h.label,
+                                format_gov_pair(ex.environment, ex.protection_mode),
+                                format_gov_pair(h.environment, h.protection_mode),
+                                format_gov_pair(strict_env, strict_prot),
+                            );
+                            extra_warnings.push(msg.clone());
+                            bump(
+                                "hosts",
+                                "conflict_keep_local",
+                                format!("{} ({}:{})", h.label, h.address, h.port),
+                                Some(msg),
+                            );
+                        } else if asset_updated {
+                            bump(
+                                "hosts",
+                                "update",
+                                format!("{} ({}:{})", h.label, h.address, h.port),
+                                Some("merged synced host asset metadata".into()),
+                            );
+                        } else {
+                            let detail = if ex.label != h.label || ex.tags != h.tags {
+                                Some(format!("local '{}' vs bundle '{}'", ex.label, h.label))
+                            } else {
+                                Some("existing host preserved".into())
+                            };
+                            bump(
+                                "hosts",
+                                "conflict_keep_local",
+                                format!("{} ({}:{})", h.label, h.address, h.port),
+                                detail,
+                            );
+                        }
+
+                        if gov_upgraded || asset_updated {
                             item.environment = strict_env;
                             item.protection_mode = strict_prot;
+                            item.is_favorite = merged_fav;
+                            item.notes = merged_notes;
+                            item.owner = merged_owner;
+                            item.purpose = merged_purpose;
                             PlanAction::MergeStrictestGovernance
                         } else {
                             PlanAction::KeepLocal
@@ -3480,11 +3536,12 @@ fn import_bundle_internal(
             };
             let env_str = ph.item.environment.map(|e| e.as_str());
             let prot_str = ph.item.protection_mode.map(|p| p.as_str());
+            let is_fav: i64 = if ph.item.is_favorite { 1 } else { 0 };
             match ph.action {
                 PlanAction::Insert => {
                     tx.execute(
-                        "INSERT INTO hosts (id, label, address, port, group_id, environment, protection_mode, ip_version, os_name, ssh_config_json, password_enc, proxy_password_enc, created_at, updated_at, last_used_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                        "INSERT INTO hosts (id, label, address, port, group_id, environment, protection_mode, ip_version, os_name, ssh_config_json, password_enc, proxy_password_enc, created_at, updated_at, last_used_at, is_favorite, notes, owner, purpose)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
                         params![
                             ph.target_id,
                             ph.item.label,
@@ -3501,6 +3558,10 @@ fn import_bundle_internal(
                             ph.item.created_at,
                             now,
                             ph.item.last_used_at,
+                            is_fav,
+                            ph.item.notes,
+                            ph.item.owner,
+                            ph.item.purpose,
                         ],
                     )
                     .map_err(|e| FlipError::Storage(e.to_string()))?;
@@ -3512,8 +3573,12 @@ fn import_bundle_internal(
                            protection_mode = COALESCE(?6, protection_mode),
                            ip_version = ?7, os_name = ?8, ssh_config_json = ?9,
                            password_enc = COALESCE(?10, password_enc),
-                           proxy_password_enc = COALESCE(?11, proxy_password_enc), updated_at = ?12
-                         WHERE id = ?13",
+                           proxy_password_enc = COALESCE(?11, proxy_password_enc), updated_at = ?12,
+                           is_favorite = MAX(is_favorite, ?13),
+                           notes = COALESCE(?14, notes),
+                           owner = COALESCE(?15, owner),
+                           purpose = COALESCE(?16, purpose)
+                         WHERE id = ?17",
                         params![
                             ph.item.label,
                             ph.item.address,
@@ -3527,6 +3592,10 @@ fn import_bundle_internal(
                             login_pw_enc,
                             proxy_enc,
                             now,
+                            is_fav,
+                            ph.item.notes,
+                            ph.item.owner,
+                            ph.item.purpose,
                             ph.target_id,
                         ],
                     )
@@ -3537,9 +3606,22 @@ fn import_bundle_internal(
                         "UPDATE hosts SET
                            environment = COALESCE(?1, environment),
                            protection_mode = COALESCE(?2, protection_mode),
-                           updated_at = ?3
-                         WHERE id = ?4",
-                        params![env_str, prot_str, now, ph.target_id],
+                           is_favorite = MAX(is_favorite, ?3),
+                           notes = COALESCE(?4, notes),
+                           owner = COALESCE(?5, owner),
+                           purpose = COALESCE(?6, purpose),
+                           updated_at = ?7
+                         WHERE id = ?8",
+                        params![
+                            env_str,
+                            prot_str,
+                            is_fav,
+                            ph.item.notes,
+                            ph.item.owner,
+                            ph.item.purpose,
+                            now,
+                            ph.target_id,
+                        ],
                     )
                     .map_err(|e| FlipError::Storage(e.to_string()))?;
                 }

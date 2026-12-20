@@ -13,6 +13,7 @@ import {
   Search,
   Server,
   ShieldAlert,
+  Star,
   Terminal,
   Trash2,
   Wifi,
@@ -43,6 +44,7 @@ import type {
   SshConfigImportPreview,
   SshConfigImportResult,
   SshConnectRequest,
+  SshImportDuplicateStrategy,
   SshKeyRecord,
   TailscaleDiscoveryResult,
   TermiusImportPreview,
@@ -56,6 +58,7 @@ import {
   batchDeleteHosts,
   batchMoveHostsToGroup,
   batchUpdateHostGovernance,
+  batchUpdateHostTags,
   checkMoshAvailability,
   deleteGroup,
   deleteHost,
@@ -73,6 +76,7 @@ import {
   saveGroup,
   saveHost,
   saveHostChain,
+  toggleHostFavorite,
 } from '../lib/ipc';
 
 function formatEnvLines(pairs?: Array<[string, string]>): string {
@@ -180,6 +184,10 @@ export const HostsView: React.FC<HostsViewProps> = ({
   const [hGroupId, setHGroupId] = useState('');
   const [hEnvironment, setHEnvironment] = useState<'' | HostEnvironment>('');
   const [hProtectionMode, setHProtectionMode] = useState<'' | HostProtectionMode>('');
+  const [hIsFavorite, setHIsFavorite] = useState(false);
+  const [hOwner, setHOwner] = useState('');
+  const [hPurpose, setHPurpose] = useState('');
+  const [hNotes, setHNotes] = useState('');
   const [hUsername, setHUsername] = useState('');
   const [hPassword, setHPassword] = useState('');
   const [hHasPassword, setHHasPassword] = useState(false);
@@ -213,6 +221,12 @@ export const HostsView: React.FC<HostsViewProps> = ({
   const [selectMode, setSelectMode] = useState(false);
   const [checkedHostIds, setCheckedHostIds] = useState<Set<string>>(new Set());
   const [batchDeleteConfirmOpen, setBatchDeleteConfirmOpen] = useState(false);
+  const [batchTagsOpen, setBatchTagsOpen] = useState(false);
+  const [batchAddTagsText, setBatchAddTagsText] = useState('');
+  const [batchRemoveTagsText, setBatchRemoveTagsText] = useState('');
+  const [batchGovOpen, setBatchGovOpen] = useState(false);
+  const [batchGovEnv, setBatchGovEnv] = useState<'__KEEP__' | '' | HostEnvironment>('__KEEP__');
+  const [batchGovProt, setBatchGovProt] = useState<'__KEEP__' | '' | HostProtectionMode>('__KEEP__');
   const [dragOverGroupId, setDragOverGroupId] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<{
     host: HostRecord;
@@ -270,6 +284,10 @@ export const HostsView: React.FC<HostsViewProps> = ({
   const [importPreview, setImportPreview] = useState<SshConfigImportPreview | null>(null);
   const [importSelected, setImportSelected] = useState<Record<string, boolean>>({});
   const [importKeyMode, setImportKeyMode] = useState<KeyStorageMode>('file_ref');
+  const [importDupStrategy, setImportDupStrategy] = useState<SshImportDuplicateStrategy>('skip');
+  const [importPerAliasStrategy, setImportPerAliasStrategy] = useState<
+    Record<string, SshImportDuplicateStrategy>
+  >({});
   const [importResult, setImportResult] = useState<SshConfigImportResult | null>(null);
   const [importBusy, setImportBusy] = useState(false);
 
@@ -293,7 +311,10 @@ export const HostsView: React.FC<HostsViewProps> = ({
       return (
         h.label.toLowerCase().includes(q) ||
         h.address.toLowerCase().includes(q) ||
-        h.tags.some((tg) => tg.toLowerCase().includes(q))
+        h.tags.some((tg) => tg.toLowerCase().includes(q)) ||
+        (h.owner?.toLowerCase().includes(q) ?? false) ||
+        (h.purpose?.toLowerCase().includes(q) ?? false) ||
+        (h.notes?.toLowerCase().includes(q) ?? false)
       );
     });
   }, [hosts, selectedGroupId, selectedTag, search]);
@@ -400,6 +421,10 @@ export const HostsView: React.FC<HostsViewProps> = ({
     setHGroupId(selectedGroupId !== 'ALL' && selectedGroupId !== 'UNGROUPED' ? selectedGroupId : '');
     setHEnvironment('');
     setHProtectionMode('');
+    setHIsFavorite(false);
+    setHOwner('');
+    setHPurpose('');
+    setHNotes('');
     setHUsername(prefill?.username ?? '');
     setHPassword('');
     setHHasPassword(false);
@@ -443,6 +468,10 @@ export const HostsView: React.FC<HostsViewProps> = ({
     setHGroupId(host.groupId ?? '');
     setHEnvironment(host.environment ?? '');
     setHProtectionMode(host.protectionMode ?? '');
+    setHIsFavorite(!duplicate && Boolean(host.isFavorite));
+    setHOwner(host.owner ?? '');
+    setHPurpose(host.purpose ?? '');
+    setHNotes(host.notes ?? '');
     setHUsername(host.sshConfig.username ?? '');
     setHPassword('');
     setHHasPassword(Boolean(!duplicate && host.hasPassword));
@@ -497,6 +526,10 @@ export const HostsView: React.FC<HostsViewProps> = ({
       groupId: hGroupId || null,
       environment: hEnvironment || null,
       protectionMode: hProtectionMode || null,
+      isFavorite: hIsFavorite,
+      owner: hOwner.trim() || null,
+      purpose: hPurpose.trim() || null,
+      notes: hNotes.trim() || null,
       sshConfig: {
         username: hUsername.trim() || null,
         identityId: hIdentityId || null,
@@ -769,6 +802,73 @@ export const HostsView: React.FC<HostsViewProps> = ({
     }
   };
 
+  const handleToggleFavorite = async (host: HostRecord) => {
+    setErrorMsg(null);
+    try {
+      await toggleHostFavorite(host.id, !host.isFavorite);
+      await onRefresh();
+    } catch (err) {
+      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+    }
+  };
+
+  const handleApplyBatchTags = async () => {
+    const ids = Array.from(checkedHostIds);
+    if (ids.length === 0) return;
+    const addTags = batchAddTagsText
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const removeTags = batchRemoveTagsText
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (addTags.length === 0 && removeTags.length === 0) return;
+    setErrorMsg(null);
+    try {
+      await batchUpdateHostTags(ids, addTags, removeTags);
+      setBatchAddTagsText('');
+      setBatchRemoveTagsText('');
+      setBatchTagsOpen(false);
+      await onRefresh();
+    } catch (err) {
+      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+    }
+  };
+
+  const handleApplyBatchGovernance = async () => {
+    const ids = Array.from(checkedHostIds);
+    if (ids.length === 0 || (batchGovEnv === '__KEEP__' && batchGovProt === '__KEEP__')) return;
+    setErrorMsg(null);
+    try {
+      const updates = ids.map((id) => {
+        const cur = hosts.find((x) => x.id === id);
+        return {
+          hostId: id,
+          environment:
+            batchGovEnv === '__KEEP__'
+              ? (cur?.environment ?? null)
+              : batchGovEnv === ''
+                ? null
+                : batchGovEnv,
+          protectionMode:
+            batchGovProt === '__KEEP__'
+              ? (cur?.protectionMode ?? null)
+              : batchGovProt === ''
+                ? null
+                : batchGovProt,
+        };
+      });
+      await batchUpdateHostGovernance(updates);
+      setBatchGovOpen(false);
+      setBatchGovEnv('__KEEP__');
+      setBatchGovProt('__KEEP__');
+      await onRefresh();
+    } catch (err) {
+      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+    }
+  };
+
   // Prune stale checked IDs when hosts change, and clear selection when switching groups
   useEffect(() => {
     setCheckedHostIds((prev) => {
@@ -854,6 +954,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
       const sel: Record<string, boolean> = {};
       for (const h of prev.hosts) sel[h.alias] = true;
       setImportSelected(sel);
+      setImportPerAliasStrategy({});
     } catch (err) {
       setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
     } finally {
@@ -873,6 +974,9 @@ export const HostsView: React.FC<HostsViewProps> = ({
         path: importPath.trim() || null,
         selectedAliases: aliases,
         keyStorageMode: importKeyMode,
+        duplicateStrategy: importDupStrategy,
+        perAliasStrategy:
+          Object.keys(importPerAliasStrategy).length > 0 ? importPerAliasStrategy : null,
       });
       setImportResult(res);
       await onRefresh();
@@ -1792,6 +1896,28 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   </select>
                   <button
                     type="button"
+                    className="btn-secondary btn-xs"
+                    disabled={checkedHostIds.size === 0}
+                    onClick={() => {
+                      setBatchTagsOpen((v) => !v);
+                      setBatchGovOpen(false);
+                    }}
+                  >
+                    {t('hosts.batchTags')}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-secondary btn-xs"
+                    disabled={checkedHostIds.size === 0}
+                    onClick={() => {
+                      setBatchGovOpen((v) => !v);
+                      setBatchTagsOpen(false);
+                    }}
+                  >
+                    {t('hosts.batchGov')}
+                  </button>
+                  <button
+                    type="button"
                     className="btn-danger-ghost btn-xs"
                     disabled={checkedHostIds.size === 0}
                     onClick={() => setBatchDeleteConfirmOpen(true)}
@@ -1805,11 +1931,76 @@ export const HostsView: React.FC<HostsViewProps> = ({
                     onClick={() => {
                       setSelectMode(false);
                       setCheckedHostIds(new Set());
+                      setBatchTagsOpen(false);
+                      setBatchGovOpen(false);
                     }}
                   >
                     {t('sftp.clearSelection')}
                   </button>
                 </div>
+              </div>
+            )}
+            {batchTagsOpen && checkedHostIds.size > 0 && (
+              <div className="hosts-batch-bar" style={{ flexWrap: 'wrap', gap: 8 }}>
+                <input
+                  style={{ height: 26, fontSize: 12, flex: 1, minWidth: 140 }}
+                  placeholder={t('hosts.batchAddTags')}
+                  value={batchAddTagsText}
+                  onChange={(e) => setBatchAddTagsText(e.target.value)}
+                />
+                <input
+                  style={{ height: 26, fontSize: 12, flex: 1, minWidth: 140 }}
+                  placeholder={t('hosts.batchRemoveTags')}
+                  value={batchRemoveTagsText}
+                  onChange={(e) => setBatchRemoveTagsText(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn-primary btn-xs"
+                  onClick={() => void handleApplyBatchTags()}
+                >
+                  {t('hosts.batchApply')}
+                </button>
+              </div>
+            )}
+            {batchGovOpen && checkedHostIds.size > 0 && (
+              <div className="hosts-batch-bar" style={{ flexWrap: 'wrap', gap: 8 }}>
+                <select
+                  className="inline-select"
+                  style={{ height: 26, fontSize: 12 }}
+                  value={batchGovEnv}
+                  onChange={(e) =>
+                    setBatchGovEnv(e.target.value as '__KEEP__' | '' | HostEnvironment)
+                  }
+                >
+                  <option value="__KEEP__">{t('env.label')}: —</option>
+                  <option value="">{t('env.inherit')}</option>
+                  <option value="prod">{t('env.prod')}</option>
+                  <option value="staging">{t('env.staging')}</option>
+                  <option value="dev">{t('env.dev')}</option>
+                  <option value="unknown">{t('env.unknown')}</option>
+                </select>
+                <select
+                  className="inline-select"
+                  style={{ height: 26, fontSize: 12 }}
+                  value={batchGovProt}
+                  onChange={(e) =>
+                    setBatchGovProt(e.target.value as '__KEEP__' | '' | HostProtectionMode)
+                  }
+                >
+                  <option value="__KEEP__">{t('protect.label')}: —</option>
+                  <option value="">{t('protect.inherit')}</option>
+                  <option value="standard">{t('protect.standard')}</option>
+                  <option value="guarded">{t('protect.guarded')}</option>
+                  <option value="strict_readonly">{t('protect.strictReadonly')}</option>
+                </select>
+                <button
+                  type="button"
+                  className="btn-primary btn-xs"
+                  onClick={() => void handleApplyBatchGovernance()}
+                >
+                  {t('hosts.batchApply')}
+                </button>
               </div>
             )}
           </div>
@@ -1868,11 +2059,28 @@ export const HostsView: React.FC<HostsViewProps> = ({
                           style={{ marginRight: 2, flexShrink: 0 }}
                         />
                       )}
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        style={{ width: 20, height: 20, flexShrink: 0 }}
+                        title={h.isFavorite ? t('hosts.unfavorite') : t('hosts.favoritePin')}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleToggleFavorite(h);
+                        }}
+                      >
+                        <Star
+                          size={12}
+                          fill={h.isFavorite ? 'currentColor' : 'none'}
+                          style={{ color: h.isFavorite ? 'var(--ui-warn)' : 'var(--ui-text-muted)' }}
+                        />
+                      </button>
                       <span className={`env-dot env-dot-${env}`} />
                       <div className="host-row-text">
                         <div className="host-row-title">
                           <strong className="truncate">{h.label}</strong>
                           {env === 'prod' && <span className="tab-prod-badge">PROD</span>}
+                          {h.owner && <span className="mini-tag">{h.owner}</span>}
                           {h.effectiveProtectionMode === 'strict_readonly' && (
                             <span className="protection-pill is-strict">
                               {t('protect.badgeStrict')}
@@ -2005,6 +2213,41 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   </div>
                 );
               })()}
+
+                {(selectedHost.owner || selectedHost.purpose || selectedHost.notes) && (
+                  <div className="info-card">
+                    <div className="sidebar-group-title" style={{ padding: 0 }}>
+                      {t('hosts.assetSection')}
+                    </div>
+                    {selectedHost.owner && (
+                      <div className="info-kv">
+                        <span className="muted-text">{t('hosts.owner')}</span>
+                        <span>{selectedHost.owner}</span>
+                      </div>
+                    )}
+                    {selectedHost.purpose && (
+                      <div className="info-kv">
+                        <span className="muted-text">{t('hosts.purpose')}</span>
+                        <span>{selectedHost.purpose}</span>
+                      </div>
+                    )}
+                    {selectedHost.notes && (
+                      <div
+                        className="mono-xs"
+                        style={{
+                          whiteSpace: 'pre-wrap',
+                          marginTop: 6,
+                          padding: '6px 8px',
+                          background: 'var(--ui-surface)',
+                          borderRadius: 6,
+                          border: '1px solid var(--ui-border)',
+                        }}
+                      >
+                        {selectedHost.notes}
+                      </div>
+                    )}
+                  </div>
+                )}
 
               <div className="info-card">
                 <div className="sidebar-group-title" style={{ padding: 0 }}>
@@ -2292,6 +2535,42 @@ export const HostsView: React.FC<HostsViewProps> = ({
                     </select>
                   </label>
                 </div>
+
+                <div className="form-split-2">
+                  <label className="form-row">
+                    <span>{t('hosts.owner')}</span>
+                    <input
+                      placeholder={t('hosts.ownerPlaceholder')}
+                      value={hOwner}
+                      onChange={(e) => setHOwner(e.target.value)}
+                    />
+                  </label>
+                  <label className="form-row">
+                    <span>{t('hosts.purpose')}</span>
+                    <input
+                      placeholder={t('hosts.purposePlaceholder')}
+                      value={hPurpose}
+                      onChange={(e) => setHPurpose(e.target.value)}
+                    />
+                  </label>
+                </div>
+                <label className="form-row">
+                  <span>{t('hosts.notes')}</span>
+                  <textarea
+                    rows={2}
+                    placeholder={t('hosts.notesPlaceholder')}
+                    value={hNotes}
+                    onChange={(e) => setHNotes(e.target.value)}
+                  />
+                </label>
+                <label className="checkbox-inline" style={{ fontSize: 12 }}>
+                  <input
+                    type="checkbox"
+                    checked={hIsFavorite}
+                    onChange={(e) => setHIsFavorite(e.target.checked)}
+                  />
+                  <span>{t('hosts.favoritePin')}</span>
+                </label>
 
                 <div className="form-split-2">
                   <label className="form-row">
@@ -3290,9 +3569,25 @@ export const HostsView: React.FC<HostsViewProps> = ({
                     </div>
                   )}
 
+                  {importPreview.hosts.some((h) => Boolean(h.duplicateMatch)) && (
+                    <label className="form-row" style={{ marginBottom: 8 }}>
+                      <span>{t('hosts.sshDupStrategy')}</span>
+                      <select
+                        value={importDupStrategy}
+                        onChange={(e) =>
+                          setImportDupStrategy(e.target.value as SshImportDuplicateStrategy)
+                        }
+                      >
+                        <option value="skip">{t('hosts.sshDupSkip')}</option>
+                        <option value="merge">{t('hosts.sshDupMerge')}</option>
+                        <option value="overwrite">{t('hosts.sshDupOverwrite')}</option>
+                      </select>
+                    </label>
+                  )}
+
                   <div className="import-host-list">
                     {importPreview.hosts.map((h) => (
-                      <label key={h.alias} className="import-host-row">
+                      <div key={h.alias} className="import-host-row" style={{ alignItems: 'flex-start' }}>
                         <input
                           type="checkbox"
                           checked={Boolean(importSelected[h.alias])}
@@ -3303,12 +3598,43 @@ export const HostsView: React.FC<HostsViewProps> = ({
                             }))
                           }
                         />
-                        <div className="import-host-meta">
+                        <div className="import-host-meta" style={{ flex: 1 }}>
                           <strong>{h.alias}</strong>
                           <span className="mono-xs muted-text">
                             {h.username ? `${h.username}@` : ''}
                             {h.address}:{h.port}
                           </span>
+                          {h.duplicateMatch && (
+                            <span
+                              className="tag-pill"
+                              style={{ color: 'var(--ui-warn)', borderColor: 'var(--ui-warn)' }}
+                              title={`Matches existing host "${h.duplicateMatch.existingLabel}" (${h.duplicateMatch.existingAddress}:${h.duplicateMatch.existingPort})${h.duplicateMatch.diffFields.length ? ` · Diff: ${h.duplicateMatch.diffFields.join(', ')}` : ''}`}
+                            >
+                              {h.duplicateMatch.matchKind === 'label'
+                                ? t('hosts.sshDupBadgeLabel')
+                                : t('hosts.sshDupBadgeEndpoint')}
+                              {h.duplicateMatch.diffFields.length > 0
+                                ? ` (${h.duplicateMatch.diffFields.join(', ')})`
+                                : ''}
+                            </span>
+                          )}
+                          {h.duplicateMatch && (
+                            <select
+                              className="inline-select"
+                              style={{ height: 22, fontSize: 11 }}
+                              value={importPerAliasStrategy[h.alias] ?? importDupStrategy}
+                              onChange={(e) =>
+                                setImportPerAliasStrategy((prev) => ({
+                                  ...prev,
+                                  [h.alias]: e.target.value as SshImportDuplicateStrategy,
+                                }))
+                              }
+                            >
+                              <option value="skip">{t('hosts.sshDupShortSkip')}</option>
+                              <option value="merge">{t('hosts.sshDupShortMerge')}</option>
+                              <option value="overwrite">{t('hosts.sshDupShortOverwrite')}</option>
+                            </select>
+                          )}
                           {h.proxyJump.length > 0 && (
                             <span className="tag-pill">
                               ProxyJump: {h.proxyJump.join(' → ')}
@@ -3325,7 +3651,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                             </span>
                           )}
                         </div>
-                      </label>
+                      </div>
                     ))}
                   </div>
                 </>
@@ -3333,7 +3659,12 @@ export const HostsView: React.FC<HostsViewProps> = ({
 
               {importResult && (
                 <div className="ok-box">
-                  {t('import.done')}: {importResult.hostsImported} hosts,{' '}
+                  {t('import.done')}: +{importResult.hostsImported} new
+                  {importResult.hostsMerged ? `, ${importResult.hostsMerged} merged` : ''}
+                  {importResult.hostsOverwritten
+                    ? `, ${importResult.hostsOverwritten} overwritten`
+                    : ''}
+                  {importResult.hostsSkipped ? `, ${importResult.hostsSkipped} skipped` : ''},{' '}
                   {importResult.keysImported} keys, {importResult.chainsCreated} chains,{' '}
                   {importResult.forwardsCreated} forwards.
                 </div>

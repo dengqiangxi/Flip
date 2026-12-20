@@ -377,6 +377,14 @@ pub struct HostRecord {
     pub effective_protection_mode: HostProtectionMode,
     pub ip_version: Option<String>,
     pub os_name: Option<String>,
+    #[serde(default)]
+    pub is_favorite: bool,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub purpose: Option<String>,
     pub ssh_config: SshConfigData,
     #[serde(default)]
     pub has_password: bool,
@@ -404,6 +412,14 @@ pub struct HostInput {
     pub ip_version: Option<String>,
     #[serde(default)]
     pub os_name: Option<String>,
+    #[serde(default)]
+    pub is_favorite: bool,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub purpose: Option<String>,
     #[serde(default)]
     pub ssh_config: SshConfigData,
     #[serde(default)]
@@ -1061,8 +1077,9 @@ impl Store {
         let mut stmt = conn
             .prepare(
                 "SELECT id, label, address, port, group_id, environment, protection_mode, ip_version, os_name, ssh_config_json,
-                        password_enc IS NOT NULL, proxy_password_enc IS NOT NULL, created_at, updated_at, last_used_at
-                 FROM hosts ORDER BY COALESCE(last_used_at, '') DESC, label ASC",
+                        password_enc IS NOT NULL, proxy_password_enc IS NOT NULL, created_at, updated_at, last_used_at,
+                        is_favorite, notes, owner, purpose
+                 FROM hosts ORDER BY is_favorite DESC, COALESCE(last_used_at, '') DESC, label ASC",
             )
             .map_err(|e| FlipError::Storage(e.to_string()))?;
 
@@ -1089,6 +1106,10 @@ impl Store {
                         .unwrap_or(HostProtectionMode::Standard),
                     ip_version: r.get(7)?,
                     os_name: r.get(8)?,
+                    is_favorite: r.get::<_, i64>(15).unwrap_or(0) != 0,
+                    notes: r.get(16)?,
+                    owner: r.get(17)?,
+                    purpose: r.get(18)?,
                     ssh_config,
                     has_password: r.get::<_, i64>(10)? != 0,
                     has_proxy_password: r.get::<_, i64>(11)? != 0,
@@ -1190,6 +1211,15 @@ impl Store {
 
         let env_str = input.environment.map(|e| e.as_str());
         let prot_str = input.protection_mode.map(|p| p.as_str());
+        let is_fav: i64 = if input.is_favorite { 1 } else { 0 };
+        let clean_opt = |v: Option<&str>, max_chars: usize| -> Option<String> {
+            v.map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(max_chars).collect())
+        };
+        let notes = clean_opt(input.notes.as_deref(), 4096);
+        let owner = clean_opt(input.owner.as_deref(), 128);
+        let purpose = clean_opt(input.purpose.as_deref(), 256);
 
         {
             let conn = self.conn.lock().unwrap();
@@ -1204,8 +1234,9 @@ impl Store {
                     Some(pw_opt) => {
                         conn.execute(
                             "UPDATE hosts SET label = ?1, address = ?2, port = ?3, group_id = ?4, environment = ?5, protection_mode = ?6, ip_version = ?7,
-                                    os_name = ?8, ssh_config_json = ?9, proxy_password_enc = ?10, updated_at = ?11
-                             WHERE id = ?12",
+                                    os_name = ?8, ssh_config_json = ?9, proxy_password_enc = ?10, updated_at = ?11,
+                                    is_favorite = ?12, notes = ?13, owner = ?14, purpose = ?15
+                             WHERE id = ?16",
                             params![
                                 label,
                                 address,
@@ -1218,6 +1249,10 @@ impl Store {
                                 cfg_json,
                                 pw_opt,
                                 now,
+                                is_fav,
+                                notes,
+                                owner,
+                                purpose,
                                 id
                             ],
                         )
@@ -1226,8 +1261,9 @@ impl Store {
                     None => {
                         conn.execute(
                             "UPDATE hosts SET label = ?1, address = ?2, port = ?3, group_id = ?4, environment = ?5, protection_mode = ?6, ip_version = ?7,
-                                    os_name = ?8, ssh_config_json = ?9, updated_at = ?10
-                             WHERE id = ?11",
+                                    os_name = ?8, ssh_config_json = ?9, updated_at = ?10,
+                                    is_favorite = ?11, notes = ?12, owner = ?13, purpose = ?14
+                             WHERE id = ?15",
                             params![
                                 label,
                                 address,
@@ -1239,6 +1275,10 @@ impl Store {
                                 input.os_name,
                                 cfg_json,
                                 now,
+                                is_fav,
+                                notes,
+                                owner,
+                                purpose,
                                 id
                             ],
                         )
@@ -1256,8 +1296,8 @@ impl Store {
                 let pw_opt = new_pw_enc.flatten();
                 let login_pw_opt = new_login_pw_enc.flatten();
                 conn.execute(
-                    "INSERT INTO hosts (id, label, address, port, group_id, environment, protection_mode, ip_version, os_name, ssh_config_json, password_enc, proxy_password_enc, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
+                    "INSERT INTO hosts (id, label, address, port, group_id, environment, protection_mode, ip_version, os_name, ssh_config_json, password_enc, proxy_password_enc, created_at, updated_at, is_favorite, notes, owner, purpose)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, ?14, ?15, ?16, ?17)",
                     params![
                         id,
                         label,
@@ -1271,7 +1311,11 @@ impl Store {
                         cfg_json,
                         login_pw_opt,
                         pw_opt,
-                        now
+                        now,
+                        is_fav,
+                        notes,
+                        owner,
+                        purpose
                     ],
                 )
                 .map_err(|e| FlipError::Storage(e.to_string()))?;
@@ -1724,6 +1768,135 @@ impl Store {
         tx.commit()
             .map_err(|e| FlipError::Storage(e.to_string()))?;
         Ok(updated)
+    }
+
+    pub fn toggle_host_favorite(&self, host_id: &str, is_favorite: bool) -> FlipResult<HostRecord> {
+        let now = now_iso_utc();
+        let fav_val: i64 = if is_favorite { 1 } else { 0 };
+        {
+            let conn = self.conn.lock().unwrap();
+            let changed = conn
+                .execute(
+                    "UPDATE hosts SET is_favorite = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![fav_val, now, host_id],
+                )
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            if changed == 0 {
+                return Err(FlipError::NotFound(format!("host not found: {host_id}")));
+            }
+        }
+        self.get_host(host_id)
+    }
+
+    pub fn batch_update_host_tags(
+        &self,
+        host_ids: &[String],
+        add_tags: &[String],
+        remove_tags: &[String],
+    ) -> FlipResult<usize> {
+        if host_ids.is_empty() || (add_tags.is_empty() && remove_tags.is_empty()) {
+            return Ok(0);
+        }
+        let clean_add: Vec<String> = add_tags
+            .iter()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect();
+        let clean_remove: Vec<String> = remove_tags
+            .iter()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if clean_add.is_empty() && clean_remove.is_empty() {
+            return Ok(0);
+        }
+
+        let now = now_iso_utc();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction()
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+
+        // Resolve/create tag IDs for additions
+        let mut add_tag_ids = Vec::with_capacity(clean_add.len());
+        for tag_name in &clean_add {
+            let tid: String = match tx
+                .query_row(
+                    "SELECT id FROM tags WHERE name = ?1",
+                    params![tag_name],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| FlipError::Storage(e.to_string()))?
+            {
+                Some(id) => id,
+                None => {
+                    let id = new_uuid_v7();
+                    tx.execute(
+                        "INSERT INTO tags (id, name) VALUES (?1, ?2)",
+                        params![id, tag_name],
+                    )
+                    .map_err(|e| FlipError::Storage(e.to_string()))?;
+                    id
+                }
+            };
+            add_tag_ids.push(tid);
+        }
+
+        let mut remove_tag_ids = Vec::new();
+        for tag_name in &clean_remove {
+            if let Some(id) = tx
+                .query_row(
+                    "SELECT id FROM tags WHERE name = ?1",
+                    params![tag_name],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|e| FlipError::Storage(e.to_string()))?
+            {
+                remove_tag_ids.push(id);
+            }
+        }
+
+        let mut touched_hosts = 0usize;
+        for raw_hid in host_ids {
+            let hid = raw_hid.trim();
+            if hid.is_empty() {
+                continue;
+            }
+            let exists: bool = tx
+                .query_row("SELECT 1 FROM hosts WHERE id = ?1", params![hid], |_| Ok(true))
+                .optional()
+                .map_err(|e| FlipError::Storage(e.to_string()))?
+                .unwrap_or(false);
+            if !exists {
+                continue;
+            }
+            for tid in &remove_tag_ids {
+                tx.execute(
+                    "DELETE FROM host_tags WHERE host_id = ?1 AND tag_id = ?2",
+                    params![hid, tid],
+                )
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            }
+            for tid in &add_tag_ids {
+                tx.execute(
+                    "INSERT OR IGNORE INTO host_tags (host_id, tag_id) VALUES (?1, ?2)",
+                    params![hid, tid],
+                )
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            }
+            tx.execute(
+                "UPDATE hosts SET updated_at = ?1 WHERE id = ?2",
+                params![now, hid],
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+            touched_hosts += 1;
+        }
+
+        tx.commit()
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        Ok(touched_hosts)
     }
 
     pub fn decrypt_entity_password(

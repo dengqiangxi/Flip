@@ -433,6 +433,10 @@ export interface HostRecord {
   groupId: string | null;
   ipVersion: string | null;
   osName: string | null;
+  isFavorite?: boolean;
+  notes?: string | null;
+  owner?: string | null;
+  purpose?: string | null;
   sshConfig: SshConfigData;
   environment?: HostEnvironment | null;
   protectionMode?: HostProtectionMode | null;
@@ -454,6 +458,10 @@ export interface HostInput {
   groupId?: string | null;
   ipVersion?: string | null;
   osName?: string | null;
+  isFavorite?: boolean;
+  notes?: string | null;
+  owner?: string | null;
+  purpose?: string | null;
   sshConfig: SshConfigData;
   environment?: HostEnvironment | null;
   protectionMode?: HostProtectionMode | null;
@@ -593,6 +601,18 @@ export interface ImportForwardCandidate {
   targetPort: number;
 }
 
+export type SshImportDuplicateStrategy = 'skip' | 'merge' | 'overwrite';
+
+export interface ImportDuplicateMatch {
+  existingHostId: string;
+  existingLabel: string;
+  matchKind: 'label' | 'endpoint';
+  existingAddress: string;
+  existingPort: number;
+  existingUsername: string | null;
+  diffFields: string[];
+}
+
 export interface ImportHostCandidate {
   alias: string;
   address: string;
@@ -607,6 +627,7 @@ export interface ImportHostCandidate {
   proxyCommand?: string | null;
   forwards: ImportForwardCandidate[];
   skippedProxyCommand: string | null;
+  duplicateMatch?: ImportDuplicateMatch | null;
 }
 
 export interface ImportWarning {
@@ -624,6 +645,9 @@ export interface SshConfigImportPreview {
 
 export interface SshConfigImportResult {
   hostsImported: number;
+  hostsMerged?: number;
+  hostsOverwritten?: number;
+  hostsSkipped?: number;
   keysImported: number;
   chainsCreated: number;
   forwardsCreated: number;

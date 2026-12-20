@@ -658,6 +658,94 @@ impl Store {
                 .map_err(|e| FlipError::Storage(format!("schema v6 commit failed: {e}")))?;
         }
 
+        // Schema v7 (v0.3): host asset metadata (is_favorite, notes, owner, purpose)
+        // and local-only SFTP resumable transfer checkpoints table + indexes.
+        // Wrapped in a single SQLite transaction with per-column idempotency checks.
+        let applied_v7: Option<i64> = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE version = 7",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+
+        if applied_v7.is_none() {
+            let tx = conn
+                .transaction()
+                .map_err(|e| FlipError::Storage(format!("schema v7 begin tx failed: {e}")))?;
+
+            let table_has_col =
+                |tx: &rusqlite::Transaction<'_>, table: &str, col: &str| -> FlipResult<bool> {
+                    let pragma = format!("PRAGMA table_info({table})");
+                    let mut stmt = tx
+                        .prepare(&pragma)
+                        .map_err(|e| FlipError::Storage(e.to_string()))?;
+                    let cols: Vec<String> = stmt
+                        .query_map([], |r| r.get::<_, String>(1))
+                        .map_err(|e| FlipError::Storage(e.to_string()))?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| FlipError::Storage(e.to_string()))?;
+                    Ok(cols.iter().any(|c| c == col))
+                };
+
+            if !table_has_col(&tx, "hosts", "is_favorite")? {
+                tx.execute(
+                    "ALTER TABLE hosts ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .map_err(|e| {
+                    FlipError::Storage(format!("schema v7 hosts.is_favorite failed: {e}"))
+                })?;
+            }
+            for col in ["notes", "owner", "purpose"] {
+                if !table_has_col(&tx, "hosts", col)? {
+                    tx.execute(&format!("ALTER TABLE hosts ADD COLUMN {col} TEXT"), [])
+                        .map_err(|e| {
+                            FlipError::Storage(format!("schema v7 hosts.{col} failed: {e}"))
+                        })?;
+                }
+            }
+
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_hosts_favorite
+                     ON hosts(is_favorite DESC, last_used_at DESC);
+
+                 CREATE TABLE IF NOT EXISTS sftp_resume_checkpoints (
+                     id TEXT PRIMARY KEY,
+                     host_id TEXT,
+                     direction TEXT NOT NULL,
+                     local_path TEXT NOT NULL,
+                     remote_path TEXT NOT NULL,
+                     temp_path TEXT NOT NULL,
+                     source_size INTEGER NOT NULL,
+                     source_mtime INTEGER,
+                     source_head_sha256 TEXT NOT NULL,
+                     transferred_bytes INTEGER NOT NULL,
+                     tail_window_offset INTEGER NOT NULL,
+                     tail_window_sha256 TEXT NOT NULL,
+                     conflict_policy TEXT NOT NULL DEFAULT 'overwrite',
+                     created_at TEXT NOT NULL,
+                     updated_at TEXT NOT NULL,
+                     expires_at TEXT NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_sftp_resume_lookup
+                     ON sftp_resume_checkpoints(host_id, direction, local_path, remote_path);
+                 CREATE INDEX IF NOT EXISTS idx_sftp_resume_expires
+                     ON sftp_resume_checkpoints(expires_at);",
+            )
+            .map_err(|e| FlipError::Storage(format!("schema v7 tables/indexes failed: {e}")))?;
+
+            tx.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (7, ?1)",
+                params![now_iso_utc()],
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+
+            tx.commit()
+                .map_err(|e| FlipError::Storage(format!("schema v7 commit failed: {e}")))?;
+        }
+
         Ok(fresh_install)
     }
 
