@@ -709,12 +709,18 @@ async fn m6_rmcp_duplex_e2e_auth_scopes_read_exec_truncation_danger_and_audit() 
     let (is_err, bc_ok_val) = extract_tool_json(&bc_ok_res);
     assert!(!is_err, "broadcast_command parallel failed: {bc_ok_val}");
     assert_eq!(bc_ok_val["summary"]["total"], 2);
+    assert_eq!(bc_ok_val["summary"]["targetTotal"], 2);
     assert_eq!(bc_ok_val["summary"]["succeeded"], 2);
+    assert_eq!(bc_ok_val["summary"]["failedHosts"], 0);
+    assert_eq!(bc_ok_val["summary"]["truncated"], 0);
+    assert_eq!(bc_ok_val["summary"]["allComplete"], true);
     assert_eq!(bc_ok_val["summary"]["allIdentical"], true);
     assert_eq!(bc_ok_val["summary"]["uniqueOutputGroups"], 1);
     assert_eq!(bc_ok_val["outputGroups"][0]["count"], 2);
+    assert_eq!(bc_ok_val["outputGroups"][0]["truncated"], false);
     assert_eq!(bc_ok_val["outputGroups"][0]["sampleOutput"], "CLUSTER_BROADCAST_OK");
     assert_eq!(bc_ok_val["outliers"].as_array().unwrap().len(), 0);
+    assert_eq!(bc_ok_val["truncatedHosts"].as_array().unwrap().len(), 0);
 
     let mut rx_appr_bc2 = mcp.subscribe_approvals();
     let mcp_c = Arc::clone(&mcp);
@@ -752,8 +758,11 @@ async fn m6_rmcp_duplex_e2e_auth_scopes_read_exec_truncation_danger_and_audit() 
     let (is_err, bc_canary_val) = extract_tool_json(&bc_canary_res);
     assert!(!is_err, "broadcast_command canary call errored: {bc_canary_val}");
     assert_eq!(bc_canary_val["summary"]["total"], 1);
+    assert_eq!(bc_canary_val["summary"]["targetTotal"], 2);
     assert_eq!(bc_canary_val["summary"]["failed"], 1);
     assert_eq!(bc_canary_val["summary"]["skipped"], 1);
+    assert_eq!(bc_canary_val["summary"]["allComplete"], false);
+    assert_eq!(bc_canary_val["summary"]["allIdentical"], false);
     assert_eq!(bc_canary_val["summary"]["abortedByFailFast"], true);
     assert_eq!(bc_canary_val["skipped"][0]["sessionId"], session_id_2);
 

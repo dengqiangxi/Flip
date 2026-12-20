@@ -12,7 +12,7 @@ use http::handle_control_http_conn;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
@@ -162,7 +162,31 @@ pub enum McpApprovalKind {
 pub struct McpApprovalRequest {
     pub request_id: String,
     pub timeout_secs: u64,
+    pub expires_at_ms: u64,
     pub detail: McpApprovalKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpApprovalResolutionReason {
+    Responded,
+    TimedOut,
+    ServerStopped,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpApprovalResolvedEvent {
+    pub request_id: String,
+    pub reason: McpApprovalResolutionReason,
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -243,6 +267,7 @@ pub struct McpRuntime {
     /// Clients explicitly trusted for the remainder of this flip run (bypass non-catastrophic prompts).
     trusted_clients: Mutex<std::collections::HashSet<String>>,
     approvals_tx: broadcast::Sender<McpApprovalRequest>,
+    approvals_resolved_tx: broadcast::Sender<McpApprovalResolvedEvent>,
     pending_approvals: Mutex<HashMap<String, oneshot::Sender<McpApprovalDecision>>>,
     mcp_sessions_tx: broadcast::Sender<McpSessionOpenedEvent>,
     mcp_focus_tx: broadcast::Sender<McpFocusSessionEvent>,
@@ -260,6 +285,7 @@ impl McpRuntime {
         pf: Arc<PortForwardManager>,
     ) -> Arc<Self> {
         let (approvals_tx, _) = broadcast::channel(64);
+        let (approvals_resolved_tx, _) = broadcast::channel(64);
         let (mcp_sessions_tx, _) = broadcast::channel(64);
         let (mcp_focus_tx, _) = broadcast::channel(64);
         let (mcp_split_groups_tx, _) = broadcast::channel(32);
@@ -274,6 +300,7 @@ impl McpRuntime {
             session_prefix_allowlist: Mutex::new(HashMap::new()),
             trusted_clients: Mutex::new(std::collections::HashSet::new()),
             approvals_tx,
+            approvals_resolved_tx,
             pending_approvals: Mutex::new(HashMap::new()),
             mcp_sessions_tx,
             mcp_focus_tx,
@@ -285,6 +312,17 @@ impl McpRuntime {
 
     pub fn subscribe_approvals(&self) -> broadcast::Receiver<McpApprovalRequest> {
         self.approvals_tx.subscribe()
+    }
+
+    pub fn subscribe_approval_resolutions(&self) -> broadcast::Receiver<McpApprovalResolvedEvent> {
+        self.approvals_resolved_tx.subscribe()
+    }
+
+    fn emit_approval_resolved(&self, request_id: String, reason: McpApprovalResolutionReason) {
+        let _ = self.approvals_resolved_tx.send(McpApprovalResolvedEvent {
+            request_id,
+            reason,
+        });
     }
 
     pub fn subscribe_mcp_sessions(&self) -> broadcast::Receiver<McpSessionOpenedEvent> {
@@ -302,7 +340,18 @@ impl McpRuntime {
     pub fn respond_approval(&self, request_id: &str, decision: McpApprovalDecision) -> bool {
         let tx = self.pending_approvals.lock().unwrap().remove(request_id);
         match tx {
-            Some(sender) => sender.send(decision).is_ok(),
+            Some(sender) => {
+                let delivered = sender.send(decision).is_ok();
+                self.emit_approval_resolved(
+                    request_id.to_string(),
+                    if delivered {
+                        McpApprovalResolutionReason::Responded
+                    } else {
+                        McpApprovalResolutionReason::Cancelled
+                    },
+                );
+                delivered
+            }
             None => false,
         }
     }
@@ -397,15 +446,19 @@ impl McpRuntime {
         if let Some(ctrl) = self.control.lock().unwrap().take() {
             ControlFile::remove_if_owned(&self.data_dir, &ctrl.token);
         }
-        // Fail any pending approvals cleanly
-        let mut pending = self.pending_approvals.lock().unwrap();
-        for (_, tx) in pending.drain() {
+        // Fail any pending approvals cleanly and notify UI so stale cards are dismissed immediately
+        let drained: Vec<(String, oneshot::Sender<McpApprovalDecision>)> = {
+            let mut pending = self.pending_approvals.lock().unwrap();
+            pending.drain().collect()
+        };
+        for (req_id, tx) in drained {
             let _ = tx.send(McpApprovalDecision {
                 approved: false,
                 granted_scopes: Vec::new(),
                 allow_session_prefix: None,
                 trust_client_for_run: false,
             });
+            self.emit_approval_resolved(req_id, McpApprovalResolutionReason::ServerStopped);
         }
     }
 
@@ -434,20 +487,50 @@ impl McpRuntime {
                 "no interactive flip UI attached to approve this MCP request".into(),
             ));
         }
+        struct PendingApprovalGuard<'a> {
+            runtime: &'a McpRuntime,
+            request_id: String,
+        }
+        impl Drop for PendingApprovalGuard<'_> {
+            fn drop(&mut self) {
+                if self
+                    .runtime
+                    .pending_approvals
+                    .lock()
+                    .unwrap()
+                    .remove(&self.request_id)
+                    .is_some()
+                {
+                    self.runtime.emit_approval_resolved(
+                        self.request_id.clone(),
+                        McpApprovalResolutionReason::Cancelled,
+                    );
+                }
+            }
+        }
+
+        let effective_timeout_secs = timeout_secs.max(1);
+        let expires_at_ms =
+            now_unix_ms().saturating_add(effective_timeout_secs.saturating_mul(1000));
         let req_id = new_uuid_v7();
         let (tx, rx) = oneshot::channel();
         self.pending_approvals
             .lock()
             .unwrap()
             .insert(req_id.clone(), tx);
+        let _guard = PendingApprovalGuard {
+            runtime: self,
+            request_id: req_id.clone(),
+        };
 
         let _ = self.approvals_tx.send(McpApprovalRequest {
             request_id: req_id.clone(),
-            timeout_secs,
+            timeout_secs: effective_timeout_secs,
+            expires_at_ms,
             detail,
         });
 
-        match tokio::time::timeout(Duration::from_secs(timeout_secs.max(1)), rx).await {
+        match tokio::time::timeout(Duration::from_secs(effective_timeout_secs), rx).await {
             Ok(Ok(decision)) => {
                 if decision.approved {
                     Ok(decision)
@@ -455,12 +538,19 @@ impl McpRuntime {
                     Err(("USER_DECLINED", "user declined the MCP request".into()))
                 }
             }
-            Ok(Err(_)) => Err(("SESSION_CLOSED", "approval channel closed".into())),
+            Ok(Err(_)) => {
+                if self.pending_approvals.lock().unwrap().remove(&req_id).is_some() {
+                    self.emit_approval_resolved(req_id, McpApprovalResolutionReason::Cancelled);
+                }
+                Err(("SESSION_CLOSED", "approval channel closed".into()))
+            }
             Err(_) => {
-                self.pending_approvals.lock().unwrap().remove(&req_id);
+                if self.pending_approvals.lock().unwrap().remove(&req_id).is_some() {
+                    self.emit_approval_resolved(req_id, McpApprovalResolutionReason::TimedOut);
+                }
                 Err((
                     "APPROVAL_TIMEOUT",
-                    format!("approval timed out after {timeout_secs}s"),
+                    format!("approval timed out after {effective_timeout_secs}s"),
                 ))
             }
         }
@@ -1162,5 +1252,177 @@ impl McpRuntime {
         }
         Ok(())
     }
+}
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keychain::InMemoryKeychain;
+    use crate::paths::FlipPaths;
+    use crate::pf::PortForwardManager;
+    use crate::session::SessionManager;
+    use crate::sftp::SftpManager;
+    use crate::store::Store;
+
+    fn make_test_runtime() -> (Arc<McpRuntime>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("flip-mcp-appr-test-{}", new_uuid_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(
+            Store::open(
+                &FlipPaths::from_data_dir(dir.clone()),
+                Arc::new(InMemoryKeychain::default()),
+            )
+            .unwrap(),
+        );
+        let sessions = Arc::new(SessionManager::new());
+        let sftp = Arc::new(SftpManager::new());
+        let pf = Arc::new(PortForwardManager::new());
+        let rt = McpRuntime::new(store, dir.clone(), sessions, sftp, pf);
+        (rt, dir)
+    }
+
+    fn sample_tool_confirm() -> McpApprovalKind {
+        McpApprovalKind::ToolConfirm {
+            client_id: "client-1".into(),
+            client_name: "codex".into(),
+            tool: "run_command".into(),
+            target_label: "prod-01".into(),
+            session_id: Some("sess-1".into()),
+            summary: "systemctl reload nginx".into(),
+            dangerous: false,
+            has_metacharacters: false,
+            can_allow_session_prefix: false,
+            suggested_prefix: None,
+            is_prod_target: true,
+            target_environment: Some("prod".into()),
+            affected_hosts: vec!["prod-01 [PROD]".into()],
+            allow_trust_client: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn approval_timeout_emits_resolved_event_and_rejects_late_response() {
+        let (rt, dir) = make_test_runtime();
+        let mut rx_req = rt.subscribe_approvals();
+        let mut rx_res = rt.subscribe_approval_resolutions();
+
+        let before_ms = now_unix_ms();
+        let rt_c = Arc::clone(&rt);
+        let waiter = tokio::spawn(async move {
+            rt_c.request_ui_approval(sample_tool_confirm(), 1).await
+        });
+
+        let req = tokio::time::timeout(Duration::from_secs(2), rx_req.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(req.timeout_secs, 1);
+        assert!(req.expires_at_ms >= before_ms + 900);
+
+        let resolved = tokio::time::timeout(Duration::from_secs(3), rx_res.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved.request_id, req.request_id);
+        assert_eq!(resolved.reason, McpApprovalResolutionReason::TimedOut);
+
+        let err = waiter.await.unwrap().unwrap_err();
+        assert_eq!(err.0, "APPROVAL_TIMEOUT");
+
+        // Late click after expiry MUST return false so UI notifies user
+        let accepted = rt.respond_approval(
+            &req.request_id,
+            McpApprovalDecision {
+                approved: true,
+                granted_scopes: vec![],
+                allow_session_prefix: None,
+                trust_client_for_run: false,
+            },
+        );
+        assert!(!accepted);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn approval_stop_cancel_and_respond_emit_exact_resolution_reasons() {
+        let (rt, dir) = make_test_runtime();
+        let mut rx_req = rt.subscribe_approvals();
+        let mut rx_res = rt.subscribe_approval_resolutions();
+
+        // 1. Normal response emits `Responded` and rejects duplicate clicks
+        let rt_c = Arc::clone(&rt);
+        let w1 = tokio::spawn(async move {
+            rt_c.request_ui_approval(sample_tool_confirm(), 30).await
+        });
+        let req1 = rx_req.recv().await.unwrap();
+        assert!(rt.respond_approval(
+            &req1.request_id,
+            McpApprovalDecision {
+                approved: true,
+                granted_scopes: vec![],
+                allow_session_prefix: None,
+                trust_client_for_run: false,
+            },
+        ));
+        assert!(!rt.respond_approval(
+            &req1.request_id,
+            McpApprovalDecision {
+                approved: true,
+                granted_scopes: vec![],
+                allow_session_prefix: None,
+                trust_client_for_run: false,
+            },
+        ));
+        let ev1 = rx_res.recv().await.unwrap();
+        assert_eq!(ev1.request_id, req1.request_id);
+        assert_eq!(ev1.reason, McpApprovalResolutionReason::Responded);
+        assert!(w1.await.unwrap().is_ok());
+
+        // 2. Stopping MCP control server emits `ServerStopped` and fails waiter
+        let rt_c = Arc::clone(&rt);
+        let w2 = tokio::spawn(async move {
+            rt_c.request_ui_approval(sample_tool_confirm(), 30).await
+        });
+        let req2 = rx_req.recv().await.unwrap();
+        rt.stop_control_server();
+        let ev2 = rx_res.recv().await.unwrap();
+        assert_eq!(ev2.request_id, req2.request_id);
+        assert_eq!(ev2.reason, McpApprovalResolutionReason::ServerStopped);
+        assert!(w2.await.unwrap().is_err());
+        assert!(!rt.respond_approval(
+            &req2.request_id,
+            McpApprovalDecision {
+                approved: true,
+                granted_scopes: vec![],
+                allow_session_prefix: None,
+                trust_client_for_run: false,
+            },
+        ));
+
+        // 3. Dropping/aborting waiter task emits `Cancelled` via Drop guard
+        let rt_c = Arc::clone(&rt);
+        let w3 = tokio::spawn(async move {
+            rt_c.request_ui_approval(sample_tool_confirm(), 30).await
+        });
+        let req3 = rx_req.recv().await.unwrap();
+        w3.abort();
+        let _ = w3.await;
+        let ev3 = tokio::time::timeout(Duration::from_secs(2), rx_res.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ev3.request_id, req3.request_id);
+        assert_eq!(ev3.reason, McpApprovalResolutionReason::Cancelled);
+        assert!(!rt.respond_approval(
+            &req3.request_id,
+            McpApprovalDecision {
+                approved: true,
+                granted_scopes: vec![],
+                allow_session_prefix: None,
+                trust_client_for_run: false,
+            },
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

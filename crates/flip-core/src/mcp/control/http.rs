@@ -201,7 +201,9 @@ mod tests {
     use crate::store::{Store, new_uuid_v7};
 
     use super::super::cluster::*;
-    use super::super::{McpApprovalKind, McpApprovalRequest};
+    use super::super::{
+        McpApprovalKind, McpApprovalRequest, McpApprovalResolutionReason, McpApprovalResolvedEvent,
+    };
     use super::*;
     use crate::keychain::InMemoryKeychain;
     use crate::paths::FlipPaths;
@@ -398,6 +400,7 @@ mod tests {
         let auth_ev = McpApprovalRequest {
             request_id: "req-1".into(),
             timeout_secs: 60,
+            expires_at_ms: 1_760_000_060_000,
             detail: McpApprovalKind::ClientAuthorize {
                 caller: McpCallerIdentity {
                     client_name: "codex".into(),
@@ -414,10 +417,19 @@ mod tests {
             },
         };
         let v = serde_json::to_value(&auth_ev).unwrap();
+        assert_eq!(v["expiresAtMs"], 1_760_000_060_000u64);
         assert_eq!(v["detail"]["kind"], "clientAuthorize");
         assert_eq!(v["detail"]["requestedTool"], "list_groups");
         assert_eq!(v["detail"]["requiredScope"], "hosts:read");
         assert_eq!(v["detail"]["suggestedScopes"][0], "hosts:read");
+
+        let resolved_ev = McpApprovalResolvedEvent {
+            request_id: "req-1".into(),
+            reason: McpApprovalResolutionReason::TimedOut,
+        };
+        let rv = serde_json::to_value(&resolved_ev).unwrap();
+        assert_eq!(rv["requestId"], "req-1");
+        assert_eq!(rv["reason"], "timed_out");
 
         let confirm_ev = McpApprovalKind::ToolConfirm {
             client_id: "c1".into(),

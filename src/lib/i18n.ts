@@ -587,6 +587,8 @@ const zhCN = {
   'mcp.allowOnce': '仅本次允许',
   'mcp.allowWithPrefix': '允许并记住会话前缀',
   'mcp.timeoutIn': '剩余确认时间',
+  'mcp.approvalExpiredBadge': '已失效',
+  'mcp.approvalExpired': '该 MCP 审批已失效（可能已超时、已处理或服务已停止）',
 
   // UI/UE 2035 Design System
   'nav.quickJump': '快速跳转…',
@@ -1502,6 +1504,8 @@ const en: Record<I18nKey, string> = {
   'mcp.allowOnce': 'Allow Once',
   'mcp.allowWithPrefix': 'Allow & Remember Prefix',
   'mcp.timeoutIn': 'Timeout in',
+  'mcp.approvalExpiredBadge': 'Expired',
+  'mcp.approvalExpired': 'This MCP approval is no longer active (timed out, already handled, or server stopped)',
 
   // UI/UE 2035 Design System
   'nav.quickJump': 'Quick jump…',

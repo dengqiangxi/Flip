@@ -5,12 +5,18 @@ import {
   type McpApprovalRequest,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import {
+  DEFAULT_APPROVAL_EXPIRE_FALLBACK_GRACE_MS,
+  computeApprovalRemainingMs,
+  computeApprovalRemainingSecs,
+} from '../lib/mcpApproval';
 
 interface McpApprovalModalProps {
   request: McpApprovalRequest | null;
   queueLength: number;
   t: (key: I18nKey) => string;
   onRespond: (requestId: string, decision: McpApprovalDecision) => Promise<void>;
+  onDismissExpired: (requestId: string) => void;
 }
 
 export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
@@ -18,6 +24,7 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
   queueLength,
   t,
   onRespond,
+  onDismissExpired,
 }) => {
   const [selectedScopes, setSelectedScopes] = useState<string[]>([]);
   const [rememberPrefix, setRememberPrefix] = useState(false);
@@ -28,7 +35,7 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
     if (!request) return;
     setSubmitting(false);
     setRememberPrefix(false);
-    setRemainingSecs(request.timeoutSecs);
+    setRemainingSecs(computeApprovalRemainingSecs(request));
     if (request.detail.kind === 'clientAuthorize') {
       // Minimal default scopes from backend (`hosts:read`, `sessions:read`)
       setSelectedScopes([...(request.detail.suggestedScopes ?? [])]);
@@ -39,25 +46,23 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
 
   useEffect(() => {
     if (!request) return;
-    const timer = window.setInterval(() => {
-      setRemainingSecs((prev) => (prev > 0 ? prev - 1 : 0));
-    }, 1000);
-    // Auto-dismiss 1s after backend approval_timeout_secs expires so timed-out cards never block the queue
-    const autoDismiss = window.setTimeout(
-      () => {
-        void onRespond(request.requestId, {
-          approved: false,
-          grantedScopes: [],
-          allowSessionPrefix: null,
-        });
-      },
-      (request.timeoutSecs + 1) * 1000,
-    );
+    const syncRemaining = () => {
+      setRemainingSecs(computeApprovalRemainingSecs(request));
+    };
+    syncRemaining();
+    const timer = window.setInterval(syncRemaining, 250);
+    // Defensive local fallback only: backend emits `mcp_approval_resolved` on timeout/stop/cancel.
+    // Never fabricate a deny RPC here to avoid racing with a late user click or backend resolution.
+    const fallbackDelayMs =
+      computeApprovalRemainingMs(request) + DEFAULT_APPROVAL_EXPIRE_FALLBACK_GRACE_MS;
+    const fallbackDismiss = window.setTimeout(() => {
+      onDismissExpired(request.requestId);
+    }, fallbackDelayMs);
     return () => {
       window.clearInterval(timer);
-      window.clearTimeout(autoDismiss);
+      window.clearTimeout(fallbackDismiss);
     };
-  }, [request, onRespond]);
+  }, [request, onDismissExpired]);
 
   useEffect(() => {
     if (!request) return;
@@ -66,6 +71,10 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
         e.preventDefault();
         e.stopPropagation();
         if (!submitting) {
+          if (computeApprovalRemainingSecs(request) <= 0) {
+            onDismissExpired(request.requestId);
+            return;
+          }
           setSubmitting(true);
           void onRespond(request.requestId, {
             approved: false,
@@ -77,12 +86,18 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [request, submitting, onRespond]);
+  }, [request, submitting, onRespond, onDismissExpired]);
 
   if (!request) return null;
 
+  const isExpired = remainingSecs <= 0;
+
   const handleDeny = () => {
     if (submitting) return;
+    if (isExpired) {
+      onDismissExpired(request.requestId);
+      return;
+    }
     setSubmitting(true);
     void onRespond(request.requestId, {
       approved: false,
@@ -100,7 +115,7 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
     };
 
     const handleApprove = () => {
-      if (submitting) return;
+      if (submitting || isExpired) return;
       setSubmitting(true);
       void onRespond(request.requestId, {
         approved: true,
@@ -117,8 +132,8 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
               {t('mcp.approveClientTitle')}{' '}
               {queueLength > 1 && <span className="mini-tag">+{queueLength - 1}</span>}
             </h3>
-            <span className="mini-tag">
-              {t('mcp.timeoutIn')}: {remainingSecs}s
+            <span className={`mini-tag ${isExpired ? 'text-danger' : ''}`}>
+              {isExpired ? t('mcp.approvalExpiredBadge') : `${t('mcp.timeoutIn')}: ${remainingSecs}s`}
             </span>
           </div>
 
@@ -208,7 +223,7 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
             <button
               type="button"
               className="btn-primary"
-              disabled={submitting || selectedScopes.length === 0}
+              disabled={submitting || isExpired || selectedScopes.length === 0}
               onClick={handleApprove}
             >
               {t('mcp.approveClientBtn')}
@@ -228,7 +243,7 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
   const allowPrefixChecked = canRememberPrefix && rememberPrefix;
 
   const handleConfirmTool = (trustClientForRun = false) => {
-    if (submitting) return;
+    if (submitting || isExpired) return;
     setSubmitting(true);
     void onRespond(request.requestId, {
       approved: true,
@@ -246,8 +261,8 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
             {t('mcp.approveToolTitle')}{' '}
             {queueLength > 1 && <span className="mini-tag">+{queueLength - 1}</span>}
           </h3>
-          <span className="mini-tag">
-            {t('mcp.timeoutIn')}: {remainingSecs}s
+          <span className={`mini-tag ${isExpired ? 'text-danger' : ''}`}>
+            {isExpired ? t('mcp.approvalExpiredBadge') : `${t('mcp.timeoutIn')}: ${remainingSecs}s`}
           </span>
         </div>
 
@@ -357,7 +372,7 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
             <button
               type="button"
               className="btn-secondary"
-              disabled={submitting}
+              disabled={submitting || isExpired}
               onClick={() => handleConfirmTool(true)}
             >
               {t('mcp.trustClientForRun')}
@@ -368,7 +383,7 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
             className={
               isProdTarget || d.dangerous || d.hasMetacharacters ? 'btn-danger' : 'btn-primary'
             }
-            disabled={submitting}
+            disabled={submitting || isExpired}
             onClick={() => handleConfirmTool(false)}
           >
             {allowPrefixChecked ? t('mcp.allowWithPrefix') : t('mcp.allowOnce')}

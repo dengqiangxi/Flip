@@ -1479,12 +1479,26 @@ impl McpRuntime {
                     }
                 }
 
-                let (summary, output_groups, outliers) = summarize_broadcast_results(
-                    &results,
-                    strategy,
-                    skipped.len(),
-                    aborted_by_fail_fast,
-                );
+                let failed_host_labels: Vec<String> = failed_hosts
+                    .iter()
+                    .map(|v| {
+                        v.get("hostLabel")
+                            .and_then(|s| s.as_str())
+                            .or_else(|| v.get("sessionId").and_then(|s| s.as_str()))
+                            .or_else(|| v.get("hostId").and_then(|s| s.as_str()))
+                            .unwrap_or("unknown-host")
+                            .to_string()
+                    })
+                    .collect();
+
+                let (summary, output_groups, outliers, truncated_hosts) =
+                    summarize_broadcast_results(
+                        &results,
+                        &failed_host_labels,
+                        strategy,
+                        skipped.len(),
+                        aborted_by_fail_fast,
+                    );
 
                 McpControlRpcResponse::success(serde_json::json!({
                     "command": cmd_trim,
@@ -1494,6 +1508,7 @@ impl McpRuntime {
                     "summary": summary,
                     "outputGroups": output_groups,
                     "outliers": outliers,
+                    "truncatedHosts": truncated_hosts,
                     "results": results,
                     "skipped": skipped,
                     "failedHosts": failed_hosts,

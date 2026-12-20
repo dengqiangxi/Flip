@@ -54,6 +54,7 @@ import type {
   LiveWindowLayoutSnapshot,
   McpApprovalDecision,
   McpApprovalRequest,
+  McpApprovalResolvedEvent,
   McpAuditLogRecord,
   McpClientConfigSnippet,
   McpClientPolicy,
@@ -1086,6 +1087,12 @@ export function onMcpApprovalRequested(
   handler: (req: McpApprovalRequest) => void,
 ): Promise<UnlistenFn> {
   return listen<McpApprovalRequest>('mcp_approval_requested', (ev) => handler(ev.payload));
+}
+
+export function onMcpApprovalResolved(
+  handler: (ev: McpApprovalResolvedEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<McpApprovalResolvedEvent>('mcp_approval_resolved', (ev) => handler(ev.payload));
 }
 
 export function onMcpSessionOpened(

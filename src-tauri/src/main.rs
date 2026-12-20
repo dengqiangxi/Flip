@@ -703,6 +703,14 @@ fn main() {
                 }
             });
 
+            let handle_mcp_appr_resolved = app.handle().clone();
+            let mut rx_mcp_appr_resolved = mcp.subscribe_approval_resolutions();
+            tauri::async_runtime::spawn(async move {
+                while let Ok(ev) = rx_mcp_appr_resolved.recv().await {
+                    let _ = handle_mcp_appr_resolved.emit("mcp_approval_resolved", ev);
+                }
+            });
+
             let handle_mcp_sess = app.handle().clone();
             let mut rx_mcp_sess = mcp.subscribe_mcp_sessions();
             tauri::async_runtime::spawn(async move {

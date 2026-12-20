@@ -1062,6 +1062,8 @@ pub struct BroadcastOutputGroup {
     pub count: usize,
     pub exit_code: Option<i32>,
     pub timed_out: bool,
+    #[serde(default)]
+    pub truncated: bool,
     pub hosts: Vec<String>,
     pub sample_output: String,
 }
@@ -1070,20 +1072,26 @@ pub struct BroadcastOutputGroup {
 #[serde(rename_all = "camelCase")]
 pub struct BroadcastExecutionSummary {
     pub total: usize,
+    pub target_total: usize,
     pub succeeded: usize,
     pub failed: usize,
+    pub failed_hosts: usize,
     pub timed_out: usize,
+    pub truncated: usize,
     pub skipped: usize,
+    pub all_complete: bool,
     pub all_identical: bool,
     pub unique_output_groups: usize,
     pub strategy: String,
     pub aborted_by_fail_fast: bool,
 }
 
-/// Group multi-host command outputs by `(exit_code, timed_out, normalized_output)` so AI and
-/// operators immediately see whether a cluster is consistent and which outlier hosts diverged.
+/// Group multi-host command outputs by `(exit_code, timed_out, truncated, normalized_output)` so AI
+/// and operators immediately distinguish execution success, output completeness, and full cluster
+/// consistency—including hosts that failed before command execution (e.g. SSH connect failures).
 pub fn summarize_broadcast_results(
     results: &[BroadcastHostCommandResult],
+    failed_host_labels: &[String],
     strategy: &str,
     skipped_count: usize,
     aborted_by_fail_fast: bool,
@@ -1091,18 +1099,30 @@ pub fn summarize_broadcast_results(
     BroadcastExecutionSummary,
     Vec<BroadcastOutputGroup>,
     Vec<String>,
+    Vec<String>,
 ) {
     let mut succeeded = 0usize;
     let mut failed = 0usize;
     let mut timed_out = 0usize;
+    let mut truncated_count = 0usize;
+    let mut exec_errors = 0usize;
+    let mut truncated_host_set: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
 
-    // Key: (exit_code, timed_out, error_or_trimmed_output) -> index in `groups`
-    let mut group_index: std::collections::HashMap<(Option<i32>, bool, String), usize> =
+    // Key: (exit_code, timed_out, truncated, error_or_trimmed_output) -> index in `groups`
+    let mut group_index: std::collections::HashMap<(Option<i32>, bool, bool, String), usize> =
         std::collections::HashMap::new();
     let mut groups: Vec<BroadcastOutputGroup> = Vec::new();
 
     for r in results {
         let is_ok = r.error.is_none() && !r.timed_out && r.exit_code == Some(0);
+        if r.error.is_some() {
+            exec_errors += 1;
+        }
+        if r.truncated {
+            truncated_count += 1;
+            truncated_host_set.insert(r.host_label.clone());
+        }
         if r.timed_out {
             timed_out += 1;
             failed += 1;
@@ -1117,7 +1137,7 @@ pub fn summarize_broadcast_results(
         } else {
             r.output.trim().to_string()
         };
-        let key = (r.exit_code, r.timed_out, norm.clone());
+        let key = (r.exit_code, r.timed_out, r.truncated, norm.clone());
         if let Some(&idx) = group_index.get(&key) {
             groups[idx].count += 1;
             groups[idx].hosts.push(r.host_label.clone());
@@ -1137,21 +1157,26 @@ pub fn summarize_broadcast_results(
                 count: 1,
                 exit_code: r.exit_code,
                 timed_out: r.timed_out,
+                truncated: r.truncated,
                 hosts: vec![r.host_label.clone()],
                 sample_output: sample,
             });
         }
     }
 
-    // Sort descending by count, preferring exit_code == Some(0) on ties, then host name
+    // Sort descending by count, preferring complete exit-0 groups on ties, then host name
     groups.sort_by(|a, b| {
+        let a_healthy_complete = a.exit_code == Some(0) && !a.timed_out && !a.truncated;
+        let b_healthy_complete = b.exit_code == Some(0) && !b.timed_out && !b.truncated;
         b.count
             .cmp(&a.count)
+            .then_with(|| b_healthy_complete.cmp(&a_healthy_complete))
             .then_with(|| (b.exit_code == Some(0)).cmp(&(a.exit_code == Some(0))))
             .then_with(|| a.hosts.first().cmp(&b.hosts.first()))
     });
 
-    // Outliers: any host outside the majority group (when > 1 distinct group) OR any failed/timed_out host
+    // Outliers: any host outside the majority group (when > 1 distinct group), any failed/timed_out
+    // host, or any host that failed before execution (connect/session failure).
     let mut outlier_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     if groups.len() > 1 {
         for g in groups.iter().skip(1) {
@@ -1165,21 +1190,48 @@ pub fn summarize_broadcast_results(
             outlier_set.insert(r.host_label.clone());
         }
     }
+    for label in failed_host_labels {
+        let trimmed = label.trim();
+        if !trimmed.is_empty() {
+            outlier_set.insert(trimmed.to_string());
+        }
+    }
 
-    let all_identical = !results.is_empty() && groups.len() == 1 && failed == 0 && skipped_count == 0;
+    let failed_hosts_count = failed_host_labels.len();
+    let target_total = results.len() + skipped_count + failed_hosts_count;
+    let all_complete = !results.is_empty()
+        && failed_hosts_count == 0
+        && skipped_count == 0
+        && timed_out == 0
+        && truncated_count == 0
+        && exec_errors == 0;
+    let all_identical = all_complete
+        && failed == 0
+        && succeeded == results.len()
+        && groups.len() == 1;
+
     let summary = BroadcastExecutionSummary {
         total: results.len(),
+        target_total,
         succeeded,
         failed,
+        failed_hosts: failed_hosts_count,
         timed_out,
+        truncated: truncated_count,
         skipped: skipped_count,
+        all_complete,
         all_identical,
         unique_output_groups: groups.len(),
         strategy: strategy.to_string(),
         aborted_by_fail_fast,
     };
 
-    (summary, groups, outlier_set.into_iter().collect())
+    (
+        summary,
+        groups,
+        outlier_set.into_iter().collect(),
+        truncated_host_set.into_iter().collect(),
+    )
 }
 
 #[cfg(test)]
@@ -1343,16 +1395,103 @@ mod tests {
             mk("es-03", Some(1), "disk 96% full", false),
             mk("es-04", None, "", true),
         ];
-        let (summary, groups, outliers) =
-            summarize_broadcast_results(&results, "parallel", 0, false);
+        let (summary, groups, outliers, truncated_hosts) =
+            summarize_broadcast_results(&results, &[], "parallel", 0, false);
         assert_eq!(summary.total, 4);
+        assert_eq!(summary.target_total, 4);
         assert_eq!(summary.succeeded, 2);
         assert_eq!(summary.failed, 2);
+        assert_eq!(summary.failed_hosts, 0);
         assert_eq!(summary.timed_out, 1);
+        assert_eq!(summary.truncated, 0);
+        assert!(!summary.all_complete);
         assert!(!summary.all_identical);
         assert_eq!(summary.unique_output_groups, 3);
         assert_eq!(groups[0].count, 2);
         assert_eq!(groups[0].hosts, vec!["es-01", "es-02"]);
         assert_eq!(outliers, vec!["es-03", "es-04"]);
+        assert!(truncated_hosts.is_empty());
+    }
+
+    #[test]
+    fn summarize_broadcast_results_handles_truncated_and_failed_hosts_honestly() {
+        let mk = |label: &str, code: Option<i32>, out: &str, truncated: bool| {
+            BroadcastHostCommandResult {
+                session_id: format!("sid-{label}"),
+                host_id: Some(format!("hid-{label}")),
+                host_label: label.into(),
+                exit_code: code,
+                output: out.into(),
+                bytes: out.len(),
+                truncated,
+                timed_out: false,
+                duration_ms: 15,
+                error: None,
+            }
+        };
+
+        // 1. Both hosts succeeded (exit 0) with identical retained prefix, but both were truncated:
+        //    execution succeeded, yet completeness & full consistency MUST be false.
+        let both_trunc = vec![
+            mk("prod-01", Some(0), "same prefix", true),
+            mk("prod-02", Some(0), "same prefix", true),
+        ];
+        let (s1, g1, o1, th1) = summarize_broadcast_results(&both_trunc, &[], "parallel", 0, false);
+        assert_eq!(s1.succeeded, 2);
+        assert_eq!(s1.failed, 0);
+        assert_eq!(s1.truncated, 2);
+        assert!(!s1.all_complete);
+        assert!(!s1.all_identical);
+        assert_eq!(g1.len(), 1);
+        assert!(g1[0].truncated);
+        assert!(o1.is_empty());
+        assert_eq!(th1, vec!["prod-01", "prod-02"]);
+
+        // 2. Complete vs truncated with same text MUST NOT merge into the same output group.
+        let mixed_trunc = vec![
+            mk("prod-01", Some(0), "same prefix", false),
+            mk("prod-02", Some(0), "same prefix", true),
+        ];
+        let (s2, g2, o2, th2) =
+            summarize_broadcast_results(&mixed_trunc, &[], "parallel", 0, false);
+        assert_eq!(s2.succeeded, 2);
+        assert_eq!(s2.truncated, 1);
+        assert!(!s2.all_complete);
+        assert!(!s2.all_identical);
+        assert_eq!(g2.len(), 2);
+        assert!(!g2[0].truncated, "complete exit-0 group should sort first on tie");
+        assert_eq!(g2[0].hosts, vec!["prod-01"]);
+        assert_eq!(o2, vec!["prod-02"]);
+        assert_eq!(th2, vec!["prod-02"]);
+
+        // 3. Pre-execution failed host (e.g. SSH connect failure) prevents allIdentical / allComplete
+        //    and appears in outliers + targetTotal.
+        let ok_two = vec![
+            mk("prod-01", Some(0), "running", false),
+            mk("prod-02", Some(0), "running", false),
+        ];
+        let failed_pre = vec!["prod-03".to_string()];
+        let (s3, g3, o3, th3) =
+            summarize_broadcast_results(&ok_two, &failed_pre, "parallel", 0, false);
+        assert_eq!(s3.total, 2);
+        assert_eq!(s3.target_total, 3);
+        assert_eq!(s3.succeeded, 2);
+        assert_eq!(s3.failed, 0);
+        assert_eq!(s3.failed_hosts, 1);
+        assert!(!s3.all_complete);
+        assert!(!s3.all_identical);
+        assert_eq!(g3.len(), 1);
+        assert_eq!(o3, vec!["prod-03"]);
+        assert!(th3.is_empty());
+
+        // 4. All targets executed, exit 0, complete, identical -> both allComplete and allIdentical are true.
+        let (s4, g4, o4, th4) = summarize_broadcast_results(&ok_two, &[], "parallel", 0, false);
+        assert_eq!(s4.total, 2);
+        assert_eq!(s4.target_total, 2);
+        assert!(s4.all_complete);
+        assert!(s4.all_identical);
+        assert_eq!(g4.len(), 1);
+        assert!(o4.is_empty());
+        assert!(th4.is_empty());
     }
 }

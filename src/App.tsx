@@ -41,6 +41,11 @@ import type {
 } from './types';
 import { createTranslator } from './lib/i18n';
 import {
+  enqueueMcpApproval,
+  pruneExpiredMcpApprovals,
+  removeMcpApprovalById,
+} from './lib/mcpApproval';
+import {
   cancelTrzsz,
   checkCursorOutsideWindow,
   checkForUpdates,
@@ -80,6 +85,7 @@ import {
   onConfirmCloseRequested,
   onConnectionLog,
   onMcpApprovalRequested,
+  onMcpApprovalResolved,
   onMcpFocusSession,
   onMcpSessionOpened,
   onMcpSplitGroupOpened,
@@ -705,6 +711,7 @@ export const App: React.FC = () => {
     let unlistenTrzszProg: (() => void) | null = null;
     let unlistenPf: (() => void) | null = null;
     let unlistenMcpApproval: (() => void) | null = null;
+    let unlistenMcpApprovalResolved: (() => void) | null = null;
     let unlistenMcpSession: (() => void) | null = null;
     let unlistenMcpFocus: (() => void) | null = null;
     let unlistenMcpSplit: (() => void) | null = null;
@@ -740,6 +747,7 @@ export const App: React.FC = () => {
           uTrzszProg,
           uPf,
           uMcpApproval,
+          uMcpApprovalResolved,
           uMcpSession,
           uMcpFocus,
           uMcpSplit,
@@ -932,7 +940,11 @@ export const App: React.FC = () => {
           }),
           onMcpApprovalRequested((req) => {
             if (IS_SECONDARY_WINDOW) return;
-            setMcpApprovalQueue((prev) => [...prev, req]);
+            setMcpApprovalQueue((prev) => enqueueMcpApproval(pruneExpiredMcpApprovals(prev), req));
+          }),
+          onMcpApprovalResolved((ev) => {
+            if (IS_SECONDARY_WINDOW) return;
+            setMcpApprovalQueue((prev) => removeMcpApprovalById(prev, ev.requestId));
           }),
           onMcpSessionOpened((ev) => {
             if (IS_SECONDARY_WINDOW) return;
@@ -1144,6 +1156,7 @@ export const App: React.FC = () => {
         unlistenTrzszProg = uTrzszProg;
         unlistenPf = uPf;
         unlistenMcpApproval = uMcpApproval;
+        unlistenMcpApprovalResolved = uMcpApprovalResolved;
         unlistenMcpSession = uMcpSession;
         unlistenMcpFocus = uMcpFocus;
         unlistenMcpSplit = uMcpSplit;
@@ -1158,6 +1171,7 @@ export const App: React.FC = () => {
           unlistenTrzszProg();
           unlistenPf();
           unlistenMcpApproval();
+          unlistenMcpApprovalResolved();
           unlistenMcpSession();
           unlistenMcpFocus();
           unlistenMcpSplit();
@@ -1385,6 +1399,7 @@ export const App: React.FC = () => {
       unlistenTrzszProg?.();
       unlistenPf?.();
       unlistenMcpApproval?.();
+      unlistenMcpApprovalResolved?.();
       unlistenMcpSession?.();
       unlistenMcpFocus?.();
       unlistenMcpSplit?.();
@@ -2802,16 +2817,23 @@ export const App: React.FC = () => {
     [handleSendSnippet],
   );
 
+  const handleDismissExpiredMcpApproval = useCallback((requestId: string) => {
+    setMcpApprovalQueue((prev) => removeMcpApprovalById(prev, requestId));
+  }, []);
+
   const handleRespondMcpApproval = useCallback(
     async (requestId: string, decision: McpApprovalDecision) => {
-      setMcpApprovalQueue((prev) => prev.filter((item) => item.requestId !== requestId));
+      setMcpApprovalQueue((prev) => removeMcpApprovalById(prev, requestId));
       try {
-        await mcpRespondApproval(requestId, decision);
+        const accepted = await mcpRespondApproval(requestId, decision);
+        if (!accepted) {
+          pushToast(t('mcp.approvalExpired'), 'warn');
+        }
       } catch {
-        // timeout or request already resolved
+        pushToast(t('mcp.approvalExpired'), 'warn');
       }
     },
-    [],
+    [pushToast, t],
   );
 
   const handleDropTabToSplit = useCallback(
@@ -4635,6 +4657,7 @@ export const App: React.FC = () => {
         queueLength={mcpApprovalQueue.length}
         t={t}
         onRespond={handleRespondMcpApproval}
+        onDismissExpired={handleDismissExpiredMcpApproval}
       />
 
       {historyOpen && (

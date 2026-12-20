@@ -414,8 +414,7 @@ pub(super) async fn run_command_in_session_arc(
 
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     let mut offset = start_off;
-    let mut collected = Vec::<u8>::new();
-    let mut truncated = false;
+    let mut collector = BoundedMarkerCollector::new(start_marker, end_marker, max_bytes);
 
     while Instant::now() < deadline {
         if let Ok(cur) = sessions.get_session(&sid)
@@ -428,76 +427,27 @@ pub(super) async fn run_command_in_session_arc(
         }
         if let Ok((chunk, next_off, gap)) = sessions.read_output_since(&sid, offset) {
             offset = next_off;
-            if gap {
-                truncated = true;
-            }
-            if !chunk.is_empty() {
-                collected.extend_from_slice(&chunk);
-                let text_now = String::from_utf8_lossy(&collected);
-                let needle = format!("\n{end_marker}:");
-                if let Some(pos) = text_now.rfind(&needle) {
-                    let after = &text_now[pos + needle.len()..];
-                    if let Some(nl) = after.find('\n') {
-                        let code_str = after[..nl].trim();
-                        if let Ok(parsed_code) = code_str.parse::<i32>() {
-                            let slice_end =
-                                if pos > 0 && text_now.as_bytes()[pos - 1] == b'\r' {
-                                    pos - 1
-                                } else {
-                                    pos
-                                };
-                            let mut final_out = clean_run_command_output(
-                                &text_now[..slice_end],
-                                Some(&start_marker),
-                                &end_marker,
-                                strip_ansi,
-                            );
-                            if final_out.len() > max_bytes {
-                                let mut cut = max_bytes;
-                                while cut > 0 && !final_out.is_char_boundary(cut) {
-                                    cut -= 1;
-                                }
-                                final_out.truncate(cut);
-                                truncated = true;
-                            }
-                            let bytes = final_out.len();
-                            return BroadcastHostCommandResult {
-                                session_id: sid,
-                                host_id,
-                                host_label,
-                                exit_code: Some(parsed_code),
-                                output: final_out,
-                                bytes,
-                                truncated,
-                                timed_out: false,
-                                duration_ms: started.elapsed().as_millis() as u64,
-                                error: None,
-                            };
-                        }
-                    }
-                }
-                if collected.len() > max_bytes.saturating_add(4096) {
-                    let keep = max_bytes.saturating_add(1024);
-                    let drop_n = collected.len().saturating_sub(keep);
-                    collected.drain(..drop_n);
-                    truncated = true;
-                }
+            if let Some(parsed_code) = collector.push_chunk(&chunk, gap) {
+                let (final_out, truncated) = collector.finish(strip_ansi);
+                let bytes = final_out.len();
+                return BroadcastHostCommandResult {
+                    session_id: sid,
+                    host_id,
+                    host_label,
+                    exit_code: Some(parsed_code),
+                    output: final_out,
+                    bytes,
+                    truncated,
+                    timed_out: false,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    error: None,
+                };
             }
         }
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
 
-    let raw_str = String::from_utf8_lossy(&collected);
-    let mut out_str =
-        clean_run_command_output(&raw_str, Some(&start_marker), &end_marker, strip_ansi);
-    if out_str.len() > max_bytes {
-        let mut cut = max_bytes;
-        while cut > 0 && !out_str.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        out_str.truncate(cut);
-        truncated = true;
-    }
+    let (out_str, truncated) = collector.finish(strip_ansi);
     let bytes = out_str.len();
     BroadcastHostCommandResult {
         session_id: sid,
@@ -510,6 +460,173 @@ pub(super) async fn run_command_in_session_arc(
         timed_out: true,
         duration_ms: started.elapsed().as_millis() as u64,
         error: None,
+    }
+}
+
+const PRE_START_SCAN_CAP: usize = 64 * 1024;
+const BODY_CAPTURE_SLACK_BYTES: usize = 4096;
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn trim_partial_end_marker_suffix<'a>(slice: &'a str, end_needle: &str) -> &'a str {
+    let bytes = slice.as_bytes();
+    let needle_bytes = end_needle.as_bytes();
+    let max_len = bytes.len().min(needle_bytes.len());
+    for len in (2..=max_len).rev() {
+        if bytes.ends_with(&needle_bytes[..len]) {
+            let mut cut = bytes.len() - len;
+            if cut > 0 && bytes[cut - 1] == b'\r' {
+                cut -= 1;
+            }
+            if slice.is_char_boundary(cut) {
+                return &slice[..cut];
+            }
+        }
+    }
+    slice
+}
+
+/// Deterministic head-preserving bounded collector for marker-wrapped PTY commands.
+///
+/// Preserves the output prefix starting from `start_marker` up to `max_bytes`, never drops
+/// `start_marker` while streaming large outputs, and keeps scanning a bounded rolling tail
+/// window so `\n<end_marker>:<code>\n` is still detected cleanly.
+pub(crate) struct BoundedMarkerCollector {
+    start_marker: String,
+    end_marker: String,
+    end_needle: String,
+    max_bytes: usize,
+    body_cap: usize,
+    tail_keep: usize,
+    seen_start: bool,
+    body_overflowed: bool,
+    truncated: bool,
+    pre_start: Vec<u8>,
+    body_buf: Vec<u8>,
+    tail_scan: Vec<u8>,
+}
+
+impl BoundedMarkerCollector {
+    pub(crate) fn new(start_marker: String, end_marker: String, max_bytes: usize) -> Self {
+        let end_needle = format!("\n{end_marker}:");
+        let tail_keep = end_needle.len().saturating_add(128).max(256);
+        let body_cap = max_bytes.saturating_add(BODY_CAPTURE_SLACK_BYTES);
+        Self {
+            start_marker,
+            end_marker,
+            end_needle,
+            max_bytes,
+            body_cap,
+            tail_keep,
+            seen_start: false,
+            body_overflowed: false,
+            truncated: false,
+            pre_start: Vec::new(),
+            body_buf: Vec::new(),
+            tail_scan: Vec::new(),
+        }
+    }
+
+    pub(crate) fn push_chunk(&mut self, chunk: &[u8], gap: bool) -> Option<i32> {
+        if gap {
+            self.truncated = true;
+        }
+        if chunk.is_empty() {
+            return None;
+        }
+
+        // Always update bounded rolling tail for end-marker detection, even after body_buf is full
+        // or if a ring-buffer gap evicted `start_marker`.
+        self.tail_scan.extend_from_slice(chunk);
+        if self.tail_scan.len() > self.tail_keep.saturating_mul(2) {
+            let drop_n = self.tail_scan.len().saturating_sub(self.tail_keep);
+            self.tail_scan.drain(..drop_n);
+        }
+
+        if !self.seen_start {
+            self.pre_start.extend_from_slice(chunk);
+            if let Some(pos) = find_subslice(&self.pre_start, self.start_marker.as_bytes()) {
+                self.seen_start = true;
+                let after = self.pre_start.split_off(pos);
+                self.pre_start.clear();
+                self.append_body(&after);
+            } else if self.pre_start.len() > PRE_START_SCAN_CAP {
+                let drop_n = self.pre_start.len().saturating_sub(PRE_START_SCAN_CAP);
+                self.pre_start.drain(..drop_n);
+            }
+        } else {
+            self.append_body(chunk);
+        }
+
+        self.detect_exit_code()
+    }
+
+    fn append_body(&mut self, bytes: &[u8]) {
+        if self.body_overflowed {
+            return;
+        }
+        let remaining = self.body_cap.saturating_sub(self.body_buf.len());
+        if bytes.len() <= remaining {
+            self.body_buf.extend_from_slice(bytes);
+        } else {
+            if remaining > 0 {
+                self.body_buf.extend_from_slice(&bytes[..remaining]);
+            }
+            self.body_overflowed = true;
+            self.truncated = true;
+        }
+    }
+
+    fn detect_exit_code(&self) -> Option<i32> {
+        let tail_str = String::from_utf8_lossy(&self.tail_scan);
+        let pos = tail_str.rfind(&self.end_needle)?;
+        let after = &tail_str[pos + self.end_needle.len()..];
+        let nl = after.find('\n')?;
+        after[..nl].trim().parse::<i32>().ok()
+    }
+
+    pub(crate) fn finish(self, strip_ansi: bool) -> (String, bool) {
+        let source = if self.seen_start {
+            &self.body_buf
+        } else {
+            &self.pre_start
+        };
+        let raw_cow = String::from_utf8_lossy(source);
+        let mut slice: &str = &raw_cow;
+
+        if let Some(pos) = slice.rfind(&self.end_needle) {
+            let cut = if pos > 0 && slice.as_bytes()[pos - 1] == b'\r' {
+                pos - 1
+            } else {
+                pos
+            };
+            slice = &slice[..cut];
+        } else if self.body_overflowed {
+            slice = trim_partial_end_marker_suffix(slice, &self.end_needle);
+        }
+
+        let mut final_out = clean_run_command_output(
+            slice,
+            Some(&self.start_marker),
+            &self.end_marker,
+            strip_ansi,
+        );
+
+        let mut truncated = self.truncated;
+        if final_out.len() > self.max_bytes {
+            let mut cut = self.max_bytes;
+            while cut > 0 && !final_out.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            final_out.truncate(cut);
+            truncated = true;
+        }
+        (final_out, truncated)
     }
 }
 
@@ -1054,5 +1171,107 @@ pub(super) fn sanitize_host_for_mcp(
         "tags": h.tags,
         "lastUsedAt": h.last_used_at,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_marker_collector_preserves_head_and_detects_exit_code_on_huge_output() {
+        let start = "__FS_0123456789abcdef__";
+        let end = "__FE_0123456789abcdef__";
+        let mut collector = BoundedMarkerCollector::new(start.into(), end.into(), 128);
+
+        let mut stream = String::new();
+        stream.push_str(
+            "[ops@prod-01 ~]$  printf '\\n__FS_%s__\\n' '0123456789abcdef'; seq 1 5000; printf '\\n__FE_%s__:%d\\n' '0123456789abcdef' $?\r\n",
+        );
+        stream.push_str(&format!("\r\n{start}\r\n"));
+        for i in 0..8000 {
+            stream.push_str(&format!("LINE_{i:05}_PAYLOAD_DATA\r\n"));
+        }
+        stream.push_str(&format!("\r\n{end}:0\r\n"));
+
+        let mut detected = None;
+        for chunk in stream.as_bytes().chunks(512) {
+            if let Some(code) = collector.push_chunk(chunk, false) {
+                detected = Some(code);
+                break;
+            }
+        }
+        assert_eq!(detected, Some(0));
+
+        let (out, truncated) = collector.finish(true);
+        assert!(truncated, "huge output must be marked truncated");
+        assert!(out.len() <= 128, "output exceeded max_bytes: {}", out.len());
+        assert!(
+            out.starts_with("LINE_00000_PAYLOAD_DATA\nLINE_00001_PAYLOAD_DATA"),
+            "head prefix must be preserved, got: {out:?}"
+        );
+        assert!(!out.contains(start));
+        assert!(!out.contains(end));
+    }
+
+    #[test]
+    fn bounded_marker_collector_handles_split_markers_and_ring_gap() {
+        let start = "__FS_fedcba9876543210__";
+        let end = "__FE_fedcba9876543210__";
+        let mut collector = BoundedMarkerCollector::new(start.into(), end.into(), 1024);
+
+        let stream = format!(
+            "[ops@web ~]$  printf '\\n__FS_%s__\\n' 'fedcba9876543210'; echo ok; printf '\\n__FE_%s__:%d\\n' 'fedcba9876543210' $?\r\n\
+             \r\n{start}\r\n\x1b[32mhello world\x1b[0m\r\n\r\n{end}:7\r\n"
+        );
+        let mut detected = None;
+        for chunk in stream.as_bytes().chunks(3) {
+            if let Some(code) = collector.push_chunk(chunk, false) {
+                detected = Some(code);
+                break;
+            }
+        }
+        assert_eq!(detected, Some(7));
+        let (out, truncated) = collector.finish(true);
+        assert!(!truncated);
+        assert_eq!(out, "hello world");
+
+        // Ring gap drops `start_marker`, leaving only tail output + `end_marker`:
+        // must still finish cleanly with exit code and `truncated = true`.
+        let mut gap_collector = BoundedMarkerCollector::new(start.into(), end.into(), 1024);
+        let post_gap = format!("tail-line-1\r\ntail-line-2\r\n\r\n{end}:0\r\n");
+        let code = gap_collector.push_chunk(post_gap.as_bytes(), true);
+        assert_eq!(code, Some(0));
+        let (gap_out, gap_trunc) = gap_collector.finish(true);
+        assert!(gap_trunc);
+        assert!(gap_out.contains("tail-line-2"));
+        assert!(!gap_out.contains(end));
+    }
+
+    #[test]
+    fn bounded_marker_collector_trims_partial_end_marker_at_overflow_boundary() {
+        let start = "__FS_1122334455667788__";
+        let end = "__FE_1122334455667788__";
+        let max_bytes = 64;
+        let mut collector = BoundedMarkerCollector::new(start.into(), end.into(), max_bytes);
+
+        // Craft ANSI-heavy body so raw bytes overflow `body_cap` right inside `\r\n__FE_1122`
+        let mut payload = format!("{start}\r\n");
+        // Fill almost to body_cap (64 + 4096 = 4160) with ANSI SGR sequences + short visible text
+        let ansi_pad = "\x1b[0m".repeat(1020); // 4080 bytes of pure ANSI
+        payload.push_str(&ansi_pad);
+        payload.push_str("visible-head");
+        // Pad remaining bytes so `\r\n__FE_1122` straddles the 4160-byte cutoff
+        while payload.len() < max_bytes + BODY_CAPTURE_SLACK_BYTES - 8 {
+            payload.push('x');
+        }
+        payload.push_str(&format!("\r\n{end}:0\r\n"));
+
+        let code = collector.push_chunk(payload.as_bytes(), false);
+        assert_eq!(code, Some(0));
+        let (out, truncated) = collector.finish(true);
+        assert!(truncated);
+        assert!(out.starts_with("visible-head"));
+        assert!(!out.contains("__FE_"), "partial end marker leaked: {out:?}");
+    }
 }
 

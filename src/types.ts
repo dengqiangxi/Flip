@@ -1432,7 +1432,19 @@ export type McpApprovalDetail =
 export interface McpApprovalRequest {
   requestId: string;
   timeoutSecs: number;
+  expiresAtMs?: number;
   detail: McpApprovalDetail;
+}
+
+export type McpApprovalResolutionReason =
+  | 'responded'
+  | 'timed_out'
+  | 'server_stopped'
+  | 'cancelled';
+
+export interface McpApprovalResolvedEvent {
+  requestId: string;
+  reason: McpApprovalResolutionReason;
 }
 
 export interface McpApprovalDecision {
