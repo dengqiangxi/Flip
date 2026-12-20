@@ -61,7 +61,7 @@ npm run typecheck
 npm run test
 npm run build
 
-# Full Rust workspace unit + integration tests (152 tests)
+# Full Rust workspace unit + integration tests (155 tests)
 cargo test --workspace
 ```
 

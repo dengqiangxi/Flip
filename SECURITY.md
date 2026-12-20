@@ -6,7 +6,7 @@ Security is a foundational design principle of **Flip**—an SSH workbench and M
 
 | Version | Supported |
 | :--- | :---: |
-| `0.3.x` (`main`, including v0.4 Cluster Workbench) | Yes |
+| `0.4.x` (`main`) | Yes |
 
 ## Reporting a Vulnerability
 
@@ -63,7 +63,7 @@ Flip enforces the following security boundaries by default:
 - **Synchronized approvals & execution guardrails**: Write/execution actions require interactive UI approval backed by server-authoritative `expiresAtMs` deadlines and `mcp_approval_resolved` invalidation events (configurable policy with hard guards for shell metacharacters, destructive commands, and `send_input`). Display-only structured lenses never bypass safety checks. Credentials (passwords, private keys, passphrases, named secrets) are never returned in any MCP tool, resource, or audit log.
 
 ### 5. Unified Redaction, Private Sessions & Built-in AI Outbound Gate
-- **Unified Rust redaction & safe exports**: Command history, batch history, Snippet parameters, cluster outputs (boundary-redacted *before* truncation, while consensus fingerprints compare raw pre-redaction output to avoid false equality), external MCP tool responses (redacted *before* 128 KiB truncation), and AI outbound contexts share the central Rust secret redaction engine. Cluster CSV exports neutralize spreadsheet formula injection (`=`, `+`, `-`, `@`, tab, CR).
+- **Unified Rust redaction & safe exports**: Command history, batch history, Snippet parameters, single-pane exact OSC command captures (boundary-redacted *before* 256 KiB head truncation, skipping alternate-screen TUIs and bounded to 4 MiB FIFO per session), cluster outputs (boundary-redacted *before* truncation, while consensus fingerprints compare raw pre-redaction output to avoid false equality), external MCP tool responses (redacted *before* 128 KiB truncation), and AI outbound contexts share the central Rust secret redaction engine. Cluster and single-pane CSV exports neutralize spreadsheet formula injection (`=`, `+`, `-`, `@`, tab, CR).
 - **Private session & window isolation**: Private sessions (and SFTP sessions inheriting from a private terminal) skip auto/split recording, command/batch history, cluster task history, Snippet parameter memory, SFTP resume checkpoints, and workspace persistence; private SSH/SFTP handles are never implicitly reused by cluster tasks, and private and non-private targets cannot be mixed in batch dispatches. Cluster progress events, snapshots, and CSV exports are scoped to the owning window.
 - **Strictly opt-in AI & bound outbound confirmation**: Zero outbound AI traffic until explicitly enabled in **Settings → AI Assistant** (`⌘I`). Every AI request passes through a mandatory outbound preview & single-use confirmation bound to provider, endpoint, model, and canonical payload hash. Provider API keys are encrypted in the Vault; remote endpoints require `https://` (plaintext `http://` restricted to strict loopback for local Ollama) with HTTP redirects disabled. Generated commands are scanned for destructive patterns and inserted without trailing newlines.
 
