@@ -6,11 +6,13 @@ import {
   FileEdit,
   FolderOpen,
   FolderPlus,
+  Lock,
   MoreHorizontal,
   Pencil,
   RefreshCw,
   Shield,
   Trash2,
+  Unlock,
   Upload,
   X,
 } from 'lucide-react';
@@ -27,11 +29,15 @@ import type {
   SftpEntry,
   SftpSessionInfo,
   SftpTransferProgress,
+  TempProtectionUnlockStatus,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import {
+  getSftpTempUnlock,
+  grantSftpTempUnlock,
   onSftpEditSync,
   pickLocalPath,
+  revokeSftpTempUnlock,
   sftpCancelTransfer,
   sftpCheckConflicts,
   sftpChmod,
@@ -178,6 +184,66 @@ export const SftpView: React.FC<SftpViewProps> = ({
   }, [remoteRowMenu]);
 
   const activeSftp = sftpSessions.find((s) => s.sftpId === activeSftpId) ?? null;
+  const activeSftpHost = activeSftp?.hostId
+    ? (hosts.find((h) => h.id === activeSftp.hostId) ?? null)
+    : null;
+  const activeSftpEnv = activeSftpHost?.effectiveEnvironment ?? activeSftpHost?.environment ?? null;
+  const activeSftpProtection = activeSftpHost?.effectiveProtectionMode ?? 'standard';
+  const isActiveSftpProtected =
+    activeSftpProtection === 'guarded' || activeSftpProtection === 'strict_readonly';
+  const [sftpUnlock, setSftpUnlock] = useState<TempProtectionUnlockStatus | null>(null);
+  const [sftpUnlockRemaining, setSftpUnlockRemaining] = useState<number>(0);
+
+  useEffect(() => {
+    if (!activeSftp || !isActiveSftpProtected) {
+      setSftpUnlock(null);
+      setSftpUnlockRemaining(0);
+      return;
+    }
+    let alive = true;
+    void getSftpTempUnlock(activeSftp.sftpId)
+      .then((st) => {
+        if (!alive) return;
+        setSftpUnlock(st);
+        setSftpUnlockRemaining(st?.remainingSecs ?? 0);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [activeSftp?.sftpId, isActiveSftpProtected]);
+
+  useEffect(() => {
+    if (!sftpUnlock) return;
+    const timer = window.setInterval(() => {
+      const rem = Math.max(0, Math.ceil((sftpUnlock.expiresAtEpochMs - Date.now()) / 1000));
+      setSftpUnlockRemaining(rem);
+      if (rem <= 0) {
+        setSftpUnlock(null);
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [sftpUnlock]);
+
+  const handleToggleSftpUnlock = async () => {
+    if (!activeSftp) return;
+    setErrorMsg(null);
+    try {
+      if (sftpUnlock) {
+        await revokeSftpTempUnlock(activeSftp.sftpId);
+        setSftpUnlock(null);
+        setSftpUnlockRemaining(0);
+        setInfoMsg(t('protect.relock'));
+      } else {
+        const st = await grantSftpTempUnlock(activeSftp.sftpId, 900);
+        setSftpUnlock(st);
+        setSftpUnlockRemaining(st.remainingSecs);
+        setInfoMsg(t('protect.unlockedHint'));
+      }
+    } catch (err) {
+      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+    }
+  };
   const activeSftpRef = useRef(activeSftp);
   activeSftpRef.current = activeSftp;
   const remotePathRef = useRef(remotePath);
@@ -1088,6 +1154,48 @@ export const SftpView: React.FC<SftpViewProps> = ({
                   {t('sftp.remotePane')}
                   {activeSftp ? ` — ${activeSftp.label}` : ''}
                 </strong>
+                {activeSftpEnv === 'prod' && <span className="tab-prod-badge">PROD</span>}
+                {activeSftp && isActiveSftpProtected && (
+                  <button
+                    type="button"
+                    className={`btn-xs ${sftpUnlock ? 'btn-secondary' : 'btn-danger-ghost'}`}
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 4, marginLeft: 4 }}
+                    title={
+                      sftpUnlock
+                        ? `${t('protect.unlockedHint')} — ${t('protect.relock')}`
+                        : t('protect.tempUnlock')
+                    }
+                    onClick={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      void handleToggleSftpUnlock();
+                    }}
+                  >
+                    {sftpUnlock ? (
+                      <>
+                        <Unlock size={11} />
+                        <span className="tabular-nums">
+                          {Math.floor(sftpUnlockRemaining / 60)}:
+                          {String(sftpUnlockRemaining % 60).padStart(2, '0')} · {t('protect.relock')}
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        {activeSftpProtection === 'strict_readonly' ? (
+                          <Lock size={11} />
+                        ) : (
+                          <Shield size={11} />
+                        )}
+                        <span>
+                          {activeSftpProtection === 'strict_readonly'
+                            ? t('protect.badgeStrict')
+                            : t('protect.badgeGuarded')}{' '}
+                          · {t('protect.tempUnlock')}
+                        </span>
+                      </>
+                    )}
+                  </button>
+                )}
               </label>
               {selectedRemotePaths.size > 0 && activeSftp && (
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>

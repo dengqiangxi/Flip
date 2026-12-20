@@ -645,8 +645,85 @@ body,
   background: var(--ui-ok);
 }
 
+.env-dot-unknown {
+  background: var(--ui-text-muted);
+  box-shadow: inset 0 0 0 1.5px var(--ui-warn);
+}
+
 .env-dot-local {
   background: var(--ui-text-muted);
+}
+
+.tab-item.is-env-prod {
+  box-shadow: inset 0 2px 0 color-mix(in srgb, var(--ui-danger) 75%, transparent);
+}
+
+.tab-item.is-env-prod.active {
+  background: color-mix(in srgb, var(--ui-danger) 9%, var(--ui-surface));
+}
+
+.protection-pill {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  padding: 1px 5px;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+
+.protection-pill.is-strict {
+  background: color-mix(in srgb, var(--ui-danger) 16%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ui-danger) 40%, transparent);
+  color: var(--ui-danger);
+}
+
+.protection-pill.is-guarded {
+  background: color-mix(in srgb, var(--ui-warn) 16%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ui-warn) 40%, transparent);
+  color: var(--ui-warn);
+}
+
+.protection-pill.is-unlocked {
+  background: color-mix(in srgb, var(--ui-warn) 22%, transparent);
+  border: 1px dashed var(--ui-warn);
+  color: var(--ui-warn);
+}
+
+.unclassified-banner {
+  border: 1px solid color-mix(in srgb, var(--ui-warn) 45%, var(--ui-border));
+  background: color-mix(in srgb, var(--ui-warn) 8%, var(--ui-surface));
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+  margin-bottom: 10px;
+}
+
+.unclassified-table {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.unclassified-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--ui-surface);
+  border: 1px solid var(--ui-border);
+}
+
+.unclassified-host-info {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
 }
 
 .tab-prod-badge {
@@ -758,6 +835,14 @@ kbd {
 
 .terminal-pane.is-focused {
   border-color: transparent;
+}
+
+.terminal-pane.is-env-prod {
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--ui-danger) 55%, transparent);
+}
+
+.terminal-pane.is-env-prod.is-focused {
+  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--ui-danger) 75%, transparent);
 }
 
 .terminal-host {

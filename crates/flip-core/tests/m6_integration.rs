@@ -128,6 +128,7 @@ async fn m6_rmcp_duplex_e2e_auth_scopes_read_exec_truncation_danger_and_audit() 
             proxy_password: Some(proxy_pass_sentinel.into()),
             clear_proxy_password: false,
             tags: vec!["prod".into(), "api".into()],
+            ..Default::default()
         })
         .unwrap();
 

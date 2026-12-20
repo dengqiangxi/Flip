@@ -338,12 +338,17 @@ pub fn apply_ssh_config_import(
             .iter()
             .find_map(|p| key_path_to_id.get(p).cloned());
 
+        let existing_host = alias_to_host_id
+            .get(&h.alias)
+            .and_then(|eid| store.get_host(eid).ok());
         let saved = store.save_host(&HostInput {
             id: alias_to_host_id.get(&h.alias).cloned(),
             label: h.alias.clone(),
             address: h.address.clone(),
             port: h.port,
-            group_id: None,
+            group_id: existing_host.as_ref().and_then(|e| e.group_id.clone()),
+            environment: existing_host.as_ref().and_then(|e| e.environment),
+            protection_mode: existing_host.as_ref().and_then(|e| e.protection_mode),
             ip_version: None,
             os_name: None,
             ssh_config: SshConfigData {
@@ -447,6 +452,8 @@ pub fn apply_ssh_config_import(
                         address: host_rec.address,
                         port: host_rec.port,
                         group_id: host_rec.group_id,
+                        environment: host_rec.environment,
+                        protection_mode: host_rec.protection_mode,
                         ip_version: host_rec.ip_version,
                         os_name: host_rec.os_name,
                         ssh_config: host_rec.ssh_config,

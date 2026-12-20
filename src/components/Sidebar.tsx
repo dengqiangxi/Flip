@@ -35,17 +35,35 @@ interface SidebarProps {
   onOpenSettings: (tab?: SettingsTab) => void;
 }
 
+const PROD_TOKENS = new Set(['prod', 'prd', 'production', 'online']);
+const STAGING_TOKENS = new Set(['staging', 'stage', 'stg', 'pre', 'preprod', 'uat']);
+const DEV_TOKENS = new Set(['dev', 'devel', 'development', 'test', 'testing', 'qa', 'sandbox', 'local']);
+
 export function inferEnvFromText(text: string): EnvTag {
-  const hay = text.toLowerCase();
-  if (hay.includes('prod') || hay.includes('prd') || hay.includes('online')) return 'prod';
-  if (hay.includes('stag') || hay.includes('stg') || hay.includes('pre') || hay.includes('uat')) {
-    return 'staging';
+  const trimmed = text.trim();
+  if (!trimmed) return 'unknown';
+  if (trimmed.includes('生产') || trimmed.includes('正式')) return 'prod';
+  if (trimmed.includes('预发') || trimmed.includes('灰度')) return 'staging';
+
+  const tokens = trimmed
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+  for (const tok of tokens) {
+    if (PROD_TOKENS.has(tok)) return 'prod';
   }
-  return 'dev';
+  for (const tok of tokens) {
+    if (STAGING_TOKENS.has(tok)) return 'staging';
+  }
+  if (trimmed.includes('开发') || trimmed.includes('测试')) return 'dev';
+  for (const tok of tokens) {
+    if (DEV_TOKENS.has(tok)) return 'dev';
+  }
+  return 'unknown';
 }
 
 export function inferHostEnv(host: HostRecord): EnvTag {
-  return inferEnvFromText(`${host.label} ${host.tags.join(' ')}`);
+  return host.effectiveEnvironment ?? host.environment ?? 'unknown';
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({

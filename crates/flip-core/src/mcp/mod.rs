@@ -1,6 +1,7 @@
 pub mod client;
 pub mod config_gen;
 pub mod control;
+pub mod policy;
 pub mod proxy;
 pub mod store;
 

@@ -35,6 +35,8 @@ import type {
   GroupInput,
   GroupRecord,
   HostChainRecord,
+  HostEnvSuggestion,
+  HostGovernanceUpdateItem,
   HostInput,
   HostRecord,
   IcloudSyncReport,
@@ -52,6 +54,7 @@ import type {
   McpApprovalRequest,
   McpAuditLogRecord,
   McpClientConfigSnippet,
+  McpClientPolicy,
   McpClientRecord,
   McpFocusSessionEvent,
   McpServerHealthReport,
@@ -104,6 +107,7 @@ import type {
   SshKeyGenerateInput,
   SshKeyImportInput,
   SshKeyRecord,
+  TempProtectionUnlockStatus,
   TermiusImportPreview,
   TermiusImportResult,
   ThemeDefinition,
@@ -164,6 +168,16 @@ export function deleteHost(id: string): Promise<void> {
 
 export function resolveHostConfig(hostId: string): Promise<MergedHostConfig> {
   return invoke<MergedHostConfig>('resolve_host_config', { hostId });
+}
+
+export function listUnclassifiedHosts(): Promise<HostEnvSuggestion[]> {
+  return invoke<HostEnvSuggestion[]>('list_unclassified_hosts_cmd');
+}
+
+export function batchUpdateHostGovernance(
+  updates: HostGovernanceUpdateItem[],
+): Promise<number> {
+  return invoke<number>('batch_update_host_governance_cmd', { updates });
 }
 
 export function listIdentities(): Promise<IdentityRecord[]> {
@@ -358,6 +372,44 @@ export function setSessionPrivateMode(
     enabled,
     deletePriorRecording,
   });
+}
+
+export function grantSessionTempUnlock(
+  sessionId: string,
+  durationSecs = 900,
+): Promise<TempProtectionUnlockStatus> {
+  return invoke<TempProtectionUnlockStatus>('grant_session_temp_unlock_cmd', {
+    sessionId,
+    durationSecs,
+  });
+}
+
+export function revokeSessionTempUnlock(sessionId: string): Promise<void> {
+  return invoke<void>('revoke_session_temp_unlock_cmd', { sessionId });
+}
+
+export function getSessionTempUnlock(
+  sessionId: string,
+): Promise<TempProtectionUnlockStatus | null> {
+  return invoke<TempProtectionUnlockStatus | null>('get_session_temp_unlock_cmd', { sessionId });
+}
+
+export function grantSftpTempUnlock(
+  sftpId: string,
+  durationSecs = 900,
+): Promise<TempProtectionUnlockStatus> {
+  return invoke<TempProtectionUnlockStatus>('grant_sftp_temp_unlock_cmd', {
+    sftpId,
+    durationSecs,
+  });
+}
+
+export function revokeSftpTempUnlock(sftpId: string): Promise<void> {
+  return invoke<void>('revoke_sftp_temp_unlock_cmd', { sftpId });
+}
+
+export function getSftpTempUnlock(sftpId: string): Promise<TempProtectionUnlockStatus | null> {
+  return invoke<TempProtectionUnlockStatus | null>('get_sftp_temp_unlock_cmd', { sftpId });
 }
 
 export function resizeSession(
@@ -847,11 +899,13 @@ export function importBundle(
   bundlePath: string,
   strategy: ImportStrategy,
   passphrase?: string | null,
+  confirmGovernanceDowngrade = false,
 ): Promise<ImportExecutionResult> {
   return invoke<ImportExecutionResult>('import_bundle_cmd', {
     bundlePath,
     strategy,
     passphrase: passphrase ?? null,
+    confirmGovernanceDowngrade,
   });
 }
 
@@ -954,6 +1008,13 @@ export function mcpListClients(): Promise<McpClientRecord[]> {
 
 export function mcpUpdateClientScopes(clientId: string, scopes: string[]): Promise<void> {
   return invoke<void>('mcp_update_client_scopes_cmd', { clientId, scopes });
+}
+
+export function mcpUpdateClientPolicy(
+  clientId: string,
+  policy: McpClientPolicy,
+): Promise<McpClientRecord> {
+  return invoke<McpClientRecord>('mcp_update_client_policy_cmd', { clientId, policy });
 }
 
 export function mcpRevokeClient(clientId: string): Promise<void> {

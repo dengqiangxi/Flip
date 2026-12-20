@@ -452,6 +452,7 @@ pub fn apply_termius_csv_import(
                         clear_password: false,
                         proxy_password: None,
                         clear_proxy_password: false,
+                        ..Default::default()
                     })?;
                     created_groups += 1;
                     group_path_to_id.insert(prefix.clone(), created.id.clone());
@@ -496,6 +497,8 @@ pub fn apply_termius_csv_import(
                     address: row.address,
                     port: row.port,
                     group_id,
+                    environment: cur.environment,
+                    protection_mode: cur.protection_mode,
                     ip_version: cur.ip_version,
                     os_name: cur.os_name,
                     ssh_config: ssh_cfg,
@@ -534,6 +537,7 @@ pub fn apply_termius_csv_import(
             proxy_password: None,
             clear_proxy_password: false,
             tags: row.tags,
+            ..Default::default()
         })?;
         existing_by_key.insert(key, saved.id);
         imported_hosts += 1;

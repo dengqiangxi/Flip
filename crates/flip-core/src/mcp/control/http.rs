@@ -209,90 +209,50 @@ mod tests {
 
         let g_ts = store
             .save_group(&GroupInput {
-                id: None,
-                parent_group_id: None,
                 label: "ts".into(),
-                ssh_config: Default::default(),
-                password: None,
-                clear_password: false,
-                proxy_password: None,
-                clear_proxy_password: false,
+                ..Default::default()
             })
             .unwrap();
         let g_es = store
             .save_group(&GroupInput {
-                id: None,
                 parent_group_id: Some(g_ts.id.clone()),
                 label: "es".into(),
-                ssh_config: Default::default(),
-                password: None,
-                clear_password: false,
-                proxy_password: None,
-                clear_proxy_password: false,
+                ..Default::default()
             })
             .unwrap();
         let g_prod = store
             .save_group(&GroupInput {
-                id: None,
-                parent_group_id: None,
                 label: "prod".into(),
-                ssh_config: Default::default(),
-                password: None,
-                clear_password: false,
-                proxy_password: None,
-                clear_proxy_password: false,
+                ..Default::default()
             })
             .unwrap();
 
         let h_ts_gw = store
             .save_host(&HostInput {
-                id: None,
                 group_id: Some(g_ts.id.clone()),
                 label: "gateway".into(),
                 address: "10.0.1.10".into(),
                 port: 22,
-                ip_version: None,
-                os_name: None,
-                ssh_config: Default::default(),
                 tags: vec!["nginx".into()],
-                password: None,
-                clear_password: false,
-                proxy_password: None,
-                clear_proxy_password: false,
+                ..Default::default()
             })
             .unwrap();
         let h_es_node = store
             .save_host(&HostInput {
-                id: None,
                 group_id: Some(g_es.id.clone()),
                 label: "es01".into(),
                 address: "10.0.1.20".into(),
                 port: 22,
-                ip_version: None,
-                os_name: None,
-                ssh_config: Default::default(),
-                tags: vec![],
-                password: None,
-                clear_password: false,
-                proxy_password: None,
-                clear_proxy_password: false,
+                ..Default::default()
             })
             .unwrap();
         let h_prod_gw = store
             .save_host(&HostInput {
-                id: None,
                 group_id: Some(g_prod.id.clone()),
                 label: "gateway".into(),
                 address: "10.0.2.10".into(),
                 port: 22,
-                ip_version: None,
-                os_name: None,
-                ssh_config: Default::default(),
-                tags: vec![],
-                password: None,
-                clear_password: false,
-                proxy_password: None,
-                clear_proxy_password: false,
+                ..Default::default()
             })
             .unwrap();
 
@@ -458,6 +418,10 @@ mod tests {
             has_metacharacters: false,
             can_allow_session_prefix: true,
             suggested_prefix: Some("nginx".into()),
+            is_prod_target: false,
+            target_environment: Some("dev".into()),
+            affected_hosts: vec!["ts/gateway [DEV]".into()],
+            allow_trust_client: true,
         };
         let cv = serde_json::to_value(&confirm_ev).unwrap();
         assert_eq!(cv["kind"], "toolConfirm");

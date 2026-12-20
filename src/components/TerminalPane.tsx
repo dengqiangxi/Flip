@@ -11,12 +11,15 @@ import {
   EyeOff,
   FolderOpen,
   Layers,
+  Lock,
   Maximize2,
   Minimize2,
   Radio,
   Rows2,
   ScrollText,
   Search,
+  Shield,
+  Unlock,
   Upload,
   X,
 } from 'lucide-react';
@@ -32,10 +35,12 @@ import type {
   CommandHistoryRecord,
   ConnectionLogEntry,
   EnvTag,
+  HostProtectionMode,
   PasteConfirmation,
   RemoteHostStats,
   SessionInfo,
   SplitDropPlacement,
+  TempProtectionUnlockStatus,
   ThemeDefinition,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
@@ -47,8 +52,11 @@ import {
   exportTextFile,
   getCommandBlocks,
   getSessionHostStats,
+  getSessionTempUnlock,
+  grantSessionTempUnlock,
   openExternalUrl,
   resizeSession,
+  revokeSessionTempUnlock,
   searchCommandHistory,
   sendTerminalInput,
   sessionAttach,
@@ -98,6 +106,7 @@ interface TerminalPaneProps {
   draggingTabId?: string | null;
   onDropTabToSplit?: (sourceTabId: string, targetPaneId: string, placement: SplitDropPlacement) => void;
   envTag?: EnvTag | null;
+  protectionMode?: HostProtectionMode;
   mcpClientName?: string | null;
   searchOpen: boolean;
   settings: AppSettings;
@@ -178,6 +187,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   draggingTabId = null,
   onDropTabToSplit,
   envTag = null,
+  protectionMode = 'standard',
   mcpClientName = null,
   searchOpen,
   settings,
@@ -252,6 +262,62 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   isTabActiveRef.current = isTabActive;
   const hostIdRef = useRef<string | null>(sessionInfo?.hostId ?? null);
   hostIdRef.current = sessionInfo?.hostId ?? null;
+  const lastProtectionToastAtRef = useRef<number>(0);
+
+  // Human-GUI-only temporary protection unlock state (v0.2 M2)
+  const [tempUnlock, setTempUnlock] = useState<TempProtectionUnlockStatus | null>(null);
+  const [unlockRemainingSecs, setUnlockRemainingSecs] = useState<number>(0);
+  const isProtectedHost = protectionMode === 'guarded' || protectionMode === 'strict_readonly';
+
+  useEffect(() => {
+    if (!isProtectedHost) {
+      setTempUnlock(null);
+      setUnlockRemainingSecs(0);
+      return;
+    }
+    let alive = true;
+    void getSessionTempUnlock(sessionId)
+      .then((st) => {
+        if (!alive) return;
+        setTempUnlock(st);
+        setUnlockRemainingSecs(st?.remainingSecs ?? 0);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [sessionId, isProtectedHost]);
+
+  useEffect(() => {
+    if (!tempUnlock) return;
+    const timer = window.setInterval(() => {
+      const rem = Math.max(0, Math.ceil((tempUnlock.expiresAtEpochMs - Date.now()) / 1000));
+      setUnlockRemainingSecs(rem);
+      if (rem <= 0) {
+        setTempUnlock(null);
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [tempUnlock]);
+
+  const handleToggleTempUnlock = useCallback(async () => {
+    try {
+      if (tempUnlock) {
+        await revokeSessionTempUnlock(sessionId);
+        setTempUnlock(null);
+        setUnlockRemainingSecs(0);
+        onNotifyRef.current?.(t('protect.relock'), 'info');
+      } else {
+        const st = await grantSessionTempUnlock(sessionId, 900);
+        setTempUnlock(st);
+        setUnlockRemainingSecs(st.remainingSecs);
+        onNotifyRef.current?.(t('protect.unlockedHint'), 'warn');
+      }
+    } catch (err) {
+      const detail = (err as { detail?: string })?.detail || String(err);
+      onNotifyRef.current?.(detail, 'danger');
+    }
+  }, [sessionId, tempUnlock, t]);
 
   // Command Autocomplete popup state (V1: built-in CLI specs + FTS5 history)
   const [acState, setAcState] = useState<{
@@ -294,11 +360,21 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       if (isBroadcastTargetRef.current && onBroadcastInputRef.current) {
         onBroadcastInputRef.current(item.insertText);
       } else {
-        void sendTerminalInput(sessionId, item.insertText);
+        void sendTerminalInput(sessionId, item.insertText).catch((err) => {
+          const code = (err as { code?: string })?.code;
+          if (code === 'HOST_STRICT_READONLY_DENIED' || code === 'HOST_PROTECTED_DENIED') {
+            onNotifyRef.current?.(
+              code === 'HOST_STRICT_READONLY_DENIED'
+                ? t('protect.blockedStrict')
+                : t('protect.blockedGuarded'),
+              'warn',
+            );
+          }
+        });
       }
       termRef.current?.focus();
     },
-    [dismissAutocomplete, sessionId],
+    [dismissAutocomplete, sessionId, t],
   );
 
   const evaluateAutocompleteNow = useCallback(
@@ -796,7 +872,21 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       if (isBroadcastTargetRef.current && onBroadcastInputRef.current) {
         onBroadcastInputRef.current(data);
       } else {
-        void sendTerminalInput(sessionId, data);
+        void sendTerminalInput(sessionId, data).catch((err) => {
+          const code = (err as { code?: string })?.code;
+          if (code === 'HOST_STRICT_READONLY_DENIED' || code === 'HOST_PROTECTED_DENIED') {
+            const now = Date.now();
+            if (now - lastProtectionToastAtRef.current > 2000) {
+              lastProtectionToastAtRef.current = now;
+              onNotifyRef.current?.(
+                code === 'HOST_STRICT_READONLY_DENIED'
+                  ? t('protect.blockedStrict')
+                  : t('protect.blockedGuarded'),
+                'warn',
+              );
+            }
+          }
+        });
       }
 
       if (
@@ -825,7 +915,21 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       if (isBroadcastTargetRef.current && onBroadcastInputRef.current) {
         onBroadcastInputRef.current(bytes);
       } else {
-        void sendTerminalInput(sessionId, bytes);
+        void sendTerminalInput(sessionId, bytes).catch((err) => {
+          const code = (err as { code?: string })?.code;
+          if (code === 'HOST_STRICT_READONLY_DENIED' || code === 'HOST_PROTECTED_DENIED') {
+            const now = Date.now();
+            if (now - lastProtectionToastAtRef.current > 2000) {
+              lastProtectionToastAtRef.current = now;
+              onNotifyRef.current?.(
+                code === 'HOST_STRICT_READONLY_DENIED'
+                  ? t('protect.blockedStrict')
+                  : t('protect.blockedGuarded'),
+                'warn',
+              );
+            }
+          }
+        });
       }
     });
 
@@ -1308,9 +1412,15 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         ? 'var(--ui-warn)'
         : 'var(--ui-text-muted)';
 
+  const formatUnlockCountdown = (secs: number) => {
+    const m = Math.floor(secs / 60);
+    const s = secs % 60;
+    return `${m}:${String(s).padStart(2, '0')}`;
+  };
+
   return (
     <div
-      className={`terminal-pane ${isPaneFocused ? 'is-focused' : isSplitPane ? 'is-unfocused-split' : ''} ${isBroadcastTarget ? 'is-broadcast-target' : ''} ${bellFlash ? 'is-bell-flash' : ''}`}
+      className={`terminal-pane ${isPaneFocused ? 'is-focused' : isSplitPane ? 'is-unfocused-split' : ''} ${envTag === 'prod' ? 'is-env-prod' : ''} ${isBroadcastTarget ? 'is-broadcast-target' : ''} ${bellFlash ? 'is-bell-flash' : ''}`}
       onMouseDown={() => onFocusPane(paneId)}
       onContextMenu={handleContextMenu}
     >
@@ -1318,6 +1428,17 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         <div className={`pane-micro-hdr ${isPaneFocused ? 'is-focused' : ''} ${isBroadcastTarget ? 'is-broadcast' : ''}`}>
           <div className="pane-micro-left">
             <span className={envTag ? `env-dot env-dot-${envTag}` : `status-dot status-${sessionState}`} />
+            {envTag === 'prod' && <span className="tab-prod-badge">PROD</span>}
+            {isProtectedHost && (
+              <span
+                className={`protection-pill ${tempUnlock ? 'is-unlocked' : protectionMode === 'strict_readonly' ? 'is-strict' : 'is-guarded'}`}
+              >
+                {protectionMode === 'strict_readonly'
+                  ? t('protect.badgeStrict')
+                  : t('protect.badgeGuarded')}
+                {tempUnlock ? ` (${formatUnlockCountdown(unlockRemainingSecs)})` : ''}
+              </span>
+            )}
             <span className="pane-micro-title">{sessionInfo?.title ?? 'terminal'}</span>
             {isBroadcastTarget && (
               <span className="broadcast-pill">
@@ -1874,7 +1995,16 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                               [sessionId],
                               `${blk.command}\n`,
                               'block_rerun',
-                            );
+                            ).catch((err) => {
+                              const code = (err as { code?: string })?.code;
+                              const msg =
+                                code === 'HOST_STRICT_READONLY_DENIED'
+                                  ? t('protect.blockedStrict')
+                                  : code === 'HOST_PROTECTED_DENIED'
+                                    ? t('protect.blockedGuarded')
+                                    : (err as { detail?: string })?.detail || String(err);
+                              onNotify?.(msg, 'warn');
+                            });
                             termRef.current?.focus();
                           }}
                         >
@@ -2115,6 +2245,40 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               >
                 <FolderOpen size={11} />
                 <span>SFTP</span>
+              </button>
+            )}
+            {isProtectedHost && !isEnded && (
+              <button
+                type="button"
+                className={`statusbar-btn ${tempUnlock ? 'is-active' : ''}`}
+                title={
+                  tempUnlock
+                    ? `${t('protect.unlockedHint')} — ${t('protect.relock')}`
+                    : `${protectionMode === 'strict_readonly' ? t('protect.strictReadonly') : t('protect.guarded')} — ${t('protect.tempUnlock')}`
+                }
+                onClick={() => void handleToggleTempUnlock()}
+              >
+                {tempUnlock ? (
+                  <>
+                    <Unlock size={11} style={{ color: 'var(--ui-warn)' }} />
+                    <span className="tabular-nums">
+                      {formatUnlockCountdown(unlockRemainingSecs)} · {t('protect.relock')}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    {protectionMode === 'strict_readonly' ? (
+                      <Lock size={11} style={{ color: 'var(--ui-danger)' }} />
+                    ) : (
+                      <Shield size={11} style={{ color: 'var(--ui-warn)' }} />
+                    )}
+                    <span>
+                      {protectionMode === 'strict_readonly'
+                        ? t('protect.badgeStrict')
+                        : t('protect.badgeGuarded')}
+                    </span>
+                  </>
+                )}
               </button>
             )}
             {onTogglePrivateMode && !isEnded && (

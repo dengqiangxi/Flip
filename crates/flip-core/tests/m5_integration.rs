@@ -69,6 +69,7 @@ fn m5_full_bundle_roundtrip_secrets_logs_history_remap_and_candidate_known_hosts
             clear_password: false,
             proxy_password: Some("GRP_PROXY_SECRET_M5".into()),
             clear_proxy_password: false,
+            ..Default::default()
         })
         .unwrap();
 
@@ -85,6 +86,7 @@ fn m5_full_bundle_roundtrip_secrets_logs_history_remap_and_candidate_known_hosts
             clear_password: false,
             proxy_password: None,
             clear_proxy_password: false,
+            ..Default::default()
         })
         .unwrap();
 
@@ -169,6 +171,7 @@ fn m5_full_bundle_roundtrip_secrets_logs_history_remap_and_candidate_known_hosts
             proxy_password: Some("HOST_PROXY_SECRET_M5".into()),
             clear_proxy_password: false,
             tags: vec!["bastion".into()],
+            ..Default::default()
         })
         .unwrap();
 
@@ -196,6 +199,7 @@ fn m5_full_bundle_roundtrip_secrets_logs_history_remap_and_candidate_known_hosts
             proxy_password: None,
             clear_proxy_password: false,
             tags: vec!["web".into(), "eu".into()],
+            ..Default::default()
         })
         .unwrap();
 
@@ -616,6 +620,7 @@ fn m5_conflict_strategies_tamper_rejection_malicious_zip_and_rollback() {
             proxy_password: None,
             clear_proxy_password: false,
             tags: vec![],
+            ..Default::default()
         })
         .unwrap();
     src_store
@@ -636,6 +641,7 @@ fn m5_conflict_strategies_tamper_rejection_malicious_zip_and_rollback() {
             proxy_password: None,
             clear_proxy_password: false,
             tags: vec![],
+            ..Default::default()
         })
         .unwrap();
     let mut scfg = src_store.get_settings().unwrap();
@@ -676,6 +682,7 @@ fn m5_conflict_strategies_tamper_rejection_malicious_zip_and_rollback() {
             proxy_password: None,
             clear_proxy_password: false,
             tags: vec![],
+            ..Default::default()
         })
         .unwrap();
     dst_store
@@ -693,6 +700,7 @@ fn m5_conflict_strategies_tamper_rejection_malicious_zip_and_rollback() {
             proxy_password: None,
             clear_proxy_password: false,
             tags: vec![],
+            ..Default::default()
         })
         .unwrap();
     let mut dcfg = dst_store.get_settings().unwrap();

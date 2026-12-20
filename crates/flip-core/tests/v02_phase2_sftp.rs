@@ -665,6 +665,7 @@ fn seed_host_with_env(store: &Store, db_path: &std::path::Path, label: &str, env
             proxy_password: None,
             clear_proxy_password: false,
             tags: vec![],
+            ..Default::default()
         })
         .unwrap();
     if let Some(e) = env {

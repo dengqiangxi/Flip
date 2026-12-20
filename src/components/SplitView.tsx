@@ -5,6 +5,8 @@ import type {
   CommandBlock,
   ConnectionLogEntry,
   EnvTag,
+  HostProtectionMode,
+  HostRecord,
   PasteConfirmation,
   SessionInfo,
   SplitDropPlacement,
@@ -13,6 +15,7 @@ import type {
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import { collectPanes } from '../state/workspace';
+import { inferHostEnv } from './Sidebar';
 import { TerminalPane, type TerminalPaneHandle } from './TerminalPane';
 
 interface SplitViewProps {
@@ -23,6 +26,7 @@ interface SplitViewProps {
   isTabActive: boolean;
   searchOpen: boolean;
   envTag?: EnvTag | null;
+  hosts?: HostRecord[];
   mcpClientName?: string | null;
   broadcastState?: BroadcastTabState;
   isDragOver?: boolean;
@@ -70,6 +74,7 @@ export const SplitView: React.FC<SplitViewProps> = ({
   isTabActive,
   searchOpen,
   envTag,
+  hosts,
   mcpClientName,
   broadcastState,
   isDragOver = false,
@@ -112,11 +117,20 @@ export const SplitView: React.FC<SplitViewProps> = ({
     const isBroadcastTarget =
       bcMode === 'all' ||
       (bcMode === 'selected' && Boolean(broadcastState?.selectedPaneIds.includes(node.id)));
+    const paneSess = sessions[node.sessionId];
+    const paneHost =
+      paneSess?.hostId && hosts ? hosts.find((h) => h.id === paneSess.hostId) : undefined;
+    const paneEnvTag: EnvTag | null = paneHost
+      ? inferHostEnv(paneHost)
+      : paneSess?.kind === 'local'
+        ? 'local'
+        : (envTag ?? null);
+    const paneProtectionMode: HostProtectionMode = paneHost?.effectiveProtectionMode ?? 'standard';
     return (
       <TerminalPane
         paneId={node.id}
         sessionId={node.sessionId}
-        sessionInfo={sessions[node.sessionId]}
+        sessionInfo={paneSess}
         connectionLogs={connectionLogs[node.sessionId] ?? []}
         commandBlocks={commandBlocks[node.sessionId] ?? []}
         isTabActive={isTabActive}
@@ -128,7 +142,8 @@ export const SplitView: React.FC<SplitViewProps> = ({
         isDragOver={isDragOver && activePaneId === node.id}
         draggingTabId={draggingTabId}
         onDropTabToSplit={onDropTabToSplit}
-        envTag={envTag}
+        envTag={paneEnvTag}
+        protectionMode={paneProtectionMode}
         mcpClientName={mcpClientName}
         searchOpen={searchOpen}
         settings={settings}
@@ -215,6 +230,7 @@ export const SplitView: React.FC<SplitViewProps> = ({
           isTabActive={isTabActive && !hideFirst}
           searchOpen={searchOpen}
           envTag={envTag}
+          hosts={hosts}
           mcpClientName={mcpClientName}
           broadcastState={broadcastState}
           isDragOver={isDragOver}
@@ -277,6 +293,7 @@ export const SplitView: React.FC<SplitViewProps> = ({
           isTabActive={isTabActive && !hideSecond}
           searchOpen={searchOpen}
           envTag={envTag}
+          hosts={hosts}
           mcpClientName={mcpClientName}
           broadcastState={broadcastState}
           isDragOver={isDragOver}

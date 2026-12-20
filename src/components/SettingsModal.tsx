@@ -205,6 +205,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [importPass, setImportPass] = useState('');
   const [importStrategy, setImportStrategy] = useState<ImportStrategy>('merge');
   const [replaceConfirmed, setReplaceConfirmed] = useState(false);
+  const [downgradeConfirmed, setDowngradeConfirmed] = useState(false);
   const [validationReport, setValidationReport] = useState<BundleValidationReport | null>(null);
   const [importPreview, setImportPreview] = useState<ImportPreviewReport | null>(null);
 
@@ -1850,6 +1851,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         setImportPath(e.target.value);
                         setImportPreview(null);
                         setValidationReport(null);
+                        setDowngradeConfirmed(false);
                       }}
                     />
                   </label>
@@ -1861,6 +1863,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       onChange={(e) => {
                         setImportPass(e.target.value);
                         setImportPreview(null);
+                        setDowngradeConfirmed(false);
                       }}
                     />
                   </label>
@@ -1873,6 +1876,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       setImportStrategy(e.target.value as ImportStrategy);
                       setImportPreview(null);
                       setReplaceConfirmed(false);
+                      setDowngradeConfirmed(false);
                     }}
                   >
                     <option value="merge">{t('data.strategyMerge')}</option>
@@ -2000,6 +2004,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         </span>
                       </label>
                     )}
+                    {importPreview.requiresGovernanceDowngradeConfirm &&
+                      (importPreview.governanceDowngrades?.length ?? 0) > 0 && (
+                        <div className="err-box form-grid">
+                          <strong>{t('data.govDowngradeTitle')}</strong>
+                          <div className="mono-xs">
+                            {importPreview.governanceDowngrades!.map((item, idx) => (
+                              <div key={idx}>• {item}</div>
+                            ))}
+                          </div>
+                          <label className="checkbox-row">
+                            <input
+                              type="checkbox"
+                              checked={downgradeConfirmed}
+                              onChange={(e) => setDowngradeConfirmed(e.target.checked)}
+                            />
+                            <span>{t('data.govDowngradeConfirm')}</span>
+                          </label>
+                        </div>
+                      )}
                     <div>
                       <button
                         type="button"
@@ -2008,7 +2031,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           busy ||
                           (importPreview.strategy === 'replace' &&
                             importPreview.totals.deleted > 0 &&
-                            !replaceConfirmed)
+                            !replaceConfirmed) ||
+                          (Boolean(importPreview.requiresGovernanceDowngradeConfirm) &&
+                            !downgradeConfirmed)
                         }
                         onClick={() => {
                           setDataErr(null);
@@ -2018,10 +2043,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             importPath.trim(),
                             importStrategy,
                             importPass || null,
+                            downgradeConfirmed,
                           )
                             .then(async (res) => {
                               setImportPreview(null);
                               setReplaceConfirmed(false);
+                              setDowngradeConfirmed(false);
                               setImportPass('');
                               await onThemesReloaded();
                               await onDataImported();

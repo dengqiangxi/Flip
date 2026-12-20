@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use crate::mcp::{BroadcastHostCommandResult, clean_run_command_output};
-use crate::session::{SessionInfo, SessionManager, SessionState};
+use crate::session::{SessionInfo, SessionInputActor, SessionManager, SessionState};
 use crate::sftp::SftpManager;
 use crate::ssh::types::SshConnectRequest;
 use crate::store::{Store, new_uuid_v7, now_iso_utc};
@@ -133,7 +133,7 @@ impl McpRuntime {
 }
 
 /// Compute `group_id -> (group_name, full_hierarchical_path)` (e.g. `"ts/es"`) with cycle protection.
-pub(super) fn build_group_path_map(
+pub(crate) fn build_group_path_map(
     groups: &[crate::store::entities::GroupRecord],
 ) -> HashMap<String, (String, String)> {
     let by_id: HashMap<&str, &crate::store::entities::GroupRecord> =
@@ -197,7 +197,7 @@ pub(super) fn host_matches_group_opts(
         || (include_subgroups && gpath_low.starts_with(&format!("{gf_low}/")))
 }
 
-pub(super) fn dedup_non_empty_strings(val: Option<&serde_json::Value>) -> Vec<String> {
+pub(crate) fn dedup_non_empty_strings(val: Option<&serde_json::Value>) -> Vec<String> {
     let mut seen = std::collections::HashSet::<String>::new();
     let mut out = Vec::new();
     if let Some(arr) = val.and_then(|v| v.as_array()) {
@@ -212,7 +212,7 @@ pub(super) fn dedup_non_empty_strings(val: Option<&serde_json::Value>) -> Vec<St
     out
 }
 
-pub(super) fn select_cluster_hosts_from_args(
+pub(crate) fn select_cluster_hosts_from_args(
     store: &Store,
     args: &serde_json::Value,
     default_max: u64,
@@ -398,7 +398,11 @@ pub(super) async fn run_command_in_session_arc(
     let wrapped = format!(
         " printf '\\n__FS_%s__\\n' '{marker_id}'; {cmd_exec}; printf '\\n__FE_%s__:%d\\n' '{marker_id}' $?\r"
     );
-    if let Err(e) = sessions.send_input(&sid, wrapped.as_bytes().to_vec()) {
+    if let Err(e) = sessions.send_input_with_actor(
+        &sid,
+        wrapped.as_bytes().to_vec(),
+        SessionInputActor::McpClient,
+    ) {
         return mk_err(e.to_string());
     }
 
@@ -852,6 +856,8 @@ pub(super) fn summarize_groups_for_mcp(
                     "name": g.label,
                     "path": path,
                     "parentId": g.parent_group_id,
+                    "environment": g.effective_environment,
+                    "protectionMode": g.effective_protection_mode,
                     "directHostCount": direct,
                     "totalHostCount": total,
                 }),
@@ -889,7 +895,7 @@ pub(super) fn summarize_pf_rules_for_mcp(
         .collect()
 }
 
-pub(super) fn resolve_host_for_mcp(
+pub(crate) fn resolve_host_for_mcp(
     store: &Store,
     host_id: Option<&str>,
     label: Option<&str>,
@@ -968,6 +974,8 @@ pub(super) fn sanitize_host_for_mcp(
         "groupId": h.group_id,
         "groupName": group_name,
         "groupPath": group_path,
+        "environment": h.effective_environment,
+        "protectionMode": h.effective_protection_mode,
         "osName": h.os_name,
         "username": h.ssh_config.username,
         "hasJumpChain": h.ssh_config.host_chain_id.is_some(),

@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use portable_pty::{ChildKiller, MasterPty, PtySize};
 use russh::{ChannelMsg, client};
@@ -32,6 +32,9 @@ use crate::ssh::client::{
 use crate::ssh::stats::{RemoteHostStats, collect_ssh_host_stats};
 use crate::ssh::types::{
     AuthPromptRequest, AuthPromptResponse, ConnectionLogEntry, ConnectionStage, SshConnectRequest,
+};
+use crate::store::entities::{
+    HostEnvironment, HostProtectionMode, TempProtectionUnlockStatus, suggest_environment_from_text,
 };
 use crate::store::{Store, new_uuid_v7, now_iso_utc};
 use crate::trzsz::{
@@ -98,6 +101,13 @@ pub struct SessionInfo {
     #[serde(default)]
     pub private_mode: bool,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionInputActor {
+    HumanGui,
+    AutomatedGui,
+    McpClient,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -249,6 +259,9 @@ pub struct SessionManager {
     data_dir: Mutex<Option<PathBuf>>,
     integration_assets: Mutex<Option<LocalIntegrationAssets>>,
     reconnect_base_delay_ms: AtomicU64,
+    /// Subject-scoped temporary protection unlocks (`session_id -> expires_at`).
+    /// Strictly limited to `HumanGui` actions — NEVER expands external MCP client permissions!
+    temp_unlocks: Mutex<HashMap<String, Instant>>,
 }
 
 impl Default for SessionManager {
@@ -275,6 +288,152 @@ impl SessionManager {
             data_dir: Mutex::new(None),
             integration_assets: Mutex::new(None),
             reconnect_base_delay_ms: AtomicU64::new(1000),
+            temp_unlocks: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Grant a time-bounded (`30..=3600` secs, default `900s` = 15 min) human-GUI-only
+    /// protection unlock for `session_id`. NEVER grants permissions to external MCP clients.
+    pub fn grant_temp_unlock(
+        &self,
+        session_id: &str,
+        duration_secs: u64,
+    ) -> FlipResult<TempProtectionUnlockStatus> {
+        let _ = self.get_runtime(session_id)?;
+        let secs = if duration_secs == 0 {
+            900
+        } else {
+            duration_secs.clamp(30, 3600)
+        };
+        let expires_at = Instant::now() + Duration::from_secs(secs);
+        self.temp_unlocks
+            .lock()
+            .unwrap()
+            .insert(session_id.to_string(), expires_at);
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        Ok(TempProtectionUnlockStatus {
+            target_id: session_id.to_string(),
+            subject: "human_gui".into(),
+            expires_at_epoch_ms: now_ms.saturating_add(secs * 1000),
+            remaining_secs: secs,
+        })
+    }
+
+    pub fn revoke_temp_unlock(&self, session_id: &str) -> FlipResult<()> {
+        self.temp_unlocks.lock().unwrap().remove(session_id);
+        Ok(())
+    }
+
+    pub fn get_temp_unlock_status(&self, session_id: &str) -> Option<TempProtectionUnlockStatus> {
+        let mut map = self.temp_unlocks.lock().unwrap();
+        let exp = *map.get(session_id)?;
+        let now = Instant::now();
+        if now >= exp {
+            map.remove(session_id);
+            return None;
+        }
+        let rem = exp.saturating_duration_since(now).as_secs().max(1);
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        Some(TempProtectionUnlockStatus {
+            target_id: session_id.to_string(),
+            subject: "human_gui".into(),
+            expires_at_epoch_ms: now_ms.saturating_add(rem * 1000),
+            remaining_secs: rem,
+        })
+    }
+
+    pub fn has_active_human_unlock(&self, session_id: &str) -> bool {
+        let mut map = self.temp_unlocks.lock().unwrap();
+        let Some(&exp) = map.get(session_id) else {
+            return false;
+        };
+        if Instant::now() >= exp {
+            map.remove(session_id);
+            return false;
+        }
+        true
+    }
+
+    /// Resolve live `(HostEnvironment, HostProtectionMode)` for a session directly from SQLite.
+    pub fn resolve_session_governance(
+        &self,
+        session_id: &str,
+    ) -> (HostEnvironment, HostProtectionMode) {
+        let Ok(rt) = self.get_runtime(session_id) else {
+            return (HostEnvironment::Unknown, HostProtectionMode::Standard);
+        };
+        let (kind, host_id, title) = {
+            let info = rt.info.lock().unwrap();
+            (info.kind, info.host_id.clone(), info.title.clone())
+        };
+        let store = rt
+            .store
+            .clone()
+            .or_else(|| self.store.lock().unwrap().clone());
+        resolve_session_governance_from(store.as_deref(), kind, host_id.as_deref(), &title)
+    }
+
+    /// Enforce dual-tier host protection mode for a session input actor.
+    /// `HumanGui` temporary unlocks NEVER expand privileges for `SessionInputActor::McpClient`.
+    pub fn check_input_protection(
+        &self,
+        session_id: &str,
+        actor: SessionInputActor,
+    ) -> FlipResult<()> {
+        let (_, prot) = self.resolve_session_governance(session_id);
+        match prot {
+            HostProtectionMode::Standard => Ok(()),
+            HostProtectionMode::Guarded => match actor {
+                SessionInputActor::HumanGui => Ok(()),
+                SessionInputActor::AutomatedGui => {
+                    if self.has_active_human_unlock(session_id) {
+                        Ok(())
+                    } else {
+                        Err(FlipError::PolicyDenied {
+                            code: "HOST_PROTECTED_DENIED".into(),
+                            stage: "protection".into(),
+                            message: format!(
+                                "Session {session_id} is in Guarded protection mode: automated/batch/snippet inputs are blocked until temporarily unlocked."
+                            ),
+                        })
+                    }
+                }
+                SessionInputActor::McpClient => Err(FlipError::PolicyDenied {
+                    code: "HOST_PROTECTED_DENIED".into(),
+                    stage: "protection".into(),
+                    message: format!(
+                        "Session {session_id} is in Guarded protection mode: external MCP command/input execution is strictly denied."
+                    ),
+                }),
+            },
+            HostProtectionMode::StrictReadonly => match actor {
+                SessionInputActor::HumanGui | SessionInputActor::AutomatedGui => {
+                    if self.has_active_human_unlock(session_id) {
+                        Ok(())
+                    } else {
+                        Err(FlipError::PolicyDenied {
+                            code: "HOST_STRICT_READONLY_DENIED".into(),
+                            stage: "protection".into(),
+                            message: format!(
+                                "Session {session_id} is in Strict Read-Only mode: terminal input is blocked in Rust until temporarily unlocked."
+                            ),
+                        })
+                    }
+                }
+                SessionInputActor::McpClient => Err(FlipError::PolicyDenied {
+                    code: "HOST_STRICT_READONLY_DENIED".into(),
+                    stage: "protection".into(),
+                    message: format!(
+                        "Session {session_id} is in Strict Read-Only mode: external MCP command/input execution is strictly denied."
+                    ),
+                }),
+            },
         }
     }
 
@@ -325,7 +484,7 @@ impl SessionManager {
         let rec_settings = store.get_settings().map(|s| s.recording).unwrap_or_default();
         let encrypted = encrypted_override.unwrap_or(rec_settings.encrypt);
         let record_input = record_input_override.unwrap_or(rec_settings.record_input);
-        let (label, kind_str, initial_cwd, host_id, cols, rows) = {
+        let (label, kind_str, initial_cwd, host_id, cols, rows, env_snap) = {
             let info = rt.info.lock().unwrap();
             let k = match info.kind {
                 SessionKind::Local => "local",
@@ -342,6 +501,12 @@ impl SessionManager {
             } else {
                 info.title.clone()
             };
+            let env_snap = resolve_session_env_snapshot(
+                Some(&store),
+                info.kind,
+                info.host_id.as_deref(),
+                &info.title,
+            );
             (
                 lbl,
                 k,
@@ -349,6 +514,7 @@ impl SessionManager {
                 info.host_id.clone(),
                 info.cols,
                 info.rows,
+                env_snap,
             )
         };
         let recorder = SessionRecorder::start_with_governance(
@@ -359,7 +525,7 @@ impl SessionManager {
             kind_str,
             initial_cwd.as_deref(),
             host_id.as_deref(),
-            None,
+            Some(env_snap.as_str()),
             cols,
             rows,
             encrypted,
@@ -1608,6 +1774,23 @@ impl SessionManager {
                                 .and_then(|sid| store.get_snippet(sid).ok().flatten())
                                 .map(|s| s.script);
 
+                            if pending_startup_snippet.is_some()
+                                && let Some(ref hid) = connected.target.host_id
+                                && let Ok(gov) = store.resolve_host_governance(hid)
+                                && gov.protection_mode.is_protected()
+                            {
+                                pending_startup_snippet = None;
+                                emit_log(ConnectionLogEntry {
+                                    ts: now_iso_utc(),
+                                    stage: ConnectionStage::Connected,
+                                    level: "warn".into(),
+                                    message: format!(
+                                        "Startup snippet automatically skipped because host protection mode is '{}'",
+                                        gov.protection_mode.as_str()
+                                    ),
+                                });
+                            }
+
                             let connected_at = tokio::time::Instant::now();
                             let max_bootstrap_wait = connected_at + Duration::from_millis(1200);
                             let mut bootstrap_inject_at: Option<tokio::time::Instant> =
@@ -1744,11 +1927,26 @@ impl SessionManager {
                                         if startup_snippet_at.is_some_and(|t| now >= t) {
                                             startup_snippet_at = None;
                                             if let Some(script) = pending_startup_snippet.take() {
-                                                let mut to_send = script;
-                                                if !to_send.ends_with('\n') {
-                                                    to_send.push('\n');
+                                                let blocked_now = connected
+                                                    .target
+                                                    .host_id
+                                                    .as_deref()
+                                                    .and_then(|hid| store.resolve_host_governance(hid).ok())
+                                                    .is_some_and(|g| g.protection_mode.is_protected());
+                                                if blocked_now {
+                                                    emit_log(ConnectionLogEntry {
+                                                        ts: now_iso_utc(),
+                                                        stage: ConnectionStage::Connected,
+                                                        level: "warn".into(),
+                                                        message: "Startup snippet automatically skipped due to active host protection mode".into(),
+                                                    });
+                                                } else {
+                                                    let mut to_send = script;
+                                                    if !to_send.ends_with('\n') {
+                                                        to_send.push('\n');
+                                                    }
+                                                    let _ = channel.data(to_send.as_bytes()).await;
                                                 }
-                                                let _ = channel.data(to_send.as_bytes()).await;
                                             }
                                         }
                                     }
@@ -2276,10 +2474,15 @@ impl SessionManager {
             });
         }
 
+        // Enforce host protection mode across ALL target sessions atomically before writing any bytes
+        for sid in &unique_ids {
+            self.check_input_protection(sid, SessionInputActor::AutomatedGui)?;
+        }
+
         let mut ok_session_ids = Vec::new();
         let mut failed = Vec::new();
         for sid in &unique_ids {
-            match self.send_input(sid, data.to_vec()) {
+            match self.send_input_with_actor(sid, data.to_vec(), SessionInputActor::AutomatedGui) {
                 Ok(()) => ok_session_ids.push(sid.clone()),
                 Err(e) => failed.push(AutomatedInputSessionFailure {
                     session_id: sid.clone(),
@@ -2300,10 +2503,43 @@ impl SessionManager {
             && private_count == 0
             && let Some(cmd_raw) = record_command_text.map(str::trim).filter(|s| !s.is_empty())
             && let Some(store) = effective_store
-            && let Ok((rec_id, had_secrets)) = store.record_batch_command(cmd_raw, None)
         {
-            recorded_history = rec_id.is_some();
-            redacted_history = had_secrets;
+            // Snapshot highest-risk environment across all dispatched targets
+            let mut max_remote_env: Option<HostEnvironment> = None;
+            let mut all_local = true;
+            for sid in &ok_session_ids {
+                if let Ok(rt) = self.get_runtime(sid) {
+                    let (kind, host_id, title) = {
+                        let info = rt.info.lock().unwrap();
+                        (info.kind, info.host_id.clone(), info.title.clone())
+                    };
+                    if kind == SessionKind::Local && host_id.is_none() {
+                        continue;
+                    }
+                    all_local = false;
+                    let (env, _) = resolve_session_governance_from(
+                        Some(&store),
+                        kind,
+                        host_id.as_deref(),
+                        &title,
+                    );
+                    max_remote_env = Some(match max_remote_env {
+                        Some(cur) => cur.max(env),
+                        None => env,
+                    });
+                }
+            }
+            let env_snap = if all_local {
+                "local"
+            } else {
+                max_remote_env.unwrap_or(HostEnvironment::Unknown).as_str()
+            };
+            if let Ok((rec_id, had_secrets)) =
+                store.record_batch_command(cmd_raw, Some(env_snap))
+            {
+                recorded_history = rec_id.is_some();
+                redacted_history = had_secrets;
+            }
         }
 
         Ok(AutomatedInputDispatchResult {
@@ -2315,9 +2551,19 @@ impl SessionManager {
     }
 
     pub fn send_input(&self, session_id: &str, data: Vec<u8>) -> FlipResult<()> {
+        self.send_input_with_actor(session_id, data, SessionInputActor::HumanGui)
+    }
+
+    pub fn send_input_with_actor(
+        &self,
+        session_id: &str,
+        data: Vec<u8>,
+        actor: SessionInputActor,
+    ) -> FlipResult<()> {
         if data.is_empty() {
             return Ok(());
         }
+        self.check_input_protection(session_id, actor)?;
         let rt = self.get_runtime(session_id)?;
         // Intercept keyboard input while a trzsz transfer owns the stream; Ctrl+C cancels cleanly.
         if let Some(active) = rt.trzsz_active.lock().unwrap().as_ref() {
@@ -2411,6 +2657,7 @@ impl SessionManager {
     }
 
     pub fn close_session(&self, session_id: &str) -> FlipResult<()> {
+        self.temp_unlocks.lock().unwrap().remove(session_id);
         let rt = self
             .sessions
             .lock()
@@ -2566,11 +2813,20 @@ fn ingest_osc_only(
                 rt.info.lock().unwrap().shell_integration_status = *status;
             }
             ShellEvent::CommandFinished { block } => {
-                let is_private = rt.info.lock().unwrap().private_mode;
+                let (is_private, kind, host_id, title) = {
+                    let info = rt.info.lock().unwrap();
+                    (info.private_mode, info.kind, info.host_id.clone(), info.title.clone())
+                };
                 if !is_private
                     && let Some(ref store) = rt.store
                 {
-                    let _ = store.record_command_block_with_env(block, None);
+                    let env_snap = resolve_session_env_snapshot(
+                        Some(store),
+                        kind,
+                        host_id.as_deref(),
+                        &title,
+                    );
+                    let _ = store.record_command_block_with_env(block, Some(env_snap.as_str()));
                 }
             }
             ShellEvent::CommandStarted { .. } => {}
@@ -2761,11 +3017,20 @@ fn push_batched_output(
                     rt.info.lock().unwrap().shell_integration_status = *status;
                 }
                 ShellEvent::CommandFinished { block } => {
-                    let is_private = rt.info.lock().unwrap().private_mode;
+                    let (is_private, kind, host_id, title) = {
+                        let info = rt.info.lock().unwrap();
+                        (info.private_mode, info.kind, info.host_id.clone(), info.title.clone())
+                    };
                     if !is_private
                         && let Some(ref store) = rt.store
                     {
-                        let _ = store.record_command_block_with_env(block, None);
+                        let env_snap = resolve_session_env_snapshot(
+                            Some(store),
+                            kind,
+                            host_id.as_deref(),
+                            &title,
+                        );
+                        let _ = store.record_command_block_with_env(block, Some(env_snap.as_str()));
                     }
                     if let Some(ref mut rec) = *rt.recorder.lock().unwrap() {
                         let _ = rec.record_command_marker(block);
@@ -2778,6 +3043,39 @@ fn push_batched_output(
 
         offset = end;
     }
+}
+
+fn resolve_session_governance_from(
+    store: Option<&Store>,
+    kind: SessionKind,
+    host_id: Option<&str>,
+    title: &str,
+) -> (HostEnvironment, HostProtectionMode) {
+    if let (Some(st), Some(hid)) = (store, host_id)
+        && let Ok(gov) = st.resolve_host_governance(hid)
+    {
+        return (gov.environment, gov.protection_mode);
+    }
+    if kind == SessionKind::Local && host_id.is_none() {
+        return (HostEnvironment::Dev, HostProtectionMode::Standard);
+    }
+    (
+        suggest_environment_from_text(title).unwrap_or(HostEnvironment::Unknown),
+        HostProtectionMode::Standard,
+    )
+}
+
+fn resolve_session_env_snapshot(
+    store: Option<&Store>,
+    kind: SessionKind,
+    host_id: Option<&str>,
+    title: &str,
+) -> String {
+    if kind == SessionKind::Local && host_id.is_none() {
+        return "local".into();
+    }
+    let (env, _) = resolve_session_governance_from(store, kind, host_id, title);
+    env.as_str().to_string()
 }
 
 fn emit_state_event(

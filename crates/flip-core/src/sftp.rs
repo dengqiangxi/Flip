@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use data_encoding::HEXLOWER;
-use rusqlite::{OptionalExtension, params};
 use russh::client;
 use russh_sftp::client::SftpSession;
 use russh_sftp::client::error::Error as SftpClientError;
@@ -24,6 +23,9 @@ use crate::ssh::client::{
     open_ssh_authenticated_handle, resolve_connect_target,
 };
 use crate::ssh::types::{ConnectionLogEntry, SshConnectRequest};
+use crate::store::entities::{
+    HostEnvironment, HostProtectionMode, TempProtectionUnlockStatus,
+};
 use crate::store::settings::SftpSettings;
 use crate::store::{Store, new_uuid_v7};
 
@@ -119,6 +121,17 @@ impl SftpWriteEnv {
             Self::Staging => "staging",
             Self::Unknown => "unknown",
             Self::Prod => "prod",
+        }
+    }
+}
+
+impl From<HostEnvironment> for SftpWriteEnv {
+    fn from(value: HostEnvironment) -> Self {
+        match value {
+            HostEnvironment::Dev => Self::Dev,
+            HostEnvironment::Staging => Self::Staging,
+            HostEnvironment::Unknown => Self::Unknown,
+            HostEnvironment::Prod => Self::Prod,
         }
     }
 }
@@ -374,6 +387,9 @@ pub struct SftpManager {
     edits: Mutex<HashMap<String, RemoteEditHandle>>,
     edit_watchers: Mutex<HashMap<String, Arc<AtomicBool>>>,
     data_dir: Mutex<Option<PathBuf>>,
+    /// Subject-scoped temporary protection unlocks (`sftp_id -> expires_at`).
+    /// Strictly limited to `HumanGui` actions — NEVER expands external MCP client permissions!
+    temp_unlocks: Mutex<HashMap<String, Instant>>,
     progress_tx: broadcast::Sender<SftpTransferProgress>,
     edit_sync_tx: broadcast::Sender<SftpEditSyncEvent>,
 }
@@ -394,9 +410,123 @@ impl SftpManager {
             edits: Mutex::new(HashMap::new()),
             edit_watchers: Mutex::new(HashMap::new()),
             data_dir: Mutex::new(None),
+            temp_unlocks: Mutex::new(HashMap::new()),
             progress_tx,
             edit_sync_tx,
         }
+    }
+
+    pub fn grant_temp_unlock(
+        &self,
+        sftp_id: &str,
+        duration_secs: u64,
+    ) -> FlipResult<TempProtectionUnlockStatus> {
+        let _ = self.get_active(sftp_id)?;
+        let secs = if duration_secs == 0 {
+            900
+        } else {
+            duration_secs.clamp(30, 3600)
+        };
+        let expires_at = Instant::now() + Duration::from_secs(secs);
+        self.temp_unlocks
+            .lock()
+            .unwrap()
+            .insert(sftp_id.to_string(), expires_at);
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        Ok(TempProtectionUnlockStatus {
+            target_id: sftp_id.to_string(),
+            subject: "human_gui".into(),
+            expires_at_epoch_ms: now_ms.saturating_add(secs * 1000),
+            remaining_secs: secs,
+        })
+    }
+
+    pub fn revoke_temp_unlock(&self, sftp_id: &str) -> FlipResult<()> {
+        self.temp_unlocks.lock().unwrap().remove(sftp_id);
+        Ok(())
+    }
+
+    pub fn get_temp_unlock_status(&self, sftp_id: &str) -> Option<TempProtectionUnlockStatus> {
+        let mut map = self.temp_unlocks.lock().unwrap();
+        let exp = *map.get(sftp_id)?;
+        let now = Instant::now();
+        if now >= exp {
+            map.remove(sftp_id);
+            return None;
+        }
+        let rem = exp.saturating_duration_since(now).as_secs().max(1);
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        Some(TempProtectionUnlockStatus {
+            target_id: sftp_id.to_string(),
+            subject: "human_gui".into(),
+            expires_at_epoch_ms: now_ms.saturating_add(rem * 1000),
+            remaining_secs: rem,
+        })
+    }
+
+    pub fn has_active_human_unlock(&self, sftp_id: &str) -> bool {
+        let mut map = self.temp_unlocks.lock().unwrap();
+        let Some(&exp) = map.get(sftp_id) else {
+            return false;
+        };
+        if Instant::now() >= exp {
+            map.remove(sftp_id);
+            return false;
+        }
+        true
+    }
+
+    pub fn resolve_session_protection(&self, sftp_id: &str) -> HostProtectionMode {
+        let Ok(active) = self.get_active(sftp_id) else {
+            return HostProtectionMode::Standard;
+        };
+        if let (Some(st), Some(hid)) = (active.store.as_deref(), active.info.host_id.as_deref())
+            && let Ok(gov) = st.resolve_host_governance(hid)
+        {
+            return gov.protection_mode;
+        }
+        HostProtectionMode::Standard
+    }
+
+    /// Enforce host protection mode before ANY remote SFTP write/delete/rename/chmod/mkdir.
+    /// Human GUI temporary unlocks NEVER unlock `SftpWriteCaller::McpTool`.
+    pub fn ensure_write_allowed(&self, sftp_id: &str, caller: SftpWriteCaller) -> FlipResult<()> {
+        let prot = self.resolve_session_protection(sftp_id);
+        if !prot.is_protected() {
+            return Ok(());
+        }
+        let code = if prot == HostProtectionMode::StrictReadonly {
+            "HOST_STRICT_READONLY_DENIED"
+        } else {
+            "HOST_PROTECTED_DENIED"
+        };
+        if caller == SftpWriteCaller::McpTool {
+            return Err(FlipError::PolicyDenied {
+                code: code.into(),
+                stage: "sftp_protection".into(),
+                message: format!(
+                    "SFTP write blocked for MCP client: target host is in '{}' protection mode.",
+                    prot.as_str()
+                ),
+            });
+        }
+        if self.has_active_human_unlock(sftp_id) {
+            return Ok(());
+        }
+        Err(FlipError::PolicyDenied {
+            code: code.into(),
+            stage: "sftp_protection".into(),
+            message: format!(
+                "SFTP write blocked: target host is in '{}' protection mode. Temporarily unlock this SFTP session to modify remote files.",
+                prot.as_str()
+            ),
+        })
     }
 
     /// Configure the Flip data directory for local `0600` safety backups under `<data_dir>/sftp-backups/`.
@@ -532,6 +662,7 @@ impl SftpManager {
     }
 
     pub fn close_sftp_session(&self, sftp_id: &str) -> FlipResult<()> {
+        self.temp_unlocks.lock().unwrap().remove(sftp_id);
         let removed = self.sessions.lock().unwrap().remove(sftp_id);
         if removed.is_none() {
             return Err(FlipError::SessionNotFound(sftp_id.to_string()));
@@ -678,6 +809,7 @@ impl SftpManager {
     }
 
     pub async fn mkdir(&self, sftp_id: &str, path: &str) -> FlipResult<()> {
+        self.ensure_write_allowed(sftp_id, SftpWriteCaller::InteractiveGui)?;
         let sftp = self.get_sftp(sftp_id)?;
         sftp.create_dir(path)
             .await
@@ -685,6 +817,7 @@ impl SftpManager {
     }
 
     pub async fn rename(&self, sftp_id: &str, old_path: &str, new_path: &str) -> FlipResult<()> {
+        self.ensure_write_allowed(sftp_id, SftpWriteCaller::InteractiveGui)?;
         let sftp = self.get_sftp(sftp_id)?;
         match sftp.posix_rename(old_path, new_path).await {
             Ok(true) => Ok(()),
@@ -696,6 +829,7 @@ impl SftpManager {
     }
 
     pub async fn delete(&self, sftp_id: &str, path: &str, is_dir: bool) -> FlipResult<()> {
+        self.ensure_write_allowed(sftp_id, SftpWriteCaller::InteractiveGui)?;
         let sftp = self.get_sftp(sftp_id)?;
         let clean = path.trim_end_matches('/');
         if clean.is_empty()
@@ -767,6 +901,7 @@ impl SftpManager {
     }
 
     pub async fn chmod(&self, sftp_id: &str, path: &str, mode: u32) -> FlipResult<()> {
+        self.ensure_write_allowed(sftp_id, SftpWriteCaller::InteractiveGui)?;
         let sftp = self.get_sftp(sftp_id)?;
         let mut meta = sftp
             .metadata(path)
@@ -874,6 +1009,7 @@ impl SftpManager {
         bytes: &[u8],
         opts: SftpSafeWriteOptions,
     ) -> FlipResult<SftpSafeWriteOutcome> {
+        self.ensure_write_allowed(sftp_id, opts.caller)?;
         let active = self.get_active(sftp_id)?;
         let default_dir = self.data_dir.lock().unwrap().clone();
         match safe_write_remote_core(
@@ -903,6 +1039,7 @@ impl SftpManager {
         cancel_flag: Option<&Arc<AtomicBool>>,
         on_progress: Option<&(dyn Fn(u64) + Send + Sync)>,
     ) -> FlipResult<Result<SftpSafeWriteOutcome, u64>> {
+        self.ensure_write_allowed(sftp_id, opts.caller)?;
         let active = self.get_active(sftp_id)?;
         let default_dir = self.data_dir.lock().unwrap().clone();
         safe_write_remote_core(
@@ -941,6 +1078,7 @@ impl SftpManager {
         remote_path: &str,
         opts: SftpSafeWriteOptions,
     ) -> FlipResult<SftpTransferProgress> {
+        self.ensure_write_allowed(sftp_id, opts.caller)?;
         let active = self.get_active(sftp_id)?;
         let meta = tokio::fs::metadata(local_path).await?;
         let total_bytes = meta.len();
@@ -1595,6 +1733,7 @@ impl SftpManager {
         allow_non_atomic_fallback: bool,
         allow_ownership_change: bool,
     ) -> FlipResult<SftpBatchTransferResult> {
+        self.ensure_write_allowed(sftp_id, SftpWriteCaller::InteractiveGui)?;
         let sftp = self.get_sftp(sftp_id)?;
         let root_local = PathBuf::from(local_path);
         let root_meta = tokio::fs::symlink_metadata(&root_local).await?;
@@ -2316,49 +2455,9 @@ fn resolve_env_for_host(store: Option<&Store>, host_id: Option<&str>) -> SftpWri
     let (Some(st), Some(hid)) = (store, host_id) else {
         return SftpWriteEnv::Unknown;
     };
-    let conn = st.conn_lock();
-    let row: Option<(Option<String>, Option<String>)> = conn
-        .query_row(
-            "SELECT environment, group_id FROM hosts WHERE id = ?1",
-            params![hid],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .ok()
-        .flatten();
-    let Some((host_env, mut cur_group)) = row else {
-        return SftpWriteEnv::Unknown;
-    };
-    if let Some(ref e) = host_env
-        && !e.trim().is_empty()
-    {
-        return SftpWriteEnv::from_db_str(Some(e));
-    }
-    let mut visited = HashSet::new();
-    while let Some(gid) = cur_group {
-        if !visited.insert(gid.clone()) || visited.len() > 32 {
-            break;
-        }
-        let grow: Option<(Option<String>, Option<String>)> = conn
-            .query_row(
-                "SELECT environment, parent_group_id FROM groups WHERE id = ?1",
-                params![gid],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .ok()
-            .flatten();
-        let Some((genv, parent)) = grow else {
-            break;
-        };
-        if let Some(ref e) = genv
-            && !e.trim().is_empty()
-        {
-            return SftpWriteEnv::from_db_str(Some(e));
-        }
-        cur_group = parent;
-    }
-    SftpWriteEnv::Unknown
+    st.resolve_host_governance(hid)
+        .map(|g| SftpWriteEnv::from(g.environment))
+        .unwrap_or(SftpWriteEnv::Unknown)
 }
 
 pub fn should_auto_backup_on_edit(settings: &SftpSettings, env: SftpWriteEnv) -> bool {

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::bundle::{
-    ExportOptions, ImportExecutionResult, ImportStrategy, export_bundle, import_bundle,
+    ExportOptions, ImportExecutionResult, export_bundle, import_bundle_for_sync,
 };
 use crate::error::{FlipError, FlipResult};
 use crate::paths::set_mode_0600;
@@ -230,7 +230,7 @@ pub fn icloud_sync_pull(
     let pass = load_sync_passphrase(store, passphrase_override)?;
     let local_sync_cfg = cfg.clone();
     let (sha, bytes) = sha256_file(&src)?;
-    let import_res = import_bundle(store, data_dir, &src, ImportStrategy::Merge, Some(&pass))?;
+    let import_res = import_bundle_for_sync(store, data_dir, &src, Some(&pass))?;
     // Preserve machine-local iCloud folder path & sync toggles after importing remote settings
     let mut restored = store.get_settings()?;
     restored.icloud_sync = local_sync_cfg;
@@ -269,13 +269,7 @@ pub fn icloud_sync_now(
         && cfg.last_bundle_sha256.as_deref() != Some(remote_sha.as_str())
     {
         let local_sync_cfg = cfg.clone();
-        import_res = Some(import_bundle(
-            store,
-            data_dir,
-            &dest,
-            ImportStrategy::Merge,
-            Some(&pass),
-        )?);
+        import_res = Some(import_bundle_for_sync(store, data_dir, &dest, Some(&pass))?);
         // Preserve machine-local iCloud folder path & sync preferences before pushing merged state
         let mut restored = store.get_settings()?;
         restored.icloud_sync = local_sync_cfg;

@@ -1,5 +1,5 @@
 mod catalog;
-mod cluster;
+pub(crate) mod cluster;
 mod http;
 mod tools;
 
@@ -19,6 +19,13 @@ use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, broadcast, oneshot};
 
 use crate::error::FlipResult;
+use crate::mcp::policy::{
+    McpPolicyDecision, ResolvedMcpTargets, build_host_governance_map, evaluate_mcp_policy,
+    is_group_visible_to_deny, is_history_record_visible_to_deny, is_pf_rule_visible_to_deny,
+    is_session_visible_to_deny, is_sftp_visible_to_deny, recheck_policy_after_approval,
+    resolve_mcp_targets,
+};
+use crate::mcp::store::{McpClientRecord, ProdAccessPolicy};
 use crate::mcp::{
     ControlFile, MAX_GLOBAL_MCP_CONCURRENCY, McpCallerIdentity, has_shell_metacharacters,
     is_allowlist_blocked_binary, is_catastrophic_command, is_dangerous_command,
@@ -136,6 +143,14 @@ pub enum McpApprovalKind {
         has_metacharacters: bool,
         can_allow_session_prefix: bool,
         suggested_prefix: Option<String>,
+        #[serde(default)]
+        is_prod_target: bool,
+        #[serde(default)]
+        target_environment: Option<String>,
+        #[serde(default)]
+        affected_hosts: Vec<String>,
+        #[serde(default)]
+        allow_trust_client: bool,
     },
 }
 
@@ -454,7 +469,7 @@ impl McpRuntime {
         action_name: &str,
         required_scope: &str,
         timeout_secs: u64,
-    ) -> Result<(String, String), (&'static str, String)> {
+    ) -> Result<McpClientRecord, (&'static str, String)> {
         if let Ok(Some(client)) = self
             .store
             .get_active_mcp_client_by_fingerprint(&caller.fingerprint)
@@ -470,7 +485,7 @@ impl McpRuntime {
                     ),
                 ));
             }
-            return Ok((client.id, client.client_name));
+            return Ok(client);
         }
 
         // First-time or revoked client: must obtain interactive UI authorization!
@@ -522,7 +537,7 @@ impl McpRuntime {
                 ),
             ));
         }
-        Ok((saved.id, saved.client_name))
+        Ok(saved)
     }
 
     pub async fn handle_rpc(self: &Arc<Self>, req: McpControlRpcRequest) -> McpControlRpcResponse {
@@ -615,7 +630,7 @@ impl McpRuntime {
             );
         };
 
-        let (client_id, _) = match self
+        let client = match self
             .ensure_authorized_with_scope(
                 caller,
                 &format!("resource:{uri}"),
@@ -636,33 +651,70 @@ impl McpRuntime {
                 return McpControlRpcResponse::err(code, msg);
             }
         };
+        let client_id = client.id.clone();
+        let deny_prod = client.policy.prod_access == ProdAccessPolicy::Deny;
+        let host_gov = build_host_governance_map(&self.store);
 
-        let res: FlipResult<serde_json::Value> = if uri == "flip://hosts" {
+        let res: Result<serde_json::Value, (&'static str, String)> = if uri == "flip://hosts" {
             let groups = self.store.list_groups().unwrap_or_default();
             let gmap = build_group_path_map(&groups);
-            self.store.list_hosts().map(|hosts| {
-                let sanitized: Vec<serde_json::Value> = hosts
-                    .into_iter()
-                    .map(|h| sanitize_host_for_mcp(h, &gmap))
-                    .collect();
-                serde_json::json!({ "hosts": sanitized })
-            })
+            self.store
+                .list_hosts()
+                .map(|hosts| {
+                    let sanitized: Vec<serde_json::Value> = hosts
+                        .into_iter()
+                        .filter(|h| !deny_prod || !h.effective_environment.is_prod())
+                        .map(|h| sanitize_host_for_mcp(h, &gmap))
+                        .collect();
+                    serde_json::json!({ "hosts": sanitized })
+                })
+                .map_err(|e| ("TOOL_ERROR", e.to_string()))
         } else if uri == "flip://groups" {
-            let hosts = self.store.list_hosts().unwrap_or_default();
-            self.store.list_groups().map(|groups| {
-                serde_json::json!({ "groups": summarize_groups_for_mcp(&groups, &hosts) })
-            })
+            let hosts: Vec<_> = self
+                .store
+                .list_hosts()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|h| !deny_prod || !h.effective_environment.is_prod())
+                .collect();
+            self.store
+                .list_groups()
+                .map(|groups| {
+                    let visible_groups: Vec<_> = groups
+                        .into_iter()
+                        .filter(|g| !deny_prod || is_group_visible_to_deny(g))
+                        .collect();
+                    serde_json::json!({ "groups": summarize_groups_for_mcp(&visible_groups, &hosts) })
+                })
+                .map_err(|e| ("TOOL_ERROR", e.to_string()))
         } else if uri == "flip://sessions" {
-            let sessions = self.sessions.list_sessions();
+            let sessions: Vec<_> = self
+                .sessions
+                .list_sessions()
+                .into_iter()
+                .filter(|s| !deny_prod || is_session_visible_to_deny(s, &host_gov))
+                .collect();
             Ok(serde_json::json!({ "sessions": sessions }))
         } else if uri == "flip://sftp" {
-            let sessions = self.sftp.list_sessions();
+            let sessions: Vec<_> = self
+                .sftp
+                .list_sessions()
+                .into_iter()
+                .filter(|s| !deny_prod || is_sftp_visible_to_deny(s, &host_gov))
+                .collect();
             Ok(serde_json::json!({ "sessions": sessions }))
         } else if uri == "flip://port-forwards" {
             let states = self.pf.list_states();
-            self.store.list_port_forward_rules().map(|rules| {
-                serde_json::json!({ "rules": summarize_pf_rules_for_mcp(rules, &states) })
-            })
+            self.store
+                .list_port_forward_rules()
+                .map(|rules| {
+                    let filtered: Vec<_> = rules
+                        .into_iter()
+                        .filter(|r| !deny_prod || is_pf_rule_visible_to_deny(r, &host_gov))
+                        .collect();
+                    serde_json::json!({ "rules": summarize_pf_rules_for_mcp(filtered, &states) })
+                })
+                .map_err(|e| ("TOOL_ERROR", e.to_string()))
         } else {
             let host_key = uri.strip_prefix("flip://history/").unwrap_or("all");
             let host_filter = if host_key == "all" || host_key.is_empty() {
@@ -670,9 +722,68 @@ impl McpRuntime {
             } else {
                 Some(host_key)
             };
+            if deny_prod && let Some(hid) = host_filter {
+                match host_gov.get(hid) {
+                    Some(g) if g.environment.is_prod() => {
+                        let _ = self.store.append_mcp_audit_log(
+                            &client_id,
+                            &format!("resource:{uri}"),
+                            &params.to_string(),
+                            "denied:PROD_ACCESS_DENIED",
+                            None,
+                        );
+                        return McpControlRpcResponse::err(
+                            "PROD_ACCESS_DENIED",
+                            format!(
+                                "MCP client '{}' has prodAccess=deny and cannot read history for PROD host '{hid}'",
+                                client.client_name
+                            ),
+                        );
+                    }
+                    None => {
+                        // Deleted host: fail-closed if any row is PROD or legacy NULL
+                        let has_restricted = self
+                            .store
+                            .search_command_history(None, Some(hid), 50)
+                            .map(|rows| {
+                                rows.iter()
+                                    .any(|r| !is_history_record_visible_to_deny(r, &host_gov))
+                            })
+                            .unwrap_or(true);
+                        if has_restricted {
+                            let _ = self.store.append_mcp_audit_log(
+                                &client_id,
+                                &format!("resource:{uri}"),
+                                &params.to_string(),
+                                "denied:PROD_ACCESS_DENIED",
+                                None,
+                            );
+                            return McpControlRpcResponse::err(
+                                "PROD_ACCESS_DENIED",
+                                format!(
+                                    "MCP client '{}' has prodAccess=deny and cannot read unverifiable history for deleted host '{hid}'",
+                                    client.client_name
+                                ),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
             self.store
                 .search_command_history(None, host_filter, 100)
-                .map(|entries| serde_json::json!({ "history": entries }))
+                .map(|entries| {
+                    let filtered: Vec<_> = if deny_prod {
+                        entries
+                            .into_iter()
+                            .filter(|e| is_history_record_visible_to_deny(e, &host_gov))
+                            .collect()
+                    } else {
+                        entries
+                    };
+                    serde_json::json!({ "history": filtered })
+                })
+                .map_err(|e| ("TOOL_ERROR", e.to_string()))
         };
 
         match res {
@@ -690,15 +801,15 @@ impl McpRuntime {
                     "text": serde_json::to_string_pretty(&val).unwrap_or_default()
                 }))
             }
-            Err(e) => {
+            Err((code, msg)) => {
                 let _ = self.store.append_mcp_audit_log(
                     &client_id,
                     &format!("resource:{uri}"),
                     &params.to_string(),
-                    "error",
+                    &format!("error:{code}"),
                     None,
                 );
-                McpControlRpcResponse::err("TOOL_ERROR", e.to_string())
+                McpControlRpcResponse::err(code, msg)
             }
         }
     }
@@ -745,7 +856,7 @@ impl McpRuntime {
             );
         };
 
-        let (client_id, client_name) = match self
+        let mut client = match self
             .ensure_authorized_with_scope(
                 caller,
                 tool_name,
@@ -768,6 +879,7 @@ impl McpRuntime {
         };
 
         // Secondary least-privilege scope checks for composite cluster operations
+        let mut required_scopes: Vec<&str> = vec![spec.scope.as_str()];
         let mut secondary_scopes: Vec<&str> = Vec::new();
         if tool_name == "broadcast_command"
             && args
@@ -792,7 +904,8 @@ impl McpRuntime {
             }
         }
         for sec_scope in secondary_scopes {
-            if let Err((code, msg)) = self
+            required_scopes.push(sec_scope);
+            match self
                 .ensure_authorized_with_scope(
                     caller,
                     tool_name,
@@ -801,23 +914,61 @@ impl McpRuntime {
                 )
                 .await
             {
+                Ok(c) => client = c,
+                Err((code, msg)) => {
+                    let _ = self.store.append_mcp_audit_log(
+                        &caller.client_name,
+                        tool_name,
+                        &args_str,
+                        &format!("denied:{code}"),
+                        session_id_opt.as_deref(),
+                    );
+                    return McpControlRpcResponse::err(code, msg);
+                }
+            }
+        }
+
+        // Single authoritative target resolution + full-entry policy evaluation BEFORE execution
+        let resolved_targets = match resolve_mcp_targets(
+            &self.store,
+            &self.sessions,
+            &self.sftp,
+            tool_name,
+            &args,
+        ) {
+            Ok(t) => t,
+            Err((code, msg)) => {
                 let _ = self.store.append_mcp_audit_log(
-                    &caller.client_name,
+                    &client.id,
                     tool_name,
                     &args_str,
-                    &format!("denied:{code}"),
+                    &format!("error:{code}"),
                     session_id_opt.as_deref(),
                 );
                 return McpControlRpcResponse::err(code, msg);
             }
+        };
+
+        if let McpPolicyDecision::Deny { code, message } =
+            evaluate_mcp_policy(&client, tool_name, &args, &resolved_targets)
+        {
+            let _ = self.store.append_mcp_audit_log(
+                &client.id,
+                tool_name,
+                &args_str,
+                &format!("denied:{code}"),
+                session_id_opt.as_deref(),
+            );
+            return McpControlRpcResponse::err(code, message);
         }
 
         let outcome = self
             .execute_authorized_tool(
-                &client_id,
-                &client_name,
+                &client,
+                &required_scopes,
                 tool_name,
                 &args,
+                &resolved_targets,
                 settings,
             )
             .await;
@@ -839,7 +990,7 @@ impl McpRuntime {
                 .map(str::to_string)
         });
         let _ = self.store.append_mcp_audit_log(
-            &client_id,
+            &client.id,
             tool_name,
             &args_str,
             &audit_status,
@@ -849,11 +1000,15 @@ impl McpRuntime {
         outcome
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn confirm_write_op(
         &self,
         client_id: &str,
         client_name: &str,
+        required_scopes: &[&str],
         tool: &str,
+        args: &serde_json::Value,
+        resolved: &ResolvedMcpTargets,
         target_label: String,
         session_id: Option<String>,
         summary: String,
@@ -867,27 +1022,36 @@ impl McpRuntime {
             .unwrap_or_else(|_| "smart".into());
         let client_trusted = self.trusted_clients.lock().unwrap().contains(client_id);
         let catastrophic = raw_command_for_allowlist.is_some_and(is_catastrophic_command);
+        let is_prod = resolved.has_prod();
+        let is_unknown = resolved.has_unknown();
+        let affected_hosts = resolved.affected_host_labels();
+        let target_environment = resolved.max_env().map(|e| e.as_str().to_string());
 
-        // Policy `auto` or explicit runtime client trust: auto-approve everything authorized by scope
-        // EXCEPT catastrophic commands and config bundle export/import.
-        if (policy == "auto" || client_trusted)
-            && !catastrophic
-            && tool != "export_config"
-            && tool != "import_config"
-        {
-            return Ok(());
-        }
-
-        // Policy `smart` (default): auto-approve non-destructive host/SFTP connections and
-        // provably read-only inspection commands (even pipelines with `|`, `;`, `&&`).
-        if policy == "smart" {
-            if matches!(tool, "connect_host" | "open_group_split" | "open_sftp") {
-                return Ok(());
-            }
-            if matches!(tool, "run_command" | "broadcast_command")
-                && raw_command_for_allowlist.is_some_and(is_safe_readonly_command)
+        // IRON RULE (M2): PROD targets NEVER bypass interactive UI approval via `auto`, `smart`,
+        // `trusted_clients`, or `session_prefix_allowlist`!
+        // Unknown targets are also protected conservatively (never treated as Dev).
+        if !is_prod && !is_unknown {
+            // Policy `auto` or explicit runtime client trust: auto-approve everything authorized by scope
+            // EXCEPT catastrophic commands and config bundle export/import.
+            if (policy == "auto" || client_trusted)
+                && !catastrophic
+                && tool != "export_config"
+                && tool != "import_config"
             {
                 return Ok(());
+            }
+
+            // Policy `smart` (default): auto-approve non-destructive host/SFTP connections and
+            // provably read-only inspection commands (even pipelines with `|`, `;`, `&&`).
+            if policy == "smart" {
+                if matches!(tool, "connect_host" | "open_group_split" | "open_sftp") {
+                    return Ok(());
+                }
+                if matches!(tool, "run_command" | "broadcast_command")
+                    && raw_command_for_allowlist.is_some_and(is_safe_readonly_command)
+                {
+                    return Ok(());
+                }
             }
         }
 
@@ -903,9 +1067,11 @@ impl McpRuntime {
                     .next()
                     .map(str::to_string)
                     .filter(|s| !s.is_empty());
-                let eligible = !meta && !dang && !blocked_bin && first_tok.is_some();
+                // PROD and Unknown targets NEVER qualify for session prefix allowlist!
+                let eligible =
+                    !is_prod && !is_unknown && !meta && !dang && !blocked_bin && first_tok.is_some();
 
-                // Check session prefix allowlist ONLY for clean, non-dangerous, non-blocked `run_command` (§6.16A)!
+                // Check session prefix allowlist ONLY for clean, non-dangerous, non-blocked, non-PROD/Unknown `run_command` (§6.16A)!
                 if eligible && let Some(ref sid) = session_id {
                     let map = self.session_prefix_allowlist.lock().unwrap();
                     if let Some(prefixes) = map.get(&(client_id.to_string(), sid.clone())) {
@@ -925,6 +1091,7 @@ impl McpRuntime {
                 (dang, meta, false, None)
             };
 
+        let allow_trust_client = !is_prod && !is_unknown && !dangerous && !catastrophic;
         let expected_prefix = suggested_prefix.clone();
         let decision = self
             .request_ui_approval(
@@ -939,12 +1106,30 @@ impl McpRuntime {
                     has_metacharacters: has_meta,
                     can_allow_session_prefix: can_allow_prefix,
                     suggested_prefix,
+                    is_prod_target: is_prod,
+                    target_environment,
+                    affected_hosts,
+                    allow_trust_client,
                 },
                 timeout_secs,
             )
             .await?;
 
-        if decision.trust_client_for_run && !catastrophic {
+        // Mandatory post-approval re-check (prevents TOCTOU drift while user was deciding)
+        recheck_policy_after_approval(
+            &self.store,
+            &self.sessions,
+            &self.sftp,
+            client_id,
+            required_scopes,
+            tool,
+            args,
+            resolved,
+            is_prod,
+        )?;
+
+        // PROD approvals strictly ignore `trust_client_for_run` and `allow_session_prefix` even if sent!
+        if allow_trust_client && decision.trust_client_for_run && !catastrophic && !is_prod {
             self.trusted_clients
                 .lock()
                 .unwrap()
@@ -952,6 +1137,8 @@ impl McpRuntime {
         }
 
         if can_allow_prefix
+            && !is_prod
+            && !is_unknown
             && let (Some(sid), Some(prefix), Some(expected)) =
                 (session_id, decision.allow_session_prefix, expected_prefix)
         {

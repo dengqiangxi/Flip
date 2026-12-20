@@ -16,6 +16,224 @@ use crate::store::{Store, new_uuid_v7, now_iso_utc};
 pub const MAX_GROUP_DEPTH: usize = 16;
 pub const MAX_CHAIN_HOPS: usize = 8;
 
+/// Formal deployment environment classification ordered by ascending risk (`Dev < Staging < Unknown < Prod`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostEnvironment {
+    Dev,
+    Staging,
+    #[default]
+    Unknown,
+    Prod,
+}
+
+impl HostEnvironment {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Dev => "dev",
+            Self::Staging => "staging",
+            Self::Unknown => "unknown",
+            Self::Prod => "prod",
+        }
+    }
+
+    pub fn from_db_str(raw: Option<&str>) -> Option<Self> {
+        match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("dev") => Some(Self::Dev),
+            Some("staging") => Some(Self::Staging),
+            Some("unknown") => Some(Self::Unknown),
+            Some("prod") => Some(Self::Prod),
+            _ => None,
+        }
+    }
+
+    pub fn is_prod(self) -> bool {
+        self == Self::Prod
+    }
+}
+
+/// Dual-tier host protection mode ordered by ascending strictness (`Standard < Guarded < StrictReadonly`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostProtectionMode {
+    #[default]
+    Standard,
+    /// Blocks automated inputs, batch/broadcast/snippet/rerun, startup snippets, SFTP writes,
+    /// and MCP write/exec tools while still allowing single-pane interactive human typing.
+    Guarded,
+    /// Strictly blocks ALL terminal input (including interactive human keyboard/paste),
+    /// automated inputs, startup snippets, SFTP writes, and MCP write/exec tools in Rust.
+    StrictReadonly,
+}
+
+impl HostProtectionMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Guarded => "guarded",
+            Self::StrictReadonly => "strict_readonly",
+        }
+    }
+
+    pub fn from_db_str(raw: Option<&str>) -> Option<Self> {
+        match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("standard") => Some(Self::Standard),
+            Some("guarded") => Some(Self::Guarded),
+            Some("strict_readonly") => Some(Self::StrictReadonly),
+            _ => None,
+        }
+    }
+
+    pub fn is_protected(self) -> bool {
+        self != Self::Standard
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedHostGovernance {
+    pub environment: HostEnvironment,
+    pub protection_mode: HostProtectionMode,
+    /// `"host"` | `"group:<label>"` | `"default"`
+    pub environment_source: String,
+    /// `"host"` | `"group:<label>"` | `"default"`
+    pub protection_source: String,
+    /// True when neither the host nor any ancestor group has an explicit `environment` set.
+    pub is_unclassified: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostEnvSuggestion {
+    pub host_id: String,
+    pub label: String,
+    pub address: String,
+    pub group_id: Option<String>,
+    pub group_path: Option<String>,
+    pub tags: Vec<String>,
+    pub suggested_environment: HostEnvironment,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostGovernanceUpdateItem {
+    pub host_id: String,
+    #[serde(default)]
+    pub environment: Option<HostEnvironment>,
+    #[serde(default)]
+    pub protection_mode: Option<HostProtectionMode>,
+}
+
+/// Active subject-scoped temporary protection unlock (`subject` is ALWAYS `"human_gui"` and
+/// NEVER expands privileges for external MCP clients).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TempProtectionUnlockStatus {
+    pub target_id: String,
+    pub subject: String,
+    pub expires_at_epoch_ms: u64,
+    pub remaining_secs: u64,
+}
+
+/// Word-boundary heuristic suggestion for QuickConnect / container risk hints and the one-time
+/// legacy host migration wizard. Never falsely classifies `product-test` as `Prod`, and recognizes
+/// Chinese production labels such as `生产` and `正式`.
+pub fn suggest_environment_from_text(text: &str) -> Option<HostEnvironment> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let ascii_tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .collect();
+
+    if ascii_tokens
+        .iter()
+        .any(|t| matches!(*t, "prod" | "prd" | "production" | "online"))
+        || trimmed.contains("生产")
+        || trimmed.contains("正式")
+    {
+        return Some(HostEnvironment::Prod);
+    }
+
+    if ascii_tokens
+        .iter()
+        .any(|t| matches!(*t, "staging" | "stage" | "stg" | "pre" | "preprod" | "uat"))
+        || trimmed.contains("预发")
+        || trimmed.contains("灰度")
+    {
+        return Some(HostEnvironment::Staging);
+    }
+
+    if ascii_tokens.iter().any(|t| {
+        matches!(
+            *t,
+            "dev" | "devel" | "development" | "test" | "testing" | "qa" | "sandbox" | "local"
+        )
+    }) || trimmed.contains("开发")
+        || trimmed.contains("测试")
+    {
+        return Some(HostEnvironment::Dev);
+    }
+
+    None
+}
+
+pub(crate) fn resolve_governance_from_groups(
+    explicit_env: Option<HostEnvironment>,
+    explicit_prot: Option<HostProtectionMode>,
+    start_group_id: Option<&str>,
+    groups_by_id: &BTreeMap<String, GroupRecord>,
+) -> ResolvedHostGovernance {
+    let mut env = explicit_env;
+    let mut env_source = if explicit_env.is_some() {
+        "host".to_string()
+    } else {
+        "default".to_string()
+    };
+    let mut prot = explicit_prot;
+    let mut prot_source = if explicit_prot.is_some() {
+        "host".to_string()
+    } else {
+        "default".to_string()
+    };
+
+    let mut cur = start_group_id.map(str::to_string);
+    let mut seen = HashSet::new();
+    while let Some(gid) = cur {
+        if !seen.insert(gid.clone()) || seen.len() > MAX_GROUP_DEPTH {
+            break;
+        }
+        if let Some(g) = groups_by_id.get(&gid) {
+            if env.is_none() && g.environment.is_some() {
+                env = g.environment;
+                env_source = format!("group:{}", g.label);
+            }
+            if prot.is_none() && g.protection_mode.is_some() {
+                prot = g.protection_mode;
+                prot_source = format!("group:{}", g.label);
+            }
+            if env.is_some() && prot.is_some() {
+                break;
+            }
+            cur = g.parent_group_id.clone();
+        } else {
+            break;
+        }
+    }
+
+    ResolvedHostGovernance {
+        environment: env.unwrap_or(HostEnvironment::Unknown),
+        protection_mode: prot.unwrap_or(HostProtectionMode::Standard),
+        environment_source: env_source,
+        protection_source: prot_source,
+        is_unclassified: env.is_none(),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ProxyType {
@@ -103,6 +321,14 @@ pub struct GroupRecord {
     pub id: String,
     pub label: String,
     pub parent_group_id: Option<String>,
+    #[serde(default)]
+    pub environment: Option<HostEnvironment>,
+    #[serde(default)]
+    pub protection_mode: Option<HostProtectionMode>,
+    #[serde(default)]
+    pub effective_environment: HostEnvironment,
+    #[serde(default)]
+    pub effective_protection_mode: HostProtectionMode,
     pub ssh_config: SshConfigData,
     #[serde(default)]
     pub has_password: bool,
@@ -117,6 +343,10 @@ pub struct GroupInput {
     pub id: Option<String>,
     pub label: String,
     pub parent_group_id: Option<String>,
+    #[serde(default)]
+    pub environment: Option<HostEnvironment>,
+    #[serde(default)]
+    pub protection_mode: Option<HostProtectionMode>,
     #[serde(default)]
     pub ssh_config: SshConfigData,
     #[serde(default)]
@@ -137,6 +367,14 @@ pub struct HostRecord {
     pub address: String,
     pub port: u16,
     pub group_id: Option<String>,
+    #[serde(default)]
+    pub environment: Option<HostEnvironment>,
+    #[serde(default)]
+    pub protection_mode: Option<HostProtectionMode>,
+    #[serde(default)]
+    pub effective_environment: HostEnvironment,
+    #[serde(default)]
+    pub effective_protection_mode: HostProtectionMode,
     pub ip_version: Option<String>,
     pub os_name: Option<String>,
     pub ssh_config: SshConfigData,
@@ -158,6 +396,10 @@ pub struct HostInput {
     #[serde(default = "default_ssh_port")]
     pub port: u16,
     pub group_id: Option<String>,
+    #[serde(default)]
+    pub environment: Option<HostEnvironment>,
+    #[serde(default)]
+    pub protection_mode: Option<HostProtectionMode>,
     #[serde(default)]
     pub ip_version: Option<String>,
     #[serde(default)]
@@ -212,6 +454,10 @@ pub struct MergedHostConfig {
     pub startup_snippet_id: Option<String>,
     pub identity_agent: Option<String>,
     pub mosh: Option<MoshConfig>,
+    #[serde(default)]
+    pub environment: HostEnvironment,
+    #[serde(default)]
+    pub protection_mode: HostProtectionMode,
     /// Maps field name -> provenance ("host", "group:<label>", "default").
     pub field_sources: BTreeMap<String, String>,
 }
@@ -492,25 +738,34 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(
-                "SELECT id, label, parent_group_id, ssh_config_json,
+                "SELECT id, label, parent_group_id, environment, protection_mode, ssh_config_json,
                         password_enc IS NOT NULL, proxy_password_enc IS NOT NULL, created_at, updated_at
                  FROM groups ORDER BY label ASC",
             )
             .map_err(|e| FlipError::Storage(e.to_string()))?;
         let rows = stmt
             .query_map([], |r| {
-                let cfg_str: String = r.get(3)?;
+                let env_raw: Option<String> = r.get(3)?;
+                let prot_raw: Option<String> = r.get(4)?;
+                let cfg_str: String = r.get(5)?;
                 let ssh_config: SshConfigData =
                     serde_json::from_str(&cfg_str).unwrap_or_default();
+                let environment = HostEnvironment::from_db_str(env_raw.as_deref());
+                let protection_mode = HostProtectionMode::from_db_str(prot_raw.as_deref());
                 Ok(GroupRecord {
                     id: r.get(0)?,
                     label: r.get(1)?,
                     parent_group_id: r.get(2)?,
+                    environment,
+                    protection_mode,
+                    effective_environment: environment.unwrap_or(HostEnvironment::Unknown),
+                    effective_protection_mode: protection_mode
+                        .unwrap_or(HostProtectionMode::Standard),
                     ssh_config,
-                    has_password: r.get::<_, i64>(4)? != 0,
-                    has_proxy_password: r.get::<_, i64>(5)? != 0,
-                    created_at: r.get(6)?,
-                    updated_at: r.get(7)?,
+                    has_password: r.get::<_, i64>(6)? != 0,
+                    has_proxy_password: r.get::<_, i64>(7)? != 0,
+                    created_at: r.get(8)?,
+                    updated_at: r.get(9)?,
                 })
             })
             .map_err(|e| FlipError::Storage(e.to_string()))?;
@@ -518,6 +773,47 @@ impl Store {
         let mut out = Vec::new();
         for row in rows {
             out.push(row.map_err(|e| FlipError::Storage(e.to_string()))?);
+        }
+        drop(stmt);
+        drop(conn);
+
+        // Compute inherited effective_environment & effective_protection_mode for each group
+        let by_id: BTreeMap<String, (Option<String>, Option<HostEnvironment>, Option<HostProtectionMode>)> = out
+            .iter()
+            .map(|g| {
+                (
+                    g.id.clone(),
+                    (g.parent_group_id.clone(), g.environment, g.protection_mode),
+                )
+            })
+            .collect();
+        for g in &mut out {
+            let mut env = g.environment;
+            let mut prot = g.protection_mode;
+            let mut cur = g.parent_group_id.clone();
+            let mut seen = HashSet::new();
+            seen.insert(g.id.clone());
+            while let Some(pid) = cur {
+                if !seen.insert(pid.clone()) || seen.len() > MAX_GROUP_DEPTH + 1 {
+                    break;
+                }
+                if let Some((next_p, p_env, p_prot)) = by_id.get(&pid) {
+                    if env.is_none() && p_env.is_some() {
+                        env = *p_env;
+                    }
+                    if prot.is_none() && p_prot.is_some() {
+                        prot = *p_prot;
+                    }
+                    if env.is_some() && prot.is_some() {
+                        break;
+                    }
+                    cur = next_p.clone();
+                } else {
+                    break;
+                }
+            }
+            g.effective_environment = env.unwrap_or(HostEnvironment::Unknown);
+            g.effective_protection_mode = prot.unwrap_or(HostProtectionMode::Standard);
         }
         Ok(out)
     }
@@ -611,6 +907,9 @@ impl Store {
             None
         };
 
+        let env_str = input.environment.map(|e| e.as_str());
+        let prot_str = input.protection_mode.map(|p| p.as_str());
+
         {
             let conn = self.conn.lock().unwrap();
             let exists: bool = conn
@@ -623,15 +922,15 @@ impl Store {
                 match new_pw_enc {
                     Some(pw_opt) => {
                         conn.execute(
-                            "UPDATE groups SET label = ?1, parent_group_id = ?2, ssh_config_json = ?3, proxy_password_enc = ?4, updated_at = ?5 WHERE id = ?6",
-                            params![label, parent_id, cfg_json, pw_opt, now, id],
+                            "UPDATE groups SET label = ?1, parent_group_id = ?2, environment = ?3, protection_mode = ?4, ssh_config_json = ?5, proxy_password_enc = ?6, updated_at = ?7 WHERE id = ?8",
+                            params![label, parent_id, env_str, prot_str, cfg_json, pw_opt, now, id],
                         )
                         .map_err(|e| FlipError::Storage(e.to_string()))?;
                     }
                     None => {
                         conn.execute(
-                            "UPDATE groups SET label = ?1, parent_group_id = ?2, ssh_config_json = ?3, updated_at = ?4 WHERE id = ?5",
-                            params![label, parent_id, cfg_json, now, id],
+                            "UPDATE groups SET label = ?1, parent_group_id = ?2, environment = ?3, protection_mode = ?4, ssh_config_json = ?5, updated_at = ?6 WHERE id = ?7",
+                            params![label, parent_id, env_str, prot_str, cfg_json, now, id],
                         )
                         .map_err(|e| FlipError::Storage(e.to_string()))?;
                     }
@@ -647,9 +946,9 @@ impl Store {
                 let pw_opt = new_pw_enc.flatten();
                 let login_pw_opt = new_login_pw_enc.flatten();
                 conn.execute(
-                    "INSERT INTO groups (id, label, parent_group_id, ssh_config_json, password_enc, proxy_password_enc, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
-                    params![id, label, parent_id, cfg_json, login_pw_opt, pw_opt, now],
+                    "INSERT INTO groups (id, label, parent_group_id, environment, protection_mode, ssh_config_json, password_enc, proxy_password_enc, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+                    params![id, label, parent_id, env_str, prot_str, cfg_json, login_pw_opt, pw_opt, now],
                 )
                 .map_err(|e| FlipError::Storage(e.to_string()))?;
             }
@@ -753,10 +1052,15 @@ impl Store {
     // =========================================================================
 
     pub fn list_hosts(&self) -> FlipResult<Vec<HostRecord>> {
+        let groups_by_id: BTreeMap<String, GroupRecord> = self
+            .list_groups()?
+            .into_iter()
+            .map(|g| (g.id.clone(), g))
+            .collect();
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(
-                "SELECT id, label, address, port, group_id, ip_version, os_name, ssh_config_json,
+                "SELECT id, label, address, port, group_id, environment, protection_mode, ip_version, os_name, ssh_config_json,
                         password_enc IS NOT NULL, proxy_password_enc IS NOT NULL, created_at, updated_at, last_used_at
                  FROM hosts ORDER BY COALESCE(last_used_at, '') DESC, label ASC",
             )
@@ -765,24 +1069,33 @@ impl Store {
         let mut hosts = Vec::new();
         let rows = stmt
             .query_map([], |r| {
-                let cfg_str: String = r.get(7)?;
+                let env_raw: Option<String> = r.get(5)?;
+                let prot_raw: Option<String> = r.get(6)?;
+                let cfg_str: String = r.get(9)?;
                 let ssh_config: SshConfigData =
                     serde_json::from_str(&cfg_str).unwrap_or_default();
+                let environment = HostEnvironment::from_db_str(env_raw.as_deref());
+                let protection_mode = HostProtectionMode::from_db_str(prot_raw.as_deref());
                 Ok(HostRecord {
                     id: r.get(0)?,
                     label: r.get(1)?,
                     address: r.get(2)?,
                     port: r.get::<_, i64>(3)? as u16,
                     group_id: r.get(4)?,
-                    ip_version: r.get(5)?,
-                    os_name: r.get(6)?,
+                    environment,
+                    protection_mode,
+                    effective_environment: environment.unwrap_or(HostEnvironment::Unknown),
+                    effective_protection_mode: protection_mode
+                        .unwrap_or(HostProtectionMode::Standard),
+                    ip_version: r.get(7)?,
+                    os_name: r.get(8)?,
                     ssh_config,
-                    has_password: r.get::<_, i64>(8)? != 0,
-                    has_proxy_password: r.get::<_, i64>(9)? != 0,
+                    has_password: r.get::<_, i64>(10)? != 0,
+                    has_proxy_password: r.get::<_, i64>(11)? != 0,
                     tags: Vec::new(),
-                    created_at: r.get(10)?,
-                    updated_at: r.get(11)?,
-                    last_used_at: r.get(12)?,
+                    created_at: r.get(12)?,
+                    updated_at: r.get(13)?,
+                    last_used_at: r.get(14)?,
                 })
             })
             .map_err(|e| FlipError::Storage(e.to_string()))?;
@@ -805,6 +1118,14 @@ impl Store {
             for tr in trows {
                 host.tags.push(tr.map_err(|e| FlipError::Storage(e.to_string()))?);
             }
+            let resolved = resolve_governance_from_groups(
+                host.environment,
+                host.protection_mode,
+                host.group_id.as_deref(),
+                &groups_by_id,
+            );
+            host.effective_environment = resolved.environment;
+            host.effective_protection_mode = resolved.protection_mode;
         }
         Ok(hosts)
     }
@@ -867,6 +1188,9 @@ impl Store {
             None
         };
 
+        let env_str = input.environment.map(|e| e.as_str());
+        let prot_str = input.protection_mode.map(|p| p.as_str());
+
         {
             let conn = self.conn.lock().unwrap();
             let exists: bool = conn
@@ -879,14 +1203,16 @@ impl Store {
                 match new_pw_enc {
                     Some(pw_opt) => {
                         conn.execute(
-                            "UPDATE hosts SET label = ?1, address = ?2, port = ?3, group_id = ?4, ip_version = ?5,
-                                    os_name = ?6, ssh_config_json = ?7, proxy_password_enc = ?8, updated_at = ?9
-                             WHERE id = ?10",
+                            "UPDATE hosts SET label = ?1, address = ?2, port = ?3, group_id = ?4, environment = ?5, protection_mode = ?6, ip_version = ?7,
+                                    os_name = ?8, ssh_config_json = ?9, proxy_password_enc = ?10, updated_at = ?11
+                             WHERE id = ?12",
                             params![
                                 label,
                                 address,
                                 port as i64,
                                 group_id,
+                                env_str,
+                                prot_str,
                                 input.ip_version,
                                 input.os_name,
                                 cfg_json,
@@ -899,14 +1225,16 @@ impl Store {
                     }
                     None => {
                         conn.execute(
-                            "UPDATE hosts SET label = ?1, address = ?2, port = ?3, group_id = ?4, ip_version = ?5,
-                                    os_name = ?6, ssh_config_json = ?7, updated_at = ?8
-                             WHERE id = ?9",
+                            "UPDATE hosts SET label = ?1, address = ?2, port = ?3, group_id = ?4, environment = ?5, protection_mode = ?6, ip_version = ?7,
+                                    os_name = ?8, ssh_config_json = ?9, updated_at = ?10
+                             WHERE id = ?11",
                             params![
                                 label,
                                 address,
                                 port as i64,
                                 group_id,
+                                env_str,
+                                prot_str,
                                 input.ip_version,
                                 input.os_name,
                                 cfg_json,
@@ -928,14 +1256,16 @@ impl Store {
                 let pw_opt = new_pw_enc.flatten();
                 let login_pw_opt = new_login_pw_enc.flatten();
                 conn.execute(
-                    "INSERT INTO hosts (id, label, address, port, group_id, ip_version, os_name, ssh_config_json, password_enc, proxy_password_enc, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+                    "INSERT INTO hosts (id, label, address, port, group_id, environment, protection_mode, ip_version, os_name, ssh_config_json, password_enc, proxy_password_enc, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
                     params![
                         id,
                         label,
                         address,
                         port as i64,
                         group_id,
+                        env_str,
+                        prot_str,
                         input.ip_version,
                         input.os_name,
                         cfg_json,
@@ -1184,6 +1514,15 @@ impl Store {
             env_map.insert(k.clone(), v.clone());
         }
 
+        let governance = resolve_governance_from_groups(
+            host.environment,
+            host.protection_mode,
+            host.group_id.as_deref(),
+            &groups,
+        );
+        sources.insert("environment".into(), governance.environment_source);
+        sources.insert("protectionMode".into(), governance.protection_source);
+
         Ok(MergedHostConfig {
             host_id: host.id,
             label: host.label,
@@ -1211,8 +1550,180 @@ impl Store {
             startup_snippet_id,
             identity_agent,
             mosh,
+            environment: governance.environment,
+            protection_mode: governance.protection_mode,
             field_sources: sources,
         })
+    }
+
+    /// Resolve effective `(environment, protection_mode)` for a saved host by walking
+    /// `Host -> nearest ancestor Group -> ... -> Unknown / Standard`.
+    pub fn resolve_host_governance(&self, host_id: &str) -> FlipResult<ResolvedHostGovernance> {
+        let groups_by_id: BTreeMap<String, GroupRecord> = self
+            .list_groups()?
+            .into_iter()
+            .map(|g| (g.id.clone(), g))
+            .collect();
+        let conn = self.conn.lock().unwrap();
+        let row: Option<(Option<String>, Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT group_id, environment, protection_mode FROM hosts WHERE id = ?1",
+                params![host_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let Some((group_id, env_raw, prot_raw)) = row else {
+            return Err(FlipError::NotFound(format!("host not found: {host_id}")));
+        };
+        let host_env = HostEnvironment::from_db_str(env_raw.as_deref());
+        let host_prot = HostProtectionMode::from_db_str(prot_raw.as_deref());
+        Ok(resolve_governance_from_groups(
+            host_env,
+            host_prot,
+            group_id.as_deref(),
+            &groups_by_id,
+        ))
+    }
+
+    /// Resolve effective `(environment, protection_mode)` for a group (walking ancestor groups).
+    pub fn resolve_group_governance(&self, group_id: &str) -> FlipResult<ResolvedHostGovernance> {
+        let groups_by_id: BTreeMap<String, GroupRecord> = self
+            .list_groups()?
+            .into_iter()
+            .map(|g| (g.id.clone(), g))
+            .collect();
+        let Some(g) = groups_by_id.get(group_id) else {
+            return Err(FlipError::NotFound(format!("group not found: {group_id}")));
+        };
+        Ok(resolve_governance_from_groups(
+            g.environment,
+            g.protection_mode,
+            g.parent_group_id.as_deref(),
+            &groups_by_id,
+        ))
+    }
+
+    /// Return all hosts whose `environment` is `NULL` and whose ancestor group chain also has no
+    /// explicit `environment`, along with word-boundary environment suggestions for the one-time
+    /// migration wizard.
+    pub fn list_unclassified_hosts_with_suggestions(&self) -> FlipResult<Vec<HostEnvSuggestion>> {
+        let groups = self.list_groups()?;
+        let groups_by_id: BTreeMap<String, GroupRecord> = groups
+            .iter()
+            .cloned()
+            .map(|g| (g.id.clone(), g))
+            .collect();
+
+        // Build readable group path map (`parent/child`)
+        let mut group_paths: BTreeMap<String, String> = BTreeMap::new();
+        for g in &groups {
+            let mut parts = vec![g.label.clone()];
+            let mut cur = g.parent_group_id.as_deref();
+            let mut seen = HashSet::new();
+            seen.insert(g.id.as_str());
+            while let Some(pid) = cur {
+                if !seen.insert(pid) || seen.len() > MAX_GROUP_DEPTH + 1 {
+                    break;
+                }
+                if let Some(p) = groups_by_id.get(pid) {
+                    parts.push(p.label.clone());
+                    cur = p.parent_group_id.as_deref();
+                } else {
+                    break;
+                }
+            }
+            parts.reverse();
+            group_paths.insert(g.id.clone(), parts.join("/"));
+        }
+
+        let hosts = self.list_hosts()?;
+        let mut out = Vec::new();
+        for h in hosts {
+            let gov = resolve_governance_from_groups(
+                h.environment,
+                h.protection_mode,
+                h.group_id.as_deref(),
+                &groups_by_id,
+            );
+            if !gov.is_unclassified {
+                continue;
+            }
+            let gpath = h
+                .group_id
+                .as_deref()
+                .and_then(|gid| group_paths.get(gid))
+                .cloned();
+            let hay = format!(
+                "{} {} {}",
+                h.label,
+                gpath.as_deref().unwrap_or(""),
+                h.tags.join(" ")
+            );
+            let suggested = suggest_environment_from_text(&hay);
+            let (suggested_environment, reason) = match suggested {
+                Some(env) => (
+                    env,
+                    format!("matched word-boundary hint -> {}", env.as_str()),
+                ),
+                None => (
+                    HostEnvironment::Unknown,
+                    "no explicit environment hint (kept conservative as unknown)".into(),
+                ),
+            };
+            out.push(HostEnvSuggestion {
+                host_id: h.id,
+                label: h.label,
+                address: h.address,
+                group_id: h.group_id,
+                group_path: gpath,
+                tags: h.tags,
+                suggested_environment,
+                reason,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Batch-confirm explicit `environment` (and optionally `protection_mode`) for multiple hosts
+    /// inside a single SQLite transaction.
+    pub fn batch_update_host_governance(
+        &self,
+        items: &[HostGovernanceUpdateItem],
+    ) -> FlipResult<usize> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let now = now_iso_utc();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction()
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let mut updated = 0usize;
+        for item in items {
+            let hid = item.host_id.trim();
+            if hid.is_empty() {
+                continue;
+            }
+            let env_str = item.environment.map(|e| e.as_str());
+            let changed = if let Some(prot) = item.protection_mode {
+                tx.execute(
+                    "UPDATE hosts SET environment = ?1, protection_mode = ?2, updated_at = ?3 WHERE id = ?4",
+                    params![env_str, prot.as_str(), now, hid],
+                )
+                .map_err(|e| FlipError::Storage(e.to_string()))?
+            } else {
+                tx.execute(
+                    "UPDATE hosts SET environment = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![env_str, now, hid],
+                )
+                .map_err(|e| FlipError::Storage(e.to_string()))?
+            };
+            updated += changed;
+        }
+        tx.commit()
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        Ok(updated)
     }
 
     pub fn decrypt_entity_password(
@@ -2703,6 +3214,130 @@ mod tests {
         let deleted = store.batch_delete_hosts(&[h1.id, h2.id]).unwrap();
         assert_eq!(deleted, 2);
         assert!(store.list_hosts().unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn formal_environment_word_boundaries_inheritance_and_migration_suggestions() {
+        // 1. Word-boundary suggestion accuracy
+        assert_eq!(suggest_environment_from_text("prod-api-01"), Some(HostEnvironment::Prod));
+        assert_eq!(suggest_environment_from_text("us-east-prd-db"), Some(HostEnvironment::Prod));
+        assert_eq!(suggest_environment_from_text("online-gateway"), Some(HostEnvironment::Prod));
+        assert_eq!(suggest_environment_from_text("生产服务器01"), Some(HostEnvironment::Prod));
+        assert_eq!(suggest_environment_from_text("正式环境-支付"), Some(HostEnvironment::Prod));
+        assert_eq!(
+            suggest_environment_from_text("product-test"),
+            Some(HostEnvironment::Dev),
+            "product-test must NOT be misclassified as Prod"
+        );
+        assert_eq!(suggest_environment_from_text("staging-worker"), Some(HostEnvironment::Staging));
+        assert_eq!(suggest_environment_from_text("preprod-web"), Some(HostEnvironment::Staging));
+        assert_eq!(suggest_environment_from_text("预发支付"), Some(HostEnvironment::Staging));
+        assert_eq!(suggest_environment_from_text("web-01"), None);
+
+        // 2. Multi-level group -> host inheritance (Host > nearest Group > ancestor Group > Unknown/Standard)
+        let (store, dir) = temp_store();
+        let g_prod = store
+            .save_group(&GroupInput {
+                label: "Business-Prod".into(),
+                environment: Some(HostEnvironment::Prod),
+                protection_mode: Some(HostProtectionMode::Guarded),
+                ..Default::default()
+            })
+            .unwrap();
+        let g_sub = store
+            .save_group(&GroupInput {
+                label: "Payments".into(),
+                parent_group_id: Some(g_prod.id.clone()),
+                protection_mode: Some(HostProtectionMode::StrictReadonly),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(g_sub.effective_environment, HostEnvironment::Prod);
+        assert_eq!(g_sub.effective_protection_mode, HostProtectionMode::StrictReadonly);
+
+        let h_inherit = store
+            .save_host(&HostInput {
+                label: "pay-01".into(),
+                address: "10.9.0.1".into(),
+                port: 22,
+                group_id: Some(g_sub.id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(h_inherit.effective_environment, HostEnvironment::Prod);
+        assert_eq!(h_inherit.effective_protection_mode, HostProtectionMode::StrictReadonly);
+        let gov = store.resolve_host_governance(&h_inherit.id).unwrap();
+        assert_eq!(gov.environment, HostEnvironment::Prod);
+        assert_eq!(gov.environment_source, "group:Business-Prod");
+        assert_eq!(gov.protection_mode, HostProtectionMode::StrictReadonly);
+        assert_eq!(gov.protection_source, "group:Payments");
+        assert!(!gov.is_unclassified);
+
+        // Host override beats group
+        let h_override = store
+            .save_host(&HostInput {
+                label: "pay-canary".into(),
+                address: "10.9.0.2".into(),
+                port: 22,
+                group_id: Some(g_sub.id.clone()),
+                environment: Some(HostEnvironment::Staging),
+                protection_mode: Some(HostProtectionMode::Standard),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(h_override.effective_environment, HostEnvironment::Staging);
+        assert_eq!(h_override.effective_protection_mode, HostProtectionMode::Standard);
+
+        // Unclassified legacy hosts show up in suggestions wizard
+        let h_legacy_cn = store
+            .save_host(&HostInput {
+                label: "生产服务器01".into(),
+                address: "10.9.0.3".into(),
+                port: 22,
+                ..Default::default()
+            })
+            .unwrap();
+        let h_legacy_ambig = store
+            .save_host(&HostInput {
+                label: "web-01".into(),
+                address: "10.9.0.4".into(),
+                port: 22,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(h_legacy_cn.effective_environment, HostEnvironment::Unknown);
+        assert_eq!(h_legacy_ambig.effective_environment, HostEnvironment::Unknown);
+
+        let suggestions = store.list_unclassified_hosts_with_suggestions().unwrap();
+        assert_eq!(suggestions.len(), 2);
+        let s_cn = suggestions.iter().find(|s| s.host_id == h_legacy_cn.id).unwrap();
+        assert_eq!(s_cn.suggested_environment, HostEnvironment::Prod);
+        let s_ambig = suggestions.iter().find(|s| s.host_id == h_legacy_ambig.id).unwrap();
+        assert_eq!(s_ambig.suggested_environment, HostEnvironment::Unknown);
+
+        // Batch confirm removes both from unclassified list
+        let count = store
+            .batch_update_host_governance(&[
+                HostGovernanceUpdateItem {
+                    host_id: h_legacy_cn.id.clone(),
+                    environment: Some(HostEnvironment::Prod),
+                    protection_mode: Some(HostProtectionMode::Guarded),
+                },
+                HostGovernanceUpdateItem {
+                    host_id: h_legacy_ambig.id.clone(),
+                    environment: Some(HostEnvironment::Unknown),
+                    protection_mode: None,
+                },
+            ])
+            .unwrap();
+        assert_eq!(count, 2);
+        assert!(store.list_unclassified_hosts_with_suggestions().unwrap().is_empty());
+        assert_eq!(
+            store.get_host(&h_legacy_cn.id).unwrap().effective_protection_mode,
+            HostProtectionMode::Guarded
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

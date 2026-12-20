@@ -11,6 +11,7 @@ import {
   type McpServerRecord,
   type McpServerRuntimeStatus,
   type McpSettings,
+  type ProdAccessPolicy,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import { Switch } from './ui/Controls';
@@ -30,6 +31,7 @@ import {
   mcpListServers,
   mcpRevokeClient,
   mcpSaveServer,
+  mcpUpdateClientPolicy,
   mcpUpdateClientScopes,
   setNamedSecret,
 } from '../lib/ipc';
@@ -139,6 +141,19 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
       : [...client.scopes, scope];
     try {
       await mcpUpdateClientScopes(client.id, nextScopes);
+      await refreshAll();
+    } catch (e) {
+      setErr((e as FlipErrorPayload)?.detail || String(e));
+    }
+  };
+
+  const handleUpdateClientProdPolicy = async (
+    client: McpClientRecord,
+    prodAccess: ProdAccessPolicy,
+  ) => {
+    setErr(null);
+    try {
+      await mcpUpdateClientPolicy(client.id, { prodAccess });
       await refreshAll();
     } catch (e) {
       setErr((e as FlipErrorPayload)?.detail || String(e));
@@ -492,22 +507,57 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
                     )}
                   </div>
                   {!revoked && (
-                    <div className="mcp-scope-grid">
-                      {ALL_MCP_SCOPES.map((sc) => {
-                        const active = cl.scopes.includes(sc);
-                        return (
-                          <button
-                            key={sc}
-                            type="button"
-                            className={`tag-chip ${active ? 'active' : ''}`}
-                            onClick={() => void handleToggleClientScope(cl, sc)}
-                          >
-                            {active ? '✓ ' : ''}
-                            {sc}
-                          </button>
-                        );
-                      })}
-                    </div>
+                    <>
+                      <div className="info-kv" style={{ marginTop: 6, marginBottom: 6 }}>
+                        <span className="muted-text" style={{ fontSize: 11.5 }}>
+                          {t('mcp.prodPolicyLabel')}
+                        </span>
+                        <div className="page-header-actions" style={{ gap: 4 }}>
+                          {(
+                            [
+                              ['approve', t('mcp.prodPolicyApprove')],
+                              ['readonly', t('mcp.prodPolicyReadonly')],
+                              ['deny', t('mcp.prodPolicyDeny')],
+                            ] as const
+                          ).map(([pol, label]) => {
+                            const cur = cl.policy?.prodAccess ?? 'approve';
+                            const active = cur === pol;
+                            return (
+                              <button
+                                key={pol}
+                                type="button"
+                                className={`btn-xs ${
+                                  active
+                                    ? pol === 'deny'
+                                      ? 'btn-danger'
+                                      : 'btn-primary'
+                                    : 'btn-secondary'
+                                }`}
+                                onClick={() => void handleUpdateClientProdPolicy(cl, pol)}
+                              >
+                                {label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                      <div className="mcp-scope-grid">
+                        {ALL_MCP_SCOPES.map((sc) => {
+                          const active = cl.scopes.includes(sc);
+                          return (
+                            <button
+                              key={sc}
+                              type="button"
+                              className={`tag-chip ${active ? 'active' : ''}`}
+                              onClick={() => void handleToggleClientScope(cl, sc)}
+                            >
+                              {active ? '✓ ' : ''}
+                              {sc}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </>
                   )}
                 </div>
               );

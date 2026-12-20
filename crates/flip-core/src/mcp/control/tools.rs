@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -6,20 +5,25 @@ use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 
 use crate::bundle::{ExportOptions, ImportStrategy, export_bundle, import_bundle};
+use crate::mcp::policy::{
+    ResolvedMcpTargets, build_host_governance_map, is_group_visible_to_deny,
+    is_history_record_visible_to_deny, is_pf_rule_visible_to_deny, is_session_log_visible_to_deny,
+    is_session_visible_to_deny, is_sftp_visible_to_deny,
+};
+use crate::mcp::store::{McpClientRecord, ProdAccessPolicy};
 use crate::mcp::{
     BroadcastHostCommandResult, TextPatchHunk, apply_text_patches, build_compact_diff_preview,
     is_safe_readonly_command, strip_ansi_and_osc, summarize_broadcast_results,
 };
 use crate::pty::LocalPtyOptions;
 use crate::recording::{list_session_logs, read_session_log_events};
-use crate::session::SessionState;
+use crate::session::{SessionInputActor, SessionState};
 use crate::ssh::types::SshConnectRequest;
 use crate::store::{new_uuid_v7, now_iso_utc};
 
 use super::cluster::{
     HostPatchOutcome, PreparedHostPatch, apply_and_verify_single_host_patch, build_group_path_map,
-    dedup_non_empty_strings, host_matches_group, open_or_reuse_host_sftp, resolve_host_for_mcp,
-    run_command_in_session_arc, sanitize_host_for_mcp, select_cluster_hosts_from_args,
+    host_matches_group, open_or_reuse_host_sftp, run_command_in_session_arc, sanitize_host_for_mcp,
     summarize_groups_for_mcp, summarize_pf_rules_for_mcp,
 };
 use super::{McpControlRpcResponse, McpFocusSessionEvent, McpRuntime, McpSessionOpenedEvent};
@@ -27,18 +31,32 @@ use super::{McpControlRpcResponse, McpFocusSessionEvent, McpRuntime, McpSessionO
 impl McpRuntime {
     pub(super) async fn execute_authorized_tool(
         self: &Arc<Self>,
-        client_id: &str,
-        client_name: &str,
+        client: &McpClientRecord,
+        required_scopes: &[&str],
         tool: &str,
         args: &serde_json::Value,
+        resolved: &ResolvedMcpTargets,
         settings: &crate::store::settings::McpSettings,
     ) -> McpControlRpcResponse {
+        let client_id = client.id.as_str();
+        let client_name = client.client_name.as_str();
+        let deny_prod = client.policy.prod_access == ProdAccessPolicy::Deny;
         match tool {
             "list_groups" => {
-                let hosts = self.store.list_hosts().unwrap_or_default();
+                let hosts: Vec<_> = self
+                    .store
+                    .list_hosts()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|h| !deny_prod || !h.effective_environment.is_prod())
+                    .collect();
                 match self.store.list_groups() {
                     Ok(groups) => {
-                        let out = summarize_groups_for_mcp(&groups, &hosts);
+                        let visible_groups: Vec<_> = groups
+                            .into_iter()
+                            .filter(|g| !deny_prod || is_group_visible_to_deny(g))
+                            .collect();
+                        let out = summarize_groups_for_mcp(&visible_groups, &hosts);
                         McpControlRpcResponse::success(serde_json::json!({
                             "groups": out,
                             "count": out.len(),
@@ -71,6 +89,9 @@ impl McpRuntime {
                         let out: Vec<serde_json::Value> = hosts
                             .into_iter()
                             .filter(|h| {
+                                if deny_prod && h.effective_environment.is_prod() {
+                                    return false;
+                                }
                                 if let Some(gf) = group_filter
                                     && !host_matches_group(h, gf, &gmap)
                                 {
@@ -110,14 +131,10 @@ impl McpRuntime {
                 }
             }
             "get_host" => {
-                let host_id = args.get("hostId").and_then(|v| v.as_str());
-                let label = args.get("label").and_then(|v| v.as_str());
-                let group = args.get("group").and_then(|v| v.as_str());
-                let groups = self.store.list_groups().unwrap_or_default();
-                let gmap = build_group_path_map(&groups);
-                match resolve_host_for_mcp(&self.store, host_id, label, group, &gmap) {
-                    Ok(h) => McpControlRpcResponse::success(sanitize_host_for_mcp(h, &gmap)),
-                    Err((code, msg)) => McpControlRpcResponse::err(code, msg),
+                if let Some(h) = resolved.host_records.first().cloned() {
+                    McpControlRpcResponse::success(sanitize_host_for_mcp(h, &resolved.group_path_map))
+                } else {
+                    McpControlRpcResponse::err("NOT_FOUND", "saved host not found")
                 }
             }
             "list_snippets" => {
@@ -167,9 +184,14 @@ impl McpRuntime {
             }
             "list_port_forwards" => {
                 let states = self.pf.list_states();
+                let host_gov = build_host_governance_map(&self.store);
                 match self.store.list_port_forward_rules() {
                     Ok(rules) => {
-                        let out = summarize_pf_rules_for_mcp(rules, &states);
+                        let visible: Vec<_> = rules
+                            .into_iter()
+                            .filter(|r| !deny_prod || is_pf_rule_visible_to_deny(r, &host_gov))
+                            .collect();
+                        let out = summarize_pf_rules_for_mcp(visible, &states);
                         McpControlRpcResponse::success(serde_json::json!({
                             "rules": out,
                             "count": out.len(),
@@ -180,7 +202,13 @@ impl McpRuntime {
                 }
             }
             "list_sessions" => {
-                let sessions = self.sessions.list_sessions();
+                let host_gov = build_host_governance_map(&self.store);
+                let sessions: Vec<_> = self
+                    .sessions
+                    .list_sessions()
+                    .into_iter()
+                    .filter(|s| !deny_prod || is_session_visible_to_deny(s, &host_gov))
+                    .collect();
                 McpControlRpcResponse::success(serde_json::json!({
                     "sessions": sessions,
                     "count": sessions.len(),
@@ -235,7 +263,7 @@ impl McpRuntime {
                 }
             }
             "get_group_stats" => {
-                let explicit_sids: Vec<String> = dedup_non_empty_strings(args.get("sessionIds"));
+                let explicit_sids = &resolved.explicit_session_ids;
 
                 let mut targets: Vec<(String, Option<String>, String)> = Vec::new();
                 let mut unconnected: Vec<serde_json::Value> = Vec::new();
@@ -244,7 +272,7 @@ impl McpRuntime {
                 if !explicit_sids.is_empty() {
                     matched_hosts_count = explicit_sids.len();
                     for sid in explicit_sids {
-                        match self.sessions.get_session(&sid) {
+                        match self.sessions.get_session(sid) {
                             Ok(info) if matches!(info.state, SessionState::Running) => {
                                 targets.push((info.session_id, info.host_id, info.title));
                             }
@@ -264,11 +292,8 @@ impl McpRuntime {
                         }
                     }
                 } else {
-                    let (selected, _total_matched, gmap, _group_arg) =
-                        match select_cluster_hosts_from_args(&self.store, args, 12) {
-                            Ok(v) => v,
-                            Err((code, msg)) => return McpControlRpcResponse::err(code, msg),
-                        };
+                    let selected = &resolved.host_records;
+                    let gmap = &resolved.group_path_map;
                     matched_hosts_count = selected.len();
                     let active_sessions = self.sessions.list_sessions();
                     for h in selected {
@@ -438,23 +463,46 @@ impl McpRuntime {
                     .and_then(|v| v.as_u64())
                     .map(|n| (n as usize).clamp(1, 200))
                     .unwrap_or(50);
+                let host_gov = build_host_governance_map(&self.store);
                 match self.store.search_command_history(query, host_id, limit) {
-                    Ok(entries) => McpControlRpcResponse::success(serde_json::json!({
-                        "entries": entries,
-                        "count": entries.len(),
-                        "truncated": entries.len() >= limit
-                    })),
+                    Ok(entries) => {
+                        let visible: Vec<_> = if deny_prod {
+                            entries
+                                .into_iter()
+                                .filter(|e| is_history_record_visible_to_deny(e, &host_gov))
+                                .collect()
+                        } else {
+                            entries
+                        };
+                        McpControlRpcResponse::success(serde_json::json!({
+                            "entries": visible,
+                            "count": visible.len(),
+                            "truncated": visible.len() >= limit
+                        }))
+                    }
                     Err(e) => McpControlRpcResponse::err("STORAGE_ERROR", e.to_string()),
                 }
             }
-            "list_session_logs" => match list_session_logs(&self.store) {
-                Ok(logs) => McpControlRpcResponse::success(serde_json::json!({
-                    "logs": logs,
-                    "count": logs.len(),
-                    "truncated": false
-                })),
-                Err(e) => McpControlRpcResponse::err("STORAGE_ERROR", e.to_string()),
-            },
+            "list_session_logs" => {
+                let host_gov = build_host_governance_map(&self.store);
+                match list_session_logs(&self.store) {
+                    Ok(logs) => {
+                        let visible: Vec<_> = if deny_prod {
+                            logs.into_iter()
+                                .filter(|l| is_session_log_visible_to_deny(l, &host_gov))
+                                .collect()
+                        } else {
+                            logs
+                        };
+                        McpControlRpcResponse::success(serde_json::json!({
+                            "logs": visible,
+                            "count": visible.len(),
+                            "truncated": false
+                        }))
+                    }
+                    Err(e) => McpControlRpcResponse::err("STORAGE_ERROR", e.to_string()),
+                }
+            }
             "read_session_log" => {
                 let Some(log_id) = args.get("logId").and_then(|v| v.as_str()) else {
                     return McpControlRpcResponse::err("INVALID_ARGUMENT", "missing logId");
@@ -539,9 +587,6 @@ impl McpRuntime {
                 }
             }
             "connect_host" => {
-                let host_id = args.get("hostId").and_then(|v| v.as_str());
-                let label = args.get("label").and_then(|v| v.as_str());
-                let group = args.get("group").and_then(|v| v.as_str());
                 let reuse_existing = args
                     .get("reuseExisting")
                     .and_then(|v| v.as_bool())
@@ -556,12 +601,10 @@ impl McpRuntime {
                     .unwrap_or(15)
                     .min(60);
 
-                let groups = self.store.list_groups().unwrap_or_default();
-                let gmap = build_group_path_map(&groups);
-                let target = match resolve_host_for_mcp(&self.store, host_id, label, group, &gmap) {
-                    Ok(h) => h,
-                    Err((code, msg)) => return McpControlRpcResponse::err(code, msg),
+                let Some(target) = resolved.host_records.first().cloned() else {
+                    return McpControlRpcResponse::err("NOT_FOUND", "saved host not found");
                 };
+                let gmap = &resolved.group_path_map;
                 let group_path = target
                     .group_id
                     .as_deref()
@@ -597,7 +640,10 @@ impl McpRuntime {
                     .confirm_write_op(
                         client_id,
                         client_name,
+                        required_scopes,
                         "connect_host",
+                        args,
+                        resolved,
                         format!("{display_name} ({}:{})", target.address, target.port),
                         None,
                         format!(
@@ -681,11 +727,10 @@ impl McpRuntime {
                 }
             }
             "open_group_split" => {
-                let (targets, total_matched, gmap, group_arg) =
-                    match select_cluster_hosts_from_args(&self.store, args, 6) {
-                        Ok(v) => v,
-                        Err((code, msg)) => return McpControlRpcResponse::err(code, msg),
-                    };
+                let targets = resolved.host_records.clone();
+                let total_matched = resolved.total_matched;
+                let gmap = &resolved.group_path_map;
+                let group_arg = resolved.group_arg.clone();
                 let panes_per_tab = args
                     .get("panesPerTab")
                     .and_then(|v| v.as_u64())
@@ -748,7 +793,10 @@ impl McpRuntime {
                     .confirm_write_op(
                         client_id,
                         client_name,
+                        required_scopes,
                         "open_group_split",
+                        args,
+                        resolved,
                         tab_title.clone(),
                         None,
                         confirm_summary,
@@ -763,7 +811,7 @@ impl McpRuntime {
                 let outcome = self
                     .open_cluster_sessions_and_split(
                         targets,
-                        &gmap,
+                        gmap,
                         group_arg.as_deref(),
                         client_name,
                         panes_per_tab,
@@ -841,7 +889,10 @@ impl McpRuntime {
                     .confirm_write_op(
                         client_id,
                         client_name,
+                        required_scopes,
                         "close_session",
+                        args,
+                        resolved,
                         label,
                         Some(sid.to_string()),
                         format!("Close terminal session {sid}"),
@@ -869,6 +920,31 @@ impl McpRuntime {
                 };
                 let cols = args.get("cols").and_then(|v| v.as_u64()).unwrap_or(100) as u16;
                 let rows = args.get("rows").and_then(|v| v.as_u64()).unwrap_or(30) as u16;
+                if resolved.has_prod() {
+                    let label = self
+                        .sessions
+                        .get_session(sid)
+                        .map(|s| s.title)
+                        .unwrap_or_else(|_| sid.to_string());
+                    if let Err((code, msg)) = self
+                        .confirm_write_op(
+                            client_id,
+                            client_name,
+                            required_scopes,
+                            "resize_session",
+                            args,
+                            resolved,
+                            label,
+                            Some(sid.to_string()),
+                            format!("Resize PROD terminal session {sid} to {cols}x{rows}"),
+                            None,
+                            settings.approval_timeout_secs,
+                        )
+                        .await
+                    {
+                        return McpControlRpcResponse::err(code, msg);
+                    }
+                }
                 match self.sessions.resize_session(sid, cols.clamp(2, 1000), rows.clamp(1, 500)) {
                     Ok(()) => McpControlRpcResponse::success(serde_json::json!({
                         "sessionId": sid,
@@ -897,7 +973,10 @@ impl McpRuntime {
                     .confirm_write_op(
                         client_id,
                         client_name,
+                        required_scopes,
                         "send_input",
+                        args,
+                        resolved,
                         info.title,
                         Some(sid.to_string()),
                         format!("Send raw input ({} bytes): {:?}", data.len(), data.chars().take(120).collect::<String>()),
@@ -910,7 +989,10 @@ impl McpRuntime {
                 }
                 let lock = self.session_write_lock(sid);
                 let _guard = lock.lock().await;
-                match self.sessions.send_input(sid, data.as_bytes().to_vec()) {
+                match self
+                    .sessions
+                    .send_input_with_actor(sid, data.as_bytes().to_vec(), SessionInputActor::McpClient)
+                {
                     Ok(()) => McpControlRpcResponse::success(serde_json::json!({
                         "sessionId": sid,
                         "bytesSent": data.len()
@@ -941,7 +1023,10 @@ impl McpRuntime {
                     .confirm_write_op(
                         client_id,
                         client_name,
+                        required_scopes,
                         "run_command",
+                        args,
+                        resolved,
                         info.title.clone(),
                         Some(sid.to_string()),
                         cmd_trim.to_string(),
@@ -1086,14 +1171,14 @@ impl McpRuntime {
                     .unwrap_or(15)
                     .min(60);
 
-                let explicit_sids: Vec<String> = dedup_non_empty_strings(args.get("sessionIds"));
+                let explicit_sids = resolved.explicit_session_ids.clone();
 
-                // Resolve target preview BEFORE approval so the single merged approval card shows exact hosts
+                // Reuse the exact single-pass resolved target set (no second-pass target drift)
                 let mut target_preview_lines: Vec<String> = Vec::new();
                 let target_title: String;
                 let selected_group_hosts: Option<(
                     Vec<crate::store::entities::HostRecord>,
-                    HashMap<String, (String, String)>,
+                    std::collections::HashMap<String, (String, String)>,
                     Option<String>,
                 )>;
 
@@ -1117,11 +1202,9 @@ impl McpRuntime {
                     target_title = format!("Broadcast ({valid_count} session(s))");
                     selected_group_hosts = None;
                 } else {
-                    let (hosts, _total_matched, gmap, group_arg) =
-                        match select_cluster_hosts_from_args(&self.store, args, 12) {
-                            Ok(v) => v,
-                            Err((code, msg)) => return McpControlRpcResponse::err(code, msg),
-                        };
+                    let hosts = resolved.host_records.clone();
+                    let gmap = resolved.group_path_map.clone();
+                    let group_arg = resolved.group_arg.clone();
                     for h in &hosts {
                         let gp = h
                             .group_id
@@ -1147,7 +1230,10 @@ impl McpRuntime {
                     .confirm_write_op(
                         client_id,
                         client_name,
+                        required_scopes,
                         "broadcast_command",
+                        args,
+                        resolved,
                         target_title.clone(),
                         None,
                         confirm_summary,
@@ -1411,7 +1497,13 @@ impl McpRuntime {
                 }))
             }
             "list_sftp_sessions" => {
-                let sessions = self.sftp.list_sessions();
+                let host_gov = build_host_governance_map(&self.store);
+                let sessions: Vec<_> = self
+                    .sftp
+                    .list_sessions()
+                    .into_iter()
+                    .filter(|s| !deny_prod || is_sftp_visible_to_deny(s, &host_gov))
+                    .collect();
                 McpControlRpcResponse::success(serde_json::json!({
                     "sessions": sessions,
                     "count": sessions.len(),
@@ -1419,35 +1511,11 @@ impl McpRuntime {
                 }))
             }
             "open_sftp" => {
-                let host_id_arg = args.get("hostId").and_then(|v| v.as_str());
-                let label_arg = args.get("label").and_then(|v| v.as_str());
-                let group_arg = args.get("group").and_then(|v| v.as_str());
                 let reuse_sid_arg = args.get("reuseSessionId").and_then(|v| v.as_str());
-
-                let inferred_host_id: Option<String> = if host_id_arg.is_none()
-                    && label_arg.is_none()
-                    && let Some(rsid) = reuse_sid_arg
-                {
-                    self.sessions
-                        .get_session(rsid)
-                        .ok()
-                        .and_then(|s| s.host_id)
-                } else {
-                    None
+                let Some(target) = resolved.host_records.first().cloned() else {
+                    return McpControlRpcResponse::err("NOT_FOUND", "saved host not found");
                 };
-
-                let groups = self.store.list_groups().unwrap_or_default();
-                let gmap = build_group_path_map(&groups);
-                let target = match resolve_host_for_mcp(
-                    &self.store,
-                    host_id_arg.or(inferred_host_id.as_deref()),
-                    label_arg,
-                    group_arg,
-                    &gmap,
-                ) {
-                    Ok(h) => h,
-                    Err((code, msg)) => return McpControlRpcResponse::err(code, msg),
-                };
+                let gmap = &resolved.group_path_map;
 
                 // Reuse already-open SFTP session to this host if present
                 if let Some(existing) = self
@@ -1476,7 +1544,10 @@ impl McpRuntime {
                     .confirm_write_op(
                         client_id,
                         client_name,
+                        required_scopes,
                         "open_sftp",
+                        args,
+                        resolved,
                         format!("{display_name} ({}:{})", target.address, target.port),
                         None,
                         format!(
@@ -1527,6 +1598,33 @@ impl McpRuntime {
                 let Some(sftp_id) = args.get("sftpId").and_then(|v| v.as_str()) else {
                     return McpControlRpcResponse::err("INVALID_ARGUMENT", "missing sftpId");
                 };
+                if resolved.has_prod() {
+                    let sftp_label = self
+                        .sftp
+                        .list_sessions()
+                        .into_iter()
+                        .find(|s| s.sftp_id == sftp_id)
+                        .map(|s| s.label)
+                        .unwrap_or_else(|| format!("sftp:{sftp_id}"));
+                    if let Err((code, msg)) = self
+                        .confirm_write_op(
+                            client_id,
+                            client_name,
+                            required_scopes,
+                            "close_sftp",
+                            args,
+                            resolved,
+                            sftp_label,
+                            None,
+                            format!("Close PROD SFTP session {sftp_id}"),
+                            None,
+                            settings.approval_timeout_secs,
+                        )
+                        .await
+                    {
+                        return McpControlRpcResponse::err(code, msg);
+                    }
+                }
                 match self.sftp.close_sftp_session(sftp_id) {
                     Ok(()) => McpControlRpcResponse::success(serde_json::json!({
                         "sftpId": sftp_id,
@@ -1662,7 +1760,10 @@ impl McpRuntime {
                     .confirm_write_op(
                         client_id,
                         client_name,
+                        required_scopes,
                         "sftp_write_file",
+                        args,
+                        resolved,
                         format!("{sftp_label} · {remote_path}"),
                         None,
                         preview,
@@ -1821,7 +1922,10 @@ impl McpRuntime {
                     .confirm_write_op(
                         client_id,
                         client_name,
+                        required_scopes,
                         "sftp_patch_file",
+                        args,
+                        resolved,
                         format!("{sftp_label} · {remote_path}"),
                         None,
                         preview,
@@ -1956,11 +2060,9 @@ impl McpRuntime {
                     return McpControlRpcResponse::err("INVALID_ARGUMENT", "edits cannot be empty");
                 }
 
-                let (targets, _total_matched, gmap, group_arg) =
-                    match select_cluster_hosts_from_args(&self.store, args, 12) {
-                        Ok(v) => v,
-                        Err((code, msg)) => return McpControlRpcResponse::err(code, msg),
-                    };
+                let targets = resolved.host_records.clone();
+                let gmap = &resolved.group_path_map;
+                let group_arg = resolved.group_arg.clone();
 
                 // Stage 1: Concurrently open/reuse SFTP & pre-validate patch in memory on every host BEFORE writing anything!
                 let mut precheck_set = JoinSet::new();
@@ -2118,7 +2220,10 @@ impl McpRuntime {
                     .confirm_write_op(
                         client_id,
                         client_name,
+                        required_scopes,
                         "broadcast_sftp_patch",
+                        args,
+                        resolved,
                         target_label,
                         None,
                         preview,
@@ -2357,20 +2462,17 @@ impl McpRuntime {
                 let Some(rule_id) = args.get("ruleId").and_then(|v| v.as_str()) else {
                     return McpControlRpcResponse::err("INVALID_ARGUMENT", "missing ruleId");
                 };
-                let rule = match self
-                    .store
-                    .list_port_forward_rules()
-                    .ok()
-                    .and_then(|r| r.into_iter().find(|x| x.id == rule_id))
-                {
-                    Some(r) => r,
-                    None => return McpControlRpcResponse::err("NOT_FOUND", "port forward rule not found"),
+                let Some(rule) = resolved.resolved_pf_rule.clone() else {
+                    return McpControlRpcResponse::err("NOT_FOUND", "port forward rule not found");
                 };
                 if let Err((code, msg)) = self
                     .confirm_write_op(
                         client_id,
                         client_name,
+                        required_scopes,
                         "start_port_forward",
+                        args,
+                        resolved,
                         format!("{}:{}", rule.bind_address, rule.local_port),
                         None,
                         format!(
@@ -2406,7 +2508,10 @@ impl McpRuntime {
                     .confirm_write_op(
                         client_id,
                         client_name,
+                        required_scopes,
                         "stop_port_forward",
+                        args,
+                        resolved,
                         rule_id.to_string(),
                         None,
                         format!("Stop port forward rule {rule_id}"),
@@ -2430,7 +2535,10 @@ impl McpRuntime {
                     .confirm_write_op(
                         client_id,
                         client_name,
+                        required_scopes,
                         "export_config",
+                        args,
+                        resolved,
                         dest.to_string(),
                         None,
                         format!("Export sanitized configuration bundle (zero secrets) to '{dest}'"),
@@ -2461,7 +2569,10 @@ impl McpRuntime {
                     .confirm_write_op(
                         client_id,
                         client_name,
+                        required_scopes,
                         "import_config",
+                        args,
+                        resolved,
                         src.to_string(),
                         None,
                         format!("Import configuration bundle (merge strategy) from '{src}'"),

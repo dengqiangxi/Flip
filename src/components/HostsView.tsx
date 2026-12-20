@@ -12,6 +12,7 @@ import {
   RefreshCw,
   Search,
   Server,
+  ShieldAlert,
   Terminal,
   Trash2,
   Wifi,
@@ -25,7 +26,10 @@ import type {
   GroupInput,
   GroupRecord,
   HostChainRecord,
+  HostEnvironment,
+  HostEnvSuggestion,
   HostInput,
+  HostProtectionMode,
   HostRecord,
   IdentityRecord,
   KeyStorageMode,
@@ -51,6 +55,7 @@ import {
   applyTermiusCsvImport,
   batchDeleteHosts,
   batchMoveHostsToGroup,
+  batchUpdateHostGovernance,
   checkMoshAvailability,
   deleteGroup,
   deleteHost,
@@ -60,6 +65,7 @@ import {
   importSshKey,
   listSerialPorts,
   listSshAgents,
+  listUnclassifiedHosts,
   pickLocalPath,
   previewSshConfigImport,
   previewTermiusCsvImport,
@@ -134,6 +140,12 @@ export const HostsView: React.FC<HostsViewProps> = ({
   const [selectedHostId, setSelectedHostId] = useState<string | null>(null);
   const [inspectorConfig, setInspectorConfig] = useState<MergedHostConfig | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [infoMsg, setInfoMsg] = useState<string | null>(null);
+  const [unclassifiedHosts, setUnclassifiedHosts] = useState<HostEnvSuggestion[]>([]);
+  const [unclassifiedDraft, setUnclassifiedDraft] = useState<Record<string, HostEnvironment>>({});
+  const [unclassifiedExpanded, setUnclassifiedExpanded] = useState(false);
+  const [unclassifiedDismissed, setUnclassifiedDismissed] = useState(false);
+  const [unclassifiedSaving, setUnclassifiedSaving] = useState(false);
   const [sshAgents, setSshAgents] = useState<SshAgentOption[]>([]);
   const [moshAvail, setMoshAvail] = useState<MoshAvailability | null>(null);
 
@@ -166,6 +178,8 @@ export const HostsView: React.FC<HostsViewProps> = ({
   const [hAddress, setHAddress] = useState('');
   const [hPort, setHPort] = useState(22);
   const [hGroupId, setHGroupId] = useState('');
+  const [hEnvironment, setHEnvironment] = useState<'' | HostEnvironment>('');
+  const [hProtectionMode, setHProtectionMode] = useState<'' | HostProtectionMode>('');
   const [hUsername, setHUsername] = useState('');
   const [hPassword, setHPassword] = useState('');
   const [hHasPassword, setHHasPassword] = useState(false);
@@ -227,6 +241,8 @@ export const HostsView: React.FC<HostsViewProps> = ({
   const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
   const [gLabel, setGLabel] = useState('');
   const [gParentId, setGParentId] = useState('');
+  const [gEnvironment, setGEnvironment] = useState<'' | HostEnvironment>('');
+  const [gProtectionMode, setGProtectionMode] = useState<'' | HostProtectionMode>('');
   const [gUsername, setGUsername] = useState('');
   const [gPassword, setGPassword] = useState('');
   const [gHasPassword, setGHasPassword] = useState(false);
@@ -325,6 +341,50 @@ export const HostsView: React.FC<HostsViewProps> = ({
   }, []);
 
   useEffect(() => {
+    let alive = true;
+    void listUnclassifiedHosts()
+      .then((items) => {
+        if (!alive) return;
+        setUnclassifiedHosts(items);
+        setUnclassifiedDraft((prev) => {
+          const next: Record<string, HostEnvironment> = {};
+          for (const item of items) {
+            next[item.hostId] = prev[item.hostId] ?? item.suggestedEnvironment;
+          }
+          return next;
+        });
+      })
+      .catch(() => {
+        if (alive) setUnclassifiedHosts([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [hosts, groups]);
+
+  const handleConfirmUnclassified = async () => {
+    if (unclassifiedHosts.length === 0 || unclassifiedSaving) return;
+    setErrorMsg(null);
+    setInfoMsg(null);
+    setUnclassifiedSaving(true);
+    try {
+      const updates = unclassifiedHosts.map((item) => ({
+        hostId: item.hostId,
+        environment: unclassifiedDraft[item.hostId] ?? item.suggestedEnvironment,
+        protectionMode: null,
+      }));
+      const count = await batchUpdateHostGovernance(updates);
+      setUnclassifiedExpanded(false);
+      setInfoMsg(`${t('hosts.unclassifiedSaved')} (${count})`);
+      await onRefresh();
+    } catch (err) {
+      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+    } finally {
+      setUnclassifiedSaving(false);
+    }
+  };
+
+  useEffect(() => {
     if (viewMode === 'containers' && !containers) void refreshContainers();
     if (viewMode === 'tailscale' && !tailscale) void refreshTailscale();
     if (viewMode === 'serial') void refreshSerial(serialIncludeBt);
@@ -338,6 +398,8 @@ export const HostsView: React.FC<HostsViewProps> = ({
     setHAddress(prefill?.address ?? '');
     setHPort(prefill?.port ?? 22);
     setHGroupId(selectedGroupId !== 'ALL' && selectedGroupId !== 'UNGROUPED' ? selectedGroupId : '');
+    setHEnvironment('');
+    setHProtectionMode('');
     setHUsername(prefill?.username ?? '');
     setHPassword('');
     setHHasPassword(false);
@@ -379,6 +441,8 @@ export const HostsView: React.FC<HostsViewProps> = ({
     setHAddress(host.address);
     setHPort(host.port);
     setHGroupId(host.groupId ?? '');
+    setHEnvironment(host.environment ?? '');
+    setHProtectionMode(host.protectionMode ?? '');
     setHUsername(host.sshConfig.username ?? '');
     setHPassword('');
     setHHasPassword(Boolean(!duplicate && host.hasPassword));
@@ -431,6 +495,8 @@ export const HostsView: React.FC<HostsViewProps> = ({
       address: hAddress.trim(),
       port: Number(hPort) || 22,
       groupId: hGroupId || null,
+      environment: hEnvironment || null,
+      protectionMode: hProtectionMode || null,
       sshConfig: {
         username: hUsername.trim() || null,
         identityId: hIdentityId || null,
@@ -489,6 +555,8 @@ export const HostsView: React.FC<HostsViewProps> = ({
     setEditingGroupId(null);
     setGLabel('');
     setGParentId(parentId);
+    setGEnvironment('');
+    setGProtectionMode('');
     setGUsername('');
     setGPassword('');
     setGHasPassword(false);
@@ -512,6 +580,8 @@ export const HostsView: React.FC<HostsViewProps> = ({
     setEditingGroupId(g.id);
     setGLabel(g.label);
     setGParentId(g.parentGroupId ?? '');
+    setGEnvironment(g.environment ?? '');
+    setGProtectionMode(g.protectionMode ?? '');
     setGUsername(g.sshConfig.username ?? '');
     setGPassword('');
     setGHasPassword(Boolean(g.hasPassword));
@@ -593,6 +663,8 @@ export const HostsView: React.FC<HostsViewProps> = ({
       id: editingGroupId,
       label: gLabel.trim(),
       parentGroupId: gParentId || null,
+      environment: gEnvironment || null,
+      protectionMode: gProtectionMode || null,
       sshConfig: {
         username: gUsername.trim() || null,
         identityId: gIdentityId || null,
@@ -1394,6 +1466,85 @@ export const HostsView: React.FC<HostsViewProps> = ({
       )}
 
       {errorMsg && <div className="err-box">{errorMsg}</div>}
+      {infoMsg && <div className="ok-box">{infoMsg}</div>}
+
+      {!unclassifiedDismissed && unclassifiedHosts.length > 0 && (
+        <div className="unclassified-banner">
+          <div className="info-kv" style={{ gap: 8 }}>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+              <ShieldAlert size={14} style={{ color: 'var(--ui-warn)', flexShrink: 0 }} />
+              <strong>
+                {t('hosts.unclassifiedBanner')} ({unclassifiedHosts.length})
+              </strong>
+            </div>
+            <div className="pane-ended-actions">
+              <button
+                type="button"
+                className="btn-secondary btn-xs"
+                onClick={() => setUnclassifiedExpanded((v) => !v)}
+              >
+                {unclassifiedExpanded ? t('hosts.unclassifiedHide') : t('hosts.unclassifiedReview')}
+              </button>
+              <button
+                type="button"
+                className="btn-primary btn-xs"
+                disabled={unclassifiedSaving}
+                onClick={() => void handleConfirmUnclassified()}
+              >
+                {t('hosts.unclassifiedConfirmAll')}
+              </button>
+              <button
+                type="button"
+                className="btn-ghost btn-xs"
+                onClick={() => setUnclassifiedDismissed(true)}
+              >
+                {t('hosts.dismiss')}
+              </button>
+            </div>
+          </div>
+          <div className="muted-text" style={{ fontSize: 11.5, marginTop: 4 }}>
+            {t('hosts.unclassifiedDesc')}
+          </div>
+          {unclassifiedExpanded && (
+            <div className="unclassified-table">
+              {unclassifiedHosts.map((item) => {
+                const chosen = unclassifiedDraft[item.hostId] ?? item.suggestedEnvironment;
+                return (
+                  <div key={item.hostId} className="unclassified-row">
+                    <div className="unclassified-host-info">
+                      <span className={`env-dot env-dot-${chosen}`} />
+                      <strong className="truncate">{item.label}</strong>
+                      <span className="mono-xs muted-text">{item.address}</span>
+                      {item.groupPath && <span className="mini-tag">{item.groupPath}</span>}
+                      {item.reason && (
+                        <span className="muted-text" style={{ fontSize: 11 }}>
+                          {item.reason}
+                        </span>
+                      )}
+                    </div>
+                    <select
+                      className="inline-select"
+                      style={{ height: 26, fontSize: 12 }}
+                      value={chosen}
+                      onChange={(e) =>
+                        setUnclassifiedDraft((prev) => ({
+                          ...prev,
+                          [item.hostId]: e.target.value as HostEnvironment,
+                        }))
+                      }
+                    >
+                      <option value="prod">{t('env.prod')}</option>
+                      <option value="staging">{t('env.staging')}</option>
+                      <option value="dev">{t('env.dev')}</option>
+                      <option value="unknown">{t('env.unknown')}</option>
+                    </select>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="hosts-layout hosts-master-detail">
         <div className="hosts-group-tree">
@@ -1477,10 +1628,23 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   onDoubleClick={() => openEditGroupModal(g)}
                 >
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
+                    {g.effectiveEnvironment && g.effectiveEnvironment !== 'unknown' && (
+                      <span
+                        className={`env-dot env-dot-${g.effectiveEnvironment}`}
+                        title={g.effectiveEnvironment.toUpperCase()}
+                      />
+                    )}
                     <span className="truncate">
                       {depth > 0 ? '↳ ' : ''}
                       {g.label}
                     </span>
+                    {g.effectiveProtectionMode && g.effectiveProtectionMode !== 'standard' && (
+                      <span
+                        className={`mini-tag ${g.effectiveProtectionMode === 'strict_readonly' ? 'text-danger' : ''}`}
+                      >
+                        {g.effectiveProtectionMode === 'strict_readonly' ? 'RO' : 'GD'}
+                      </span>
+                    )}
                     {hasAuth && (
                       <span
                         className="status-dot status-running"
@@ -1708,6 +1872,17 @@ export const HostsView: React.FC<HostsViewProps> = ({
                       <div className="host-row-text">
                         <div className="host-row-title">
                           <strong className="truncate">{h.label}</strong>
+                          {env === 'prod' && <span className="tab-prod-badge">PROD</span>}
+                          {h.effectiveProtectionMode === 'strict_readonly' && (
+                            <span className="protection-pill is-strict">
+                              {t('protect.badgeStrict')}
+                            </span>
+                          )}
+                          {h.effectiveProtectionMode === 'guarded' && (
+                            <span className="protection-pill is-guarded">
+                              {t('protect.badgeGuarded')}
+                            </span>
+                          )}
                           {selectedGroupId === 'ALL' && h.groupId && groupMap.get(h.groupId) && (
                             <span className="mini-tag">{groupMap.get(h.groupId)}</span>
                           )}
@@ -1834,6 +2009,34 @@ export const HostsView: React.FC<HostsViewProps> = ({
               <div className="info-card">
                 <div className="sidebar-group-title" style={{ padding: 0 }}>
                   Resolved Config
+                </div>
+                <div className="info-kv">
+                  <span className="muted-text">{t('env.label')}</span>
+                  <code className={inferHostEnv(selectedHost) === 'prod' ? 'text-danger' : ''}>
+                    {inferHostEnv(selectedHost).toUpperCase()}
+                    {inspectorConfig?.fieldSources.environment
+                      ? ` (${inspectorConfig.fieldSources.environment})`
+                      : ''}
+                  </code>
+                </div>
+                <div className="info-kv">
+                  <span className="muted-text">{t('protect.label')}</span>
+                  <code
+                    className={
+                      (selectedHost.effectiveProtectionMode ?? 'standard') === 'strict_readonly'
+                        ? 'text-danger'
+                        : ''
+                    }
+                  >
+                    {(selectedHost.effectiveProtectionMode ?? 'standard') === 'strict_readonly'
+                      ? t('protect.badgeStrict')
+                      : (selectedHost.effectiveProtectionMode ?? 'standard') === 'guarded'
+                        ? t('protect.badgeGuarded')
+                        : t('protect.standard')}
+                    {inspectorConfig?.fieldSources.protectionMode
+                      ? ` (${inspectorConfig.fieldSources.protectionMode})`
+                      : ''}
+                  </code>
                 </div>
                 <div className="info-kv">
                   <span className="muted-text">Address</span>
@@ -2043,6 +2246,50 @@ export const HostsView: React.FC<HostsViewProps> = ({
                       value={hPort}
                       onChange={(e) => setHPort(Number(e.target.value) || 22)}
                     />
+                  </label>
+                </div>
+
+                <div className="form-split-2">
+                  <label className="form-row">
+                    <span>
+                      {t('env.label')}
+                      {mergedPreview?.fieldSources.environment && (
+                        <small className="provenance-badge">
+                          {mergedPreview.fieldSources.environment}
+                        </small>
+                      )}
+                    </span>
+                    <select
+                      value={hEnvironment}
+                      onChange={(e) => setHEnvironment(e.target.value as '' | HostEnvironment)}
+                    >
+                      <option value="">{t('env.inherit')}</option>
+                      <option value="prod">{t('env.prod')}</option>
+                      <option value="staging">{t('env.staging')}</option>
+                      <option value="dev">{t('env.dev')}</option>
+                      <option value="unknown">{t('env.unknown')}</option>
+                    </select>
+                  </label>
+                  <label className="form-row">
+                    <span>
+                      {t('protect.label')}
+                      {mergedPreview?.fieldSources.protectionMode && (
+                        <small className="provenance-badge">
+                          {mergedPreview.fieldSources.protectionMode}
+                        </small>
+                      )}
+                    </span>
+                    <select
+                      value={hProtectionMode}
+                      onChange={(e) =>
+                        setHProtectionMode(e.target.value as '' | HostProtectionMode)
+                      }
+                    >
+                      <option value="">{t('protect.inherit')}</option>
+                      <option value="standard">{t('protect.standard')}</option>
+                      <option value="guarded">{t('protect.guarded')}</option>
+                      <option value="strict_readonly">{t('protect.strictReadonly')}</option>
+                    </select>
                   </label>
                 </div>
 
@@ -2524,6 +2771,36 @@ export const HostsView: React.FC<HostsViewProps> = ({
                             {g.label}
                           </option>
                         ))}
+                    </select>
+                  </label>
+                </div>
+
+                <div className="form-split-2">
+                  <label className="form-row">
+                    <span>{t('env.label')}</span>
+                    <select
+                      value={gEnvironment}
+                      onChange={(e) => setGEnvironment(e.target.value as '' | HostEnvironment)}
+                    >
+                      <option value="">{t('env.inherit')}</option>
+                      <option value="prod">{t('env.prod')}</option>
+                      <option value="staging">{t('env.staging')}</option>
+                      <option value="dev">{t('env.dev')}</option>
+                      <option value="unknown">{t('env.unknown')}</option>
+                    </select>
+                  </label>
+                  <label className="form-row">
+                    <span>{t('protect.label')}</span>
+                    <select
+                      value={gProtectionMode}
+                      onChange={(e) =>
+                        setGProtectionMode(e.target.value as '' | HostProtectionMode)
+                      }
+                    >
+                      <option value="">{t('protect.inherit')}</option>
+                      <option value="standard">{t('protect.standard')}</option>
+                      <option value="guarded">{t('protect.guarded')}</option>
+                      <option value="strict_readonly">{t('protect.strictReadonly')}</option>
                     </select>
                   </label>
                 </div>

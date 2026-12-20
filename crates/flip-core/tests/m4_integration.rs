@@ -283,6 +283,7 @@ async fn m4_3hop_jump_chain_logical_known_hosts_sftp_pf_error_attribution_and_ca
             proxy_password: None,
             clear_proxy_password: false,
             tags: vec![],
+            ..Default::default()
         })
         .unwrap();
 
@@ -307,6 +308,7 @@ async fn m4_3hop_jump_chain_logical_known_hosts_sftp_pf_error_attribution_and_ca
             proxy_password: None,
             clear_proxy_password: false,
             tags: vec![],
+            ..Default::default()
         })
         .unwrap();
 
@@ -352,6 +354,7 @@ async fn m4_3hop_jump_chain_logical_known_hosts_sftp_pf_error_attribution_and_ca
             proxy_password: None,
             clear_proxy_password: false,
             tags: vec![],
+            ..Default::default()
         })
         .unwrap();
 
@@ -522,6 +525,7 @@ async fn m4_3hop_jump_chain_logical_known_hosts_sftp_pf_error_attribution_and_ca
             proxy_password: None,
             clear_proxy_password: false,
             tags: vec![],
+            ..Default::default()
         })
         .unwrap();
 
@@ -576,6 +580,7 @@ async fn m4_3hop_jump_chain_logical_known_hosts_sftp_pf_error_attribution_and_ca
             proxy_password: None,
             clear_proxy_password: false,
             tags: vec![],
+            ..Default::default()
         })
         .unwrap();
     let cyc_sess = sessions

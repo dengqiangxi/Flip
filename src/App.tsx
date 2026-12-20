@@ -2757,7 +2757,17 @@ export const App: React.FC = () => {
               });
           } else {
             const quoted = paths.map(posixQuotePath).join(' ') + ' ';
-            void sendTerminalInput(pane.sessionId, quoted);
+            void sendTerminalInput(pane.sessionId, quoted).catch((err) => {
+              const code = (err as { code?: string })?.code;
+              if (code === 'HOST_STRICT_READONLY_DENIED' || code === 'HOST_PROTECTED_DENIED') {
+                pushToast(
+                  code === 'HOST_STRICT_READONLY_DENIED'
+                    ? t('protect.blockedStrict')
+                    : t('protect.blockedGuarded'),
+                  'warn',
+                );
+              }
+            });
             paneHandlesRef.current.get(pane.sessionId)?.focus();
           }
         }
@@ -2899,7 +2909,24 @@ export const App: React.FC = () => {
           }
         });
       } else {
-        void sendTerminalInput(liveTargetIds[0], data);
+        void sendTerminalInput(liveTargetIds[0], data).catch((err) => {
+          const code = (err as { code?: string })?.code;
+          if (code === 'HOST_STRICT_READONLY_DENIED' || code === 'HOST_PROTECTED_DENIED') {
+            const now = Date.now();
+            if (
+              lastBroadcastErrRef.current.code !== code ||
+              now - lastBroadcastErrRef.current.at > 2000
+            ) {
+              lastBroadcastErrRef.current = { code, at: now };
+              pushToast(
+                code === 'HOST_STRICT_READONLY_DENIED'
+                  ? t('protect.blockedStrict')
+                  : t('protect.blockedGuarded'),
+                'warn',
+              );
+            }
+          }
+        });
       }
     },
     [tabs, broadcastByTab, sessions, pushToast, t],
@@ -3036,11 +3063,13 @@ export const App: React.FC = () => {
             .map((h) => inferHostEnv(h));
           const derivedEnv = matchedTags.includes('prod')
             ? 'prod'
-            : matchedTags.includes('staging')
-              ? 'staging'
-              : matchedTags.includes('dev')
-                ? 'dev'
-                : (matchedTags[0] ?? undefined);
+            : matchedTags.includes('unknown')
+              ? 'unknown'
+              : matchedTags.includes('staging')
+                ? 'staging'
+                : matchedTags.includes('dev')
+                  ? 'dev'
+                  : (matchedTags[0] ?? undefined);
           newTabs.push({
             id: nextUiId('tab'),
             title: pt.title || panes[0]?.title || 'shell',
@@ -3061,6 +3090,37 @@ export const App: React.FC = () => {
     },
     [hydratePersistedNode, hosts, pushToast],
   );
+
+  // Keep open tab envTags synchronized when host/group governance changes
+  useEffect(() => {
+    if (hosts.length === 0) return;
+    const byId = new Map(hosts.map((h) => [h.id, h]));
+    setTabs((prev) => {
+      let changed = false;
+      const next = prev.map((tb) => {
+        const panes = collectPanes(tb.root);
+        const hostEnvs: EnvTag[] = [];
+        for (const p of panes) {
+          const hid = sessionsRef.current[p.sessionId]?.hostId;
+          if (!hid) continue;
+          const h = byId.get(hid);
+          if (h) hostEnvs.push(inferHostEnv(h));
+        }
+        if (hostEnvs.length === 0) return tb;
+        const derived: EnvTag = hostEnvs.includes('prod')
+          ? 'prod'
+          : hostEnvs.includes('unknown')
+            ? 'unknown'
+            : hostEnvs.includes('staging')
+              ? 'staging'
+              : 'dev';
+        if (tb.envTag === derived) return tb;
+        changed = true;
+        return { ...tb, envTag: derived };
+      });
+      return changed ? next : prev;
+    });
+  }, [hosts]);
 
   // Show subtle tear-off hint while dragging a tab outside the window frame
   useEffect(() => {
@@ -3133,12 +3193,22 @@ export const App: React.FC = () => {
         });
         return;
       }
-      void sendTerminalInput(activeSessionId, plan.text);
+      void sendTerminalInput(activeSessionId, plan.text).catch((err) => {
+        const code = (err as { code?: string })?.code;
+        if (code === 'HOST_STRICT_READONLY_DENIED' || code === 'HOST_PROTECTED_DENIED') {
+          pushToast(
+            code === 'HOST_STRICT_READONLY_DENIED'
+              ? t('protect.blockedStrict')
+              : t('protect.blockedGuarded'),
+            'warn',
+          );
+        }
+      });
       requestAnimationFrame(() => {
         paneHandlesRef.current.get(activeSessionId)?.focus();
       });
     },
-    [activeSessionId],
+    [activeSessionId, pushToast, t],
   );
 
   // Global keyboard shortcuts (driven dynamically by settings.shortcuts, §6.12)
@@ -4069,6 +4139,7 @@ export const App: React.FC = () => {
                   isTabActive={visible}
                   searchOpen={searchOpen}
                   envTag={tab.envTag ?? null}
+                  hosts={hosts}
                   mcpClientName={tab.mcpClientName ?? null}
                   broadcastState={broadcastByTab[tab.id]}
                   isDragOver={visible && isDragOverTerminal && !draggingTabId}

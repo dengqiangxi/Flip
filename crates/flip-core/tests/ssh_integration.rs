@@ -847,6 +847,7 @@ async fn m2_full_openssh_and_mock_auth_known_hosts_proxy_reconnect_and_100x_stre
             proxy_password: None,
             clear_proxy_password: false,
             tags: vec![],
+            ..Default::default()
         })
         .unwrap();
 

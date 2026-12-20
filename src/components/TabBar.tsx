@@ -259,7 +259,7 @@ export const TabBar: React.FC<TabBarProps> = ({
                 role="tab"
                 aria-selected={isActive}
                 draggable={editingTabId !== tab.id}
-                className={`tab-item ${isActive ? 'active' : ''} ${tab.pinned ? 'is-pinned' : ''} ${dragOverId === tab.id ? 'drag-over' : ''}`}
+                className={`tab-item ${isActive ? 'active' : ''} ${envTag === 'prod' ? 'is-env-prod' : ''} ${tab.pinned ? 'is-pinned' : ''} ${dragOverId === tab.id ? 'drag-over' : ''}`}
                 onDragStart={(e) => {
                   dropHandledRef.current = false;
                   setDragTabId(tab.id);

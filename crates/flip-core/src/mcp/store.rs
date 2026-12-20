@@ -4,6 +4,25 @@ use serde::{Deserialize, Serialize};
 use crate::error::{FlipError, FlipResult};
 use crate::store::{McpServerRecord, Store, new_uuid_v7, now_iso_utc};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProdAccessPolicy {
+    /// Default: PROD read-only allowed; PROD writes/exec ALWAYS require explicit interactive UI approval.
+    #[default]
+    Approve,
+    /// PROD explicit read-only tools allowed; PROD write/exec/session-control tools denied.
+    Readonly,
+    /// All PROD hosts, groups, sessions, SFTP, forwards, resources, and PROD/unverifiable histories denied/filtered.
+    Deny,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpClientPolicy {
+    #[serde(default)]
+    pub prod_access: ProdAccessPolicy,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpClientRecord {
@@ -11,6 +30,8 @@ pub struct McpClientRecord {
     pub client_name: String,
     pub client_fingerprint: String,
     pub scopes: Vec<String>,
+    #[serde(default)]
+    pub policy: McpClientPolicy,
     pub granted_at: String,
     pub last_used_at: Option<String>,
     pub revoked_at: Option<String>,
@@ -56,22 +77,25 @@ impl Store {
         let conn = self.conn_lock();
         let mut stmt = conn
             .prepare(
-                "SELECT id, client_name, client_fingerprint, scopes_json, granted_at, last_used_at, revoked_at
+                "SELECT id, client_name, client_fingerprint, scopes_json, policy_json, granted_at, last_used_at, revoked_at
                  FROM mcp_clients ORDER BY granted_at DESC",
             )
             .map_err(|e| FlipError::Storage(e.to_string()))?;
         let rows = stmt
             .query_map([], |r| {
                 let scopes_raw: String = r.get(3)?;
+                let policy_raw: String = r.get::<_, Option<String>>(4)?.unwrap_or_else(|| "{}".into());
                 let scopes: Vec<String> = serde_json::from_str(&scopes_raw).unwrap_or_default();
+                let policy: McpClientPolicy = serde_json::from_str(&policy_raw).unwrap_or_default();
                 Ok(McpClientRecord {
                     id: r.get(0)?,
                     client_name: r.get(1)?,
                     client_fingerprint: r.get(2)?,
                     scopes,
-                    granted_at: r.get(4)?,
-                    last_used_at: r.get(5)?,
-                    revoked_at: r.get(6)?,
+                    policy,
+                    granted_at: r.get(5)?,
+                    last_used_at: r.get(6)?,
+                    revoked_at: r.get(7)?,
                 })
             })
             .map_err(|e| FlipError::Storage(e.to_string()))?;
@@ -82,27 +106,57 @@ impl Store {
         Ok(out)
     }
 
+    pub fn get_mcp_client_by_id(&self, client_id: &str) -> FlipResult<Option<McpClientRecord>> {
+        let conn = self.conn_lock();
+        conn.query_row(
+            "SELECT id, client_name, client_fingerprint, scopes_json, policy_json, granted_at, last_used_at, revoked_at
+             FROM mcp_clients WHERE id = ?1",
+            params![client_id],
+            |r| {
+                let scopes_raw: String = r.get(3)?;
+                let policy_raw: String = r.get::<_, Option<String>>(4)?.unwrap_or_else(|| "{}".into());
+                let scopes: Vec<String> = serde_json::from_str(&scopes_raw).unwrap_or_default();
+                let policy: McpClientPolicy = serde_json::from_str(&policy_raw).unwrap_or_default();
+                Ok(McpClientRecord {
+                    id: r.get(0)?,
+                    client_name: r.get(1)?,
+                    client_fingerprint: r.get(2)?,
+                    scopes,
+                    policy,
+                    granted_at: r.get(5)?,
+                    last_used_at: r.get(6)?,
+                    revoked_at: r.get(7)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| FlipError::Storage(e.to_string()))
+    }
+
     pub fn get_active_mcp_client_by_fingerprint(
         &self,
         fingerprint: &str,
     ) -> FlipResult<Option<McpClientRecord>> {
         let conn = self.conn_lock();
         conn.query_row(
-            "SELECT id, client_name, client_fingerprint, scopes_json, granted_at, last_used_at, revoked_at
+            "SELECT id, client_name, client_fingerprint, scopes_json, policy_json, granted_at, last_used_at, revoked_at
              FROM mcp_clients WHERE client_fingerprint = ?1 AND revoked_at IS NULL
              ORDER BY granted_at DESC LIMIT 1",
             params![fingerprint],
             |r| {
                 let scopes_raw: String = r.get(3)?;
+                let policy_raw: String = r.get::<_, Option<String>>(4)?.unwrap_or_else(|| "{}".into());
                 let scopes: Vec<String> = serde_json::from_str(&scopes_raw).unwrap_or_default();
+                let policy: McpClientPolicy = serde_json::from_str(&policy_raw).unwrap_or_default();
                 Ok(McpClientRecord {
                     id: r.get(0)?,
                     client_name: r.get(1)?,
                     client_fingerprint: r.get(2)?,
                     scopes,
-                    granted_at: r.get(4)?,
-                    last_used_at: r.get(5)?,
-                    revoked_at: r.get(6)?,
+                    policy,
+                    granted_at: r.get(5)?,
+                    last_used_at: r.get(6)?,
+                    revoked_at: r.get(7)?,
                 })
             },
         )
@@ -120,18 +174,24 @@ impl Store {
         let scopes_json = serde_json::to_string(scopes)
             .map_err(|e| FlipError::Storage(e.to_string()))?;
         let existing = self.get_active_mcp_client_by_fingerprint(fingerprint)?;
+        let preserved_policy = existing
+            .as_ref()
+            .map(|c| c.policy.clone())
+            .unwrap_or_default();
+        let policy_json = serde_json::to_string(&preserved_policy)
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
         let id = existing.map(|c| c.id).unwrap_or_else(new_uuid_v7);
         {
             let conn = self.conn_lock();
             conn.execute(
-                "INSERT INTO mcp_clients (id, client_name, client_fingerprint, scopes_json, granted_at, last_used_at, revoked_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, NULL)
+                "INSERT INTO mcp_clients (id, client_name, client_fingerprint, scopes_json, policy_json, granted_at, last_used_at, revoked_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, NULL)
                  ON CONFLICT(id) DO UPDATE SET
                    client_name = excluded.client_name,
                    scopes_json = excluded.scopes_json,
                    last_used_at = excluded.last_used_at,
                    revoked_at = NULL",
-                params![id, client_name.trim(), fingerprint, scopes_json, now],
+                params![id, client_name.trim(), fingerprint, scopes_json, policy_json, now],
             )
             .map_err(|e| FlipError::Storage(e.to_string()))?;
         }
@@ -140,10 +200,36 @@ impl Store {
             client_name: client_name.trim().to_string(),
             client_fingerprint: fingerprint.to_string(),
             scopes: scopes.to_vec(),
+            policy: preserved_policy,
             granted_at: now.clone(),
             last_used_at: Some(now),
             revoked_at: None,
         })
+    }
+
+    pub fn update_mcp_client_policy(
+        &self,
+        client_id: &str,
+        policy: &McpClientPolicy,
+    ) -> FlipResult<McpClientRecord> {
+        let policy_json = serde_json::to_string(policy)
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        {
+            let conn = self.conn_lock();
+            let changed = conn
+                .execute(
+                    "UPDATE mcp_clients SET policy_json = ?1 WHERE id = ?2",
+                    params![policy_json, client_id],
+                )
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            if changed == 0 {
+                return Err(FlipError::NotFound(format!(
+                    "MCP client not found: {client_id}"
+                )));
+            }
+        }
+        self.get_mcp_client_by_id(client_id)?
+            .ok_or_else(|| FlipError::NotFound(format!("MCP client not found: {client_id}")))
     }
 
     pub fn update_mcp_client_scopes(&self, client_id: &str, scopes: &[String]) -> FlipResult<()> {

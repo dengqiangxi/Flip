@@ -188,6 +188,10 @@ pub struct ImportPreviewReport {
     pub diffs: Vec<ImportDiffItem>,
     pub file_ref_missing_warnings: Vec<String>,
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub governance_downgrades: Vec<String>,
+    #[serde(default)]
+    pub requires_governance_downgrade_confirm: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1372,6 +1376,73 @@ enum PlanAction {
     Insert,
     Update,
     KeepLocal,
+    /// Used by bidirectional E2EE sync when remote carries a stricter environment or protection mode:
+    /// upgrades ONLY `environment` / `protection_mode` to `max(local, remote)` without touching other local fields.
+    MergeStrictestGovernance,
+}
+
+fn format_gov_pair(
+    env: Option<crate::store::entities::HostEnvironment>,
+    prot: Option<crate::store::entities::HostProtectionMode>,
+) -> String {
+    format!(
+        "env={}/prot={}",
+        env.map(|e| e.as_str()).unwrap_or("inherit"),
+        prot.map(|p| p.as_str()).unwrap_or("inherit")
+    )
+}
+
+fn max_opt_ord<T: Ord + Copy>(a: Option<T>, b: Option<T>) -> Option<T> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+fn detect_governance_downgrade(
+    entity_kind: &str,
+    label: &str,
+    local_explicit_env: Option<crate::store::entities::HostEnvironment>,
+    local_effective_env: crate::store::entities::HostEnvironment,
+    local_explicit_prot: Option<crate::store::entities::HostProtectionMode>,
+    local_effective_prot: crate::store::entities::HostProtectionMode,
+    bundle_env: Option<crate::store::entities::HostEnvironment>,
+    bundle_prot: Option<crate::store::entities::HostProtectionMode>,
+) -> Option<String> {
+    use crate::store::entities::{HostEnvironment, HostProtectionMode};
+    let mut reasons = Vec::new();
+    if let Some(b_env) = bundle_env {
+        let local_baseline = local_explicit_env.unwrap_or(local_effective_env);
+        let has_local_env = local_explicit_env.is_some() || local_effective_env != HostEnvironment::Unknown;
+        if has_local_env && b_env < local_baseline {
+            reasons.push(format!(
+                "environment {} -> {}",
+                local_baseline.as_str(),
+                b_env.as_str()
+            ));
+        }
+    }
+    if let Some(b_prot) = bundle_prot {
+        let local_baseline = local_explicit_prot.unwrap_or(local_effective_prot);
+        let has_local_prot = local_explicit_prot.is_some() || local_effective_prot != HostProtectionMode::Standard;
+        if has_local_prot && b_prot < local_baseline {
+            reasons.push(format!(
+                "protection_mode {} -> {}",
+                local_baseline.as_str(),
+                b_prot.as_str()
+            ));
+        }
+    }
+    if reasons.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "{entity_kind} '{label}' governance downgrade: {}",
+            reasons.join(", ")
+        ))
+    }
 }
 
 struct ImportPlan {
@@ -1419,13 +1490,48 @@ struct ImportPlan {
     del_tags: Vec<String>,
 }
 
+/// Inspect whether a `.flip` bundle contains any PROD group or host (explicit or effective).
+/// Used by the MCP policy engine so `prod_access = deny/readonly` cannot import new PROD inventory
+/// even into a database that currently has zero PROD hosts.
+pub fn bundle_contains_prod_inventory(
+    bundle_path: &Path,
+    passphrase: Option<&str>,
+) -> FlipResult<bool> {
+    use crate::store::entities::HostEnvironment;
+    let parsed = read_and_verify_bundle(bundle_path, passphrase)?;
+    let has_prod_group = parsed.data.groups.iter().any(|g| {
+        g.environment == Some(HostEnvironment::Prod)
+            || g.effective_environment == HostEnvironment::Prod
+    });
+    if has_prod_group {
+        return Ok(true);
+    }
+    let has_prod_host = parsed.data.hosts.iter().any(|h| {
+        h.environment == Some(HostEnvironment::Prod)
+            || h.effective_environment == HostEnvironment::Prod
+    });
+    Ok(has_prod_host)
+}
+
 fn build_import_plan(
     store: &Store,
     bundle_path: &Path,
     strategy: ImportStrategy,
     passphrase: Option<&str>,
 ) -> FlipResult<ImportPlan> {
+    build_import_plan_with_options(store, bundle_path, strategy, passphrase, false)
+}
+
+fn build_import_plan_with_options(
+    store: &Store,
+    bundle_path: &Path,
+    strategy: ImportStrategy,
+    passphrase: Option<&str>,
+    preserve_strictest_governance_on_merge: bool,
+) -> FlipResult<ImportPlan> {
     let parsed = read_and_verify_bundle(bundle_path, passphrase)?;
+    let mut extra_warnings: Vec<String> = Vec::new();
+    let mut governance_downgrades: Vec<String> = Vec::new();
 
     let local_tags = store.list_tags()?;
     let local_themes = store.list_themes()?;
@@ -1864,16 +1970,31 @@ fn build_import_plan(
         let found = local_groups
             .iter()
             .find(|lg| lg.label == g.label && lg.parent_group_id == mapped_parent);
-        let item = GroupRecord {
+        let mut item = GroupRecord {
             parent_group_id: mapped_parent,
             ..g.clone()
         };
         if let Some(ex) = found {
             matched_local_groups.insert(ex.id.clone());
             group_map.insert(g.id.clone(), ex.id.clone());
+            let gov_differs = ex.environment != g.environment || ex.protection_mode != g.protection_mode;
             let act = match strategy {
                 ImportStrategy::Replace => {
-                    bump("groups", "update", g.label.clone(), None);
+                    let downgrade = detect_governance_downgrade(
+                        "group",
+                        &g.label,
+                        ex.environment,
+                        ex.effective_environment,
+                        ex.protection_mode,
+                        ex.effective_protection_mode,
+                        g.environment,
+                        g.protection_mode,
+                    );
+                    if let Some(ref dg) = downgrade {
+                        governance_downgrades.push(dg.clone());
+                        extra_warnings.push(format!("BLOCKING: {dg}"));
+                    }
+                    bump("groups", "update", g.label.clone(), downgrade);
                     PlanAction::Update
                 }
                 ImportStrategy::Skip => {
@@ -1881,12 +2002,40 @@ fn build_import_plan(
                     PlanAction::KeepLocal
                 }
                 ImportStrategy::Merge => {
-                    if ex.ssh_config.username != g.ssh_config.username {
+                    if preserve_strictest_governance_on_merge && gov_differs {
+                        let strict_env = max_opt_ord(ex.environment, g.environment);
+                        let strict_prot = max_opt_ord(ex.protection_mode, g.protection_mode);
+                        let msg = format!(
+                            "sync governance conflict on group '{}': local ({}) vs remote ({}) -> kept strictest ({})",
+                            g.label,
+                            format_gov_pair(ex.environment, ex.protection_mode),
+                            format_gov_pair(g.environment, g.protection_mode),
+                            format_gov_pair(strict_env, strict_prot),
+                        );
+                        extra_warnings.push(msg.clone());
+                        bump("groups", "conflict_keep_local", g.label.clone(), Some(msg));
+                        if strict_env != ex.environment || strict_prot != ex.protection_mode {
+                            item.environment = strict_env;
+                            item.protection_mode = strict_prot;
+                            PlanAction::MergeStrictestGovernance
+                        } else {
+                            PlanAction::KeepLocal
+                        }
+                    } else if gov_differs {
+                        let detail = format!(
+                            "local governance preserved ({}) vs bundle ({})",
+                            format_gov_pair(ex.environment, ex.protection_mode),
+                            format_gov_pair(g.environment, g.protection_mode),
+                        );
+                        bump("groups", "conflict_keep_local", g.label.clone(), Some(detail));
+                        PlanAction::KeepLocal
+                    } else if ex.ssh_config.username != g.ssh_config.username {
                         bump("groups", "conflict_keep_local", g.label.clone(), Some("group ssh_config differs".into()));
+                        PlanAction::KeepLocal
                     } else {
                         bump("groups", "skip", g.label.clone(), None);
+                        PlanAction::KeepLocal
                     }
-                    PlanAction::KeepLocal
                 }
             };
             planned_groups.push(PlannedEntity {
@@ -1924,6 +2073,93 @@ fn build_import_plan(
     let mut host_map = HashMap::new();
     let mut planned_hosts = Vec::new();
     let mut matched_local_hosts = HashSet::new();
+
+    // Compute projected post-import effective governance for each target group ID so
+    // `Replace` mode catches re-parenting downgrades (e.g., moving an inheriting host out of a PROD group).
+    let projected_group_gov: HashMap<
+        String,
+        (
+            crate::store::entities::HostEnvironment,
+            crate::store::entities::HostProtectionMode,
+        ),
+    > = {
+        use crate::store::entities::{HostEnvironment, HostProtectionMode};
+        let mut by_id: HashMap<
+            String,
+            (
+                Option<String>,
+                Option<HostEnvironment>,
+                Option<HostProtectionMode>,
+            ),
+        > = HashMap::new();
+        for g in &local_groups {
+            by_id.insert(g.id.clone(), (g.parent_group_id.clone(), g.environment, g.protection_mode));
+        }
+        for pg in &planned_groups {
+            match pg.action {
+                PlanAction::Insert => {
+                    by_id.insert(
+                        pg.target_id.clone(),
+                        (pg.item.parent_group_id.clone(), pg.item.environment, pg.item.protection_mode),
+                    );
+                }
+                PlanAction::Update => {
+                    let prev = by_id.get(&pg.target_id).cloned().unwrap_or((None, None, None));
+                    by_id.insert(
+                        pg.target_id.clone(),
+                        (
+                            pg.item.parent_group_id.clone(),
+                            pg.item.environment.or(prev.1),
+                            pg.item.protection_mode.or(prev.2),
+                        ),
+                    );
+                }
+                PlanAction::MergeStrictestGovernance => {
+                    let prev = by_id.get(&pg.target_id).cloned().unwrap_or((None, None, None));
+                    by_id.insert(
+                        pg.target_id.clone(),
+                        (prev.0, pg.item.environment.or(prev.1), pg.item.protection_mode.or(prev.2)),
+                    );
+                }
+                PlanAction::KeepLocal => {}
+            }
+        }
+        let mut resolved = HashMap::new();
+        for gid in by_id.keys() {
+            let mut env: Option<HostEnvironment> = None;
+            let mut prot: Option<HostProtectionMode> = None;
+            let mut cur = Some(gid.clone());
+            let mut visited = HashSet::new();
+            while let Some(cid) = cur {
+                if !visited.insert(cid.clone()) {
+                    break;
+                }
+                if let Some((parent, ge, gp)) = by_id.get(&cid) {
+                    if env.is_none() {
+                        env = *ge;
+                    }
+                    if prot.is_none() {
+                        prot = *gp;
+                    }
+                    if env.is_some() && prot.is_some() {
+                        break;
+                    }
+                    cur = parent.clone();
+                } else {
+                    break;
+                }
+            }
+            resolved.insert(
+                gid.clone(),
+                (
+                    env.unwrap_or(HostEnvironment::Unknown),
+                    prot.unwrap_or(HostProtectionMode::Standard),
+                ),
+            );
+        }
+        resolved
+    };
+
     for h in &parsed.data.hosts {
         let mapped_gid = h
             .group_id
@@ -1961,16 +2197,52 @@ fn build_import_plan(
                 lh.label == h.label
             }
         });
-        let item = HostRecord {
+        let mut item = HostRecord {
             group_id: mapped_gid,
             ..h.clone()
         };
         if let Some(ex) = found {
             matched_local_hosts.insert(ex.id.clone());
             host_map.insert(h.id.clone(), ex.id.clone());
+            let gov_differs = ex.environment != h.environment || ex.protection_mode != h.protection_mode;
             let act = match strategy {
                 ImportStrategy::Replace => {
-                    bump("hosts", "update", format!("{} ({}:{})", h.label, h.address, h.port), None);
+                    let projected_parent = item
+                        .group_id
+                        .as_ref()
+                        .and_then(|gid| projected_group_gov.get(gid).copied())
+                        .unwrap_or((
+                            crate::store::entities::HostEnvironment::Unknown,
+                            crate::store::entities::HostProtectionMode::Standard,
+                        ));
+                    let projected_host_env = h
+                        .environment
+                        .or(ex.environment)
+                        .unwrap_or(projected_parent.0);
+                    let projected_host_prot = h
+                        .protection_mode
+                        .or(ex.protection_mode)
+                        .unwrap_or(projected_parent.1);
+                    let downgrade = detect_governance_downgrade(
+                        "host",
+                        &h.label,
+                        ex.environment,
+                        ex.effective_environment,
+                        ex.protection_mode,
+                        ex.effective_protection_mode,
+                        h.environment.or(
+                            (projected_host_env < ex.effective_environment).then_some(projected_host_env),
+                        ),
+                        h.protection_mode.or(
+                            (projected_host_prot < ex.effective_protection_mode)
+                                .then_some(projected_host_prot),
+                        ),
+                    );
+                    if let Some(ref dg) = downgrade {
+                        governance_downgrades.push(dg.clone());
+                        extra_warnings.push(format!("BLOCKING: {dg}"));
+                    }
+                    bump("hosts", "update", format!("{} ({}:{})", h.label, h.address, h.port), downgrade);
                     PlanAction::Update
                 }
                 ImportStrategy::Skip => {
@@ -1978,18 +2250,50 @@ fn build_import_plan(
                     PlanAction::KeepLocal
                 }
                 ImportStrategy::Merge => {
-                    let detail = if ex.label != h.label || ex.tags != h.tags {
-                        Some(format!("local '{}' vs bundle '{}'", ex.label, h.label))
+                    if preserve_strictest_governance_on_merge && gov_differs {
+                        let strict_env = max_opt_ord(ex.environment, h.environment);
+                        let strict_prot = max_opt_ord(ex.protection_mode, h.protection_mode);
+                        let msg = format!(
+                            "sync governance conflict on host '{}': local ({}) vs remote ({}) -> kept strictest ({})",
+                            h.label,
+                            format_gov_pair(ex.environment, ex.protection_mode),
+                            format_gov_pair(h.environment, h.protection_mode),
+                            format_gov_pair(strict_env, strict_prot),
+                        );
+                        extra_warnings.push(msg.clone());
+                        bump(
+                            "hosts",
+                            "conflict_keep_local",
+                            format!("{} ({}:{})", h.label, h.address, h.port),
+                            Some(msg),
+                        );
+                        if strict_env != ex.environment || strict_prot != ex.protection_mode {
+                            item.environment = strict_env;
+                            item.protection_mode = strict_prot;
+                            PlanAction::MergeStrictestGovernance
+                        } else {
+                            PlanAction::KeepLocal
+                        }
                     } else {
-                        Some("existing host preserved".into())
-                    };
-                    bump(
-                        "hosts",
-                        "conflict_keep_local",
-                        format!("{} ({}:{})", h.label, h.address, h.port),
-                        detail,
-                    );
-                    PlanAction::KeepLocal
+                        let detail = if gov_differs {
+                            Some(format!(
+                                "local governance preserved ({}) vs bundle ({})",
+                                format_gov_pair(ex.environment, ex.protection_mode),
+                                format_gov_pair(h.environment, h.protection_mode),
+                            ))
+                        } else if ex.label != h.label || ex.tags != h.tags {
+                            Some(format!("local '{}' vs bundle '{}'", ex.label, h.label))
+                        } else {
+                            Some("existing host preserved".into())
+                        };
+                        bump(
+                            "hosts",
+                            "conflict_keep_local",
+                            format!("{} ({}:{})", h.label, h.address, h.port),
+                            detail,
+                        );
+                        PlanAction::KeepLocal
+                    }
                 }
             };
             planned_hosts.push(PlannedEntity {
@@ -2489,6 +2793,10 @@ fn build_import_plan(
         totals.deleted += c.deleted;
     }
 
+    let mut warnings = parsed.warnings.clone();
+    warnings.extend(extra_warnings);
+    let requires_governance_downgrade_confirm = !governance_downgrades.is_empty();
+
     let report = ImportPreviewReport {
         format_version: parsed.manifest.format_version,
         app_version: parsed.manifest.app_version.clone(),
@@ -2502,7 +2810,9 @@ fn build_import_plan(
         id_mappings_count,
         diffs,
         file_ref_missing_warnings,
-        warnings: parsed.warnings.clone(),
+        warnings,
+        governance_downgrades,
+        requires_governance_downgrade_confirm,
     };
 
     Ok(ImportPlan {
@@ -2569,7 +2879,81 @@ pub fn import_bundle(
     strategy: ImportStrategy,
     passphrase: Option<&str>,
 ) -> FlipResult<ImportExecutionResult> {
-    let plan = build_import_plan(store, bundle_path, strategy, passphrase)?;
+    import_bundle_with_options(store, data_dir, bundle_path, strategy, passphrase, false)
+}
+
+/// Apply `.flip` bundle with explicit governance downgrade confirmation control.
+/// In `Replace` mode, any explicit downgrade of `environment` or `protection_mode` is blocked
+/// unless `confirm_governance_downgrade == true`.
+pub fn import_bundle_with_options(
+    store: &Store,
+    data_dir: &Path,
+    bundle_path: &Path,
+    strategy: ImportStrategy,
+    passphrase: Option<&str>,
+    confirm_governance_downgrade: bool,
+) -> FlipResult<ImportExecutionResult> {
+    import_bundle_internal(
+        store,
+        data_dir,
+        bundle_path,
+        strategy,
+        passphrase,
+        confirm_governance_downgrade,
+        false,
+    )
+}
+
+/// Apply `.flip` bundle for bidirectional E2EE sync (`Merge` strategy + strictest-side governance
+/// resolution `max(local, remote)` so sync never silently downgrades protection).
+pub fn import_bundle_for_sync(
+    store: &Store,
+    data_dir: &Path,
+    bundle_path: &Path,
+    passphrase: Option<&str>,
+) -> FlipResult<ImportExecutionResult> {
+    import_bundle_internal(
+        store,
+        data_dir,
+        bundle_path,
+        ImportStrategy::Merge,
+        passphrase,
+        false,
+        true,
+    )
+}
+
+fn import_bundle_internal(
+    store: &Store,
+    data_dir: &Path,
+    bundle_path: &Path,
+    strategy: ImportStrategy,
+    passphrase: Option<&str>,
+    confirm_governance_downgrade: bool,
+    preserve_strictest_governance_on_merge: bool,
+) -> FlipResult<ImportExecutionResult> {
+    let plan = build_import_plan_with_options(
+        store,
+        bundle_path,
+        strategy,
+        passphrase,
+        preserve_strictest_governance_on_merge,
+    )?;
+
+    if strategy == ImportStrategy::Replace
+        && plan.report.requires_governance_downgrade_confirm
+        && !confirm_governance_downgrade
+    {
+        return Err(FlipError::PolicyDenied {
+            code: "GOVERNANCE_DOWNGRADE_CONFIRM_REQUIRED".into(),
+            stage: "bundle_import".into(),
+            message: format!(
+                "Replace import would downgrade local governance ({} item(s)): {}. Explicit confirmation is required.",
+                plan.report.governance_downgrades.len(),
+                plan.report.governance_downgrades.join("; ")
+            ),
+        });
+    }
 
     // Check vault unlocked if we need to write ANY encrypted secret / encrypted session log key
     let needs_dek = plan.parsed.secrets.is_some()
@@ -2717,7 +3101,7 @@ pub fn import_bundle(
                     )
                     .map_err(|e| FlipError::Storage(e.to_string()))?;
                 }
-                PlanAction::KeepLocal => {}
+                PlanAction::KeepLocal | PlanAction::MergeStrictestGovernance => {}
             }
         }
 
@@ -2818,7 +3202,7 @@ pub fn import_bundle(
                     )
                     .map_err(|e| FlipError::Storage(e.to_string()))?;
                 }
-                PlanAction::KeepLocal => {}
+                PlanAction::KeepLocal | PlanAction::MergeStrictestGovernance => {}
             }
         }
 
@@ -2920,7 +3304,7 @@ pub fn import_bundle(
                     )
                     .map_err(|e| FlipError::Storage(e.to_string()))?;
                 }
-                PlanAction::KeepLocal => {}
+                PlanAction::KeepLocal | PlanAction::MergeStrictestGovernance => {}
             }
         }
 
@@ -2999,15 +3383,19 @@ pub fn import_bundle(
             } else {
                 None
             };
+            let env_str = pg.item.environment.map(|e| e.as_str());
+            let prot_str = pg.item.protection_mode.map(|p| p.as_str());
             match pg.action {
                 PlanAction::Insert => {
                     tx.execute(
-                        "INSERT INTO groups (id, label, parent_group_id, ssh_config_json, password_enc, proxy_password_enc, created_at, updated_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                        "INSERT INTO groups (id, label, parent_group_id, environment, protection_mode, ssh_config_json, password_enc, proxy_password_enc, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                         params![
                             pg.target_id,
                             pg.item.label,
                             pg.item.parent_group_id,
+                            env_str,
+                            prot_str,
                             cfg_json,
                             login_pw_enc,
                             proxy_enc,
@@ -3019,19 +3407,35 @@ pub fn import_bundle(
                 }
                 PlanAction::Update => {
                     tx.execute(
-                        "UPDATE groups SET label = ?1, parent_group_id = ?2, ssh_config_json = ?3,
-                           password_enc = COALESCE(?4, password_enc),
-                           proxy_password_enc = COALESCE(?5, proxy_password_enc), updated_at = ?6
-                         WHERE id = ?7",
+                        "UPDATE groups SET label = ?1, parent_group_id = ?2,
+                           environment = COALESCE(?3, environment),
+                           protection_mode = COALESCE(?4, protection_mode),
+                           ssh_config_json = ?5,
+                           password_enc = COALESCE(?6, password_enc),
+                           proxy_password_enc = COALESCE(?7, proxy_password_enc), updated_at = ?8
+                         WHERE id = ?9",
                         params![
                             pg.item.label,
                             pg.item.parent_group_id,
+                            env_str,
+                            prot_str,
                             cfg_json,
                             login_pw_enc,
                             proxy_enc,
                             now,
                             pg.target_id,
                         ],
+                    )
+                    .map_err(|e| FlipError::Storage(e.to_string()))?;
+                }
+                PlanAction::MergeStrictestGovernance => {
+                    tx.execute(
+                        "UPDATE groups SET
+                           environment = COALESCE(?1, environment),
+                           protection_mode = COALESCE(?2, protection_mode),
+                           updated_at = ?3
+                         WHERE id = ?4",
+                        params![env_str, prot_str, now, pg.target_id],
                     )
                     .map_err(|e| FlipError::Storage(e.to_string()))?;
                 }
@@ -3074,17 +3478,21 @@ pub fn import_bundle(
             } else {
                 None
             };
+            let env_str = ph.item.environment.map(|e| e.as_str());
+            let prot_str = ph.item.protection_mode.map(|p| p.as_str());
             match ph.action {
                 PlanAction::Insert => {
                     tx.execute(
-                        "INSERT INTO hosts (id, label, address, port, group_id, ip_version, os_name, ssh_config_json, password_enc, proxy_password_enc, created_at, updated_at, last_used_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                        "INSERT INTO hosts (id, label, address, port, group_id, environment, protection_mode, ip_version, os_name, ssh_config_json, password_enc, proxy_password_enc, created_at, updated_at, last_used_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                         params![
                             ph.target_id,
                             ph.item.label,
                             ph.item.address,
                             ph.item.port as i64,
                             ph.item.group_id,
+                            env_str,
+                            prot_str,
                             ph.item.ip_version,
                             ph.item.os_name,
                             cfg_json,
@@ -3100,15 +3508,19 @@ pub fn import_bundle(
                 PlanAction::Update => {
                     tx.execute(
                         "UPDATE hosts SET label = ?1, address = ?2, port = ?3, group_id = ?4,
-                           ip_version = ?5, os_name = ?6, ssh_config_json = ?7,
-                           password_enc = COALESCE(?8, password_enc),
-                           proxy_password_enc = COALESCE(?9, proxy_password_enc), updated_at = ?10
-                         WHERE id = ?11",
+                           environment = COALESCE(?5, environment),
+                           protection_mode = COALESCE(?6, protection_mode),
+                           ip_version = ?7, os_name = ?8, ssh_config_json = ?9,
+                           password_enc = COALESCE(?10, password_enc),
+                           proxy_password_enc = COALESCE(?11, proxy_password_enc), updated_at = ?12
+                         WHERE id = ?13",
                         params![
                             ph.item.label,
                             ph.item.address,
                             ph.item.port as i64,
                             ph.item.group_id,
+                            env_str,
+                            prot_str,
                             ph.item.ip_version,
                             ph.item.os_name,
                             cfg_json,
@@ -3120,20 +3532,33 @@ pub fn import_bundle(
                     )
                     .map_err(|e| FlipError::Storage(e.to_string()))?;
                 }
+                PlanAction::MergeStrictestGovernance => {
+                    tx.execute(
+                        "UPDATE hosts SET
+                           environment = COALESCE(?1, environment),
+                           protection_mode = COALESCE(?2, protection_mode),
+                           updated_at = ?3
+                         WHERE id = ?4",
+                        params![env_str, prot_str, now, ph.target_id],
+                    )
+                    .map_err(|e| FlipError::Storage(e.to_string()))?;
+                }
                 PlanAction::KeepLocal => {}
             }
-            tx.execute(
-                "DELETE FROM host_tags WHERE host_id = ?1",
-                params![ph.target_id],
-            )
-            .map_err(|e| FlipError::Storage(e.to_string()))?;
-            for tname in &ph.item.tags {
-                let tid = ensure_tag(&tx, tname)?;
+            if ph.action != PlanAction::MergeStrictestGovernance {
                 tx.execute(
-                    "INSERT OR IGNORE INTO host_tags (host_id, tag_id) VALUES (?1, ?2)",
-                    params![ph.target_id, tid],
+                    "DELETE FROM host_tags WHERE host_id = ?1",
+                    params![ph.target_id],
                 )
                 .map_err(|e| FlipError::Storage(e.to_string()))?;
+                for tname in &ph.item.tags {
+                    let tid = ensure_tag(&tx, tname)?;
+                    tx.execute(
+                        "INSERT OR IGNORE INTO host_tags (host_id, tag_id) VALUES (?1, ?2)",
+                        params![ph.target_id, tid],
+                    )
+                    .map_err(|e| FlipError::Storage(e.to_string()))?;
+                }
             }
         }
 

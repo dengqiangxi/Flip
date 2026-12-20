@@ -370,11 +370,42 @@ export interface SshConfigData {
   mosh?: MoshConfig | null;
 }
 
+export type HostEnvironment = 'dev' | 'staging' | 'unknown' | 'prod';
+export type HostProtectionMode = 'standard' | 'guarded' | 'strict_readonly';
+
+export interface HostEnvSuggestion {
+  hostId: string;
+  label: string;
+  address: string;
+  groupId: string | null;
+  groupPath: string | null;
+  tags: string[];
+  suggestedEnvironment: HostEnvironment;
+  reason: string;
+}
+
+export interface HostGovernanceUpdateItem {
+  hostId: string;
+  environment?: HostEnvironment | null;
+  protectionMode?: HostProtectionMode | null;
+}
+
+export interface TempProtectionUnlockStatus {
+  targetId: string;
+  subject: string;
+  expiresAtEpochMs: number;
+  remainingSecs: number;
+}
+
 export interface GroupRecord {
   id: string;
   label: string;
   parentGroupId: string | null;
   sshConfig: SshConfigData;
+  environment?: HostEnvironment | null;
+  protectionMode?: HostProtectionMode | null;
+  effectiveEnvironment?: HostEnvironment;
+  effectiveProtectionMode?: HostProtectionMode;
   hasPassword?: boolean;
   hasProxyPassword: boolean;
   createdAt: string;
@@ -386,6 +417,8 @@ export interface GroupInput {
   label: string;
   parentGroupId?: string | null;
   sshConfig: SshConfigData;
+  environment?: HostEnvironment | null;
+  protectionMode?: HostProtectionMode | null;
   password?: string | null;
   clearPassword?: boolean;
   proxyPassword?: string | null;
@@ -401,6 +434,10 @@ export interface HostRecord {
   ipVersion: string | null;
   osName: string | null;
   sshConfig: SshConfigData;
+  environment?: HostEnvironment | null;
+  protectionMode?: HostProtectionMode | null;
+  effectiveEnvironment?: HostEnvironment;
+  effectiveProtectionMode?: HostProtectionMode;
   hasPassword?: boolean;
   hasProxyPassword: boolean;
   tags: string[];
@@ -418,6 +455,8 @@ export interface HostInput {
   ipVersion?: string | null;
   osName?: string | null;
   sshConfig: SshConfigData;
+  environment?: HostEnvironment | null;
+  protectionMode?: HostProtectionMode | null;
   password?: string | null;
   clearPassword?: boolean;
   proxyPassword?: string | null;
@@ -450,6 +489,8 @@ export interface MergedHostConfig {
   startupSnippetId: string | null;
   identityAgent?: string | null;
   mosh?: MoshConfig | null;
+  environment?: HostEnvironment;
+  protectionMode?: HostProtectionMode;
   fieldSources: Record<string, string>;
 }
 
@@ -1070,7 +1111,7 @@ export interface SplitBranchNode {
 
 export type SplitNode = PaneNode | SplitBranchNode;
 
-export type EnvTag = 'prod' | 'staging' | 'dev' | 'local';
+export type EnvTag = 'prod' | 'staging' | 'dev' | 'unknown' | 'local';
 
 export interface TabState {
   id: string;
@@ -1200,6 +1241,8 @@ export interface ImportPreviewReport {
   diffs: ImportDiffItem[];
   fileRefMissingWarnings: string[];
   warnings: string[];
+  governanceDowngrades?: string[];
+  requiresGovernanceDowngradeConfirm?: boolean;
 }
 
 export interface ImportExecutionResult {
@@ -1308,6 +1351,12 @@ export interface McpCallerIdentity {
   fingerprint: string;
 }
 
+export type ProdAccessPolicy = 'approve' | 'readonly' | 'deny';
+
+export interface McpClientPolicy {
+  prodAccess: ProdAccessPolicy;
+}
+
 export type McpApprovalDetail =
   | {
       kind: 'clientAuthorize';
@@ -1328,6 +1377,10 @@ export type McpApprovalDetail =
       hasMetacharacters: boolean;
       canAllowSessionPrefix: boolean;
       suggestedPrefix: string | null;
+      isProdTarget?: boolean;
+      targetEnvironment?: string | null;
+      affectedHosts?: string[];
+      allowTrustClient?: boolean;
     };
 
 export interface McpApprovalRequest {
@@ -1381,6 +1434,7 @@ export interface McpClientRecord {
   clientName: string;
   clientFingerprint: string;
   scopes: string[];
+  policy?: McpClientPolicy;
   grantedAt: string;
   lastUsedAt: string | null;
   revokedAt: string | null;

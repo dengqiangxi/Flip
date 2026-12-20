@@ -221,7 +221,11 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
 
   // ToolConfirm card
   const d = request.detail;
-  const allowPrefixChecked = d.canAllowSessionPrefix && Boolean(d.suggestedPrefix) && rememberPrefix;
+  const isProdTarget = Boolean(d.isProdTarget);
+  const canTrustClient = !d.dangerous && !isProdTarget && d.allowTrustClient !== false;
+  const canRememberPrefix =
+    !isProdTarget && d.canAllowSessionPrefix && Boolean(d.suggestedPrefix);
+  const allowPrefixChecked = canRememberPrefix && rememberPrefix;
 
   const handleConfirmTool = (trustClientForRun = false) => {
     if (submitting) return;
@@ -230,7 +234,7 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
       approved: true,
       grantedScopes: [],
       allowSessionPrefix: allowPrefixChecked ? d.suggestedPrefix : null,
-      trustClientForRun,
+      trustClientForRun: canTrustClient ? trustClientForRun : false,
     });
   };
 
@@ -248,6 +252,11 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
         </div>
 
         <div className="modal-body form-grid">
+          {isProdTarget && (
+            <div className="err-box" style={{ fontWeight: 600 }}>
+              🔴 {t('mcp.prodApprovalBanner')}
+            </div>
+          )}
           {(d.dangerous || d.hasMetacharacters) && (
             <div className="err-box">{t('mcp.dangerBanner')}</div>
           )}
@@ -263,8 +272,24 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
             </div>
             <div className="info-kv">
               <span>Target</span>
-              <strong>{d.targetLabel}</strong>
+              <strong>
+                {d.targetLabel}
+                {d.targetEnvironment && (
+                  <span
+                    className={`mini-tag ${d.targetEnvironment === 'prod' ? 'text-danger' : ''}`}
+                    style={{ marginLeft: 6 }}
+                  >
+                    {d.targetEnvironment.toUpperCase()}
+                  </span>
+                )}
+              </strong>
             </div>
+            {d.affectedHosts && d.affectedHosts.length > 0 && (
+              <div className="info-kv">
+                <span>{t('mcp.affectedHosts')}</span>
+                <code className="mono-xs">{d.affectedHosts.join(', ')}</code>
+              </div>
+            )}
             {d.sessionId && (
               <div className="info-kv">
                 <span>Session ID</span>
@@ -303,7 +328,7 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
             <pre className="snippet-preview-lg mono-sm">{d.summary}</pre>
           )}
 
-          {d.canAllowSessionPrefix && d.suggestedPrefix && (
+          {canRememberPrefix && d.suggestedPrefix && (
             <label className="form-check">
               <input
                 type="checkbox"
@@ -326,7 +351,7 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
           >
             {t('mcp.deny')}
           </button>
-          {!d.dangerous && (
+          {canTrustClient && (
             <button
               type="button"
               className="btn-secondary"
@@ -338,7 +363,9 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
           )}
           <button
             type="button"
-            className={d.dangerous || d.hasMetacharacters ? 'btn-danger' : 'btn-primary'}
+            className={
+              isProdTarget || d.dangerous || d.hasMetacharacters ? 'btn-danger' : 'btn-primary'
+            }
             disabled={submitting}
             onClick={() => handleConfirmTool(false)}
           >

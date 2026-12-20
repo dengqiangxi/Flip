@@ -12,7 +12,9 @@ import {
 } from 'lucide-react';
 import type {
   BroadcastTabState,
+  EnvTag,
   GroupRecord,
+  HostProtectionMode,
   HostRecord,
   SessionInfo,
   SnippetRecord,
@@ -34,7 +36,10 @@ interface TargetSessionEntry {
   label: string;
   kind: SessionInfo['kind'];
   isSsh: boolean;
+  env: EnvTag;
   isProd: boolean;
+  isUnknown: boolean;
+  protectionMode: HostProtectionMode;
   isPrivate: boolean;
   hostId: string | null;
   groupPath: string | null;
@@ -122,10 +127,16 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
         seen.add(sess.sessionId);
         const host = sess.hostId ? hostMap.get(sess.hostId) : undefined;
         const isSsh = sess.kind === 'ssh' || sess.kind === 'mosh';
-        const isProd = host
-          ? inferHostEnv(host) === 'prod'
-          : (panes.length === 1 && tb.envTag === 'prod') ||
-            inferEnvFromText(sess.title) === 'prod';
+        const env: EnvTag = host
+          ? inferHostEnv(host)
+          : sess.kind === 'local'
+            ? 'local'
+            : panes.length === 1 && tb.envTag
+              ? tb.envTag
+              : inferEnvFromText(sess.title);
+        const isProd = env === 'prod';
+        const isUnknown = env === 'unknown';
+        const protectionMode: HostProtectionMode = host?.effectiveProtectionMode ?? 'standard';
         const groupPath = host?.groupId
           ? (groupPathMap.get(host.groupId) ?? null)
           : (tb.mcpGroupPath ?? null);
@@ -137,7 +148,10 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
           label: sess.title || pane.title,
           kind: sess.kind,
           isSsh,
+          env,
           isProd,
+          isUnknown,
+          protectionMode,
           isPrivate: Boolean(sess.privateMode),
           hostId: sess.hostId,
           groupPath,
@@ -224,6 +238,10 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
     () => resolvedTargets.filter((x) => x.isProd),
     [resolvedTargets],
   );
+  const unknownTargets = useMemo(
+    () => resolvedTargets.filter((x) => x.isUnknown),
+    [resolvedTargets],
+  );
   const privateTargets = useMemo(
     () => resolvedTargets.filter((x) => x.isPrivate),
     [resolvedTargets],
@@ -234,7 +252,9 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
   const needsSafetyConfirm =
     resolvedTargets.length > 0 &&
     willExecuteLine &&
-    (dangerousCmd || (prodTargets.length >= 1 && resolvedTargets.length >= 2));
+    (dangerousCmd ||
+      prodTargets.length >= 1 ||
+      (unknownTargets.length >= 1 && resolvedTargets.length >= 2));
 
   const confirmKey = `${command}|${resolvedTargets.map((x) => x.sessionId).join(',')}|${sendEnter}`;
   const awaitingConfirm = needsSafetyConfirm && confirmPendingKey === confirmKey;
@@ -542,6 +562,11 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
                     </span>
                   )}
                   {item.isProd && <span className="batch-prod-tag">PROD</span>}
+                  {item.isUnknown && <span className="mini-tag">UNKNOWN</span>}
+                  {item.protectionMode === 'strict_readonly' && (
+                    <span className="mini-tag text-danger">RO</span>
+                  )}
+                  {item.protectionMode === 'guarded' && <span className="mini-tag">GD</span>}
                 </button>
               );
             })}
@@ -562,7 +587,9 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
           <span>
             {dangerousCmd
               ? t('batch.dangerConfirmMsg')
-              : `${t('batch.prodConfirmMsg')} (${prodTargets.length} PROD / ${resolvedTargets.length})`}
+              : prodTargets.length > 0
+                ? `${t('batch.prodConfirmMsg')} (${prodTargets.length} PROD / ${resolvedTargets.length})`
+                : `${t('batch.unknownConfirmMsg')} (${unknownTargets.length} UNKNOWN / ${resolvedTargets.length})`}
           </span>
         </div>
       )}

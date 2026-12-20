@@ -15,7 +15,7 @@ use flip_core::ai::{
 use flip_core::bundle::{
     BundleValidationReport, ExportOptions, ExportResult, ExportSensitiveSummary,
     ImportExecutionResult, ImportPreviewReport, ImportStrategy, export_bundle, export_hosts_list,
-    import_bundle, preview_export_summary, preview_import_bundle, validate_bundle,
+    import_bundle_with_options, preview_export_summary, preview_import_bundle, validate_bundle,
     write_atomic_0600,
 };
 use flip_core::cli_install::{
@@ -36,7 +36,9 @@ use flip_core::mcp::client::{
 };
 use flip_core::mcp::config_gen::{McpClientConfigSnippet, generate_client_config_snippet};
 use flip_core::mcp::control::{McpApprovalDecision, McpRuntime, McpServerRuntimeStatus};
-use flip_core::mcp::store::{McpAuditLogRecord, McpClientRecord, McpServerInput};
+use flip_core::mcp::store::{
+    McpAuditLogRecord, McpClientPolicy, McpClientRecord, McpServerInput,
+};
 use flip_core::mosh::{MoshAvailability, MoshConnectRequest, check_mosh_availability};
 use flip_core::paths::{AdvisoryLock, FlipPaths};
 use flip_core::pf::{PortForwardManager, PortForwardState};
@@ -78,10 +80,10 @@ use flip_core::ssh::termius_import::{
 };
 use flip_core::ssh::types::{AuthPromptResponse, ConnectionLogEntry, SshConnectRequest};
 use flip_core::store::entities::{
-    GroupInput, GroupRecord, HostChainRecord, HostInput, HostRecord, IdentityInput,
-    IdentityRecord, KeyStorageMode, KnownHostRecord, MergedHostConfig, PortForwardRuleRecord,
-    SnippetInput, SnippetRecord, SshCertificateRecord, SshKeyGenerateInput, SshKeyImportInput,
-    SshKeyRecord,
+    GroupInput, GroupRecord, HostChainRecord, HostEnvSuggestion, HostGovernanceUpdateItem,
+    HostInput, HostRecord, IdentityInput, IdentityRecord, KeyStorageMode, KnownHostRecord,
+    MergedHostConfig, PortForwardRuleRecord, SnippetInput, SnippetRecord, SshCertificateRecord,
+    SshKeyGenerateInput, SshKeyImportInput, SshKeyRecord, TempProtectionUnlockStatus,
 };
 use flip_core::store::history::CommandHistoryRecord;
 use flip_core::store::settings::{AppSettings, ThemeDefinition, parse_external_theme_json};
@@ -374,6 +376,27 @@ pub fn resolve_host_config(
     state
         .store
         .resolve_merged_host_config(&host_id)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn list_unclassified_hosts_cmd(
+    state: State<'_, AppState>,
+) -> Result<Vec<HostEnvSuggestion>, FlipErrorPayload> {
+    state
+        .store
+        .list_unclassified_hosts_with_suggestions()
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn batch_update_host_governance_cmd(
+    updates: Vec<HostGovernanceUpdateItem>,
+    state: State<'_, AppState>,
+) -> Result<usize, FlipErrorPayload> {
+    state
+        .store
+        .batch_update_host_governance(&updates)
         .map_err(map_err)
 }
 
@@ -747,6 +770,65 @@ pub fn set_session_private_mode(
         .sessions
         .set_session_private_mode(&session_id, enabled, delete_prior_recording.unwrap_or(false))
         .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn grant_session_temp_unlock_cmd(
+    session_id: String,
+    duration_secs: Option<u64>,
+    state: State<'_, AppState>,
+) -> Result<TempProtectionUnlockStatus, FlipErrorPayload> {
+    state
+        .sessions
+        .grant_temp_unlock(&session_id, duration_secs.unwrap_or(900))
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn revoke_session_temp_unlock_cmd(
+    session_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), FlipErrorPayload> {
+    state
+        .sessions
+        .revoke_temp_unlock(&session_id)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn get_session_temp_unlock_cmd(
+    session_id: String,
+    state: State<'_, AppState>,
+) -> Option<TempProtectionUnlockStatus> {
+    state.sessions.get_temp_unlock_status(&session_id)
+}
+
+#[tauri::command]
+pub fn grant_sftp_temp_unlock_cmd(
+    sftp_id: String,
+    duration_secs: Option<u64>,
+    state: State<'_, AppState>,
+) -> Result<TempProtectionUnlockStatus, FlipErrorPayload> {
+    state
+        .sftp
+        .grant_temp_unlock(&sftp_id, duration_secs.unwrap_or(900))
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn revoke_sftp_temp_unlock_cmd(
+    sftp_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), FlipErrorPayload> {
+    state.sftp.revoke_temp_unlock(&sftp_id).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn get_sftp_temp_unlock_cmd(
+    sftp_id: String,
+    state: State<'_, AppState>,
+) -> Option<TempProtectionUnlockStatus> {
+    state.sftp.get_temp_unlock_status(&sftp_id)
 }
 
 #[tauri::command]
@@ -1579,6 +1661,7 @@ pub async fn import_bundle_cmd(
     bundle_path: String,
     strategy: ImportStrategy,
     passphrase: Option<String>,
+    confirm_governance_downgrade: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<ImportExecutionResult, FlipErrorPayload> {
     if bundle_path.trim().is_empty() {
@@ -1587,8 +1670,16 @@ pub async fn import_bundle_cmd(
     let store = Arc::clone(&state.store);
     let data_dir = state.paths.data_dir.clone();
     let path = expand_user_path(&bundle_path);
+    let confirm = confirm_governance_downgrade.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
-        import_bundle(&store, &data_dir, &path, strategy, passphrase.as_deref())
+        import_bundle_with_options(
+            &store,
+            &data_dir,
+            &path,
+            strategy,
+            passphrase.as_deref(),
+            confirm,
+        )
     })
     .await
     .map_err(|e| FlipError::Io(std::io::Error::other(e.to_string())).to_payload())?
@@ -1941,6 +2032,21 @@ pub fn mcp_update_client_scopes_cmd(
         state.mcp.clear_client_allowlist(&client_id);
     }
     Ok(())
+}
+
+#[tauri::command]
+pub fn mcp_update_client_policy_cmd(
+    client_id: String,
+    policy: McpClientPolicy,
+    state: State<'_, AppState>,
+) -> Result<McpClientRecord, FlipErrorPayload> {
+    let updated = state
+        .store
+        .update_mcp_client_policy(&client_id, &policy)
+        .map_err(map_err)?;
+    // Immediately drop runtime trust & session allowlists so tightened policy takes effect now
+    state.mcp.clear_client_allowlist(&client_id);
+    Ok(updated)
 }
 
 #[tauri::command]
