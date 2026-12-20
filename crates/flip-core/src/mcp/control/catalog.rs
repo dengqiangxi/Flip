@@ -302,6 +302,7 @@ impl McpRuntime {
                         "direction": { "type": "string", "enum": ["grid", "horizontal", "vertical"], "description": "Split layout when autoSplit=true (default 'grid')" },
                         "waitReadySecs": { "type": "integer", "minimum": 0, "maximum": 60, "description": "Wait up to N seconds for newly opened SSH sessions to reach Running (default 15)" },
                         "strategy": { "type": "string", "enum": ["parallel", "canary", "serial"], "description": "Execution strategy: default 'parallel' for read-only commands, 'canary' (node 0 first, then parallel rest) for mutating commands; 'serial' for one-by-one rolling execution" },
+                        "execMode": { "type": "string", "enum": ["interactive_pty", "exec_only", "auto"], "description": "Execution channel mode: default 'interactive_pty' (preserves existing shell cwd/env and local PTY compatibility); 'exec_only' uses independent SSH exec channels; 'auto' prefers SSH exec and only falls back to a confirmed idle non-private interactive PTY if exec is explicitly rejected before start" },
                         "failFast": { "type": "boolean", "description": "Stop before remaining hosts on first failure (default true for canary/serial, false for parallel)" },
                         "timeoutSecs": { "type": "integer", "minimum": 1, "maximum": 600 },
                         "maxBytesPerHost": { "type": "integer", "minimum": 1, "maximum": 262144, "description": "Max output bytes kept per host (default 32768)" },

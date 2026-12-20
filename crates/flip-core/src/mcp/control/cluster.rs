@@ -41,6 +41,7 @@ impl McpRuntime {
                 && let Some(ex) = existing_sessions.iter().find(|s| {
                     s.host_id.as_deref() == Some(target.id.as_str())
                         && matches!(s.state, SessionState::Running)
+                        && !s.private_mode
                 })
             {
                 opened.push((target, ex.clone(), true));

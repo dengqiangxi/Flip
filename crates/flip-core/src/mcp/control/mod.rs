@@ -12,12 +12,13 @@ use http::handle_control_http_conn;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, broadcast, oneshot};
 
+use crate::cluster::runner::ClusterManager;
 use crate::error::FlipResult;
 use crate::mcp::policy::{
     McpPolicyDecision, ResolvedMcpTargets, build_host_governance_map, evaluate_mcp_policy,
@@ -41,6 +42,10 @@ const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 /// so JSON-escaped 4 MiB text payloads & slightly-over-limit calls reach tool validation
 /// cleanly instead of triggering a raw TCP reset (`FLIP_NOT_RUNNING`).
 const MAX_HTTP_BODY_BYTES: usize = 12 * 1024 * 1024;
+/// Overall MCP tool execution time budget measured from RPC entry (encompassing scope check,
+/// interactive approval wait, on-demand connect, and execution) so long serial/canary runs stay
+/// cleanly inside `proxy.rs`'s 660s loopback HTTP read timeout (v0.4.0 Rev.2.1).
+pub(crate) const MCP_TOTAL_TOOL_BUDGET_SECS: u64 = 600;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -260,6 +265,7 @@ pub struct McpRuntime {
     sessions: Arc<SessionManager>,
     sftp: Arc<SftpManager>,
     pf: Arc<PortForwardManager>,
+    cluster: Arc<ClusterManager>,
     concurrency: Arc<Semaphore>,
     session_write_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     /// `(client_id, session_id) -> allowed command prefixes` (strictly ONLY for clean `run_command`!)
@@ -295,6 +301,7 @@ impl McpRuntime {
             sessions,
             sftp,
             pf,
+            cluster: Arc::new(ClusterManager::new()),
             concurrency: Arc::new(Semaphore::new(MAX_GLOBAL_MCP_CONCURRENCY)),
             session_write_locks: Arc::new(Mutex::new(HashMap::new())),
             session_prefix_allowlist: Mutex::new(HashMap::new()),
@@ -335,6 +342,10 @@ impl McpRuntime {
 
     pub fn subscribe_mcp_split_groups(&self) -> broadcast::Receiver<McpSplitGroupOpenedEvent> {
         self.mcp_split_groups_tx.subscribe()
+    }
+
+    pub fn cluster_manager(&self) -> Arc<ClusterManager> {
+        Arc::clone(&self.cluster)
     }
 
     pub fn respond_approval(&self, request_id: &str, decision: McpApprovalDecision) -> bool {
@@ -920,6 +931,7 @@ impl McpRuntime {
             }
         };
 
+        let rpc_deadline = Instant::now() + Duration::from_secs(MCP_TOTAL_TOOL_BUDGET_SECS);
         let tool_name = params
             .get("name")
             .and_then(|v| v.as_str())
@@ -1075,6 +1087,7 @@ impl McpRuntime {
                 &args,
                 &resolved_targets,
                 settings,
+                rpc_deadline,
             )
             .await;
 

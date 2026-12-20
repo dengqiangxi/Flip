@@ -4,6 +4,9 @@
 //! authorization, per-host governance re-validation, strict result completeness verification,
 //! and bounded in-memory task history shared across GUI Cluster Workbench and MCP cluster tools.
 
+pub mod exec;
+pub mod runner;
+
 use std::collections::{HashSet, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -119,7 +122,7 @@ impl ClusterHostStatus {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClusterChannelUsed {
     Exec,
