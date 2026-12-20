@@ -9,7 +9,7 @@ flip/
 ├── crates/flip-core/     # Pure Rust core engine (SSH, SFTP, PTY, Cluster, Port Forward, Vault, SQLite, Recording, Bundles, MCP, CLI)
 │   ├── src/
 │   └── tests/            # Integration test suites (SSH, SFTP/PF/Shell, Jump/Recording, Bundles, MCP, Cluster)
-├── src-tauri/            # Tauri 2 desktop shell, native menus, macOS AppKit bridge, IPC commands
+├── src-tauri/            # Tauri 2 desktop shell, native menus, optional menu-bar tray, macOS AppKit bridge, IPC commands
 ├── src/                  # React 19 + TypeScript + xterm.js 6.0 UI
 ├── public/               # Static assets & zero-flash boot theme hydration script
 └── scripts/              # Local code signing & macOS release packaging scripts
@@ -61,7 +61,7 @@ npm run typecheck
 npm run test
 npm run build
 
-# Full Rust workspace unit + integration tests (155 tests)
+# Full Rust workspace unit + integration tests (167 tests)
 cargo test --workspace
 ```
 

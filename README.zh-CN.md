@@ -7,7 +7,7 @@
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MITNC--1.0-blue.svg" alt="License: MITNC-1.0" /></a>
     <img src="https://img.shields.io/badge/platform-macOS%2013%2B%20(arm64)-000000.svg" alt="Platform: macOS 13+ (arm64)" />
     <img src="https://img.shields.io/badge/core-Rust%202024%20%2B%20Tauri%202-orange.svg" alt="Rust + Tauri 2" />
-    <img src="https://img.shields.io/badge/MCP-33%20Tools%20%7C%206%20Resources%20%7C%205%20Prompts-10b981.svg" alt="MCP Native" />
+    <img src="https://img.shields.io/badge/MCP-34%20Tools%20%7C%207%20Resources%20%7C%205%20Prompts-10b981.svg" alt="MCP Native" />
   </p>
 
   <p>
@@ -31,18 +31,19 @@
 
 ## 核心特性
 
-### 1. 原生 MCP + 人工可视审批的集群运维闭环
+### 1. 原生 MCP AI 运维中心与人工可视审批闭环
 不同于看不见过程、缺乏凭据隔离与审批机制的无头 `ssh-mcp` 工具，**Flip** 让每一次 AI 远程操作都**可见、可控、可审计、可随时接管**：
-- **内置 33 个 MCP Tools、6 个 Resources、5 个运维 Prompts**（基于官方 `rmcp` SDK，支持 `stdio` 与仅限本地回环的 HTTP 传输）：
-  - 单机与会话能力：`connect_host`、`open_local_terminal`、`run_command`、`send_input`、`read_terminal_output`、`get_host_stats`、`sftp_list/read/write/patch_file`、`start/stop_port_forward`、`search_command_history`、`read_session_log`。
+- **内置 34 个 MCP Tools、7 个 Resources、5 个运维 Prompts**（基于官方 `rmcp` SDK，支持 `stdio` 与仅限本地回环的 HTTP 传输）：
+  - 单机、知识库与会话能力：`connect_host`、`open_local_terminal`、`run_command`、`send_input`、`read_terminal_output`、`get_host_stats`、`get_host_knowledge`（以及受独立 `knowledge:read` 权限保护的 `flip://knowledge/{hostId}` Resource）、`sftp_list/read/write/patch_file`、`start/stop_port_forward`、`search_command_history`、`read_session_log`。
   - 集群编排能力：`open_group_split`（按分组/标签过滤并自动分页多窗格分屏）、`broadcast_command`（并发 / 金丝雀 / 串行发布，支持可选 `execMode`：默认 `interactive_pty` 保持 Shell 状态兼容，另支持 `exec_only` / `auto`；头部保留截断、结构化 Lens 解析、四层结果完整性语义 `allComplete` / `allIdentical` / `consensus` / `truncatedHosts` / `unknownOutcomeHosts` 与 600s 统一 RPC 超时预算）、`get_group_stats`（多挂载点磁盘采样、无截断 `loadRatioPct`、可选 `sampleTrueCpu` 与默认关闭的 `onDemandConnect`，开启需 `sessions:write` 与 PROD 策略/审批）、`broadcast_sftp_patch`（统一经由 `ClusterPatchManager` 全节点预检、多差异变体 Diff 审批、隐藏 `.flip-bak.*` 备份、5 点完整性冲突检查、`verifyCommand` 失败与超时分离、安全回滚 `rollbackId` 与未知结果核查 `pendingVerifyIds`）。
-- **纵深护栏、全入口生产策略与实时同步审批**：
+- **按主机/分组细粒度授权与纵深护栏**：
   - 默认关闭（需在 **设置 → MCP** 显式开启）。
-  - 沿进程祖先树识别调用客户端并计算 SHA-256 指纹，首次接入弹出客户端授权卡片。
-  - 最小权限 Scope（默认仅只读 `hosts:read`、`sessions:read`）+ 按客户端独立配置 **PROD 访问策略**（`deny` / `readonly` / `approval`），统一覆盖全部 MCP Tool、Resource、历史查询、录制日志及显式 `sessionIds` 目标；审批完成后二次复验权限与连接身份防 TOCTOU，历史记录按产生时的环境快照严格隔离。
-  - 审批生命周期采用后端权威绝对截止时间 `expiresAtMs` + `mcp_approval_resolved` 主动失效推送（覆盖已响应 / 超时 / 服务停止 / 取消），避免排队倒计时漂移或误点已过期审批。
-  - 控制面仅监听 `127.0.0.1` 随机端口 + 原子 `0600` `control.json` + 常量时间 Bearer 校验 + `Host`/`Origin` 防 DNS rebinding。
-  - 密码、私钥、passphrase 与命名密钥永不出核；所有调用记录写入脱敏后的本地审计日志。
+  - 沿进程祖先树识别调用客户端并计算 SHA-256 指纹，首次接入授权卡片即可直接指定目标主机范围与 PROD 策略。
+  - 最小权限 Scope（默认仅只读 `hosts:read`、`sessions:read`；`knowledge:read` 独立按需授予）+ 按客户端独立配置 **目标访问范围**（`全部` / `白名单`、Deny-Wins 分组与主机黑名单、本地会话开关、只收紧不放宽的逐目标覆盖、损坏策略自动 fail-closed `MCP_POLICY_CORRUPTED`、受限客户端禁导整包）与 **PROD 策略**（`deny` / `readonly` / `approval`），统一覆盖全部 MCP Tool、Resource、历史查询、录制日志、SFTP 连接复用及显式 `sessionIds` 目标；审批后与串行/金丝雀逐台执行前均执行逐目标 TOCTOU 与连接身份复验。
+- **AI 运维中心、非侵入审批队列与人工接管回滚**：
+  - 侧边栏独立 **AI 运维中心** + 顶部常驻待审批角标与非侵入 **审批抽屉**，支持 **混合模式**（推荐默认：非 PROD 静默入队、PROD/首次授权弹窗）、**全非侵入队列**、**始终弹窗** 三种呈现模式；审批排队（16 槽位）与执行并发（4 槽位）解耦，由后端单调 `queueSeq`/`snapshotVersion`、权威 `expiresAtMs` 与 `mcp_approval_resolved` 同步驱动。
+  - 统一 **AI 操作时间线** 聚合外部 MCP、内置 AI 与人工接管回滚记录，真实展示 `executionOutcome`，审计参数采用白名单摘要（文件正文与补丁原文绝不落 SQLite）；配套运行期内存脱敏 **Diff 审计**（绝不落盘、排除隐私会话）与 **人工接管 MCP 回滚** / 未知结果重新核查（保留原操作者来源，强制执行人工授权与远端 SHA-256 冲突校验）。
+  - 控制面仅监听 `127.0.0.1` 随机端口 + 原子 `0600` `control.json` + 常量时间 Bearer 校验 + `Host`/`Origin` 防 DNS rebinding；凭据永不出 Rust 内核。
 - **实时接管**：MCP 发起的会话会带 `MCP` 徽标直接呈现在 GUI 分屏标签页中，你可随时直接键入接管或断开。
 
 ### 2. 集群运维工作台（即时体检、双通道批量执行与安全配置回滚）
@@ -69,10 +70,12 @@ GUI 与 MCP 共用同一套 Rust 集群引擎，在侧边栏独立 **集群** �
   - 保留原文件权限位与 UID/GID 属主（PROD 禁止静默变更属主），执行 5 点 SHA-256/mtime 并发冲突复核，自动轮转远端隐藏备份（`.flip-bak.*`，PROD/Unknown 默认开启）；PROD/Unknown/MCP/批量场景严禁非原子降级，rename 期间断网明确回报 `SFTP_REPLACE_OUTCOME_UNKNOWN` 防止盲目重试。
   - 双栏 SFTP 与终端内联 SFTP 抽屉均提供同名冲突预检（覆盖 / 跳过 / 重命名）。
   - **大文件断点续传（`≥ 1 MiB`）**：GUI 交互上传/下载支持 SQLite 持久化断点，恢复前执行 7 点双 64 KiB 首尾 SHA-256 + 符号链接防篡改校验，上传侧以 512 KiB 服务端 ACK flush 屏障保证偏移精确；显式取消立即清理分片，断网保留断点并在 7 天 TTL 后自动清理本地与远端残留（隐私会话与 MCP 调用不落断点）。
-- **统一脱敏引擎、AI 出站门禁与隐私模式**：
-  - Rust 侧统一脱敏引擎覆盖命令历史、批量命令历史、Snippet 参数以及外部 MCP 工具返回（在 128 KiB 截断前完成脱敏）。
-  - 内置 BYO-Key AI 助手（`⌘I`）强制走 **出站脱敏预览 + 单次绑定确认**（绑定 Provider、Endpoint、Model 与规范化正文哈希），未经确认不外发任何上下文。
-  - **隐私模式会话**禁止自动与分屏录制、不记录普通/批量历史与 Snippet 参数、不生成续传断点与工作区恢复项，且禁止同一次批量执行混合隐私与普通会话。
+- **统一脱敏引擎、强制 AI 出站门禁与故障上下文交接**：
+  - Rust 侧统一脱敏引擎覆盖命令历史、批量命令历史、Snippet 参数、结构化运维知识以及外部 MCP 工具返回（在 128 KiB 截断前完成脱敏）。
+  - 内置 BYO-Key AI 助手（`⌘I`）在后端强制执行 **出站脱敏预览 + 单次绑定确认门禁**（绑定 Provider、Endpoint、Model、规范化载荷 SHA-256 与请求指纹），覆盖按钮、快捷键与外部工具结果再次生成等全部路径，未确认直发一律被 Rust 内核拒绝。
+  - **结构化主机/分组运维知识**：支持为分组与主机维护职责说明、操作护栏、服务清单、日志路径与常用 Runbooks，自动多级分组继承合并、保存前凭据扫描拦截、`.flip` 配置包导入导出 UUID 重映射，以及受独立 `knowledge:read` 权限管控的 MCP 查询。
+  - **三入口权威故障上下文交接**：在单窗格命令块、`CommandLensCard` 结构化卡片与集群工作台任务结果中一键触发 **AI 排障** 或 **复制脱敏上下文（Markdown）**——由 Rust 后端直接装配权威脱敏上下文，在截断前执行大小写不敏感的 `<untrusted_terminal_output>` 边界标签转义隔离，按窗口严格隔离并自动附带对应主机运维知识。
+  - **隐私模式会话**禁止自动与分屏录制、不记录普通/批量/集群任务历史、运行期 Diff 与 Snippet 参数、不生成续传断点与工作区恢复项，禁止混合隐私与普通会话批量执行，并可在隐藏到托盘时自动关闭。
 
 ### 4. 休眠无缝恢复与日常终端效率
 - **macOS 原生休眠唤醒与 3 阶段统一恢复编排**：
@@ -87,8 +90,9 @@ GUI 与 MCP 共用同一套 Rust 集群引擎，在侧边栏独立 **集群** �
   - 命令块抽屉支持全部 / 结构化 / 仅失败筛选、关键词过滤、精确 OSC 折叠预览、历史命令结构化卡片回看以及任意两块输出的 LCS 统一 Diff 对比。
 - **主机资产管理与 SSH 导入去重**：
   - 支持收藏置顶、备注/负责人/用途字段、多选批量编辑标签与治理策略，以及 `~/.ssh/config` 导入前重复主机检测与差异预览（`跳过` / `合并` / `覆盖`，保留既有治理与非 ssh_config 字段）。
-- **多窗口与分屏重载恢复**：
+- **多窗口、分屏重载恢复与可选菜单栏常驻保活**：
   - 支持 `⌘⇧N` 独立窗口与拖出标签页零断连拆离；按窗口隔离的单调序列布局快照确保 WebView 重载后完整恢复多窗格分屏树且不断开 SSH。
+  - 可选 **菜单栏常驻与关窗保活**（**设置 → 终端**，默认关闭）：开启后关闭主窗口仅隐藏至 macOS 菜单栏，保留活跃 SSH 会话、端口转发隧道与 MCP 服务运行，托盘实时展示连接数、待审批数量与收藏主机快捷连接，并在隐藏时自动清理活跃的隐私终端与隐私 SFTP 会话。
 
 ### 5. Rust 协议核心与高吞吐终端
 - **现代 SSH 协议栈（`russh`）**：密码、公钥（Ed25519 / ECDSA / RSA / 传统 PKCS#1 / PKCS#8 / SEC1 / PuTTY PPK）、Keyboard-Interactive（OTP/2FA）、OpenSSH 用户证书、`ssh-agent`（`IdentitiesOnly` + 可选 Agent Forwarding）、1Password 与 Secretive（Touch ID）Agent 自动发现、FIDO2 `sk-*` 触碰提示，并默认支持 **后量子密钥交换（`mlkem768x25519-sha256`）**。
@@ -110,7 +114,7 @@ GUI 与 MCP 共用同一套 Rust 集群引擎，在侧边栏独立 **集群** �
 ```text
 ┌──────────────────────────────────────────────────────────────────────┐
 │  桌面 UI 层（Tauri 2 WebView · React 19 · TypeScript · xterm.js 6.0） │
-│  终端 · 集群工作台 · ⌘K 搜索 · 恢复状态条 · SFTP · MCP 审批与审计     │
+│  终端 · 集群工作台 · AI 运维中心 · ⌘K 搜索 · SFTP · 菜单栏托盘        │
 └───────────────────────────────▲──────────────────────────────────────┘
                                 │ Tauri IPC 命令 + 原始二进制 Channel
 ┌───────────────────────────────┴──────────────────────────────────────┐
@@ -126,7 +130,7 @@ GUI 与 MCP 共用同一套 Rust 集群引擎，在侧边栏独立 **集群** �
 │  ├─ 录制与分屏同步播放器（FLIPCAST1 / asciicast v3 / 离线 HTML）      │
 │  ├─ 本地保险库（Keychain KEK + SQLite DEK + 字段级 AAD 加密）          │
 │  ├─ 配置包（.flip）· iCloud E2EE 同步 · Ed25519 签名更新校验          │
-│  └─ MCP 控制面服务（127.0.0.1 + 策略评估引擎 + 脱敏审计）             │
+│  └─ MCP 控制面（127.0.0.1 + 细粒度策略 + 运维知识 + 脱敏审计）         │
 └───────────────────────────────▲──────────────────────────────────────┘
                                 │ stdio / loopback HTTP（`flip mcp serve`）
 ┌───────────────────────────────┴──────────────────────────────────────┐
@@ -246,7 +250,7 @@ flip update verify --manifest latest.json --pubkey release.pub
 - [x] **v0.3 日常体验、恢复编排与断点续传**：macOS 原生休眠唤醒监听与 3 阶段统一恢复编排、`⌘K` 统一搜索与窗格秒切、失败命令就地快捷条与命令块 LCS Diff、主机收藏/资产管理/SSH 导入去重，以及双 SHA-256 校验的大文件 SFTP 断点续传与 7 天 TTL GC
 - [x] **v0.4 集群运维工作台**：统一 Rust 集群引擎、双通道 SSH `exec` / PTY 批量执行（并发 / 金丝雀 / 串行 / 遇错即停）、按需多挂载点集群即时体检与可选真实 CPU 采样、8 个内置机器可读预设与展示用结构化 Lens、终端 / 聚合 / 异常 + LCS Diff 三视图与防公式注入 CSV 导出、双生命周期批量配置修改与安全回滚（含 `PendingVerifyRecord`）以及同步 MCP 审批截止时间
 - [x] **v0.4.x 单窗格 Command Lenses**：基于精确 OSC 边界的单窗格命令输出采集（256 KiB 截断前边界脱敏 / 4 MiB FIFO / 跳过全屏备用屏）、支持原始输出切换与防公式注入 CSV 导出的结构化结果卡片，以及 `⌘K` 集群工作台直达入口
-- [ ] **v0.5 AI 运维工作台**：非侵入审批队列与 AI 操作时间线、Diff 审计视图、按主机/分组细粒度 MCP 授权、结构化主机运维知识与可选菜单栏常驻保活
+- [x] **v0.5 AI 运维工作台与菜单栏保活**：按主机/分组细粒度 MCP 授权（Deny-Wins、只收紧不放宽、逐目标 TOCTOU 与执行中策略漂移复验）、AI 运维中心（混合非侵入审批队列、统一时间线、运行期脱敏 Diff 审计与人工接管 MCP 回滚）、分组继承结构化运维知识（`knowledge:read`）、后端强制 AI 出站确认门禁与三入口故障上下文交接，以及可选菜单栏常驻保活与隐藏自动清理隐私会话
 - [ ] **v0.6+ 扩展生态与跨平台**：`tmux` 会话管理与 `tmux -CC` 原生标签/分屏映射、跨平台 E2EE 同步（Git / WebDAV / S3）、原生 FIDO2/SK 硬件直连签名、GSSAPI/Kerberos 与 Linux / Windows 适配
 
 ---
