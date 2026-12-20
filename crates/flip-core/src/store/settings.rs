@@ -386,6 +386,13 @@ pub struct McpSettings {
     /// Automatically group sequential MCP `connect_host` tabs from the same host group into one split-pane tab.
     #[serde(default = "default_true_mcp_setting")]
     pub auto_split_same_group: bool,
+    /// Approval presentation mode (v0.5.0 D1):
+    /// - `"hybrid"` (default): routine non-PROD approvals enter non-invasive queue silently without focusing window;
+    ///   PROD mutations/exec, unknown-env batch mutations, dangerous ops, and first-time client auth surface top card.
+    /// - `"non_invasive"`: all approval requests enter queue/badge silently without stealing focus.
+    /// - `"modal"`: legacy mode — every approval focuses main window and surfaces modal card.
+    #[serde(default = "default_mcp_approval_presentation")]
+    pub approval_presentation: String,
 }
 
 fn default_mcp_approval_timeout() -> u64 {
@@ -409,6 +416,9 @@ fn default_mcp_approval_policy() -> String {
 fn default_true_mcp_setting() -> bool {
     true
 }
+fn default_mcp_approval_presentation() -> String {
+    "hybrid".into()
+}
 
 impl Default for McpSettings {
     fn default() -> Self {
@@ -423,6 +433,7 @@ impl Default for McpSettings {
             expose_config_tools: false,
             approval_policy: default_mcp_approval_policy(),
             auto_split_same_group: default_true_mcp_setting(),
+            approval_presentation: default_mcp_approval_presentation(),
         }
     }
 }

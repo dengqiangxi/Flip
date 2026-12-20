@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import type { McpApprovalRequest } from '../types';
 import {
+  applyApprovalSnapshot,
   computeApprovalRemainingMs,
   computeApprovalRemainingSecs,
   enqueueMcpApproval,
   pruneExpiredMcpApprovals,
   removeMcpApprovalById,
+  shouldSurfaceApprovalModal,
 } from './mcpApproval';
 
 function makeReq(id: string, timeoutSecs: number, expiresAtMs?: number): McpApprovalRequest {
@@ -81,5 +83,34 @@ describe('mcpApproval helpers', () => {
 
     const pruned = pruneExpiredMcpApprovals([expired, inGrace, active, legacy], t0, 1_500);
     expect(pruned.map((r) => r.requestId)).toEqual(['req-grace', 'req-live', 'req-legacy']);
+  });
+
+  it('orders queue by backend queueSeq and ignores stale snapshots', () => {
+    const r3 = { ...makeReq('req-3', 60), queueSeq: 3, snapshotVersion: 3 };
+    const r1 = { ...makeReq('req-1', 60), queueSeq: 1, snapshotVersion: 1 };
+    const r2 = { ...makeReq('req-2', 60), queueSeq: 2, snapshotVersion: 2 };
+
+    const applied = applyApprovalSnapshot(2, [r2], { snapshotVersion: 5, items: [r3, r1] });
+    expect(applied.version).toBe(5);
+    expect(applied.queue.map((r) => r.requestId)).toEqual(['req-1', 'req-3']);
+
+    // Stale snapshotVersion (4 < 5) must be ignored
+    const stale = applyApprovalSnapshot(applied.version, applied.queue, {
+      snapshotVersion: 4,
+      items: [r2],
+    });
+    expect(stale.version).toBe(5);
+    expect(stale.queue.map((r) => r.requestId)).toEqual(['req-1', 'req-3']);
+  });
+
+  it('applies hybrid, non_invasive, and modal presentation rules accurately', () => {
+    const highReq = { ...makeReq('req-high', 60), priority: 'high' as const };
+    const normalReq = { ...makeReq('req-norm', 60), priority: 'normal' as const };
+
+    expect(shouldSurfaceApprovalModal(highReq, 'hybrid')).toBe(true);
+    expect(shouldSurfaceApprovalModal(normalReq, 'hybrid')).toBe(false);
+    expect(shouldSurfaceApprovalModal(highReq, 'non_invasive')).toBe(false);
+    expect(shouldSurfaceApprovalModal(normalReq, 'non_invasive')).toBe(false);
+    expect(shouldSurfaceApprovalModal(normalReq, 'modal')).toBe(true);
   });
 });

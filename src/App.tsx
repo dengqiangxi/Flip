@@ -41,9 +41,11 @@ import type {
 } from './types';
 import { createTranslator } from './lib/i18n';
 import {
+  applyApprovalSnapshot,
   enqueueMcpApproval,
   pruneExpiredMcpApprovals,
   removeMcpApprovalById,
+  shouldSurfaceApprovalModal,
 } from './lib/mcpApproval';
 import {
   cancelTrzsz,
@@ -80,12 +82,15 @@ import {
   listSshKeys,
   listThemes,
   listWorkspacePresets,
+  mcpDenyAllPendingApprovals,
+  mcpListPendingApprovals,
   mcpRespondApproval,
   onAuthPromptRequested,
   onConfirmCloseRequested,
   onConnectionLog,
   onMcpApprovalRequested,
   onMcpApprovalResolved,
+  onMcpApprovalResyncRequired,
   onMcpFocusSession,
   onMcpSessionOpened,
   onMcpSplitGroupOpened,
@@ -170,6 +175,7 @@ import type { SettingsTab } from './components/SettingsModal';
 import { PasteConfirmModal } from './components/PasteConfirmModal';
 import { AuthPromptModal } from './components/AuthPromptModal';
 import { McpApprovalModal } from './components/McpApprovalModal';
+import { ApprovalDrawer } from './components/ApprovalDrawer';
 import type { TerminalPaneHandle } from './components/TerminalPane';
 
 // Code-split non-boot views & heavy modals so cold launch only parses the terminal shell
@@ -181,6 +187,9 @@ const HostsView = lazy(() =>
 );
 const ClusterView = lazy(() =>
   import('./components/ClusterView').then((m) => ({ default: m.ClusterView })),
+);
+const AiOpsCenterView = lazy(() =>
+  import('./components/AiOpsCenterView').then((m) => ({ default: m.AiOpsCenterView })),
 );
 const KeychainView = lazy(() =>
   import('./components/KeychainView').then((m) => ({ default: m.KeychainView })),
@@ -247,17 +256,24 @@ export const App: React.FC = () => {
   const [pendingClusterDraft, setPendingClusterDraft] =
     useState<ClusterWorkbenchInitialDraft | null>(null);
   const [clusterMounted, setClusterMounted] = useState(false);
+  const [aiOpsMounted, setAiOpsMounted] = useState(false);
 
   useEffect(() => {
     if (activeSection === 'cluster') {
       setClusterMounted(true);
+    } else if (activeSection === 'aiOps') {
+      setAiOpsMounted(true);
     }
   }, [activeSection]);
 
   // Interactive prompt queue (HostKey / Passphrase / Password / KbdInt / AuthMethod)
   const [promptQueue, setPromptQueue] = useState<AuthPromptRequest[]>([]);
-  // M6 interactive MCP authorization & write-operation confirmation queue
+  // M6 / v0.5 interactive MCP authorization & write-operation confirmation queue (authoritative snapshotVersion)
   const [mcpApprovalQueue, setMcpApprovalQueue] = useState<McpApprovalRequest[]>([]);
+  const approvalSnapshotVersionRef = useRef<number>(0);
+  const [minimizedApprovalIds, setMinimizedApprovalIds] = useState<Set<string>>(() => new Set());
+  const [inspectedApprovalId, setInspectedApprovalId] = useState<string | null>(null);
+  const [approvalDrawerOpen, setApprovalDrawerOpen] = useState(false);
 
   // M3 state: Shell Integration blocks, SFTP transfers, PF runtime states, History modal
   const [commandBlocks, setCommandBlocks] = useState<Record<string, CommandBlock[]>>({});
@@ -725,6 +741,7 @@ export const App: React.FC = () => {
     let unlistenPf: (() => void) | null = null;
     let unlistenMcpApproval: (() => void) | null = null;
     let unlistenMcpApprovalResolved: (() => void) | null = null;
+    let unlistenMcpApprovalResync: (() => void) | null = null;
     let unlistenMcpSession: (() => void) | null = null;
     let unlistenMcpFocus: (() => void) | null = null;
     let unlistenMcpSplit: (() => void) | null = null;
@@ -761,6 +778,7 @@ export const App: React.FC = () => {
           uPf,
           uMcpApproval,
           uMcpApprovalResolved,
+          uMcpApprovalResync,
           uMcpSession,
           uMcpFocus,
           uMcpSplit,
@@ -953,11 +971,44 @@ export const App: React.FC = () => {
           }),
           onMcpApprovalRequested((req) => {
             if (IS_SECONDARY_WINDOW) return;
+            const ver = req.snapshotVersion ?? 0;
+            if (ver > 0 && ver < approvalSnapshotVersionRef.current) return;
+            if (ver > approvalSnapshotVersionRef.current) {
+              approvalSnapshotVersionRef.current = ver;
+            }
             setMcpApprovalQueue((prev) => enqueueMcpApproval(pruneExpiredMcpApprovals(prev), req));
           }),
           onMcpApprovalResolved((ev) => {
             if (IS_SECONDARY_WINDOW) return;
+            const ver = ev.snapshotVersion ?? 0;
+            if (ver > 0 && ver < approvalSnapshotVersionRef.current) return;
+            if (ver > approvalSnapshotVersionRef.current) {
+              approvalSnapshotVersionRef.current = ver;
+            }
             setMcpApprovalQueue((prev) => removeMcpApprovalById(prev, ev.requestId));
+            setMinimizedApprovalIds((prev) => {
+              if (!prev.has(ev.requestId)) return prev;
+              const next = new Set(prev);
+              next.delete(ev.requestId);
+              return next;
+            });
+            setInspectedApprovalId((cur) => (cur === ev.requestId ? null : cur));
+          }),
+          onMcpApprovalResyncRequired(() => {
+            if (IS_SECONDARY_WINDOW) return;
+            void mcpListPendingApprovals()
+              .then((snap) => {
+                setMcpApprovalQueue((prev) => {
+                  const next = applyApprovalSnapshot(
+                    approvalSnapshotVersionRef.current,
+                    prev,
+                    snap,
+                  );
+                  approvalSnapshotVersionRef.current = next.version;
+                  return next.queue;
+                });
+              })
+              .catch(() => {});
           }),
           onMcpSessionOpened((ev) => {
             if (IS_SECONDARY_WINDOW) return;
@@ -1170,6 +1221,7 @@ export const App: React.FC = () => {
         unlistenPf = uPf;
         unlistenMcpApproval = uMcpApproval;
         unlistenMcpApprovalResolved = uMcpApprovalResolved;
+        unlistenMcpApprovalResync = uMcpApprovalResync;
         unlistenMcpSession = uMcpSession;
         unlistenMcpFocus = uMcpFocus;
         unlistenMcpSplit = uMcpSplit;
@@ -1185,6 +1237,7 @@ export const App: React.FC = () => {
           unlistenPf();
           unlistenMcpApproval();
           unlistenMcpApprovalResolved();
+          unlistenMcpApprovalResync();
           unlistenMcpSession();
           unlistenMcpFocus();
           unlistenMcpSplit();
@@ -1413,6 +1466,7 @@ export const App: React.FC = () => {
       unlistenPf?.();
       unlistenMcpApproval?.();
       unlistenMcpApprovalResolved?.();
+      unlistenMcpApprovalResync?.();
       unlistenMcpSession?.();
       unlistenMcpFocus?.();
       unlistenMcpSplit?.();
@@ -2832,11 +2886,73 @@ export const App: React.FC = () => {
 
   const handleDismissExpiredMcpApproval = useCallback((requestId: string) => {
     setMcpApprovalQueue((prev) => removeMcpApprovalById(prev, requestId));
+    setInspectedApprovalId((cur) => (cur === requestId ? null : cur));
+    setMinimizedApprovalIds((prev) => {
+      if (!prev.has(requestId)) return prev;
+      const next = new Set(prev);
+      next.delete(requestId);
+      return next;
+    });
+  }, []);
+
+  const handleMinimizeMcpApproval = useCallback((requestId: string) => {
+    setMinimizedApprovalIds((prev) => {
+      const next = new Set(prev);
+      next.add(requestId);
+      return next;
+    });
+    setInspectedApprovalId((cur) => (cur === requestId ? null : cur));
+    setApprovalDrawerOpen(true);
+  }, []);
+
+  const handleInspectMcpApproval = useCallback((requestId: string) => {
+    setMinimizedApprovalIds((prev) => {
+      if (!prev.has(requestId)) return prev;
+      const next = new Set(prev);
+      next.delete(requestId);
+      return next;
+    });
+    setInspectedApprovalId(requestId);
+    setApprovalDrawerOpen(false);
+  }, []);
+
+  const handleDenyAllMcpApprovals = useCallback(async () => {
+    try {
+      const n = await mcpDenyAllPendingApprovals();
+      setMcpApprovalQueue([]);
+      setInspectedApprovalId(null);
+      setMinimizedApprovalIds(new Set());
+      if (n > 0) {
+        pushToast(`${t('aiOps.denyAllConfirm')} (${n})`, 'info');
+      }
+    } catch (err) {
+      pushToast(String(err), 'danger');
+    }
+  }, [pushToast, t]);
+
+  useEffect(() => {
+    if (IS_SECONDARY_WINDOW) return;
+    void mcpListPendingApprovals()
+      .then((snap) => {
+        setMcpApprovalQueue((prev) => {
+          const next = applyApprovalSnapshot(approvalSnapshotVersionRef.current, prev, snap);
+          approvalSnapshotVersionRef.current = next.version;
+          return next.queue;
+        });
+      })
+      .catch(() => {});
   }, []);
 
   const handleRespondMcpApproval = useCallback(
     async (requestId: string, decision: McpApprovalDecision) => {
       setMcpApprovalQueue((prev) => removeMcpApprovalById(prev, requestId));
+      setInspectedApprovalId((cur) => (cur === requestId ? null : cur));
+      setMinimizedApprovalIds((prev) => {
+        if (!prev.has(requestId)) return prev;
+        const next = new Set(prev);
+        next.delete(requestId);
+        return next;
+      });
       try {
         const accepted = await mcpRespondApproval(requestId, decision);
         if (!accepted) {
@@ -4180,6 +4296,7 @@ export const App: React.FC = () => {
         tabsCount={tabs.length}
         hosts={hosts}
         activeTunnelsCount={activeTunnelsCount}
+        pendingApprovalsCount={mcpApprovalQueue.length}
         t={t}
         onSelectSection={(sec) => {
           setActiveSection(sec);
@@ -4346,6 +4463,31 @@ export const App: React.FC = () => {
               }}
               onNotify={(msg, tone) => pushToast(msg, tone ?? 'info')}
             />
+          )}
+
+          {(aiOpsMounted || activeSection === 'aiOps') && (
+            <div
+              style={{
+                display: activeSection === 'aiOps' ? 'flex' : 'none',
+                flexDirection: 'column',
+                height: '100%',
+                minHeight: 0,
+              }}
+            >
+              <AiOpsCenterView
+                pendingQueue={mcpApprovalQueue}
+                hosts={hosts}
+                t={t}
+                onInspectApproval={handleInspectMcpApproval}
+                onRespondApproval={handleRespondMcpApproval}
+                onDenyAllApprovals={handleDenyAllMcpApprovals}
+                onOpenMcpSettings={() => {
+                  setSettingsTab('mcp');
+                  setSettingsOpen(true);
+                }}
+                onToast={pushToast}
+              />
+            </div>
           )}
 
           {activeSection === 'sftp' && (
@@ -4693,14 +4835,78 @@ export const App: React.FC = () => {
         onRespond={handleRespondPrompt}
       />
 
+      {!IS_SECONDARY_WINDOW && mcpApprovalQueue.length > 0 && (
+        <button
+          type="button"
+          onClick={() => setApprovalDrawerOpen((v) => !v)}
+          title={t('aiOps.openDrawer')}
+          style={{
+            position: 'fixed',
+            top: 8,
+            right: 14,
+            zIndex: 840,
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 6,
+            padding: '4px 10px',
+            borderRadius: 999,
+            fontSize: 12,
+            fontWeight: 600,
+            cursor: 'pointer',
+            border: mcpApprovalQueue.some((r) => r.priority === 'high')
+              ? '1px solid rgba(239, 68, 68, 0.7)'
+              : '1px solid var(--accent)',
+            background: mcpApprovalQueue.some((r) => r.priority === 'high')
+              ? 'rgba(239, 68, 68, 0.16)'
+              : 'var(--bg-elevated, var(--bg-panel))',
+            color: 'var(--text-primary)',
+            boxShadow: '0 4px 14px rgba(0, 0, 0, 0.28)',
+          }}
+        >
+          <span>{t('aiOps.pendingPill')}</span>
+          <span
+            className={`mini-tag ${
+              mcpApprovalQueue.some((r) => r.priority === 'high') ? 'text-danger' : ''
+            }`}
+          >
+            {mcpApprovalQueue.length}
+          </span>
+        </button>
+      )}
+
+      <ApprovalDrawer
+        open={!IS_SECONDARY_WINDOW && approvalDrawerOpen}
+        queue={mcpApprovalQueue}
+        t={t}
+        onClose={() => setApprovalDrawerOpen(false)}
+        onInspect={handleInspectMcpApproval}
+        onRespond={handleRespondMcpApproval}
+        onDenyAll={handleDenyAllMcpApprovals}
+        onOpenAiOpsCenter={() => setActiveSection('aiOps')}
+      />
+
       <McpApprovalModal
-        request={mcpApprovalQueue[0] ?? null}
+        request={(() => {
+          if (inspectedApprovalId) {
+            const explicit = mcpApprovalQueue.find((r) => r.requestId === inspectedApprovalId);
+            if (explicit) return explicit;
+          }
+          const presentation = settings?.mcp?.approvalPresentation ?? 'hybrid';
+          return (
+            mcpApprovalQueue.find(
+              (r) =>
+                !minimizedApprovalIds.has(r.requestId) &&
+                shouldSurfaceApprovalModal(r, presentation),
+            ) ?? null
+          );
+        })()}
         queueLength={mcpApprovalQueue.length}
         hosts={hosts}
         groups={groups}
         t={t}
         onRespond={handleRespondMcpApproval}
         onDismissExpired={handleDismissExpiredMcpApproval}
+        onMinimizeToQueue={handleMinimizeMcpApproval}
       />
 
       {historyOpen && (

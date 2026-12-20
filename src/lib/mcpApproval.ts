@@ -1,4 +1,8 @@
-import type { McpApprovalRequest } from '../types';
+import type {
+  McpApprovalPresentation,
+  McpApprovalRequest,
+  PendingApprovalSnapshot,
+} from '../types';
 
 export const DEFAULT_APPROVAL_EXPIRE_FALLBACK_GRACE_MS = 1500;
 
@@ -31,7 +35,15 @@ export function computeApprovalRemainingMs(
 }
 
 /**
- * Append an incoming approval request to the queue while deduplicating by `requestId`.
+ * Sort pending approval requests deterministically by backend monotonic `queueSeq` (P2-1).
+ */
+export function sortMcpApprovals(queue: McpApprovalRequest[]): McpApprovalRequest[] {
+  return [...queue].sort((a, b) => (a.queueSeq ?? 0) - (b.queueSeq ?? 0));
+}
+
+/**
+ * Append an incoming approval request to the queue while deduplicating by `requestId`
+ * and preserving deterministic `queueSeq` ordering.
  */
 export function enqueueMcpApproval(
   queue: McpApprovalRequest[],
@@ -40,7 +52,42 @@ export function enqueueMcpApproval(
   if (queue.some((item) => item.requestId === incoming.requestId)) {
     return queue;
   }
-  return [...queue, incoming];
+  return sortMcpApprovals([...queue, incoming]);
+}
+
+/**
+ * Replace queue from an authoritative backend snapshot if `snapshotVersion >= localVersion`.
+ */
+export function applyApprovalSnapshot(
+  localVersion: number,
+  currentQueue: McpApprovalRequest[],
+  snapshot: PendingApprovalSnapshot,
+): { version: number; queue: McpApprovalRequest[] } {
+  if (snapshot.snapshotVersion < localVersion) {
+    return { version: localVersion, queue: currentQueue };
+  }
+  return {
+    version: snapshot.snapshotVersion,
+    queue: sortMcpApprovals(snapshot.items),
+  };
+}
+
+/**
+ * Decide whether an incoming/queued approval request should auto-surface as a top modal
+ * under the configured `approvalPresentation` mode (v0.5.0 D1).
+ */
+export function shouldSurfaceApprovalModal(
+  request: McpApprovalRequest,
+  presentation: McpApprovalPresentation = 'hybrid',
+): boolean {
+  if (presentation === 'modal') return true;
+  if (presentation === 'non_invasive') return false;
+  // Hybrid default: only High-priority requests (PROD, unknown-env batch mutations, dangerous, first auth)
+  if (request.priority === 'high') return true;
+  if (request.priority === 'normal') return false;
+  // Defensive fallback if priority omitted
+  if (request.detail.kind === 'clientAuthorize') return true;
+  return Boolean(request.detail.isProdTarget || request.detail.dangerous);
 }
 
 /**

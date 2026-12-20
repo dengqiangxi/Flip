@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, broadcast, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, oneshot};
 
 use crate::cluster::runner::ClusterManager;
 use crate::error::FlipResult;
@@ -27,11 +27,15 @@ use crate::mcp::policy::{
     is_host_visible_to_client, is_pf_rule_visible_to_client, is_session_visible_to_client,
     is_sftp_visible_to_client, recheck_policy_after_approval, resolve_mcp_targets,
 };
-use crate::mcp::store::{McpClientPolicy, McpClientRecord, ProdAccessPolicy};
+use crate::mcp::runtime_diff::{PendingRuntimeDiff, RuntimeDiffStore};
+use crate::mcp::store::{
+    McpAuditChangeStats, McpAuditInsert, McpClientPolicy, McpClientRecord, ProdAccessPolicy,
+    infer_execution_outcome,
+};
 use crate::mcp::{
-    ControlFile, MAX_GLOBAL_MCP_CONCURRENCY, McpCallerIdentity, has_shell_metacharacters,
-    is_allowlist_blocked_binary, is_catastrophic_command, is_dangerous_command,
-    is_safe_readonly_command,
+    ControlFile, MAX_GLOBAL_MCP_CONCURRENCY, MAX_PENDING_MCP_APPROVALS, McpCallerIdentity,
+    has_shell_metacharacters, is_allowlist_blocked_binary, is_catastrophic_command,
+    is_dangerous_command, is_safe_readonly_command, summarize_tool_params_allowlist,
 };
 use crate::pf::PortForwardManager;
 use crate::session::{SessionInfo, SessionManager};
@@ -163,13 +167,61 @@ pub enum McpApprovalKind {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpApprovalPriority {
+    /// PROD writes/exec, unknown-env batch mutations, dangerous ops, or first-time client auth.
+    High,
+    /// Routine non-PROD operations eligible for non-invasive background queueing in `hybrid` mode.
+    Normal,
+}
+
+pub fn compute_approval_priority(detail: &McpApprovalKind) -> McpApprovalPriority {
+    match detail {
+        McpApprovalKind::ClientAuthorize { .. } => McpApprovalPriority::High,
+        McpApprovalKind::ToolConfirm {
+            tool,
+            dangerous,
+            is_prod_target,
+            target_environment,
+            affected_hosts,
+            ..
+        } => {
+            if *is_prod_target || *dangerous {
+                return McpApprovalPriority::High;
+            }
+            let is_unknown = target_environment.as_deref() == Some("unknown");
+            let is_batch_mutation = matches!(
+                tool.as_str(),
+                "broadcast_command" | "broadcast_sftp_patch" | "open_group_split"
+            ) || affected_hosts.len() > 1;
+            if is_unknown && is_batch_mutation {
+                McpApprovalPriority::High
+            } else {
+                McpApprovalPriority::Normal
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpApprovalRequest {
     pub request_id: String,
+    pub queue_seq: u64,
+    pub snapshot_version: u64,
+    pub created_at_ms: u64,
     pub timeout_secs: u64,
     pub expires_at_ms: u64,
+    pub priority: McpApprovalPriority,
     pub detail: McpApprovalKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingApprovalSnapshot {
+    pub snapshot_version: u64,
+    pub items: Vec<McpApprovalRequest>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,7 +237,29 @@ pub enum McpApprovalResolutionReason {
 #[serde(rename_all = "camelCase")]
 pub struct McpApprovalResolvedEvent {
     pub request_id: String,
+    pub queue_seq: u64,
+    pub snapshot_version: u64,
     pub reason: McpApprovalResolutionReason,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct ToolAuditMetadata {
+    pub approval_outcome: Option<String>,
+    pub change_stats: Option<McpAuditChangeStats>,
+    pub rollback_id: Option<String>,
+    pub pending_verify_ids: Vec<String>,
+    pub runtime_diff: Option<PendingRuntimeDiff>,
+    pub execution_outcome_override: Option<String>,
+    pub failed_host_count: usize,
+    pub unknown_host_count: usize,
+    pub pending_verify_count: usize,
+}
+
+pub(super) struct ToolCallContext {
+    pub rpc_deadline: Instant,
+    pub approval_timeout_secs: u64,
+    pub exec_permit: Option<OwnedSemaphorePermit>,
+    pub audit: ToolAuditMetadata,
 }
 
 fn now_unix_ms() -> u64 {
@@ -264,6 +338,17 @@ pub struct McpServerRuntimeStatus {
     pub active_clients: usize,
 }
 
+struct PendingApprovalEntry {
+    request: McpApprovalRequest,
+    tx: oneshot::Sender<McpApprovalDecision>,
+}
+
+struct PendingApprovalQueueState {
+    next_seq: u64,
+    snapshot_version: u64,
+    entries: HashMap<String, PendingApprovalEntry>,
+}
+
 pub struct McpRuntime {
     store: Arc<Store>,
     data_dir: PathBuf,
@@ -271,7 +356,13 @@ pub struct McpRuntime {
     sftp: Arc<SftpManager>,
     pf: Arc<PortForwardManager>,
     cluster: Arc<ClusterManager>,
+    /// Execution concurrency semaphore (4 permits), acquired ONLY during actual tool execution
+    /// (explicitly released while waiting for human UI approval; P2-3).
     concurrency: Arc<Semaphore>,
+    /// Independent pending approval queue capacity semaphore (16 permits; P2-3).
+    approval_queue_semaphore: Arc<Semaphore>,
+    /// Run-scoped redacted Diff memory store (32 KiB/entry, 16 MiB / 200 entries FIFO; D2).
+    runtime_diffs: Arc<RuntimeDiffStore>,
     session_write_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     /// `(client_id, session_id) -> allowed command prefixes` (strictly ONLY for clean `run_command`!)
     session_prefix_allowlist: Mutex<HashMap<(String, String), Vec<String>>>,
@@ -279,7 +370,7 @@ pub struct McpRuntime {
     trusted_clients: Mutex<std::collections::HashSet<String>>,
     approvals_tx: broadcast::Sender<McpApprovalRequest>,
     approvals_resolved_tx: broadcast::Sender<McpApprovalResolvedEvent>,
-    pending_approvals: Mutex<HashMap<String, oneshot::Sender<McpApprovalDecision>>>,
+    pending_approvals: Mutex<PendingApprovalQueueState>,
     mcp_sessions_tx: broadcast::Sender<McpSessionOpenedEvent>,
     mcp_focus_tx: broadcast::Sender<McpFocusSessionEvent>,
     mcp_split_groups_tx: broadcast::Sender<McpSplitGroupOpenedEvent>,
@@ -308,12 +399,18 @@ impl McpRuntime {
             pf,
             cluster: Arc::new(ClusterManager::new()),
             concurrency: Arc::new(Semaphore::new(MAX_GLOBAL_MCP_CONCURRENCY)),
+            approval_queue_semaphore: Arc::new(Semaphore::new(MAX_PENDING_MCP_APPROVALS)),
+            runtime_diffs: Arc::new(RuntimeDiffStore::default()),
             session_write_locks: Arc::new(Mutex::new(HashMap::new())),
             session_prefix_allowlist: Mutex::new(HashMap::new()),
             trusted_clients: Mutex::new(std::collections::HashSet::new()),
             approvals_tx,
             approvals_resolved_tx,
-            pending_approvals: Mutex::new(HashMap::new()),
+            pending_approvals: Mutex::new(PendingApprovalQueueState {
+                next_seq: 0,
+                snapshot_version: 0,
+                entries: HashMap::new(),
+            }),
             mcp_sessions_tx,
             mcp_focus_tx,
             mcp_split_groups_tx,
@@ -324,6 +421,10 @@ impl McpRuntime {
 
     pub fn cluster(&self) -> Arc<ClusterManager> {
         Arc::clone(&self.cluster)
+    }
+
+    pub fn runtime_diffs(&self) -> Arc<RuntimeDiffStore> {
+        Arc::clone(&self.runtime_diffs)
     }
 
     pub fn session_write_locks(
@@ -340,11 +441,78 @@ impl McpRuntime {
         self.approvals_resolved_tx.subscribe()
     }
 
-    fn emit_approval_resolved(&self, request_id: String, reason: McpApprovalResolutionReason) {
+    fn emit_approval_resolved(
+        &self,
+        request_id: String,
+        queue_seq: u64,
+        snapshot_version: u64,
+        reason: McpApprovalResolutionReason,
+    ) {
         let _ = self.approvals_resolved_tx.send(McpApprovalResolvedEvent {
             request_id,
+            queue_seq,
+            snapshot_version,
             reason,
         });
+    }
+
+    /// Return the authoritative pending approval queue sorted ascending by `queue_seq` (P2-1).
+    pub fn list_pending_approvals(&self) -> PendingApprovalSnapshot {
+        let state = self.pending_approvals.lock().unwrap();
+        let mut items: Vec<McpApprovalRequest> = state
+            .entries
+            .values()
+            .map(|e| e.request.clone())
+            .collect();
+        items.sort_by_key(|r| r.queue_seq);
+        PendingApprovalSnapshot {
+            snapshot_version: state.snapshot_version,
+            items,
+        }
+    }
+
+    pub fn pending_approval_count(&self) -> usize {
+        self.pending_approvals.lock().unwrap().entries.len()
+    }
+
+    /// Batch-deny all currently pending approval requests cleanly (never offers Approve All!).
+    pub fn deny_all_pending_approvals(&self) -> usize {
+        let drained: Vec<(PendingApprovalEntry, u64)> = {
+            let mut state = self.pending_approvals.lock().unwrap();
+            if state.entries.is_empty() {
+                return 0;
+            }
+            let mut entries: Vec<PendingApprovalEntry> =
+                state.entries.drain().map(|(_, v)| v).collect();
+            entries.sort_by_key(|e| e.request.queue_seq);
+            let mut out = Vec::with_capacity(entries.len());
+            for entry in entries {
+                state.snapshot_version = state.snapshot_version.saturating_add(1);
+                out.push((entry, state.snapshot_version));
+            }
+            out
+        };
+        let count = drained.len();
+        for (entry, ver) in drained {
+            let delivered = entry
+                .tx
+                .send(McpApprovalDecision {
+                    approved: false,
+                    ..Default::default()
+                })
+                .is_ok();
+            self.emit_approval_resolved(
+                entry.request.request_id,
+                entry.request.queue_seq,
+                ver,
+                if delivered {
+                    McpApprovalResolutionReason::Responded
+                } else {
+                    McpApprovalResolutionReason::Cancelled
+                },
+            );
+        }
+        count
     }
 
     pub fn subscribe_mcp_sessions(&self) -> broadcast::Receiver<McpSessionOpenedEvent> {
@@ -364,12 +532,22 @@ impl McpRuntime {
     }
 
     pub fn respond_approval(&self, request_id: &str, decision: McpApprovalDecision) -> bool {
-        let tx = self.pending_approvals.lock().unwrap().remove(request_id);
-        match tx {
-            Some(sender) => {
-                let delivered = sender.send(decision).is_ok();
+        let removed = {
+            let mut state = self.pending_approvals.lock().unwrap();
+            if let Some(entry) = state.entries.remove(request_id) {
+                state.snapshot_version = state.snapshot_version.saturating_add(1);
+                Some((entry, state.snapshot_version))
+            } else {
+                None
+            }
+        };
+        match removed {
+            Some((entry, ver)) => {
+                let delivered = entry.tx.send(decision).is_ok();
                 self.emit_approval_resolved(
                     request_id.to_string(),
+                    entry.request.queue_seq,
+                    ver,
                     if delivered {
                         McpApprovalResolutionReason::Responded
                     } else {
@@ -473,16 +651,50 @@ impl McpRuntime {
             ControlFile::remove_if_owned(&self.data_dir, &ctrl.token);
         }
         // Fail any pending approvals cleanly and notify UI so stale cards are dismissed immediately
-        let drained: Vec<(String, oneshot::Sender<McpApprovalDecision>)> = {
-            let mut pending = self.pending_approvals.lock().unwrap();
-            pending.drain().collect()
+        let drained: Vec<(PendingApprovalEntry, u64)> = {
+            let mut state = self.pending_approvals.lock().unwrap();
+            let mut entries: Vec<PendingApprovalEntry> =
+                state.entries.drain().map(|(_, v)| v).collect();
+            entries.sort_by_key(|e| e.request.queue_seq);
+            let mut out = Vec::with_capacity(entries.len());
+            for entry in entries {
+                state.snapshot_version = state.snapshot_version.saturating_add(1);
+                out.push((entry, state.snapshot_version));
+            }
+            out
         };
-        for (req_id, tx) in drained {
-            let _ = tx.send(McpApprovalDecision {
+        for (entry, ver) in drained {
+            let _ = entry.tx.send(McpApprovalDecision {
                 approved: false,
                 ..Default::default()
             });
-            self.emit_approval_resolved(req_id, McpApprovalResolutionReason::ServerStopped);
+            self.emit_approval_resolved(
+                entry.request.request_id,
+                entry.request.queue_seq,
+                ver,
+                McpApprovalResolutionReason::ServerStopped,
+            );
+        }
+    }
+
+    pub(super) async fn acquire_exec_permit(
+        &self,
+        rpc_deadline: Instant,
+    ) -> Result<OwnedSemaphorePermit, (&'static str, String)> {
+        let rem = rpc_deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err((
+                "RPC_BUDGET_EXCEEDED",
+                "MCP tool total timeout budget exceeded before execution".into(),
+            ));
+        }
+        match tokio::time::timeout(rem, self.concurrency.clone().acquire_owned()).await {
+            Ok(Ok(permit)) => Ok(permit),
+            Ok(Err(_)) => Err(("SERVER_SHUTTING_DOWN", "MCP runtime closed".into())),
+            Err(_) => Err((
+                "RPC_BUDGET_EXCEEDED",
+                "MCP tool total timeout budget exceeded while waiting for execution slot".into(),
+            )),
         }
     }
 
@@ -499,11 +711,11 @@ impl McpRuntime {
         Arc::clone(&self.session_write_locks)
     }
 
-
     async fn request_ui_approval(
         &self,
         detail: McpApprovalKind,
         timeout_secs: u64,
+        rpc_deadline: Option<Instant>,
     ) -> Result<McpApprovalDecision, (&'static str, String)> {
         if self.approvals_tx.receiver_count() == 0 {
             return Err((
@@ -511,48 +723,95 @@ impl McpRuntime {
                 "no interactive flip UI attached to approve this MCP request".into(),
             ));
         }
+
+        // Bound pending approval wait against remaining RPC total budget (P2-3)
+        let effective_timeout_secs = if let Some(deadline) = rpc_deadline {
+            let rem_secs = deadline.saturating_duration_since(Instant::now()).as_secs();
+            if rem_secs == 0 {
+                return Err((
+                    "RPC_BUDGET_EXCEEDED",
+                    "MCP tool total timeout budget exceeded before approval".into(),
+                ));
+            }
+            timeout_secs.max(1).min(rem_secs)
+        } else {
+            timeout_secs.max(1)
+        };
+
+        // Acquire independent approval queue permit (16 max; NEVER consumes execution concurrency; P2-3)
+        let _queue_permit = match self.approval_queue_semaphore.clone().try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => {
+                return Err((
+                    "APPROVAL_QUEUE_FULL",
+                    format!(
+                        "pending MCP approval queue is full (max {MAX_PENDING_MCP_APPROVALS}); resolve existing requests first"
+                    ),
+                ));
+            }
+        };
+
         struct PendingApprovalGuard<'a> {
             runtime: &'a McpRuntime,
             request_id: String,
         }
         impl Drop for PendingApprovalGuard<'_> {
             fn drop(&mut self) {
-                if self
-                    .runtime
-                    .pending_approvals
-                    .lock()
-                    .unwrap()
-                    .remove(&self.request_id)
-                    .is_some()
-                {
+                let removed = {
+                    let mut state = self.runtime.pending_approvals.lock().unwrap();
+                    if let Some(entry) = state.entries.remove(&self.request_id) {
+                        state.snapshot_version = state.snapshot_version.saturating_add(1);
+                        Some((entry.request.queue_seq, state.snapshot_version))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((seq, ver)) = removed {
                     self.runtime.emit_approval_resolved(
                         self.request_id.clone(),
+                        seq,
+                        ver,
                         McpApprovalResolutionReason::Cancelled,
                     );
                 }
             }
         }
 
-        let effective_timeout_secs = timeout_secs.max(1);
+        let created_at_ms = now_unix_ms();
         let expires_at_ms =
-            now_unix_ms().saturating_add(effective_timeout_secs.saturating_mul(1000));
+            created_at_ms.saturating_add(effective_timeout_secs.saturating_mul(1000));
         let req_id = new_uuid_v7();
+        let priority = compute_approval_priority(&detail);
         let (tx, rx) = oneshot::channel();
-        self.pending_approvals
-            .lock()
-            .unwrap()
-            .insert(req_id.clone(), tx);
+        let req = {
+            let mut state = self.pending_approvals.lock().unwrap();
+            state.next_seq = state.next_seq.saturating_add(1);
+            state.snapshot_version = state.snapshot_version.saturating_add(1);
+            let req = McpApprovalRequest {
+                request_id: req_id.clone(),
+                queue_seq: state.next_seq,
+                snapshot_version: state.snapshot_version,
+                created_at_ms,
+                timeout_secs: effective_timeout_secs,
+                expires_at_ms,
+                priority,
+                detail,
+            };
+            state.entries.insert(
+                req_id.clone(),
+                PendingApprovalEntry {
+                    request: req.clone(),
+                    tx,
+                },
+            );
+            req
+        };
         let _guard = PendingApprovalGuard {
             runtime: self,
             request_id: req_id.clone(),
         };
 
-        let _ = self.approvals_tx.send(McpApprovalRequest {
-            request_id: req_id.clone(),
-            timeout_secs: effective_timeout_secs,
-            expires_at_ms,
-            detail,
-        });
+        let _ = self.approvals_tx.send(req);
 
         match tokio::time::timeout(Duration::from_secs(effective_timeout_secs), rx).await {
             Ok(Ok(decision)) => {
@@ -563,14 +822,42 @@ impl McpRuntime {
                 }
             }
             Ok(Err(_)) => {
-                if self.pending_approvals.lock().unwrap().remove(&req_id).is_some() {
-                    self.emit_approval_resolved(req_id, McpApprovalResolutionReason::Cancelled);
+                let removed = {
+                    let mut state = self.pending_approvals.lock().unwrap();
+                    if let Some(entry) = state.entries.remove(&req_id) {
+                        state.snapshot_version = state.snapshot_version.saturating_add(1);
+                        Some((entry.request.queue_seq, state.snapshot_version))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((seq, ver)) = removed {
+                    self.emit_approval_resolved(
+                        req_id,
+                        seq,
+                        ver,
+                        McpApprovalResolutionReason::Cancelled,
+                    );
                 }
                 Err(("SESSION_CLOSED", "approval channel closed".into()))
             }
             Err(_) => {
-                if self.pending_approvals.lock().unwrap().remove(&req_id).is_some() {
-                    self.emit_approval_resolved(req_id, McpApprovalResolutionReason::TimedOut);
+                let removed = {
+                    let mut state = self.pending_approvals.lock().unwrap();
+                    if let Some(entry) = state.entries.remove(&req_id) {
+                        state.snapshot_version = state.snapshot_version.saturating_add(1);
+                        Some((entry.request.queue_seq, state.snapshot_version))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((seq, ver)) = removed {
+                    self.emit_approval_resolved(
+                        req_id,
+                        seq,
+                        ver,
+                        McpApprovalResolutionReason::TimedOut,
+                    );
                 }
                 Err((
                     "APPROVAL_TIMEOUT",
@@ -586,6 +873,7 @@ impl McpRuntime {
         action_name: &str,
         required_scope: &str,
         timeout_secs: u64,
+        rpc_deadline: Option<Instant>,
     ) -> Result<McpClientRecord, (&'static str, String)> {
         if let Ok(Some(client)) = self
             .store
@@ -628,6 +916,7 @@ impl McpRuntime {
                         .collect(),
                 },
                 timeout_secs,
+                rpc_deadline,
             )
             .await?;
 
@@ -669,13 +958,18 @@ impl McpRuntime {
         };
 
         if !settings.server_enabled {
-            let _ = self.store.append_mcp_audit_log(
-                &req.caller.client_name,
-                &req.method,
-                &req.params.to_string(),
-                "denied:MCP_DISABLED",
-                None,
-            );
+            let safe_summary = summarize_tool_params_allowlist(&req.method, &req.params);
+            let _ = self.store.append_rich_mcp_audit_log(McpAuditInsert {
+                actor_kind: "mcp".into(),
+                client_id: req.caller.client_name.clone(),
+                client_name: Some(req.caller.client_name.clone()),
+                tool: req.method.clone(),
+                params_summary: safe_summary,
+                result_status: "denied:MCP_DISABLED".into(),
+                execution_outcome: Some("denied".into()),
+                error_code: Some("MCP_DISABLED".into()),
+                ..Default::default()
+            });
             return McpControlRpcResponse::err(
                 "MCP_DISABLED",
                 "MCP Server is disabled in flip Settings -> MCP",
@@ -752,41 +1046,58 @@ impl McpRuntime {
             );
         };
 
+        let started_at = Instant::now();
+        let rpc_deadline = started_at + Duration::from_secs(MCP_TOTAL_TOOL_BUDGET_SECS);
+        let tool_label = format!("resource:{uri}");
+        let safe_params = summarize_tool_params_allowlist(&tool_label, params);
+
         let client = match self
             .ensure_authorized_with_scope(
                 caller,
-                &format!("resource:{uri}"),
+                &tool_label,
                 required_scope,
                 settings.approval_timeout_secs,
+                Some(rpc_deadline),
             )
             .await
         {
             Ok(c) => c,
             Err((code, msg)) => {
-                let _ = self.store.append_mcp_audit_log(
-                    &caller.client_name,
-                    &format!("resource:{uri}"),
-                    &params.to_string(),
-                    &format!("denied:{code}"),
-                    None,
-                );
+                let _ = self.store.append_rich_mcp_audit_log(McpAuditInsert {
+                    actor_kind: "mcp".into(),
+                    client_id: caller.client_name.clone(),
+                    client_name: Some(caller.client_name.clone()),
+                    tool: tool_label,
+                    params_summary: safe_params,
+                    result_status: format!("denied:{code}"),
+                    execution_outcome: Some("denied".into()),
+                    duration_ms: Some(started_at.elapsed().as_millis() as u64),
+                    error_code: Some(code.to_string()),
+                    ..Default::default()
+                });
                 return McpControlRpcResponse::err(code, msg);
             }
         };
         let client_id = client.id.clone();
+        let client_name = client.client_name.clone();
         if client.policy_corrupted {
-            let _ = self.store.append_mcp_audit_log(
-                &client_id,
-                &format!("resource:{uri}"),
-                &params.to_string(),
-                "denied:MCP_POLICY_CORRUPTED",
-                None,
-            );
+            let _ = self.store.append_rich_mcp_audit_log(McpAuditInsert {
+                actor_kind: "mcp".into(),
+                client_id,
+                client_name: Some(client_name.clone()),
+                tool: tool_label,
+                params_summary: safe_params,
+                result_status: "denied:MCP_POLICY_CORRUPTED".into(),
+                execution_outcome: Some("denied".into()),
+                duration_ms: Some(started_at.elapsed().as_millis() as u64),
+                error_code: Some("MCP_POLICY_CORRUPTED".into()),
+                ..Default::default()
+            });
             return McpControlRpcResponse::err(
                 "MCP_POLICY_CORRUPTED",
                 format!(
                     "MCP client '{}' has corrupted policy JSON; repair policy in Settings -> MCP",
-                    client.client_name
+                    client_name
                 ),
             );
         }
@@ -864,30 +1175,40 @@ impl McpRuntime {
                         if let HostTargetAccess::Denied { code, reason } =
                             evaluate_host_target_access(&client, host, &ctx)
                         {
-                            let _ = self.store.append_mcp_audit_log(
-                                &client_id,
-                                &format!("resource:{uri}"),
-                                &params.to_string(),
-                                &format!("denied:{code}"),
-                                None,
-                            );
+                            let _ = self.store.append_rich_mcp_audit_log(McpAuditInsert {
+                                actor_kind: "mcp".into(),
+                                client_id,
+                                client_name: Some(client_name),
+                                tool: tool_label,
+                                params_summary: safe_params,
+                                result_status: format!("denied:{code}"),
+                                execution_outcome: Some("denied".into()),
+                                duration_ms: Some(started_at.elapsed().as_millis() as u64),
+                                error_code: Some(code.to_string()),
+                                ..Default::default()
+                            });
                             return McpControlRpcResponse::err(code, reason);
                         }
                     }
                     None => {
                         if client.policy.has_target_restrictions() {
-                            let _ = self.store.append_mcp_audit_log(
-                                &client_id,
-                                &format!("resource:{uri}"),
-                                &params.to_string(),
-                                "denied:MCP_TARGET_DENIED",
-                                None,
-                            );
+                            let _ = self.store.append_rich_mcp_audit_log(McpAuditInsert {
+                                actor_kind: "mcp".into(),
+                                client_id,
+                                client_name: Some(client_name.clone()),
+                                tool: tool_label,
+                                params_summary: safe_params,
+                                result_status: "denied:MCP_TARGET_DENIED".into(),
+                                execution_outcome: Some("denied".into()),
+                                duration_ms: Some(started_at.elapsed().as_millis() as u64),
+                                error_code: Some("MCP_TARGET_DENIED".into()),
+                                ..Default::default()
+                            });
                             return McpControlRpcResponse::err(
                                 "MCP_TARGET_DENIED",
                                 format!(
                                     "MCP client '{}' cannot read history for deleted/unverified host '{hid}' under target restrictions",
-                                    client.client_name
+                                    client_name
                                 ),
                             );
                         }
@@ -901,18 +1222,23 @@ impl McpRuntime {
                                 })
                                 .unwrap_or(true);
                             if has_restricted {
-                                let _ = self.store.append_mcp_audit_log(
-                                    &client_id,
-                                    &format!("resource:{uri}"),
-                                    &params.to_string(),
-                                    "denied:PROD_ACCESS_DENIED",
-                                    None,
-                                );
+                                let _ = self.store.append_rich_mcp_audit_log(McpAuditInsert {
+                                    actor_kind: "mcp".into(),
+                                    client_id,
+                                    client_name: Some(client_name.clone()),
+                                    tool: tool_label,
+                                    params_summary: safe_params,
+                                    result_status: "denied:PROD_ACCESS_DENIED".into(),
+                                    execution_outcome: Some("denied".into()),
+                                    duration_ms: Some(started_at.elapsed().as_millis() as u64),
+                                    error_code: Some("PROD_ACCESS_DENIED".into()),
+                                    ..Default::default()
+                                });
                                 return McpControlRpcResponse::err(
                                     "PROD_ACCESS_DENIED",
                                     format!(
                                         "MCP client '{}' has prodAccess=deny and cannot read unverifiable history for deleted host '{hid}'",
-                                        client.client_name
+                                        client_name
                                     ),
                                 );
                             }
@@ -934,13 +1260,17 @@ impl McpRuntime {
 
         match res {
             Ok(val) => {
-                let _ = self.store.append_mcp_audit_log(
-                    &client_id,
-                    &format!("resource:{uri}"),
-                    &params.to_string(),
-                    "ok",
-                    None,
-                );
+                let _ = self.store.append_rich_mcp_audit_log(McpAuditInsert {
+                    actor_kind: "mcp".into(),
+                    client_id,
+                    client_name: Some(client_name),
+                    tool: tool_label,
+                    params_summary: safe_params,
+                    result_status: "ok".into(),
+                    execution_outcome: Some("succeeded".into()),
+                    duration_ms: Some(started_at.elapsed().as_millis() as u64),
+                    ..Default::default()
+                });
                 McpControlRpcResponse::success(serde_json::json!({
                     "uri": uri,
                     "mimeType": "application/json",
@@ -948,16 +1278,75 @@ impl McpRuntime {
                 }))
             }
             Err((code, msg)) => {
-                let _ = self.store.append_mcp_audit_log(
-                    &client_id,
-                    &format!("resource:{uri}"),
-                    &params.to_string(),
-                    &format!("error:{code}"),
-                    None,
-                );
+                let _ = self.store.append_rich_mcp_audit_log(McpAuditInsert {
+                    actor_kind: "mcp".into(),
+                    client_id,
+                    client_name: Some(client_name),
+                    tool: tool_label,
+                    params_summary: safe_params,
+                    result_status: format!("error:{code}"),
+                    execution_outcome: Some("failed".into()),
+                    duration_ms: Some(started_at.elapsed().as_millis() as u64),
+                    error_code: Some(code.to_string()),
+                    ..Default::default()
+                });
                 McpControlRpcResponse::err(code, msg)
             }
         }
+    }
+
+    /// Unified backend privacy detector covering single `sessionId`, batch `sessionIds[]`,
+    /// `sftpId`, explicit `privateMode`, and any resolved private target (v0.5.0 P1-5).
+    fn compute_involves_private(
+        &self,
+        args: &serde_json::Value,
+        resolved: Option<&ResolvedMcpTargets>,
+        result_session_id: Option<&str>,
+    ) -> bool {
+        if args
+            .get("privateMode")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        if let Some(sid) = args.get("sessionId").and_then(|v| v.as_str())
+            && self.sessions.is_session_private(sid)
+        {
+            return true;
+        }
+        if let Some(sids) = args.get("sessionIds").and_then(|v| v.as_array()) {
+            for sid in sids.iter().filter_map(|v| v.as_str()) {
+                if self.sessions.is_session_private(sid) {
+                    return true;
+                }
+            }
+        }
+        if let Some(sftp_id) = args.get("sftpId").and_then(|v| v.as_str())
+            && self.sftp.is_session_private(sftp_id)
+        {
+            return true;
+        }
+        if let Some(sid) = result_session_id
+            && self.sessions.is_session_private(sid)
+        {
+            return true;
+        }
+        if let Some(res) = resolved {
+            for t in &res.targets {
+                if let Some(ref sid) = t.session_id
+                    && self.sessions.is_session_private(sid)
+                {
+                    return true;
+                }
+                if let Some(ref sf) = t.sftp_id
+                    && self.sftp.is_session_private(sf)
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     async fn handle_tool_call(
@@ -966,14 +1355,8 @@ impl McpRuntime {
         params: &serde_json::Value,
         settings: &crate::store::settings::McpSettings,
     ) -> McpControlRpcResponse {
-        let _permit = match self.concurrency.clone().acquire_owned().await {
-            Ok(p) => p,
-            Err(_) => {
-                return McpControlRpcResponse::err("SERVER_SHUTTING_DOWN", "MCP runtime closed");
-            }
-        };
-
-        let rpc_deadline = Instant::now() + Duration::from_secs(MCP_TOTAL_TOOL_BUDGET_SECS);
+        let started_at = Instant::now();
+        let rpc_deadline = started_at + Duration::from_secs(MCP_TOTAL_TOOL_BUDGET_SECS);
         let tool_name = params
             .get("name")
             .and_then(|v| v.as_str())
@@ -983,20 +1366,28 @@ impl McpRuntime {
             .get("arguments")
             .cloned()
             .unwrap_or_else(|| serde_json::json!({}));
-        let args_str = args.to_string();
+        let safe_params = summarize_tool_params_allowlist(tool_name, &args);
         let session_id_opt = args
             .get("sessionId")
             .and_then(|v| v.as_str())
             .map(str::to_string);
+        let early_private = self.compute_involves_private(&args, None, None);
 
         let Some(spec) = self.tool_catalog().into_iter().find(|t| t.name == tool_name) else {
-            let _ = self.store.append_mcp_audit_log(
-                &caller.client_name,
-                tool_name,
-                &args_str,
-                "error:TOOL_NOT_FOUND",
-                session_id_opt.as_deref(),
-            );
+            let _ = self.store.append_rich_mcp_audit_log(McpAuditInsert {
+                actor_kind: "mcp".into(),
+                client_id: caller.client_name.clone(),
+                client_name: Some(caller.client_name.clone()),
+                tool: tool_name.to_string(),
+                params_summary: safe_params,
+                result_status: "error:TOOL_NOT_FOUND".into(),
+                session_id: session_id_opt,
+                execution_outcome: Some("failed".into()),
+                duration_ms: Some(started_at.elapsed().as_millis() as u64),
+                error_code: Some("TOOL_NOT_FOUND".into()),
+                private_session: early_private,
+                ..Default::default()
+            });
             return McpControlRpcResponse::err(
                 "TOOL_NOT_FOUND",
                 format!("unknown or disabled MCP tool '{tool_name}'"),
@@ -1009,18 +1400,39 @@ impl McpRuntime {
                 tool_name,
                 &spec.scope,
                 settings.approval_timeout_secs,
+                Some(rpc_deadline),
             )
             .await
         {
             Ok(c) => c,
             Err((code, msg)) => {
-                let _ = self.store.append_mcp_audit_log(
-                    &caller.client_name,
-                    tool_name,
-                    &args_str,
-                    &format!("denied:{code}"),
-                    session_id_opt.as_deref(),
-                );
+                let exec_out = if code == "APPROVAL_TIMEOUT" || code == "RPC_BUDGET_EXCEEDED" {
+                    "timed_out"
+                } else {
+                    "denied"
+                };
+                let _ = self.store.append_rich_mcp_audit_log(McpAuditInsert {
+                    actor_kind: "mcp".into(),
+                    client_id: caller.client_name.clone(),
+                    client_name: Some(caller.client_name.clone()),
+                    tool: tool_name.to_string(),
+                    params_summary: safe_params,
+                    result_status: format!("denied:{code}"),
+                    session_id: session_id_opt,
+                    approval_outcome: Some(
+                        if code == "APPROVAL_TIMEOUT" {
+                            "timed_out"
+                        } else {
+                            "denied"
+                        }
+                        .into(),
+                    ),
+                    execution_outcome: Some(exec_out.into()),
+                    duration_ms: Some(started_at.elapsed().as_millis() as u64),
+                    error_code: Some(code.to_string()),
+                    private_session: early_private,
+                    ..Default::default()
+                });
                 return McpControlRpcResponse::err(code, msg);
             }
         };
@@ -1070,18 +1482,26 @@ impl McpRuntime {
                     tool_name,
                     sec_scope,
                     settings.approval_timeout_secs,
+                    Some(rpc_deadline),
                 )
                 .await
             {
                 Ok(c) => client = c,
                 Err((code, msg)) => {
-                    let _ = self.store.append_mcp_audit_log(
-                        &caller.client_name,
-                        tool_name,
-                        &args_str,
-                        &format!("denied:{code}"),
-                        session_id_opt.as_deref(),
-                    );
+                    let _ = self.store.append_rich_mcp_audit_log(McpAuditInsert {
+                        actor_kind: "mcp".into(),
+                        client_id: client.id.clone(),
+                        client_name: Some(client.client_name.clone()),
+                        tool: tool_name.to_string(),
+                        params_summary: safe_params,
+                        result_status: format!("denied:{code}"),
+                        session_id: session_id_opt,
+                        execution_outcome: Some("denied".into()),
+                        duration_ms: Some(started_at.elapsed().as_millis() as u64),
+                        error_code: Some(code.to_string()),
+                        private_session: early_private,
+                        ..Default::default()
+                    });
                     return McpControlRpcResponse::err(code, msg);
                 }
             }
@@ -1089,13 +1509,20 @@ impl McpRuntime {
 
         // Fail-closed immediately if persisted policy JSON is corrupted before resolving targets
         if client.policy_corrupted {
-            let _ = self.store.append_mcp_audit_log(
-                &client.id,
-                tool_name,
-                &args_str,
-                "denied:MCP_POLICY_CORRUPTED",
-                session_id_opt.as_deref(),
-            );
+            let _ = self.store.append_rich_mcp_audit_log(McpAuditInsert {
+                actor_kind: "mcp".into(),
+                client_id: client.id.clone(),
+                client_name: Some(client.client_name.clone()),
+                tool: tool_name.to_string(),
+                params_summary: safe_params,
+                result_status: "denied:MCP_POLICY_CORRUPTED".into(),
+                session_id: session_id_opt,
+                execution_outcome: Some("denied".into()),
+                duration_ms: Some(started_at.elapsed().as_millis() as u64),
+                error_code: Some("MCP_POLICY_CORRUPTED".into()),
+                private_session: early_private,
+                ..Default::default()
+            });
             return McpControlRpcResponse::err(
                 "MCP_POLICY_CORRUPTED",
                 format!(
@@ -1116,29 +1543,57 @@ impl McpRuntime {
         ) {
             Ok(t) => t,
             Err((code, msg)) => {
-                let _ = self.store.append_mcp_audit_log(
-                    &client.id,
-                    tool_name,
-                    &args_str,
-                    &format!("error:{code}"),
-                    session_id_opt.as_deref(),
-                );
+                let _ = self.store.append_rich_mcp_audit_log(McpAuditInsert {
+                    actor_kind: "mcp".into(),
+                    client_id: client.id.clone(),
+                    client_name: Some(client.client_name.clone()),
+                    tool: tool_name.to_string(),
+                    params_summary: safe_params,
+                    result_status: format!("error:{code}"),
+                    session_id: session_id_opt,
+                    execution_outcome: Some("failed".into()),
+                    duration_ms: Some(started_at.elapsed().as_millis() as u64),
+                    error_code: Some(code.to_string()),
+                    private_session: early_private,
+                    ..Default::default()
+                });
                 return McpControlRpcResponse::err(code, msg);
             }
         };
 
+        let target_hosts = resolved_targets.affected_host_labels();
+        let max_env = resolved_targets.max_env().map(|e| e.as_str().to_string());
+        let resolved_private =
+            early_private || self.compute_involves_private(&args, Some(&resolved_targets), None);
+
         if let McpPolicyDecision::Deny { code, message } =
             evaluate_mcp_policy(&self.store, &client, tool_name, &args, &resolved_targets)
         {
-            let _ = self.store.append_mcp_audit_log(
-                &client.id,
-                tool_name,
-                &args_str,
-                &format!("denied:{code}"),
-                session_id_opt.as_deref(),
-            );
+            let _ = self.store.append_rich_mcp_audit_log(McpAuditInsert {
+                actor_kind: "mcp".into(),
+                client_id: client.id.clone(),
+                client_name: Some(client.client_name.clone()),
+                tool: tool_name.to_string(),
+                params_summary: safe_params,
+                result_status: format!("denied:{code}"),
+                session_id: session_id_opt,
+                target_hosts,
+                max_env,
+                execution_outcome: Some("denied".into()),
+                duration_ms: Some(started_at.elapsed().as_millis() as u64),
+                error_code: Some(code.to_string()),
+                private_session: resolved_private,
+                ..Default::default()
+            });
             return McpControlRpcResponse::err(code, message);
         }
+
+        let mut call_ctx = ToolCallContext {
+            rpc_deadline,
+            approval_timeout_secs: settings.approval_timeout_secs,
+            exec_permit: None,
+            audit: ToolAuditMetadata::default(),
+        };
 
         let outcome = self
             .execute_authorized_tool(
@@ -1148,7 +1603,7 @@ impl McpRuntime {
                 &args,
                 &resolved_targets,
                 settings,
-                rpc_deadline,
+                &mut call_ctx,
             )
             .await;
 
@@ -1168,13 +1623,64 @@ impl McpRuntime {
                 .and_then(|v| v.as_str())
                 .map(str::to_string)
         });
-        let _ = self.store.append_mcp_audit_log(
-            &client.id,
-            tool_name,
-            &args_str,
-            &audit_status,
-            eff_session_id.as_deref(),
+        let involves_private = resolved_private
+            || self.compute_involves_private(
+                &args,
+                Some(&resolved_targets),
+                eff_session_id.as_deref(),
+            );
+        let execution_outcome = call_ctx.audit.execution_outcome_override.clone().unwrap_or_else(
+            || {
+                if !outcome.ok {
+                    match outcome.error_code.as_deref() {
+                        Some("USER_DECLINED")
+                        | Some("SCOPE_DENIED")
+                        | Some("PROD_ACCESS_DENIED")
+                        | Some("MCP_TARGET_DENIED")
+                        | Some("POLICY_CHANGED_DURING_APPROVAL") => "denied".into(),
+                        Some("APPROVAL_TIMEOUT") | Some("RPC_BUDGET_EXCEEDED") => {
+                            "timed_out".into()
+                        }
+                        _ => infer_execution_outcome(&audit_status),
+                    }
+                } else {
+                    "succeeded".into()
+                }
+            },
         );
+        let duration_ms = started_at.elapsed().as_millis() as u64;
+
+        let audit_saved = self.store.append_rich_mcp_audit_log(McpAuditInsert {
+            actor_kind: "mcp".into(),
+            client_id: client.id.clone(),
+            client_name: Some(client.client_name.clone()),
+            tool: tool_name.to_string(),
+            params_summary: safe_params,
+            result_status: audit_status,
+            session_id: eff_session_id,
+            target_hosts,
+            max_env,
+            approval_outcome: call_ctx.audit.approval_outcome.take(),
+            execution_outcome: Some(execution_outcome),
+            failed_host_count: call_ctx.audit.failed_host_count,
+            unknown_host_count: call_ctx.audit.unknown_host_count,
+            pending_verify_count: call_ctx.audit.pending_verify_count,
+            duration_ms: Some(duration_ms),
+            change_stats: call_ctx.audit.change_stats.take(),
+            rollback_id: call_ctx.audit.rollback_id.take(),
+            pending_verify_ids: std::mem::take(&mut call_ctx.audit.pending_verify_ids),
+            error_code: outcome.error_code.clone(),
+            private_session: involves_private,
+        });
+
+        // Store run-scoped redacted Diff ONLY for non-private sessions (D2 / P1-5)
+        if !involves_private
+            && let (Ok(audit_rec), Some(pending_diff)) =
+                (audit_saved, call_ctx.audit.runtime_diff.take())
+        {
+            self.runtime_diffs
+                .insert(audit_rec.id, audit_rec.ts, pending_diff, false);
+        }
 
         outcome
     }
@@ -1192,7 +1698,7 @@ impl McpRuntime {
         session_id: Option<String>,
         summary: String,
         raw_command_for_allowlist: Option<&str>,
-        timeout_secs: u64,
+        call_ctx: &mut ToolCallContext,
     ) -> Result<(), (&'static str, String)> {
         let policy = self
             .store
@@ -1218,6 +1724,7 @@ impl McpRuntime {
                 && tool != "export_config"
                 && tool != "import_config"
             {
+                call_ctx.audit.approval_outcome = Some("auto".into());
                 return Ok(());
             }
 
@@ -1228,11 +1735,13 @@ impl McpRuntime {
                     tool,
                     "connect_host" | "open_group_split" | "open_sftp" | "get_group_stats"
                 ) {
+                    call_ctx.audit.approval_outcome = Some("auto".into());
                     return Ok(());
                 }
                 if matches!(tool, "run_command" | "broadcast_command")
                     && raw_command_for_allowlist.is_some_and(is_safe_readonly_command)
                 {
+                    call_ctx.audit.approval_outcome = Some("auto".into());
                     return Ok(());
                 }
             }
@@ -1267,6 +1776,7 @@ impl McpRuntime {
                         if prefixes.iter().any(|p| {
                             cmd_trim == p || cmd_trim.starts_with(&format!("{p} "))
                         }) {
+                            call_ctx.audit.approval_outcome = Some("auto".into());
                             return Ok(());
                         }
                     }
@@ -1282,7 +1792,12 @@ impl McpRuntime {
         let allow_trust_client =
             !is_prod && !is_unknown && !has_forced_approve && !dangerous && !catastrophic;
         let expected_prefix = suggested_prefix.clone();
-        let decision = self
+
+        // Decouple execution concurrency from approval queue (P2-3): release execution slot while
+        // waiting on human approval so pending approvals NEVER starve concurrent read-only tools!
+        drop(call_ctx.exec_permit.take());
+
+        let decision = match self
             .request_ui_approval(
                 McpApprovalKind::ToolConfirm {
                     client_id: client_id.to_string(),
@@ -1300,9 +1815,30 @@ impl McpRuntime {
                     affected_hosts,
                     allow_trust_client,
                 },
-                timeout_secs,
+                call_ctx.approval_timeout_secs,
+                Some(call_ctx.rpc_deadline),
             )
-            .await?;
+            .await
+        {
+            Ok(d) => {
+                call_ctx.audit.approval_outcome = Some("approved".into());
+                d
+            }
+            Err((code, msg)) => {
+                call_ctx.audit.approval_outcome = Some(
+                    match code {
+                        "APPROVAL_TIMEOUT" | "RPC_BUDGET_EXCEEDED" => "timed_out",
+                        "SESSION_CLOSED" => "cancelled",
+                        _ => "denied",
+                    }
+                    .into(),
+                );
+                return Err((code, msg));
+            }
+        };
+
+        // Re-acquire execution slot bounded by remaining RPC budget before post-approval execution
+        call_ctx.exec_permit = Some(self.acquire_exec_permit(call_ctx.rpc_deadline).await?);
 
         // Mandatory post-approval per-target re-check (prevents TOCTOU drift while user was deciding)
         recheck_policy_after_approval(
@@ -1410,7 +1946,7 @@ mod tests {
         let before_ms = now_unix_ms();
         let rt_c = Arc::clone(&rt);
         let waiter = tokio::spawn(async move {
-            rt_c.request_ui_approval(sample_tool_confirm(), 1).await
+            rt_c.request_ui_approval(sample_tool_confirm(), 1, None).await
         });
 
         let req = tokio::time::timeout(Duration::from_secs(2), rx_req.recv())
@@ -1451,7 +1987,7 @@ mod tests {
         // 1. Normal response emits `Responded` and rejects duplicate clicks
         let rt_c = Arc::clone(&rt);
         let w1 = tokio::spawn(async move {
-            rt_c.request_ui_approval(sample_tool_confirm(), 30).await
+            rt_c.request_ui_approval(sample_tool_confirm(), 30, None).await
         });
         let req1 = rx_req.recv().await.unwrap();
         assert!(rt.respond_approval(
@@ -1476,7 +2012,7 @@ mod tests {
         // 2. Stopping MCP control server emits `ServerStopped` and fails waiter
         let rt_c = Arc::clone(&rt);
         let w2 = tokio::spawn(async move {
-            rt_c.request_ui_approval(sample_tool_confirm(), 30).await
+            rt_c.request_ui_approval(sample_tool_confirm(), 30, None).await
         });
         let req2 = rx_req.recv().await.unwrap();
         rt.stop_control_server();
@@ -1495,7 +2031,7 @@ mod tests {
         // 3. Dropping/aborting waiter task emits `Cancelled` via Drop guard
         let rt_c = Arc::clone(&rt);
         let w3 = tokio::spawn(async move {
-            rt_c.request_ui_approval(sample_tool_confirm(), 30).await
+            rt_c.request_ui_approval(sample_tool_confirm(), 30, None).await
         });
         let req3 = rx_req.recv().await.unwrap();
         w3.abort();

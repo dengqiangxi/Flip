@@ -28,7 +28,7 @@ use flip_core::cluster::health::{
 use flip_core::cluster::patch::{
     ClusterPatchExecutionReport, ClusterPatchSpec, ExecutePreparedPatchRequest,
     ManualRollbackReport, PendingVerifyRecord, PrepareClusterPatchRequest, PreparedPatchPreview,
-    RollbackBatchSummary,
+    RollbackBatchSummary, RollbackInitiator,
 };
 use flip_core::cluster::runner::{
     ClusterManager, ClusterRunRequest, ClusterTaskSnapshot, DEFAULT_CLUSTER_CONCURRENCY,
@@ -54,9 +54,13 @@ use flip_core::mcp::client::{
     import_mcp_servers_json, list_enabled_external_mcp_tools,
 };
 use flip_core::mcp::config_gen::{McpClientConfigSnippet, generate_client_config_snippet};
-use flip_core::mcp::control::{McpApprovalDecision, McpRuntime, McpServerRuntimeStatus};
+use flip_core::mcp::control::{
+    McpApprovalDecision, McpRuntime, McpServerRuntimeStatus, PendingApprovalSnapshot,
+};
+use flip_core::mcp::runtime_diff::RuntimeDiffRecord;
 use flip_core::mcp::store::{
-    McpAuditLogRecord, McpClientPolicyPatch, McpClientRecord, McpServerInput,
+    McpAuditInsert, McpAuditLogRecord, McpAuditQueryFilter, McpClientPolicyPatch, McpClientRecord,
+    McpServerInput,
 };
 use flip_core::mosh::{MoshAvailability, MoshConnectRequest, check_mosh_availability};
 use flip_core::paths::{AdvisoryLock, FlipPaths};
@@ -2081,6 +2085,16 @@ pub fn mcp_respond_approval_cmd(
 }
 
 #[tauri::command]
+pub fn mcp_list_pending_approvals_cmd(state: State<'_, AppState>) -> PendingApprovalSnapshot {
+    state.mcp.list_pending_approvals()
+}
+
+#[tauri::command]
+pub fn mcp_deny_all_pending_approvals_cmd(state: State<'_, AppState>) -> usize {
+    state.mcp.deny_all_pending_approvals()
+}
+
+#[tauri::command]
 pub fn mcp_list_clients_cmd(
     state: State<'_, AppState>,
 ) -> Result<Vec<McpClientRecord>, FlipErrorPayload> {
@@ -2135,16 +2149,35 @@ pub fn mcp_revoke_client_cmd(
 #[tauri::command]
 pub fn mcp_list_audit_logs_cmd(
     limit: Option<usize>,
+    filter: Option<McpAuditQueryFilter>,
     state: State<'_, AppState>,
 ) -> Result<Vec<McpAuditLogRecord>, FlipErrorPayload> {
-    state
+    let mut query = filter.unwrap_or_default();
+    if query.limit.is_none() {
+        query.limit = Some(limit.unwrap_or(100));
+    }
+    let mut rows = state
         .store
-        .list_mcp_audit_logs(limit.unwrap_or(100))
-        .map_err(map_err)
+        .list_mcp_audit_logs_filtered(&query)
+        .map_err(map_err)?;
+    let diffs = state.mcp.runtime_diffs();
+    for row in &mut rows {
+        row.has_runtime_diff = diffs.contains(&row.id);
+    }
+    Ok(rows)
+}
+
+#[tauri::command]
+pub fn mcp_get_runtime_diff_cmd(
+    audit_id: String,
+    state: State<'_, AppState>,
+) -> Option<RuntimeDiffRecord> {
+    state.mcp.runtime_diffs().get(&audit_id)
 }
 
 #[tauri::command]
 pub fn mcp_clear_audit_logs_cmd(state: State<'_, AppState>) -> Result<(), FlipErrorPayload> {
+    state.mcp.runtime_diffs().clear();
     state.store.clear_mcp_audit_logs().map_err(map_err)
 }
 
@@ -3979,6 +4012,174 @@ pub async fn cluster_verify_unknown_patch_cmd(
             Arc::clone(&state.sftp),
             &verify_id,
             window.label(),
+        )
+        .await
+        .map_err(map_err)
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterTakeoverMcpRollbackCmdInput {
+    pub rollback_id: String,
+    #[serde(default)]
+    pub host_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub confirmed_protected_host_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub accept_new_host_keys: Option<bool>,
+}
+
+/// GUI-only listing of active run-scoped MCP rollback batches for AI Ops Center (v0.5.0 P1-6).
+#[tauri::command]
+pub fn cluster_list_mcp_rollbacks_cmd(state: State<'_, AppState>) -> Vec<RollbackBatchSummary> {
+    state.cluster.patches().list_mcp_rollbacks()
+}
+
+/// Explicit Human GUI Takeover Rollback of an MCP-initiated patch batch (v0.5.0 P1-6).
+#[tauri::command]
+pub async fn cluster_takeover_mcp_rollback_cmd(
+    req: ClusterTakeoverMcpRollbackCmdInput,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<ManualRollbackReport, FlipErrorPayload> {
+    let started_at = Instant::now();
+    let owner_window = window.label().to_string();
+    let patches = state.cluster.patches();
+    let summary = patches
+        .get_mcp_rollback_summary(&req.rollback_id)
+        .ok_or_else(|| {
+            FlipError::NotFound(format!(
+                "MCP rollback record '{}' not found or expired",
+                req.rollback_id
+            ))
+            .to_payload()
+        })?;
+    let task_auth = req
+        .confirmed_protected_host_ids
+        .as_ref()
+        .filter(|v| !v.is_empty())
+        .map(|ids| {
+            let allowed: HashSet<String> = ids.iter().cloned().collect();
+            ClusterTaskAuthorization::new(
+                req.rollback_id.clone(),
+                owner_window.clone(),
+                req.rollback_id.clone(),
+                sha256_hex_str(&format!(
+                    "rollback:{}:{}",
+                    req.rollback_id, summary.remote_path
+                )),
+                ClusterExecMode::ExecOnly,
+                allowed,
+                std::time::Duration::from_secs(300),
+            )
+        });
+    let host_filter: Option<HashSet<String>> = req
+        .host_ids
+        .filter(|v| !v.is_empty())
+        .map(|v| v.into_iter().collect());
+
+    let report = patches
+        .takeover_mcp_rollback(
+            Arc::clone(&state.store),
+            Arc::clone(&state.sessions),
+            Arc::clone(&state.sftp),
+            &req.rollback_id,
+            &ClusterActor::HumanGui {
+                owner_window: owner_window.clone(),
+            },
+            host_filter.as_ref(),
+            task_auth.as_ref(),
+            req.accept_new_host_keys.unwrap_or(false),
+        )
+        .await
+        .map_err(map_err)?;
+
+    let (orig_client_id, orig_client_name) = match &summary.initiated_by {
+        RollbackInitiator::Mcp {
+            client_id,
+            client_name,
+        } => (client_id.clone(), client_name.clone()),
+        RollbackInitiator::HumanGui { owner_window: w } => (w.clone(), w.clone()),
+    };
+    let max_env = summary
+        .hosts
+        .iter()
+        .map(|h| h.environment)
+        .max()
+        .map(|e| e.as_str().to_string());
+    let target_hosts: Vec<String> = report
+        .results
+        .iter()
+        .map(|r| r.host_label.clone())
+        .collect();
+    let failed_total = report.conflicted + report.blocked + report.failed;
+    let exec_outcome = if report.conflicted > 0 || report.failed > 0 {
+        "rollback_failed"
+    } else if report.blocked > 0 {
+        if report.succeeded > 0 {
+            "partial_failure"
+        } else {
+            "denied"
+        }
+    } else {
+        "succeeded"
+    };
+    let _ = state.store.append_rich_mcp_audit_log(McpAuditInsert {
+        actor_kind: "human_takeover".into(),
+        client_id: format!("mcp:{orig_client_id}"),
+        client_name: Some(format!("Human Takeover ({orig_client_name})")),
+        tool: "human_takeover_rollback".into(),
+        params_summary: serde_json::json!({
+            "rollbackId": report.rollback_id,
+            "remotePath": report.remote_path,
+            "originClientId": orig_client_id,
+            "originClientName": orig_client_name,
+            "succeeded": report.succeeded,
+            "conflicted": report.conflicted,
+            "blocked": report.blocked,
+            "failed": report.failed,
+        })
+        .to_string(),
+        result_status: if failed_total == 0 {
+            "ok".into()
+        } else {
+            format!("error:{exec_outcome}")
+        },
+        target_hosts,
+        max_env,
+        approval_outcome: Some("approved".into()),
+        execution_outcome: Some(exec_outcome.into()),
+        failed_host_count: failed_total,
+        duration_ms: Some(started_at.elapsed().as_millis() as u64),
+        rollback_id: Some(report.rollback_id.clone()),
+        error_code: (report.conflicted > 0).then(|| "ROLLBACK_ABORTED_CONFLICT".into()),
+        ..Default::default()
+    });
+
+    Ok(report)
+}
+
+#[tauri::command]
+pub fn cluster_list_mcp_pending_verifies_cmd(state: State<'_, AppState>) -> Vec<PendingVerifyRecord> {
+    state.cluster.patches().list_mcp_pending_verifies()
+}
+
+#[tauri::command]
+pub async fn cluster_verify_mcp_unknown_patch_cmd(
+    verify_id: String,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<PendingVerifyRecord, FlipErrorPayload> {
+    let owner_window = window.label().to_string();
+    state
+        .cluster
+        .patches()
+        .takeover_verify_mcp_unknown_patch(
+            Arc::clone(&state.store),
+            Arc::clone(&state.sessions),
+            Arc::clone(&state.sftp),
+            &verify_id,
+            &ClusterActor::HumanGui { owner_window },
         )
         .await
         .map_err(map_err)

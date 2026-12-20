@@ -3,6 +3,7 @@ pub mod config_gen;
 pub mod control;
 pub mod policy;
 pub mod proxy;
+pub mod runtime_diff;
 pub mod store;
 
 use std::fs::{self, OpenOptions};
@@ -35,7 +36,9 @@ pub const ALL_MCP_SCOPES: &[&str] = &[
 pub const DEFAULT_MINIMAL_SCOPES: &[&str] = &["hosts:read", "sessions:read"];
 
 pub const MAX_AUDIT_SUMMARY_BYTES: usize = 1024;
+pub const MAX_AUDIT_ALLOWLIST_SUMMARY_BYTES: usize = 2048;
 pub const MAX_GLOBAL_MCP_CONCURRENCY: usize = 4;
+pub const MAX_PENDING_MCP_APPROVALS: usize = 16;
 
 /// Constant-time byte comparison to prevent timing leaks on Bearer tokens (§6.16A).
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -499,6 +502,244 @@ fn mask_json_string_field(input: &str, key: &str) -> String {
     }
     walk(&mut val, &key.to_ascii_lowercase());
     serde_json::to_string(&val).unwrap_or_else(|_| input.to_string())
+}
+
+fn redacted_truncated_string(raw: &str, max_bytes: usize) -> String {
+    let cleaned = crate::redact::redact_text(raw, &[]).redacted_text;
+    if cleaned.len() <= max_bytes {
+        cleaned
+    } else {
+        let (cut, _) =
+            crate::redact::truncate_preserving_redaction(&cleaned, max_bytes.saturating_sub(3));
+        format!("{cut}...")
+    }
+}
+
+/// Strict per-tool allowlisted parameter summarizer for `mcp_audit_log` (v0.5.0 P1-5).
+///
+/// Guarantees that raw file contents (`content`), patch hunks (`oldText`, `newText`, `edits`),
+/// raw terminal keystrokes (`send_input.data`), and config bundle payloads NEVER reach SQLite.
+pub fn summarize_tool_params_allowlist(tool: &str, args: &serde_json::Value) -> String {
+    let mut out = serde_json::Map::new();
+    let copy_str = |out: &mut serde_json::Map<String, serde_json::Value>, key: &str, max: usize| {
+        if let Some(s) = args.get(key).and_then(|v| v.as_str()) {
+            out.insert(
+                key.to_string(),
+                serde_json::Value::String(redacted_truncated_string(s, max)),
+            );
+        }
+    };
+    let copy_bool = |out: &mut serde_json::Map<String, serde_json::Value>, key: &str| {
+        if let Some(b) = args.get(key).and_then(|v| v.as_bool()) {
+            out.insert(key.to_string(), serde_json::Value::Bool(b));
+        }
+    };
+    let copy_u64 = |out: &mut serde_json::Map<String, serde_json::Value>, key: &str| {
+        if let Some(n) = args.get(key).and_then(|v| v.as_u64()) {
+            out.insert(key.to_string(), serde_json::Value::Number(n.into()));
+        }
+    };
+    let copy_arr_len =
+        |out: &mut serde_json::Map<String, serde_json::Value>, src_key: &str, dst_key: &str| {
+            if let Some(arr) = args.get(src_key).and_then(|v| v.as_array()) {
+                out.insert(
+                    dst_key.to_string(),
+                    serde_json::Value::Number((arr.len() as u64).into()),
+                );
+            }
+        };
+
+    match tool {
+        "sftp_write_file" => {
+            copy_str(&mut out, "sftpId", 128);
+            copy_str(&mut out, "remotePath", 256);
+            if let Some(c) = args.get("content").and_then(|v| v.as_str()) {
+                out.insert(
+                    "contentBytes".into(),
+                    serde_json::Value::Number((c.len() as u64).into()),
+                );
+            }
+            copy_bool(&mut out, "backup");
+        }
+        "sftp_patch_file" => {
+            copy_str(&mut out, "sftpId", 128);
+            copy_str(&mut out, "remotePath", 256);
+            let hunk_count = args
+                .get("edits")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or_else(|| {
+                    if args.get("oldText").is_some() || args.get("newText").is_some() {
+                        1
+                    } else {
+                        0
+                    }
+                });
+            out.insert(
+                "hunkCount".into(),
+                serde_json::Value::Number((hunk_count as u64).into()),
+            );
+            copy_bool(&mut out, "backup");
+        }
+        "broadcast_sftp_patch" => {
+            copy_str(&mut out, "group", 128);
+            copy_arr_len(&mut out, "hostIds", "hostIdsCount");
+            copy_str(&mut out, "remotePath", 256);
+            let hunk_count = args
+                .get("edits")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or_else(|| {
+                    if args.get("oldText").is_some() || args.get("newText").is_some() {
+                        1
+                    } else {
+                        0
+                    }
+                });
+            out.insert(
+                "hunkCount".into(),
+                serde_json::Value::Number((hunk_count as u64).into()),
+            );
+            copy_str(&mut out, "strategy", 32);
+            copy_bool(&mut out, "failFast");
+            copy_bool(&mut out, "backup");
+            copy_bool(&mut out, "abortOnPrecheckFail");
+            copy_bool(&mut out, "rollbackOnVerifyFail");
+            copy_bool(&mut out, "rollbackOnVerifyTimeout");
+            copy_str(&mut out, "verifyCommand", 256);
+        }
+        "send_input" => {
+            copy_str(&mut out, "sessionId", 128);
+            let byte_len = args
+                .get("data")
+                .and_then(|v| v.as_str())
+                .map(|s| s.len())
+                .unwrap_or(0);
+            out.insert(
+                "byteLen".into(),
+                serde_json::Value::Number((byte_len as u64).into()),
+            );
+            // Explicitly NEVER record `send_input.data` (could contain passwords / interactive secrets).
+        }
+        "run_command" => {
+            copy_str(&mut out, "sessionId", 128);
+            copy_str(&mut out, "command", 512);
+            copy_u64(&mut out, "timeoutSecs");
+        }
+        "broadcast_command" => {
+            copy_str(&mut out, "group", 128);
+            copy_arr_len(&mut out, "hostIds", "hostIdsCount");
+            copy_arr_len(&mut out, "sessionIds", "sessionIdsCount");
+            copy_str(&mut out, "command", 512);
+            copy_str(&mut out, "execMode", 32);
+            copy_str(&mut out, "strategy", 32);
+            copy_bool(&mut out, "failFast");
+            copy_bool(&mut out, "autoConnect");
+            copy_u64(&mut out, "timeoutSecs");
+        }
+        "get_group_stats" => {
+            copy_str(&mut out, "group", 128);
+            copy_arr_len(&mut out, "hostIds", "hostIdsCount");
+            copy_arr_len(&mut out, "sessionIds", "sessionIdsCount");
+            copy_bool(&mut out, "onDemandConnect");
+            copy_bool(&mut out, "includeAccurateCpu");
+            copy_bool(&mut out, "includeSubgroups");
+        }
+        "open_group_split" => {
+            copy_str(&mut out, "group", 128);
+            copy_arr_len(&mut out, "hostIds", "hostIdsCount");
+            copy_str(&mut out, "direction", 32);
+            copy_bool(&mut out, "enableBroadcast");
+            copy_bool(&mut out, "bringToFront");
+        }
+        "connect_host" | "open_sftp" | "get_host" | "get_host_stats" | "get_host_knowledge" => {
+            copy_str(&mut out, "hostId", 128);
+            copy_str(&mut out, "host", 128);
+            copy_str(&mut out, "reuseSessionId", 128);
+            copy_bool(&mut out, "bringToFront");
+            copy_bool(&mut out, "includeAccurateCpu");
+        }
+        "open_local_terminal" => {
+            copy_str(&mut out, "shell", 128);
+            copy_str(&mut out, "cwd", 256);
+            copy_bool(&mut out, "bringToFront");
+        }
+        "close_session" | "focus_session" | "resize_session" | "read_terminal_output" => {
+            copy_str(&mut out, "sessionId", 128);
+            copy_u64(&mut out, "cols");
+            copy_u64(&mut out, "rows");
+            copy_u64(&mut out, "lines");
+            copy_bool(&mut out, "bringToFront");
+        }
+        "close_sftp" | "sftp_list" | "sftp_read_file" => {
+            copy_str(&mut out, "sftpId", 128);
+            copy_str(&mut out, "remotePath", 256);
+            copy_u64(&mut out, "maxBytes");
+        }
+        "start_port_forward" | "stop_port_forward" => {
+            copy_str(&mut out, "ruleId", 128);
+            copy_str(&mut out, "hostId", 128);
+        }
+        "list_hosts" | "list_groups" | "list_sessions" | "list_sftp_sessions"
+        | "list_port_forwards" | "list_snippets" | "list_session_logs"
+        | "search_command_history" | "read_session_log" => {
+            copy_str(&mut out, "hostId", 128);
+            copy_str(&mut out, "group", 128);
+            copy_str(&mut out, "logId", 128);
+            copy_str(&mut out, "query", 128);
+            copy_str(&mut out, "search", 128);
+            copy_u64(&mut out, "limit");
+            copy_u64(&mut out, "tailBytes");
+        }
+        "export_config" | "import_config" => {
+            copy_str(&mut out, "mode", 64);
+            copy_bool(&mut out, "includeSecrets");
+        }
+        other if other.starts_with("resource:") => {
+            copy_str(&mut out, "uri", 256);
+        }
+        _ => {
+            if let Some(obj) = args.as_object() {
+                let mut keys: Vec<serde_json::Value> = obj
+                    .keys()
+                    .take(24)
+                    .map(|k| serde_json::Value::String(k.clone()))
+                    .collect();
+                keys.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+                out.insert("argKeys".into(), serde_json::Value::Array(keys));
+            }
+        }
+    }
+
+    let raw_json = serde_json::to_string(&serde_json::Value::Object(out))
+        .unwrap_or_else(|_| "{}".to_string());
+    let cleaned = crate::redact::redact_text(&raw_json, &[]).redacted_text;
+    if cleaned.len() > MAX_AUDIT_ALLOWLIST_SUMMARY_BYTES {
+        let (cut, _) = crate::redact::truncate_preserving_redaction(
+            &cleaned,
+            MAX_AUDIT_ALLOWLIST_SUMMARY_BYTES.saturating_sub(3),
+        );
+        format!("{cut}...")
+    } else {
+        cleaned
+    }
+}
+
+/// Count added (`+`) and removed (`-`) lines inside a unified diff preview (ignoring `+++`/`---` headers).
+pub fn count_unified_diff_lines(diff: &str) -> (usize, usize) {
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    for line in diff.lines() {
+        if line.starts_with("+++") || line.starts_with("---") {
+            continue;
+        }
+        if line.starts_with('+') {
+            added += 1;
+        } else if line.starts_with('-') {
+            removed += 1;
+        }
+    }
+    (added, removed)
 }
 
 /// Client identity gathered for stdio (ancestor process walk skipping shell wrappers)

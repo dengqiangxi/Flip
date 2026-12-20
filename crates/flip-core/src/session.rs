@@ -748,6 +748,13 @@ impl SessionManager {
         Ok(log_id)
     }
 
+    /// Return `true` if `session_id` currently exists and is marked private.
+    pub fn is_session_private(&self, session_id: &str) -> bool {
+        let map = self.sessions.lock().unwrap();
+        map.get(session_id)
+            .is_some_and(|rt| rt.info.lock().unwrap().private_mode)
+    }
+
     /// Toggle ephemeral private mode on a running session.
     /// When enabling private mode: immediately stops any active recording (optionally deleting the
     /// prior partial recording file + SQLite row), clears in-memory command blocks & connection logs,

@@ -632,6 +632,13 @@ impl SftpManager {
         Ok(())
     }
 
+    /// Return `true` if `sftp_id` currently exists and is marked private.
+    pub fn is_session_private(&self, sftp_id: &str) -> bool {
+        let map = self.sessions.lock().unwrap();
+        map.get(sftp_id)
+            .is_some_and(|active| active.private_mode.load(Ordering::Acquire))
+    }
+
     /// Return the `sftp_id` of an active NON-PRIVATE SFTP session for `host_id`.
     /// Private sessions (e.g., opened from a private terminal) are strictly excluded so normal
     /// cluster patch / rollback / verification tasks never implicitly reuse them.

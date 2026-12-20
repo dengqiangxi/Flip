@@ -292,12 +292,45 @@ pub struct RollbackHostSummary {
     pub rolled_back_at: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RollbackInitiator {
+    HumanGui {
+        #[serde(rename = "ownerWindow")]
+        owner_window: String,
+    },
+    Mcp {
+        #[serde(rename = "clientId")]
+        client_id: String,
+        #[serde(rename = "clientName")]
+        client_name: String,
+    },
+}
+
+impl RollbackInitiator {
+    fn from_actor(actor: &ClusterActor) -> Self {
+        match actor {
+            ClusterActor::HumanGui { owner_window } => Self::HumanGui {
+                owner_window: owner_window.clone(),
+            },
+            ClusterActor::McpClient {
+                client_id,
+                client_name,
+            } => Self::Mcp {
+                client_id: client_id.clone(),
+                client_name: client_name.clone(),
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RollbackBatchSummary {
     pub rollback_id: String,
     pub task_id: String,
     pub owner_window: String,
+    pub initiated_by: RollbackInitiator,
     pub created_at: String,
     pub expires_at_ms: u64,
     pub remote_path: String,
@@ -336,6 +369,8 @@ pub struct ManualRollbackHostOutcome {
 pub struct ManualRollbackReport {
     pub rollback_id: String,
     pub remote_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initiated_by: Option<RollbackInitiator>,
     pub succeeded: usize,
     pub conflicted: usize,
     pub blocked: usize,
@@ -488,6 +523,7 @@ struct RollbackBatchRecord {
     rollback_id: String,
     task_id: String,
     owner_window: String,
+    initiated_by: RollbackInitiator,
     created_at_iso: String,
     expires_at: Instant,
     expires_at_ms: u64,
@@ -519,6 +555,7 @@ impl RollbackBatchRecord {
             rollback_id: self.rollback_id.clone(),
             task_id: self.task_id.clone(),
             owner_window: self.owner_window.clone(),
+            initiated_by: self.initiated_by.clone(),
             created_at: self.created_at_iso.clone(),
             expires_at_ms: self.expires_at_ms,
             remote_path: self.remote_path.clone(),
@@ -709,6 +746,7 @@ impl ClusterPatchManager {
         reservation: Option<CapacityReservationGuard>,
         task_id: String,
         owner_window: String,
+        initiated_by: RollbackInitiator,
         remote_path: String,
         entries: Vec<RollbackHostEntry>,
     ) -> Option<String> {
@@ -745,6 +783,7 @@ impl ClusterPatchManager {
             rollback_id: rollback_id.clone(),
             task_id,
             owner_window,
+            initiated_by,
             created_at_iso: now_iso_utc(),
             expires_at: Instant::now() + self.rollback_ttl,
             expires_at_ms: unix_ms_after(self.rollback_ttl),
@@ -798,6 +837,43 @@ impl ClusterPatchManager {
         q.iter()
             .rev()
             .filter(|r| r.owner_window == owner_window)
+            .cloned()
+            .collect()
+    }
+
+    /// GUI-only listing of active run-scoped MCP rollback batches (strictly `initiated_by == Mcp`,
+    /// never exposes another GUI window's rollbacks; v0.5.0 P1-6).
+    pub fn list_mcp_rollbacks(&self) -> Vec<RollbackBatchSummary> {
+        let mut inner = self.rollbacks.lock().unwrap();
+        Self::purge_expired_rollbacks(&mut inner);
+        inner
+            .batches
+            .iter()
+            .rev()
+            .filter(|b| matches!(b.initiated_by, RollbackInitiator::Mcp { .. }))
+            .map(RollbackBatchRecord::to_summary)
+            .collect()
+    }
+
+    pub fn get_mcp_rollback_summary(&self, rollback_id: &str) -> Option<RollbackBatchSummary> {
+        let mut inner = self.rollbacks.lock().unwrap();
+        Self::purge_expired_rollbacks(&mut inner);
+        inner
+            .batches
+            .iter()
+            .find(|b| {
+                b.rollback_id == rollback_id
+                    && matches!(b.initiated_by, RollbackInitiator::Mcp { .. })
+            })
+            .map(RollbackBatchRecord::to_summary)
+    }
+
+    /// GUI-only listing of active `PendingVerifyRecord` entries created by MCP patch executions.
+    pub fn list_mcp_pending_verifies(&self) -> Vec<PendingVerifyRecord> {
+        let q = self.pending_verifies.lock().unwrap();
+        q.iter()
+            .rev()
+            .filter(|r| r.owner_window.starts_with("mcp:"))
             .cloned()
             .collect()
     }
@@ -1510,6 +1586,7 @@ impl ClusterPatchManager {
             reservation,
             task_id.clone(),
             stored.owner_window.clone(),
+            RollbackInitiator::from_actor(&stored.actor),
             stored.remote_path.clone(),
             rollback_entries,
         );
@@ -1598,8 +1675,8 @@ impl ClusterPatchManager {
     }
 
     /// Manual one-click rollback using an independent run-scoped `RollbackRecord`.
-    /// Re-verifies caller permissions, connection identity snapshot, and remote SHA-256 == writtenSha256
-    /// (`ROLLBACK_ABORTED_CONFLICT` on any third-party modification).
+    /// Strictly isolated to `owner_window`. Re-verifies caller permissions, connection identity
+    /// snapshot, and remote SHA-256 == writtenSha256 (`ROLLBACK_ABORTED_CONFLICT` on any external edit).
     #[allow(clippy::too_many_arguments)]
     pub async fn rollback_patch_batch(
         &self,
@@ -1612,9 +1689,99 @@ impl ClusterPatchManager {
         host_filter: Option<&HashSet<String>>,
         task_auth: Option<&ClusterTaskAuthorization>,
     ) -> FlipResult<ManualRollbackReport> {
+        self.execute_rollback_batch_internal(
+            store,
+            sessions,
+            sftp,
+            rollback_id,
+            owner_window,
+            false,
+            actor,
+            host_filter,
+            task_auth,
+            false,
+        )
+        .await
+    }
+
+    /// Explicit Human GUI Takeover Rollback for a run-scoped MCP patch batch (v0.5.0 P1-6).
+    ///
+    /// Security invariants:
+    /// - Caller MUST be `ClusterActor::HumanGui` (MCP clients are strictly denied `MCP_TAKEOVER_FORBIDDEN`).
+    /// - Target batch MUST have `initiated_by == RollbackInitiator::Mcp { .. }` (GUI window A can
+    ///   NEVER use takeover to touch GUI window B's private rollback records).
+    /// - Preserves original `initiated_by` attribution on the returned report.
+    /// - Re-runs frozen connection identity check, live protection mode & GUI task authorization,
+    ///   and remote SHA-256 third-party edit conflict detection (`ROLLBACK_ABORTED_CONFLICT`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn takeover_mcp_rollback(
+        &self,
+        store: Arc<Store>,
+        sessions: Arc<SessionManager>,
+        sftp: Arc<SftpManager>,
+        rollback_id: &str,
+        actor: &ClusterActor,
+        host_filter: Option<&HashSet<String>>,
+        task_auth: Option<&ClusterTaskAuthorization>,
+        accept_new_host_keys: bool,
+    ) -> FlipResult<ManualRollbackReport> {
+        if !matches!(actor, ClusterActor::HumanGui { .. }) {
+            return Err(FlipError::PolicyDenied {
+                code: "MCP_TAKEOVER_FORBIDDEN".into(),
+                stage: "takeover_mcp_rollback".into(),
+                message: "Only HumanGui may execute takeover rollback for MCP patch batches".into(),
+            });
+        }
+        let mcp_owner_window = {
+            let mut inner = self.rollbacks.lock().unwrap();
+            Self::purge_expired_rollbacks(&mut inner);
+            inner
+                .batches
+                .iter()
+                .find(|b| {
+                    b.rollback_id == rollback_id
+                        && matches!(b.initiated_by, RollbackInitiator::Mcp { .. })
+                })
+                .map(|b| b.owner_window.clone())
+                .ok_or_else(|| {
+                    FlipError::NotFound(format!(
+                        "MCP rollback record '{rollback_id}' not found or expired"
+                    ))
+                })?
+        };
+        self.execute_rollback_batch_internal(
+            store,
+            sessions,
+            sftp,
+            rollback_id,
+            &mcp_owner_window,
+            true,
+            actor,
+            host_filter,
+            task_auth,
+            accept_new_host_keys,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_rollback_batch_internal(
+        &self,
+        store: Arc<Store>,
+        sessions: Arc<SessionManager>,
+        sftp: Arc<SftpManager>,
+        rollback_id: &str,
+        batch_owner_window: &str,
+        require_mcp_origin: bool,
+        actor: &ClusterActor,
+        host_filter: Option<&HashSet<String>>,
+        task_auth: Option<&ClusterTaskAuthorization>,
+        accept_new_host_keys: bool,
+    ) -> FlipResult<ManualRollbackReport> {
         // Snapshot the rollback targets cleanly without holding lock across awaits
-        let (remote_path, items): (
+        let (remote_path, initiated_by, items): (
             String,
+            RollbackInitiator,
             Vec<(
                 usize,
                 String,
@@ -1632,13 +1799,14 @@ impl ClusterPatchManager {
         ) = {
             let mut inner = self.rollbacks.lock().unwrap();
             Self::purge_expired_rollbacks(&mut inner);
-            let Some(batch) = inner
-                .batches
-                .iter()
-                .find(|b| b.rollback_id == rollback_id && b.owner_window == owner_window)
-            else {
+            let Some(batch) = inner.batches.iter().find(|b| {
+                b.rollback_id == rollback_id
+                    && b.owner_window == batch_owner_window
+                    && (!require_mcp_origin
+                        || matches!(b.initiated_by, RollbackInitiator::Mcp { .. }))
+            }) else {
                 return Err(FlipError::NotFound(format!(
-                    "rollback record '{rollback_id}' not found or expired for window '{owner_window}'"
+                    "rollback record '{rollback_id}' not found or expired for window '{batch_owner_window}'"
                 )));
             };
             let list = batch
@@ -1663,7 +1831,7 @@ impl ClusterPatchManager {
                     )
                 })
                 .collect();
-            (batch.remote_path.clone(), list)
+            (batch.remote_path.clone(), batch.initiated_by.clone(), list)
         };
 
         let write_caller = match actor {
@@ -1762,12 +1930,14 @@ impl ClusterPatchManager {
                 continue;
             }
 
-            // 3. Open or reuse non-private SFTP channel
-            let (sftp_id, created_new) = match open_or_reuse_non_private_host_sftp(
+            // 3. Open or reuse non-private SFTP channel (TOFU opt-in honored only for HumanGui)
+            let allow_tofu = accept_new_host_keys && matches!(actor, ClusterActor::HumanGui { .. });
+            let (sftp_id, created_new) = match open_or_reuse_non_private_host_sftp_with_tofu(
                 Arc::clone(&store),
                 Arc::clone(&sessions),
                 Arc::clone(&sftp),
                 &host_id,
+                allow_tofu,
             )
             .await
             {
@@ -1920,7 +2090,7 @@ impl ClusterPatchManager {
             if let Some(batch) = inner
                 .batches
                 .iter_mut()
-                .find(|b| b.rollback_id == rollback_id && b.owner_window == owner_window)
+                .find(|b| b.rollback_id == rollback_id && b.owner_window == batch_owner_window)
             {
                 for idx in rolled_back_indices {
                     if let Some(h) = batch.hosts.get_mut(idx) {
@@ -1951,12 +2121,44 @@ impl ClusterPatchManager {
         Ok(ManualRollbackReport {
             rollback_id: rollback_id.to_string(),
             remote_path,
+            initiated_by: Some(initiated_by),
             succeeded,
             conflicted,
             blocked,
             failed,
             results,
         })
+    }
+
+    /// Human GUI takeover verification for an MCP-originated `PendingVerifyRecord`.
+    pub async fn takeover_verify_mcp_unknown_patch(
+        &self,
+        store: Arc<Store>,
+        sessions: Arc<SessionManager>,
+        sftp: Arc<SftpManager>,
+        verify_id: &str,
+        actor: &ClusterActor,
+    ) -> FlipResult<PendingVerifyRecord> {
+        if !matches!(actor, ClusterActor::HumanGui { .. }) {
+            return Err(FlipError::PolicyDenied {
+                code: "MCP_TAKEOVER_FORBIDDEN".into(),
+                stage: "takeover_verify_mcp_unknown_patch".into(),
+                message: "Only HumanGui may verify MCP pending-verify records".into(),
+            });
+        }
+        let mcp_owner = {
+            let q = self.pending_verifies.lock().unwrap();
+            q.iter()
+                .find(|r| r.verify_id == verify_id && r.owner_window.starts_with("mcp:"))
+                .map(|r| r.owner_window.clone())
+                .ok_or_else(|| {
+                    FlipError::NotFound(format!(
+                        "MCP pending verify record '{verify_id}' not found"
+                    ))
+                })?
+        };
+        self.verify_unknown_patch_target(store, sessions, sftp, verify_id, &mcp_owner)
+            .await
     }
 
     /// Re-verify a `PendingVerifyRecord` created by `SFTP_REPLACE_OUTCOME_UNKNOWN` against live

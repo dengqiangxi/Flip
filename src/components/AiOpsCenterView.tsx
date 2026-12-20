@@ -1,0 +1,781 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  Activity,
+  FileDiff,
+  RefreshCw,
+  RotateCcw,
+  Settings,
+  ShieldAlert,
+  ShieldCheck,
+  Trash2,
+} from 'lucide-react';
+import type {
+  HostRecord,
+  ManualRollbackReport,
+  McpApprovalDecision,
+  McpApprovalRequest,
+  McpAuditLogRecord,
+  PendingVerifyRecord,
+  RollbackBatchSummary,
+  RuntimeDiffRecord,
+} from '../types';
+import type { I18nKey } from '../lib/i18n';
+import {
+  clusterListMcpPendingVerifies,
+  clusterListMcpRollbacks,
+  clusterTakeoverMcpRollback,
+  clusterVerifyMcpUnknownPatch,
+  mcpClearAuditLogs,
+  mcpGetRuntimeDiff,
+  mcpListAuditLogs,
+} from '../lib/ipc';
+import { computeApprovalRemainingSecs } from '../lib/mcpApproval';
+
+interface AiOpsCenterViewProps {
+  pendingQueue: McpApprovalRequest[];
+  hosts: HostRecord[];
+  t: (key: I18nKey) => string;
+  onInspectApproval: (requestId: string) => void;
+  onRespondApproval: (requestId: string, decision: McpApprovalDecision) => Promise<void>;
+  onDenyAllApprovals: () => Promise<void>;
+  onOpenMcpSettings: () => void;
+  onToast: (msg: string, tone?: 'info' | 'ok' | 'warn' | 'danger') => void;
+}
+
+type AiOpsTab = 'queue' | 'timeline' | 'rollbacks';
+
+function formatEpochSec(ts: string): string {
+  const n = Number(ts);
+  if (!Number.isFinite(n) || n <= 0) return ts;
+  return new Date(n * 1000).toLocaleString();
+}
+
+function outcomeTone(outcome?: string): string {
+  switch (outcome) {
+    case 'succeeded':
+      return 'text-ok';
+    case 'partial_failure':
+    case 'outcome_unknown':
+    case 'pending_verify':
+    case 'timed_out':
+      return 'text-warn';
+    case 'rollback_failed':
+    case 'failed':
+    case 'denied':
+      return 'text-danger';
+    default:
+      return '';
+  }
+}
+
+export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
+  pendingQueue,
+  hosts,
+  t,
+  onInspectApproval,
+  onRespondApproval,
+  onDenyAllApprovals,
+  onOpenMcpSettings,
+  onToast,
+}) => {
+  const [tab, setTab] = useState<AiOpsTab>(pendingQueue.length > 0 ? 'queue' : 'timeline');
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [loading, setLoading] = useState(false);
+
+  // Activity Timeline state
+  const [auditLogs, setAuditLogs] = useState<McpAuditLogRecord[]>([]);
+  const [actorFilter, setActorFilter] = useState<string>('all');
+  const [outcomeFilter, setOutcomeFilter] = useState<string>('all');
+  const [envFilter, setEnvFilter] = useState<string>('all');
+  const [searchText, setSearchText] = useState<string>('');
+
+  // Runtime Diff modal state
+  const [activeDiff, setActiveDiff] = useState<RuntimeDiffRecord | null>(null);
+  const [diffLoadingId, setDiffLoadingId] = useState<string | null>(null);
+
+  // MCP Rollbacks & Pending Verifies state
+  const [mcpRollbacks, setMcpRollbacks] = useState<RollbackBatchSummary[]>([]);
+  const [mcpVerifies, setMcpVerifies] = useState<PendingVerifyRecord[]>([]);
+  const [takeoverTarget, setTakeoverTarget] = useState<RollbackBatchSummary | null>(null);
+  const [takeoverProtectedAck, setTakeoverProtectedAck] = useState(false);
+  const [takeoverTofu, setTakeoverTofu] = useState(false);
+  const [takeoverBusy, setTakeoverBusy] = useState(false);
+  const [lastRollbackReport, setLastRollbackReport] = useState<ManualRollbackReport | null>(null);
+  const [verifyingId, setVerifyingId] = useState<string | null>(null);
+
+  const refreshData = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [logs, rollbacks, verifies] = await Promise.all([
+        mcpListAuditLogs(200, {
+          limit: 200,
+          actorKind: actorFilter === 'all' ? null : actorFilter,
+          executionOutcome: outcomeFilter === 'all' ? null : outcomeFilter,
+          maxEnv: envFilter === 'all' ? null : envFilter,
+          search: searchText.trim() || null,
+        }),
+        clusterListMcpRollbacks(),
+        clusterListMcpPendingVerifies(),
+      ]);
+      setAuditLogs(logs);
+      setMcpRollbacks(rollbacks);
+      setMcpVerifies(verifies);
+    } catch (err) {
+      onToast(String(err), 'danger');
+    } finally {
+      setLoading(false);
+    }
+  }, [actorFilter, outcomeFilter, envFilter, searchText, onToast]);
+
+  useEffect(() => {
+    void refreshData();
+  }, [refreshData]);
+
+  useEffect(() => {
+    if (pendingQueue.length === 0) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 500);
+    return () => window.clearInterval(id);
+  }, [pendingQueue.length]);
+
+  const handleOpenDiff = async (auditId: string) => {
+    setDiffLoadingId(auditId);
+    try {
+      const diff = await mcpGetRuntimeDiff(auditId);
+      if (!diff) {
+        onToast(t('aiOps.diffExpired'), 'warn');
+      } else {
+        setActiveDiff(diff);
+      }
+    } catch (err) {
+      onToast(String(err), 'danger');
+    } finally {
+      setDiffLoadingId(null);
+    }
+  };
+
+  const handleClearTimeline = async () => {
+    try {
+      await mcpClearAuditLogs();
+      setAuditLogs([]);
+      setActiveDiff(null);
+      onToast(t('mcp.clearAudit'), 'info');
+    } catch (err) {
+      onToast(String(err), 'danger');
+    }
+  };
+
+  const protectedHostIdsForBatch = (batch: RollbackBatchSummary): string[] => {
+    const byId = new Map(hosts.map((h) => [h.id, h]));
+    return batch.hosts
+      .filter((h) => {
+        if (h.rolledBack) return false;
+        const rec = byId.get(h.hostId);
+        const prot = rec?.effectiveProtectionMode ?? rec?.protectionMode ?? 'standard';
+        return prot === 'guarded' || prot === 'strict_readonly';
+      })
+      .map((h) => h.hostId);
+  };
+
+  const handleConfirmTakeoverRollback = async () => {
+    if (!takeoverTarget) return;
+    const protIds = protectedHostIdsForBatch(takeoverTarget);
+    if (protIds.length > 0 && !takeoverProtectedAck) {
+      return;
+    }
+    setTakeoverBusy(true);
+    try {
+      const rep = await clusterTakeoverMcpRollback({
+        rollbackId: takeoverTarget.rollbackId,
+        confirmedProtectedHostIds: protIds.length > 0 ? protIds : null,
+        acceptNewHostKeys: takeoverTofu,
+      });
+      setLastRollbackReport(rep);
+      setTakeoverTarget(null);
+      setTakeoverProtectedAck(false);
+      setTakeoverTofu(false);
+      if (rep.conflicted > 0) {
+        onToast(
+          `Rollback aborted on ${rep.conflicted} host(s) due to external modification (ROLLBACK_ABORTED_CONFLICT)`,
+          'danger',
+        );
+      } else if (rep.failed > 0 || rep.blocked > 0) {
+        onToast(
+          `Rollback partial: ${rep.succeeded} ok, ${rep.blocked} blocked, ${rep.failed} failed`,
+          'warn',
+        );
+      } else {
+        onToast(`Takeover rollback succeeded on ${rep.succeeded} host(s)`, 'ok');
+      }
+      await refreshData();
+    } catch (err) {
+      onToast((err as { detail?: string })?.detail || String(err), 'danger');
+    } finally {
+      setTakeoverBusy(false);
+    }
+  };
+
+  const handleReverify = async (verifyId: string) => {
+    setVerifyingId(verifyId);
+    try {
+      const updated = await clusterVerifyMcpUnknownPatch(verifyId);
+      setMcpVerifies((prev) => prev.map((v) => (v.verifyId === verifyId ? updated : v)));
+      onToast(`Re-verified: ${updated.lastCheck?.state ?? 'done'}`, 'info');
+    } catch (err) {
+      onToast((err as { detail?: string })?.detail || String(err), 'danger');
+    } finally {
+      setVerifyingId(null);
+    }
+  };
+
+  const activeRollbackIds = new Set(mcpRollbacks.map((r) => r.rollbackId));
+
+  return (
+    <div className="page-container" style={{ display: 'flex', flexDirection: 'column', gap: 14, height: '100%' }}>
+      <div className="page-header" style={{ flexWrap: 'wrap', gap: 10 }}>
+        <div>
+          <h2 className="page-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <ShieldAlert size={18} />
+            {t('aiOps.title')}
+          </h2>
+          <p className="page-subtitle">{t('aiOps.subtitle')}</p>
+        </div>
+        <div className="page-header-actions" style={{ display: 'flex', gap: 8 }}>
+          <button type="button" className="btn-secondary btn-sm" onClick={() => void refreshData()} disabled={loading}>
+            <RefreshCw size={13} />
+            <span>{loading ? '...' : 'Refresh'}</span>
+          </button>
+          <button type="button" className="btn-secondary btn-sm" onClick={onOpenMcpSettings}>
+            <Settings size={13} />
+            <span>{t('aiOps.openSettings')}</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Summary KPI strip */}
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 10 }}>
+        <button
+          type="button"
+          className="info-card"
+          onClick={() => setTab('queue')}
+          style={{
+            textAlign: 'left',
+            cursor: 'pointer',
+            borderColor: tab === 'queue' ? 'var(--accent)' : undefined,
+          }}
+        >
+          <div className="muted-text" style={{ fontSize: 11.5 }}>{t('aiOps.tabQueue')}</div>
+          <div style={{ fontSize: 22, fontWeight: 700, marginTop: 2 }} className={pendingQueue.length > 0 ? 'text-danger' : ''}>
+            {pendingQueue.length}
+          </div>
+        </button>
+        <button
+          type="button"
+          className="info-card"
+          onClick={() => setTab('timeline')}
+          style={{
+            textAlign: 'left',
+            cursor: 'pointer',
+            borderColor: tab === 'timeline' ? 'var(--accent)' : undefined,
+          }}
+        >
+          <div className="muted-text" style={{ fontSize: 11.5 }}>{t('aiOps.tabTimeline')}</div>
+          <div style={{ fontSize: 22, fontWeight: 700, marginTop: 2 }}>{auditLogs.length}</div>
+        </button>
+        <button
+          type="button"
+          className="info-card"
+          onClick={() => setTab('rollbacks')}
+          style={{
+            textAlign: 'left',
+            cursor: 'pointer',
+            borderColor: tab === 'rollbacks' ? 'var(--accent)' : undefined,
+          }}
+        >
+          <div className="muted-text" style={{ fontSize: 11.5 }}>{t('aiOps.tabRollbacks')}</div>
+          <div style={{ fontSize: 22, fontWeight: 700, marginTop: 2 }}>
+            {mcpRollbacks.length}
+            {mcpVerifies.length > 0 && (
+              <span className="mini-tag text-warn" style={{ marginLeft: 8, fontSize: 11 }}>
+                {mcpVerifies.length} verify
+              </span>
+            )}
+          </div>
+        </button>
+      </div>
+
+      {/* Tab Switcher */}
+      <div style={{ display: 'flex', gap: 6, borderBottom: '1px solid var(--border)', paddingBottom: 8 }}>
+        <button
+          type="button"
+          className={tab === 'queue' ? 'btn-primary btn-sm' : 'btn-secondary btn-sm'}
+          onClick={() => setTab('queue')}
+        >
+          <ShieldAlert size={13} />
+          <span>{t('aiOps.tabQueue')} ({pendingQueue.length})</span>
+        </button>
+        <button
+          type="button"
+          className={tab === 'timeline' ? 'btn-primary btn-sm' : 'btn-secondary btn-sm'}
+          onClick={() => setTab('timeline')}
+        >
+          <Activity size={13} />
+          <span>{t('aiOps.tabTimeline')}</span>
+        </button>
+        <button
+          type="button"
+          className={tab === 'rollbacks' ? 'btn-primary btn-sm' : 'btn-secondary btn-sm'}
+          onClick={() => setTab('rollbacks')}
+        >
+          <RotateCcw size={13} />
+          <span>{t('aiOps.tabRollbacks')} ({mcpRollbacks.length + mcpVerifies.length})</span>
+        </button>
+      </div>
+
+      {/* Tab 1: Pending Queue */}
+      {tab === 'queue' && (
+        <div style={{ flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 10 }}>
+          {pendingQueue.length > 0 && (
+            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+              <button type="button" className="btn-danger btn-sm" onClick={() => void onDenyAllApprovals()}>
+                {t('aiOps.denyAll')} ({pendingQueue.length})
+              </button>
+            </div>
+          )}
+          {pendingQueue.length === 0 ? (
+            <div className="info-card muted-text" style={{ textAlign: 'center', padding: 36 }}>
+              {t('aiOps.drawerEmpty')}
+            </div>
+          ) : (
+            pendingQueue.map((req) => {
+              const remSecs = computeApprovalRemainingSecs(req, nowMs);
+              const isHigh = req.priority === 'high';
+              const detail = req.detail;
+              const targetEnv =
+                detail.kind === 'toolConfirm' ? (detail.targetEnvironment ?? null) : null;
+              return (
+                <div
+                  key={req.requestId}
+                  className="info-card"
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                    borderColor: isHigh ? 'rgba(239, 68, 68, 0.5)' : undefined,
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <span className={`mini-tag ${isHigh ? 'text-danger' : ''}`}>
+                        #{req.queueSeq ?? '-'} {isHigh ? t('aiOps.priorityHigh') : t('aiOps.priorityNormal')}
+                      </span>
+                      <strong>
+                        {detail.kind === 'clientAuthorize'
+                          ? `${detail.caller.clientName} · ${t('mcp.approveClientTitle')}`
+                          : `${detail.clientName} · ${detail.tool}`}
+                      </strong>
+                      {targetEnv && (
+                        <span className={`mini-tag ${targetEnv === 'prod' ? 'text-danger' : ''}`}>
+                          {targetEnv.toUpperCase()}
+                        </span>
+                      )}
+                    </div>
+                    <span className="mono-xs muted-text">{remSecs}s</span>
+                  </div>
+                  <div className="muted-text" style={{ fontSize: 12 }}>
+                    {detail.kind === 'clientAuthorize'
+                      ? `${detail.requestedTool} · scope: ${detail.requiredScope}`
+                      : detail.targetLabel}
+                  </div>
+                  <pre className="snippet-preview mono-xs" style={{ margin: 0, maxHeight: 110, overflow: 'auto' }}>
+                    {detail.kind === 'clientAuthorize' ? detail.caller.fingerprint : detail.summary}
+                  </pre>
+                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                    <button
+                      type="button"
+                      className="btn-secondary btn-sm"
+                      onClick={() =>
+                        void onRespondApproval(req.requestId, {
+                          approved: false,
+                          grantedScopes: [],
+                          allowSessionPrefix: null,
+                        })
+                      }
+                    >
+                      {t('aiOps.quickDeny')}
+                    </button>
+                    <button
+                      type="button"
+                      className={isHigh ? 'btn-danger btn-sm' : 'btn-primary btn-sm'}
+                      onClick={() => onInspectApproval(req.requestId)}
+                    >
+                      {t('aiOps.reviewNow')}
+                    </button>
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+      )}
+
+      {/* Tab 2: Activity Timeline */}
+      {tab === 'timeline' && (
+        <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+            <select className="input" style={{ width: 'auto' }} value={actorFilter} onChange={(e) => setActorFilter(e.target.value)}>
+              <option value="all">{t('aiOps.filterActor')}: All</option>
+              <option value="mcp">MCP Agent</option>
+              <option value="builtin_ai">Built-in AI</option>
+              <option value="human_takeover">Human Takeover</option>
+            </select>
+            <select className="input" style={{ width: 'auto' }} value={outcomeFilter} onChange={(e) => setOutcomeFilter(e.target.value)}>
+              <option value="all">{t('aiOps.filterOutcome')}: All</option>
+              <option value="succeeded">succeeded</option>
+              <option value="partial_failure">partial_failure</option>
+              <option value="outcome_unknown">outcome_unknown</option>
+              <option value="pending_verify">pending_verify</option>
+              <option value="rollback_failed">rollback_failed</option>
+              <option value="failed">failed</option>
+              <option value="denied">denied</option>
+              <option value="timed_out">timed_out</option>
+            </select>
+            <select className="input" style={{ width: 'auto' }} value={envFilter} onChange={(e) => setEnvFilter(e.target.value)}>
+              <option value="all">{t('aiOps.filterEnv')}: All</option>
+              <option value="prod">PROD</option>
+              <option value="staging">STAGING</option>
+              <option value="dev">DEV</option>
+              <option value="unknown">UNKNOWN</option>
+            </select>
+            <input
+              className="input"
+              style={{ flex: 1, minWidth: 180 }}
+              placeholder={t('aiOps.searchPlaceholder')}
+              value={searchText}
+              onChange={(e) => setSearchText(e.target.value)}
+            />
+            <button type="button" className="btn-secondary btn-sm" onClick={() => void handleClearTimeline()}>
+              <Trash2 size={13} />
+              <span>{t('mcp.clearAudit')}</span>
+            </button>
+          </div>
+
+          <div style={{ flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 8 }}>
+            {auditLogs.length === 0 ? (
+              <div className="info-card muted-text" style={{ textAlign: 'center', padding: 32 }}>
+                {t('aiOps.noTimeline')}
+              </div>
+            ) : (
+              auditLogs.map((row) => {
+                const outcome = row.executionOutcome || row.resultStatus;
+                const rbBatch = row.rollbackId && activeRollbackIds.has(row.rollbackId)
+                  ? mcpRollbacks.find((b) => b.rollbackId === row.rollbackId) ?? null
+                  : null;
+                return (
+                  <div key={row.id} className="info-card" style={{ display: 'flex', flexDirection: 'column', gap: 6, padding: '10px 12px' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <span className="mini-tag">{row.actorKind ?? 'mcp'}</span>
+                        <strong>{row.clientName || row.clientId}</strong>
+                        <code className="mono-xs">{row.tool}</code>
+                        {row.maxEnv && (
+                          <span className={`mini-tag ${row.maxEnv === 'prod' ? 'text-danger' : ''}`}>
+                            {row.maxEnv.toUpperCase()}
+                          </span>
+                        )}
+                        <span className={`mini-tag ${outcomeTone(outcome)}`}>{outcome}</span>
+                        {row.approvalOutcome && (
+                          <span className="mini-tag">approval:{row.approvalOutcome}</span>
+                        )}
+                        {row.privateSession && <span className="mini-tag">PRIVATE</span>}
+                      </div>
+                      <div className="mono-xs muted-text" style={{ display: 'flex', gap: 8 }}>
+                        {typeof row.durationMs === 'number' && <span>{row.durationMs}ms</span>}
+                        <span>{formatEpochSec(row.ts)}</span>
+                      </div>
+                    </div>
+
+                    {row.targetHosts && row.targetHosts.length > 0 && (
+                      <div className="muted-text" style={{ fontSize: 11.5 }}>
+                        Hosts: <code className="mono-xs">{row.targetHosts.join(', ')}</code>
+                      </div>
+                    )}
+
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                      <code className="mono-xs muted-text" style={{ wordBreak: 'break-all', flex: 1 }}>
+                        {row.paramsSummary}
+                      </code>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        {row.changeStats && (
+                          <span className="mono-xs">
+                            <span className="text-ok">+{row.changeStats.addedLines}</span> /{' '}
+                            <span className="text-danger">-{row.changeStats.removedLines}</span>
+                          </span>
+                        )}
+                        {(row.failedHostCount ?? 0) > 0 && (
+                          <span className="mini-tag text-danger">failed:{row.failedHostCount}</span>
+                        )}
+                        {(row.unknownHostCount ?? 0) > 0 && (
+                          <span className="mini-tag text-warn">unknown:{row.unknownHostCount}</span>
+                        )}
+                        {(row.pendingVerifyCount ?? 0) > 0 && (
+                          <span className="mini-tag text-warn">verify:{row.pendingVerifyCount}</span>
+                        )}
+                        {row.hasRuntimeDiff && (
+                          <button
+                            type="button"
+                            className="btn-secondary btn-xs"
+                            disabled={diffLoadingId === row.id}
+                            onClick={() => void handleOpenDiff(row.id)}
+                          >
+                            <FileDiff size={12} />
+                            <span>{t('aiOps.viewDiff')}</span>
+                          </button>
+                        )}
+                        {rbBatch && rbBatch.remainingRollbackableCount > 0 && (
+                          <button
+                            type="button"
+                            className="btn-danger btn-xs"
+                            onClick={() => {
+                              setTakeoverProtectedAck(false);
+                              setTakeoverTofu(false);
+                              setTakeoverTarget(rbBatch);
+                            }}
+                          >
+                            <RotateCcw size={12} />
+                            <span>{t('aiOps.takeoverRollback')}</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Tab 3: MCP Rollbacks & Pending Verifies */}
+      {tab === 'rollbacks' && (
+        <div style={{ flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 14 }}>
+          {lastRollbackReport && (
+            <div className="info-card" style={{ borderColor: lastRollbackReport.conflicted > 0 ? 'var(--danger)' : 'var(--ok)' }}>
+              <strong>
+                Rollback Result ({lastRollbackReport.remotePath}): {lastRollbackReport.succeeded} ok ·{' '}
+                {lastRollbackReport.conflicted} conflicted · {lastRollbackReport.blocked} blocked ·{' '}
+                {lastRollbackReport.failed} failed
+              </strong>
+              <div style={{ marginTop: 6, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                {lastRollbackReport.results.map((r) => (
+                  <div key={r.hostId} className="mono-xs">
+                    {r.hostLabel}: <strong>{r.status}</strong> {r.error ? `— ${r.error}` : ''}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            {mcpRollbacks.length === 0 ? (
+              <div className="info-card muted-text" style={{ textAlign: 'center', padding: 28 }}>
+                {t('aiOps.noRollbacks')}
+              </div>
+            ) : (
+              mcpRollbacks.map((batch) => {
+                const origin =
+                  batch.initiatedBy?.kind === 'mcp'
+                    ? `${batch.initiatedBy.clientName} (${batch.initiatedBy.clientId.slice(0, 8)})`
+                    : batch.ownerWindow;
+                return (
+                  <div key={batch.rollbackId} className="info-card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <span className="mini-tag">MCP: {origin}</span>
+                        <code className="mono-sm">{batch.remotePath}</code>
+                        <span className="mini-tag">
+                          {batch.remainingRollbackableCount}/{batch.hostCount} rollbackable
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn-danger btn-sm"
+                        disabled={batch.remainingRollbackableCount === 0}
+                        onClick={() => {
+                          setTakeoverProtectedAck(false);
+                          setTakeoverTofu(false);
+                          setTakeoverTarget(batch);
+                        }}
+                      >
+                        <RotateCcw size={13} />
+                        <span>{t('aiOps.takeoverRollback')}</span>
+                      </button>
+                    </div>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                      {batch.hosts.map((h) => (
+                        <span key={h.hostId} className={`mini-tag ${h.environment === 'prod' ? 'text-danger' : ''}`}>
+                          {h.hostLabel} [{h.environment.toUpperCase()}]{h.rolledBack ? ' ✓ rolled back' : ''}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          {mcpVerifies.length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <h4 style={{ margin: 0, fontSize: 13 }}>{t('aiOps.pendingVerifiesTitle')}</h4>
+              {mcpVerifies.map((v) => (
+                <div key={v.verifyId} className="info-card" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <strong>{v.hostLabel}</strong>
+                      <span className={`mini-tag ${v.environment === 'prod' ? 'text-danger' : ''}`}>
+                        {v.environment.toUpperCase()}
+                      </span>
+                      <code className="mono-xs">{v.resolvedPath}</code>
+                    </div>
+                    <div className="mono-xs muted-text">
+                      orig: {v.originalSha256.slice(0, 12)}… · target: {v.writtenSha256.slice(0, 12)}…
+                      {v.lastCheck && ` · status: ${v.lastCheck.state}`}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn-secondary btn-sm"
+                    disabled={verifyingId === v.verifyId}
+                    onClick={() => void handleReverify(v.verifyId)}
+                  >
+                    <ShieldCheck size={13} />
+                    <span>{t('aiOps.reverifyBtn')}</span>
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Runtime Redacted Diff Modal */}
+      {activeDiff && (
+        <div className="modal-backdrop" onClick={() => setActiveDiff(null)}>
+          <div className="modal-card modal-card-lg" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <div>
+                <h3 style={{ margin: 0 }}>{t('aiOps.diffTitle')}</h3>
+                <div className="muted-text" style={{ fontSize: 12, marginTop: 2 }}>
+                  {activeDiff.targetLabel} · <code>{activeDiff.remotePath}</code> (+{activeDiff.addedLines} / -{activeDiff.removedLines})
+                </div>
+              </div>
+              <button type="button" className="btn-secondary btn-xs" onClick={() => setActiveDiff(null)}>
+                Close
+              </button>
+            </div>
+            <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div className="muted-text" style={{ fontSize: 11.5 }}>{t('aiOps.diffMemoryNotice')}</div>
+              <div className="mcp-diff-preview mono-sm" style={{ maxHeight: 420, overflow: 'auto' }}>
+                {activeDiff.diffText.split('\n').map((line, idx) => {
+                  const cls = line.startsWith('+')
+                    ? 'is-add'
+                    : line.startsWith('-')
+                      ? 'is-del'
+                      : line.startsWith('@@') || line.startsWith('===')
+                        ? 'is-hunk'
+                        : '';
+                  return (
+                    <div key={idx} className={`mcp-diff-line ${cls}`}>
+                      {line || ' '}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Explicit 2-step Human Takeover MCP Rollback Modal (P1-6) */}
+      {takeoverTarget && (
+        <div className="modal-backdrop" onClick={() => !takeoverBusy && setTakeoverTarget(null)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h3 style={{ margin: 0 }}>{t('aiOps.takeoverTitle')}</h3>
+            </div>
+            <div className="modal-body form-grid">
+              <div className="err-box">{t('aiOps.takeoverWarn')}</div>
+              <div className="info-card">
+                <div className="info-kv">
+                  <span>Origin MCP Agent</span>
+                  <strong>
+                    {takeoverTarget.initiatedBy?.kind === 'mcp'
+                      ? takeoverTarget.initiatedBy.clientName
+                      : takeoverTarget.ownerWindow}
+                  </strong>
+                </div>
+                <div className="info-kv">
+                  <span>Remote Path</span>
+                  <code className="mono-xs">{takeoverTarget.remotePath}</code>
+                </div>
+                <div className="info-kv">
+                  <span>Targets</span>
+                  <span style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                    {takeoverTarget.hosts
+                      .filter((h) => !h.rolledBack)
+                      .map((h) => (
+                        <span key={h.hostId} className={`mini-tag ${h.environment === 'prod' ? 'text-danger' : ''}`}>
+                          {h.hostLabel} [{h.environment.toUpperCase()}]
+                        </span>
+                      ))}
+                  </span>
+                </div>
+              </div>
+
+              {protectedHostIdsForBatch(takeoverTarget).length > 0 && (
+                <label className="form-check">
+                  <input
+                    type="checkbox"
+                    checked={takeoverProtectedAck}
+                    onChange={(e) => setTakeoverProtectedAck(e.target.checked)}
+                  />
+                  <span>{t('aiOps.takeoverProtectedCheck')}</span>
+                </label>
+              )}
+
+              <label className="form-check">
+                <input
+                  type="checkbox"
+                  checked={takeoverTofu}
+                  onChange={(e) => setTakeoverTofu(e.target.checked)}
+                />
+                <span>{t('aiOps.takeoverTofuCheck')}</span>
+              </label>
+            </div>
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={takeoverBusy}
+                onClick={() => setTakeoverTarget(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn-danger"
+                disabled={
+                  takeoverBusy ||
+                  (protectedHostIdsForBatch(takeoverTarget).length > 0 && !takeoverProtectedAck)
+                }
+                onClick={() => void handleConfirmTakeoverRollback()}
+              >
+                {takeoverBusy ? '...' : t('aiOps.takeoverConfirm')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

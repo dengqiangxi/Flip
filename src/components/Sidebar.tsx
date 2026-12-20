@@ -12,6 +12,7 @@ import {
   Search,
   Server,
   Settings,
+  ShieldAlert,
   ShieldCheck,
   Star,
   Terminal,
@@ -28,6 +29,7 @@ interface SidebarProps {
   tabsCount: number;
   hosts: HostRecord[];
   activeTunnelsCount: number;
+  pendingApprovalsCount?: number;
   t: (key: I18nKey) => string;
   onSelectSection: (section: NavSection) => void;
   onToggleCollapsed: () => void;
@@ -76,6 +78,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   tabsCount,
   hosts,
   activeTunnelsCount,
+  pendingApprovalsCount = 0,
   t,
   onSelectSection,
   onToggleCollapsed,
@@ -94,6 +97,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
     { id: 'terminals', icon: <Terminal size={15} strokeWidth={1.65} />, labelKey: 'nav.terminals', count: tabsCount },
     { id: 'hosts', icon: <Server size={15} strokeWidth={1.65} />, labelKey: 'nav.hosts', count: hosts.length },
     { id: 'cluster', icon: <Layers size={15} strokeWidth={1.65} />, labelKey: 'nav.cluster' },
+    {
+      id: 'aiOps',
+      icon: <ShieldAlert size={15} strokeWidth={1.65} />,
+      labelKey: 'nav.aiOps',
+      count: pendingApprovalsCount > 0 ? pendingApprovalsCount : undefined,
+      countHighlight: pendingApprovalsCount > 0,
+    },
     { id: 'sftp', icon: <FolderOpen size={15} strokeWidth={1.65} />, labelKey: 'nav.sftp' },
     {
       id: 'portForwarding',

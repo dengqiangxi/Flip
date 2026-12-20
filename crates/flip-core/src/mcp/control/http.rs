@@ -399,8 +399,12 @@ mod tests {
         // Verify camelCase wire contract for McpApprovalKind struct-variant fields
         let auth_ev = McpApprovalRequest {
             request_id: "req-1".into(),
+            queue_seq: 1,
+            snapshot_version: 1,
+            created_at_ms: 1_760_000_000_000,
             timeout_secs: 60,
             expires_at_ms: 1_760_000_060_000,
+            priority: crate::mcp::control::McpApprovalPriority::High,
             detail: McpApprovalKind::ClientAuthorize {
                 caller: McpCallerIdentity {
                     client_name: "codex".into(),
@@ -418,6 +422,9 @@ mod tests {
         };
         let v = serde_json::to_value(&auth_ev).unwrap();
         assert_eq!(v["expiresAtMs"], 1_760_000_060_000u64);
+        assert_eq!(v["queueSeq"], 1u64);
+        assert_eq!(v["snapshotVersion"], 1u64);
+        assert_eq!(v["priority"], "high");
         assert_eq!(v["detail"]["kind"], "clientAuthorize");
         assert_eq!(v["detail"]["requestedTool"], "list_groups");
         assert_eq!(v["detail"]["requiredScope"], "hosts:read");
@@ -425,10 +432,14 @@ mod tests {
 
         let resolved_ev = McpApprovalResolvedEvent {
             request_id: "req-1".into(),
+            queue_seq: 1,
+            snapshot_version: 2,
             reason: McpApprovalResolutionReason::TimedOut,
         };
         let rv = serde_json::to_value(&resolved_ev).unwrap();
         assert_eq!(rv["requestId"], "req-1");
+        assert_eq!(rv["queueSeq"], 1u64);
+        assert_eq!(rv["snapshotVersion"], 2u64);
         assert_eq!(rv["reason"], "timed_out");
 
         let confirm_ev = McpApprovalKind::ToolConfirm {

@@ -746,6 +746,116 @@ impl Store {
                 .map_err(|e| FlipError::Storage(format!("schema v7 commit failed: {e}")))?;
         }
 
+        // Schema v8 (v0.5): atomic single-transaction migration covering BOTH:
+        //  1. Extended `mcp_audit_log` columns & indexes for AI Ops Center timeline metadata
+        //     (zero raw file bodies persisted; D2 / P2-4 / P2-5)
+        //  2. `ops_knowledge` structured host/group operational knowledge table (M3 / P2-5)
+        let applied_v8: Option<i64> = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE version = 8",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+
+        if applied_v8.is_none() {
+            let tx = conn
+                .transaction()
+                .map_err(|e| FlipError::Storage(format!("schema v8 begin tx failed: {e}")))?;
+
+            let table_has_col =
+                |tx: &rusqlite::Transaction<'_>, table: &str, col: &str| -> FlipResult<bool> {
+                    let pragma = format!("PRAGMA table_info({table})");
+                    let mut stmt = tx
+                        .prepare(&pragma)
+                        .map_err(|e| FlipError::Storage(e.to_string()))?;
+                    let cols: Vec<String> = stmt
+                        .query_map([], |r| r.get::<_, String>(1))
+                        .map_err(|e| FlipError::Storage(e.to_string()))?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| FlipError::Storage(e.to_string()))?;
+                    Ok(cols.iter().any(|c| c == col))
+                };
+
+            let audit_cols: &[(&str, &str)] = &[
+                ("actor_kind", "TEXT NOT NULL DEFAULT 'mcp'"),
+                ("client_name", "TEXT"),
+                ("target_hosts_json", "TEXT"),
+                ("max_env", "TEXT"),
+                ("approval_outcome", "TEXT"),
+                ("execution_outcome", "TEXT NOT NULL DEFAULT 'succeeded'"),
+                ("failed_host_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("unknown_host_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("pending_verify_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("duration_ms", "INTEGER"),
+                ("change_stats_json", "TEXT"),
+                ("rollback_id", "TEXT"),
+                ("pending_verify_ids_json", "TEXT"),
+                ("error_code", "TEXT"),
+                ("private_session", "INTEGER NOT NULL DEFAULT 0"),
+            ];
+            for (col, ddl) in audit_cols {
+                if !table_has_col(&tx, "mcp_audit_log", col)? {
+                    tx.execute(
+                        &format!("ALTER TABLE mcp_audit_log ADD COLUMN {col} {ddl}"),
+                        [],
+                    )
+                    .map_err(|e| {
+                        FlipError::Storage(format!("schema v8 mcp_audit_log.{col} failed: {e}"))
+                    })?;
+                }
+            }
+
+            // Backfill legacy rows' `execution_outcome` truthfully from `result_status`
+            tx.execute(
+                "UPDATE mcp_audit_log
+                 SET execution_outcome = CASE
+                     WHEN result_status = 'ok' THEN 'succeeded'
+                     WHEN result_status LIKE 'denied:%' THEN 'denied'
+                     WHEN result_status LIKE '%TIMEOUT%' THEN 'timed_out'
+                     ELSE 'failed'
+                 END
+                 WHERE execution_outcome = 'succeeded' AND result_status != 'ok'",
+                [],
+            )
+            .map_err(|e| FlipError::Storage(format!("schema v8 backfill failed: {e}")))?;
+
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_mcp_audit_ts
+                     ON mcp_audit_log(ts DESC);
+                 CREATE INDEX IF NOT EXISTS idx_mcp_audit_client_ts
+                     ON mcp_audit_log(client_id, ts DESC);
+                 CREATE INDEX IF NOT EXISTS idx_mcp_audit_outcome
+                     ON mcp_audit_log(execution_outcome, ts DESC);
+
+                 CREATE TABLE IF NOT EXISTS ops_knowledge (
+                     id TEXT PRIMARY KEY,
+                     scope_type TEXT NOT NULL CHECK(scope_type IN ('host', 'group')),
+                     scope_id TEXT NOT NULL,
+                     role_summary TEXT NOT NULL DEFAULT '',
+                     services_json TEXT NOT NULL DEFAULT '[]',
+                     log_paths_json TEXT NOT NULL DEFAULT '[]',
+                     runbooks_json TEXT NOT NULL DEFAULT '[]',
+                     guardrails_text TEXT NOT NULL DEFAULT '',
+                     updated_at TEXT NOT NULL,
+                     UNIQUE(scope_type, scope_id)
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_ops_knowledge_scope
+                     ON ops_knowledge(scope_type, scope_id);",
+            )
+            .map_err(|e| FlipError::Storage(format!("schema v8 tables/indexes failed: {e}")))?;
+
+            tx.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (8, ?1)",
+                params![now_iso_utc()],
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+
+            tx.commit()
+                .map_err(|e| FlipError::Storage(format!("schema v8 commit failed: {e}")))?;
+        }
+
         Ok(fresh_install)
     }
 

@@ -27,6 +27,7 @@ import type {
   ClusterPreparePatchCmdInput,
   ClusterRollbackPatchCmdInput,
   ClusterRunTaskCmdInput,
+  ClusterTakeoverMcpRollbackCmdInput,
   ClusterTaskProgressEvent,
   ClusterTaskReport,
   ClusterTaskSnapshot,
@@ -73,6 +74,7 @@ import type {
   McpApprovalRequest,
   McpApprovalResolvedEvent,
   McpAuditLogRecord,
+  McpAuditQueryFilter,
   McpClientConfigSnippet,
   McpClientPolicyPatch,
   McpClientRecord,
@@ -87,12 +89,14 @@ import type {
   MergedHostConfig,
   MoshAvailability,
   MoshConnectRequest,
+  PendingApprovalSnapshot,
   PortForwardRuleRecord,
   PortForwardState,
   PuttyImportPreview,
   PuttyImportResult,
   RecordingGroupRecord,
   RecordingIndexResult,
+  RuntimeDiffRecord,
   RecordingPlaybackSlice,
   RecoveryProgressEvent,
   RecoveryTrigger,
@@ -1042,6 +1046,14 @@ export function mcpRespondApproval(
   return invoke<boolean>('mcp_respond_approval_cmd', { requestId, decision });
 }
 
+export function mcpListPendingApprovals(): Promise<PendingApprovalSnapshot> {
+  return invoke<PendingApprovalSnapshot>('mcp_list_pending_approvals_cmd');
+}
+
+export function mcpDenyAllPendingApprovals(): Promise<number> {
+  return invoke<number>('mcp_deny_all_pending_approvals_cmd');
+}
+
 export function mcpListClients(): Promise<McpClientRecord[]> {
   return invoke<McpClientRecord[]>('mcp_list_clients_cmd');
 }
@@ -1061,8 +1073,18 @@ export function mcpRevokeClient(clientId: string): Promise<void> {
   return invoke<void>('mcp_revoke_client_cmd', { clientId });
 }
 
-export function mcpListAuditLogs(limit = 100): Promise<McpAuditLogRecord[]> {
-  return invoke<McpAuditLogRecord[]>('mcp_list_audit_logs_cmd', { limit });
+export function mcpListAuditLogs(
+  limit = 100,
+  filter?: McpAuditQueryFilter | null,
+): Promise<McpAuditLogRecord[]> {
+  return invoke<McpAuditLogRecord[]>('mcp_list_audit_logs_cmd', {
+    limit,
+    filter: filter ?? null,
+  });
+}
+
+export function mcpGetRuntimeDiff(auditId: string): Promise<RuntimeDiffRecord | null> {
+  return invoke<RuntimeDiffRecord | null>('mcp_get_runtime_diff_cmd', { auditId });
 }
 
 export function mcpClearAuditLogs(): Promise<void> {
@@ -1121,6 +1143,10 @@ export function onMcpApprovalResolved(
   handler: (ev: McpApprovalResolvedEvent) => void,
 ): Promise<UnlistenFn> {
   return listen<McpApprovalResolvedEvent>('mcp_approval_resolved', (ev) => handler(ev.payload));
+}
+
+export function onMcpApprovalResyncRequired(handler: () => void): Promise<UnlistenFn> {
+  return listen('mcp_approval_resync_required', () => handler());
 }
 
 export function onMcpSessionOpened(
@@ -1662,4 +1688,22 @@ export function clusterListPendingVerifies(): Promise<PendingVerifyRecord[]> {
 
 export function clusterVerifyUnknownPatch(verifyId: string): Promise<PendingVerifyRecord> {
   return invoke<PendingVerifyRecord>('cluster_verify_unknown_patch_cmd', { verifyId });
+}
+
+export function clusterListMcpRollbacks(): Promise<RollbackBatchSummary[]> {
+  return invoke<RollbackBatchSummary[]>('cluster_list_mcp_rollbacks_cmd');
+}
+
+export function clusterTakeoverMcpRollback(
+  req: ClusterTakeoverMcpRollbackCmdInput,
+): Promise<ManualRollbackReport> {
+  return invoke<ManualRollbackReport>('cluster_takeover_mcp_rollback_cmd', { req });
+}
+
+export function clusterListMcpPendingVerifies(): Promise<PendingVerifyRecord[]> {
+  return invoke<PendingVerifyRecord[]>('cluster_list_mcp_pending_verifies_cmd');
+}
+
+export function clusterVerifyMcpUnknownPatch(verifyId: string): Promise<PendingVerifyRecord> {
+  return invoke<PendingVerifyRecord>('cluster_verify_mcp_unknown_patch_cmd', { verifyId });
 }

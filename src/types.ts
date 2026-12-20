@@ -80,6 +80,7 @@ export interface ShortcutSettings {
 }
 
 export type McpApprovalPolicy = 'strict' | 'smart' | 'auto';
+export type McpApprovalPresentation = 'hybrid' | 'non_invasive' | 'modal';
 
 export interface McpSettings {
   serverEnabled: boolean;
@@ -92,6 +93,7 @@ export interface McpSettings {
   exposeConfigTools: boolean;
   approvalPolicy?: McpApprovalPolicy;
   autoSplitSameGroup?: boolean;
+  approvalPresentation?: McpApprovalPresentation;
 }
 
 export interface HighlightRule {
@@ -1200,6 +1202,7 @@ export type NavSection =
   | 'terminals'
   | 'hosts'
   | 'cluster'
+  | 'aiOps'
   | 'portForwarding'
   | 'sftp'
   | 'snippets'
@@ -1470,11 +1473,22 @@ export type McpApprovalDetail =
       allowTrustClient?: boolean;
     };
 
+export type McpApprovalPriority = 'high' | 'normal';
+
 export interface McpApprovalRequest {
   requestId: string;
+  queueSeq?: number;
+  snapshotVersion?: number;
+  createdAtMs?: number;
   timeoutSecs: number;
   expiresAtMs?: number;
+  priority?: McpApprovalPriority;
   detail: McpApprovalDetail;
+}
+
+export interface PendingApprovalSnapshot {
+  snapshotVersion: number;
+  items: McpApprovalRequest[];
 }
 
 export type McpApprovalResolutionReason =
@@ -1485,6 +1499,8 @@ export type McpApprovalResolutionReason =
 
 export interface McpApprovalResolvedEvent {
   requestId: string;
+  queueSeq?: number;
+  snapshotVersion?: number;
   reason: McpApprovalResolutionReason;
 }
 
@@ -1541,6 +1557,26 @@ export interface McpClientRecord {
   revokedAt: string | null;
 }
 
+export interface McpAuditChangeStats {
+  remotePath?: string | null;
+  filesChanged: number;
+  addedLines: number;
+  removedLines: number;
+  replacements: number;
+  bytesWritten: number;
+}
+
+export type McpAuditExecutionOutcome =
+  | 'succeeded'
+  | 'partial_failure'
+  | 'outcome_unknown'
+  | 'pending_verify'
+  | 'rollback_failed'
+  | 'failed'
+  | 'denied'
+  | 'timed_out'
+  | string;
+
 export interface McpAuditLogRecord {
   id: string;
   ts: string;
@@ -1549,6 +1585,45 @@ export interface McpAuditLogRecord {
   paramsSummary: string;
   resultStatus: string;
   sessionId: string | null;
+  actorKind?: 'mcp' | 'builtin_ai' | 'human_takeover' | string;
+  clientName?: string | null;
+  targetHosts?: string[];
+  maxEnv?: string | null;
+  approvalOutcome?: string | null;
+  executionOutcome?: McpAuditExecutionOutcome;
+  failedHostCount?: number;
+  unknownHostCount?: number;
+  pendingVerifyCount?: number;
+  durationMs?: number | null;
+  changeStats?: McpAuditChangeStats | null;
+  rollbackId?: string | null;
+  pendingVerifyIds?: string[];
+  errorCode?: string | null;
+  privateSession?: boolean;
+  hasRuntimeDiff?: boolean;
+}
+
+export interface McpAuditQueryFilter {
+  limit?: number;
+  actorKind?: string | null;
+  clientId?: string | null;
+  executionOutcome?: string | null;
+  maxEnv?: string | null;
+  tool?: string | null;
+  search?: string | null;
+}
+
+export interface RuntimeDiffRecord {
+  auditId: string;
+  ts: string;
+  tool: string;
+  remotePath: string;
+  targetLabel: string;
+  addedLines: number;
+  removedLines: number;
+  truncated: boolean;
+  diffText: string;
+  rollbackId?: string | null;
 }
 
 export interface McpClientConfigSnippet {
@@ -2576,10 +2651,15 @@ export interface RollbackHostSummary {
   rolledBackAt?: string | null;
 }
 
+export type RollbackInitiator =
+  | { kind: 'human_gui'; ownerWindow: string }
+  | { kind: 'mcp'; clientId: string; clientName: string };
+
 export interface RollbackBatchSummary {
   rollbackId: string;
   taskId: string;
   ownerWindow: string;
+  initiatedBy?: RollbackInitiator;
   createdAt: string;
   expiresAtMs: number;
   remotePath: string;
@@ -2609,6 +2689,7 @@ export interface ManualRollbackHostOutcome {
 export interface ManualRollbackReport {
   rollbackId: string;
   remotePath: string;
+  initiatedBy?: RollbackInitiator | null;
   succeeded: number;
   conflicted: number;
   blocked: number;
@@ -2667,4 +2748,11 @@ export interface ClusterRollbackPatchCmdInput {
   rollbackId: string;
   hostIds?: string[] | null;
   confirmedProtectedHostIds?: string[] | null;
+}
+
+export interface ClusterTakeoverMcpRollbackCmdInput {
+  rollbackId: string;
+  hostIds?: string[] | null;
+  confirmedProtectedHostIds?: string[] | null;
+  acceptNewHostKeys?: boolean;
 }

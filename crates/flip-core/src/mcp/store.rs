@@ -222,6 +222,25 @@ pub struct McpClientRecord {
     pub revoked_at: Option<String>,
 }
 
+pub const MAX_AUDIT_LOG_ROWS: usize = 2000;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpAuditChangeStats {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_path: Option<String>,
+    #[serde(default)]
+    pub files_changed: usize,
+    #[serde(default)]
+    pub added_lines: usize,
+    #[serde(default)]
+    pub removed_lines: usize,
+    #[serde(default)]
+    pub replacements: usize,
+    #[serde(default)]
+    pub bytes_written: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpAuditLogRecord {
@@ -232,6 +251,105 @@ pub struct McpAuditLogRecord {
     pub params_summary: String,
     pub result_status: String,
     pub session_id: Option<String>,
+    /// `"mcp"` | `"builtin_ai"` | `"human_takeover"` (Schema v8).
+    #[serde(default = "default_actor_kind")]
+    pub actor_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_name: Option<String>,
+    #[serde(default)]
+    pub target_hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_outcome: Option<String>,
+    /// `"succeeded"` | `"partial_failure"` | `"outcome_unknown"` | `"pending_verify"` |
+    /// `"rollback_failed"` | `"failed"` | `"denied"` | `"timed_out"` (Schema v8 / P2-4).
+    #[serde(default = "default_execution_outcome")]
+    pub execution_outcome: String,
+    #[serde(default)]
+    pub failed_host_count: usize,
+    #[serde(default)]
+    pub unknown_host_count: usize,
+    #[serde(default)]
+    pub pending_verify_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_stats: Option<McpAuditChangeStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_id: Option<String>,
+    #[serde(default)]
+    pub pending_verify_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default)]
+    pub private_session: bool,
+    /// Ephemeral UI hint populated from run-scoped `RuntimeDiffStore` (never persisted to SQLite).
+    #[serde(default)]
+    pub has_runtime_diff: bool,
+}
+
+fn default_actor_kind() -> String {
+    "mcp".into()
+}
+
+fn default_execution_outcome() -> String {
+    "succeeded".into()
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct McpAuditInsert {
+    pub actor_kind: String,
+    pub client_id: String,
+    pub client_name: Option<String>,
+    pub tool: String,
+    pub params_summary: String,
+    pub result_status: String,
+    pub session_id: Option<String>,
+    pub target_hosts: Vec<String>,
+    pub max_env: Option<String>,
+    pub approval_outcome: Option<String>,
+    pub execution_outcome: Option<String>,
+    pub failed_host_count: usize,
+    pub unknown_host_count: usize,
+    pub pending_verify_count: usize,
+    pub duration_ms: Option<u64>,
+    pub change_stats: Option<McpAuditChangeStats>,
+    pub rollback_id: Option<String>,
+    pub pending_verify_ids: Vec<String>,
+    pub error_code: Option<String>,
+    pub private_session: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpAuditQueryFilter {
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub actor_kind: Option<String>,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub execution_outcome: Option<String>,
+    #[serde(default)]
+    pub max_env: Option<String>,
+    #[serde(default)]
+    pub tool: Option<String>,
+    #[serde(default)]
+    pub search: Option<String>,
+}
+
+pub fn infer_execution_outcome(result_status: &str) -> String {
+    if result_status == "ok" {
+        "succeeded".into()
+    } else if result_status.starts_with("denied:") {
+        "denied".into()
+    } else if result_status.contains("TIMEOUT") {
+        "timed_out".into()
+    } else {
+        "failed".into()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -519,46 +637,287 @@ impl Store {
         result_status: &str,
         session_id: Option<&str>,
     ) -> FlipResult<McpAuditLogRecord> {
+        let error_code = result_status
+            .strip_prefix("error:")
+            .or_else(|| result_status.strip_prefix("denied:"))
+            .map(str::to_string);
+        self.append_rich_mcp_audit_log(McpAuditInsert {
+            actor_kind: "mcp".into(),
+            client_id: client_id.to_string(),
+            client_name: None,
+            tool: tool.to_string(),
+            params_summary: params_summary.to_string(),
+            result_status: result_status.to_string(),
+            session_id: session_id.map(str::to_string),
+            error_code,
+            ..Default::default()
+        })
+    }
+
+    pub fn append_rich_mcp_audit_log(
+        &self,
+        mut entry: McpAuditInsert,
+    ) -> FlipResult<McpAuditLogRecord> {
         let id = new_uuid_v7();
         let ts = now_iso_utc();
-        let safe_summary = super::redact_audit_summary(params_summary);
+        if entry.actor_kind.trim().is_empty() {
+            entry.actor_kind = "mcp".into();
+        }
+        let execution_outcome = entry
+            .execution_outcome
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| infer_execution_outcome(&entry.result_status));
+
+        // Enforce strict privacy skeleton (P1-5): zero target details, zero change stats, zero
+        // rollback/verify pointers when private session is involved.
+        let (safe_summary, target_hosts, change_stats, rollback_id, pending_verify_ids) =
+            if entry.private_session {
+                (
+                    "[PRIVATE SESSION REDACTED]".to_string(),
+                    Vec::new(),
+                    None,
+                    None,
+                    Vec::new(),
+                )
+            } else {
+                let summary = if entry.params_summary.len() <= super::MAX_AUDIT_ALLOWLIST_SUMMARY_BYTES
+                    && entry.params_summary.starts_with('{')
+                {
+                    crate::redact::redact_text(&entry.params_summary, &[]).redacted_text
+                } else {
+                    super::redact_audit_summary(&entry.params_summary)
+                };
+                (
+                    summary,
+                    entry.target_hosts,
+                    entry.change_stats,
+                    entry.rollback_id,
+                    entry.pending_verify_ids,
+                )
+            };
+
+        let target_hosts_json = if target_hosts.is_empty() {
+            None
+        } else {
+            Some(
+                serde_json::to_string(&target_hosts)
+                    .map_err(|e| FlipError::Storage(e.to_string()))?,
+            )
+        };
+        let change_stats_json = match &change_stats {
+            Some(cs) => Some(
+                serde_json::to_string(cs).map_err(|e| FlipError::Storage(e.to_string()))?,
+            ),
+            None => None,
+        };
+        let pending_verify_ids_json = if pending_verify_ids.is_empty() {
+            None
+        } else {
+            Some(
+                serde_json::to_string(&pending_verify_ids)
+                    .map_err(|e| FlipError::Storage(e.to_string()))?,
+            )
+        };
+
         let conn = self.conn_lock();
         conn.execute(
-            "INSERT INTO mcp_audit_log (id, ts, client_id, tool, params_summary, result_status, session_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![id, ts, client_id, tool, safe_summary, result_status, session_id],
+            "INSERT INTO mcp_audit_log (
+                id, ts, client_id, tool, params_summary, result_status, session_id,
+                actor_kind, client_name, target_hosts_json, max_env, approval_outcome,
+                execution_outcome, failed_host_count, unknown_host_count, pending_verify_count,
+                duration_ms, change_stats_json, rollback_id, pending_verify_ids_json,
+                error_code, private_session
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                ?8, ?9, ?10, ?11, ?12,
+                ?13, ?14, ?15, ?16,
+                ?17, ?18, ?19, ?20,
+                ?21, ?22
+             )",
+            params![
+                id,
+                ts,
+                entry.client_id,
+                entry.tool,
+                safe_summary,
+                entry.result_status,
+                entry.session_id,
+                entry.actor_kind,
+                entry.client_name,
+                target_hosts_json,
+                entry.max_env,
+                entry.approval_outcome,
+                execution_outcome,
+                entry.failed_host_count as i64,
+                entry.unknown_host_count as i64,
+                entry.pending_verify_count as i64,
+                entry.duration_ms.map(|d| d as i64),
+                change_stats_json,
+                rollback_id,
+                pending_verify_ids_json,
+                entry.error_code,
+                if entry.private_session { 1i64 } else { 0i64 },
+            ],
         )
         .map_err(|e| FlipError::Storage(e.to_string()))?;
+
+        // Rolling GC keeping newest `MAX_AUDIT_LOG_ROWS` (2,000) rows (D2)
+        let _ = conn.execute(
+            "DELETE FROM mcp_audit_log
+             WHERE rowid NOT IN (
+                 SELECT rowid FROM mcp_audit_log ORDER BY rowid DESC LIMIT ?1
+             )",
+            params![MAX_AUDIT_LOG_ROWS as i64],
+        );
+
         Ok(McpAuditLogRecord {
             id,
             ts,
-            client_id: client_id.to_string(),
-            tool: tool.to_string(),
+            client_id: entry.client_id,
+            tool: entry.tool,
             params_summary: safe_summary,
-            result_status: result_status.to_string(),
-            session_id: session_id.map(str::to_string),
+            result_status: entry.result_status,
+            session_id: entry.session_id,
+            actor_kind: entry.actor_kind,
+            client_name: entry.client_name,
+            target_hosts,
+            max_env: entry.max_env,
+            approval_outcome: entry.approval_outcome,
+            execution_outcome,
+            failed_host_count: entry.failed_host_count,
+            unknown_host_count: entry.unknown_host_count,
+            pending_verify_count: entry.pending_verify_count,
+            duration_ms: entry.duration_ms,
+            change_stats,
+            rollback_id,
+            pending_verify_ids,
+            error_code: entry.error_code,
+            private_session: entry.private_session,
+            has_runtime_diff: false,
         })
     }
 
     pub fn list_mcp_audit_logs(&self, limit: usize) -> FlipResult<Vec<McpAuditLogRecord>> {
-        let cap = limit.clamp(1, 500) as i64;
+        self.list_mcp_audit_logs_filtered(&McpAuditQueryFilter {
+            limit: Some(limit),
+            ..Default::default()
+        })
+    }
+
+    pub fn list_mcp_audit_logs_filtered(
+        &self,
+        filter: &McpAuditQueryFilter,
+    ) -> FlipResult<Vec<McpAuditLogRecord>> {
+        let cap = filter.limit.unwrap_or(200).clamp(1, 500) as i64;
         let conn = self.conn_lock();
+        let mut sql = String::from(
+            "SELECT id, ts, client_id, tool, params_summary, result_status, session_id,
+                    actor_kind, client_name, target_hosts_json, max_env, approval_outcome,
+                    execution_outcome, failed_host_count, unknown_host_count, pending_verify_count,
+                    duration_ms, change_stats_json, rollback_id, pending_verify_ids_json,
+                    error_code, private_session
+             FROM mcp_audit_log WHERE 1=1",
+        );
+        let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(ref ak) = filter.actor_kind
+            && !ak.trim().is_empty()
+            && ak != "all"
+        {
+            bind_vals.push(rusqlite::types::Value::Text(ak.trim().to_string()));
+            sql.push_str(&format!(" AND actor_kind = ?{}", bind_vals.len()));
+        }
+        if let Some(ref cid) = filter.client_id
+            && !cid.trim().is_empty()
+            && cid != "all"
+        {
+            bind_vals.push(rusqlite::types::Value::Text(cid.trim().to_string()));
+            sql.push_str(&format!(" AND client_id = ?{}", bind_vals.len()));
+        }
+        if let Some(ref eo) = filter.execution_outcome
+            && !eo.trim().is_empty()
+            && eo != "all"
+        {
+            bind_vals.push(rusqlite::types::Value::Text(eo.trim().to_string()));
+            sql.push_str(&format!(" AND execution_outcome = ?{}", bind_vals.len()));
+        }
+        if let Some(ref env) = filter.max_env
+            && !env.trim().is_empty()
+            && env != "all"
+        {
+            bind_vals.push(rusqlite::types::Value::Text(env.trim().to_string()));
+            sql.push_str(&format!(" AND max_env = ?{}", bind_vals.len()));
+        }
+        if let Some(ref tool) = filter.tool
+            && !tool.trim().is_empty()
+        {
+            bind_vals.push(rusqlite::types::Value::Text(tool.trim().to_string()));
+            sql.push_str(&format!(" AND tool = ?{}", bind_vals.len()));
+        }
+        if let Some(ref q) = filter.search
+            && !q.trim().is_empty()
+        {
+            let like = format!("%{}%", q.trim());
+            let idx = bind_vals.len() + 1;
+            bind_vals.push(rusqlite::types::Value::Text(like));
+            sql.push_str(&format!(
+                " AND (tool LIKE ?{idx} OR COALESCE(client_name, client_id) LIKE ?{idx} OR params_summary LIKE ?{idx} OR COALESCE(target_hosts_json, '') LIKE ?{idx} OR COALESCE(error_code, '') LIKE ?{idx})"
+            ));
+        }
+        bind_vals.push(rusqlite::types::Value::Integer(cap));
+        sql.push_str(&format!(" ORDER BY rowid DESC LIMIT ?{}", bind_vals.len()));
+
         let mut stmt = conn
-            .prepare(
-                "SELECT id, ts, client_id, tool, params_summary, result_status, session_id
-                 FROM mcp_audit_log ORDER BY rowid DESC LIMIT ?1",
-            )
+            .prepare(&sql)
             .map_err(|e| FlipError::Storage(e.to_string()))?;
         let rows = stmt
-            .query_map(params![cap], |r| {
+            .query_map(rusqlite::params_from_iter(bind_vals.iter()), |r| {
+                let result_status: String = r.get(5)?;
+                let target_hosts_raw: Option<String> = r.get(9)?;
+                let target_hosts: Vec<String> = target_hosts_raw
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_default();
+                let change_stats_raw: Option<String> = r.get(17)?;
+                let change_stats: Option<McpAuditChangeStats> = change_stats_raw
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok());
+                let pending_verify_ids_raw: Option<String> = r.get(19)?;
+                let pending_verify_ids: Vec<String> = pending_verify_ids_raw
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_default();
+                let execution_outcome: String = r
+                    .get::<_, Option<String>>(12)?
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| infer_execution_outcome(&result_status));
+                let duration_raw: Option<i64> = r.get(16)?;
                 Ok(McpAuditLogRecord {
                     id: r.get(0)?,
                     ts: r.get(1)?,
                     client_id: r.get(2)?,
                     tool: r.get(3)?,
                     params_summary: r.get(4)?,
-                    result_status: r.get(5)?,
+                    result_status,
                     session_id: r.get(6)?,
+                    actor_kind: r
+                        .get::<_, Option<String>>(7)?
+                        .unwrap_or_else(default_actor_kind),
+                    client_name: r.get(8)?,
+                    target_hosts,
+                    max_env: r.get(10)?,
+                    approval_outcome: r.get(11)?,
+                    execution_outcome,
+                    failed_host_count: r.get::<_, i64>(13)?.max(0) as usize,
+                    unknown_host_count: r.get::<_, i64>(14)?.max(0) as usize,
+                    pending_verify_count: r.get::<_, i64>(15)?.max(0) as usize,
+                    duration_ms: duration_raw.and_then(|d| u64::try_from(d).ok()),
+                    change_stats,
+                    rollback_id: r.get(18)?,
+                    pending_verify_ids,
+                    error_code: r.get(20)?,
+                    private_session: r.get::<_, i64>(21)? != 0,
+                    has_runtime_diff: false,
                 })
             })
             .map_err(|e| FlipError::Storage(e.to_string()))?;

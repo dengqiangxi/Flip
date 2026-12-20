@@ -301,6 +301,24 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
         </div>
 
         <div className="form-row">
+          <span>{t('mcp.presentationLabel')}</span>
+          <select
+            className="input"
+            style={{ marginTop: 4 }}
+            value={mcp.approvalPresentation ?? 'hybrid'}
+            onChange={(e) =>
+              void updateMcp({
+                approvalPresentation: e.target.value as 'hybrid' | 'non_invasive' | 'modal',
+              })
+            }
+          >
+            <option value="hybrid">{t('mcp.presentationHybrid')}</option>
+            <option value="non_invasive">{t('mcp.presentationNonInvasive')}</option>
+            <option value="modal">{t('mcp.presentationModal')}</option>
+          </select>
+        </div>
+
+        <div className="form-row">
           <span>{t('mcp.approvalPolicy')}</span>
           <div className="page-header-actions" style={{ flexWrap: 'wrap', marginTop: 4 }}>
             {(

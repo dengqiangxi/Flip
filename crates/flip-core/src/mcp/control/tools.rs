@@ -21,10 +21,11 @@ use crate::mcp::policy::{
     is_history_record_visible_to_client, is_host_visible_to_client, is_pf_rule_visible_to_client,
     is_session_log_visible_to_client, is_session_visible_to_client, is_sftp_visible_to_client,
 };
-use crate::mcp::store::McpClientRecord;
+use crate::mcp::runtime_diff::PendingRuntimeDiff;
+use crate::mcp::store::{McpAuditChangeStats, McpClientRecord};
 use crate::mcp::{
-    TextPatchHunk, apply_text_patches, build_compact_diff_preview, is_safe_readonly_command,
-    strip_ansi_and_osc,
+    TextPatchHunk, apply_text_patches, build_compact_diff_preview, count_unified_diff_lines,
+    is_safe_readonly_command, strip_ansi_and_osc,
 };
 use crate::pty::LocalPtyOptions;
 use crate::recording::{list_session_logs, read_session_log_events};
@@ -39,9 +40,12 @@ use super::cluster::{
     host_matches_group, run_command_in_session_arc, sanitize_host_for_mcp,
     summarize_groups_for_mcp, summarize_pf_rules_for_mcp,
 };
-use super::{McpControlRpcResponse, McpFocusSessionEvent, McpRuntime, McpSessionOpenedEvent};
+use super::{
+    McpControlRpcResponse, McpFocusSessionEvent, McpRuntime, McpSessionOpenedEvent, ToolCallContext,
+};
 
 impl McpRuntime {
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn execute_authorized_tool(
         self: &Arc<Self>,
         client: &McpClientRecord,
@@ -50,8 +54,13 @@ impl McpRuntime {
         args: &serde_json::Value,
         resolved: &ResolvedMcpTargets,
         settings: &crate::store::settings::McpSettings,
-        rpc_deadline: Instant,
+        call_ctx: &mut ToolCallContext,
     ) -> McpControlRpcResponse {
+        let rpc_deadline = call_ctx.rpc_deadline;
+        match self.acquire_exec_permit(rpc_deadline).await {
+            Ok(permit) => call_ctx.exec_permit = Some(permit),
+            Err((code, msg)) => return McpControlRpcResponse::err(code, msg),
+        }
         let client_id = client.id.as_str();
         let client_name = client.client_name.as_str();
         match tool {
@@ -396,7 +405,7 @@ impl McpRuntime {
                                 None,
                                 summary,
                                 None,
-                                settings.approval_timeout_secs,
+                                call_ctx,
                             )
                             .await
                         {
@@ -523,6 +532,17 @@ impl McpRuntime {
                             }));
                         }
                     }
+                }
+                call_ctx.audit.failed_host_count = errors.len();
+                if !errors.is_empty() {
+                    call_ctx.audit.execution_outcome_override = Some(
+                        if hosts_json.is_empty() {
+                            "failed"
+                        } else {
+                            "partial_failure"
+                        }
+                        .into(),
+                    );
                 }
 
                 McpControlRpcResponse::success(serde_json::json!({
@@ -776,7 +796,7 @@ impl McpRuntime {
                             target.address, target.port
                         ),
                         None,
-                        settings.approval_timeout_secs,
+                        call_ctx,
                     )
                     .await
                 {
@@ -926,7 +946,7 @@ impl McpRuntime {
                         None,
                         confirm_summary,
                         None,
-                        settings.approval_timeout_secs,
+                        call_ctx,
                     )
                     .await
                 {
@@ -1022,7 +1042,7 @@ impl McpRuntime {
                         Some(sid.to_string()),
                         format!("Close terminal session {sid}"),
                         None,
-                        settings.approval_timeout_secs,
+                        call_ctx,
                     )
                     .await
                 {
@@ -1063,7 +1083,7 @@ impl McpRuntime {
                             Some(sid.to_string()),
                             format!("Resize PROD terminal session {sid} to {cols}x{rows}"),
                             None,
-                            settings.approval_timeout_secs,
+                            call_ctx,
                         )
                         .await
                     {
@@ -1106,7 +1126,7 @@ impl McpRuntime {
                         Some(sid.to_string()),
                         format!("Send raw input ({} bytes): {:?}", data.len(), data.chars().take(120).collect::<String>()),
                         Some(data),
-                        settings.approval_timeout_secs,
+                        call_ctx,
                     )
                     .await
                 {
@@ -1156,7 +1176,7 @@ impl McpRuntime {
                         Some(sid.to_string()),
                         cmd_trim.to_string(),
                         Some(cmd_trim),
-                        settings.approval_timeout_secs,
+                        call_ctx,
                     )
                     .await
                 {
@@ -1400,7 +1420,7 @@ impl McpRuntime {
                         None,
                         confirm_summary,
                         Some(cmd_trim),
-                        settings.approval_timeout_secs,
+                        call_ctx,
                     )
                     .await
                 {
@@ -1650,6 +1670,24 @@ impl McpRuntime {
                 } else {
                     rs.consensus
                 };
+                call_ctx.audit.failed_host_count = rs.failed + total_failed_hosts;
+                call_ctx.audit.unknown_host_count = rs.unknown_outcome + rs.missing_exit;
+                call_ctx.audit.execution_outcome_override = Some(
+                    if rs.unknown_outcome > 0 || rs.missing_exit > 0 {
+                        "outcome_unknown"
+                    } else if rs.failed + total_failed_hosts + rs.timed_out > 0 {
+                        if rs.succeeded > 0 {
+                            "partial_failure"
+                        } else if rs.timed_out > 0 && rs.failed + total_failed_hosts == 0 {
+                            "timed_out"
+                        } else {
+                            "failed"
+                        }
+                    } else {
+                        "succeeded"
+                    }
+                    .into(),
+                );
 
                 McpControlRpcResponse::success(serde_json::json!({
                     "command": cmd_trim,
@@ -1774,7 +1812,7 @@ impl McpRuntime {
                             target.address, target.port
                         ),
                         None,
-                        settings.approval_timeout_secs,
+                        call_ctx,
                     )
                     .await
                 {
@@ -1844,7 +1882,7 @@ impl McpRuntime {
                             None,
                             format!("Close PROD SFTP session {sftp_id}"),
                             None,
-                            settings.approval_timeout_secs,
+                            call_ctx,
                         )
                         .await
                     {
@@ -1973,22 +2011,32 @@ impl McpRuntime {
                     "Mode: create new file (must remain absent until replace)\n"
                 };
 
-                let preview = match &snap.bytes {
+                let (preview, diff_body, added_lines, removed_lines) = match &snap.bytes {
                     Some(old) => {
                         let old_str = String::from_utf8_lossy(old);
                         let diff = build_compact_diff_preview(&old_str, content, 55);
-                        format!(
+                        let (add_n, rem_n) = count_unified_diff_lines(&diff);
+                        let p = format!(
                             "File: {remote_path} ({} B -> {} B)\n{resolved_note}{backup_line}\n{diff}",
                             old.len(),
                             content.len()
-                        )
+                        );
+                        (p, diff, add_n, rem_n)
                     }
                     None => {
                         let head: String = content.lines().take(25).collect::<Vec<_>>().join("\n");
-                        format!(
+                        let add_n = content.lines().count();
+                        let diff = content
+                            .lines()
+                            .take(120)
+                            .map(|l| format!("+{l}"))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let p = format!(
                             "File: {remote_path} ({} bytes, new file)\n{resolved_note}{backup_line}\n{head}",
                             content.len()
-                        )
+                        );
+                        (p, diff, add_n, 0)
                     }
                 };
 
@@ -2004,7 +2052,7 @@ impl McpRuntime {
                         None,
                         preview,
                         None,
-                        settings.approval_timeout_secs,
+                        call_ctx,
                     )
                     .await
                 {
@@ -2060,16 +2108,40 @@ impl McpRuntime {
                     )
                     .await
                 {
-                    Ok(out) => McpControlRpcResponse::success(serde_json::json!({
-                        "sftpId": sftp_id,
-                        "remotePath": remote_path,
-                        "resolvedPath": out.resolved_path,
-                        "bytesWritten": out.bytes_written,
-                        "newSha256": out.new_sha256,
-                        "backupPath": out.remote_backup_path
-                    })),
+                    Ok(out) => {
+                        call_ctx.audit.change_stats = Some(McpAuditChangeStats {
+                            remote_path: Some(remote_path.to_string()),
+                            files_changed: 1,
+                            added_lines,
+                            removed_lines,
+                            replacements: 0,
+                            bytes_written: out.bytes_written,
+                        });
+                        call_ctx.audit.runtime_diff = Some(PendingRuntimeDiff {
+                            tool: "sftp_write_file".into(),
+                            remote_path: remote_path.to_string(),
+                            target_label: sftp_label.clone(),
+                            added_lines,
+                            removed_lines,
+                            raw_diff: diff_body,
+                            rollback_id: None,
+                        });
+                        McpControlRpcResponse::success(serde_json::json!({
+                            "sftpId": sftp_id,
+                            "remotePath": remote_path,
+                            "resolvedPath": out.resolved_path,
+                            "bytesWritten": out.bytes_written,
+                            "newSha256": out.new_sha256,
+                            "backupPath": out.remote_backup_path
+                        }))
+                    }
                     Err(e) => {
                         let p = e.to_payload();
+                        if p.code == "SFTP_REPLACE_OUTCOME_UNKNOWN" {
+                            call_ctx.audit.execution_outcome_override =
+                                Some("outcome_unknown".into());
+                            call_ctx.audit.unknown_host_count = 1;
+                        }
                         McpControlRpcResponse::err(p.code, p.detail)
                     }
                 }
@@ -2189,6 +2261,7 @@ impl McpRuntime {
                     patched_str.len()
                 );
 
+                let (added_lines, removed_lines) = count_unified_diff_lines(&diff);
                 if let Err((code, msg)) = self
                     .confirm_write_op(
                         client_id,
@@ -2201,7 +2274,7 @@ impl McpRuntime {
                         None,
                         preview,
                         None,
-                        settings.approval_timeout_secs,
+                        call_ctx,
                     )
                     .await
                 {
@@ -2257,18 +2330,42 @@ impl McpRuntime {
                     )
                     .await
                 {
-                    Ok(out) => McpControlRpcResponse::success(serde_json::json!({
-                        "sftpId": sftp_id,
-                        "remotePath": remote_path,
-                        "resolvedPath": out.resolved_path,
-                        "hunksApplied": hunks.len(),
-                        "replacements": replacements,
-                        "bytesWritten": out.bytes_written,
-                        "newSha256": out.new_sha256,
-                        "backupPath": out.remote_backup_path
-                    })),
+                    Ok(out) => {
+                        call_ctx.audit.change_stats = Some(McpAuditChangeStats {
+                            remote_path: Some(remote_path.to_string()),
+                            files_changed: 1,
+                            added_lines,
+                            removed_lines,
+                            replacements,
+                            bytes_written: out.bytes_written,
+                        });
+                        call_ctx.audit.runtime_diff = Some(PendingRuntimeDiff {
+                            tool: "sftp_patch_file".into(),
+                            remote_path: remote_path.to_string(),
+                            target_label: sftp_label.clone(),
+                            added_lines,
+                            removed_lines,
+                            raw_diff: diff,
+                            rollback_id: None,
+                        });
+                        McpControlRpcResponse::success(serde_json::json!({
+                            "sftpId": sftp_id,
+                            "remotePath": remote_path,
+                            "resolvedPath": out.resolved_path,
+                            "hunksApplied": hunks.len(),
+                            "replacements": replacements,
+                            "bytesWritten": out.bytes_written,
+                            "newSha256": out.new_sha256,
+                            "backupPath": out.remote_backup_path
+                        }))
+                    }
                     Err(e) => {
                         let p = e.to_payload();
+                        if p.code == "SFTP_REPLACE_OUTCOME_UNKNOWN" {
+                            call_ctx.audit.execution_outcome_override =
+                                Some("outcome_unknown".into());
+                            call_ctx.audit.unknown_host_count = 1;
+                        }
                         McpControlRpcResponse::err(p.code, p.detail)
                     }
                 }
@@ -2458,11 +2555,11 @@ impl McpRuntime {
                         "broadcast_sftp_patch",
                         args,
                         resolved,
-                        target_label,
+                        target_label.clone(),
                         None,
                         prep.unified_preview_text.clone(),
                         verify_cmd.as_deref(),
-                        settings.approval_timeout_secs,
+                        call_ctx,
                     )
                     .await
                 {
@@ -2549,6 +2646,54 @@ impl McpRuntime {
                     })
                     .collect();
 
+                let (added_lines, removed_lines) =
+                    count_unified_diff_lines(&prep.unified_preview_text);
+                let total_replacements: usize = report.results.iter().map(|r| r.replacements).sum();
+                let total_bytes_written: u64 = report.results.iter().map(|r| r.bytes_written).sum();
+                call_ctx.audit.change_stats = Some(McpAuditChangeStats {
+                    remote_path: Some(report.remote_path.clone()),
+                    files_changed: report.succeeded,
+                    added_lines,
+                    removed_lines,
+                    replacements: total_replacements,
+                    bytes_written: total_bytes_written,
+                });
+                call_ctx.audit.rollback_id = report.rollback_id.clone();
+                call_ctx.audit.pending_verify_ids = report.pending_verify_ids.clone();
+                call_ctx.audit.failed_host_count = report.failed + report.precheck_failed;
+                call_ctx.audit.unknown_host_count =
+                    report.unknown_replace_count + report.unknown_verify_count;
+                call_ctx.audit.pending_verify_count = report.pending_verify_ids.len();
+                call_ctx.audit.execution_outcome_override = Some(
+                    if report.rollback_failed_count > 0 || report.rollback_aborted_conflict_count > 0
+                    {
+                        "rollback_failed"
+                    } else if !report.pending_verify_ids.is_empty() {
+                        "pending_verify"
+                    } else if report.unknown_replace_count > 0 || report.unknown_verify_count > 0 {
+                        "outcome_unknown"
+                    } else if report.failed > 0 || report.skipped > 0 || report.precheck_failed > 0
+                    {
+                        if report.succeeded > 0 {
+                            "partial_failure"
+                        } else {
+                            "failed"
+                        }
+                    } else {
+                        "succeeded"
+                    }
+                    .into(),
+                );
+                call_ctx.audit.runtime_diff = Some(PendingRuntimeDiff {
+                    tool: "broadcast_sftp_patch".into(),
+                    remote_path: report.remote_path.clone(),
+                    target_label,
+                    added_lines,
+                    removed_lines,
+                    raw_diff: prep.unified_preview_text,
+                    rollback_id: report.rollback_id.clone(),
+                });
+
                 McpControlRpcResponse::success(serde_json::json!({
                     "remotePath": report.remote_path,
                     "strategy": strategy_str,
@@ -2607,7 +2752,7 @@ impl McpRuntime {
                             rule.target_port.unwrap_or(0)
                         ),
                         None,
-                        settings.approval_timeout_secs,
+                        call_ctx,
                     )
                     .await
                 {
@@ -2639,7 +2784,7 @@ impl McpRuntime {
                         None,
                         format!("Stop port forward rule {rule_id}"),
                         None,
-                        settings.approval_timeout_secs,
+                        call_ctx,
                     )
                     .await
                 {
@@ -2666,7 +2811,7 @@ impl McpRuntime {
                         None,
                         format!("Export sanitized configuration bundle (zero secrets) to '{dest}'"),
                         None,
-                        settings.approval_timeout_secs,
+                        call_ctx,
                     )
                     .await
                 {
@@ -2700,7 +2845,7 @@ impl McpRuntime {
                         None,
                         format!("Import configuration bundle (merge strategy) from '{src}'"),
                         None,
-                        settings.approval_timeout_secs,
+                        call_ctx,
                     )
                     .await
                 {

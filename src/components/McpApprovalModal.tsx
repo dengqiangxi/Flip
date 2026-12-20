@@ -23,6 +23,7 @@ interface McpApprovalModalProps {
   t: (key: I18nKey) => string;
   onRespond: (requestId: string, decision: McpApprovalDecision) => Promise<void>;
   onDismissExpired: (requestId: string) => void;
+  onMinimizeToQueue?: (requestId: string) => void;
 }
 
 export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
@@ -33,6 +34,7 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
   t,
   onRespond,
   onDismissExpired,
+  onMinimizeToQueue,
 }) => {
   const [selectedScopes, setSelectedScopes] = useState<string[]>([]);
   const [initialProdPolicy, setInitialProdPolicy] = useState<ProdAccessPolicy>('approve');
@@ -365,6 +367,17 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
           </div>
 
           <div className="modal-footer">
+            {onMinimizeToQueue && (
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={submitting}
+                onClick={() => onMinimizeToQueue(request.requestId)}
+                style={{ marginRight: 'auto' }}
+              >
+                {t('mcp.minimizeToQueue')}
+              </button>
+            )}
             <button
               type="button"
               className="btn-secondary"
@@ -513,6 +526,17 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
         </div>
 
         <div className="modal-footer">
+          {onMinimizeToQueue && (
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={submitting}
+              onClick={() => onMinimizeToQueue(request.requestId)}
+              style={{ marginRight: 'auto' }}
+            >
+              {t('mcp.minimizeToQueue')}
+            </button>
+          )}
           <button
             type="button"
             className="btn-secondary"

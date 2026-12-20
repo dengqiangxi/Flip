@@ -693,15 +693,38 @@ fn main() {
             });
 
             let handle_mcp_appr = app.handle().clone();
+            let store_mcp_appr = Arc::clone(&store_boot);
             let mut rx_mcp_appr = mcp.subscribe_approvals();
             tauri::async_runtime::spawn(async move {
-                while let Ok(req) = rx_mcp_appr.recv().await {
-                    if let Some(win) = handle_mcp_appr.get_webview_window("main") {
-                        let _ = win.unminimize();
-                        let _ = win.show();
-                        let _ = win.set_focus();
+                loop {
+                    match rx_mcp_appr.recv().await {
+                        Ok(req) => {
+                            let presentation = store_mcp_appr
+                                .get_settings()
+                                .map(|s| s.mcp.approval_presentation)
+                                .unwrap_or_else(|_| "hybrid".into());
+                            let should_focus = match presentation.as_str() {
+                                "modal" => true,
+                                "non_invasive" => false,
+                                _ => {
+                                    req.priority
+                                        == flip_core::mcp::control::McpApprovalPriority::High
+                                }
+                            };
+                            if should_focus
+                                && let Some(win) = handle_mcp_appr.get_webview_window("main")
+                            {
+                                let _ = win.unminimize();
+                                let _ = win.show();
+                                let _ = win.set_focus();
+                            }
+                            let _ = handle_mcp_appr.emit("mcp_approval_requested", req);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let _ = handle_mcp_appr.emit("mcp_approval_resync_required", ());
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
-                    let _ = handle_mcp_appr.emit("mcp_approval_requested", req);
                 }
             });
 
@@ -713,7 +736,10 @@ fn main() {
                         Ok(ev) => {
                             let _ = handle_mcp_appr_resolved.emit("mcp_approval_resolved", ev);
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let _ =
+                                handle_mcp_appr_resolved.emit("mcp_approval_resync_required", ());
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
@@ -897,10 +923,13 @@ fn main() {
             commands::expand_snippet_preview_cmd,
             commands::mcp_get_status_cmd,
             commands::mcp_respond_approval_cmd,
+            commands::mcp_list_pending_approvals_cmd,
+            commands::mcp_deny_all_pending_approvals_cmd,
             commands::mcp_list_clients_cmd,
             commands::mcp_update_client_scopes_cmd,
             commands::mcp_revoke_client_cmd,
             commands::mcp_list_audit_logs_cmd,
+            commands::mcp_get_runtime_diff_cmd,
             commands::mcp_clear_audit_logs_cmd,
             commands::mcp_generate_client_config_cmd,
             commands::mcp_list_servers_cmd,
@@ -995,6 +1024,10 @@ fn main() {
             commands::cluster_list_rollbacks_cmd,
             commands::cluster_list_pending_verifies_cmd,
             commands::cluster_verify_unknown_patch_cmd,
+            commands::cluster_list_mcp_rollbacks_cmd,
+            commands::cluster_takeover_mcp_rollback_cmd,
+            commands::cluster_list_mcp_pending_verifies_cmd,
+            commands::cluster_verify_mcp_unknown_patch_cmd,
             commands::get_cli_install_status_cmd,
             commands::install_cli_entry_cmd,
             commands::uninstall_cli_entry_cmd,
