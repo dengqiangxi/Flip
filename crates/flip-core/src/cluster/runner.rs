@@ -21,6 +21,7 @@ use crate::cluster::exec::{
     SingleExecOutput, compute_pre_redaction_compare_hash, run_pty_marker_command,
     run_ssh_exec_command,
 };
+use crate::cluster::patch::ClusterPatchManager;
 use crate::cluster::structured::parse_cluster_results_structured;
 use crate::cluster::{
     ClusterActor, ClusterChannelUsed, ClusterConsensus, ClusterExecMode, ClusterHistoryStore,
@@ -108,6 +109,7 @@ pub struct ClusterManager {
     active_tasks: Mutex<HashMap<String, Arc<ActiveTaskEntry>>>,
     session_write_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     history: ClusterHistoryStore,
+    patches: Arc<ClusterPatchManager>,
 }
 
 impl Default for ClusterManager {
@@ -125,7 +127,12 @@ impl ClusterManager {
             active_tasks: Mutex::new(HashMap::new()),
             session_write_locks: Mutex::new(HashMap::new()),
             history: ClusterHistoryStore::default(),
+            patches: Arc::new(ClusterPatchManager::default()),
         }
+    }
+
+    pub fn patches(&self) -> Arc<ClusterPatchManager> {
+        Arc::clone(&self.patches)
     }
 
     pub fn subscribe_progress(&self) -> broadcast::Receiver<ClusterTaskProgressEvent> {

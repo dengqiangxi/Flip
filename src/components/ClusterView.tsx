@@ -9,6 +9,7 @@ import {
   Copy,
   Download,
   EyeOff,
+  FileCode2,
   History,
   Layers,
   Play,
@@ -59,6 +60,7 @@ import {
   selectAnomalyHostResults,
 } from '../lib/clusterHelpers';
 import { isDangerousSnippet } from '../lib/highlighter';
+import { ClusterPatchTab } from './ClusterPatchTab';
 import { inferHostEnv } from './Sidebar';
 
 export interface ClusterWorkbenchInitialDraft {
@@ -79,7 +81,7 @@ interface ClusterViewProps {
   onNotify?: (message: string, tone?: 'info' | 'ok' | 'warn' | 'danger') => void;
 }
 
-type ClusterSubTab = 'health' | 'batch';
+type ClusterSubTab = 'health' | 'batch' | 'patch';
 type TargetSelectionMode = 'group' | 'hosts' | 'sessions';
 type ResultViewMode = 'terminal' | 'aggregated' | 'anomaly';
 
@@ -564,6 +566,16 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
             >
               <Terminal size={13} />
               <span>{t('cluster.tabBatch')}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={subTab === 'patch'}
+              className={`cluster-subtab-btn ${subTab === 'patch' ? 'active' : ''}`}
+              onClick={() => setSubTab('patch')}
+            >
+              <FileCode2 size={13} />
+              <span>{t('cluster.tabPatch')}</span>
             </button>
           </div>
 
@@ -1725,6 +1737,19 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
             </>
           )}
         </div>
+      )}
+
+      {/* SUB-TAB 3: UNIFIED CONFIG PATCH & DUAL-LIFECYCLE ROLLBACK */}
+      {subTab === 'patch' && (
+        <ClusterPatchTab
+          targetMode={targetMode}
+          selectedGroupId={selectedGroupId}
+          includeSubgroups={includeSubgroups}
+          resolvedHosts={resolvedHosts}
+          t={t}
+          onSwitchToGroupMode={() => setTargetMode('group')}
+          onNotify={onNotify}
+        />
       )}
     </div>
   );

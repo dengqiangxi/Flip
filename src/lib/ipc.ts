@@ -20,12 +20,20 @@ import type {
   CliInstallStatus,
   BuiltInClusterPreset,
   ClusterCsvExportMode,
+  ClusterExecutePatchCmdInput,
   ClusterHealthCheckCmdInput,
   ClusterHealthReport,
+  ClusterPatchExecutionReport,
+  ClusterPreparePatchCmdInput,
+  ClusterRollbackPatchCmdInput,
   ClusterRunTaskCmdInput,
   ClusterTaskProgressEvent,
   ClusterTaskReport,
   ClusterTaskSnapshot,
+  ManualRollbackReport,
+  PendingVerifyRecord,
+  PreparedPatchPreview,
+  RollbackBatchSummary,
   CommandBlock,
   CommandHistoryRecord,
   ConfirmCloseRequest,
@@ -1604,4 +1612,42 @@ export function onClusterTaskProgress(
   handler: (ev: ClusterTaskProgressEvent) => void,
 ): Promise<UnlistenFn> {
   return listen<ClusterTaskProgressEvent>('cluster_task_progress', (ev) => handler(ev.payload));
+}
+
+// =========================================================================
+// v0.4.0 M5: Unified Cluster Config Patch & Dual-Lifecycle Rollback IPC
+// =========================================================================
+
+export function clusterPreparePatch(
+  req: ClusterPreparePatchCmdInput,
+): Promise<PreparedPatchPreview> {
+  return invoke<PreparedPatchPreview>('cluster_prepare_patch_cmd', { req });
+}
+
+export function clusterDiscardPreparedPatch(patchId: string): Promise<boolean> {
+  return invoke<boolean>('cluster_discard_prepared_patch_cmd', { patchId });
+}
+
+export function clusterExecutePatch(
+  req: ClusterExecutePatchCmdInput,
+): Promise<ClusterPatchExecutionReport> {
+  return invoke<ClusterPatchExecutionReport>('cluster_execute_patch_cmd', { req });
+}
+
+export function clusterRollbackPatch(
+  req: ClusterRollbackPatchCmdInput,
+): Promise<ManualRollbackReport> {
+  return invoke<ManualRollbackReport>('cluster_rollback_patch_cmd', { req });
+}
+
+export function clusterListRollbacks(): Promise<RollbackBatchSummary[]> {
+  return invoke<RollbackBatchSummary[]>('cluster_list_rollbacks_cmd');
+}
+
+export function clusterListPendingVerifies(): Promise<PendingVerifyRecord[]> {
+  return invoke<PendingVerifyRecord[]>('cluster_list_pending_verifies_cmd');
+}
+
+export function clusterVerifyUnknownPatch(verifyId: string): Promise<PendingVerifyRecord> {
+  return invoke<PendingVerifyRecord>('cluster_verify_unknown_patch_cmd', { verifyId });
 }

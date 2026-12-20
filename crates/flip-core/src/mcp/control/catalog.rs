@@ -499,6 +499,7 @@ impl McpRuntime {
                         "failFast": { "type": "boolean", "description": "Stop before remaining hosts if a node fails patch or verification (default true for canary/serial, false for parallel)" },
                         "verifyCommand": { "type": "string", "description": "Optional validation command executed over SSH after patching each host (e.g. 'nginx -t'); requires sessions:exec scope" },
                         "rollbackOnVerifyFail": { "type": "boolean", "description": "If verifyCommand exits non-zero, automatically restore the pre-patch content on that host after verifying no external modification occurred (default true)" },
+                        "rollbackOnVerifyTimeout": { "type": "boolean", "description": "Whether to auto-rollback if verifyCommand times out or has unknown outcome (default false; marks verify_outcome_unknown for manual review)" },
                         "timeoutSecs": { "type": "integer", "minimum": 1, "maximum": 300, "description": "Timeout per host for verifyCommand (default 30)" }
                     }
                 }),

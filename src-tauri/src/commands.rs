@@ -25,6 +25,11 @@ use flip_core::cli_install::{
 use flip_core::cluster::health::{
     ClusterHealthReport, ClusterHealthRequest, HealthThresholds, collect_cluster_health,
 };
+use flip_core::cluster::patch::{
+    ClusterPatchExecutionReport, ClusterPatchSpec, ExecutePreparedPatchRequest,
+    ManualRollbackReport, PendingVerifyRecord, PrepareClusterPatchRequest, PreparedPatchPreview,
+    RollbackBatchSummary,
+};
 use flip_core::cluster::runner::{
     ClusterManager, ClusterRunRequest, ClusterTaskSnapshot, DEFAULT_CLUSTER_CONCURRENCY,
     MAX_CLUSTER_CONCURRENCY,
@@ -3685,6 +3690,260 @@ pub fn cluster_export_csv_cmd(
         &resolved_report,
         mode.unwrap_or(ClusterCsvExportMode::Structured),
     ))
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterPreparePatchCmdInput {
+    pub group_id: Option<String>,
+    pub host_ids: Option<Vec<String>>,
+    pub include_subgroups: Option<bool>,
+    pub remote_path: String,
+    pub patch_spec: ClusterPatchSpec,
+    pub strategy: Option<ClusterStrategy>,
+    pub fail_fast: Option<bool>,
+    pub backup: Option<bool>,
+    pub abort_on_precheck_fail: Option<bool>,
+    pub verify_command: Option<String>,
+    pub verify_exec_mode: Option<ClusterExecMode>,
+    pub verify_timeout_secs: Option<u64>,
+    pub rollback_on_verify_fail: Option<bool>,
+    pub rollback_on_verify_timeout: Option<bool>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterExecutePatchCmdInput {
+    pub patch_id: String,
+    pub expected_remote_path: Option<String>,
+    pub expected_target_set_hash: Option<String>,
+    pub allow_without_full_rollback: Option<bool>,
+    pub confirmed_protected_host_ids: Option<Vec<String>>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterRollbackPatchCmdInput {
+    pub rollback_id: String,
+    pub host_ids: Option<Vec<String>>,
+    pub confirmed_protected_host_ids: Option<Vec<String>>,
+}
+
+#[tauri::command]
+pub async fn cluster_prepare_patch_cmd(
+    req: ClusterPreparePatchCmdInput,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<PreparedPatchPreview, FlipErrorPayload> {
+    let hosts = resolve_cluster_hosts_for_gui(
+        &state.store,
+        req.group_id.as_deref(),
+        req.host_ids.as_deref(),
+        req.include_subgroups.unwrap_or(true),
+    )
+    .map_err(map_err)?;
+    if hosts.is_empty() {
+        return Err(
+            FlipError::InvalidArgument("no matching target hosts for cluster patch".into())
+                .to_payload(),
+        );
+    }
+    let frozen_set = Arc::new(FrozenTargetSet::from_hosts(&state.store, &hosts).map_err(map_err)?);
+    let owner_window = window.label().to_string();
+    let strategy = req.strategy.unwrap_or(ClusterStrategy::Canary);
+    let fail_fast = req
+        .fail_fast
+        .unwrap_or(strategy != ClusterStrategy::Parallel);
+    let verify_command = req
+        .verify_command
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    state
+        .cluster
+        .patches()
+        .prepare_cluster_patch(
+            Arc::clone(&state.store),
+            Arc::clone(&state.sessions),
+            Arc::clone(&state.sftp),
+            frozen_set,
+            PrepareClusterPatchRequest {
+                owner_window: owner_window.clone(),
+                actor: ClusterActor::HumanGui { owner_window },
+                remote_path: req.remote_path,
+                patch_spec: req.patch_spec,
+                strategy,
+                fail_fast,
+                backup: req.backup.unwrap_or(true),
+                abort_on_precheck_fail: req.abort_on_precheck_fail.unwrap_or(true),
+                verify_command,
+                verify_exec_mode: req.verify_exec_mode.unwrap_or(ClusterExecMode::ExecOnly),
+                verify_timeout_secs: req.verify_timeout_secs.unwrap_or(30).clamp(2, 300),
+                rollback_on_verify_fail: req.rollback_on_verify_fail.unwrap_or(true),
+                rollback_on_verify_timeout: req.rollback_on_verify_timeout.unwrap_or(false),
+                display_names: std::collections::HashMap::new(),
+                // Close any freshly created SFTP channels after GUI precheck so abandoned dialogs
+                // never leak remote SFTP sessions; execute re-opens & re-verifies SHA-256 cleanly.
+                keep_new_sftp_open: false,
+            },
+        )
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn cluster_discard_prepared_patch_cmd(
+    patch_id: String,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> bool {
+    state
+        .cluster
+        .patches()
+        .discard_prepared_patch(window.label(), &patch_id, &state.sftp)
+}
+
+#[tauri::command]
+pub async fn cluster_execute_patch_cmd(
+    req: ClusterExecutePatchCmdInput,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<ClusterPatchExecutionReport, FlipErrorPayload> {
+    let owner_window = window.label().to_string();
+    let task_auth = if let (Some(confirmed_ids), Some(t_hash), Some(r_path)) = (
+        req.confirmed_protected_host_ids.as_ref().filter(|v| !v.is_empty()),
+        &req.expected_target_set_hash,
+        &req.expected_remote_path,
+    ) {
+        let allowed: HashSet<String> = confirmed_ids.iter().cloned().collect();
+        Some(ClusterTaskAuthorization::new(
+            req.patch_id.clone(),
+            owner_window.clone(),
+            t_hash.clone(),
+            sha256_hex_str(r_path.trim()),
+            ClusterExecMode::ExecOnly,
+            allowed,
+            std::time::Duration::from_secs(300),
+        ))
+    } else {
+        None
+    };
+
+    state
+        .cluster
+        .patches()
+        .execute_prepared_patch(
+            Arc::clone(&state.store),
+            Arc::clone(&state.sessions),
+            Arc::clone(&state.sftp),
+            state.mcp.session_write_locks(),
+            ExecutePreparedPatchRequest {
+                patch_id: req.patch_id,
+                owner_window: owner_window.clone(),
+                actor: ClusterActor::HumanGui { owner_window },
+                expected_remote_path: req.expected_remote_path,
+                expected_target_set_hash: req.expected_target_set_hash,
+                allow_without_full_rollback: req.allow_without_full_rollback.unwrap_or(false),
+                task_auth,
+                total_deadline: None,
+            },
+        )
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn cluster_rollback_patch_cmd(
+    req: ClusterRollbackPatchCmdInput,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<ManualRollbackReport, FlipErrorPayload> {
+    let owner_window = window.label().to_string();
+    let patches = state.cluster.patches();
+    let remote_path = patches
+        .get_rollback_remote_path(&owner_window, &req.rollback_id)
+        .ok_or_else(|| {
+            FlipError::NotFound(format!("rollback record '{}' not found", req.rollback_id))
+                .to_payload()
+        })?;
+    let task_auth = req
+        .confirmed_protected_host_ids
+        .as_ref()
+        .filter(|v| !v.is_empty())
+        .map(|ids| {
+            let allowed: HashSet<String> = ids.iter().cloned().collect();
+            ClusterTaskAuthorization::new(
+                req.rollback_id.clone(),
+                owner_window.clone(),
+                req.rollback_id.clone(),
+                sha256_hex_str(&format!("rollback:{}:{remote_path}", req.rollback_id)),
+                ClusterExecMode::ExecOnly,
+                allowed,
+                std::time::Duration::from_secs(300),
+            )
+        });
+    let host_filter: Option<HashSet<String>> = req
+        .host_ids
+        .filter(|v| !v.is_empty())
+        .map(|v| v.into_iter().collect());
+
+    patches
+        .rollback_patch_batch(
+            Arc::clone(&state.store),
+            Arc::clone(&state.sessions),
+            Arc::clone(&state.sftp),
+            &req.rollback_id,
+            &owner_window,
+            &ClusterActor::HumanGui {
+                owner_window: owner_window.clone(),
+            },
+            host_filter.as_ref(),
+            task_auth.as_ref(),
+        )
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn cluster_list_rollbacks_cmd(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Vec<RollbackBatchSummary> {
+    state
+        .cluster
+        .patches()
+        .list_rollbacks_for_window(window.label())
+}
+
+#[tauri::command]
+pub fn cluster_list_pending_verifies_cmd(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Vec<PendingVerifyRecord> {
+    state
+        .cluster
+        .patches()
+        .list_pending_verifies_for_window(window.label())
+}
+
+#[tauri::command]
+pub async fn cluster_verify_unknown_patch_cmd(
+    verify_id: String,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<PendingVerifyRecord, FlipErrorPayload> {
+    state
+        .cluster
+        .patches()
+        .verify_unknown_patch_target(
+            Arc::clone(&state.store),
+            Arc::clone(&state.sessions),
+            Arc::clone(&state.sftp),
+            &verify_id,
+            window.label(),
+        )
+        .await
+        .map_err(map_err)
 }
 
 #[cfg(test)]

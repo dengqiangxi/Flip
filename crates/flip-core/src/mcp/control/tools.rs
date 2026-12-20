@@ -3,11 +3,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::task::JoinSet;
-
 use crate::bundle::{ExportOptions, ImportStrategy, export_bundle, import_bundle};
 use crate::cluster::health::{
     ClusterHealthRequest, ClusterHealthStatus, HealthThresholds, collect_cluster_health,
+};
+use crate::cluster::patch::{
+    ClusterPatchSpec, ExecutePreparedPatchRequest, PrepareClusterPatchRequest,
 };
 use crate::cluster::runner::{ClusterRunRequest, DEFAULT_CLUSTER_CONCURRENCY};
 use crate::cluster::{
@@ -35,8 +36,7 @@ use crate::ssh::types::SshConnectRequest;
 use crate::store::new_uuid_v7;
 
 use super::cluster::{
-    HostPatchOutcome, PreparedHostPatch, apply_and_verify_single_host_patch, build_group_path_map,
-    host_matches_group, open_or_reuse_host_sftp, run_command_in_session_arc, sanitize_host_for_mcp,
+    build_group_path_map, host_matches_group, run_command_in_session_arc, sanitize_host_for_mcp,
     summarize_groups_for_mcp, summarize_pf_rules_for_mcp,
 };
 use super::{McpControlRpcResponse, McpFocusSessionEvent, McpRuntime, McpSessionOpenedEvent};
@@ -2255,15 +2255,20 @@ impl McpRuntime {
                     .get("abortOnPrecheckFail")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
-                let strategy = match args.get("strategy").and_then(|v| v.as_str()) {
+                let strategy_str = match args.get("strategy").and_then(|v| v.as_str()) {
                     Some("parallel") => "parallel",
                     Some("serial") => "serial",
                     _ => "canary",
                 };
+                let strategy_enum = match strategy_str {
+                    "parallel" => ClusterStrategy::Parallel,
+                    "serial" => ClusterStrategy::Serial,
+                    _ => ClusterStrategy::Canary,
+                };
                 let fail_fast = args
                     .get("failFast")
                     .and_then(|v| v.as_bool())
-                    .unwrap_or(strategy != "parallel");
+                    .unwrap_or(strategy_str != "parallel");
                 let verify_cmd: Option<String> = args
                     .get("verifyCommand")
                     .and_then(|v| v.as_str())
@@ -2273,6 +2278,10 @@ impl McpRuntime {
                     .get("rollbackOnVerifyFail")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
+                let rollback_on_verify_timeout = args
+                    .get("rollbackOnVerifyTimeout")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let verify_timeout_secs = args
                     .get("timeoutSecs")
                     .and_then(|v| v.as_u64())
@@ -2315,14 +2324,8 @@ impl McpRuntime {
                 let gmap = &resolved.group_path_map;
                 let group_arg = resolved.group_arg.clone();
 
-                // Stage 1 (Checkpoint 1): Concurrently open/reuse SFTP & capture full SHA-256 snapshot + pre-validate patch
-                let mut precheck_set = JoinSet::new();
-                for (idx, h) in targets.into_iter().enumerate() {
-                    let store_arc = Arc::clone(&self.store);
-                    let sessions_arc = Arc::clone(&self.sessions);
-                    let sftp_arc = Arc::clone(&self.sftp);
-                    let remote_path_owned = remote_path.to_string();
-                    let hunks_cloned = hunks.clone();
+                let mut display_names = HashMap::with_capacity(targets.len());
+                for h in &targets {
                     let gp = h
                         .group_id
                         .as_deref()
@@ -2332,183 +2335,61 @@ impl McpRuntime {
                         Some(p) => format!("{p}/{}", h.label),
                         None => h.label.clone(),
                     };
-                    precheck_set.spawn(async move {
-                        let res: Result<PreparedHostPatch, String> = async {
-                            let (sftp_id, created_new) = open_or_reuse_host_sftp(
-                                store_arc,
-                                sessions_arc,
-                                Arc::clone(&sftp_arc),
-                                &h.id,
-                            )
-                            .await
-                            .map_err(|e| format!("SFTP open failed: {e}"))?;
-
-                            let inner: Result<PreparedHostPatch, String> = async {
-                                let snap = sftp_arc
-                                    .inspect_remote_target_for_safe_write(
-                                        &sftp_id,
-                                        &remote_path_owned,
-                                        MAX_SAFE_INTEGRITY_BYTES,
-                                    )
-                                    .await
-                                    .map_err(|e| {
-                                        let p = e.to_payload();
-                                        format!("[{}] {}", p.code, p.detail)
-                                    })?;
-                                let Some(old_bytes) = snap.bytes.clone() else {
-                                    return Err(format!(
-                                        "remote file does not exist: {remote_path_owned}"
-                                    ));
-                                };
-                                let old_str = String::from_utf8(old_bytes.clone())
-                                    .map_err(|_| "remote file is not valid UTF-8 text".to_string())?;
-                                let (patched_str, replacements) =
-                                    apply_text_patches(&old_str, &hunks_cloned)?;
-                                if patched_str.len() > MAX_SAFE_INTEGRITY_BYTES {
-                                    return Err(format!(
-                                        "[FILE_TOO_LARGE_FOR_SAFE_OVERWRITE] Patched content ({} bytes) exceeds safe integrity check limit ({MAX_SAFE_INTEGRITY_BYTES} bytes)",
-                                        patched_str.len()
-                                    ));
-                                }
-                                let diff = build_compact_diff_preview(&old_str, &patched_str, 45);
-                                Ok(PreparedHostPatch {
-                                    sftp_id: sftp_id.clone(),
-                                    created_new,
-                                    snapshot: snap,
-                                    old_bytes,
-                                    patched_str,
-                                    replacements,
-                                    diff,
-                                })
-                            }
-                            .await;
-
-                            if inner.is_err() && created_new {
-                                let _ = sftp_arc.close_sftp_session(&sftp_id);
-                            }
-                            inner
-                        }
-                        .await;
-                        (idx, h, display_name, res)
-                    });
+                    display_names.insert(h.id.clone(), display_name);
                 }
 
-                let mut precheck_rows = Vec::new();
-                while let Some(joined) = precheck_set.join_next().await {
-                    if let Ok(item) = joined {
-                        precheck_rows.push(item);
+                let frozen_set = match FrozenTargetSet::from_hosts(&self.store, &targets) {
+                    Ok(set) => Arc::new(set),
+                    Err(e) => return McpControlRpcResponse::err("HOST_ERROR", e.to_string()),
+                };
+
+                let actor = ClusterActor::McpClient {
+                    client_id: client_id.to_string(),
+                    client_name: client_name.to_string(),
+                };
+                let patches = self.cluster.patches();
+
+                // Stage 1: Unified precheck + multi-variant Diff preview + single-use PreparedPatch
+                let prep = match patches
+                    .prepare_cluster_patch(
+                        Arc::clone(&self.store),
+                        Arc::clone(&self.sessions),
+                        Arc::clone(&self.sftp),
+                        Arc::clone(&frozen_set),
+                        PrepareClusterPatchRequest {
+                            owner_window: "mcp".into(),
+                            actor: actor.clone(),
+                            remote_path: remote_path.to_string(),
+                            patch_spec: ClusterPatchSpec::Hunks { hunks },
+                            strategy: strategy_enum,
+                            fail_fast,
+                            backup: do_backup,
+                            abort_on_precheck_fail,
+                            verify_command: verify_cmd.clone(),
+                            // Preserve existing MCP PTY verifyCommand compatibility when an active
+                            // non-private session exists, otherwise uses independent SSH exec.
+                            verify_exec_mode: ClusterExecMode::InteractivePty,
+                            verify_timeout_secs,
+                            rollback_on_verify_fail,
+                            rollback_on_verify_timeout,
+                            display_names,
+                            keep_new_sftp_open: true,
+                        },
+                    )
+                    .await
+                {
+                    Ok(p) => p,
+                    Err(crate::error::FlipError::PolicyDenied { code, message, .. }) => {
+                        return McpControlRpcResponse::err(code, message);
                     }
-                }
-                precheck_rows.sort_by_key(|(idx, _, _, _)| *idx);
+                    Err(e) => return McpControlRpcResponse::err("PATCH_FAILED", e.to_string()),
+                };
 
-                let mut ready_patches: Vec<(crate::store::entities::HostRecord, String, PreparedHostPatch)> =
-                    Vec::new();
-                let mut failed_hosts: Vec<serde_json::Value> = Vec::new();
-                for (_, h, display_name, res) in precheck_rows {
-                    match res {
-                        Ok(prep) => ready_patches.push((h, display_name, prep)),
-                        Err(err) => {
-                            failed_hosts.push(serde_json::json!({
-                                "hostId": h.id,
-                                "hostLabel": h.label,
-                                "displayName": display_name,
-                                "stage": "precheck",
-                                "error": err,
-                            }));
-                        }
-                    }
-                }
-
-                if ready_patches.is_empty() || (abort_on_precheck_fail && !failed_hosts.is_empty()) {
-                    for (_, _, prep) in &ready_patches {
-                        if prep.created_new {
-                            let _ = self.sftp.close_sftp_session(&prep.sftp_id);
-                        }
-                    }
-                    let code = if ready_patches.is_empty() {
-                        "PATCH_FAILED"
-                    } else {
-                        "PRECHECK_FAILED"
-                    };
-                    return McpControlRpcResponse::err(
-                        code,
-                        format!(
-                            "cluster patch aborted at pre-check for '{remote_path}' ({} failed, {} ready; set abortOnPrecheckFail=false to continue on subset): {}",
-                            failed_hosts.len(),
-                            ready_patches.len(),
-                            serde_json::to_string(&failed_hosts).unwrap_or_default()
-                        ),
-                    );
-                }
-
-                // Stage 2: Build ONE unified cluster Diff approval card grouping ALL distinct diffs
-                let host_lines: Vec<String> = ready_patches
-                    .iter()
-                    .map(|(_, disp, p)| {
-                        format!(
-                            "  - {disp}: {} B -> {} B ({} replacement(s))",
-                            p.old_bytes.len(),
-                            p.patched_str.len(),
-                            p.replacements
-                        )
-                    })
-                    .collect();
-                let mut diff_groups: Vec<(String, Vec<String>)> = Vec::new();
-                for (_, disp, p) in &ready_patches {
-                    if let Some((_, members)) =
-                        diff_groups.iter_mut().find(|(d, _)| d == &p.diff)
-                    {
-                        members.push(disp.clone());
-                    } else {
-                        diff_groups.push((p.diff.clone(), vec![disp.clone()]));
-                    }
-                }
-                let mut preview = format!(
-                    "File: {remote_path} ({} host(s), strategy={strategy}{})\nBackup: {}\n",
-                    ready_patches.len(),
-                    if fail_fast { ", failFast" } else { "" },
-                    if do_backup { "enabled (hidden .flip-bak.*)" } else { "disabled" }
-                );
-                if let Some(ref vc) = verify_cmd {
-                    preview.push_str(&format!(
-                        "Verify: {vc} (rollbackOnFail={rollback_on_verify_fail})\n"
-                    ));
-                }
-                preview.push_str(&format!("Targets:\n{}\n", host_lines.join("\n")));
-                if !failed_hosts.is_empty() {
-                    preview.push_str(&format!(
-                        "Pre-check skipped ({} host(s) could not be read or matched; abortOnPrecheckFail=false)\n",
-                        failed_hosts.len()
-                    ));
-                }
-                if diff_groups.len() == 1 {
-                    preview.push_str(&format!(
-                        "\n(identical diff across all {} host(s))\n{}",
-                        ready_patches.len(),
-                        diff_groups[0].0
-                    ));
-                } else {
-                    preview.push_str(&format!(
-                        "\n({} distinct diff group(s) across {} host(s) — all shown below)\n",
-                        diff_groups.len(),
-                        ready_patches.len()
-                    ));
-                    for (g_idx, (diff_text, members)) in diff_groups.iter().enumerate() {
-                        preview.push_str(&format!(
-                            "\n=== Diff Group {}/{} ({} host(s): {}) ===\n{}\n",
-                            g_idx + 1,
-                            diff_groups.len(),
-                            members.len(),
-                            members.join(", "),
-                            diff_text
-                        ));
-                    }
-                }
-
+                // Stage 2: Interactive approval with unified multi-diff card
                 let base = group_arg.as_deref().unwrap_or("Cluster");
                 let target_label = format!(
                     "{base} ({} host(s)) · {remote_path}",
-                    ready_patches.len()
+                    prep.ready_hosts.len()
                 );
 
                 if let Err((code, msg)) = self
@@ -2521,297 +2402,124 @@ impl McpRuntime {
                         resolved,
                         target_label,
                         None,
-                        preview,
+                        prep.unified_preview_text.clone(),
                         verify_cmd.as_deref(),
                         settings.approval_timeout_secs,
                     )
                     .await
                 {
-                    // Never leak freshly opened SFTP channels when user declines or times out
-                    for (_, _, prep) in &ready_patches {
-                        if prep.created_new {
-                            let _ = self.sftp.close_sftp_session(&prep.sftp_id);
-                        }
-                    }
+                    patches.discard_prepared_patch("mcp", &prep.patch_id, &self.sftp);
                     return McpControlRpcResponse::err(code, msg);
                 }
 
-                // Stage 3: Execute rollout according to strategy (canary / serial / parallel)
-                let max_backups = self
-                    .store
-                    .get_settings()
-                    .map(|s| s.sftp.max_remote_backups_per_file)
-                    .unwrap_or(5)
-                    .max(1);
-                let mut results: Vec<serde_json::Value> = Vec::new();
-                let mut skipped: Vec<serde_json::Value> = Vec::new();
-                let mut aborted_by_fail_fast = false;
-                let mut succeeded = 0usize;
-                let mut failed_apply = 0usize;
-                let mut rolled_back_count = 0usize;
-                let mut rollback_aborted_conflict_count = 0usize;
-                let mut rollback_failed_count = 0usize;
-
-                let record_outcome = |out: HostPatchOutcome,
-                                      results: &mut Vec<serde_json::Value>,
-                                      succeeded: &mut usize,
-                                      failed_apply: &mut usize,
-                                      rolled_back_count: &mut usize,
-                                      rollback_aborted_conflict_count: &mut usize,
-                                      rollback_failed_count: &mut usize|
-                 -> bool {
-                    if out.ok {
-                        *succeeded += 1;
-                    } else {
-                        *failed_apply += 1;
+                // Stage 3: Execute single-use PreparedPatch with rollback capacity reservation,
+                // independent RollbackRecord, PendingVerifyRecord on unknown replace, and fail vs timeout split
+                let report = match patches
+                    .execute_prepared_patch(
+                        Arc::clone(&self.store),
+                        Arc::clone(&self.sessions),
+                        Arc::clone(&self.sftp),
+                        self.session_write_lock_map(),
+                        ExecutePreparedPatchRequest {
+                            patch_id: prep.patch_id.clone(),
+                            owner_window: "mcp".into(),
+                            actor,
+                            expected_remote_path: Some(remote_path.to_string()),
+                            expected_target_set_hash: Some(prep.target_set_hash.clone()),
+                            allow_without_full_rollback: false,
+                            task_auth: None,
+                            total_deadline: Some(rpc_deadline),
+                        },
+                    )
+                    .await
+                {
+                    Ok(rep) => rep,
+                    Err(crate::error::FlipError::PolicyDenied { code, message, .. }) => {
+                        return McpControlRpcResponse::err(code, message);
                     }
-                    if out.rolled_back {
-                        *rolled_back_count += 1;
-                    }
-                    if out.rollback_aborted_conflict || out.status == "rollback_aborted_conflict" {
-                        *rollback_aborted_conflict_count += 1;
-                    }
-                    if out.status == "rollback_failed" {
-                        *rollback_failed_count += 1;
-                    }
-                    let is_ok = out.ok;
-                    results.push(serde_json::to_value(out).unwrap_or_default());
-                    is_ok
+                    Err(e) => return McpControlRpcResponse::err("PATCH_FAILED", e.to_string()),
                 };
 
-                let created_new_ids: Vec<String> = ready_patches
+                let results_json: Vec<serde_json::Value> = report
+                    .results
                     .iter()
-                    .filter(|(_, _, p)| p.created_new)
-                    .map(|(_, _, p)| p.sftp_id.clone())
+                    .map(|r| {
+                        serde_json::json!({
+                            "hostId": r.host_id,
+                            "hostLabel": r.host_label,
+                            "sftpId": r.sftp_id,
+                            "resolvedPath": r.resolved_path,
+                            "ok": r.ok,
+                            "status": r.status.as_legacy_str(),
+                            "replacements": r.replacements,
+                            "bytesWritten": r.bytes_written,
+                            "newSha256": r.new_sha256,
+                            "backupPath": r.backup_path,
+                            "verifyExitCode": r.verify_exit_code,
+                            "verifyOutput": r.verify_output,
+                            "rolledBack": r.rolled_back,
+                            "rollbackAbortedConflict": r.rollback_aborted_conflict,
+                            "pendingVerifyId": r.pending_verify_id,
+                            "error": r.error,
+                        })
+                    })
+                    .collect();
+                let skipped_json: Vec<serde_json::Value> = report
+                    .skipped_hosts
+                    .iter()
+                    .map(|s| {
+                        serde_json::json!({
+                            "hostId": s.host_id,
+                            "hostLabel": s.host_label,
+                            "status": "aborted_remaining_hosts",
+                            "reason": s.error.clone().unwrap_or_default(),
+                        })
+                    })
+                    .collect();
+                let failed_hosts_json: Vec<serde_json::Value> = report
+                    .failed_precheck_hosts
+                    .iter()
+                    .map(|f| {
+                        serde_json::json!({
+                            "hostId": f.host_id,
+                            "hostLabel": f.host_label,
+                            "displayName": f.display_name,
+                            "stage": f.stage,
+                            "error": f.error,
+                        })
+                    })
                     .collect();
 
-                match strategy {
-                    "serial" => {
-                        for (idx, (h, _disp, prep)) in ready_patches.iter().enumerate() {
-                            let out = apply_and_verify_single_host_patch(
-                                Arc::clone(&self.store),
-                                Arc::clone(&self.sessions),
-                                Arc::clone(&self.sftp),
-                                self.session_write_lock_map(),
-                                h.id.clone(),
-                                h.label.clone(),
-                                remote_path.to_string(),
-                                prep.clone(),
-                                do_backup,
-                                max_backups,
-                                verify_cmd.clone(),
-                                rollback_on_verify_fail,
-                                verify_timeout_secs,
-                            )
-                            .await;
-                            let ok = record_outcome(
-                                out,
-                                &mut results,
-                                &mut succeeded,
-                                &mut failed_apply,
-                                &mut rolled_back_count,
-                                &mut rollback_aborted_conflict_count,
-                                &mut rollback_failed_count,
-                            );
-                            if !ok && fail_fast && idx + 1 < ready_patches.len() {
-                                aborted_by_fail_fast = true;
-                                for (rem_h, _, _) in &ready_patches[idx + 1..] {
-                                    skipped.push(serde_json::json!({
-                                        "hostId": rem_h.id,
-                                        "hostLabel": rem_h.label,
-                                        "status": "aborted_remaining_hosts",
-                                        "reason": format!("aborted by failFast after failure on '{}'", h.label),
-                                    }));
-                                }
-                                break;
-                            }
-                        }
-                    }
-                    "canary" => {
-                        let (first_h, _, first_prep) = &ready_patches[0];
-                        let first_out = apply_and_verify_single_host_patch(
-                            Arc::clone(&self.store),
-                            Arc::clone(&self.sessions),
-                            Arc::clone(&self.sftp),
-                            self.session_write_lock_map(),
-                            first_h.id.clone(),
-                            first_h.label.clone(),
-                            remote_path.to_string(),
-                            first_prep.clone(),
-                            do_backup,
-                            max_backups,
-                            verify_cmd.clone(),
-                            rollback_on_verify_fail,
-                            verify_timeout_secs,
-                        )
-                        .await;
-                        let canary_ok = record_outcome(
-                            first_out,
-                            &mut results,
-                            &mut succeeded,
-                            &mut failed_apply,
-                            &mut rolled_back_count,
-                            &mut rollback_aborted_conflict_count,
-                            &mut rollback_failed_count,
-                        );
-                        if !canary_ok && fail_fast && ready_patches.len() > 1 {
-                            aborted_by_fail_fast = true;
-                            for (rem_h, _, _) in &ready_patches[1..] {
-                                skipped.push(serde_json::json!({
-                                    "hostId": rem_h.id,
-                                    "hostLabel": rem_h.label,
-                                    "status": "aborted_remaining_hosts",
-                                    "reason": format!("aborted after canary host '{}' failed", first_h.label),
-                                }));
-                            }
-                        } else if ready_patches.len() > 1 {
-                            let mut join_set = JoinSet::new();
-                            for (idx, (h, _, prep)) in ready_patches.into_iter().enumerate().skip(1) {
-                                let store_arc = Arc::clone(&self.store);
-                                let sessions_arc = Arc::clone(&self.sessions);
-                                let sftp_arc = Arc::clone(&self.sftp);
-                                let lock_fn = self.session_write_lock_map();
-                                let rpath = remote_path.to_string();
-                                let vcmd = verify_cmd.clone();
-                                join_set.spawn(async move {
-                                    let out = apply_and_verify_single_host_patch(
-                                        store_arc,
-                                        sessions_arc,
-                                        sftp_arc,
-                                        lock_fn,
-                                        h.id,
-                                        h.label,
-                                        rpath,
-                                        prep,
-                                        do_backup,
-                                        max_backups,
-                                        vcmd,
-                                        rollback_on_verify_fail,
-                                        verify_timeout_secs,
-                                    )
-                                    .await;
-                                    (idx, out)
-                                });
-                            }
-                            let mut rest = Vec::new();
-                            while let Some(joined) = join_set.join_next().await {
-                                if let Ok(pair) = joined {
-                                    rest.push(pair);
-                                }
-                            }
-                            rest.sort_by_key(|(idx, _)| *idx);
-                            for (_, out) in rest {
-                                record_outcome(
-                                    out,
-                                    &mut results,
-                                    &mut succeeded,
-                                    &mut failed_apply,
-                                    &mut rolled_back_count,
-                                    &mut rollback_aborted_conflict_count,
-                                    &mut rollback_failed_count,
-                                );
-                            }
-                        }
-                    }
-                    _ => {
-                        let mut join_set = JoinSet::new();
-                        for (idx, (h, _, prep)) in ready_patches.into_iter().enumerate() {
-                            let store_arc = Arc::clone(&self.store);
-                            let sessions_arc = Arc::clone(&self.sessions);
-                            let sftp_arc = Arc::clone(&self.sftp);
-                            let lock_fn = self.session_write_lock_map();
-                            let rpath = remote_path.to_string();
-                            let vcmd = verify_cmd.clone();
-                            join_set.spawn(async move {
-                                let out = apply_and_verify_single_host_patch(
-                                    store_arc,
-                                    sessions_arc,
-                                    sftp_arc,
-                                    lock_fn,
-                                    h.id,
-                                    h.label,
-                                    rpath,
-                                    prep,
-                                    do_backup,
-                                    max_backups,
-                                    vcmd,
-                                    rollback_on_verify_fail,
-                                    verify_timeout_secs,
-                                )
-                                .await;
-                                (idx, out)
-                            });
-                        }
-                        let mut ordered = Vec::new();
-                        while let Some(joined) = join_set.join_next().await {
-                            if let Ok(pair) = joined {
-                                ordered.push(pair);
-                            }
-                        }
-                        ordered.sort_by_key(|(idx, _)| *idx);
-                        for (_, out) in ordered {
-                            record_outcome(
-                                out,
-                                &mut results,
-                                &mut succeeded,
-                                &mut failed_apply,
-                                &mut rolled_back_count,
-                                &mut rollback_aborted_conflict_count,
-                                &mut rollback_failed_count,
-                            );
-                        }
-                    }
-                }
-
-                // Close any SFTP sessions we opened solely for this broadcast patch
-                for sid in created_new_ids {
-                    let _ = self.sftp.close_sftp_session(&sid);
-                }
-
-                let rollout_status = if failed_apply == 0 && skipped.is_empty() && failed_hosts.is_empty() {
-                    "completed"
-                } else if rollback_aborted_conflict_count > 0 {
-                    "rollback_aborted_conflict"
-                } else if rollback_failed_count > 0 {
-                    "rollback_failed"
-                } else if aborted_by_fail_fast && !skipped.is_empty() {
-                    "aborted_remaining_hosts"
-                } else if succeeded > 0 {
-                    "partial_success"
-                } else if rolled_back_count > 0
-                    && rolled_back_count == failed_apply
-                    && failed_hosts.is_empty()
-                {
-                    "rolled_back_single_host"
-                } else {
-                    "failed"
-                };
-
                 McpControlRpcResponse::success(serde_json::json!({
-                    "remotePath": remote_path,
-                    "strategy": strategy,
-                    "rolloutStatus": rollout_status,
-                    "backup": do_backup,
-                    "abortOnPrecheckFail": abort_on_precheck_fail,
-                    "distinctDiffGroups": diff_groups.len(),
-                    "verifyCommand": verify_cmd,
-                    "rollbackOnVerifyFail": rollback_on_verify_fail,
-                    "abortedByFailFast": aborted_by_fail_fast,
+                    "remotePath": report.remote_path,
+                    "strategy": strategy_str,
+                    "rolloutStatus": report.rollout_status,
+                    "rollbackId": report.rollback_id,
+                    "backup": report.backup,
+                    "abortOnPrecheckFail": report.abort_on_precheck_fail,
+                    "distinctDiffGroups": report.distinct_diff_groups,
+                    "verifyCommand": report.verify_command,
+                    "rollbackOnVerifyFail": report.rollback_on_verify_fail,
+                    "rollbackOnVerifyTimeout": report.rollback_on_verify_timeout,
+                    "abortedByFailFast": report.aborted_by_fail_fast,
+                    "pendingVerifyIds": report.pending_verify_ids,
                     "summary": {
-                        "total": results.len(),
-                        "succeeded": succeeded,
-                        "failed": failed_apply,
-                        "rolledBackSingleHost": rolled_back_count,
-                        "rolledBack": rolled_back_count,
-                        "rollbackAbortedConflict": rollback_aborted_conflict_count,
-                        "rollbackFailed": rollback_failed_count,
-                        "abortedRemainingHosts": skipped.len(),
-                        "skipped": skipped.len(),
-                        "precheckFailed": failed_hosts.len(),
+                        "total": results_json.len(),
+                        "succeeded": report.succeeded,
+                        "failed": report.failed,
+                        "rolledBackSingleHost": report.rolled_back_count,
+                        "rolledBack": report.rolled_back_count,
+                        "rollbackAbortedConflict": report.rollback_aborted_conflict_count,
+                        "rollbackFailed": report.rollback_failed_count,
+                        "unknownReplace": report.unknown_replace_count,
+                        "unknownVerify": report.unknown_verify_count,
+                        "abortedRemainingHosts": skipped_json.len(),
+                        "skipped": skipped_json.len(),
+                        "precheckFailed": failed_hosts_json.len(),
                     },
-                    "results": results,
-                    "skipped": skipped,
-                    "failedHosts": failed_hosts,
+                    "results": results_json,
+                    "skipped": skipped_json,
+                    "failedHosts": failed_hosts_json,
                 }))
             }
             "start_port_forward" => {

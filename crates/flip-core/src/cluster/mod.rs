@@ -7,6 +7,7 @@
 pub mod command;
 pub mod exec;
 pub mod health;
+pub mod patch;
 pub mod runner;
 pub mod structured;
 

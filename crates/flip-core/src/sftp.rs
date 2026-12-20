@@ -1282,7 +1282,24 @@ impl SftpManager {
         bytes: &[u8],
         opts: SftpSafeWriteOptions,
     ) -> FlipResult<SftpSafeWriteOutcome> {
-        self.ensure_write_allowed(sftp_id, opts.caller)?;
+        self.safe_write_remote_bytes_for_cluster_task(sftp_id, remote_path, bytes, opts, false)
+            .await
+    }
+
+    /// Scoped atomic remote write used ONLY by `cluster::patch` AFTER `evaluate_target_execution_policy`
+    /// verified a GUI-only `ClusterTaskAuthorization`. Never weakens `McpTool` checks and never
+    /// widens session-level `temp_unlocks`.
+    pub(crate) async fn safe_write_remote_bytes_for_cluster_task(
+        &self,
+        sftp_id: &str,
+        remote_path: &str,
+        bytes: &[u8],
+        opts: SftpSafeWriteOptions,
+        gui_task_authorized: bool,
+    ) -> FlipResult<SftpSafeWriteOutcome> {
+        if !(gui_task_authorized && opts.caller == SftpWriteCaller::InteractiveGui) {
+            self.ensure_write_allowed(sftp_id, opts.caller)?;
+        }
         let active = self.get_active(sftp_id)?;
         let default_dir = self.data_dir.lock().unwrap().clone();
         match safe_write_remote_core(

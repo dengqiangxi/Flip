@@ -4,7 +4,9 @@ import type {
   ClusterHostResult,
   ClusterHostStatus,
   ClusterParseStatus,
+  ClusterPatchHostStatus,
   ClusterTaskReport,
+  ManualRollbackHostStatus,
   StructuredRow,
 } from '../types';
 import { computeLineDiff, type LineDiffResult } from './commandBlocks';
@@ -102,6 +104,66 @@ export function getParseStatusMeta(status: ClusterParseStatus): {
       return { label: 'Skipped (Incomplete)', tone: 'warn' };
     case 'not_applicable':
       return { label: 'Raw', tone: 'muted' };
+  }
+}
+
+export function getPatchStatusMeta(status: ClusterPatchHostStatus): {
+  label: string;
+  tone: BadgeTone;
+} {
+  switch (status) {
+    case 'patched':
+      return { label: 'Patched', tone: 'ok' };
+    case 'rolled_back_single_host':
+      return { label: 'Auto Rolled Back', tone: 'warn' };
+    case 'rollback_aborted_conflict':
+      return { label: 'Rollback Conflict', tone: 'danger' };
+    case 'rollback_failed':
+      return { label: 'Rollback Failed', tone: 'danger' };
+    case 'verify_failed':
+      return { label: 'Verify Failed', tone: 'danger' };
+    case 'verify_outcome_unknown':
+      return { label: 'Verify Unknown', tone: 'warn' };
+    case 'replace_outcome_unknown':
+      return { label: 'Replace Unknown', tone: 'danger' };
+    case 'conflict_modified_during_approval':
+      return { label: 'Modified During Approval', tone: 'danger' };
+    case 'conflict_modified_before_replace':
+      return { label: 'Modified Before Replace', tone: 'danger' };
+    case 'post_verify_failed':
+      return { label: 'Post-Verify Failed', tone: 'danger' };
+    case 'atomic_replace_unsupported':
+      return { label: 'Non-Atomic Blocked', tone: 'danger' };
+    case 'ownership_preserve_failed':
+      return { label: 'Ownership Blocked', tone: 'danger' };
+    case 'blocked_by_policy':
+      return { label: 'Blocked by Policy', tone: 'danger' };
+    case 'skipped_by_fail_fast':
+      return { label: 'Skipped (Fail-Fast)', tone: 'muted' };
+    case 'integrity_check_failed':
+      return { label: 'Integrity Failed', tone: 'danger' };
+    case 'write_failed':
+      return { label: 'Write Failed', tone: 'danger' };
+    case 'precheck_failed':
+      return { label: 'Precheck Failed', tone: 'warn' };
+  }
+}
+
+export function getManualRollbackStatusMeta(status: ManualRollbackHostStatus): {
+  label: string;
+  tone: BadgeTone;
+} {
+  switch (status) {
+    case 'rolled_back':
+      return { label: 'Rolled Back', tone: 'ok' };
+    case 'already_rolled_back':
+      return { label: 'Already Rolled Back', tone: 'muted' };
+    case 'rollback_aborted_conflict':
+      return { label: 'Conflict (External Edit)', tone: 'danger' };
+    case 'blocked_by_policy':
+      return { label: 'Blocked by Policy', tone: 'danger' };
+    case 'rollback_failed':
+      return { label: 'Rollback Failed', tone: 'danger' };
   }
 }
 

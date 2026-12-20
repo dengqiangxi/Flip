@@ -3382,3 +3382,23 @@ button:disabled {
     transform: rotate(360deg);
   }
 }
+
+.cluster-patch-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.cluster-patch-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 10px;
+}
+
+.cluster-patch-col {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}

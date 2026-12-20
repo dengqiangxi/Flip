@@ -1,0 +1,2719 @@
+//! Unified multi-host SFTP configuration patch engine with split `PreparedPatch` &
+//! `RollbackRecord` lifecycles, upfront rollback capacity reservation, lightweight
+//! `PendingVerifyRecord` for `SFTP_REPLACE_OUTCOME_UNKNOWN`, and `verifyCommand` fail vs timeout
+//! separation (v0.4.0 M5 / Rev.2.1).
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use data_encoding::HEXLOWER;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::sync::watch;
+use tokio::task::{Id as TaskId, JoinSet};
+
+use crate::cluster::exec::{run_pty_marker_command, run_ssh_exec_command};
+use crate::cluster::{
+    ClusterActor, ClusterExecMode, ClusterHostStatus, ClusterOperationKind, ClusterStrategy,
+    ClusterTaskAuthorization, ConnectionIdentitySnapshot, FrozenClusterTarget, FrozenTargetSet,
+    TargetPolicyDecision, evaluate_target_execution_policy, sha256_hex_str,
+    verify_host_connection_identity_unchanged,
+};
+use crate::error::{FlipError, FlipResult};
+use crate::mcp::{TextPatchHunk, apply_text_patches, build_compact_diff_preview};
+use crate::session::{SessionInputActor, SessionManager, SessionState};
+use crate::sftp::{
+    MAX_SAFE_INTEGRITY_BYTES, RemoteFileSnapshot, SftpConflictPolicy, SftpManager,
+    SftpSafeWriteOptions, SftpWriteCaller,
+};
+use crate::ssh::client::{
+    SshConnectContext, make_non_interactive_prompt_requester, open_ssh_authenticated_handle,
+    resolve_connect_target,
+};
+use crate::ssh::types::SshConnectRequest;
+use crate::store::entities::{HostEnvironment, HostProtectionMode};
+use crate::store::{Store, new_uuid_v7, now_iso_utc};
+
+/// Short TTL for single-use `PreparedPatch` precheck tokens (5 minutes).
+pub const PREPARED_PATCH_TTL: Duration = Duration::from_secs(300);
+/// Default run-scoped global memory cap for committed `RollbackRecord` bytes (96 MiB = 24 × 4 MiB).
+pub const DEFAULT_ROLLBACK_MAX_BYTES: usize = 96 * 1024 * 1024;
+/// Default maximum number of retained rollback batches in memory.
+pub const DEFAULT_ROLLBACK_MAX_BATCHES: usize = 32;
+/// Default retention TTL for in-memory rollback records (8 hours).
+pub const DEFAULT_ROLLBACK_TTL: Duration = Duration::from_secs(8 * 60 * 60);
+/// Maximum lightweight `PendingVerifyRecord` entries retained in memory.
+pub const MAX_PENDING_VERIFY_RECORDS: usize = 128;
+
+fn sha256_hex_bytes(data: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(data);
+    HEXLOWER.encode(&h.finalize())
+}
+
+fn unix_ms_after(d: Duration) -> u64 {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    now_ms.saturating_add(d.as_millis() as u64)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ClusterPatchSpec {
+    Hunks { hunks: Vec<TextPatchHunk> },
+    FullContent { content: String },
+}
+
+impl ClusterPatchSpec {
+    pub fn fingerprint(&self) -> String {
+        let json = serde_json::to_string(self).unwrap_or_default();
+        sha256_hex_str(&json)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum RollbackCapacityStatus {
+    Sufficient {
+        #[serde(rename = "requiredBytes")]
+        required_bytes: usize,
+        #[serde(rename = "availableBytes")]
+        available_bytes: usize,
+        #[serde(rename = "maxBytes")]
+        max_bytes: usize,
+    },
+    Insufficient {
+        #[serde(rename = "requiredBytes")]
+        required_bytes: usize,
+        #[serde(rename = "availableBytes")]
+        available_bytes: usize,
+        #[serde(rename = "maxBytes")]
+        max_bytes: usize,
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreparedPatchDiffGroup {
+    pub group_index: usize,
+    pub hosts: Vec<String>,
+    pub diff: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreparedPatchHostPreview {
+    pub host_id: String,
+    pub host_label: String,
+    pub display_name: String,
+    pub environment: HostEnvironment,
+    pub protection_mode: HostProtectionMode,
+    pub resolved_path: String,
+    pub original_size_bytes: usize,
+    pub patched_size_bytes: usize,
+    pub replacements: usize,
+    pub original_sha256: String,
+    pub patched_sha256: String,
+    pub diff: String,
+    pub diff_group_index: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreparedPatchFailedPrecheck {
+    pub host_id: String,
+    pub host_label: String,
+    pub display_name: String,
+    pub stage: String,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreparedPatchPreview {
+    pub patch_id: String,
+    pub owner_window: String,
+    pub remote_path: String,
+    pub strategy: ClusterStrategy,
+    pub fail_fast: bool,
+    pub backup: bool,
+    pub abort_on_precheck_fail: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_command: Option<String>,
+    pub rollback_on_verify_fail: bool,
+    pub rollback_on_verify_timeout: bool,
+    pub expires_at_ms: u64,
+    pub target_set_hash: String,
+    pub ready_hosts: Vec<PreparedPatchHostPreview>,
+    pub failed_precheck_hosts: Vec<PreparedPatchFailedPrecheck>,
+    pub diff_groups: Vec<PreparedPatchDiffGroup>,
+    pub total_rollback_bytes: usize,
+    pub rollback_capacity: RollbackCapacityStatus,
+    pub unified_preview_text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClusterPatchHostStatus {
+    Patched,
+    RolledBackSingleHost,
+    RollbackAbortedConflict,
+    RollbackFailed,
+    VerifyFailed,
+    VerifyOutcomeUnknown,
+    ReplaceOutcomeUnknown,
+    ConflictModifiedDuringApproval,
+    ConflictModifiedBeforeReplace,
+    PostVerifyFailed,
+    AtomicReplaceUnsupported,
+    OwnershipPreserveFailed,
+    BlockedByPolicy,
+    SkippedByFailFast,
+    IntegrityCheckFailed,
+    WriteFailed,
+    PrecheckFailed,
+}
+
+impl ClusterPatchHostStatus {
+    pub fn as_legacy_str(self) -> &'static str {
+        match self {
+            ClusterPatchHostStatus::Patched => "patched",
+            ClusterPatchHostStatus::RolledBackSingleHost => "rolled_back_single_host",
+            ClusterPatchHostStatus::RollbackAbortedConflict => "rollback_aborted_conflict",
+            ClusterPatchHostStatus::RollbackFailed => "rollback_failed",
+            ClusterPatchHostStatus::VerifyFailed => "verify_failed",
+            ClusterPatchHostStatus::VerifyOutcomeUnknown => "verify_outcome_unknown",
+            ClusterPatchHostStatus::ReplaceOutcomeUnknown => "replace_outcome_unknown",
+            ClusterPatchHostStatus::ConflictModifiedDuringApproval => {
+                "conflict_modified_during_approval"
+            }
+            ClusterPatchHostStatus::ConflictModifiedBeforeReplace => {
+                "conflict_modified_before_replace"
+            }
+            ClusterPatchHostStatus::PostVerifyFailed => "post_verify_failed",
+            ClusterPatchHostStatus::AtomicReplaceUnsupported => "atomic_replace_unsupported",
+            ClusterPatchHostStatus::OwnershipPreserveFailed => "ownership_preserve_failed",
+            ClusterPatchHostStatus::BlockedByPolicy => "blocked_by_policy",
+            ClusterPatchHostStatus::SkippedByFailFast => "aborted_remaining_hosts",
+            ClusterPatchHostStatus::IntegrityCheckFailed => "integrity_check_failed",
+            ClusterPatchHostStatus::WriteFailed => "write_failed",
+            ClusterPatchHostStatus::PrecheckFailed => "precheck_failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterPatchHostOutcome {
+    pub host_id: String,
+    pub host_label: String,
+    pub sftp_id: String,
+    pub resolved_path: String,
+    pub ok: bool,
+    pub status: ClusterPatchHostStatus,
+    pub replacements: usize,
+    pub bytes_written: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_output: Option<String>,
+    pub rolled_back: bool,
+    pub rollback_aborted_conflict: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_verify_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterPatchExecutionReport {
+    pub task_id: String,
+    pub patch_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_id: Option<String>,
+    pub owner_window: String,
+    pub remote_path: String,
+    pub strategy: ClusterStrategy,
+    pub rollout_status: String,
+    pub backup: bool,
+    pub abort_on_precheck_fail: bool,
+    pub distinct_diff_groups: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_command: Option<String>,
+    pub rollback_on_verify_fail: bool,
+    pub rollback_on_verify_timeout: bool,
+    pub aborted_by_fail_fast: bool,
+    pub rollback_reserved: bool,
+    pub total_targets: usize,
+    pub precheck_failed: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub skipped: usize,
+    pub rolled_back_count: usize,
+    pub rollback_aborted_conflict_count: usize,
+    pub rollback_failed_count: usize,
+    pub unknown_replace_count: usize,
+    pub unknown_verify_count: usize,
+    pub results: Vec<ClusterPatchHostOutcome>,
+    pub skipped_hosts: Vec<ClusterPatchHostOutcome>,
+    pub failed_precheck_hosts: Vec<PreparedPatchFailedPrecheck>,
+    pub pending_verify_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RollbackHostSummary {
+    pub host_id: String,
+    pub host_label: String,
+    pub environment: HostEnvironment,
+    pub resolved_path: String,
+    pub original_sha256: String,
+    pub written_sha256: String,
+    pub original_size_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_path: Option<String>,
+    pub rolled_back: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rolled_back_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RollbackBatchSummary {
+    pub rollback_id: String,
+    pub task_id: String,
+    pub owner_window: String,
+    pub created_at: String,
+    pub expires_at_ms: u64,
+    pub remote_path: String,
+    pub total_bytes: usize,
+    pub host_count: usize,
+    pub remaining_rollbackable_count: usize,
+    pub hosts: Vec<RollbackHostSummary>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManualRollbackHostStatus {
+    RolledBack,
+    AlreadyRolledBack,
+    RollbackAbortedConflict,
+    BlockedByPolicy,
+    RollbackFailed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManualRollbackHostOutcome {
+    pub host_id: String,
+    pub host_label: String,
+    pub resolved_path: String,
+    pub ok: bool,
+    pub status: ManualRollbackHostStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManualRollbackReport {
+    pub rollback_id: String,
+    pub remote_path: String,
+    pub succeeded: usize,
+    pub conflicted: usize,
+    pub blocked: usize,
+    pub failed: usize,
+    pub results: Vec<ManualRollbackHostOutcome>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum PendingVerifyOutcome {
+    VerifiedWritten {
+        #[serde(rename = "observedSha256")]
+        observed_sha256: String,
+        #[serde(rename = "checkedAt")]
+        checked_at: String,
+    },
+    VerifiedUnchanged {
+        #[serde(rename = "observedSha256")]
+        observed_sha256: String,
+        #[serde(rename = "checkedAt")]
+        checked_at: String,
+    },
+    DivergedExternal {
+        #[serde(rename = "observedSha256")]
+        observed_sha256: String,
+        #[serde(rename = "checkedAt")]
+        checked_at: String,
+    },
+    ReadFailed {
+        error: String,
+        #[serde(rename = "checkedAt")]
+        checked_at: String,
+    },
+}
+
+/// Lightweight verification record created when `SFTP_REPLACE_OUTCOME_UNKNOWN` occurs (Rev.2.1).
+/// Stores ONLY metadata and SHA-256 digests (NO raw file bytes).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingVerifyRecord {
+    pub verify_id: String,
+    pub task_id: String,
+    pub owner_window: String,
+    pub created_at: String,
+    pub host_id: String,
+    pub host_label: String,
+    pub environment: HostEnvironment,
+    pub connection_identity: ConnectionIdentitySnapshot,
+    pub resolved_path: String,
+    pub original_sha256: String,
+    pub written_sha256: String,
+    pub error_detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_check: Option<PendingVerifyOutcome>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PrepareClusterPatchRequest {
+    pub owner_window: String,
+    pub actor: ClusterActor,
+    pub remote_path: String,
+    pub patch_spec: ClusterPatchSpec,
+    pub strategy: ClusterStrategy,
+    pub fail_fast: bool,
+    pub backup: bool,
+    pub abort_on_precheck_fail: bool,
+    pub verify_command: Option<String>,
+    pub verify_exec_mode: ClusterExecMode,
+    pub verify_timeout_secs: u64,
+    pub rollback_on_verify_fail: bool,
+    pub rollback_on_verify_timeout: bool,
+    /// Optional host_id -> display_name override (e.g. `groupPath/hostLabel`).
+    pub display_names: HashMap<String, String>,
+    /// Keep freshly created SFTP channels open until execute (used for single-RPC MCP flow;
+    /// GUI two-step flow sets `false` so abandoned dialogs never hold open SFTP channels).
+    pub keep_new_sftp_open: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExecutePreparedPatchRequest {
+    pub patch_id: String,
+    pub owner_window: String,
+    pub actor: ClusterActor,
+    /// Optional parameter consistency check (when caller re-passes expected `remote_path` / `strategy`).
+    pub expected_remote_path: Option<String>,
+    pub expected_target_set_hash: Option<String>,
+    pub allow_without_full_rollback: bool,
+    pub task_auth: Option<ClusterTaskAuthorization>,
+    pub total_deadline: Option<Instant>,
+}
+
+#[derive(Clone)]
+struct StoredPreparedHost {
+    target: FrozenClusterTarget,
+    display_name: String,
+    sftp_id: Option<String>,
+    created_new_sftp: bool,
+    snapshot: RemoteFileSnapshot,
+    original_bytes: Vec<u8>,
+    patched_bytes: Vec<u8>,
+    original_sha256: String,
+    patched_sha256: String,
+    replacements: usize,
+    diff: String,
+    diff_group_index: usize,
+}
+
+struct StoredPreparedPatch {
+    patch_id: String,
+    owner_window: String,
+    actor: ClusterActor,
+    expires_at: Instant,
+    frozen_set: Arc<FrozenTargetSet>,
+    remote_path: String,
+    strategy: ClusterStrategy,
+    fail_fast: bool,
+    backup: bool,
+    abort_on_precheck_fail: bool,
+    verify_command: Option<String>,
+    verify_exec_mode: ClusterExecMode,
+    verify_timeout_secs: u64,
+    rollback_on_verify_fail: bool,
+    rollback_on_verify_timeout: bool,
+    distinct_diff_groups: usize,
+    ready_hosts: Vec<StoredPreparedHost>,
+    failed_precheck_hosts: Vec<PreparedPatchFailedPrecheck>,
+}
+
+struct RollbackHostEntry {
+    host_id: String,
+    host_label: String,
+    environment: HostEnvironment,
+    connection_identity: ConnectionIdentitySnapshot,
+    resolved_path: String,
+    original_sha256: String,
+    written_sha256: String,
+    written_size: u64,
+    written_mtime: Option<u64>,
+    backup_path: Option<String>,
+    original_bytes: Vec<u8>,
+    rolled_back: bool,
+    rolled_back_at: Option<String>,
+}
+
+struct RollbackBatchRecord {
+    rollback_id: String,
+    task_id: String,
+    owner_window: String,
+    created_at_iso: String,
+    expires_at: Instant,
+    expires_at_ms: u64,
+    remote_path: String,
+    total_bytes: usize,
+    hosts: Vec<RollbackHostEntry>,
+}
+
+impl RollbackBatchRecord {
+    fn to_summary(&self) -> RollbackBatchSummary {
+        let hosts: Vec<RollbackHostSummary> = self
+            .hosts
+            .iter()
+            .map(|h| RollbackHostSummary {
+                host_id: h.host_id.clone(),
+                host_label: h.host_label.clone(),
+                environment: h.environment,
+                resolved_path: h.resolved_path.clone(),
+                original_sha256: h.original_sha256.clone(),
+                written_sha256: h.written_sha256.clone(),
+                original_size_bytes: h.original_bytes.len(),
+                backup_path: h.backup_path.clone(),
+                rolled_back: h.rolled_back,
+                rolled_back_at: h.rolled_back_at.clone(),
+            })
+            .collect();
+        let remaining = hosts.iter().filter(|h| !h.rolled_back).count();
+        RollbackBatchSummary {
+            rollback_id: self.rollback_id.clone(),
+            task_id: self.task_id.clone(),
+            owner_window: self.owner_window.clone(),
+            created_at: self.created_at_iso.clone(),
+            expires_at_ms: self.expires_at_ms,
+            remote_path: self.remote_path.clone(),
+            total_bytes: self.total_bytes,
+            host_count: hosts.len(),
+            remaining_rollbackable_count: remaining,
+            hosts,
+        }
+    }
+}
+
+struct RollbackStoreInner {
+    batches: VecDeque<RollbackBatchRecord>,
+    used_bytes: usize,
+    reserved_bytes: usize,
+}
+
+pub struct ClusterPatchManager {
+    prepared_ttl: Duration,
+    rollback_max_bytes: usize,
+    rollback_max_batches: usize,
+    rollback_ttl: Duration,
+    prepared: Mutex<HashMap<String, StoredPreparedPatch>>,
+    rollbacks: Arc<Mutex<RollbackStoreInner>>,
+    pending_verifies: Mutex<VecDeque<PendingVerifyRecord>>,
+}
+
+impl Default for ClusterPatchManager {
+    fn default() -> Self {
+        Self::new(
+            PREPARED_PATCH_TTL,
+            DEFAULT_ROLLBACK_MAX_BYTES,
+            DEFAULT_ROLLBACK_MAX_BATCHES,
+            DEFAULT_ROLLBACK_TTL,
+        )
+    }
+}
+
+struct CapacityReservationGuard {
+    rollbacks: Arc<Mutex<RollbackStoreInner>>,
+    bytes: usize,
+}
+
+impl CapacityReservationGuard {
+    fn consume(mut self) -> usize {
+        let b = self.bytes;
+        self.bytes = 0;
+        b
+    }
+}
+
+impl Drop for CapacityReservationGuard {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            let mut inner = self.rollbacks.lock().unwrap();
+            inner.reserved_bytes = inner.reserved_bytes.saturating_sub(self.bytes);
+            self.bytes = 0;
+        }
+    }
+}
+
+impl ClusterPatchManager {
+    pub fn new(
+        prepared_ttl: Duration,
+        rollback_max_bytes: usize,
+        rollback_max_batches: usize,
+        rollback_ttl: Duration,
+    ) -> Self {
+        Self {
+            prepared_ttl,
+            rollback_max_bytes: rollback_max_bytes.max(1024),
+            rollback_max_batches: rollback_max_batches.max(1),
+            rollback_ttl,
+            prepared: Mutex::new(HashMap::new()),
+            rollbacks: Arc::new(Mutex::new(RollbackStoreInner {
+                batches: VecDeque::new(),
+                used_bytes: 0,
+                reserved_bytes: 0,
+            })),
+            pending_verifies: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    fn purge_expired_prepared(&self, sftp: Option<&SftpManager>) {
+        let now = Instant::now();
+        let expired: Vec<StoredPreparedPatch> = {
+            let mut map = self.prepared.lock().unwrap();
+            let expired_ids: Vec<String> = map
+                .iter()
+                .filter(|(_, p)| now >= p.expires_at)
+                .map(|(k, _)| k.clone())
+                .collect();
+            expired_ids
+                .into_iter()
+                .filter_map(|id| map.remove(&id))
+                .collect()
+        };
+        if let Some(sftp_mgr) = sftp {
+            for patch in expired {
+                for h in patch.ready_hosts {
+                    if h.created_new_sftp
+                        && let Some(sid) = h.sftp_id
+                    {
+                        let _ = sftp_mgr.close_sftp_session(&sid);
+                    }
+                }
+            }
+        }
+    }
+
+    fn purge_expired_rollbacks(inner: &mut RollbackStoreInner) {
+        let now = Instant::now();
+        while let Some(front) = inner.batches.front() {
+            if now >= front.expires_at {
+                if let Some(old) = inner.batches.pop_front() {
+                    inner.used_bytes = inner.used_bytes.saturating_sub(old.total_bytes);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn check_rollback_capacity(&self, required_bytes: usize) -> RollbackCapacityStatus {
+        let mut inner = self.rollbacks.lock().unwrap();
+        Self::purge_expired_rollbacks(&mut inner);
+        // Available includes currently free bytes PLUS evictable committed bytes (never evicting active reservations).
+        let available_after_evict = self
+            .rollback_max_bytes
+            .saturating_sub(inner.reserved_bytes);
+        if required_bytes <= available_after_evict {
+            RollbackCapacityStatus::Sufficient {
+                required_bytes,
+                available_bytes: available_after_evict,
+                max_bytes: self.rollback_max_bytes,
+            }
+        } else {
+            RollbackCapacityStatus::Insufficient {
+                required_bytes,
+                available_bytes: available_after_evict,
+                max_bytes: self.rollback_max_bytes,
+                message: format!(
+                    "Batch original bytes ({required_bytes} B) exceed available rollback store capacity ({available_after_evict} B / max {} B).",
+                    self.rollback_max_bytes
+                ),
+            }
+        }
+    }
+
+    fn try_reserve_rollback_capacity(
+        &self,
+        required_bytes: usize,
+    ) -> FlipResult<CapacityReservationGuard> {
+        let mut inner = self.rollbacks.lock().unwrap();
+        Self::purge_expired_rollbacks(&mut inner);
+        if required_bytes > self.rollback_max_bytes.saturating_sub(inner.reserved_bytes) {
+            return Err(FlipError::PolicyDenied {
+                code: "ROLLBACK_CAPACITY_EXCEEDED".into(),
+                stage: "patch_rollback_reserve".into(),
+                message: format!(
+                    "Cannot reserve {required_bytes} B in rollback store (max {} B, currently reserved {} B). Reduce batch size or explicitly acknowledge partial/no rollback.",
+                    self.rollback_max_bytes, inner.reserved_bytes
+                ),
+            });
+        }
+        while inner
+            .used_bytes
+            .saturating_add(inner.reserved_bytes)
+            .saturating_add(required_bytes)
+            > self.rollback_max_bytes
+            || inner.batches.len() >= self.rollback_max_batches
+        {
+            if let Some(evicted) = inner.batches.pop_front() {
+                inner.used_bytes = inner.used_bytes.saturating_sub(evicted.total_bytes);
+            } else {
+                break;
+            }
+        }
+        inner.reserved_bytes = inner.reserved_bytes.saturating_add(required_bytes);
+        Ok(CapacityReservationGuard {
+            rollbacks: Arc::clone(&self.rollbacks),
+            bytes: required_bytes,
+        })
+    }
+
+    fn commit_rollback_batch(
+        &self,
+        reservation: Option<CapacityReservationGuard>,
+        task_id: String,
+        owner_window: String,
+        remote_path: String,
+        entries: Vec<RollbackHostEntry>,
+    ) -> Option<String> {
+        let reserved_bytes = reservation.map(CapacityReservationGuard::consume).unwrap_or(0);
+        if entries.is_empty() {
+            if reserved_bytes > 0 {
+                let mut inner = self.rollbacks.lock().unwrap();
+                inner.reserved_bytes = inner.reserved_bytes.saturating_sub(reserved_bytes);
+            }
+            return None;
+        }
+        let actual_bytes: usize = entries.iter().map(|e| e.original_bytes.len()).sum();
+        let mut inner = self.rollbacks.lock().unwrap();
+        inner.reserved_bytes = inner.reserved_bytes.saturating_sub(reserved_bytes);
+        Self::purge_expired_rollbacks(&mut inner);
+        if actual_bytes > self.rollback_max_bytes.saturating_sub(inner.reserved_bytes) {
+            return None;
+        }
+        while inner
+            .used_bytes
+            .saturating_add(inner.reserved_bytes)
+            .saturating_add(actual_bytes)
+            > self.rollback_max_bytes
+            || inner.batches.len() >= self.rollback_max_batches
+        {
+            if let Some(old) = inner.batches.pop_front() {
+                inner.used_bytes = inner.used_bytes.saturating_sub(old.total_bytes);
+            } else {
+                break;
+            }
+        }
+        let rollback_id = new_uuid_v7();
+        let rec = RollbackBatchRecord {
+            rollback_id: rollback_id.clone(),
+            task_id,
+            owner_window,
+            created_at_iso: now_iso_utc(),
+            expires_at: Instant::now() + self.rollback_ttl,
+            expires_at_ms: unix_ms_after(self.rollback_ttl),
+            remote_path,
+            total_bytes: actual_bytes,
+            hosts: entries,
+        };
+        inner.used_bytes = inner.used_bytes.saturating_add(actual_bytes);
+        inner.batches.push_back(rec);
+        Some(rollback_id)
+    }
+
+    fn push_pending_verify(&self, rec: PendingVerifyRecord) -> String {
+        let id = rec.verify_id.clone();
+        let mut q = self.pending_verifies.lock().unwrap();
+        while q.len() >= MAX_PENDING_VERIFY_RECORDS {
+            q.pop_front();
+        }
+        q.push_back(rec);
+        id
+    }
+
+    pub fn list_rollbacks_for_window(&self, owner_window: &str) -> Vec<RollbackBatchSummary> {
+        let mut inner = self.rollbacks.lock().unwrap();
+        Self::purge_expired_rollbacks(&mut inner);
+        inner
+            .batches
+            .iter()
+            .rev()
+            .filter(|b| b.owner_window == owner_window)
+            .map(RollbackBatchRecord::to_summary)
+            .collect()
+    }
+
+    pub fn get_rollback_remote_path(
+        &self,
+        owner_window: &str,
+        rollback_id: &str,
+    ) -> Option<String> {
+        let mut inner = self.rollbacks.lock().unwrap();
+        Self::purge_expired_rollbacks(&mut inner);
+        inner
+            .batches
+            .iter()
+            .find(|b| b.rollback_id == rollback_id && b.owner_window == owner_window)
+            .map(|b| b.remote_path.clone())
+    }
+
+    pub fn list_pending_verifies_for_window(&self, owner_window: &str) -> Vec<PendingVerifyRecord> {
+        let q = self.pending_verifies.lock().unwrap();
+        q.iter()
+            .rev()
+            .filter(|r| r.owner_window == owner_window)
+            .cloned()
+            .collect()
+    }
+
+    pub fn discard_prepared_patch(&self, owner_window: &str, patch_id: &str, sftp: &SftpManager) -> bool {
+        let removed = {
+            let mut map = self.prepared.lock().unwrap();
+            if map.get(patch_id).is_some_and(|p| p.owner_window == owner_window) {
+                map.remove(patch_id)
+            } else {
+                None
+            }
+        };
+        if let Some(patch) = removed {
+            for h in patch.ready_hosts {
+                if h.created_new_sftp
+                    && let Some(sid) = h.sftp_id
+                {
+                    let _ = sftp.close_sftp_session(&sid);
+                }
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Stage 1: Concurrently inspect target files across `frozen_set`, validate patch hunks/content,
+    /// build unified multi-variant Diff preview, compute rollback capacity disclosure, and store a
+    /// short-TTL single-use `PreparedPatch`.
+    pub async fn prepare_cluster_patch(
+        &self,
+        store: Arc<Store>,
+        sessions: Arc<SessionManager>,
+        sftp: Arc<SftpManager>,
+        frozen_set: Arc<FrozenTargetSet>,
+        req: PrepareClusterPatchRequest,
+    ) -> FlipResult<PreparedPatchPreview> {
+        self.purge_expired_prepared(Some(&sftp));
+
+        let remote_path = req.remote_path.trim().to_string();
+        if remote_path.is_empty() {
+            return Err(FlipError::InvalidArgument("remotePath cannot be empty".into()));
+        }
+        if frozen_set.targets.is_empty() {
+            return Err(FlipError::InvalidArgument(
+                "no target hosts provided for cluster patch".into(),
+            ));
+        }
+        if let ClusterPatchSpec::Hunks { ref hunks } = req.patch_spec
+            && hunks.is_empty()
+        {
+            return Err(FlipError::InvalidArgument("edits cannot be empty".into()));
+        }
+
+        let mut join_set = JoinSet::new();
+        let mut spawned_targets: HashMap<TaskId, FrozenClusterTarget> =
+            HashMap::with_capacity(frozen_set.targets.len());
+
+        for target in &frozen_set.targets {
+            let store_c = Arc::clone(&store);
+            let sessions_c = Arc::clone(&sessions);
+            let sftp_c = Arc::clone(&sftp);
+            let target_c = target.clone();
+            let remote_path_c = remote_path.clone();
+            let spec_c = req.patch_spec.clone();
+            let keep_open = req.keep_new_sftp_open;
+            let disp = req
+                .display_names
+                .get(target.host_id.as_deref().unwrap_or(""))
+                .cloned()
+                .unwrap_or_else(|| target.host_label.clone());
+
+            let abort_h = join_set.spawn(async move {
+                let res = precheck_single_host(
+                    store_c,
+                    sessions_c,
+                    sftp_c,
+                    target_c.clone(),
+                    disp.clone(),
+                    &remote_path_c,
+                    &spec_c,
+                    keep_open,
+                )
+                .await;
+                (target_c, disp, res)
+            });
+            spawned_targets.insert(abort_h.id(), target.clone());
+        }
+
+        let mut rows: Vec<(usize, FrozenClusterTarget, String, Result<StoredPreparedHost, String>)> =
+            Vec::with_capacity(frozen_set.targets.len());
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok((t, disp, res)) => rows.push((t.index, t, disp, res)),
+                Err(join_err) => {
+                    if let Some(t) = spawned_targets.remove(&join_err.id()) {
+                        let disp = req
+                            .display_names
+                            .get(t.host_id.as_deref().unwrap_or(""))
+                            .cloned()
+                            .unwrap_or_else(|| t.host_label.clone());
+                        rows.push((
+                            t.index,
+                            t,
+                            disp,
+                            Err(format!("precheck task terminated abnormally: {join_err}")),
+                        ));
+                    }
+                }
+            }
+        }
+        rows.sort_by_key(|(idx, _, _, _)| *idx);
+
+        let mut ready_hosts: Vec<StoredPreparedHost> = Vec::new();
+        let mut failed_precheck_hosts: Vec<PreparedPatchFailedPrecheck> = Vec::new();
+        for (_, t, disp, res) in rows {
+            match res {
+                Ok(prep) => ready_hosts.push(prep),
+                Err(err) => failed_precheck_hosts.push(PreparedPatchFailedPrecheck {
+                    host_id: t.host_id.unwrap_or_default(),
+                    host_label: t.host_label,
+                    display_name: disp,
+                    stage: "precheck".into(),
+                    error: err,
+                }),
+            }
+        }
+
+        if ready_hosts.is_empty() || (req.abort_on_precheck_fail && !failed_precheck_hosts.is_empty()) {
+            for h in &ready_hosts {
+                if h.created_new_sftp
+                    && let Some(ref sid) = h.sftp_id
+                {
+                    let _ = sftp.close_sftp_session(sid);
+                }
+            }
+            let code = if ready_hosts.is_empty() {
+                "PATCH_FAILED"
+            } else {
+                "PRECHECK_FAILED"
+            };
+            return Err(FlipError::PolicyDenied {
+                code: code.into(),
+                stage: "precheck".into(),
+                message: format!(
+                    "cluster patch aborted at pre-check for '{remote_path}' ({} failed, {} ready; set abortOnPrecheckFail=false to continue on subset): {}",
+                    failed_precheck_hosts.len(),
+                    ready_hosts.len(),
+                    serde_json::to_string(&failed_precheck_hosts).unwrap_or_default()
+                ),
+            });
+        }
+
+        // Group ALL distinct diffs across hosts so zero variant is hidden in confirmation UI
+        let mut diff_groups: Vec<PreparedPatchDiffGroup> = Vec::new();
+        for host in &mut ready_hosts {
+            if let Some(pos) = diff_groups.iter().position(|g| g.diff == host.diff) {
+                diff_groups[pos].hosts.push(host.display_name.clone());
+                host.diff_group_index = pos;
+            } else {
+                let pos = diff_groups.len();
+                diff_groups.push(PreparedPatchDiffGroup {
+                    group_index: pos,
+                    hosts: vec![host.display_name.clone()],
+                    diff: host.diff.clone(),
+                });
+                host.diff_group_index = pos;
+            }
+        }
+
+        let total_rollback_bytes: usize = ready_hosts.iter().map(|h| h.original_bytes.len()).sum();
+        let rollback_capacity = self.check_rollback_capacity(total_rollback_bytes);
+
+        let unified_preview_text = build_unified_patch_preview_text(
+            &remote_path,
+            req.strategy,
+            req.fail_fast,
+            req.backup,
+            req.verify_command.as_deref(),
+            req.rollback_on_verify_fail,
+            req.rollback_on_verify_timeout,
+            &ready_hosts,
+            &failed_precheck_hosts,
+            &diff_groups,
+        );
+
+        let patch_id = new_uuid_v7();
+        let expires_at = Instant::now() + self.prepared_ttl;
+        let expires_at_ms = unix_ms_after(self.prepared_ttl);
+
+        let ready_previews: Vec<PreparedPatchHostPreview> = ready_hosts
+            .iter()
+            .map(|h| PreparedPatchHostPreview {
+                host_id: h.target.host_id.clone().unwrap_or_default(),
+                host_label: h.target.host_label.clone(),
+                display_name: h.display_name.clone(),
+                environment: h.target.environment,
+                protection_mode: h.target.protection_mode,
+                resolved_path: h.snapshot.resolved_path.clone(),
+                original_size_bytes: h.original_bytes.len(),
+                patched_size_bytes: h.patched_bytes.len(),
+                replacements: h.replacements,
+                original_sha256: h.original_sha256.clone(),
+                patched_sha256: h.patched_sha256.clone(),
+                diff: h.diff.clone(),
+                diff_group_index: h.diff_group_index,
+            })
+            .collect();
+
+        let stored = StoredPreparedPatch {
+            patch_id: patch_id.clone(),
+            owner_window: req.owner_window.clone(),
+            actor: req.actor,
+            expires_at,
+            frozen_set: Arc::clone(&frozen_set),
+            remote_path: remote_path.clone(),
+            strategy: req.strategy,
+            fail_fast: req.fail_fast,
+            backup: req.backup,
+            abort_on_precheck_fail: req.abort_on_precheck_fail,
+            verify_command: req.verify_command.clone(),
+            verify_exec_mode: req.verify_exec_mode,
+            verify_timeout_secs: req.verify_timeout_secs,
+            rollback_on_verify_fail: req.rollback_on_verify_fail,
+            rollback_on_verify_timeout: req.rollback_on_verify_timeout,
+            distinct_diff_groups: diff_groups.len(),
+            ready_hosts,
+            failed_precheck_hosts: failed_precheck_hosts.clone(),
+        };
+
+        self.prepared.lock().unwrap().insert(patch_id.clone(), stored);
+
+        Ok(PreparedPatchPreview {
+            patch_id,
+            owner_window: req.owner_window,
+            remote_path,
+            strategy: req.strategy,
+            fail_fast: req.fail_fast,
+            backup: req.backup,
+            abort_on_precheck_fail: req.abort_on_precheck_fail,
+            verify_command: req.verify_command,
+            rollback_on_verify_fail: req.rollback_on_verify_fail,
+            rollback_on_verify_timeout: req.rollback_on_verify_timeout,
+            expires_at_ms,
+            target_set_hash: frozen_set.target_set_hash.clone(),
+            ready_hosts: ready_previews,
+            failed_precheck_hosts,
+            diff_groups,
+            total_rollback_bytes,
+            rollback_capacity,
+            unified_preview_text,
+        })
+    }
+
+    /// Stage 2: Consume a single-use `PreparedPatch` atomically, reserve full rollback capacity
+    /// BEFORE writing to any host, execute atomic replacements according to strategy, record
+    /// independent `RollbackRecord` for committed hosts and lightweight `PendingVerifyRecord` for
+    /// any `SFTP_REPLACE_OUTCOME_UNKNOWN`.
+    pub async fn execute_prepared_patch(
+        &self,
+        store: Arc<Store>,
+        sessions: Arc<SessionManager>,
+        sftp: Arc<SftpManager>,
+        write_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+        req: ExecutePreparedPatchRequest,
+    ) -> FlipResult<ClusterPatchExecutionReport> {
+        self.purge_expired_prepared(Some(&sftp));
+
+        // Peek & validate caller/window/expiry/parameters BEFORE consuming, then remove atomically!
+        let stored = {
+            let mut map = self.prepared.lock().unwrap();
+            let Some(existing) = map.get(&req.patch_id) else {
+                return Err(FlipError::PolicyDenied {
+                    code: "PREPARED_PATCH_EXPIRED_OR_CONSUMED".into(),
+                    stage: "patch_execute".into(),
+                    message: format!(
+                        "Prepared patch '{}' does not exist, has expired, or was already consumed.",
+                        req.patch_id
+                    ),
+                });
+            };
+            if Instant::now() >= existing.expires_at {
+                let expired = map.remove(&req.patch_id);
+                drop(map);
+                if let Some(p) = expired {
+                    for h in p.ready_hosts {
+                        if h.created_new_sftp
+                            && let Some(sid) = h.sftp_id
+                        {
+                            let _ = sftp.close_sftp_session(&sid);
+                        }
+                    }
+                }
+                return Err(FlipError::PolicyDenied {
+                    code: "PREPARED_PATCH_EXPIRED_OR_CONSUMED".into(),
+                    stage: "patch_execute".into(),
+                    message: format!("Prepared patch '{}' has expired.", req.patch_id),
+                });
+            }
+            if existing.owner_window != req.owner_window || existing.actor != req.actor {
+                return Err(FlipError::PolicyDenied {
+                    code: "PREPARED_PATCH_MISMATCH".into(),
+                    stage: "patch_execute".into(),
+                    message: "Prepared patch caller or owner window does not match original precheck.".into(),
+                });
+            }
+            if let Some(ref exp_path) = req.expected_remote_path
+                && exp_path.trim() != existing.remote_path
+            {
+                return Err(FlipError::PolicyDenied {
+                    code: "PREPARED_PATCH_MISMATCH".into(),
+                    stage: "patch_execute".into(),
+                    message: "Requested remotePath does not match prepared patch.".into(),
+                });
+            }
+            if let Some(ref exp_hash) = req.expected_target_set_hash
+                && exp_hash != &existing.frozen_set.target_set_hash
+            {
+                return Err(FlipError::PolicyDenied {
+                    code: "PREPARED_PATCH_MISMATCH".into(),
+                    stage: "patch_execute".into(),
+                    message: "Target set hash does not match prepared patch.".into(),
+                });
+            }
+            map.remove(&req.patch_id).unwrap()
+        };
+
+        // Reserve full rollback capacity BEFORE writing to ANY remote host (Rev.2.1 P1-4)!
+        let total_rollback_bytes: usize = stored
+            .ready_hosts
+            .iter()
+            .map(|h| h.original_bytes.len())
+            .sum();
+        let reservation = match self.try_reserve_rollback_capacity(total_rollback_bytes) {
+            Ok(guard) => Some(guard),
+            Err(e) => {
+                if req.allow_without_full_rollback {
+                    None
+                } else {
+                    for h in &stored.ready_hosts {
+                        if h.created_new_sftp
+                            && let Some(ref sid) = h.sftp_id
+                        {
+                            let _ = sftp.close_sftp_session(sid);
+                        }
+                    }
+                    return Err(e);
+                }
+            }
+        };
+        let rollback_reserved = reservation.is_some();
+
+        let task_id = new_uuid_v7();
+        let max_backups = store
+            .get_settings()
+            .map(|s| s.sftp.max_remote_backups_per_file)
+            .unwrap_or(5)
+            .max(1);
+        let write_caller = match req.actor {
+            ClusterActor::McpClient { .. } => SftpWriteCaller::McpTool,
+            ClusterActor::HumanGui { .. } => SftpWriteCaller::InteractiveGui,
+        };
+        let cmd_hash = sha256_hex_str(&stored.remote_path);
+
+        let mut results: Vec<ClusterPatchHostOutcome> = Vec::new();
+        let mut skipped_hosts: Vec<ClusterPatchHostOutcome> = Vec::new();
+        let mut rollback_entries: Vec<RollbackHostEntry> = Vec::new();
+        let mut pending_verify_ids: Vec<String> = Vec::new();
+        let mut aborted_by_fail_fast = false;
+
+        let handle_single = |host: StoredPreparedHost| {
+            let store_c = Arc::clone(&store);
+            let sessions_c = Arc::clone(&sessions);
+            let sftp_c = Arc::clone(&sftp);
+            let locks_c = Arc::clone(&write_locks);
+            let frozen_c = Arc::clone(&stored.frozen_set);
+            let actor_c = req.actor.clone();
+            let auth_c = req.task_auth.clone();
+            let cmd_hash_c = cmd_hash.clone();
+            let remote_path_c = stored.remote_path.clone();
+            let verify_cmd_c = stored.verify_command.clone();
+            let verify_exec_mode = stored.verify_exec_mode;
+            let verify_timeout_secs = stored.verify_timeout_secs;
+            let do_backup = stored.backup;
+            let rb_on_fail = stored.rollback_on_verify_fail;
+            let rb_on_timeout = stored.rollback_on_verify_timeout;
+            let owner_window_c = stored.owner_window.clone();
+            let task_id_c = task_id.clone();
+            async move {
+                apply_and_verify_prepared_host(
+                    store_c,
+                    sessions_c,
+                    sftp_c,
+                    locks_c,
+                    frozen_c,
+                    host,
+                    &actor_c,
+                    auth_c.as_ref(),
+                    &cmd_hash_c,
+                    write_caller,
+                    &remote_path_c,
+                    do_backup,
+                    max_backups,
+                    verify_cmd_c,
+                    verify_exec_mode,
+                    verify_timeout_secs,
+                    rb_on_fail,
+                    rb_on_timeout,
+                    &owner_window_c,
+                    &task_id_c,
+                )
+                .await
+            }
+        };
+
+        let mut absorb = |res: SingleHostApplyResult| {
+            let mut outcome = res.outcome;
+            if let Some(rb) = res.rollback_entry {
+                rollback_entries.push(rb);
+            }
+            if let Some(pv) = res.pending_verify {
+                let vid = self.push_pending_verify(pv);
+                outcome.pending_verify_id = Some(vid.clone());
+                pending_verify_ids.push(vid);
+            }
+            let ok = outcome.ok;
+            results.push(outcome);
+            ok
+        };
+
+        let total_ready = stored.ready_hosts.len();
+        let mut iter_hosts = stored.ready_hosts.into_iter();
+        match stored.strategy {
+            ClusterStrategy::Serial => {
+                let mut remaining: Vec<StoredPreparedHost> = iter_hosts.collect();
+                let mut idx = 0;
+                while idx < remaining.len() {
+                    let h = remaining[idx].clone();
+                    let label = h.target.host_label.clone();
+                    let ok = absorb(handle_single(h).await);
+                    idx += 1;
+                    if !ok && stored.fail_fast && idx < remaining.len() {
+                        aborted_by_fail_fast = true;
+                        for rem in remaining.drain(idx..) {
+                            if rem.created_new_sftp
+                                && let Some(ref sid) = rem.sftp_id
+                            {
+                                let _ = sftp.close_sftp_session(sid);
+                            }
+                            skipped_hosts.push(make_skipped_patch_outcome(
+                                &rem,
+                                format!("aborted by failFast after failure on '{label}'"),
+                            ));
+                        }
+                        break;
+                    }
+                }
+            }
+            ClusterStrategy::Canary => {
+                if let Some(first) = iter_hosts.next() {
+                    let first_label = first.target.host_label.clone();
+                    let canary_ok = absorb(handle_single(first).await);
+                    let rest: Vec<StoredPreparedHost> = iter_hosts.collect();
+                    if !canary_ok && stored.fail_fast && !rest.is_empty() {
+                        aborted_by_fail_fast = true;
+                        for rem in rest {
+                            if rem.created_new_sftp
+                                && let Some(ref sid) = rem.sftp_id
+                            {
+                                let _ = sftp.close_sftp_session(sid);
+                            }
+                            skipped_hosts.push(make_skipped_patch_outcome(
+                                &rem,
+                                format!("aborted after canary host '{first_label}' failed"),
+                            ));
+                        }
+                    } else if !rest.is_empty() {
+                        let mut join_set = JoinSet::new();
+                        for (idx, h) in rest.into_iter().enumerate() {
+                            let fut = handle_single(h);
+                            join_set.spawn(async move { (idx, fut.await) });
+                        }
+                        let mut collected = Vec::new();
+                        while let Some(joined) = join_set.join_next().await {
+                            if let Ok(pair) = joined {
+                                collected.push(pair);
+                            }
+                        }
+                        collected.sort_by_key(|(idx, _)| *idx);
+                        for (_, r) in collected {
+                            absorb(r);
+                        }
+                    }
+                }
+            }
+            ClusterStrategy::Parallel => {
+                let mut join_set = JoinSet::new();
+                for (idx, h) in iter_hosts.enumerate() {
+                    let fut = handle_single(h);
+                    join_set.spawn(async move { (idx, fut.await) });
+                }
+                let mut collected = Vec::new();
+                while let Some(joined) = join_set.join_next().await {
+                    if let Ok(pair) = joined {
+                        collected.push(pair);
+                    }
+                }
+                collected.sort_by_key(|(idx, _)| *idx);
+                for (_, r) in collected {
+                    absorb(r);
+                }
+            }
+        }
+
+        // Commit independent run-scoped RollbackRecord for all hosts that were successfully written
+        // (and not already auto-rolled back)
+        let rollback_id = self.commit_rollback_batch(
+            reservation,
+            task_id.clone(),
+            stored.owner_window.clone(),
+            stored.remote_path.clone(),
+            rollback_entries,
+        );
+
+        let succeeded = results.iter().filter(|r| r.ok).count();
+        let failed = results.iter().filter(|r| !r.ok).count();
+        let rolled_back_count = results.iter().filter(|r| r.rolled_back).count();
+        let rollback_aborted_conflict_count = results
+            .iter()
+            .filter(|r| {
+                r.rollback_aborted_conflict
+                    || r.status == ClusterPatchHostStatus::RollbackAbortedConflict
+            })
+            .count();
+        let rollback_failed_count = results
+            .iter()
+            .filter(|r| r.status == ClusterPatchHostStatus::RollbackFailed)
+            .count();
+        let unknown_replace_count = results
+            .iter()
+            .filter(|r| r.status == ClusterPatchHostStatus::ReplaceOutcomeUnknown)
+            .count();
+        let unknown_verify_count = results
+            .iter()
+            .filter(|r| r.status == ClusterPatchHostStatus::VerifyOutcomeUnknown)
+            .count();
+
+        let rollout_status = if failed == 0
+            && skipped_hosts.is_empty()
+            && stored.failed_precheck_hosts.is_empty()
+        {
+            "completed"
+        } else if rollback_aborted_conflict_count > 0 {
+            "rollback_aborted_conflict"
+        } else if rollback_failed_count > 0 {
+            "rollback_failed"
+        } else if unknown_replace_count > 0 {
+            "replace_outcome_unknown"
+        } else if unknown_verify_count > 0 {
+            "verify_outcome_unknown"
+        } else if aborted_by_fail_fast && !skipped_hosts.is_empty() {
+            "aborted_remaining_hosts"
+        } else if succeeded > 0 {
+            "partial_success"
+        } else if rolled_back_count > 0
+            && rolled_back_count == failed
+            && stored.failed_precheck_hosts.is_empty()
+        {
+            "rolled_back_single_host"
+        } else {
+            "failed"
+        }
+        .to_string();
+
+        Ok(ClusterPatchExecutionReport {
+            task_id,
+            patch_id: stored.patch_id,
+            rollback_id,
+            owner_window: stored.owner_window,
+            remote_path: stored.remote_path,
+            strategy: stored.strategy,
+            rollout_status,
+            backup: stored.backup,
+            abort_on_precheck_fail: stored.abort_on_precheck_fail,
+            distinct_diff_groups: stored.distinct_diff_groups,
+            verify_command: stored.verify_command,
+            rollback_on_verify_fail: stored.rollback_on_verify_fail,
+            rollback_on_verify_timeout: stored.rollback_on_verify_timeout,
+            aborted_by_fail_fast,
+            rollback_reserved,
+            total_targets: total_ready + stored.failed_precheck_hosts.len(),
+            precheck_failed: stored.failed_precheck_hosts.len(),
+            succeeded,
+            failed,
+            skipped: skipped_hosts.len(),
+            rolled_back_count,
+            rollback_aborted_conflict_count,
+            rollback_failed_count,
+            unknown_replace_count,
+            unknown_verify_count,
+            results,
+            skipped_hosts,
+            failed_precheck_hosts: stored.failed_precheck_hosts,
+            pending_verify_ids,
+        })
+    }
+
+    /// Manual one-click rollback using an independent run-scoped `RollbackRecord`.
+    /// Re-verifies caller permissions, connection identity snapshot, and remote SHA-256 == writtenSha256
+    /// (`ROLLBACK_ABORTED_CONFLICT` on any third-party modification).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn rollback_patch_batch(
+        &self,
+        store: Arc<Store>,
+        sessions: Arc<SessionManager>,
+        sftp: Arc<SftpManager>,
+        rollback_id: &str,
+        owner_window: &str,
+        actor: &ClusterActor,
+        host_filter: Option<&HashSet<String>>,
+        task_auth: Option<&ClusterTaskAuthorization>,
+    ) -> FlipResult<ManualRollbackReport> {
+        // Snapshot the rollback targets cleanly without holding lock across awaits
+        let (remote_path, items): (
+            String,
+            Vec<(
+                usize,
+                String,
+                String,
+                HostEnvironment,
+                ConnectionIdentitySnapshot,
+                String,
+                String,
+                u64,
+                Option<u64>,
+                Option<String>,
+                Vec<u8>,
+                bool,
+            )>,
+        ) = {
+            let mut inner = self.rollbacks.lock().unwrap();
+            Self::purge_expired_rollbacks(&mut inner);
+            let Some(batch) = inner
+                .batches
+                .iter()
+                .find(|b| b.rollback_id == rollback_id && b.owner_window == owner_window)
+            else {
+                return Err(FlipError::NotFound(format!(
+                    "rollback record '{rollback_id}' not found or expired for window '{owner_window}'"
+                )));
+            };
+            let list = batch
+                .hosts
+                .iter()
+                .enumerate()
+                .filter(|(_, h)| host_filter.is_none_or(|f| f.contains(&h.host_id)))
+                .map(|(i, h)| {
+                    (
+                        i,
+                        h.host_id.clone(),
+                        h.host_label.clone(),
+                        h.environment,
+                        h.connection_identity.clone(),
+                        h.resolved_path.clone(),
+                        h.written_sha256.clone(),
+                        h.written_size,
+                        h.written_mtime,
+                        h.backup_path.clone(),
+                        h.original_bytes.clone(),
+                        h.rolled_back,
+                    )
+                })
+                .collect();
+            (batch.remote_path.clone(), list)
+        };
+
+        let write_caller = match actor {
+            ClusterActor::McpClient { .. } => SftpWriteCaller::McpTool,
+            ClusterActor::HumanGui { .. } => SftpWriteCaller::InteractiveGui,
+        };
+        let cmd_hash = sha256_hex_str(&format!("rollback:{rollback_id}:{remote_path}"));
+
+        let mut results = Vec::with_capacity(items.len());
+        let mut rolled_back_indices = Vec::new();
+
+        for (
+            idx,
+            host_id,
+            host_label,
+            env,
+            conn_snap,
+            resolved_path,
+            written_sha256,
+            written_size,
+            written_mtime,
+            backup_path,
+            original_bytes,
+            already_rolled_back,
+        ) in items
+        {
+            if already_rolled_back {
+                results.push(ManualRollbackHostOutcome {
+                    host_id,
+                    host_label,
+                    resolved_path,
+                    ok: true,
+                    status: ManualRollbackHostStatus::AlreadyRolledBack,
+                    backup_path,
+                    error: None,
+                });
+                continue;
+            }
+
+            // 1. Re-check frozen connection identity BEFORE dialing/rolling back!
+            if let Err(drift) = verify_host_connection_identity_unchanged(&store, &conn_snap) {
+                results.push(ManualRollbackHostOutcome {
+                    host_id,
+                    host_label,
+                    resolved_path,
+                    ok: false,
+                    status: ManualRollbackHostStatus::BlockedByPolicy,
+                    backup_path,
+                    error: Some(format!("[CONNECTION_IDENTITY_DRIFT] {drift}")),
+                });
+                continue;
+            }
+
+            // 2. Re-check live protection mode & scoped authorization
+            let live_prot = store
+                .resolve_host_governance(&host_id)
+                .map(|g| g.protection_mode)
+                .unwrap_or(HostProtectionMode::Guarded);
+            let dummy_target = FrozenClusterTarget {
+                index: 0,
+                target_key: format!("host:{host_id}"),
+                host_id: Some(host_id.clone()),
+                session_id: None,
+                host_label: host_label.clone(),
+                environment: env,
+                protection_mode: live_prot,
+                private_mode: false,
+                is_local_session: false,
+                connection_identity: conn_snap.clone(),
+            };
+            let dummy_set = FrozenTargetSet {
+                target_set_hash: rollback_id.to_string(),
+                targets: vec![dummy_target.clone()],
+                private_task: false,
+            };
+            if let TargetPolicyDecision::Deny { code, reason } = evaluate_target_execution_policy(
+                &store,
+                &sessions,
+                &dummy_set,
+                &dummy_target,
+                ClusterOperationKind::ManualRollback,
+                actor,
+                ClusterExecMode::ExecOnly,
+                task_auth,
+                &cmd_hash,
+            ) {
+                results.push(ManualRollbackHostOutcome {
+                    host_id,
+                    host_label,
+                    resolved_path,
+                    ok: false,
+                    status: ManualRollbackHostStatus::BlockedByPolicy,
+                    backup_path,
+                    error: Some(format!("[{code}] {reason}")),
+                });
+                continue;
+            }
+
+            // 3. Open or reuse non-private SFTP channel
+            let (sftp_id, created_new) = match open_or_reuse_non_private_host_sftp(
+                Arc::clone(&store),
+                Arc::clone(&sessions),
+                Arc::clone(&sftp),
+                &host_id,
+            )
+            .await
+            {
+                Ok(pair) => pair,
+                Err(e) => {
+                    results.push(ManualRollbackHostOutcome {
+                        host_id,
+                        host_label,
+                        resolved_path,
+                        ok: false,
+                        status: ManualRollbackHostStatus::RollbackFailed,
+                        backup_path,
+                        error: Some(format!("SFTP open failed for rollback: {e}")),
+                    });
+                    continue;
+                }
+            };
+
+            // 4. Verify remote file STILL matches our `written_sha256` (NEVER overwrite third-party edits!)
+            let expected_snap = RemoteFileSnapshot {
+                resolved_path: resolved_path.clone(),
+                existed: true,
+                bytes: None,
+                sha256: Some(written_sha256.clone()),
+                mtime: written_mtime,
+                size: written_size,
+                permissions: None,
+                uid: None,
+                gid: None,
+            };
+            let check_res = sftp
+                .verify_remote_snapshot_unchanged(
+                    &sftp_id,
+                    &expected_snap,
+                    "ROLLBACK_ABORTED_CONFLICT",
+                    MAX_SAFE_INTEGRITY_BYTES,
+                )
+                .await;
+
+            let outcome = match check_res {
+                Err(e) => {
+                    let p = e.to_payload();
+                    if p.code == "ROLLBACK_ABORTED_CONFLICT" {
+                        ManualRollbackHostOutcome {
+                            host_id,
+                            host_label,
+                            resolved_path,
+                            ok: false,
+                            status: ManualRollbackHostStatus::RollbackAbortedConflict,
+                            backup_path: backup_path.clone(),
+                            error: Some(format!(
+                                "[ROLLBACK_ABORTED_CONFLICT] Remote file was modified externally since patch; refusing to overwrite (backup: {}): {}",
+                                backup_path.as_deref().unwrap_or("none"),
+                                p.detail
+                            )),
+                        }
+                    } else {
+                        ManualRollbackHostOutcome {
+                            host_id,
+                            host_label,
+                            resolved_path,
+                            ok: false,
+                            status: ManualRollbackHostStatus::RollbackFailed,
+                            backup_path,
+                            error: Some(format!("[{}] {}", p.code, p.detail)),
+                        }
+                    }
+                }
+                Ok(()) => {
+                    let rb_opts = SftpSafeWriteOptions {
+                        conflict_policy: SftpConflictPolicy::Overwrite,
+                        allow_non_atomic_fallback: false,
+                        allow_ownership_change: false,
+                        caller: write_caller,
+                        environment_override: None,
+                        expected_orig_mtime: None,
+                        expected_orig_size: Some(written_size),
+                        expected_orig_sha256: Some(written_sha256.clone()),
+                        expect_not_exists: false,
+                        local_backup_data_dir: None,
+                        create_remote_backup: false,
+                        max_remote_backups: 5,
+                        follow_symlink_to_real_target: true,
+                        verify_after_replace: true,
+                    };
+                    let gui_rb_authorized =
+                        matches!(actor, ClusterActor::HumanGui { .. }) && task_auth.is_some();
+                    match sftp
+                        .safe_write_remote_bytes_for_cluster_task(
+                            &sftp_id,
+                            &resolved_path,
+                            &original_bytes,
+                            rb_opts,
+                            gui_rb_authorized,
+                        )
+                        .await
+                    {
+                        Ok(_) => {
+                            rolled_back_indices.push(idx);
+                            ManualRollbackHostOutcome {
+                                host_id,
+                                host_label,
+                                resolved_path,
+                                ok: true,
+                                status: ManualRollbackHostStatus::RolledBack,
+                                backup_path,
+                                error: None,
+                            }
+                        }
+                        Err(e) => {
+                            let p = e.to_payload();
+                            let st = if p.code == "CONFLICT_MODIFIED_BEFORE_REPLACE" {
+                                ManualRollbackHostStatus::RollbackAbortedConflict
+                            } else {
+                                ManualRollbackHostStatus::RollbackFailed
+                            };
+                            ManualRollbackHostOutcome {
+                                host_id,
+                                host_label,
+                                resolved_path,
+                                ok: false,
+                                status: st,
+                                backup_path,
+                                error: Some(format!("[{}] {}", p.code, p.detail)),
+                            }
+                        }
+                    }
+                }
+            };
+
+            if created_new {
+                let _ = sftp.close_sftp_session(&sftp_id);
+            }
+            results.push(outcome);
+        }
+
+        // Update rolled_back flags on committed batch
+        if !rolled_back_indices.is_empty() {
+            let now_iso = now_iso_utc();
+            let mut inner = self.rollbacks.lock().unwrap();
+            if let Some(batch) = inner
+                .batches
+                .iter_mut()
+                .find(|b| b.rollback_id == rollback_id && b.owner_window == owner_window)
+            {
+                for idx in rolled_back_indices {
+                    if let Some(h) = batch.hosts.get_mut(idx) {
+                        h.rolled_back = true;
+                        h.rolled_back_at = Some(now_iso.clone());
+                    }
+                }
+            }
+        }
+
+        let succeeded = results
+            .iter()
+            .filter(|r| matches!(r.status, ManualRollbackHostStatus::RolledBack | ManualRollbackHostStatus::AlreadyRolledBack))
+            .count();
+        let conflicted = results
+            .iter()
+            .filter(|r| r.status == ManualRollbackHostStatus::RollbackAbortedConflict)
+            .count();
+        let blocked = results
+            .iter()
+            .filter(|r| r.status == ManualRollbackHostStatus::BlockedByPolicy)
+            .count();
+        let failed = results
+            .iter()
+            .filter(|r| r.status == ManualRollbackHostStatus::RollbackFailed)
+            .count();
+
+        Ok(ManualRollbackReport {
+            rollback_id: rollback_id.to_string(),
+            remote_path,
+            succeeded,
+            conflicted,
+            blocked,
+            failed,
+            results,
+        })
+    }
+
+    /// Re-verify a `PendingVerifyRecord` created by `SFTP_REPLACE_OUTCOME_UNKNOWN` against live
+    /// remote SHA-256 (`originalSha256` vs `writtenSha256` vs third-party divergence).
+    pub async fn verify_unknown_patch_target(
+        &self,
+        store: Arc<Store>,
+        sessions: Arc<SessionManager>,
+        sftp: Arc<SftpManager>,
+        verify_id: &str,
+        owner_window: &str,
+    ) -> FlipResult<PendingVerifyRecord> {
+        let rec = {
+            let q = self.pending_verifies.lock().unwrap();
+            q.iter()
+                .find(|r| r.verify_id == verify_id && r.owner_window == owner_window)
+                .cloned()
+                .ok_or_else(|| {
+                    FlipError::NotFound(format!(
+                        "pending verify record '{verify_id}' not found for window '{owner_window}'"
+                    ))
+                })?
+        };
+
+        // Re-check connection identity snapshot before probing
+        if let Err(drift) = verify_host_connection_identity_unchanged(&store, &rec.connection_identity) {
+            return Err(FlipError::PolicyDenied {
+                code: "CONNECTION_IDENTITY_DRIFT".into(),
+                stage: "verify_unknown".into(),
+                message: drift,
+            });
+        }
+
+        let checked_at = now_iso_utc();
+        let outcome = match open_or_reuse_non_private_host_sftp(
+            Arc::clone(&store),
+            Arc::clone(&sessions),
+            Arc::clone(&sftp),
+            &rec.host_id,
+        )
+        .await
+        {
+            Ok((sftp_id, created_new)) => {
+                let res = sftp
+                    .inspect_remote_target_for_safe_write(
+                        &sftp_id,
+                        &rec.resolved_path,
+                        MAX_SAFE_INTEGRITY_BYTES,
+                    )
+                    .await;
+                if created_new {
+                    let _ = sftp.close_sftp_session(&sftp_id);
+                }
+                match res {
+                    Ok(snap) => match snap.sha256 {
+                        Some(obs) if obs == rec.written_sha256 => {
+                            PendingVerifyOutcome::VerifiedWritten {
+                                observed_sha256: obs,
+                                checked_at,
+                            }
+                        }
+                        Some(obs) if obs == rec.original_sha256 => {
+                            PendingVerifyOutcome::VerifiedUnchanged {
+                                observed_sha256: obs,
+                                checked_at,
+                            }
+                        }
+                        Some(obs) => PendingVerifyOutcome::DivergedExternal {
+                            observed_sha256: obs,
+                            checked_at,
+                        },
+                        None => PendingVerifyOutcome::ReadFailed {
+                            error: "remote file does not exist or digest unavailable".into(),
+                            checked_at,
+                        },
+                    },
+                    Err(e) => PendingVerifyOutcome::ReadFailed {
+                        error: e.to_string(),
+                        checked_at,
+                    },
+                }
+            }
+            Err(e) => PendingVerifyOutcome::ReadFailed {
+                error: format!("SFTP open failed: {e}"),
+                checked_at,
+            },
+        };
+
+        let mut q = self.pending_verifies.lock().unwrap();
+        if let Some(entry) = q
+            .iter_mut()
+            .find(|r| r.verify_id == verify_id && r.owner_window == owner_window)
+        {
+            entry.last_check = Some(outcome.clone());
+            return Ok(entry.clone());
+        }
+        let mut updated = rec;
+        updated.last_check = Some(outcome);
+        Ok(updated)
+    }
+}
+
+/// Open or reuse a NON-PRIVATE SFTP session for `host_id` (never reuses private-mode SSH handles!).
+pub async fn open_or_reuse_non_private_host_sftp(
+    store: Arc<Store>,
+    sessions: Arc<SessionManager>,
+    sftp: Arc<SftpManager>,
+    host_id: &str,
+) -> Result<(String, bool), String> {
+    if let Some(existing) = sftp
+        .list_sessions()
+        .into_iter()
+        .find(|s| s.host_id.as_deref() == Some(host_id))
+    {
+        return Ok((existing.sftp_id, false));
+    }
+    let reuse_handle = sessions
+        .get_non_private_ssh_handle_for_host(host_id)
+        .map(|(_, _, h)| h);
+    let prompt_req = make_non_interactive_prompt_requester();
+    let req = SshConnectRequest {
+        host_id: Some(host_id.to_string()),
+        ..Default::default()
+    };
+    sftp.open_sftp_session(store, req, reuse_handle, prompt_req)
+        .await
+        .map(|info| (info.sftp_id, true))
+        .map_err(|e| e.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn precheck_single_host(
+    store: Arc<Store>,
+    sessions: Arc<SessionManager>,
+    sftp: Arc<SftpManager>,
+    target: FrozenClusterTarget,
+    display_name: String,
+    remote_path: &str,
+    spec: &ClusterPatchSpec,
+    keep_open: bool,
+) -> Result<StoredPreparedHost, String> {
+    let Some(ref host_id) = target.host_id else {
+        return Err("target lacks host_id".into());
+    };
+    let (sftp_id, created_new) =
+        open_or_reuse_non_private_host_sftp(store, sessions, Arc::clone(&sftp), host_id)
+            .await
+            .map_err(|e| format!("SFTP open failed: {e}"))?;
+
+    let inner: Result<StoredPreparedHost, String> = async {
+        let snap = sftp
+            .inspect_remote_target_for_safe_write(&sftp_id, remote_path, MAX_SAFE_INTEGRITY_BYTES)
+            .await
+            .map_err(|e| {
+                let p = e.to_payload();
+                format!("[{}] {}", p.code, p.detail)
+            })?;
+        let Some(old_bytes) = snap.bytes.clone() else {
+            return Err(format!("remote file does not exist: {remote_path}"));
+        };
+        let old_str = String::from_utf8(old_bytes.clone())
+            .map_err(|_| "remote file is not valid UTF-8 text".to_string())?;
+        let (patched_str, replacements) = match spec {
+            ClusterPatchSpec::Hunks { hunks } => apply_text_patches(&old_str, hunks)?,
+            ClusterPatchSpec::FullContent { content } => (content.clone(), 1),
+        };
+        if patched_str.len() > MAX_SAFE_INTEGRITY_BYTES {
+            return Err(format!(
+                "[FILE_TOO_LARGE_FOR_SAFE_OVERWRITE] Patched content ({} bytes) exceeds safe integrity check limit ({MAX_SAFE_INTEGRITY_BYTES} bytes)",
+                patched_str.len()
+            ));
+        }
+        let diff = build_compact_diff_preview(&old_str, &patched_str, 45);
+        let original_sha256 = snap
+            .sha256
+            .clone()
+            .unwrap_or_else(|| sha256_hex_bytes(&old_bytes));
+        let patched_bytes = patched_str.into_bytes();
+        let patched_sha256 = sha256_hex_bytes(&patched_bytes);
+        Ok(StoredPreparedHost {
+            target,
+            display_name,
+            sftp_id: if created_new && !keep_open {
+                None
+            } else {
+                Some(sftp_id.clone())
+            },
+            created_new_sftp: created_new && keep_open,
+            snapshot: snap,
+            original_bytes: old_bytes,
+            patched_bytes,
+            original_sha256,
+            patched_sha256,
+            replacements,
+            diff,
+            diff_group_index: 0,
+        })
+    }
+    .await;
+
+    if (inner.is_err() || !keep_open) && created_new {
+        let _ = sftp.close_sftp_session(&sftp_id);
+    }
+    inner
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_unified_patch_preview_text(
+    remote_path: &str,
+    strategy: ClusterStrategy,
+    fail_fast: bool,
+    do_backup: bool,
+    verify_cmd: Option<&str>,
+    rollback_on_verify_fail: bool,
+    rollback_on_verify_timeout: bool,
+    ready: &[StoredPreparedHost],
+    failed_precheck: &[PreparedPatchFailedPrecheck],
+    diff_groups: &[PreparedPatchDiffGroup],
+) -> String {
+    let strategy_str = match strategy {
+        ClusterStrategy::Parallel => "parallel",
+        ClusterStrategy::Canary => "canary",
+        ClusterStrategy::Serial => "serial",
+    };
+    let host_lines: Vec<String> = ready
+        .iter()
+        .map(|p| {
+            format!(
+                "  - {}: {} B -> {} B ({} replacement(s))",
+                p.display_name,
+                p.original_bytes.len(),
+                p.patched_bytes.len(),
+                p.replacements
+            )
+        })
+        .collect();
+    let mut preview = format!(
+        "File: {remote_path} ({} host(s), strategy={strategy_str}{})\nBackup: {}\n",
+        ready.len(),
+        if fail_fast { ", failFast" } else { "" },
+        if do_backup {
+            "enabled (hidden .flip-bak.*)"
+        } else {
+            "disabled"
+        }
+    );
+    if let Some(vc) = verify_cmd {
+        preview.push_str(&format!(
+            "Verify: {vc} (rollbackOnFail={rollback_on_verify_fail}, rollbackOnTimeout={rollback_on_verify_timeout})\n"
+        ));
+    }
+    preview.push_str(&format!("Targets:\n{}\n", host_lines.join("\n")));
+    if !failed_precheck.is_empty() {
+        preview.push_str(&format!(
+            "Pre-check skipped ({} host(s) could not be read or matched; abortOnPrecheckFail=false)\n",
+            failed_precheck.len()
+        ));
+    }
+    if diff_groups.len() == 1 {
+        preview.push_str(&format!(
+            "\n(identical diff across all {} host(s))\n{}",
+            ready.len(),
+            diff_groups[0].diff
+        ));
+    } else {
+        preview.push_str(&format!(
+            "\n({} distinct diff group(s) across {} host(s) — all shown below)\n",
+            diff_groups.len(),
+            ready.len()
+        ));
+        for (g_idx, grp) in diff_groups.iter().enumerate() {
+            preview.push_str(&format!(
+                "\n=== Diff Group {}/{} ({} host(s): {}) ===\n{}\n",
+                g_idx + 1,
+                diff_groups.len(),
+                grp.hosts.len(),
+                grp.hosts.join(", "),
+                grp.diff
+            ));
+        }
+    }
+    preview
+}
+
+fn make_skipped_patch_outcome(prep: &StoredPreparedHost, reason: String) -> ClusterPatchHostOutcome {
+    ClusterPatchHostOutcome {
+        host_id: prep.target.host_id.clone().unwrap_or_default(),
+        host_label: prep.target.host_label.clone(),
+        sftp_id: prep.sftp_id.clone().unwrap_or_default(),
+        resolved_path: prep.snapshot.resolved_path.clone(),
+        ok: false,
+        status: ClusterPatchHostStatus::SkippedByFailFast,
+        replacements: prep.replacements,
+        bytes_written: 0,
+        new_sha256: None,
+        backup_path: None,
+        verify_exit_code: None,
+        verify_output: None,
+        rolled_back: false,
+        rollback_aborted_conflict: false,
+        pending_verify_id: None,
+        error: Some(reason),
+    }
+}
+
+struct SingleHostApplyResult {
+    outcome: ClusterPatchHostOutcome,
+    rollback_entry: Option<RollbackHostEntry>,
+    pending_verify: Option<PendingVerifyRecord>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_and_verify_prepared_host(
+    store: Arc<Store>,
+    sessions: Arc<SessionManager>,
+    sftp: Arc<SftpManager>,
+    write_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    frozen_set: Arc<FrozenTargetSet>,
+    prep: StoredPreparedHost,
+    actor: &ClusterActor,
+    task_auth: Option<&ClusterTaskAuthorization>,
+    cmd_hash: &str,
+    write_caller: SftpWriteCaller,
+    remote_path: &str,
+    do_backup: bool,
+    max_remote_backups: u8,
+    verify_cmd: Option<String>,
+    verify_exec_mode: ClusterExecMode,
+    verify_timeout_secs: u64,
+    rollback_on_verify_fail: bool,
+    rollback_on_verify_timeout: bool,
+    owner_window: &str,
+    task_id: &str,
+) -> SingleHostApplyResult {
+    let host_id = prep.target.host_id.clone().unwrap_or_default();
+    let host_label = prep.target.host_label.clone();
+    let target_path = if prep.snapshot.resolved_path.is_empty() {
+        remote_path.to_string()
+    } else {
+        prep.snapshot.resolved_path.clone()
+    };
+
+    let close_if_new = |sid_opt: &Option<String>, created_new: bool| {
+        if created_new
+            && let Some(sid) = sid_opt
+        {
+            let _ = sftp.close_sftp_session(sid);
+        }
+    };
+
+    // 1. Per-host pre-write re-check: frozen connection identity + live protection policy!
+    //    For MCP clients, SFTP protection mode is already governed at MCP policy layer (and
+    //    `sftp_write_file` / `broadcast_sftp_patch` checks PROD approval); we STILL strictly enforce
+    //    connection identity drift for ALL actors, and enforce host protection + scoped task_auth
+    //    for GUI actors (and MCP if target host protection tightened to StrictReadonly/Guarded).
+    if let Err(drift) =
+        verify_host_connection_identity_unchanged(&store, &prep.target.connection_identity)
+    {
+        close_if_new(&prep.sftp_id, prep.created_new_sftp);
+        return SingleHostApplyResult {
+            outcome: ClusterPatchHostOutcome {
+                host_id,
+                host_label,
+                sftp_id: prep.sftp_id.unwrap_or_default(),
+                resolved_path: target_path,
+                ok: false,
+                status: ClusterPatchHostStatus::BlockedByPolicy,
+                replacements: prep.replacements,
+                bytes_written: 0,
+                new_sha256: None,
+                backup_path: None,
+                verify_exit_code: None,
+                verify_output: None,
+                rolled_back: false,
+                rollback_aborted_conflict: false,
+                pending_verify_id: None,
+                error: Some(format!("[CONNECTION_IDENTITY_DRIFT] {drift}")),
+            },
+            rollback_entry: None,
+            pending_verify: None,
+        };
+    }
+
+    if let TargetPolicyDecision::Deny { code, reason } = evaluate_target_execution_policy(
+        &store,
+        &sessions,
+        &frozen_set,
+        &prep.target,
+        ClusterOperationKind::SftpPatch,
+        actor,
+        ClusterExecMode::ExecOnly,
+        task_auth,
+        cmd_hash,
+    ) {
+        close_if_new(&prep.sftp_id, prep.created_new_sftp);
+        return SingleHostApplyResult {
+            outcome: ClusterPatchHostOutcome {
+                host_id,
+                host_label,
+                sftp_id: prep.sftp_id.unwrap_or_default(),
+                resolved_path: target_path,
+                ok: false,
+                status: ClusterPatchHostStatus::BlockedByPolicy,
+                replacements: prep.replacements,
+                bytes_written: 0,
+                new_sha256: None,
+                backup_path: None,
+                verify_exit_code: None,
+                verify_output: None,
+                rolled_back: false,
+                rollback_aborted_conflict: false,
+                pending_verify_id: None,
+                error: Some(format!("[{code}] {reason}")),
+            },
+            rollback_entry: None,
+            pending_verify: None,
+        };
+    }
+
+    // 2. Obtain SFTP channel (reuse prepared channel or open non-private channel)
+    let (sftp_id, should_close_sftp) = if let Some(existing_sid) = prep.sftp_id.clone() {
+        (existing_sid, prep.created_new_sftp)
+    } else {
+        match open_or_reuse_non_private_host_sftp(
+            Arc::clone(&store),
+            Arc::clone(&sessions),
+            Arc::clone(&sftp),
+            &host_id,
+        )
+        .await
+        {
+            Ok((sid, created)) => (sid, created),
+            Err(e) => {
+                return SingleHostApplyResult {
+                    outcome: ClusterPatchHostOutcome {
+                        host_id,
+                        host_label,
+                        sftp_id: String::new(),
+                        resolved_path: target_path,
+                        ok: false,
+                        status: ClusterPatchHostStatus::WriteFailed,
+                        replacements: prep.replacements,
+                        bytes_written: 0,
+                        new_sha256: None,
+                        backup_path: None,
+                        verify_exit_code: None,
+                        verify_output: None,
+                        rolled_back: false,
+                        rollback_aborted_conflict: false,
+                        pending_verify_id: None,
+                        error: Some(format!("SFTP open failed: {e}")),
+                    },
+                    rollback_entry: None,
+                    pending_verify: None,
+                };
+            }
+        }
+    };
+
+    // 3. Checkpoint 2: Verify remote file did not change while approval/preview was pending
+    if let Err(e) = sftp
+        .verify_remote_snapshot_unchanged(
+            &sftp_id,
+            &prep.snapshot,
+            "CONFLICT_MODIFIED_DURING_APPROVAL",
+            MAX_SAFE_INTEGRITY_BYTES,
+        )
+        .await
+    {
+        if should_close_sftp {
+            let _ = sftp.close_sftp_session(&sftp_id);
+        }
+        let payload = e.to_payload();
+        let status = if payload.code == "CONFLICT_MODIFIED_DURING_APPROVAL" {
+            ClusterPatchHostStatus::ConflictModifiedDuringApproval
+        } else {
+            ClusterPatchHostStatus::IntegrityCheckFailed
+        };
+        return SingleHostApplyResult {
+            outcome: ClusterPatchHostOutcome {
+                host_id,
+                host_label,
+                sftp_id,
+                resolved_path: target_path,
+                ok: false,
+                status,
+                replacements: prep.replacements,
+                bytes_written: 0,
+                new_sha256: None,
+                backup_path: None,
+                verify_exit_code: None,
+                verify_output: None,
+                rolled_back: false,
+                rollback_aborted_conflict: false,
+                pending_verify_id: None,
+                error: Some(format!("[{}] {}", payload.code, payload.detail)),
+            },
+            rollback_entry: None,
+            pending_verify: None,
+        };
+    }
+
+    // 4. Atomic replacement (0600+EXCLUDE temp, hidden rotated backup, pre-replace check,
+    //    posix_rename, post-replace SHA-256 verification, zero non-atomic fallback)
+    let write_opts = SftpSafeWriteOptions {
+        conflict_policy: SftpConflictPolicy::Overwrite,
+        allow_non_atomic_fallback: false,
+        allow_ownership_change: false,
+        caller: write_caller,
+        environment_override: None,
+        expected_orig_mtime: prep.snapshot.mtime,
+        expected_orig_size: Some(prep.snapshot.size),
+        expected_orig_sha256: prep.snapshot.sha256.clone(),
+        expect_not_exists: !prep.snapshot.existed,
+        local_backup_data_dir: None,
+        create_remote_backup: do_backup,
+        max_remote_backups: max_remote_backups.max(1),
+        follow_symlink_to_real_target: true,
+        verify_after_replace: true,
+    };
+
+    let gui_task_authorized =
+        matches!(actor, ClusterActor::HumanGui { .. }) && task_auth.is_some();
+    let write_outcome = match sftp
+        .safe_write_remote_bytes_for_cluster_task(
+            &sftp_id,
+            &target_path,
+            &prep.patched_bytes,
+            write_opts,
+            gui_task_authorized,
+        )
+        .await
+    {
+        Ok(out) => out,
+        Err(e) => {
+            if should_close_sftp {
+                let _ = sftp.close_sftp_session(&sftp_id);
+            }
+            let payload = e.to_payload();
+            let status = match payload.code.as_str() {
+                "CONFLICT_MODIFIED_BEFORE_REPLACE" => {
+                    ClusterPatchHostStatus::ConflictModifiedBeforeReplace
+                }
+                "SFTP_REPLACE_OUTCOME_UNKNOWN" => ClusterPatchHostStatus::ReplaceOutcomeUnknown,
+                "SFTP_POST_WRITE_VERIFY_FAILED" => ClusterPatchHostStatus::PostVerifyFailed,
+                "SFTP_ATOMIC_REPLACE_UNSUPPORTED" | "SFTP_NON_ATOMIC_FORBIDDEN" => {
+                    ClusterPatchHostStatus::AtomicReplaceUnsupported
+                }
+                "SFTP_OWNERSHIP_PRESERVE_FAILED" => {
+                    ClusterPatchHostStatus::OwnershipPreserveFailed
+                }
+                _ => ClusterPatchHostStatus::WriteFailed,
+            };
+            let err_text = format!("[{}] {}", payload.code, payload.detail);
+
+            // Hard invariant (Rev.2.1): On `SFTP_REPLACE_OUTCOME_UNKNOWN`, NEVER retry, NEVER
+            // auto-rollback, NEVER push into RollbackRecord — create lightweight PendingVerifyRecord!
+            let pending_verify = if status == ClusterPatchHostStatus::ReplaceOutcomeUnknown {
+                Some(PendingVerifyRecord {
+                    verify_id: new_uuid_v7(),
+                    task_id: task_id.to_string(),
+                    owner_window: owner_window.to_string(),
+                    created_at: now_iso_utc(),
+                    host_id: host_id.clone(),
+                    host_label: host_label.clone(),
+                    environment: prep.target.environment,
+                    connection_identity: prep.target.connection_identity.clone(),
+                    resolved_path: target_path.clone(),
+                    original_sha256: prep.original_sha256.clone(),
+                    written_sha256: prep.patched_sha256.clone(),
+                    error_detail: err_text.clone(),
+                    last_check: None,
+                })
+            } else {
+                None
+            };
+
+            return SingleHostApplyResult {
+                outcome: ClusterPatchHostOutcome {
+                    host_id,
+                    host_label,
+                    sftp_id,
+                    resolved_path: target_path,
+                    ok: false,
+                    status,
+                    replacements: prep.replacements,
+                    bytes_written: 0,
+                    new_sha256: None,
+                    backup_path: None,
+                    verify_exit_code: None,
+                    verify_output: None,
+                    rolled_back: false,
+                    rollback_aborted_conflict: false,
+                    pending_verify_id: None,
+                    error: Some(err_text),
+                },
+                rollback_entry: None,
+                pending_verify,
+            };
+        }
+    };
+
+    let resolved_after = write_outcome.resolved_path.clone();
+    let bytes_written = write_outcome.bytes_written;
+    let saved_backup_path = write_outcome.remote_backup_path.clone();
+    let written_sha256 = write_outcome
+        .new_sha256
+        .clone()
+        .unwrap_or_else(|| prep.patched_sha256.clone());
+
+    // 5. Optional `verifyCommand` execution (strictly separating explicit non-zero exit vs timeout/unknown!)
+    enum VerifyOutcome {
+        Passed,
+        ExplicitFail { error: String },
+        TimedOutOrUnknown { error: String },
+    }
+
+    let mut verify_exit_code: Option<i32> = None;
+    let mut verify_output: Option<String> = None;
+    let verify_result = if let Some(vcmd) = verify_cmd {
+        let vres = run_patch_verify_command(
+            Arc::clone(&store),
+            Arc::clone(&sessions),
+            Arc::clone(&write_locks),
+            &host_id,
+            actor,
+            &vcmd,
+            verify_exec_mode,
+            Duration::from_secs(verify_timeout_secs.clamp(2, 300)),
+        )
+        .await;
+        verify_exit_code = vres.exit_code;
+        verify_output = Some(if vres.stderr.trim().is_empty() {
+            vres.stdout.clone()
+        } else if vres.stdout.trim().is_empty() {
+            vres.stderr.clone()
+        } else {
+            format!("{}\n{}", vres.stdout.trim_end(), vres.stderr.trim())
+        });
+        match vres.status {
+            ClusterHostStatus::Succeeded => VerifyOutcome::Passed,
+            ClusterHostStatus::Failed => VerifyOutcome::ExplicitFail {
+                error: vres
+                    .error
+                    .unwrap_or_else(|| format!("verifyCommand exited with code {:?}", vres.exit_code)),
+            },
+            ClusterHostStatus::TimedOut
+            | ClusterHostStatus::OutcomeUnknown
+            | ClusterHostStatus::CompletedMissingExit
+            | ClusterHostStatus::CancelledOutcomeUnknown => VerifyOutcome::TimedOutOrUnknown {
+                error: vres
+                    .error
+                    .unwrap_or_else(|| "verifyCommand timed out or outcome unknown".into()),
+            },
+            other => VerifyOutcome::TimedOutOrUnknown {
+                error: vres
+                    .error
+                    .unwrap_or_else(|| format!("verifyCommand did not complete cleanly ({other:?})")),
+            },
+        }
+    } else {
+        VerifyOutcome::Passed
+    };
+
+    let (should_auto_rollback, base_status, mut final_error) = match verify_result {
+        VerifyOutcome::Passed => (false, ClusterPatchHostStatus::Patched, None),
+        VerifyOutcome::ExplicitFail { error } => (
+            rollback_on_verify_fail,
+            ClusterPatchHostStatus::VerifyFailed,
+            Some(error),
+        ),
+        VerifyOutcome::TimedOutOrUnknown { error } => (
+            rollback_on_verify_timeout,
+            ClusterPatchHostStatus::VerifyOutcomeUnknown,
+            Some(error),
+        ),
+    };
+
+    let mut rolled_back = false;
+    let mut rollback_aborted_conflict = false;
+    let mut final_status = base_status;
+
+    if should_auto_rollback {
+        let expected_written_snap = RemoteFileSnapshot {
+            resolved_path: resolved_after.clone(),
+            existed: true,
+            bytes: None,
+            sha256: Some(written_sha256.clone()),
+            mtime: write_outcome.new_mtime,
+            size: write_outcome.new_size,
+            permissions: None,
+            uid: None,
+            gid: None,
+        };
+        match sftp
+            .verify_remote_snapshot_unchanged(
+                &sftp_id,
+                &expected_written_snap,
+                "ROLLBACK_ABORTED_CONFLICT",
+                MAX_SAFE_INTEGRITY_BYTES,
+            )
+            .await
+        {
+            Err(e) => {
+                let p = e.to_payload();
+                if p.code == "ROLLBACK_ABORTED_CONFLICT" {
+                    rollback_aborted_conflict = true;
+                    final_status = ClusterPatchHostStatus::RollbackAbortedConflict;
+                    final_error = Some(format!(
+                        "{}; rollback aborted because remote file was modified externally after patch (backup preserved): {}",
+                        final_error.unwrap_or_default(),
+                        p.detail
+                    ));
+                } else {
+                    final_status = ClusterPatchHostStatus::RollbackFailed;
+                    final_error = Some(format!(
+                        "{}; pre-rollback check failed: [{}] {}",
+                        final_error.unwrap_or_default(),
+                        p.code,
+                        p.detail
+                    ));
+                }
+            }
+            Ok(()) => {
+                let rb_opts = SftpSafeWriteOptions {
+                    conflict_policy: SftpConflictPolicy::Overwrite,
+                    allow_non_atomic_fallback: false,
+                    allow_ownership_change: false,
+                    caller: write_caller,
+                    environment_override: None,
+                    expected_orig_mtime: None,
+                    expected_orig_size: Some(write_outcome.new_size),
+                    expected_orig_sha256: Some(written_sha256.clone()),
+                    expect_not_exists: false,
+                    local_backup_data_dir: None,
+                    create_remote_backup: false,
+                    max_remote_backups: max_remote_backups.max(1),
+                    follow_symlink_to_real_target: true,
+                    verify_after_replace: true,
+                };
+                match sftp
+                    .safe_write_remote_bytes_for_cluster_task(
+                        &sftp_id,
+                        &resolved_after,
+                        &prep.original_bytes,
+                        rb_opts,
+                        gui_task_authorized,
+                    )
+                    .await
+                {
+                    Ok(_) => {
+                        rolled_back = true;
+                        final_status = ClusterPatchHostStatus::RolledBackSingleHost;
+                    }
+                    Err(e) => {
+                        let p = e.to_payload();
+                        if p.code == "CONFLICT_MODIFIED_BEFORE_REPLACE" {
+                            rollback_aborted_conflict = true;
+                            final_status = ClusterPatchHostStatus::RollbackAbortedConflict;
+                            final_error = Some(format!(
+                                "{}; rollback aborted because remote file changed before rollback replace (backup preserved): {}",
+                                final_error.unwrap_or_default(),
+                                p.detail
+                            ));
+                        } else {
+                            final_status = ClusterPatchHostStatus::RollbackFailed;
+                            final_error = Some(format!(
+                                "{}; atomic rollback failed: [{}] {}",
+                                final_error.unwrap_or_default(),
+                                p.code,
+                                p.detail
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if should_close_sftp {
+        let _ = sftp.close_sftp_session(&sftp_id);
+    }
+
+    // Only keep a RollbackHostEntry when our new content actually remains on the remote host
+    // (i.e., NOT already rolled back and NOT externally conflicted).
+    let rollback_entry = if !rolled_back && !rollback_aborted_conflict {
+        Some(RollbackHostEntry {
+            host_id: host_id.clone(),
+            host_label: host_label.clone(),
+            environment: prep.target.environment,
+            connection_identity: prep.target.connection_identity,
+            resolved_path: resolved_after.clone(),
+            original_sha256: prep.original_sha256,
+            written_sha256: written_sha256.clone(),
+            written_size: write_outcome.new_size,
+            written_mtime: write_outcome.new_mtime,
+            backup_path: saved_backup_path.clone(),
+            original_bytes: prep.original_bytes,
+            rolled_back: false,
+            rolled_back_at: None,
+        })
+    } else {
+        None
+    };
+
+    SingleHostApplyResult {
+        outcome: ClusterPatchHostOutcome {
+            host_id,
+            host_label,
+            sftp_id,
+            resolved_path: resolved_after,
+            ok: final_status == ClusterPatchHostStatus::Patched,
+            status: final_status,
+            replacements: prep.replacements,
+            bytes_written,
+            new_sha256: Some(written_sha256),
+            backup_path: saved_backup_path,
+            verify_exit_code,
+            verify_output,
+            rolled_back,
+            rollback_aborted_conflict,
+            pending_verify_id: None,
+            error: final_error,
+        },
+        rollback_entry,
+        pending_verify: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_patch_verify_command(
+    store: Arc<Store>,
+    sessions: Arc<SessionManager>,
+    write_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    host_id: &str,
+    actor: &ClusterActor,
+    vcmd: &str,
+    mode: ClusterExecMode,
+    timeout: Duration,
+) -> crate::cluster::exec::SingleExecOutput {
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let submitted = AtomicBool::new(false);
+    let input_actor = match actor {
+        ClusterActor::HumanGui { .. } => SessionInputActor::AutomatedGui,
+        ClusterActor::McpClient { .. } => SessionInputActor::McpClient,
+    };
+
+    // Interactive PTY path (preserves legacy MCP broadcast_sftp_patch verifyCommand compatibility)
+    if mode == ClusterExecMode::InteractivePty {
+        let existing_sid = sessions
+            .list_sessions()
+            .into_iter()
+            .find(|s| {
+                s.host_id.as_deref() == Some(host_id)
+                    && matches!(s.state, SessionState::Running)
+                    && !s.private_mode
+            })
+            .map(|s| s.session_id);
+
+        if let Some(sid) = existing_sid {
+            let lock = {
+                let mut map = write_locks.lock().unwrap();
+                Arc::clone(
+                    map.entry(sid.clone())
+                        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+                )
+            };
+            return run_pty_marker_command(
+                sessions,
+                lock,
+                &sid,
+                vcmd,
+                input_actor,
+                timeout,
+                16 * 1024,
+                true,
+                cancel_rx,
+                &submitted,
+            )
+            .await;
+        }
+    }
+
+    // Preferred Exec path: reuse existing non-private SSH handle or open temporary non-interactive handle
+    let mut temp_handle = None;
+    let ssh_handle = if let Some((_, _, h)) = sessions.get_non_private_ssh_handle_for_host(host_id) {
+        Some(h)
+    } else {
+        let req = SshConnectRequest {
+            host_id: Some(host_id.to_string()),
+            enable_shell_integration: false,
+            ..Default::default()
+        };
+        match resolve_connect_target(&store, &req) {
+            Ok(target) => {
+                let ctx = Arc::new(SshConnectContext {
+                    session_id: format!("cluster-verify-{}", new_uuid_v7()),
+                    store: Arc::clone(&store),
+                    request_prompt: make_non_interactive_prompt_requester(),
+                    emit_log: Arc::new(|_| {}),
+                    emit_stage: Arc::new(|_| {}),
+                    cancel: Arc::new(tokio::sync::Notify::new()),
+                });
+                match open_ssh_authenticated_handle(ctx, target).await {
+                    Ok(auth) => {
+                        let h = Arc::new(auth.handle);
+                        temp_handle = Some((Arc::clone(&h), auth.chain_guard));
+                        Some(h)
+                    }
+                    Err(e) => {
+                        return crate::cluster::exec::SingleExecOutput {
+                            status: ClusterHostStatus::ConnectFailed,
+                            channel_used: crate::cluster::ClusterChannelUsed::None,
+                            exit_code: None,
+                            exit_signal: None,
+                            stdout: String::new(),
+                            stderr: String::new(),
+                            stdout_truncated: false,
+                            stderr_truncated: false,
+                            truncated: false,
+                            raw_compare_hash: String::new(),
+                            duration_ms: 0,
+                            error: Some(format!("failed to connect for verifyCommand: {e}")),
+                        };
+                    }
+                }
+            }
+            Err(e) => {
+                return crate::cluster::exec::SingleExecOutput {
+                    status: ClusterHostStatus::ConnectFailed,
+                    channel_used: crate::cluster::ClusterChannelUsed::None,
+                    exit_code: None,
+                    exit_signal: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    stdout_truncated: false,
+                    stderr_truncated: false,
+                    truncated: false,
+                    raw_compare_hash: String::new(),
+                    duration_ms: 0,
+                    error: Some(format!("failed to resolve host for verifyCommand: {e}")),
+                };
+            }
+        }
+    };
+
+    let handle = ssh_handle.unwrap();
+    let out = run_ssh_exec_command(
+        &handle,
+        vcmd,
+        timeout,
+        16 * 1024,
+        true,
+        cancel_rx,
+        &submitted,
+    )
+    .await;
+
+    if let Some((temp_h, guard)) = temp_handle {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(300),
+            temp_h.disconnect(russh::Disconnect::ByApplication, "verify done", "en"),
+        )
+        .await;
+        drop(guard);
+    }
+
+    out
+}

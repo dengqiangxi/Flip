@@ -2368,3 +2368,258 @@ export interface ClusterRunTaskCmdInput {
 }
 
 export type ClusterCsvExportMode = 'structured' | 'raw_summary';
+
+// =========================================================================
+// v0.4.0 M5: Unified Cluster Config Patch & Dual-Lifecycle Rollback
+// =========================================================================
+
+export interface ClusterPatchHunk {
+  oldText: string;
+  newText: string;
+  replaceAll?: boolean;
+}
+
+export type ClusterPatchSpec =
+  | { kind: 'hunks'; hunks: ClusterPatchHunk[] }
+  | { kind: 'full_content'; content: string };
+
+export type RollbackCapacityStatus =
+  | {
+      status: 'sufficient';
+      requiredBytes: number;
+      availableBytes: number;
+      maxBytes: number;
+    }
+  | {
+      status: 'insufficient';
+      requiredBytes: number;
+      availableBytes: number;
+      maxBytes: number;
+      message: string;
+    };
+
+export interface PreparedPatchDiffGroup {
+  groupIndex: number;
+  hosts: string[];
+  diff: string;
+}
+
+export interface PreparedPatchHostPreview {
+  hostId: string;
+  hostLabel: string;
+  displayName: string;
+  environment: EnvTag;
+  protectionMode: HostProtectionMode;
+  resolvedPath: string;
+  originalSizeBytes: number;
+  patchedSizeBytes: number;
+  replacements: number;
+  originalSha256: string;
+  patchedSha256: string;
+  diff: string;
+  diffGroupIndex: number;
+}
+
+export interface PreparedPatchFailedPrecheck {
+  hostId: string;
+  hostLabel: string;
+  displayName: string;
+  stage: string;
+  error: string;
+}
+
+export interface PreparedPatchPreview {
+  patchId: string;
+  ownerWindow: string;
+  remotePath: string;
+  strategy: ClusterStrategy;
+  failFast: boolean;
+  backup: boolean;
+  abortOnPrecheckFail: boolean;
+  verifyCommand?: string | null;
+  rollbackOnVerifyFail: boolean;
+  rollbackOnVerifyTimeout: boolean;
+  expiresAtMs: number;
+  targetSetHash: string;
+  readyHosts: PreparedPatchHostPreview[];
+  failedPrecheckHosts: PreparedPatchFailedPrecheck[];
+  diffGroups: PreparedPatchDiffGroup[];
+  totalRollbackBytes: number;
+  rollbackCapacity: RollbackCapacityStatus;
+  unifiedPreviewText: string;
+}
+
+export type ClusterPatchHostStatus =
+  | 'patched'
+  | 'rolled_back_single_host'
+  | 'rollback_aborted_conflict'
+  | 'rollback_failed'
+  | 'verify_failed'
+  | 'verify_outcome_unknown'
+  | 'replace_outcome_unknown'
+  | 'conflict_modified_during_approval'
+  | 'conflict_modified_before_replace'
+  | 'post_verify_failed'
+  | 'atomic_replace_unsupported'
+  | 'ownership_preserve_failed'
+  | 'blocked_by_policy'
+  | 'skipped_by_fail_fast'
+  | 'integrity_check_failed'
+  | 'write_failed'
+  | 'precheck_failed';
+
+export interface ClusterPatchHostOutcome {
+  hostId: string;
+  hostLabel: string;
+  sftpId: string;
+  resolvedPath: string;
+  ok: boolean;
+  status: ClusterPatchHostStatus;
+  replacements: number;
+  bytesWritten: number;
+  newSha256?: string | null;
+  backupPath?: string | null;
+  verifyExitCode?: number | null;
+  verifyOutput?: string | null;
+  rolledBack: boolean;
+  rollbackAbortedConflict: boolean;
+  pendingVerifyId?: string | null;
+  error?: string | null;
+}
+
+export interface ClusterPatchExecutionReport {
+  taskId: string;
+  patchId: string;
+  rollbackId?: string | null;
+  ownerWindow: string;
+  remotePath: string;
+  strategy: ClusterStrategy;
+  rolloutStatus: string;
+  backup: boolean;
+  abortOnPrecheckFail: boolean;
+  distinctDiffGroups: number;
+  verifyCommand?: string | null;
+  rollbackOnVerifyFail: boolean;
+  rollbackOnVerifyTimeout: boolean;
+  abortedByFailFast: boolean;
+  rollbackReserved: boolean;
+  totalTargets: number;
+  precheckFailed: number;
+  succeeded: number;
+  failed: number;
+  skipped: number;
+  rolledBackCount: number;
+  rollbackAbortedConflictCount: number;
+  rollbackFailedCount: number;
+  unknownReplaceCount: number;
+  unknownVerifyCount: number;
+  results: ClusterPatchHostOutcome[];
+  skippedHosts: ClusterPatchHostOutcome[];
+  failedPrecheckHosts: PreparedPatchFailedPrecheck[];
+  pendingVerifyIds: string[];
+}
+
+export interface RollbackHostSummary {
+  hostId: string;
+  hostLabel: string;
+  environment: EnvTag;
+  resolvedPath: string;
+  originalSha256: string;
+  writtenSha256: string;
+  originalSizeBytes: number;
+  backupPath?: string | null;
+  rolledBack: boolean;
+  rolledBackAt?: string | null;
+}
+
+export interface RollbackBatchSummary {
+  rollbackId: string;
+  taskId: string;
+  ownerWindow: string;
+  createdAt: string;
+  expiresAtMs: number;
+  remotePath: string;
+  totalBytes: number;
+  hostCount: number;
+  remainingRollbackableCount: number;
+  hosts: RollbackHostSummary[];
+}
+
+export type ManualRollbackHostStatus =
+  | 'rolled_back'
+  | 'already_rolled_back'
+  | 'rollback_aborted_conflict'
+  | 'blocked_by_policy'
+  | 'rollback_failed';
+
+export interface ManualRollbackHostOutcome {
+  hostId: string;
+  hostLabel: string;
+  resolvedPath: string;
+  ok: boolean;
+  status: ManualRollbackHostStatus;
+  backupPath?: string | null;
+  error?: string | null;
+}
+
+export interface ManualRollbackReport {
+  rollbackId: string;
+  remotePath: string;
+  succeeded: number;
+  conflicted: number;
+  blocked: number;
+  failed: number;
+  results: ManualRollbackHostOutcome[];
+}
+
+export type PendingVerifyOutcome =
+  | { state: 'verified_written'; observedSha256: string; checkedAt: string }
+  | { state: 'verified_unchanged'; observedSha256: string; checkedAt: string }
+  | { state: 'diverged_external'; observedSha256: string; checkedAt: string }
+  | { state: 'read_failed'; error: string; checkedAt: string };
+
+export interface PendingVerifyRecord {
+  verifyId: string;
+  taskId: string;
+  ownerWindow: string;
+  createdAt: string;
+  hostId: string;
+  hostLabel: string;
+  environment: EnvTag;
+  resolvedPath: string;
+  originalSha256: string;
+  writtenSha256: string;
+  errorDetail: string;
+  lastCheck?: PendingVerifyOutcome | null;
+}
+
+export interface ClusterPreparePatchCmdInput {
+  groupId?: string | null;
+  hostIds?: string[] | null;
+  includeSubgroups?: boolean;
+  remotePath: string;
+  patchSpec: ClusterPatchSpec;
+  strategy?: ClusterStrategy;
+  failFast?: boolean;
+  backup?: boolean;
+  abortOnPrecheckFail?: boolean;
+  verifyCommand?: string | null;
+  verifyExecMode?: ClusterExecMode;
+  verifyTimeoutSecs?: number;
+  rollbackOnVerifyFail?: boolean;
+  rollbackOnVerifyTimeout?: boolean;
+}
+
+export interface ClusterExecutePatchCmdInput {
+  patchId: string;
+  expectedRemotePath?: string | null;
+  expectedTargetSetHash?: string | null;
+  allowWithoutFullRollback?: boolean;
+  confirmedProtectedHostIds?: string[] | null;
+}
+
+export interface ClusterRollbackPatchCmdInput {
+  rollbackId: string;
+  hostIds?: string[] | null;
+  confirmedProtectedHostIds?: string[] | null;
+}

@@ -3,6 +3,8 @@ import type { ClusterHostResult, ClusterTaskReport, StructuredRow } from '../typ
 import {
   diffClusterHostPair,
   filterAndSortStructuredRows,
+  getManualRollbackStatusMeta,
+  getPatchStatusMeta,
   pickDefaultDiffPair,
   sanitizeCsvCellClient,
   selectAnomalyHostResults,
@@ -178,5 +180,15 @@ describe('clusterHelpers', () => {
     expect(sanitizeCsvCellClient('\t123')).toBe("'\t123");
     expect(sanitizeCsvCellClient('a,b"c')).toBe('"a,b""c"');
     expect(sanitizeCsvCellClient('prod-01')).toBe('prod-01');
+  });
+
+  it('maps M5 patch and manual rollback statuses accurately', () => {
+    expect(getPatchStatusMeta('patched').tone).toBe('ok');
+    expect(getPatchStatusMeta('replace_outcome_unknown').tone).toBe('danger');
+    expect(getPatchStatusMeta('verify_outcome_unknown').tone).toBe('warn');
+    expect(getPatchStatusMeta('rollback_aborted_conflict').tone).toBe('danger');
+    expect(getManualRollbackStatusMeta('rolled_back').tone).toBe('ok');
+    expect(getManualRollbackStatusMeta('rollback_aborted_conflict').tone).toBe('danger');
+    expect(getManualRollbackStatusMeta('blocked_by_policy').tone).toBe('danger');
   });
 });
