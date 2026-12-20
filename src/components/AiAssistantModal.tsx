@@ -103,13 +103,17 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
   const [toolOutputs, setToolOutputs] = useState<ExternalMcpToolCallResult[]>([]);
 
   const promptRef = useRef<HTMLTextAreaElement | null>(null);
+  const wasOpenRef = useRef(false);
   const autoPreviewedHandoffRef = useRef<FaultHandoffBundle | null>(null);
 
   useEffect(() => {
     if (!open) {
+      wasOpenRef.current = false;
       autoPreviewedHandoffRef.current = null;
       return;
     }
+    if (wasOpenRef.current) return;
+    wasOpenRef.current = true;
     setError(null);
     setCopiedFlag(false);
     setHandoffCopiedFlag(false);
@@ -135,6 +139,23 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
       promptRef.current?.focus();
     });
   }, [open, initialSelection, initialHandoff, onConsumeInitialHandoff]);
+
+  useEffect(() => {
+    if (!open || !initialHandoff || !wasOpenRef.current) return;
+    if (activeHandoff === initialHandoff) return;
+    setError(null);
+    setCopiedFlag(false);
+    setHandoffCopiedFlag(false);
+    setPreviewData(null);
+    setPreviewDraft('');
+    setPreviewKeepManual(false);
+    setActiveHandoff(initialHandoff);
+    setSelection(initialHandoff.contextText);
+    setQuestion(initialHandoff.suggestedQuestion);
+    setExplainResp(null);
+    setMode('explain');
+    onConsumeInitialHandoff?.();
+  }, [open, initialHandoff, activeHandoff, onConsumeInitialHandoff]);
 
   const refreshMcpTools = useCallback(async () => {
     if (!aiEnabled || !mcpBridgeEnabled) {

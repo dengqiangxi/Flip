@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   FileDiff,
@@ -32,6 +32,7 @@ import {
 import { computeApprovalRemainingSecs } from '../lib/mcpApproval';
 
 interface AiOpsCenterViewProps {
+  isActive?: boolean;
   pendingQueue: McpApprovalRequest[];
   hosts: HostRecord[];
   t: (key: I18nKey) => string;
@@ -69,6 +70,7 @@ function outcomeTone(outcome?: string): string {
 }
 
 export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
+  isActive = true,
   pendingQueue,
   hosts,
   t,
@@ -127,9 +129,35 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
     }
   }, [actorFilter, outcomeFilter, envFilter, searchText, onToast]);
 
+  const prevQueueLenRef = useRef<number>(pendingQueue.length);
+
   useEffect(() => {
-    void refreshData();
-  }, [refreshData]);
+    if (isActive) {
+      void refreshData();
+    }
+  }, [isActive, refreshData]);
+
+  useEffect(() => {
+    const prevLen = prevQueueLenRef.current;
+    prevQueueLenRef.current = pendingQueue.length;
+    if (isActive && pendingQueue.length < prevLen) {
+      void refreshData();
+    }
+  }, [isActive, pendingQueue.length, refreshData]);
+
+  useEffect(() => {
+    if (!activeDiff && !takeoverTarget) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (activeDiff) setActiveDiff(null);
+        else if (takeoverTarget && !takeoverBusy) setTakeoverTarget(null);
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [activeDiff, takeoverTarget, takeoverBusy]);
 
   useEffect(() => {
     if (pendingQueue.length === 0) return;
@@ -660,8 +688,8 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
 
       {/* Runtime Redacted Diff Modal */}
       {activeDiff && (
-        <div className="modal-backdrop" onClick={() => setActiveDiff(null)}>
-          <div className="modal-card modal-card-lg" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-backdrop" onMouseDown={() => setActiveDiff(null)}>
+          <div className="modal-card modal-card-lg" onMouseDown={(e) => e.stopPropagation()}>
             <div className="modal-header">
               <div>
                 <h3 style={{ margin: 0 }}>{t('aiOps.diffTitle')}</h3>
@@ -698,8 +726,8 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
 
       {/* Explicit 2-step Human Takeover MCP Rollback Modal (P1-6) */}
       {takeoverTarget && (
-        <div className="modal-backdrop" onClick={() => !takeoverBusy && setTakeoverTarget(null)}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-backdrop" onMouseDown={() => !takeoverBusy && setTakeoverTarget(null)}>
+          <div className="modal-card" onMouseDown={(e) => e.stopPropagation()}>
             <div className="modal-header">
               <h3 style={{ margin: 0 }}>{t('aiOps.takeoverTitle')}</h3>
             </div>

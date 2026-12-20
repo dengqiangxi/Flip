@@ -1054,6 +1054,7 @@ fn main() {
                 if !has_visible_windows
                     && let Some(win) = app_handle.get_webview_window("main")
                 {
+                    let _ = win.unminimize();
                     let _ = win.show();
                     let _ = win.set_focus();
                 }

@@ -1060,11 +1060,11 @@ fn prepare_explain_prompt(
     }
     let mut hit_counts: BTreeMap<String, usize> = BTreeMap::new();
 
-    // Stage 1: Redact all fields BEFORE byte truncation
+    // Stage 1: Redact and escape spoofed boundary tags BEFORE byte truncation
     let sel_redacted = redact_text(sel_raw, extra_literals);
     merge_redaction_hits(&mut hit_counts, &sel_redacted.hits);
-    let (bounded_sel, _) =
-        truncate_preserving_redaction(&sel_redacted.redacted_text, MAX_SELECTION_BYTES);
+    let sel_escaped = escape_untrusted_boundary_tags(&sel_redacted.redacted_text);
+    let (bounded_sel, _) = truncate_preserving_redaction(&sel_escaped, MAX_SELECTION_BYTES);
 
     let safe_ctx = redact_context_input(&req.context, extra_literals, &mut hit_counts);
 
@@ -1642,24 +1642,25 @@ pub struct FaultHandoffBundle {
     pub byte_len: usize,
 }
 
-/// Escape any spoofed `<untrusted_terminal_output>` or `</untrusted_terminal_output>` markers
+/// Escape any spoofed `<untrusted_terminal_output>` or `<untrusted_terminal_selection>` markers
 /// case-insensitively BEFORE wrapping untrusted terminal output (P2-7).
 pub fn escape_untrusted_boundary_tags(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let lower = raw.to_ascii_lowercase();
     let bytes = raw.as_bytes();
     let lower_bytes = lower.as_bytes();
-    let open_pat = b"<untrusted_terminal_output";
-    let close_pat = b"</untrusted_terminal_output";
+    const PATTERNS: &[&[u8]] = &[
+        b"<untrusted_terminal_output",
+        b"</untrusted_terminal_output",
+        b"<untrusted_terminal_selection",
+        b"</untrusted_terminal_selection",
+    ];
     let mut i = 0usize;
     while i < bytes.len() {
-        let matched_len = if lower_bytes[i..].starts_with(open_pat) {
-            Some(open_pat.len())
-        } else if lower_bytes[i..].starts_with(close_pat) {
-            Some(close_pat.len())
-        } else {
-            None
-        };
+        let matched_len = PATTERNS
+            .iter()
+            .find(|pat| lower_bytes[i..].starts_with(pat))
+            .map(|pat| pat.len());
         if let Some(plen) = matched_len {
             let mut end = i + plen;
             while end < bytes.len() && bytes[end] != b'>' {
@@ -1689,7 +1690,7 @@ pub fn wrap_untrusted_terminal_output(
     let red = redact_text(raw, &[]);
     merge_redaction_hits(hit_counts, &red.hits);
     let escaped = escape_untrusted_boundary_tags(&red.redacted_text);
-    let cap = max_inner_bytes.max(128);
+    let cap = max_inner_bytes;
     if escaped.len() <= cap {
         return (
             format!("<untrusted_terminal_output>\n{escaped}\n</untrusted_terminal_output>"),
@@ -1697,6 +1698,13 @@ pub fn wrap_untrusted_terminal_output(
         );
     }
     let marker = "\n... [output truncated for handoff] ...\n";
+    if cap <= marker.len() + 32 {
+        let (head, _) = truncate_preserving_redaction(&escaped, cap);
+        return (
+            format!("<untrusted_terminal_output>\n{head}\n</untrusted_terminal_output>"),
+            true,
+        );
+    }
     let budget = cap.saturating_sub(marker.len());
     let head_budget = (budget * 60) / 100;
     let tail_budget = budget.saturating_sub(head_budget);
@@ -1795,7 +1803,8 @@ pub fn build_fault_handoff_bundle(
                 let brief = format_ops_knowledge_brief(&k);
                 if !brief.is_empty() {
                     included_ops_knowledge = true;
-                    knowledge_section = format!("## Host Ops Knowledge\n{brief}\n\n");
+                    let (bounded_brief, _) = truncate_preserving_redaction(&brief, 4096);
+                    knowledge_section = format!("## Host Ops Knowledge\n{bounded_brief}\n\n");
                 }
             }
 
@@ -1891,9 +1900,10 @@ pub fn build_fault_handoff_bundle(
             let cmd_red = redact_text(&report.command, &[]);
             merge_redaction_hits(&mut hit_counts, &cmd_red.hits);
 
+            const MAX_CLUSTER_HANDOFF_HOSTS: usize = 8;
             let filter_set: std::collections::HashSet<&str> =
                 host_target_keys.iter().map(|s| s.as_str()).collect();
-            let selected_hosts: Vec<_> = if !filter_set.is_empty() {
+            let candidate_hosts: Vec<_> = if !filter_set.is_empty() {
                 report
                     .results
                     .iter()
@@ -1914,9 +1924,14 @@ pub fn build_fault_handoff_bundle(
                 if anomalies.is_empty() {
                     report.results.iter().take(6).collect()
                 } else {
-                    anomalies.into_iter().take(8).collect()
+                    anomalies
                 }
             };
+            let omitted_host_count = candidate_hosts.len().saturating_sub(MAX_CLUSTER_HANDOFF_HOSTS);
+            let selected_hosts: Vec<_> = candidate_hosts
+                .into_iter()
+                .take(MAX_CLUSTER_HANDOFF_HOSTS)
+                .collect();
 
             let mut knowledge_lines = Vec::new();
             let mut included_ops_knowledge = false;
@@ -1928,21 +1943,29 @@ pub fn build_fault_handoff_bundle(
                     let brief = format_ops_knowledge_brief(&k);
                     if !brief.is_empty() {
                         included_ops_knowledge = true;
-                        knowledge_lines.push(format!("### {}\n{}", r.host_label, brief));
+                        let (bounded_one, _) = truncate_preserving_redaction(&brief, 1200);
+                        knowledge_lines.push(format!("### {}\n{}", r.host_label, bounded_one));
                     }
                 }
             }
             let knowledge_section = if knowledge_lines.is_empty() {
                 String::new()
             } else {
-                format!("## Host Ops Knowledge\n{}\n\n", knowledge_lines.join("\n"))
+                let joined = knowledge_lines.join("\n");
+                let (bounded_k, _) = truncate_preserving_redaction(&joined, 4096);
+                format!("## Host Ops Knowledge\n{bounded_k}\n\n")
             };
 
+            let omitted_note = if omitted_host_count > 0 {
+                format!(" (+{omitted_host_count} more host(s) omitted to stay within 24 KiB cap)")
+            } else {
+                String::new()
+            };
             let header = format!(
                 "# Fault Context (Cluster Task `{}`)\n\
                  - Command: `{}`\n\
                  - Targets: {} total · {} succeeded · {} failed · {} unknown · consensus={:?}\n\
-                 - Included Hosts: {}\n\n\
+                 - Included Hosts: {}{omitted_note}\n\n\
                  {knowledge_section}",
                 report.task_id,
                 cmd_red.redacted_text,
@@ -1959,12 +1982,13 @@ pub fn build_fault_handoff_bundle(
             );
 
             let mut body_parts = Vec::new();
-            let mut any_truncated = report.summary.truncated > 0;
+            let mut any_truncated = report.summary.truncated > 0 || omitted_host_count > 0;
             let host_count = selected_hosts.len().max(1);
+            // Reserve exact framing overhead per host: heading line (~96B) + boundary tags (60B) + separator (2B)
             let total_body_budget = MAX_FAULT_HANDOFF_BYTES
                 .saturating_sub(header.len())
-                .saturating_sub(120 * host_count);
-            let per_host_budget = (total_body_budget / host_count).max(256);
+                .saturating_sub(180 * host_count);
+            let per_host_budget = total_body_budget / host_count;
 
             for r in &selected_hosts {
                 let mut raw = String::new();

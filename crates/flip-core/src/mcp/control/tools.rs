@@ -1080,7 +1080,7 @@ impl McpRuntime {
                 };
                 let cols = args.get("cols").and_then(|v| v.as_u64()).unwrap_or(100) as u16;
                 let rows = args.get("rows").and_then(|v| v.as_u64()).unwrap_or(30) as u16;
-                if resolved.has_prod() {
+                if resolved.has_prod() || resolved.has_unknown() || resolved.has_forced_approve() {
                     let label = self
                         .sessions
                         .get_session(sid)
@@ -1096,7 +1096,7 @@ impl McpRuntime {
                             resolved,
                             label,
                             Some(sid.to_string()),
-                            format!("Resize PROD terminal session {sid} to {cols}x{rows}"),
+                            format!("Resize terminal session {sid} to {cols}x{rows}"),
                             None,
                             call_ctx,
                         )

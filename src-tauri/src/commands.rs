@@ -394,14 +394,23 @@ pub fn list_hosts(state: State<'_, AppState>) -> Result<Vec<HostRecord>, FlipErr
 #[tauri::command]
 pub fn save_host(
     input: HostInput,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<HostRecord, FlipErrorPayload> {
-    state.store.save_host(&input).map_err(map_err)
+    let saved = state.store.save_host(&input).map_err(map_err)?;
+    crate::tray::refresh_tray_if_enabled(&app);
+    Ok(saved)
 }
 
 #[tauri::command]
-pub fn delete_host(id: String, state: State<'_, AppState>) -> Result<(), FlipErrorPayload> {
-    state.store.delete_host(&id).map_err(map_err)
+pub fn delete_host(
+    id: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), FlipErrorPayload> {
+    state.store.delete_host(&id).map_err(map_err)?;
+    crate::tray::refresh_tray_if_enabled(&app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -2824,21 +2833,27 @@ pub fn batch_move_hosts_to_group_cmd(
 #[tauri::command]
 pub fn batch_delete_hosts_cmd(
     host_ids: Vec<String>,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<usize, FlipErrorPayload> {
-    state.store.batch_delete_hosts(&host_ids).map_err(map_err)
+    let deleted = state.store.batch_delete_hosts(&host_ids).map_err(map_err)?;
+    crate::tray::refresh_tray_if_enabled(&app);
+    Ok(deleted)
 }
 
 #[tauri::command]
 pub fn toggle_host_favorite_cmd(
     host_id: String,
     is_favorite: bool,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<HostRecord, FlipErrorPayload> {
-    state
+    let rec = state
         .store
         .toggle_host_favorite(&host_id, is_favorite)
-        .map_err(map_err)
+        .map_err(map_err)?;
+    crate::tray::refresh_tray_if_enabled(&app);
+    Ok(rec)
 }
 
 #[tauri::command]

@@ -70,6 +70,19 @@ export const OpsKnowledgeModal: React.FC<OpsKnowledgeModalProps> = ({ target, t,
     void load();
   }, [load]);
 
+  useEffect(() => {
+    if (!target) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !saving) {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [target, saving, onClose]);
+
   if (!target) return null;
 
   const handleSave = async () => {
@@ -123,11 +136,11 @@ export const OpsKnowledgeModal: React.FC<OpsKnowledgeModalProps> = ({ target, t,
   };
 
   return (
-    <div className="modal-backdrop" onClick={() => !saving && onClose()}>
+    <div className="modal-backdrop" onMouseDown={() => !saving && onClose()}>
       <div
         className="modal-card modal-card-lg"
         style={{ maxWidth: 780, maxHeight: '88vh', display: 'flex', flexDirection: 'column' }}
-        onClick={(e) => e.stopPropagation()}
+        onMouseDown={(e) => e.stopPropagation()}
       >
         <div className="modal-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -210,15 +223,23 @@ export const OpsKnowledgeModal: React.FC<OpsKnowledgeModalProps> = ({ target, t,
                 <input
                   className="input"
                   type="number"
+                  min={1}
+                  max={65535}
                   placeholder="port"
                   value={s.port ?? ''}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const raw = e.target.value.trim();
+                    let nextPort: number | null = null;
+                    if (raw) {
+                      const n = Math.floor(Number(raw));
+                      if (Number.isFinite(n)) {
+                        nextPort = Math.min(65535, Math.max(1, n));
+                      }
+                    }
                     setServices(
-                      services.map((x, i) =>
-                        i === idx ? { ...x, port: e.target.value ? Number(e.target.value) : null } : x,
-                      ),
-                    )
-                  }
+                      services.map((x, i) => (i === idx ? { ...x, port: nextPort } : x)),
+                    );
+                  }}
                 />
                 <input
                   className="input"

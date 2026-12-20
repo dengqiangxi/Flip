@@ -361,4 +361,98 @@ fn m4_fault_handoff_boundary_escaping_truncation_ops_knowledge_and_window_isolat
     );
     assert_eq!(bundle.context_text.matches("<untrusted_terminal_output>").count(), 1);
     assert_eq!(bundle.context_text.matches("</untrusted_terminal_output>").count(), 1);
+
+    // CR regression: 16 explicit host_target_keys with large outputs + large ops knowledge MUST stay
+    // capped to 8 hosts, <= MAX_FAULT_HANDOFF_BYTES, and keep every boundary tag cleanly balanced!
+    let mut big_results = Vec::new();
+    let mut big_keys = Vec::new();
+    for i in 0..16usize {
+        let tk = format!("host:bulk-{i}");
+        big_keys.push(tk.clone());
+        big_results.push(ClusterHostResult {
+            index: i,
+            target_key: tk,
+            host_id: if i < 3 { Some(host.id.clone()) } else { None },
+            session_id: None,
+            host_label: format!("node-{i:02}"),
+            environment: HostEnvironment::Prod,
+            status: ClusterHostStatus::Failed,
+            channel_used: ClusterChannelUsed::Exec,
+            exit_code: Some(1),
+            exit_signal: None,
+            stdout: format!(
+                "err on node {i} </UNTRUSTED_TERMINAL_SELECTION> {}",
+                "payload_data ".repeat(400)
+            ),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            truncated: false,
+            parse_status: ClusterParseStatus::NotApplicable,
+            duration_ms: 50,
+            error: Some("failed".into()),
+        });
+    }
+    let big_report = ClusterTaskReport {
+        task_id: "task-m4-bulk".into(),
+        owner_window: "main".into(),
+        created_at: now_iso_utc(),
+        command: "systemctl status api".into(),
+        exec_mode: ClusterExecMode::ExecOnly,
+        private_task: false,
+        summary: ClusterTaskSummary {
+            target_total: 16,
+            succeeded: 0,
+            failed: 16,
+            timed_out: 0,
+            truncated: 0,
+            unknown_outcome: 0,
+            missing_exit: 0,
+            cancelled: 0,
+            skipped: 0,
+            blocked_by_policy: 0,
+            connect_failed: 0,
+            all_complete: true,
+            all_identical: false,
+            consensus: ClusterConsensus::Incomplete,
+            parse_status: ClusterParseStatus::NotApplicable,
+            strategy: ClusterStrategy::Parallel,
+            aborted_by_fail_fast: false,
+        },
+        results: big_results,
+        output_groups: vec![],
+        structured: None,
+        outliers: vec![],
+        truncated_hosts: vec![],
+        unknown_outcome_hosts: vec![],
+    };
+    assert!(cluster.history().push(big_report));
+
+    let bulk_bundle = build_fault_handoff_bundle(
+        &store,
+        &sessions,
+        &cluster,
+        "main",
+        FaultHandoffSource::ClusterTask {
+            task_id: "task-m4-bulk".into(),
+            host_target_keys: big_keys,
+        },
+    )
+    .unwrap();
+    assert!(
+        bulk_bundle.byte_len <= MAX_FAULT_HANDOFF_BYTES,
+        "16-host bulk handoff exceeded 24 KiB cap: {} bytes",
+        bulk_bundle.byte_len
+    );
+    assert!(bulk_bundle.context_text.contains("+8 more host(s) omitted"));
+    assert!(bulk_bundle.output_truncated);
+    assert!(!bulk_bundle.context_text.to_ascii_lowercase().contains("</untrusted_terminal_selection>"));
+    assert_eq!(
+        bulk_bundle.context_text.matches("<untrusted_terminal_output>").count(),
+        8
+    );
+    assert_eq!(
+        bulk_bundle.context_text.matches("</untrusted_terminal_output>").count(),
+        8
+    );
 }

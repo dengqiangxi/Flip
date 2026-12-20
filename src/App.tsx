@@ -3538,6 +3538,10 @@ export const App: React.FC = () => {
     setAiModalOpen(true);
   }, []);
 
+  const handleConsumeInitialHandoff = useCallback(() => {
+    setAiInitialHandoff(null);
+  }, []);
+
   const handleInsertAiCommand = useCallback(
     (rawCommand: string) => {
       if (!activeSessionId) return;
@@ -4496,6 +4500,7 @@ export const App: React.FC = () => {
               }}
             >
               <AiOpsCenterView
+                isActive={activeSection === 'aiOps'}
                 pendingQueue={mcpApprovalQueue}
                 hosts={hosts}
                 t={t}
@@ -4957,7 +4962,7 @@ export const App: React.FC = () => {
               setAiModalOpen(false);
               setAiInitialHandoff(null);
             }}
-            onConsumeInitialHandoff={() => setAiInitialHandoff(null)}
+            onConsumeInitialHandoff={handleConsumeInitialHandoff}
             onOpenAiSettings={() => {
               setSettingsTab('ai');
               setSettingsOpen(true);
