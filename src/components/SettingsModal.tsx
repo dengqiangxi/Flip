@@ -956,6 +956,56 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 />
               </label>
 
+              <div className="form-split-2">
+                <label className="form-row">
+                  <span>{t('settings.sftpAutoBackup')}</span>
+                  <select
+                    value={draft.sftp.autoBackupOnEdit ?? 'prod_and_unknown'}
+                    onChange={(e) =>
+                      void commit({
+                        ...draft,
+                        sftp: {
+                          ...draft.sftp,
+                          autoBackupOnEdit: e.target.value as
+                            | 'prod_and_unknown'
+                            | 'prod_only'
+                            | 'always'
+                            | 'never',
+                        },
+                      })
+                    }
+                  >
+                    <option value="prod_and_unknown">
+                      {t('settings.sftpAutoBackupProdUnknown')}
+                    </option>
+                    <option value="prod_only">{t('settings.sftpAutoBackupProdOnly')}</option>
+                    <option value="always">{t('settings.sftpAutoBackupAlways')}</option>
+                    <option value="never">{t('settings.sftpAutoBackupNever')}</option>
+                  </select>
+                </label>
+                <label className="form-row">
+                  <span>{t('settings.sftpMaxBackups')}</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={20}
+                    value={draft.sftp.maxRemoteBackupsPerFile ?? 5}
+                    onChange={(e) =>
+                      void commit({
+                        ...draft,
+                        sftp: {
+                          ...draft.sftp,
+                          maxRemoteBackupsPerFile: Math.min(
+                            20,
+                            Math.max(1, Number(e.target.value) || 5),
+                          ),
+                        },
+                      })
+                    }
+                  />
+                </label>
+              </div>
+
               <div className="info-card">
                 <div className="info-kv">
                   <span>{t('settings.sftpFollowCwd')}</span>

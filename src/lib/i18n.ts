@@ -814,6 +814,12 @@ const zhCN = {
   'data.govDowngradeTitle': '检测到安全治理属性降级风险',
   'data.govDowngradeConfirm': '确认覆盖：我了解本次 Replace 导入会降低上述主机/分组的环境等级或保护模式',
   'batch.unknownConfirmMsg': '目标包含未分类(UNKNOWN)主机，二次点击确认执行',
+  'settings.sftpAutoBackup': '远端编辑自动隐藏备份（.flip-bak.*）',
+  'settings.sftpAutoBackupProdUnknown': 'PROD 与 UNKNOWN 环境（推荐默认）',
+  'settings.sftpAutoBackupProdOnly': '仅 PROD 环境',
+  'settings.sftpAutoBackupAlways': '所有环境开启',
+  'settings.sftpAutoBackupNever': '关闭自动备份',
+  'settings.sftpMaxBackups': '单文件保留最大隐藏备份数',
 } as const;
 
 export type I18nKey = keyof typeof zhCN;
@@ -1632,6 +1638,12 @@ const en: Record<I18nKey, string> = {
   'data.govDowngradeTitle': 'Governance Downgrade Detected',
   'data.govDowngradeConfirm': 'Confirm downgrade: I understand this Replace import lowers environment or protection level for the listed entries',
   'batch.unknownConfirmMsg': 'Targets include unclassified (UNKNOWN) host(s); click again to confirm',
+  'settings.sftpAutoBackup': 'Remote Edit Auto Hidden Backup (.flip-bak.*)',
+  'settings.sftpAutoBackupProdUnknown': 'PROD & UNKNOWN Environments (Default)',
+  'settings.sftpAutoBackupProdOnly': 'PROD Only',
+  'settings.sftpAutoBackupAlways': 'Always (All Environments)',
+  'settings.sftpAutoBackupNever': 'Disabled',
+  'settings.sftpMaxBackups': 'Max Hidden Backups Per Remote File',
 };
 
 const dict: Record<Locale, Record<I18nKey, string>> = {

@@ -18,8 +18,11 @@ use crate::mcp::{
 use crate::pty::LocalPtyOptions;
 use crate::recording::{list_session_logs, read_session_log_events};
 use crate::session::{SessionInputActor, SessionState};
+use crate::sftp::{
+    MAX_SAFE_INTEGRITY_BYTES, SftpConflictPolicy, SftpSafeWriteOptions, SftpWriteCaller,
+};
 use crate::ssh::types::SshConnectRequest;
-use crate::store::{new_uuid_v7, now_iso_utc};
+use crate::store::new_uuid_v7;
 
 use super::cluster::{
     HostPatchOutcome, PreparedHostPatch, apply_and_verify_single_host_patch, build_group_path_map,
@@ -1686,34 +1689,44 @@ impl McpRuntime {
                 let Some(remote_path) = args.get("remotePath").and_then(|v| v.as_str()) else {
                     return McpControlRpcResponse::err("INVALID_ARGUMENT", "missing remotePath");
                 };
+                if remote_path.trim().is_empty() {
+                    return McpControlRpcResponse::err("INVALID_ARGUMENT", "remotePath cannot be empty");
+                }
                 let Some(content) = args.get("content").and_then(|v| v.as_str()) else {
                     return McpControlRpcResponse::err("INVALID_ARGUMENT", "missing content");
                 };
+                if content.len() > MAX_SAFE_INTEGRITY_BYTES {
+                    return McpControlRpcResponse::err(
+                        "FILE_TOO_LARGE_FOR_SAFE_OVERWRITE",
+                        format!(
+                            "Write payload ({} bytes) exceeds safe integrity check limit ({MAX_SAFE_INTEGRITY_BYTES} bytes); refusing automated write without full post-write SHA-256 verification.",
+                            content.len()
+                        ),
+                    );
+                }
                 let do_backup = args
                     .get("backup")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
 
-                // Read existing file (bounded to 4 MiB) so the UI approval card shows an exact diff
-                // AND we can save a clean timestamped backup before overwriting.
-                let mut existing_truncated = false;
-                let mut existing_bytes: Option<Vec<u8>> = None;
-                if let Ok((bytes, truncated)) = self
+                // Checkpoint 1 (Pre-check): Inspect target strictly within 4 MiB safety limit.
+                // - Existing & readable <= 4 MiB -> full SHA-256 snapshot + Diff + hidden backup
+                // - Explicit NotFound -> new-file mode (verified absent at Checkpoints 2 & 3)
+                // - Existing & unreadable OR > 4 MiB -> HARD BLOCK (never skip diff/backup!)
+                let snap = match self
                     .sftp
-                    .read_remote_bytes_bounded(sftp_id, remote_path, 4 * 1024 * 1024)
+                    .inspect_remote_target_for_safe_write(
+                        sftp_id,
+                        remote_path,
+                        MAX_SAFE_INTEGRITY_BYTES,
+                    )
                     .await
                 {
-                    if truncated {
-                        existing_truncated = true;
-                    } else {
-                        existing_bytes = Some(bytes);
+                    Ok(s) => s,
+                    Err(e) => {
+                        let p = e.to_payload();
+                        return McpControlRpcResponse::err(p.code, p.detail);
                     }
-                }
-
-                let backup_path = if do_backup && existing_bytes.is_some() {
-                    Some(format!("{remote_path}.bak.{}", now_iso_utc()))
-                } else {
-                    None
                 };
 
                 let sftp_label = self
@@ -1724,33 +1737,33 @@ impl McpRuntime {
                     .map(|s| s.label)
                     .unwrap_or_else(|| format!("sftp:{sftp_id}"));
 
-                let preview = match &existing_bytes {
+                let resolved_note = if snap.resolved_path != remote_path {
+                    format!("Resolved symlink: {}\n", snap.resolved_path)
+                } else {
+                    String::new()
+                };
+                let backup_line = if do_backup && snap.existed {
+                    "Backup: enabled (hidden .flip-bak.*)\n"
+                } else if snap.existed {
+                    "Backup: disabled\n"
+                } else {
+                    "Mode: create new file (must remain absent until replace)\n"
+                };
+
+                let preview = match &snap.bytes {
                     Some(old) => {
                         let old_str = String::from_utf8_lossy(old);
                         let diff = build_compact_diff_preview(&old_str, content, 55);
-                        if let Some(ref bp) = backup_path {
-                            format!(
-                                "File: {remote_path} ({} B -> {} B)\nBackup: {bp}\n\n{diff}",
-                                old.len(),
-                                content.len()
-                            )
-                        } else {
-                            format!(
-                                "File: {remote_path} ({} B -> {} B)\n\n{diff}",
-                                old.len(),
-                                content.len()
-                            )
-                        }
+                        format!(
+                            "File: {remote_path} ({} B -> {} B)\n{resolved_note}{backup_line}\n{diff}",
+                            old.len(),
+                            content.len()
+                        )
                     }
                     None => {
                         let head: String = content.lines().take(25).collect::<Vec<_>>().join("\n");
-                        let warn_line = if existing_truncated {
-                            "Warning: existing remote file > 4 MiB; automatic diff & backup skipped.\n"
-                        } else {
-                            ""
-                        };
                         format!(
-                            "File: {remote_path} ({} bytes)\n{warn_line}\n{head}",
+                            "File: {remote_path} ({} bytes, new file)\n{resolved_note}{backup_line}\n{head}",
                             content.len()
                         )
                     }
@@ -1775,56 +1788,68 @@ impl McpRuntime {
                     return McpControlRpcResponse::err(code, msg);
                 }
 
-                let tmp_dir = self.data_dir.join("tmp").join(format!("mcp-write-{}", new_uuid_v7()));
-                if let Err(e) = std::fs::create_dir_all(&tmp_dir) {
-                    return McpControlRpcResponse::err("IO_ERROR", e.to_string());
+                // Checkpoint 2 (Post-approval): Ensure remote file did not appear or change during approval
+                if let Err(e) = self
+                    .sftp
+                    .verify_remote_snapshot_unchanged(
+                        sftp_id,
+                        &snap,
+                        "CONFLICT_MODIFIED_DURING_APPROVAL",
+                        MAX_SAFE_INTEGRITY_BYTES,
+                    )
+                    .await
+                {
+                    let p = e.to_payload();
+                    return McpControlRpcResponse::err(p.code, p.detail);
                 }
 
-                let mut saved_backup_path: Option<String> = None;
-                if let (Some(bp), Some(old)) = (&backup_path, &existing_bytes) {
-                    let bak_tmp = tmp_dir.join("backup.tmp");
-                    if let Err(e) = crate::bundle::write_atomic_0600(&bak_tmp, old) {
-                        let _ = std::fs::remove_dir_all(&tmp_dir);
-                        return McpControlRpcResponse::err(
-                            "IO_ERROR",
-                            format!("failed to stage backup temp file: {e}"),
-                        );
-                    }
-                    match self
-                        .sftp
-                        .upload_file(sftp_id, &bak_tmp.display().to_string(), bp)
-                        .await
-                    {
-                        Ok(_) => saved_backup_path = Some(bp.clone()),
-                        Err(e) => {
-                            let _ = std::fs::remove_dir_all(&tmp_dir);
-                            return McpControlRpcResponse::err(
-                                "SFTP_BACKUP_ERROR",
-                                format!("refused to overwrite without backup '{bp}': {e}"),
-                            );
-                        }
-                    }
-                }
-
-                let tmp_file = tmp_dir.join("payload.tmp");
-                let res = match crate::bundle::write_atomic_0600(&tmp_file, content.as_bytes()) {
-                    Ok(_) => match self
-                        .sftp
-                        .upload_file(sftp_id, &tmp_file.display().to_string(), remote_path)
-                        .await
-                    {
-                        Ok(prog) => McpControlRpcResponse::success(serde_json::json!({
-                            "sftpId": sftp_id,
-                            "remotePath": remote_path,
-                            "bytesWritten": prog.bytes_transferred,
-                            "backupPath": saved_backup_path
-                        })),
-                        Err(e) => McpControlRpcResponse::err("SFTP_ERROR", e.to_string()),
-                    },
-                    Err(e) => McpControlRpcResponse::err("IO_ERROR", e.to_string()),
+                // Checkpoints 3 & 4: Safe atomic replace with hidden rotated backup & post-write SHA-256 verify
+                let max_backups = self
+                    .store
+                    .get_settings()
+                    .map(|s| s.sftp.max_remote_backups_per_file)
+                    .unwrap_or(5)
+                    .max(1);
+                let write_opts = SftpSafeWriteOptions {
+                    conflict_policy: SftpConflictPolicy::Overwrite,
+                    allow_non_atomic_fallback: false,
+                    allow_ownership_change: false,
+                    caller: SftpWriteCaller::McpTool,
+                    environment_override: None,
+                    expected_orig_mtime: snap.mtime,
+                    expected_orig_size: snap.existed.then_some(snap.size),
+                    expected_orig_sha256: snap.sha256.clone(),
+                    expect_not_exists: !snap.existed,
+                    local_backup_data_dir: None,
+                    create_remote_backup: do_backup && snap.existed,
+                    max_remote_backups: max_backups,
+                    follow_symlink_to_real_target: true,
+                    verify_after_replace: true,
                 };
-                let _ = std::fs::remove_dir_all(&tmp_dir);
-                res
+
+                match self
+                    .sftp
+                    .safe_write_remote_bytes(
+                        sftp_id,
+                        &snap.resolved_path,
+                        content.as_bytes(),
+                        write_opts,
+                    )
+                    .await
+                {
+                    Ok(out) => McpControlRpcResponse::success(serde_json::json!({
+                        "sftpId": sftp_id,
+                        "remotePath": remote_path,
+                        "resolvedPath": out.resolved_path,
+                        "bytesWritten": out.bytes_written,
+                        "newSha256": out.new_sha256,
+                        "backupPath": out.remote_backup_path
+                    })),
+                    Err(e) => {
+                        let p = e.to_payload();
+                        McpControlRpcResponse::err(p.code, p.detail)
+                    }
+                }
             }
             "sftp_patch_file" => {
                 let Some(sftp_id) = args.get("sftpId").and_then(|v| v.as_str()) else {
@@ -1833,6 +1858,9 @@ impl McpRuntime {
                 let Some(remote_path) = args.get("remotePath").and_then(|v| v.as_str()) else {
                     return McpControlRpcResponse::err("INVALID_ARGUMENT", "missing remotePath");
                 };
+                if remote_path.trim().is_empty() {
+                    return McpControlRpcResponse::err("INVALID_ARGUMENT", "remotePath cannot be empty");
+                }
                 let do_backup = args
                     .get("backup")
                     .and_then(|v| v.as_bool())
@@ -1866,22 +1894,32 @@ impl McpRuntime {
                         "provide either 'edits' array or both 'oldText' and 'newText'",
                     );
                 };
+                if hunks.is_empty() {
+                    return McpControlRpcResponse::err("INVALID_ARGUMENT", "edits cannot be empty");
+                }
 
-                // Read existing remote file (up to 4 MiB); refuse patching truncated/huge files
-                let (old_bytes, truncated) = match self
+                // Checkpoint 1 (Pre-check): Inspect existing remote file strictly within 4 MiB limit
+                let snap = match self
                     .sftp
-                    .read_remote_bytes_bounded(sftp_id, remote_path, 4 * 1024 * 1024)
+                    .inspect_remote_target_for_safe_write(
+                        sftp_id,
+                        remote_path,
+                        MAX_SAFE_INTEGRITY_BYTES,
+                    )
                     .await
                 {
-                    Ok(v) => v,
-                    Err(e) => return McpControlRpcResponse::err("SFTP_ERROR", e.to_string()),
+                    Ok(s) => s,
+                    Err(e) => {
+                        let p = e.to_payload();
+                        return McpControlRpcResponse::err(p.code, p.detail);
+                    }
                 };
-                if truncated {
+                let Some(old_bytes) = snap.bytes.clone() else {
                     return McpControlRpcResponse::err(
-                        "FILE_TOO_LARGE",
-                        "remote file exceeds 4 MiB safe patch limit",
+                        "NOT_FOUND",
+                        format!("remote file does not exist: {remote_path}"),
                     );
-                }
+                };
                 let Ok(old_str) = String::from_utf8(old_bytes.clone()) else {
                     return McpControlRpcResponse::err(
                         "INVALID_ARGUMENT",
@@ -1893,8 +1931,16 @@ impl McpRuntime {
                     Ok(r) => r,
                     Err(msg) => return McpControlRpcResponse::err("PATCH_FAILED", msg),
                 };
+                if patched_str.len() > MAX_SAFE_INTEGRITY_BYTES {
+                    return McpControlRpcResponse::err(
+                        "FILE_TOO_LARGE_FOR_SAFE_OVERWRITE",
+                        format!(
+                            "Patched file content ({} bytes) exceeds safe integrity check limit ({MAX_SAFE_INTEGRITY_BYTES} bytes); refusing automated write without full post-write SHA-256 verification.",
+                            patched_str.len()
+                        ),
+                    );
+                }
 
-                let backup_path = do_backup.then(|| format!("{remote_path}.bak.{}", now_iso_utc()));
                 let sftp_label = self
                     .sftp
                     .list_sessions()
@@ -1904,19 +1950,21 @@ impl McpRuntime {
                     .unwrap_or_else(|| format!("sftp:{sftp_id}"));
 
                 let diff = build_compact_diff_preview(&old_str, &patched_str, 55);
-                let preview = if let Some(ref bp) = backup_path {
-                    format!(
-                        "File: {remote_path} ({} B -> {} B, {replacements} replacement(s))\nBackup: {bp}\n\n{diff}",
-                        old_bytes.len(),
-                        patched_str.len()
-                    )
+                let resolved_note = if snap.resolved_path != remote_path {
+                    format!("Resolved symlink: {}\n", snap.resolved_path)
                 } else {
-                    format!(
-                        "File: {remote_path} ({} B -> {} B, {replacements} replacement(s))\n\n{diff}",
-                        old_bytes.len(),
-                        patched_str.len()
-                    )
+                    String::new()
                 };
+                let backup_line = if do_backup {
+                    "Backup: enabled (hidden .flip-bak.*)\n"
+                } else {
+                    "Backup: disabled\n"
+                };
+                let preview = format!(
+                    "File: {remote_path} ({} B -> {} B, {replacements} replacement(s))\n{resolved_note}{backup_line}\n{diff}",
+                    old_bytes.len(),
+                    patched_str.len()
+                );
 
                 if let Err((code, msg)) = self
                     .confirm_write_op(
@@ -1937,61 +1985,70 @@ impl McpRuntime {
                     return McpControlRpcResponse::err(code, msg);
                 }
 
-                let tmp_dir = self
-                    .data_dir
-                    .join("tmp")
-                    .join(format!("mcp-patch-{}", new_uuid_v7()));
-                if let Err(e) = std::fs::create_dir_all(&tmp_dir) {
-                    return McpControlRpcResponse::err("IO_ERROR", e.to_string());
+                // Checkpoint 2 (Post-approval): Re-verify target SHA-256 unchanged during approval
+                if let Err(e) = self
+                    .sftp
+                    .verify_remote_snapshot_unchanged(
+                        sftp_id,
+                        &snap,
+                        "CONFLICT_MODIFIED_DURING_APPROVAL",
+                        MAX_SAFE_INTEGRITY_BYTES,
+                    )
+                    .await
+                {
+                    let p = e.to_payload();
+                    return McpControlRpcResponse::err(p.code, p.detail);
                 }
 
-                let mut saved_backup_path: Option<String> = None;
-                if let Some(ref bp) = backup_path {
-                    let bak_tmp = tmp_dir.join("backup.tmp");
-                    if let Err(e) = crate::bundle::write_atomic_0600(&bak_tmp, &old_bytes) {
-                        let _ = std::fs::remove_dir_all(&tmp_dir);
-                        return McpControlRpcResponse::err(
-                            "IO_ERROR",
-                            format!("failed to stage backup temp file: {e}"),
-                        );
-                    }
-                    match self
-                        .sftp
-                        .upload_file(sftp_id, &bak_tmp.display().to_string(), bp)
-                        .await
-                    {
-                        Ok(_) => saved_backup_path = Some(bp.clone()),
-                        Err(e) => {
-                            let _ = std::fs::remove_dir_all(&tmp_dir);
-                            return McpControlRpcResponse::err(
-                                "SFTP_BACKUP_ERROR",
-                                format!("refused to patch without backup '{bp}': {e}"),
-                            );
-                        }
-                    }
-                }
-
-                let tmp_file = tmp_dir.join("patched.tmp");
-                let res = match crate::bundle::write_atomic_0600(&tmp_file, patched_str.as_bytes()) {
-                    Ok(_) => match self
-                        .sftp
-                        .upload_file(sftp_id, &tmp_file.display().to_string(), remote_path)
-                        .await
-                    {
-                        Ok(prog) => McpControlRpcResponse::success(serde_json::json!({
-                            "sftpId": sftp_id,
-                            "remotePath": remote_path,
-                            "hunksApplied": hunks.len(),
-                            "replacements": replacements,
-                            "bytesWritten": prog.bytes_transferred,
-                            "backupPath": saved_backup_path
-                        })),
-                        Err(e) => McpControlRpcResponse::err("SFTP_ERROR", e.to_string()),
-                    },
-                    Err(e) => McpControlRpcResponse::err("IO_ERROR", e.to_string()),
+                // Checkpoints 3 & 4: Safe atomic replace with hidden rotated backup & post-write SHA-256 verify
+                let max_backups = self
+                    .store
+                    .get_settings()
+                    .map(|s| s.sftp.max_remote_backups_per_file)
+                    .unwrap_or(5)
+                    .max(1);
+                let write_opts = SftpSafeWriteOptions {
+                    conflict_policy: SftpConflictPolicy::Overwrite,
+                    allow_non_atomic_fallback: false,
+                    allow_ownership_change: false,
+                    caller: SftpWriteCaller::McpTool,
+                    environment_override: None,
+                    expected_orig_mtime: snap.mtime,
+                    expected_orig_size: Some(snap.size),
+                    expected_orig_sha256: snap.sha256.clone(),
+                    expect_not_exists: false,
+                    local_backup_data_dir: None,
+                    create_remote_backup: do_backup,
+                    max_remote_backups: max_backups,
+                    follow_symlink_to_real_target: true,
+                    verify_after_replace: true,
                 };
-                let _ = std::fs::remove_dir_all(&tmp_dir);
-                res
+
+                match self
+                    .sftp
+                    .safe_write_remote_bytes(
+                        sftp_id,
+                        &snap.resolved_path,
+                        patched_str.as_bytes(),
+                        write_opts,
+                    )
+                    .await
+                {
+                    Ok(out) => McpControlRpcResponse::success(serde_json::json!({
+                        "sftpId": sftp_id,
+                        "remotePath": remote_path,
+                        "resolvedPath": out.resolved_path,
+                        "hunksApplied": hunks.len(),
+                        "replacements": replacements,
+                        "bytesWritten": out.bytes_written,
+                        "newSha256": out.new_sha256,
+                        "backupPath": out.remote_backup_path
+                    })),
+                    Err(e) => {
+                        let p = e.to_payload();
+                        McpControlRpcResponse::err(p.code, p.detail)
+                    }
+                }
             }
             "broadcast_sftp_patch" => {
                 let Some(remote_path) = args.get("remotePath").and_then(|v| v.as_str()) else {
@@ -2002,6 +2059,10 @@ impl McpRuntime {
                 }
                 let do_backup = args
                     .get("backup")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let abort_on_precheck_fail = args
+                    .get("abortOnPrecheckFail")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
                 let strategy = match args.get("strategy").and_then(|v| v.as_str()) {
@@ -2064,7 +2125,7 @@ impl McpRuntime {
                 let gmap = &resolved.group_path_map;
                 let group_arg = resolved.group_arg.clone();
 
-                // Stage 1: Concurrently open/reuse SFTP & pre-validate patch in memory on every host BEFORE writing anything!
+                // Stage 1 (Checkpoint 1): Concurrently open/reuse SFTP & capture full SHA-256 snapshot + pre-validate patch
                 let mut precheck_set = JoinSet::new();
                 for (idx, h) in targets.into_iter().enumerate() {
                     let store_arc = Arc::clone(&self.store);
@@ -2093,25 +2154,37 @@ impl McpRuntime {
                             .map_err(|e| format!("SFTP open failed: {e}"))?;
 
                             let inner: Result<PreparedHostPatch, String> = async {
-                                let (old_bytes, truncated) = sftp_arc
-                                    .read_remote_bytes_bounded(
+                                let snap = sftp_arc
+                                    .inspect_remote_target_for_safe_write(
                                         &sftp_id,
                                         &remote_path_owned,
-                                        4 * 1024 * 1024,
+                                        MAX_SAFE_INTEGRITY_BYTES,
                                     )
                                     .await
-                                    .map_err(|e| format!("SFTP read failed: {e}"))?;
-                                if truncated {
-                                    return Err("remote file exceeds 4 MiB safe patch limit".into());
-                                }
+                                    .map_err(|e| {
+                                        let p = e.to_payload();
+                                        format!("[{}] {}", p.code, p.detail)
+                                    })?;
+                                let Some(old_bytes) = snap.bytes.clone() else {
+                                    return Err(format!(
+                                        "remote file does not exist: {remote_path_owned}"
+                                    ));
+                                };
                                 let old_str = String::from_utf8(old_bytes.clone())
                                     .map_err(|_| "remote file is not valid UTF-8 text".to_string())?;
                                 let (patched_str, replacements) =
                                     apply_text_patches(&old_str, &hunks_cloned)?;
+                                if patched_str.len() > MAX_SAFE_INTEGRITY_BYTES {
+                                    return Err(format!(
+                                        "[FILE_TOO_LARGE_FOR_SAFE_OVERWRITE] Patched content ({} bytes) exceeds safe integrity check limit ({MAX_SAFE_INTEGRITY_BYTES} bytes)",
+                                        patched_str.len()
+                                    ));
+                                }
                                 let diff = build_compact_diff_preview(&old_str, &patched_str, 45);
                                 Ok(PreparedHostPatch {
                                     sftp_id: sftp_id.clone(),
                                     created_new,
+                                    snapshot: snap,
                                     old_bytes,
                                     patched_str,
                                     replacements,
@@ -2156,17 +2229,29 @@ impl McpRuntime {
                     }
                 }
 
-                if ready_patches.is_empty() {
+                if ready_patches.is_empty() || (abort_on_precheck_fail && !failed_hosts.is_empty()) {
+                    for (_, _, prep) in &ready_patches {
+                        if prep.created_new {
+                            let _ = self.sftp.close_sftp_session(&prep.sftp_id);
+                        }
+                    }
+                    let code = if ready_patches.is_empty() {
+                        "PATCH_FAILED"
+                    } else {
+                        "PRECHECK_FAILED"
+                    };
                     return McpControlRpcResponse::err(
-                        "PATCH_FAILED",
+                        code,
                         format!(
-                            "no hosts passed patch pre-check for '{remote_path}': {:?}",
-                            failed_hosts
+                            "cluster patch aborted at pre-check for '{remote_path}' ({} failed, {} ready; set abortOnPrecheckFail=false to continue on subset): {}",
+                            failed_hosts.len(),
+                            ready_patches.len(),
+                            serde_json::to_string(&failed_hosts).unwrap_or_default()
                         ),
                     );
                 }
 
-                // Stage 2: Build ONE unified cluster Diff approval card
+                // Stage 2: Build ONE unified cluster Diff approval card grouping ALL distinct diffs
                 let host_lines: Vec<String> = ready_patches
                     .iter()
                     .map(|(_, disp, p)| {
@@ -2178,23 +2263,21 @@ impl McpRuntime {
                         )
                     })
                     .collect();
-                let first_diff = &ready_patches[0].2.diff;
-                let distinct_diffs: std::collections::HashSet<&str> =
-                    ready_patches.iter().map(|(_, _, p)| p.diff.as_str()).collect();
-                let diff_note = if distinct_diffs.len() == 1 {
-                    format!("(identical diff across all {} host(s))", ready_patches.len())
-                } else {
-                    format!(
-                        "(showing sample diff from {}; {} distinct host diffs across cluster)",
-                        ready_patches[0].1,
-                        distinct_diffs.len()
-                    )
-                };
+                let mut diff_groups: Vec<(String, Vec<String>)> = Vec::new();
+                for (_, disp, p) in &ready_patches {
+                    if let Some((_, members)) =
+                        diff_groups.iter_mut().find(|(d, _)| d == &p.diff)
+                    {
+                        members.push(disp.clone());
+                    } else {
+                        diff_groups.push((p.diff.clone(), vec![disp.clone()]));
+                    }
+                }
                 let mut preview = format!(
                     "File: {remote_path} ({} host(s), strategy={strategy}{})\nBackup: {}\n",
                     ready_patches.len(),
                     if fail_fast { ", failFast" } else { "" },
-                    if do_backup { "enabled (.bak.<ts>)" } else { "disabled" }
+                    if do_backup { "enabled (hidden .flip-bak.*)" } else { "disabled" }
                 );
                 if let Some(ref vc) = verify_cmd {
                     preview.push_str(&format!(
@@ -2204,11 +2287,33 @@ impl McpRuntime {
                 preview.push_str(&format!("Targets:\n{}\n", host_lines.join("\n")));
                 if !failed_hosts.is_empty() {
                     preview.push_str(&format!(
-                        "Pre-check skipped ({} host(s) could not be read or matched)\n",
+                        "Pre-check skipped ({} host(s) could not be read or matched; abortOnPrecheckFail=false)\n",
                         failed_hosts.len()
                     ));
                 }
-                preview.push_str(&format!("\n{diff_note}\n{first_diff}"));
+                if diff_groups.len() == 1 {
+                    preview.push_str(&format!(
+                        "\n(identical diff across all {} host(s))\n{}",
+                        ready_patches.len(),
+                        diff_groups[0].0
+                    ));
+                } else {
+                    preview.push_str(&format!(
+                        "\n({} distinct diff group(s) across {} host(s) — all shown below)\n",
+                        diff_groups.len(),
+                        ready_patches.len()
+                    ));
+                    for (g_idx, (diff_text, members)) in diff_groups.iter().enumerate() {
+                        preview.push_str(&format!(
+                            "\n=== Diff Group {}/{} ({} host(s): {}) ===\n{}\n",
+                            g_idx + 1,
+                            diff_groups.len(),
+                            members.len(),
+                            members.join(", "),
+                            diff_text
+                        ));
+                    }
+                }
 
                 let base = group_arg.as_deref().unwrap_or("Cluster");
                 let target_label = format!(
@@ -2242,18 +2347,28 @@ impl McpRuntime {
                 }
 
                 // Stage 3: Execute rollout according to strategy (canary / serial / parallel)
+                let max_backups = self
+                    .store
+                    .get_settings()
+                    .map(|s| s.sftp.max_remote_backups_per_file)
+                    .unwrap_or(5)
+                    .max(1);
                 let mut results: Vec<serde_json::Value> = Vec::new();
                 let mut skipped: Vec<serde_json::Value> = Vec::new();
                 let mut aborted_by_fail_fast = false;
                 let mut succeeded = 0usize;
                 let mut failed_apply = 0usize;
                 let mut rolled_back_count = 0usize;
+                let mut rollback_aborted_conflict_count = 0usize;
+                let mut rollback_failed_count = 0usize;
 
                 let record_outcome = |out: HostPatchOutcome,
                                       results: &mut Vec<serde_json::Value>,
                                       succeeded: &mut usize,
                                       failed_apply: &mut usize,
-                                      rolled_back_count: &mut usize|
+                                      rolled_back_count: &mut usize,
+                                      rollback_aborted_conflict_count: &mut usize,
+                                      rollback_failed_count: &mut usize|
                  -> bool {
                     if out.ok {
                         *succeeded += 1;
@@ -2263,10 +2378,22 @@ impl McpRuntime {
                     if out.rolled_back {
                         *rolled_back_count += 1;
                     }
+                    if out.rollback_aborted_conflict || out.status == "rollback_aborted_conflict" {
+                        *rollback_aborted_conflict_count += 1;
+                    }
+                    if out.status == "rollback_failed" {
+                        *rollback_failed_count += 1;
+                    }
                     let is_ok = out.ok;
                     results.push(serde_json::to_value(out).unwrap_or_default());
                     is_ok
                 };
+
+                let created_new_ids: Vec<String> = ready_patches
+                    .iter()
+                    .filter(|(_, _, p)| p.created_new)
+                    .map(|(_, _, p)| p.sftp_id.clone())
+                    .collect();
 
                 match strategy {
                     "serial" => {
@@ -2275,13 +2402,13 @@ impl McpRuntime {
                                 Arc::clone(&self.store),
                                 Arc::clone(&self.sessions),
                                 Arc::clone(&self.sftp),
-                                self.data_dir.clone(),
                                 self.session_write_lock_map(),
                                 h.id.clone(),
                                 h.label.clone(),
                                 remote_path.to_string(),
                                 prep.clone(),
                                 do_backup,
+                                max_backups,
                                 verify_cmd.clone(),
                                 rollback_on_verify_fail,
                                 verify_timeout_secs,
@@ -2293,6 +2420,8 @@ impl McpRuntime {
                                 &mut succeeded,
                                 &mut failed_apply,
                                 &mut rolled_back_count,
+                                &mut rollback_aborted_conflict_count,
+                                &mut rollback_failed_count,
                             );
                             if !ok && fail_fast && idx + 1 < ready_patches.len() {
                                 aborted_by_fail_fast = true;
@@ -2300,6 +2429,7 @@ impl McpRuntime {
                                     skipped.push(serde_json::json!({
                                         "hostId": rem_h.id,
                                         "hostLabel": rem_h.label,
+                                        "status": "aborted_remaining_hosts",
                                         "reason": format!("aborted by failFast after failure on '{}'", h.label),
                                     }));
                                 }
@@ -2313,13 +2443,13 @@ impl McpRuntime {
                             Arc::clone(&self.store),
                             Arc::clone(&self.sessions),
                             Arc::clone(&self.sftp),
-                            self.data_dir.clone(),
                             self.session_write_lock_map(),
                             first_h.id.clone(),
                             first_h.label.clone(),
                             remote_path.to_string(),
                             first_prep.clone(),
                             do_backup,
+                            max_backups,
                             verify_cmd.clone(),
                             rollback_on_verify_fail,
                             verify_timeout_secs,
@@ -2331,6 +2461,8 @@ impl McpRuntime {
                             &mut succeeded,
                             &mut failed_apply,
                             &mut rolled_back_count,
+                            &mut rollback_aborted_conflict_count,
+                            &mut rollback_failed_count,
                         );
                         if !canary_ok && fail_fast && ready_patches.len() > 1 {
                             aborted_by_fail_fast = true;
@@ -2338,6 +2470,7 @@ impl McpRuntime {
                                 skipped.push(serde_json::json!({
                                     "hostId": rem_h.id,
                                     "hostLabel": rem_h.label,
+                                    "status": "aborted_remaining_hosts",
                                     "reason": format!("aborted after canary host '{}' failed", first_h.label),
                                 }));
                             }
@@ -2347,7 +2480,6 @@ impl McpRuntime {
                                 let store_arc = Arc::clone(&self.store);
                                 let sessions_arc = Arc::clone(&self.sessions);
                                 let sftp_arc = Arc::clone(&self.sftp);
-                                let data_dir = self.data_dir.clone();
                                 let lock_fn = self.session_write_lock_map();
                                 let rpath = remote_path.to_string();
                                 let vcmd = verify_cmd.clone();
@@ -2356,13 +2488,13 @@ impl McpRuntime {
                                         store_arc,
                                         sessions_arc,
                                         sftp_arc,
-                                        data_dir,
                                         lock_fn,
                                         h.id,
                                         h.label,
                                         rpath,
                                         prep,
                                         do_backup,
+                                        max_backups,
                                         vcmd,
                                         rollback_on_verify_fail,
                                         verify_timeout_secs,
@@ -2385,6 +2517,8 @@ impl McpRuntime {
                                     &mut succeeded,
                                     &mut failed_apply,
                                     &mut rolled_back_count,
+                                    &mut rollback_aborted_conflict_count,
+                                    &mut rollback_failed_count,
                                 );
                             }
                         }
@@ -2395,7 +2529,6 @@ impl McpRuntime {
                             let store_arc = Arc::clone(&self.store);
                             let sessions_arc = Arc::clone(&self.sessions);
                             let sftp_arc = Arc::clone(&self.sftp);
-                            let data_dir = self.data_dir.clone();
                             let lock_fn = self.session_write_lock_map();
                             let rpath = remote_path.to_string();
                             let vcmd = verify_cmd.clone();
@@ -2404,13 +2537,13 @@ impl McpRuntime {
                                     store_arc,
                                     sessions_arc,
                                     sftp_arc,
-                                    data_dir,
                                     lock_fn,
                                     h.id,
                                     h.label,
                                     rpath,
                                     prep,
                                     do_backup,
+                                    max_backups,
                                     vcmd,
                                     rollback_on_verify_fail,
                                     verify_timeout_secs,
@@ -2433,15 +2566,44 @@ impl McpRuntime {
                                 &mut succeeded,
                                 &mut failed_apply,
                                 &mut rolled_back_count,
+                                &mut rollback_aborted_conflict_count,
+                                &mut rollback_failed_count,
                             );
                         }
                     }
                 }
 
+                // Close any SFTP sessions we opened solely for this broadcast patch
+                for sid in created_new_ids {
+                    let _ = self.sftp.close_sftp_session(&sid);
+                }
+
+                let rollout_status = if failed_apply == 0 && skipped.is_empty() && failed_hosts.is_empty() {
+                    "completed"
+                } else if rollback_aborted_conflict_count > 0 {
+                    "rollback_aborted_conflict"
+                } else if rollback_failed_count > 0 {
+                    "rollback_failed"
+                } else if aborted_by_fail_fast && !skipped.is_empty() {
+                    "aborted_remaining_hosts"
+                } else if succeeded > 0 {
+                    "partial_success"
+                } else if rolled_back_count > 0
+                    && rolled_back_count == failed_apply
+                    && failed_hosts.is_empty()
+                {
+                    "rolled_back_single_host"
+                } else {
+                    "failed"
+                };
+
                 McpControlRpcResponse::success(serde_json::json!({
                     "remotePath": remote_path,
                     "strategy": strategy,
+                    "rolloutStatus": rollout_status,
                     "backup": do_backup,
+                    "abortOnPrecheckFail": abort_on_precheck_fail,
+                    "distinctDiffGroups": diff_groups.len(),
                     "verifyCommand": verify_cmd,
                     "rollbackOnVerifyFail": rollback_on_verify_fail,
                     "abortedByFailFast": aborted_by_fail_fast,
@@ -2449,7 +2611,11 @@ impl McpRuntime {
                         "total": results.len(),
                         "succeeded": succeeded,
                         "failed": failed_apply,
+                        "rolledBackSingleHost": rolled_back_count,
                         "rolledBack": rolled_back_count,
+                        "rollbackAbortedConflict": rollback_aborted_conflict_count,
+                        "rollbackFailed": rollback_failed_count,
+                        "abortedRemainingHosts": skipped.len(),
                         "skipped": skipped.len(),
                         "precheckFailed": failed_hosts.len(),
                     },

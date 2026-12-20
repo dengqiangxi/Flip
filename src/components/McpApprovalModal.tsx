@@ -308,12 +308,14 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
                   ? 'is-add'
                   : line.startsWith('- ')
                     ? 'is-del'
-                    : line.startsWith('@@ ')
+                    : line.startsWith('@@ ') || line.startsWith('=== Diff Group ')
                       ? 'is-hunk'
                       : line.startsWith('File: ') ||
                           line.startsWith('Backup: ') ||
                           line.startsWith('Verify: ') ||
                           line.startsWith('Targets:') ||
+                          line.startsWith('Mode: ') ||
+                          line.startsWith('Resolved symlink: ') ||
                           line.startsWith('Pre-check ')
                         ? 'is-meta'
                         : '';

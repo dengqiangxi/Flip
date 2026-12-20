@@ -37,7 +37,10 @@ use crate::sftp::SftpManager;
 use crate::store::{Store, new_uuid_v7};
 
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
-const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// Loopback RPC body cap: leaves headroom above `MAX_SAFE_INTEGRITY_BYTES` (4 MiB)
+/// so JSON-escaped 4 MiB text payloads & slightly-over-limit calls reach tool validation
+/// cleanly instead of triggering a raw TCP reset (`FLIP_NOT_RUNNING`).
+const MAX_HTTP_BODY_BYTES: usize = 12 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

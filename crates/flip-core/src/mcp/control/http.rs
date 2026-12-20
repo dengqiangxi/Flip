@@ -71,7 +71,7 @@ async fn read_http_request_inner(stream: &mut TcpStream) -> FlipResult<ParsedHtt
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     if content_len > MAX_HTTP_BODY_BYTES {
-        return Err(FlipError::InvalidArgument("HTTP body exceeds 4 MiB limit".into()));
+        return Err(FlipError::InvalidArgument("HTTP body exceeds 12 MiB limit".into()));
     }
 
     let mut body = buf[header_end + 4..].to_vec();
@@ -116,7 +116,19 @@ pub(super) async fn handle_control_http_conn(
     rt: Arc<McpRuntime>,
     expected_token: &str,
 ) -> FlipResult<()> {
-    let req = read_http_request(&mut stream).await?;
+    let req = match read_http_request(&mut stream).await {
+        Ok(r) => r,
+        Err(FlipError::InvalidArgument(msg)) if msg.contains("HTTP body exceeds") => {
+            let body = serde_json::to_vec(&McpControlRpcResponse::err(
+                "PAYLOAD_TOO_LARGE",
+                msg,
+            ))
+            .unwrap_or_default();
+            let _ = write_http_json_response(&mut stream, 413, "Payload Too Large", &body).await;
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
 
     // 1. Host & Origin loopback validation (rejects DNS rebinding & external browser Origins!)
     if let Err(e) = validate_loopback_http_headers(

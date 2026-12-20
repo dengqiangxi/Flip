@@ -409,7 +409,7 @@ impl McpRuntime {
             },
             McpToolSpec {
                 name: "sftp_write_file".into(),
-                description: "Write text content to a remote file over SFTP with inline Diff preview in UI confirmation and automatic .bak.<timestamp> backup (backup defaults to true).".into(),
+                description: "Write text content to a remote file over SFTP with 5-point SHA-256 integrity checks, atomic posix-rename replacement, inline Diff preview in UI confirmation, and automatic hidden rotated .flip-bak.* backup (backup defaults to true; <= 4 MiB limit).".into(),
                 scope: "sftp:write".into(),
                 read_only: false,
                 destructive: true,
@@ -420,13 +420,13 @@ impl McpRuntime {
                         "sftpId": { "type": "string" },
                         "remotePath": { "type": "string" },
                         "content": { "type": "string" },
-                        "backup": { "type": "boolean", "description": "If true (default) and target file exists, save a timestamped .bak backup before overwriting" }
+                        "backup": { "type": "boolean", "description": "If true (default) and target file exists, save a hidden rotated .flip-bak.* backup before overwriting" }
                     }
                 }),
             },
             McpToolSpec {
                 name: "sftp_patch_file".into(),
-                description: "Safely patch specific text blocks inside an existing remote file over SFTP (exact search-and-replace with uniqueness check, colored Diff approval card, and automatic .bak.<timestamp> backup). Preferred over sftp_write_file for large configs like nginx.conf.".into(),
+                description: "Safely patch specific text blocks inside an existing remote file over SFTP (exact search-and-replace with uniqueness check, 5-point integrity verification, atomic replacement, colored Diff approval card, and automatic hidden rotated .flip-bak.* backup). Preferred over sftp_write_file for large configs like nginx.conf.".into(),
                 scope: "sftp:write".into(),
                 read_only: false,
                 destructive: true,
@@ -452,13 +452,13 @@ impl McpRuntime {
                                 }
                             }
                         },
-                        "backup": { "type": "boolean", "description": "Save a timestamped .bak backup before applying patch (default true)" }
+                        "backup": { "type": "boolean", "description": "Save a hidden rotated .flip-bak.* backup before applying patch (default true)" }
                     }
                 }),
             },
             McpToolSpec {
                 name: "broadcast_sftp_patch".into(),
-                description: "Cluster-wide exact text patch of the same remote config file across a host group or hostIds over SFTP: pre-validates every host in memory before writing, presents ONE unified Diff approval card, saves automatic .bak.<timestamp> backups, defaults to canary rollout (node 0 first), and optionally runs verifyCommand (e.g. 'nginx -t') with automatic rollback on verification failure.".into(),
+                description: "Cluster-wide exact text patch of the same remote config file across a host group or hostIds over SFTP: pre-validates every host in memory before writing (aborting whole cluster on pre-check failure by default), presents ONE unified Diff approval card showing ALL distinct Diff groups, saves automatic hidden rotated .flip-bak.* backups, defaults to canary rollout (node 0 first), and optionally runs verifyCommand (e.g. 'nginx -t') with conflict-checked atomic rollback on verification failure.".into(),
                 scope: "sftp:write".into(),
                 read_only: false,
                 destructive: true,
@@ -490,11 +490,12 @@ impl McpRuntime {
                                 }
                             }
                         },
-                        "backup": { "type": "boolean", "description": "Save a timestamped .bak backup on every host before patching (default true)" },
+                        "backup": { "type": "boolean", "description": "Save a hidden rotated .flip-bak backup on every host before patching (default true)" },
+                        "abortOnPrecheckFail": { "type": "boolean", "description": "Abort the entire cluster patch before approval if any target host fails pre-check (default true)" },
                         "strategy": { "type": "string", "enum": ["canary", "parallel", "serial"], "description": "Rollout strategy (default 'canary': patch & verify node 0 first, then fan out remaining nodes)" },
                         "failFast": { "type": "boolean", "description": "Stop before remaining hosts if a node fails patch or verification (default true for canary/serial, false for parallel)" },
                         "verifyCommand": { "type": "string", "description": "Optional validation command executed over SSH after patching each host (e.g. 'nginx -t'); requires sessions:exec scope" },
-                        "rollbackOnVerifyFail": { "type": "boolean", "description": "If verifyCommand exits non-zero, automatically restore the pre-patch content on that host (default true)" },
+                        "rollbackOnVerifyFail": { "type": "boolean", "description": "If verifyCommand exits non-zero, automatically restore the pre-patch content on that host after verifying no external modification occurred (default true)" },
                         "timeoutSecs": { "type": "integer", "minimum": 1, "maximum": 300, "description": "Timeout per host for verifyCommand (default 30)" }
                     }
                 }),

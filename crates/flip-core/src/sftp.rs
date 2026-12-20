@@ -186,6 +186,27 @@ pub struct SftpSafeWriteOutcome {
     pub used_non_atomic_fallback: bool,
 }
 
+/// Checkpoint-1 snapshot captured before interactive approval or rollback verification.
+/// Carries resolved symlink path, existence bit, bounded original bytes/SHA-256, and attrs.
+#[derive(Debug, Clone)]
+pub struct RemoteFileSnapshot {
+    pub resolved_path: String,
+    pub existed: bool,
+    pub bytes: Option<Vec<u8>>,
+    pub sha256: Option<String>,
+    pub mtime: Option<u64>,
+    pub size: u64,
+    pub permissions: Option<u32>,
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+}
+
+pub fn sha256_hex_bytes(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    HEXLOWER.encode(&h.finalize())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SftpConflictCheckItem {
@@ -1184,6 +1205,189 @@ impl SftpManager {
                 Err(e)
             }
         }
+    }
+
+    /// Checkpoint 1 (Pre-check): Inspect a remote file before approval / overwrite / patch.
+    /// - Resolves symlinks to the real target path.
+    /// - Distinctly identifies `NotFound` (`existed = false`) so new-file creation is verified later.
+    /// - Blocks directories, unreadable existing files, and files exceeding `max_bytes`
+    ///   (`FILE_TOO_LARGE_FOR_SAFE_OVERWRITE`) instead of silently skipping diff/backup.
+    pub async fn inspect_remote_target_for_safe_write(
+        &self,
+        sftp_id: &str,
+        remote_path: &str,
+        max_bytes: usize,
+    ) -> FlipResult<RemoteFileSnapshot> {
+        let sftp = self.get_sftp(sftp_id)?;
+        let resolved_path = resolve_symlink_target_for_edit(&sftp, remote_path).await?;
+        let meta = match sftp.metadata(&resolved_path).await {
+            Ok(m) => m,
+            Err(e) if is_no_such_file_error(&e) => {
+                return Ok(RemoteFileSnapshot {
+                    resolved_path,
+                    existed: false,
+                    bytes: None,
+                    sha256: None,
+                    mtime: None,
+                    size: 0,
+                    permissions: None,
+                    uid: None,
+                    gid: None,
+                });
+            }
+            Err(e) => return Err(map_sftp_error("pre-check stat", e)),
+        };
+
+        if meta.is_dir() {
+            return Err(FlipError::InvalidArgument(format!(
+                "Remote path is a directory: {resolved_path}"
+            )));
+        }
+        let reported_size = meta.size.unwrap_or(0);
+        if reported_size > max_bytes as u64 {
+            return Err(FlipError::PolicyDenied {
+                code: "FILE_TOO_LARGE_FOR_SAFE_OVERWRITE".into(),
+                stage: "sftp_integrity".into(),
+                message: format!(
+                    "Remote file '{resolved_path}' ({reported_size} bytes) exceeds safe integrity check limit ({max_bytes} bytes); refusing automated overwrite without diff/backup."
+                ),
+            });
+        }
+
+        let (bytes, truncated) = self
+            .read_remote_bytes_bounded(sftp_id, &resolved_path, max_bytes)
+            .await?;
+        if truncated {
+            return Err(FlipError::PolicyDenied {
+                code: "FILE_TOO_LARGE_FOR_SAFE_OVERWRITE".into(),
+                stage: "sftp_integrity".into(),
+                message: format!(
+                    "Remote file '{resolved_path}' exceeded safe integrity check limit ({max_bytes} bytes) while reading; refusing automated overwrite."
+                ),
+            });
+        }
+
+        let sha = sha256_hex_bytes(&bytes);
+        let actual_size = bytes.len() as u64;
+        Ok(RemoteFileSnapshot {
+            resolved_path,
+            existed: true,
+            bytes: Some(bytes),
+            sha256: Some(sha),
+            mtime: meta.mtime.map(|m| m as u64),
+            size: actual_size,
+            permissions: meta.permissions,
+            uid: meta.uid,
+            gid: meta.gid,
+        })
+    }
+
+    /// Checkpoint 2 (Post-approval) & Checkpoint 5 (Pre-rollback):
+    /// Re-verify that the remote target still matches `snap` (still absent if `!snap.existed`,
+    /// or still present with identical SHA-256 if `snap.existed`). On drift, returns
+    /// `FlipError::PolicyDenied { code: conflict_code, .. }`.
+    pub async fn verify_remote_snapshot_unchanged(
+        &self,
+        sftp_id: &str,
+        snap: &RemoteFileSnapshot,
+        conflict_code: &str,
+        max_bytes: usize,
+    ) -> FlipResult<()> {
+        let sftp = self.get_sftp(sftp_id)?;
+        if !snap.existed {
+            match sftp.symlink_metadata(&snap.resolved_path).await {
+                Ok(_) => {
+                    return Err(FlipError::PolicyDenied {
+                        code: conflict_code.to_string(),
+                        stage: "sftp_conflict".into(),
+                        message: format!(
+                            "Remote file '{}' was created externally while waiting for approval; refusing to overwrite without re-approval.",
+                            snap.resolved_path
+                        ),
+                    });
+                }
+                Err(e) if is_no_such_file_error(&e) => return Ok(()),
+                Err(e) => return Err(map_sftp_error("post-approval stat", e)),
+            }
+        }
+
+        let current_meta = match sftp.metadata(&snap.resolved_path).await {
+            Ok(m) => m,
+            Err(e) if is_no_such_file_error(&e) => {
+                return Err(FlipError::PolicyDenied {
+                    code: conflict_code.to_string(),
+                    stage: "sftp_conflict".into(),
+                    message: format!(
+                        "Remote file '{}' was deleted externally before write/rollback.",
+                        snap.resolved_path
+                    ),
+                });
+            }
+            Err(e) => return Err(map_sftp_error("integrity stat", e)),
+        };
+
+        if current_meta.is_dir() {
+            return Err(FlipError::PolicyDenied {
+                code: conflict_code.to_string(),
+                stage: "sftp_conflict".into(),
+                message: format!(
+                    "Remote target '{}' was replaced by a directory externally.",
+                    snap.resolved_path
+                ),
+            });
+        }
+
+        let cur_size = current_meta.size.unwrap_or(0);
+        if cur_size > max_bytes as u64 {
+            return Err(FlipError::PolicyDenied {
+                code: conflict_code.to_string(),
+                stage: "sftp_conflict".into(),
+                message: format!(
+                    "Remote file '{}' grew beyond {} bytes ({cur_size} bytes) externally.",
+                    snap.resolved_path, max_bytes
+                ),
+            });
+        }
+
+        let (cur_sha, _) = match read_remote_sha256_bounded(&sftp, &snap.resolved_path, max_bytes)
+            .await
+        {
+            Ok(pair) => pair,
+            Err(FlipError::PolicyDenied { code, message, .. })
+                if code == "FILE_TOO_LARGE_FOR_SAFE_OVERWRITE" =>
+            {
+                return Err(FlipError::PolicyDenied {
+                    code: conflict_code.to_string(),
+                    stage: "sftp_conflict".into(),
+                    message: format!(
+                        "Remote file '{}' grew beyond {} bytes externally while verifying integrity: {message}",
+                        snap.resolved_path, max_bytes
+                    ),
+                });
+            }
+            Err(FlipError::NotFound(msg)) => {
+                return Err(FlipError::PolicyDenied {
+                    code: conflict_code.to_string(),
+                    stage: "sftp_conflict".into(),
+                    message: format!(
+                        "Remote file '{}' disappeared externally while verifying integrity: {msg}",
+                        snap.resolved_path
+                    ),
+                });
+            }
+            Err(e) => return Err(e),
+        };
+        if snap.sha256.as_deref() != Some(cur_sha.as_str()) {
+            return Err(FlipError::PolicyDenied {
+                code: conflict_code.to_string(),
+                stage: "sftp_conflict".into(),
+                message: format!(
+                    "Remote file '{}' was modified externally (expected sha256={:?}, current={cur_sha}).",
+                    snap.resolved_path, snap.sha256
+                ),
+            });
+        }
+        Ok(())
     }
 
     /// Stream at most `max_bytes` from a remote file directly in memory (zero temp file on disk; never downloads oversized files).
@@ -2635,6 +2839,14 @@ async fn verify_pre_replace_expectation(
         Err(e) => return Err(map_sftp_error("pre-replace stat", e)),
     };
 
+    if current.is_dir() {
+        return Err(FlipError::PolicyDenied {
+            code: "CONFLICT_MODIFIED_BEFORE_REPLACE".into(),
+            stage: "sftp_conflict".into(),
+            message: format!("Remote target was replaced by a directory before replace: {actual_path}"),
+        });
+    }
+
     let cur_mtime = current.mtime.map(|m| m as u64);
     let cur_size = current.size.unwrap_or(0);
     if let Some(exp_m) = opts.expected_orig_mtime
@@ -2659,11 +2871,44 @@ async fn verify_pre_replace_expectation(
             ),
         });
     }
-    if let Some(ref exp_sha) = opts.expected_orig_sha256
-        && cur_size <= MAX_SAFE_INTEGRITY_BYTES as u64
-    {
-        let (cur_sha, _) =
-            read_remote_sha256_bounded(sftp, actual_path, MAX_SAFE_INTEGRITY_BYTES).await?;
+    if let Some(ref exp_sha) = opts.expected_orig_sha256 {
+        if cur_size > MAX_SAFE_INTEGRITY_BYTES as u64 {
+            return Err(FlipError::PolicyDenied {
+                code: "CONFLICT_MODIFIED_BEFORE_REPLACE".into(),
+                stage: "sftp_conflict".into(),
+                message: format!(
+                    "Remote file grew beyond integrity limit ({MAX_SAFE_INTEGRITY_BYTES} bytes) before replace on {actual_path}"
+                ),
+            });
+        }
+        let (cur_sha, _) = match read_remote_sha256_bounded(
+            sftp,
+            actual_path,
+            MAX_SAFE_INTEGRITY_BYTES,
+        )
+        .await
+        {
+            Ok(pair) => pair,
+            Err(FlipError::PolicyDenied { code, .. })
+                if code == "FILE_TOO_LARGE_FOR_SAFE_OVERWRITE" =>
+            {
+                return Err(FlipError::PolicyDenied {
+                    code: "CONFLICT_MODIFIED_BEFORE_REPLACE".into(),
+                    stage: "sftp_conflict".into(),
+                    message: format!(
+                        "Remote file grew beyond integrity limit while verifying SHA-256 before replace on {actual_path}"
+                    ),
+                });
+            }
+            Err(FlipError::NotFound(_)) => {
+                return Err(FlipError::PolicyDenied {
+                    code: "CONFLICT_MODIFIED_BEFORE_REPLACE".into(),
+                    stage: "sftp_conflict".into(),
+                    message: format!("Remote target disappeared before replace: {actual_path}"),
+                });
+            }
+            Err(e) => return Err(e),
+        };
         if cur_sha != *exp_sha {
             return Err(FlipError::PolicyDenied {
                 code: "CONFLICT_MODIFIED_BEFORE_REPLACE".into(),
@@ -3361,8 +3606,36 @@ async fn safe_write_remote_core(
 
     // 10. Checkpoint 4: Post-replace SHA-256 verification (for files <= 4 MiB)
     if opts.verify_after_replace && bytes_written <= MAX_SAFE_INTEGRITY_BYTES as u64 {
-        let (actual_sha, _) =
-            read_remote_sha256_bounded(sftp, &actual_path, MAX_SAFE_INTEGRITY_BYTES).await?;
+        let (actual_sha, _) = match read_remote_sha256_bounded(
+            sftp,
+            &actual_path,
+            MAX_SAFE_INTEGRITY_BYTES,
+        )
+        .await
+        {
+            Ok(pair) => pair,
+            Err(FlipError::PolicyDenied { code, message, .. })
+                if code == "FILE_TOO_LARGE_FOR_SAFE_OVERWRITE" =>
+            {
+                return Err(FlipError::PolicyDenied {
+                    code: "SFTP_POST_WRITE_VERIFY_FAILED".into(),
+                    stage: "sftp_verify".into(),
+                    message: format!(
+                        "Post-replace verification failed on '{actual_path}': remote file grew beyond integrity limit: {message}"
+                    ),
+                });
+            }
+            Err(FlipError::NotFound(msg)) => {
+                return Err(FlipError::PolicyDenied {
+                    code: "SFTP_POST_WRITE_VERIFY_FAILED".into(),
+                    stage: "sftp_verify".into(),
+                    message: format!(
+                        "Post-replace verification failed on '{actual_path}': target disappeared after replace: {msg}"
+                    ),
+                });
+            }
+            Err(e) => return Err(e),
+        };
         if actual_sha != written_sha256 {
             return Err(FlipError::PolicyDenied {
                 code: "SFTP_POST_WRITE_VERIFY_FAILED".into(),

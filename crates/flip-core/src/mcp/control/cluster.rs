@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -7,9 +6,12 @@ use serde::Serialize;
 
 use crate::mcp::{BroadcastHostCommandResult, clean_run_command_output};
 use crate::session::{SessionInfo, SessionInputActor, SessionManager, SessionState};
-use crate::sftp::SftpManager;
+use crate::sftp::{
+    MAX_SAFE_INTEGRITY_BYTES, RemoteFileSnapshot, SftpConflictPolicy, SftpManager,
+    SftpSafeWriteOptions, SftpWriteCaller, sha256_hex_bytes,
+};
 use crate::ssh::types::SshConnectRequest;
-use crate::store::{Store, new_uuid_v7, now_iso_utc};
+use crate::store::{Store, new_uuid_v7};
 
 use super::{McpFocusSessionEvent, McpRuntime, McpSplitGroupOpenedEvent};
 
@@ -328,6 +330,7 @@ pub(super) struct ClusterOpenOutcome {
 pub(super) struct PreparedHostPatch {
     pub(super) sftp_id: String,
     pub(super) created_new: bool,
+    pub(super) snapshot: RemoteFileSnapshot,
     pub(super) old_bytes: Vec<u8>,
     pub(super) patched_str: String,
     pub(super) replacements: usize,
@@ -340,14 +343,17 @@ pub(super) struct HostPatchOutcome {
     pub(super) host_id: String,
     pub(super) host_label: String,
     pub(super) sftp_id: String,
+    pub(super) resolved_path: String,
     pub(super) ok: bool,
     pub(super) status: String,
     pub(super) replacements: usize,
     pub(super) bytes_written: u64,
+    pub(super) new_sha256: Option<String>,
     pub(super) backup_path: Option<String>,
     pub(super) verify_exit_code: Option<i32>,
     pub(super) verify_output: Option<String>,
     pub(super) rolled_back: bool,
+    pub(super) rollback_aborted_conflict: bool,
     pub(super) error: Option<String>,
 }
 
@@ -543,127 +549,126 @@ pub(super) async fn apply_and_verify_single_host_patch(
     store: Arc<Store>,
     sessions: Arc<SessionManager>,
     sftp: Arc<SftpManager>,
-    data_dir: PathBuf,
     write_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     host_id: String,
     host_label: String,
     remote_path: String,
     prep: PreparedHostPatch,
     do_backup: bool,
+    max_remote_backups: u8,
     verify_cmd: Option<String>,
     rollback_on_verify_fail: bool,
     verify_timeout_secs: u64,
 ) -> HostPatchOutcome {
-    let tmp_dir = data_dir
-        .join("tmp")
-        .join(format!("mcp-bpatch-{}", new_uuid_v7()));
-    if let Err(e) = std::fs::create_dir_all(&tmp_dir) {
+    let target_path = if prep.snapshot.resolved_path.is_empty() {
+        remote_path.clone()
+    } else {
+        prep.snapshot.resolved_path.clone()
+    };
+
+    // Checkpoint 2 (Post-approval): Verify remote file did not change while approval was pending
+    if let Err(e) = sftp
+        .verify_remote_snapshot_unchanged(
+            &prep.sftp_id,
+            &prep.snapshot,
+            "CONFLICT_MODIFIED_DURING_APPROVAL",
+            MAX_SAFE_INTEGRITY_BYTES,
+        )
+        .await
+    {
+        let payload = e.to_payload();
+        let status = if payload.code == "CONFLICT_MODIFIED_DURING_APPROVAL" {
+            "conflict_modified_during_approval"
+        } else {
+            "integrity_check_failed"
+        };
         return HostPatchOutcome {
             host_id,
             host_label,
             sftp_id: prep.sftp_id,
+            resolved_path: target_path,
             ok: false,
-            status: "io_error".into(),
+            status: status.into(),
             replacements: prep.replacements,
             bytes_written: 0,
+            new_sha256: None,
             backup_path: None,
             verify_exit_code: None,
             verify_output: None,
             rolled_back: false,
-            error: Some(e.to_string()),
+            rollback_aborted_conflict: false,
+            error: Some(format!("[{}] {}", payload.code, payload.detail)),
         };
     }
 
-    let mut saved_backup_path: Option<String> = None;
-    if do_backup {
-        let bp = format!("{remote_path}.bak.{}", now_iso_utc());
-        let bak_tmp = tmp_dir.join("backup.tmp");
-        if let Err(e) = crate::bundle::write_atomic_0600(&bak_tmp, &prep.old_bytes) {
-            let _ = std::fs::remove_dir_all(&tmp_dir);
+    // Checkpoints 3 & 4: Safe atomic replace (0600+EXCLUDE temp, hidden rotated backup,
+    // pre-replace recheck, posix_rename, post-replace SHA-256 verify, strict McpTool policy)
+    let write_opts = SftpSafeWriteOptions {
+        conflict_policy: SftpConflictPolicy::Overwrite,
+        allow_non_atomic_fallback: false,
+        allow_ownership_change: false,
+        caller: SftpWriteCaller::McpTool,
+        environment_override: None,
+        expected_orig_mtime: prep.snapshot.mtime,
+        expected_orig_size: Some(prep.snapshot.size),
+        expected_orig_sha256: prep.snapshot.sha256.clone(),
+        expect_not_exists: !prep.snapshot.existed,
+        local_backup_data_dir: None,
+        create_remote_backup: do_backup,
+        max_remote_backups: max_remote_backups.max(1),
+        follow_symlink_to_real_target: true,
+        verify_after_replace: true,
+    };
+
+    let write_outcome = match sftp
+        .safe_write_remote_bytes(
+            &prep.sftp_id,
+            &target_path,
+            prep.patched_str.as_bytes(),
+            write_opts,
+        )
+        .await
+    {
+        Ok(out) => out,
+        Err(e) => {
+            let payload = e.to_payload();
+            let status = match payload.code.as_str() {
+                "CONFLICT_MODIFIED_BEFORE_REPLACE" => "conflict_modified_before_replace",
+                "SFTP_REPLACE_OUTCOME_UNKNOWN" => "replace_outcome_unknown",
+                "SFTP_POST_WRITE_VERIFY_FAILED" => "post_verify_failed",
+                "SFTP_ATOMIC_REPLACE_UNSUPPORTED" | "SFTP_NON_ATOMIC_FORBIDDEN" => {
+                    "atomic_replace_unsupported"
+                }
+                "SFTP_OWNERSHIP_PRESERVE_FAILED" => "ownership_preserve_failed",
+                _ => "write_failed",
+            };
             return HostPatchOutcome {
                 host_id,
                 host_label,
                 sftp_id: prep.sftp_id,
+                resolved_path: target_path,
                 ok: false,
-                status: "backup_failed".into(),
+                status: status.into(),
                 replacements: prep.replacements,
                 bytes_written: 0,
+                new_sha256: None,
                 backup_path: None,
                 verify_exit_code: None,
                 verify_output: None,
                 rolled_back: false,
-                error: Some(format!("failed to stage backup temp file: {e}")),
-            };
-        }
-        match sftp
-            .upload_file(&prep.sftp_id, &bak_tmp.display().to_string(), &bp)
-            .await
-        {
-            Ok(_) => saved_backup_path = Some(bp),
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&tmp_dir);
-                return HostPatchOutcome {
-                    host_id,
-                    host_label,
-                    sftp_id: prep.sftp_id,
-                    ok: false,
-                    status: "backup_failed".into(),
-                    replacements: prep.replacements,
-                    bytes_written: 0,
-                    backup_path: None,
-                    verify_exit_code: None,
-                    verify_output: None,
-                    rolled_back: false,
-                    error: Some(format!("refused to patch without backup: {e}")),
-                };
-            }
-        }
-    }
-
-    let tmp_file = tmp_dir.join("patched.tmp");
-    let bytes_written = match crate::bundle::write_atomic_0600(&tmp_file, prep.patched_str.as_bytes())
-    {
-        Ok(_) => match sftp
-            .upload_file(&prep.sftp_id, &tmp_file.display().to_string(), &remote_path)
-            .await
-        {
-            Ok(prog) => prog.bytes_transferred,
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&tmp_dir);
-                return HostPatchOutcome {
-                    host_id,
-                    host_label,
-                    sftp_id: prep.sftp_id,
-                    ok: false,
-                    status: "upload_failed".into(),
-                    replacements: prep.replacements,
-                    bytes_written: 0,
-                    backup_path: saved_backup_path,
-                    verify_exit_code: None,
-                    verify_output: None,
-                    rolled_back: false,
-                    error: Some(e.to_string()),
-                };
-            }
-        },
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(&tmp_dir);
-            return HostPatchOutcome {
-                host_id,
-                host_label,
-                sftp_id: prep.sftp_id,
-                ok: false,
-                status: "io_error".into(),
-                replacements: prep.replacements,
-                bytes_written: 0,
-                backup_path: saved_backup_path,
-                verify_exit_code: None,
-                verify_output: None,
-                rolled_back: false,
-                error: Some(e.to_string()),
+                rollback_aborted_conflict: false,
+                error: Some(format!("[{}] {}", payload.code, payload.detail)),
             };
         }
     };
+
+    let resolved_after = write_outcome.resolved_path.clone();
+    let bytes_written = write_outcome.bytes_written;
+    let saved_backup_path = write_outcome.remote_backup_path.clone();
+    let written_sha256 = write_outcome
+        .new_sha256
+        .clone()
+        .unwrap_or_else(|| sha256_hex_bytes(prep.patched_str.as_bytes()));
 
     let mut verify_exit_code: Option<i32> = None;
     let mut verify_output: Option<String> = None;
@@ -774,54 +779,120 @@ pub(super) async fn apply_and_verify_single_host_patch(
     }
 
     let mut rolled_back = false;
+    let mut rollback_aborted_conflict = false;
     let mut final_error = verify_err;
     let status = if verify_ok {
         "patched".to_string()
     } else if rollback_on_verify_fail {
-        let rb_tmp = tmp_dir.join("rollback.tmp");
-        match crate::bundle::write_atomic_0600(&rb_tmp, &prep.old_bytes) {
-            Ok(_) => match sftp
-                .upload_file(&prep.sftp_id, &rb_tmp.display().to_string(), &remote_path)
-                .await
-            {
-                Ok(_) => {
-                    rolled_back = true;
-                    "rolled_back".to_string()
-                }
-                Err(e) => {
-                    final_error = Some(format!(
-                        "{}; rollback upload ALSO failed: {e}",
-                        final_error.unwrap_or_default()
-                    ));
-                    "verify_failed_rollback_error".to_string()
-                }
-            },
+        // Checkpoint 5 (Pre-rollback): Verify current remote content is STILL our written version
+        // before attempting atomic rollback (never overwrite concurrent external edits V4!)
+        let expected_written_snap = RemoteFileSnapshot {
+            resolved_path: resolved_after.clone(),
+            existed: true,
+            bytes: None,
+            sha256: Some(written_sha256.clone()),
+            mtime: write_outcome.new_mtime,
+            size: write_outcome.new_size,
+            permissions: None,
+            uid: None,
+            gid: None,
+        };
+        match sftp
+            .verify_remote_snapshot_unchanged(
+                &prep.sftp_id,
+                &expected_written_snap,
+                "ROLLBACK_ABORTED_CONFLICT",
+                MAX_SAFE_INTEGRITY_BYTES,
+            )
+            .await
+        {
             Err(e) => {
-                final_error = Some(format!(
-                    "{}; rollback temp file write failed: {e}",
-                    final_error.unwrap_or_default()
-                ));
-                "verify_failed_rollback_error".to_string()
+                let p = e.to_payload();
+                if p.code == "ROLLBACK_ABORTED_CONFLICT" {
+                    rollback_aborted_conflict = true;
+                    final_error = Some(format!(
+                        "{}; rollback aborted because remote file was modified externally after patch (backup preserved): {}",
+                        final_error.unwrap_or_default(),
+                        p.detail
+                    ));
+                    "rollback_aborted_conflict".to_string()
+                } else {
+                    final_error = Some(format!(
+                        "{}; pre-rollback check failed: [{}] {}",
+                        final_error.unwrap_or_default(),
+                        p.code,
+                        p.detail
+                    ));
+                    "rollback_failed".to_string()
+                }
+            }
+            Ok(()) => {
+                let rb_opts = SftpSafeWriteOptions {
+                    conflict_policy: SftpConflictPolicy::Overwrite,
+                    allow_non_atomic_fallback: false,
+                    allow_ownership_change: false,
+                    caller: SftpWriteCaller::McpTool,
+                    environment_override: None,
+                    expected_orig_mtime: None,
+                    expected_orig_size: Some(write_outcome.new_size),
+                    expected_orig_sha256: Some(written_sha256.clone()),
+                    expect_not_exists: false,
+                    local_backup_data_dir: None,
+                    create_remote_backup: false,
+                    max_remote_backups: max_remote_backups.max(1),
+                    follow_symlink_to_real_target: true,
+                    verify_after_replace: true,
+                };
+                match sftp
+                    .safe_write_remote_bytes(&prep.sftp_id, &resolved_after, &prep.old_bytes, rb_opts)
+                    .await
+                {
+                    Ok(_) => {
+                        rolled_back = true;
+                        "rolled_back_single_host".to_string()
+                    }
+                    Err(e) => {
+                        let p = e.to_payload();
+                        if p.code == "CONFLICT_MODIFIED_BEFORE_REPLACE" {
+                            rollback_aborted_conflict = true;
+                            final_error = Some(format!(
+                                "{}; rollback aborted because remote file changed before rollback replace (backup preserved): {}",
+                                final_error.unwrap_or_default(),
+                                p.detail
+                            ));
+                            "rollback_aborted_conflict".to_string()
+                        } else {
+                            final_error = Some(format!(
+                                "{}; atomic rollback failed: [{}] {}",
+                                final_error.unwrap_or_default(),
+                                p.code,
+                                p.detail
+                            ));
+                            "rollback_failed".to_string()
+                        }
+                    }
+                }
             }
         }
     } else {
         "verify_failed".to_string()
     };
 
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-
     HostPatchOutcome {
         host_id,
         host_label,
         sftp_id: prep.sftp_id,
+        resolved_path: resolved_after,
         ok: verify_ok,
         status,
         replacements: prep.replacements,
         bytes_written,
+        new_sha256: Some(written_sha256),
         backup_path: saved_backup_path,
         verify_exit_code,
         verify_output,
         rolled_back,
+        rollback_aborted_conflict,
         error: final_error,
     }
 }
