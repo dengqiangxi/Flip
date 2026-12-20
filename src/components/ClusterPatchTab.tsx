@@ -31,6 +31,7 @@ import {
 import { getManualRollbackStatusMeta, getPatchStatusMeta } from '../lib/clusterHelpers';
 
 interface ClusterPatchTabProps {
+  isActive?: boolean;
   targetMode: 'group' | 'hosts' | 'sessions';
   includeSubgroups: boolean;
   resolvedHosts: HostRecord[];
@@ -56,6 +57,7 @@ function extractErr(err: unknown): string {
 }
 
 export const ClusterPatchTab: React.FC<ClusterPatchTabProps> = ({
+  isActive = true,
   targetMode,
   includeSubgroups,
   resolvedHosts,
@@ -272,7 +274,7 @@ export const ClusterPatchTab: React.FC<ClusterPatchTabProps> = ({
   };
 
   return (
-    <div className="cluster-body">
+    <div className="cluster-body" style={isActive ? undefined : { display: 'none' }}>
       {targetMode === 'sessions' && (
         <div className="cluster-warn-banner">
           <AlertTriangle size={14} />

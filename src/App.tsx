@@ -246,6 +246,13 @@ export const App: React.FC = () => {
   const [lastQuickConnect, setLastQuickConnect] = useState<string | null>(null);
   const [pendingClusterDraft, setPendingClusterDraft] =
     useState<ClusterWorkbenchInitialDraft | null>(null);
+  const [clusterMounted, setClusterMounted] = useState(false);
+
+  useEffect(() => {
+    if (activeSection === 'cluster') {
+      setClusterMounted(true);
+    }
+  }, [activeSection]);
 
   // Interactive prompt queue (HostKey / Passphrase / Password / KbdInt / AuthMethod)
   const [promptQueue, setPromptQueue] = useState<AuthPromptRequest[]>([]);
@@ -4318,8 +4325,9 @@ export const App: React.FC = () => {
             />
           )}
 
-          {activeSection === 'cluster' && (
+          {(clusterMounted || activeSection === 'cluster') && (
             <ClusterView
+              isActive={activeSection === 'cluster'}
               hosts={hosts}
               groups={groups}
               sessions={sessions}

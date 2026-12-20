@@ -71,6 +71,7 @@ export interface ClusterWorkbenchInitialDraft {
 }
 
 interface ClusterViewProps {
+  isActive?: boolean;
   hosts: HostRecord[];
   groups: GroupRecord[];
   sessions: Record<string, SessionInfo>;
@@ -149,6 +150,7 @@ function extractErrorMessage(err: unknown): string {
 }
 
 export const ClusterView: React.FC<ClusterViewProps> = ({
+  isActive = true,
   hosts,
   groups,
   sessions,
@@ -159,6 +161,7 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
   onNotify,
 }) => {
   const [subTab, setSubTab] = useState<ClusterSubTab>('health');
+  const [patchTabMounted, setPatchTabMounted] = useState(false);
   const [targetMode, setTargetMode] = useState<TargetSelectionMode>('group');
   const [selectedGroupId, setSelectedGroupId] = useState<string>('');
   const [includeSubgroups, setIncludeSubgroups] = useState(true);
@@ -218,6 +221,18 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
         .sort((a, b) => a.title.localeCompare(b.title)),
     [sessions],
   );
+
+  useEffect(() => {
+    if (subTab === 'patch') {
+      setPatchTabMounted(true);
+    }
+  }, [subTab]);
+
+  useEffect(() => {
+    if (!isActive) {
+      setHistoryOpen(false);
+    }
+  }, [isActive]);
 
   // Load built-in presets & window-scoped history on mount
   useEffect(() => {
@@ -540,7 +555,10 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
   };
 
   return (
-    <div className="page-shell cluster-view">
+    <div
+      className="page-shell cluster-view"
+      style={isActive ? undefined : { display: 'none' }}
+    >
       {/* Header */}
       <div className="cluster-header">
         <div className="cluster-header-left">
@@ -1767,9 +1785,10 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
         </div>
       )}
 
-      {/* SUB-TAB 3: UNIFIED CONFIG PATCH & DUAL-LIFECYCLE ROLLBACK */}
-      {subTab === 'patch' && (
+      {/* SUB-TAB 3: UNIFIED CONFIG PATCH & DUAL-LIFECYCLE ROLLBACK (kept mounted once opened) */}
+      {(patchTabMounted || subTab === 'patch') && (
         <ClusterPatchTab
+          isActive={subTab === 'patch'}
           targetMode={targetMode}
           includeSubgroups={includeSubgroups}
           resolvedHosts={resolvedHosts}
