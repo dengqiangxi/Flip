@@ -21,6 +21,7 @@ use crate::cluster::exec::{
     SingleExecOutput, compute_pre_redaction_compare_hash, run_pty_marker_command,
     run_ssh_exec_command,
 };
+use crate::cluster::structured::parse_cluster_results_structured;
 use crate::cluster::{
     ClusterActor, ClusterChannelUsed, ClusterConsensus, ClusterExecMode, ClusterHistoryStore,
     ClusterHostResult, ClusterHostStatus, ClusterOperationKind, ClusterParseStatus,
@@ -470,15 +471,21 @@ impl ClusterManager {
             ordered_pairs.push(pair);
         }
 
-        let ordered_results: Vec<ClusterHostResult> =
+        let mut ordered_results: Vec<ClusterHostResult> =
             ordered_pairs.iter().map(|(r, _)| r.clone()).collect();
         debug_assert!(
             frozen_set.verify_result_completeness(&ordered_results).is_ok(),
             "frozen target completeness invariant violated"
         );
 
-        let (summary, output_groups, outliers, truncated_hosts, unknown_outcome_hosts) =
+        let (mut summary, output_groups, outliers, truncated_hosts, unknown_outcome_hosts) =
             summarize_cluster_results(&ordered_pairs, req.strategy, aborted_by_fail_fast);
+
+        // Structured output parsing (M4): strictly decoupled from `all_complete` and `all_identical`,
+        // runs on post-redaction outputs, and skips any truncated/failed hosts cleanly.
+        let (parse_status, structured) =
+            parse_cluster_results_structured(&req.command, &mut ordered_results);
+        summary.parse_status = parse_status;
 
         let report = ClusterTaskReport {
             task_id,
@@ -489,6 +496,8 @@ impl ClusterManager {
             private_task: frozen_set.private_task,
             summary,
             results: ordered_results,
+            output_groups: output_groups.clone(),
+            structured,
             outliers,
             truncated_hosts,
             unknown_outcome_hosts,
@@ -942,6 +951,7 @@ fn make_non_exec_result(
             stdout_truncated: false,
             stderr_truncated: false,
             truncated: false,
+            parse_status: ClusterParseStatus::NotApplicable,
             duration_ms: 0,
             error: Some(error),
         },
@@ -971,6 +981,7 @@ fn to_host_result(
             stdout_truncated: out.stdout_truncated,
             stderr_truncated: out.stderr_truncated,
             truncated: out.truncated,
+            parse_status: ClusterParseStatus::NotApplicable,
             duration_ms: out.duration_ms,
             error: out.error,
         },

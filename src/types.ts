@@ -1182,6 +1182,7 @@ export interface ConfirmCloseRequest {
 export type NavSection =
   | 'terminals'
   | 'hosts'
+  | 'cluster'
   | 'portForwarding'
   | 'sftp'
   | 'snippets'
@@ -2060,3 +2061,310 @@ export interface RecoveryProgressEvent {
   needsManualAuthCount: number;
   failedCount: number;
 }
+
+// =========================================================================
+// v0.4.0: Cluster Operations Workbench (M1–M4)
+// =========================================================================
+
+export type ClusterExecMode = 'auto' | 'exec_only' | 'interactive_pty';
+export type ClusterStrategy = 'parallel' | 'canary' | 'serial';
+export type ClusterChannelUsed = 'exec' | 'pty' | 'none';
+export type ClusterParseStatus =
+  | 'parsed'
+  | 'fallback_raw'
+  | 'skipped_incomplete'
+  | 'not_applicable';
+export type ClusterConsensus =
+  | 'identical'
+  | 'majority_with_outliers'
+  | 'split'
+  | 'single'
+  | 'incomplete';
+
+export type ClusterHostStatus =
+  | 'pending'
+  | 'running'
+  | 'succeeded'
+  | 'failed'
+  | 'timed_out'
+  | 'completed_missing_exit'
+  | 'outcome_unknown'
+  | 'cancelled_before_start'
+  | 'cancelled_outcome_unknown'
+  | 'skipped_by_fail_fast'
+  | 'needs_manual_auth'
+  | 'exec_rejected_before_send'
+  | 'blocked_by_policy'
+  | 'connect_failed';
+
+export type ClusterLensKind =
+  | 'disk_usage'
+  | 'docker_ps'
+  | 'kubectl_pods'
+  | 'kubectl_resources'
+  | 'systemctl_services'
+  | 'listening_ports'
+  | 'memory_usage'
+  | 'process_list'
+  | 'json_document';
+
+export type StructuredRowSeverity = 'normal' | 'warn' | 'danger' | 'muted';
+
+export interface StructuredColumn {
+  key: string;
+  label: string;
+  align: 'left' | 'right' | string;
+  numeric: boolean;
+}
+
+export interface StructuredRow {
+  hostLabel: string;
+  targetKey: string;
+  environment: EnvTag;
+  severity: StructuredRowSeverity;
+  anomalyReason?: string | null;
+  cells: string[];
+}
+
+export interface StructuredTable {
+  lens: ClusterLensKind;
+  title: string;
+  columns: StructuredColumn[];
+  rows: StructuredRow[];
+  parsedHostCount: number;
+  fallbackHostCount: number;
+  skippedIncompleteHosts: string[];
+  anomalyRowCount: number;
+}
+
+export interface BuiltInClusterPreset {
+  id: string;
+  label: string;
+  command: string;
+  description: string;
+  lens?: ClusterLensKind | null;
+}
+
+export interface ClusterOutputGroup {
+  count: number;
+  exitCode: number | null;
+  timedOut: boolean;
+  truncated: boolean;
+  channelUsed: ClusterChannelUsed;
+  hosts: string[];
+  sampleOutput: string;
+  sampleStderr?: string;
+}
+
+export interface ClusterHostResult {
+  index: number;
+  targetKey: string;
+  hostId: string | null;
+  sessionId: string | null;
+  hostLabel: string;
+  environment: EnvTag;
+  status: ClusterHostStatus;
+  channelUsed: ClusterChannelUsed;
+  exitCode: number | null;
+  exitSignal?: string | null;
+  stdout: string;
+  stderr: string;
+  stdoutTruncated: boolean;
+  stderrTruncated: boolean;
+  truncated: boolean;
+  parseStatus: ClusterParseStatus;
+  durationMs: number;
+  error?: string | null;
+}
+
+export interface ClusterTaskSummary {
+  targetTotal: number;
+  succeeded: number;
+  failed: number;
+  timedOut: number;
+  truncated: number;
+  unknownOutcome: number;
+  missingExit: number;
+  cancelled: number;
+  skipped: number;
+  blockedByPolicy: number;
+  connectFailed: number;
+  allComplete: boolean;
+  allIdentical: boolean;
+  consensus: ClusterConsensus;
+  parseStatus: ClusterParseStatus;
+  strategy: ClusterStrategy;
+  abortedByFailFast: boolean;
+}
+
+export interface ClusterTaskReport {
+  taskId: string;
+  ownerWindow: string;
+  createdAt: string;
+  command: string;
+  execMode: ClusterExecMode;
+  privateTask: boolean;
+  summary: ClusterTaskSummary;
+  results: ClusterHostResult[];
+  outputGroups: ClusterOutputGroup[];
+  structured?: StructuredTable | null;
+  outliers: string[];
+  truncatedHosts: string[];
+  unknownOutcomeHosts: string[];
+}
+
+export interface ClusterTaskProgressEvent {
+  taskId: string;
+  ownerWindow: string;
+  seq: number;
+  hostIndex: number;
+  targetKey: string;
+  hostLabel: string;
+  status: ClusterHostStatus;
+  channelUsed: ClusterChannelUsed;
+  doneCount: number;
+  totalCount: number;
+}
+
+export interface ClusterTaskSnapshot {
+  taskId: string;
+  ownerWindow: string;
+  command: string;
+  totalCount: number;
+  doneCount: number;
+  cancelled: boolean;
+  hostStatuses: Array<[number, string, string, ClusterHostStatus, ClusterChannelUsed]>;
+}
+
+export interface MountDiskStat {
+  mountPoint: string;
+  filesystem: string;
+  usedKib: number;
+  totalKib: number;
+  usedPct: number;
+}
+
+export interface HealthThresholds {
+  diskWarnPct: number;
+  diskDangerPct: number;
+  memWarnPct: number;
+  memDangerPct: number;
+  loadRatioWarnPct: number;
+  loadRatioDangerPct: number;
+  cpuWarnPct: number;
+  cpuDangerPct: number;
+}
+
+export type HealthAlertLevel = 'warn' | 'danger';
+
+export interface HealthAlert {
+  metric: string;
+  target?: string | null;
+  value: number;
+  level: HealthAlertLevel;
+  message: string;
+}
+
+export type ClusterHealthStatus =
+  | 'healthy'
+  | 'warn'
+  | 'danger'
+  | 'unconnected'
+  | 'needs_manual_auth'
+  | 'exec_restricted'
+  | 'blocked_by_policy'
+  | 'failed';
+
+export interface ClusterRemoteHostStats extends RemoteHostStats {
+  loadAvg5m?: number | null;
+  loadAvg15m?: number | null;
+  loadRatioPct?: number | null;
+  cpuSamplePct?: number | null;
+  disks?: MountDiskStat[];
+}
+
+export interface ClusterHealthHostRow {
+  index: number;
+  targetKey: string;
+  hostId: string | null;
+  sessionId: string | null;
+  hostLabel: string;
+  address: string | null;
+  environment: EnvTag;
+  onDemandConnected: boolean;
+  status: ClusterHealthStatus;
+  stats?: ClusterRemoteHostStats | null;
+  memUsagePct?: number | null;
+  maxDiskPct?: number | null;
+  maxDiskMount?: string | null;
+  alerts: HealthAlert[];
+  durationMs: number;
+  error?: string | null;
+}
+
+export interface ClusterHealthSummary {
+  matchedHosts: number;
+  collectedCount: number;
+  healthyCount: number;
+  warnCount: number;
+  dangerCount: number;
+  unconnectedCount: number;
+  execRestrictedCount: number;
+  needsManualAuthCount: number;
+  blockedByPolicyCount: number;
+  errorCount: number;
+  avgLoadRatioPct?: number | null;
+  maxLoadRatioPct?: number | null;
+  maxLoadRatioHost?: string | null;
+  avgCpuUsagePct?: number | null;
+  maxCpuUsagePct?: number | null;
+  maxCpuHost?: string | null;
+  maxMemUsagePct?: number | null;
+  maxMemHost?: string | null;
+  maxDiskRootPct?: number | null;
+  maxDiskHost?: string | null;
+  maxMountDiskPct?: number | null;
+  maxMountDiskTarget?: string | null;
+}
+
+export interface ClusterHealthReport {
+  sampledAt: string;
+  sampleTrueCpu: boolean;
+  thresholds: HealthThresholds;
+  summary: ClusterHealthSummary;
+  rows: ClusterHealthHostRow[];
+  anomalyHosts: string[];
+}
+
+export interface ClusterHealthCheckCmdInput {
+  groupId?: string | null;
+  hostIds?: string[] | null;
+  sessionIds?: string[] | null;
+  includeSubgroups?: boolean;
+  onDemandConnect?: boolean;
+  sampleTrueCpu?: boolean;
+  maxConcurrency?: number;
+  perHostTimeoutSecs?: number;
+  thresholds?: HealthThresholds | null;
+}
+
+export interface ClusterRunTaskCmdInput {
+  taskId?: string | null;
+  groupId?: string | null;
+  hostIds?: string[] | null;
+  sessionIds?: string[] | null;
+  includeSubgroups?: boolean;
+  command: string;
+  execMode?: ClusterExecMode | null;
+  allowPtyFallback?: boolean;
+  onDemandConnect?: boolean;
+  strategy?: ClusterStrategy;
+  failFast?: boolean;
+  maxConcurrency?: number;
+  perHostTimeoutSecs?: number;
+  maxBytesPerHost?: number;
+  stripAnsi?: boolean;
+  confirmedProtectedHostIds?: string[] | null;
+}
+
+export type ClusterCsvExportMode = 'structured' | 'raw_summary';

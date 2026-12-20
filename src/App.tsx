@@ -164,6 +164,7 @@ import { Sidebar, inferEnvFromText, inferHostEnv } from './components/Sidebar';
 import { TabBar } from './components/TabBar';
 import { SplitView } from './components/SplitView';
 import { BatchCommandBar } from './components/BatchCommandBar';
+import type { ClusterWorkbenchInitialDraft } from './components/ClusterView';
 import { CommandPalette, type PaletteCommand } from './components/CommandPalette';
 import type { SettingsTab } from './components/SettingsModal';
 import { PasteConfirmModal } from './components/PasteConfirmModal';
@@ -177,6 +178,9 @@ const SettingsModal = lazy(() =>
 );
 const HostsView = lazy(() =>
   import('./components/HostsView').then((m) => ({ default: m.HostsView })),
+);
+const ClusterView = lazy(() =>
+  import('./components/ClusterView').then((m) => ({ default: m.ClusterView })),
 );
 const KeychainView = lazy(() =>
   import('./components/KeychainView').then((m) => ({ default: m.KeychainView })),
@@ -240,6 +244,8 @@ export const App: React.FC = () => {
   const [snippets, setSnippets] = useState<SnippetRecord[]>([]);
   const [hostChains, setHostChains] = useState<HostChainRecord[]>([]);
   const [lastQuickConnect, setLastQuickConnect] = useState<string | null>(null);
+  const [pendingClusterDraft, setPendingClusterDraft] =
+    useState<ClusterWorkbenchInitialDraft | null>(null);
 
   // Interactive prompt queue (HostKey / Passphrase / Password / KbdInt / AuthMethod)
   const [promptQueue, setPromptQueue] = useState<AuthPromptRequest[]>([]);
@@ -4312,6 +4318,22 @@ export const App: React.FC = () => {
             />
           )}
 
+          {activeSection === 'cluster' && (
+            <ClusterView
+              hosts={hosts}
+              groups={groups}
+              sessions={sessions}
+              initialDraft={pendingClusterDraft}
+              t={t}
+              onConsumeInitialDraft={() => setPendingClusterDraft(null)}
+              onConnectHost={(h) => {
+                setActiveSection('terminals');
+                void openSshTab({ hostId: h.id });
+              }}
+              onNotify={(msg, tone) => pushToast(msg, tone ?? 'info')}
+            />
+          )}
+
           {activeSection === 'sftp' && (
             <SftpView
               hosts={hosts}
@@ -4518,6 +4540,11 @@ export const App: React.FC = () => {
             snippets={snippets}
             t={t}
             onSendBatch={handleSendBatchCommand}
+            onOpenClusterWorkbench={(draft) => {
+              setPendingClusterDraft(draft);
+              setBatchBarOpen(false);
+              setActiveSection('cluster');
+            }}
             onClose={() => {
               setBatchBarOpen(false);
               if (activeSessionId) {

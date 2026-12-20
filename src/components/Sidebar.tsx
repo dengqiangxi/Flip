@@ -6,6 +6,7 @@ import {
   Film,
   FolderOpen,
   KeyRound,
+  Layers,
   PanelLeft,
   Plus,
   Search,
@@ -92,6 +93,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   }> = [
     { id: 'terminals', icon: <Terminal size={15} strokeWidth={1.65} />, labelKey: 'nav.terminals', count: tabsCount },
     { id: 'hosts', icon: <Server size={15} strokeWidth={1.65} />, labelKey: 'nav.hosts', count: hosts.length },
+    { id: 'cluster', icon: <Layers size={15} strokeWidth={1.65} />, labelKey: 'nav.cluster' },
     { id: 'sftp', icon: <FolderOpen size={15} strokeWidth={1.65} />, labelKey: 'nav.sftp' },
     {
       id: 'portForwarding',

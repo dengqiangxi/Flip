@@ -289,6 +289,7 @@ fn main() {
         Arc::clone(&sftp),
         Arc::clone(&pf),
     );
+    let cluster = mcp.cluster();
 
     let store_boot = Arc::clone(&store);
     let allow_exit = Arc::new(AtomicBool::new(false));
@@ -305,6 +306,7 @@ fn main() {
         pf: Arc::clone(&pf),
         recovery: Arc::clone(&recovery),
         mcp: Arc::clone(&mcp),
+        cluster: Arc::clone(&cluster),
         ai_gate: Arc::clone(&ai_gate),
         allow_exit: Arc::clone(&allow_exit),
     };
@@ -756,6 +758,24 @@ fn main() {
                 }
             });
 
+            // 8. Window-isolated cluster task progress summary stream (v0.4.0 M4):
+            //    Strictly emits compact progress summaries ONLY to `ev.owner_window` (zero cross-window
+            //    leakage and zero global raw-output broadcast).
+            let handle_cluster_prog = app.handle().clone();
+            let mut rx_cluster_prog = cluster.subscribe_progress();
+            tauri::async_runtime::spawn(async move {
+                while let Ok(ev) = rx_cluster_prog.recv().await {
+                    let target_win = ev.owner_window.clone();
+                    if handle_cluster_prog.get_webview_window(&target_win).is_some() {
+                        let _ = handle_cluster_prog.emit_to(
+                            &target_win,
+                            "cluster_task_progress",
+                            ev,
+                        );
+                    }
+                }
+            });
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -946,6 +966,14 @@ fn main() {
             commands::mcp_update_client_policy_cmd,
             commands::mcp_list_external_tools_cmd,
             commands::mcp_call_external_tool_cmd,
+            commands::cluster_list_presets_cmd,
+            commands::cluster_health_check_cmd,
+            commands::cluster_run_task_cmd,
+            commands::cluster_cancel_task_cmd,
+            commands::cluster_get_task_snapshot_cmd,
+            commands::cluster_list_history_cmd,
+            commands::cluster_clear_history_cmd,
+            commands::cluster_export_csv_cmd,
             commands::get_cli_install_status_cmd,
             commands::install_cli_entry_cmd,
             commands::uninstall_cli_entry_cmd,

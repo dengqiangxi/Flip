@@ -4,9 +4,11 @@
 //! authorization, per-host governance re-validation, strict result completeness verification,
 //! and bounded in-memory task history shared across GUI Cluster Workbench and MCP cluster tools.
 
+pub mod command;
 pub mod exec;
 pub mod health;
 pub mod runner;
+pub mod structured;
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::Mutex;
@@ -131,12 +133,14 @@ pub enum ClusterChannelUsed {
     None,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClusterParseStatus {
     Parsed,
     FallbackRaw,
     SkippedIncomplete,
+    #[default]
+    NotApplicable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -834,6 +838,8 @@ pub struct ClusterHostResult {
     pub stdout_truncated: bool,
     pub stderr_truncated: bool,
     pub truncated: bool,
+    #[serde(default)]
+    pub parse_status: ClusterParseStatus,
     pub duration_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -898,6 +904,10 @@ pub struct ClusterTaskReport {
     pub private_task: bool,
     pub summary: ClusterTaskSummary,
     pub results: Vec<ClusterHostResult>,
+    #[serde(default)]
+    pub output_groups: Vec<runner::ClusterOutputGroup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured: Option<structured::StructuredTable>,
     pub outliers: Vec<String>,
     pub truncated_hosts: Vec<String>,
     pub unknown_outcome_hosts: Vec<String>,
@@ -905,6 +915,15 @@ pub struct ClusterTaskReport {
 
 impl ClusterTaskReport {
     pub fn estimated_bytes(&self) -> usize {
+        let group_bytes: usize = self
+            .output_groups
+            .iter()
+            .map(|g| g.sample_output.len() + g.sample_stderr.len() + g.hosts.len() * 24 + 64)
+            .sum();
+        let structured_bytes = self
+            .structured
+            .as_ref()
+            .map_or(0, structured::StructuredTable::estimated_bytes);
         self.task_id.len()
             + self.owner_window.len()
             + self.command.len()
@@ -913,6 +932,8 @@ impl ClusterTaskReport {
                 .iter()
                 .map(ClusterHostResult::estimated_bytes)
                 .sum::<usize>()
+            + group_bytes
+            + structured_bytes
             + 512
     }
 }
@@ -998,6 +1019,23 @@ impl ClusterHistoryStore {
             .iter()
             .find(|(r, _)| r.owner_window == owner_window && r.task_id == task_id)
             .map(|(r, _)| r.clone())
+    }
+
+    pub fn clear_for_window(&self, owner_window: &str) -> usize {
+        let mut inner = self.inner.lock().unwrap();
+        let before = inner.entries.len();
+        let mut kept = VecDeque::with_capacity(before);
+        let mut new_total = 0usize;
+        for (rep, sz) in inner.entries.drain(..) {
+            if rep.owner_window != owner_window {
+                new_total = new_total.saturating_add(sz);
+                kept.push_back((rep, sz));
+            }
+        }
+        let removed = before.saturating_sub(kept.len());
+        inner.entries = kept;
+        inner.total_bytes = new_total;
+        removed
     }
 
     pub fn len(&self) -> usize {
@@ -1425,6 +1463,7 @@ mod tests {
                 stdout_truncated: false,
                 stderr_truncated: false,
                 truncated: false,
+                parse_status: ClusterParseStatus::NotApplicable,
                 duration_ms: 10,
                 error: None,
             }
@@ -1492,6 +1531,8 @@ mod tests {
                     aborted_by_fail_fast: false,
                 },
                 results: vec![r],
+                output_groups: vec![],
+                structured: None,
                 outliers: vec![],
                 truncated_hosts: vec![],
                 unknown_outcome_hosts: vec![],

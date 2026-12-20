@@ -1,0 +1,1731 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Activity,
+  AlertTriangle,
+  ArrowUpDown,
+  Check,
+  CheckCircle2,
+  Clock,
+  Copy,
+  Download,
+  EyeOff,
+  History,
+  Layers,
+  Play,
+  RefreshCw,
+  Search,
+  Server,
+  ShieldAlert,
+  Square,
+  Table2,
+  Terminal,
+  Trash2,
+} from 'lucide-react';
+import type {
+  BuiltInClusterPreset,
+  ClusterExecMode,
+  ClusterHealthHostRow,
+  ClusterHealthReport,
+  ClusterHostResult,
+  ClusterStrategy,
+  ClusterTaskProgressEvent,
+  ClusterTaskReport,
+  GroupRecord,
+  HostRecord,
+  SessionInfo,
+} from '../types';
+import type { I18nKey } from '../lib/i18n';
+import {
+  clipboardWriteText,
+  clusterCancelTask,
+  clusterClearHistory,
+  clusterExportCsv,
+  clusterGetTaskSnapshot,
+  clusterHealthCheck,
+  clusterListHistory,
+  clusterListPresets,
+  clusterRunTask,
+  exportTextFile,
+  onClusterTaskProgress,
+} from '../lib/ipc';
+import {
+  diffClusterHostPair,
+  filterAndSortStructuredRows,
+  getConsensusMeta,
+  getHealthStatusMeta,
+  getHostStatusMeta,
+  getParseStatusMeta,
+  pickDefaultDiffPair,
+  selectAnomalyHostResults,
+} from '../lib/clusterHelpers';
+import { isDangerousSnippet } from '../lib/highlighter';
+import { inferHostEnv } from './Sidebar';
+
+export interface ClusterWorkbenchInitialDraft {
+  command?: string;
+  sessionIds?: string[];
+  hostIds?: string[];
+  groupId?: string | null;
+}
+
+interface ClusterViewProps {
+  hosts: HostRecord[];
+  groups: GroupRecord[];
+  sessions: Record<string, SessionInfo>;
+  initialDraft?: ClusterWorkbenchInitialDraft | null;
+  t: (key: I18nKey) => string;
+  onConsumeInitialDraft?: () => void;
+  onConnectHost: (host: HostRecord) => void;
+  onNotify?: (message: string, tone?: 'info' | 'ok' | 'warn' | 'danger') => void;
+}
+
+type ClusterSubTab = 'health' | 'batch';
+type TargetSelectionMode = 'group' | 'hosts' | 'sessions';
+type ResultViewMode = 'terminal' | 'aggregated' | 'anomaly';
+
+function buildGroupPathList(groups: GroupRecord[]): Array<{ id: string; path: string }> {
+  const byId = new Map(groups.map((g) => [g.id, g]));
+  return groups
+    .map((g) => {
+      const parts = [g.label];
+      let cur = g.parentGroupId;
+      let depth = 0;
+      while (cur && depth < 10) {
+        const p = byId.get(cur);
+        if (!p) break;
+        parts.push(p.label);
+        cur = p.parentGroupId;
+        depth += 1;
+      }
+      parts.reverse();
+      return { id: g.id, path: parts.join('/') };
+    })
+    .sort((a, b) => a.path.localeCompare(b.path));
+}
+
+function collectDescendantGroupIds(
+  groups: GroupRecord[],
+  rootId: string,
+  includeSubgroups: boolean,
+): Set<string> {
+  const allowed = new Set<string>([rootId]);
+  if (!includeSubgroups) return allowed;
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const g of groups) {
+      if (g.parentGroupId && allowed.has(g.parentGroupId) && !allowed.has(g.id)) {
+        allowed.add(g.id);
+        changed = true;
+      }
+    }
+  }
+  return allowed;
+}
+
+function formatDurationMs(ms: number): string {
+  if (ms < 1000) return `${ms}ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
+function makeClientTaskId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `cluster-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+}
+
+function extractErrorMessage(err: unknown): string {
+  if (typeof err === 'string') return err;
+  if (err && typeof err === 'object') {
+    const e = err as { code?: string; message?: string };
+    if (e.code && e.message) return `[${e.code}] ${e.message}`;
+    if (e.message) return e.message;
+  }
+  return String(err);
+}
+
+export const ClusterView: React.FC<ClusterViewProps> = ({
+  hosts,
+  groups,
+  sessions,
+  initialDraft,
+  t,
+  onConsumeInitialDraft,
+  onConnectHost,
+  onNotify,
+}) => {
+  const [subTab, setSubTab] = useState<ClusterSubTab>('health');
+  const [targetMode, setTargetMode] = useState<TargetSelectionMode>('group');
+  const [selectedGroupId, setSelectedGroupId] = useState<string>('');
+  const [includeSubgroups, setIncludeSubgroups] = useState(true);
+  const [selectedHostIds, setSelectedHostIds] = useState<string[]>([]);
+  const [selectedSessionIds, setSelectedSessionIds] = useState<string[]>([]);
+  const [targetFilter, setTargetFilter] = useState('');
+
+  // Health tab state
+  const [healthOnDemand, setHealthOnDemand] = useState(false);
+  const [sampleTrueCpu, setSampleTrueCpu] = useState(false);
+  const [healthLoading, setHealthLoading] = useState(false);
+  const [healthError, setHealthError] = useState<string | null>(null);
+  const [healthReport, setHealthReport] = useState<ClusterHealthReport | null>(null);
+  const [healthAnomaliesOnly, setHealthAnomaliesOnly] = useState(false);
+
+  // Batch runner state
+  const [presets, setPresets] = useState<BuiltInClusterPreset[]>([]);
+  const [command, setCommand] = useState('df -Pk');
+  const [execMode, setExecMode] = useState<ClusterExecMode>('exec_only');
+  const [allowPtyFallback, setAllowPtyFallback] = useState(false);
+  const [batchOnDemand, setBatchOnDemand] = useState(false);
+  const [strategy, setStrategy] = useState<ClusterStrategy>('parallel');
+  const [failFast, setFailFast] = useState(false);
+  const [timeoutSecs, setTimeoutSecs] = useState(30);
+  const [runningTaskId, setRunningTaskId] = useState<string | null>(null);
+  const [taskCancelling, setTaskCancelling] = useState(false);
+  const [taskError, setTaskError] = useState<string | null>(null);
+  const [progressByKey, setProgressByKey] = useState<Record<string, ClusterTaskProgressEvent>>({});
+  const [progressTotals, setProgressTotals] = useState<{ done: number; total: number } | null>(
+    null,
+  );
+  const [pendingConfirmKey, setPendingConfirmKey] = useState<string | null>(null);
+
+  // Results & three views
+  const [activeReport, setActiveReport] = useState<ClusterTaskReport | null>(null);
+  const [resultView, setResultView] = useState<ResultViewMode>('aggregated');
+  const [history, setHistory] = useState<ClusterTaskReport[]>([]);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [tableFilter, setTableFilter] = useState('');
+  const [tableAnomaliesOnly, setTableAnomaliesOnly] = useState(false);
+  const [sortCol, setSortCol] = useState<number | 'host' | null>(null);
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
+  const [diffBaseKey, setDiffBaseKey] = useState<string>('');
+  const [diffCompareKey, setDiffCompareKey] = useState<string>('');
+  const [copiedFlag, setCopiedFlag] = useState<'csv' | 'json' | null>(null);
+
+  const runningTaskIdRef = useRef<string | null>(null);
+  const lastSeqRef = useRef<number>(0);
+
+  const hostMap = useMemo(() => new Map(hosts.map((h) => [h.id, h])), [hosts]);
+  const groupPathList = useMemo(() => buildGroupPathList(groups), [groups]);
+
+  const runningSessions = useMemo(
+    () =>
+      Object.values(sessions)
+        .filter((s) => s.state === 'running')
+        .sort((a, b) => a.title.localeCompare(b.title)),
+    [sessions],
+  );
+
+  // Load built-in presets & window-scoped history on mount
+  useEffect(() => {
+    void clusterListPresets()
+      .then(setPresets)
+      .catch(() => {});
+    void clusterListHistory()
+      .then((list) => {
+        setHistory(list);
+        if (list.length > 0 && !activeReport) {
+          setActiveReport(list[0]);
+        }
+      })
+      .catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Consume optional handoff draft from BatchCommandBar / HostsView
+  useEffect(() => {
+    if (!initialDraft) return;
+    setSubTab('batch');
+    if (initialDraft.command !== undefined) {
+      setCommand(initialDraft.command);
+    }
+    if (initialDraft.sessionIds && initialDraft.sessionIds.length > 0) {
+      setTargetMode('sessions');
+      setSelectedSessionIds(initialDraft.sessionIds);
+      setExecMode('interactive_pty');
+    } else if (initialDraft.hostIds && initialDraft.hostIds.length > 0) {
+      setTargetMode('hosts');
+      setSelectedHostIds(initialDraft.hostIds);
+    } else if (initialDraft.groupId) {
+      setTargetMode('group');
+      setSelectedGroupId(initialDraft.groupId);
+    }
+    onConsumeInitialDraft?.();
+  }, [initialDraft, onConsumeInitialDraft]);
+
+  // Subscribe to window-isolated cluster progress events (monotonic seq deduplication)
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    let disposed = false;
+    void onClusterTaskProgress((ev) => {
+      if (disposed) return;
+      if (!runningTaskIdRef.current || ev.taskId !== runningTaskIdRef.current) return;
+      if (ev.seq <= lastSeqRef.current) return;
+      lastSeqRef.current = ev.seq;
+      setProgressByKey((prev) => ({ ...prev, [ev.targetKey]: ev }));
+      setProgressTotals({ done: ev.doneCount, total: ev.totalCount });
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      disposed = true;
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  // Re-sync default diff hosts and best default result tab when activeReport changes
+  useEffect(() => {
+    if (!activeReport) return;
+    const pair = pickDefaultDiffPair(activeReport);
+    setDiffBaseKey(pair.baseTargetKey ?? '');
+    setDiffCompareKey(pair.compareTargetKey ?? '');
+    setSortCol(null);
+    setTableFilter('');
+    if (activeReport.structured) {
+      setResultView('aggregated');
+    } else if (
+      activeReport.summary.failed > 0 ||
+      activeReport.summary.unknownOutcome > 0 ||
+      activeReport.outliers.length > 0 ||
+      activeReport.summary.consensus === 'split'
+    ) {
+      setResultView('anomaly');
+    } else {
+      setResultView('terminal');
+    }
+  }, [activeReport?.taskId]);
+
+  // Resolve target hosts/sessions for display & confirmation guards
+  const resolvedHosts = useMemo<HostRecord[]>(() => {
+    if (targetMode === 'sessions') return [];
+    if (targetMode === 'hosts') {
+      const picked = new Set(selectedHostIds);
+      return hosts.filter((h) => picked.has(h.id)).slice(0, 24);
+    }
+    if (!selectedGroupId) {
+      return hosts.slice(0, 24);
+    }
+    const allowed = collectDescendantGroupIds(groups, selectedGroupId, includeSubgroups);
+    return hosts.filter((h) => h.groupId && allowed.has(h.groupId)).slice(0, 24);
+  }, [targetMode, selectedHostIds, selectedGroupId, includeSubgroups, hosts, groups]);
+
+  const resolvedSessions = useMemo<SessionInfo[]>(() => {
+    if (targetMode !== 'sessions') return [];
+    const picked = new Set(selectedSessionIds);
+    return runningSessions.filter((s) => picked.has(s.sessionId)).slice(0, 24);
+  }, [targetMode, selectedSessionIds, runningSessions]);
+
+  const targetCount = targetMode === 'sessions' ? resolvedSessions.length : resolvedHosts.length;
+
+  const hasMixedPrivacySessions = useMemo(() => {
+    if (targetMode !== 'sessions' || resolvedSessions.length < 2) return false;
+    const priv = resolvedSessions.filter((s) => s.privateMode).length;
+    return priv > 0 && priv < resolvedSessions.length;
+  }, [targetMode, resolvedSessions]);
+
+  const prodTargets = useMemo(() => {
+    if (targetMode === 'sessions') {
+      return resolvedSessions.filter((s) => {
+        const h = s.hostId ? hostMap.get(s.hostId) : undefined;
+        return h ? inferHostEnv(h) === 'prod' : false;
+      });
+    }
+    return resolvedHosts.filter((h) => inferHostEnv(h) === 'prod');
+  }, [targetMode, resolvedSessions, resolvedHosts, hostMap]);
+
+  const protectedHostTargets = useMemo(() => {
+    if (targetMode === 'sessions') return [];
+    return resolvedHosts.filter(
+      (h) =>
+        h.effectiveProtectionMode === 'guarded' ||
+        h.effectiveProtectionMode === 'strict_readonly',
+    );
+  }, [targetMode, resolvedHosts]);
+
+  const trimmedCommand = command.trim();
+  const isDangerous = trimmedCommand.length > 0 && isDangerousSnippet(trimmedCommand);
+  const needsConfirmation =
+    prodTargets.length > 0 || protectedHostTargets.length > 0 || isDangerous;
+  const currentConfirmKey = `${targetMode}|${resolvedHosts.map((h) => h.id).join(',')}|${resolvedSessions.map((s) => s.sessionId).join(',')}|${execMode}|${strategy}|${trimmedCommand}`;
+
+  const visibleHostPickerList = useMemo(() => {
+    const q = targetFilter.trim().toLowerCase();
+    if (!q) return hosts;
+    return hosts.filter(
+      (h) =>
+        h.label.toLowerCase().includes(q) ||
+        h.address.toLowerCase().includes(q) ||
+        h.tags.some((tg) => tg.toLowerCase().includes(q)),
+    );
+  }, [hosts, targetFilter]);
+
+  const handleRunHealthCheck = async () => {
+    if (healthLoading || targetCount === 0 || hasMixedPrivacySessions) return;
+    setHealthLoading(true);
+    setHealthError(null);
+    try {
+      const report = await clusterHealthCheck({
+        groupId: targetMode === 'group' && selectedGroupId ? selectedGroupId : null,
+        hostIds: targetMode === 'hosts' ? resolvedHosts.map((h) => h.id) : null,
+        sessionIds: targetMode === 'sessions' ? resolvedSessions.map((s) => s.sessionId) : null,
+        includeSubgroups,
+        onDemandConnect: healthOnDemand,
+        sampleTrueCpu,
+      });
+      setHealthReport(report);
+    } catch (err) {
+      setHealthError(extractErrorMessage(err));
+    } finally {
+      setHealthLoading(false);
+    }
+  };
+
+  const executeBatchTask = async (confirmProtected: boolean) => {
+    if (runningTaskId || !trimmedCommand || targetCount === 0 || hasMixedPrivacySessions) return;
+    const tid = makeClientTaskId();
+    runningTaskIdRef.current = tid;
+    lastSeqRef.current = 0;
+    setRunningTaskId(tid);
+    setTaskCancelling(false);
+    setTaskError(null);
+    setPendingConfirmKey(null);
+    setProgressByKey({});
+    setProgressTotals({ done: 0, total: targetCount });
+
+    try {
+      const report = await clusterRunTask({
+        taskId: tid,
+        groupId: targetMode === 'group' && selectedGroupId ? selectedGroupId : null,
+        hostIds: targetMode === 'hosts' ? resolvedHosts.map((h) => h.id) : null,
+        sessionIds: targetMode === 'sessions' ? resolvedSessions.map((s) => s.sessionId) : null,
+        includeSubgroups,
+        command: trimmedCommand,
+        execMode,
+        allowPtyFallback: execMode === 'auto' ? allowPtyFallback : false,
+        onDemandConnect: batchOnDemand,
+        strategy,
+        failFast,
+        perHostTimeoutSecs: Math.max(2, Math.min(300, timeoutSecs || 30)),
+        confirmedProtectedHostIds:
+          confirmProtected && protectedHostTargets.length > 0
+            ? protectedHostTargets.map((h) => h.id)
+            : null,
+      });
+      setActiveReport(report);
+      const updatedHist = await clusterListHistory().catch(() => history);
+      setHistory(updatedHist);
+    } catch (err) {
+      setTaskError(extractErrorMessage(err));
+    } finally {
+      runningTaskIdRef.current = null;
+      setRunningTaskId(null);
+      setTaskCancelling(false);
+    }
+  };
+
+  const handleRunClick = () => {
+    if (runningTaskId || !trimmedCommand || targetCount === 0 || hasMixedPrivacySessions) return;
+    if (needsConfirmation && pendingConfirmKey !== currentConfirmKey) {
+      setPendingConfirmKey(currentConfirmKey);
+      return;
+    }
+    void executeBatchTask(true);
+  };
+
+  const handleCancelRunningTask = async () => {
+    if (!runningTaskId) return;
+    setTaskCancelling(true);
+    try {
+      await clusterCancelTask(runningTaskId);
+      const snap = await clusterGetTaskSnapshot(runningTaskId).catch(() => null);
+      if (snap) {
+        setProgressTotals({ done: snap.doneCount, total: snap.totalCount });
+      }
+    } catch {
+      // Ignore if task just finished
+    }
+  };
+
+  const handleExportCsv = async () => {
+    if (!activeReport) return;
+    try {
+      const mode = activeReport.structured ? 'structured' : 'raw_summary';
+      const csv = await clusterExportCsv({
+        taskId: activeReport.privateTask ? null : activeReport.taskId,
+        mode,
+        report: activeReport,
+      });
+      const dest = `~/Downloads/flip-cluster-${activeReport.taskId.slice(0, 8)}.csv`;
+      const bytes = await exportTextFile(dest, csv);
+      onNotify?.(`${t('cluster.exported')}: ${dest} (${bytes} B)`, 'ok');
+      setCopiedFlag('csv');
+      window.setTimeout(() => setCopiedFlag(null), 1800);
+    } catch (err) {
+      onNotify?.(extractErrorMessage(err), 'danger');
+    }
+  };
+
+  const handleCopyJson = async () => {
+    if (!activeReport) return;
+    try {
+      await clipboardWriteText(JSON.stringify(activeReport, null, 2));
+      onNotify?.(t('cluster.copied'), 'ok');
+      setCopiedFlag('json');
+      window.setTimeout(() => setCopiedFlag(null), 1800);
+    } catch (err) {
+      onNotify?.(extractErrorMessage(err), 'danger');
+    }
+  };
+
+  const handleClearHistory = async () => {
+    await clusterClearHistory().catch(() => {});
+    setHistory([]);
+    setHistoryOpen(false);
+  };
+
+  const visibleHealthRows = useMemo<ClusterHealthHostRow[]>(() => {
+    if (!healthReport) return [];
+    if (!healthAnomaliesOnly) return healthReport.rows;
+    return healthReport.rows.filter((r) => r.status !== 'healthy');
+  }, [healthReport, healthAnomaliesOnly]);
+
+  const sortedStructuredRows = useMemo(() => {
+    if (!activeReport?.structured) return [];
+    const colMeta =
+      typeof sortCol === 'number' ? activeReport.structured.columns[sortCol] : undefined;
+    return filterAndSortStructuredRows(
+      activeReport.structured.rows,
+      tableFilter,
+      tableAnomaliesOnly,
+      sortCol,
+      sortDir,
+      Boolean(colMeta?.numeric),
+    );
+  }, [activeReport, tableFilter, tableAnomaliesOnly, sortCol, sortDir]);
+
+  const anomalyResults = useMemo<ClusterHostResult[]>(
+    () => (activeReport ? selectAnomalyHostResults(activeReport) : []),
+    [activeReport],
+  );
+
+  const diffResult = useMemo(() => {
+    if (!activeReport || !diffBaseKey || !diffCompareKey) return null;
+    const a = activeReport.results.find((r) => r.targetKey === diffBaseKey);
+    const b = activeReport.results.find((r) => r.targetKey === diffCompareKey);
+    return diffClusterHostPair(a, b);
+  }, [activeReport, diffBaseKey, diffCompareKey]);
+
+  const handleHeaderSort = (colIdx: number | 'host') => {
+    if (sortCol === colIdx) {
+      setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setSortCol(colIdx);
+      setSortDir('asc');
+    }
+  };
+
+  const openHostInTerminal = (hostId: string | null) => {
+    if (!hostId) return;
+    const host = hostMap.get(hostId);
+    if (host) onConnectHost(host);
+  };
+
+  return (
+    <div className="page-shell cluster-view">
+      {/* Header */}
+      <div className="cluster-header">
+        <div className="cluster-header-left">
+          <div className="cluster-title-row">
+            <Layers size={18} strokeWidth={1.7} />
+            <h2>{t('cluster.title')}</h2>
+          </div>
+          <span className="cluster-subtitle">{t('cluster.subtitle')}</span>
+        </div>
+
+        <div className="cluster-header-right">
+          <div className="cluster-subtabs" role="tablist">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={subTab === 'health'}
+              className={`cluster-subtab-btn ${subTab === 'health' ? 'active' : ''}`}
+              onClick={() => setSubTab('health')}
+            >
+              <Activity size={13} />
+              <span>{t('cluster.tabHealth')}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={subTab === 'batch'}
+              className={`cluster-subtab-btn ${subTab === 'batch' ? 'active' : ''}`}
+              onClick={() => setSubTab('batch')}
+            >
+              <Terminal size={13} />
+              <span>{t('cluster.tabBatch')}</span>
+            </button>
+          </div>
+
+          <div className="cluster-history-wrap">
+            <button
+              type="button"
+              className={`btn-secondary btn-xs ${historyOpen ? 'is-active' : ''}`}
+              onClick={() => setHistoryOpen((v) => !v)}
+            >
+              <History size={13} />
+              <span>
+                {t('cluster.history')} ({history.length})
+              </span>
+            </button>
+            {historyOpen && (
+              <div className="cluster-history-popover">
+                <div className="cluster-history-head">
+                  <span>{t('cluster.history')}</span>
+                  {history.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn-ghost btn-xs"
+                      onClick={() => void handleClearHistory()}
+                    >
+                      <Trash2 size={11} />
+                      <span>{t('cluster.clearHistory')}</span>
+                    </button>
+                  )}
+                </div>
+                {history.length === 0 ? (
+                  <div className="cluster-history-empty">{t('cluster.noHistory')}</div>
+                ) : (
+                  <div className="cluster-history-list">
+                    {history.map((item) => (
+                      <button
+                        key={item.taskId}
+                        type="button"
+                        className={`cluster-history-item ${activeReport?.taskId === item.taskId ? 'active' : ''}`}
+                        onClick={() => {
+                          setActiveReport(item);
+                          setSubTab('batch');
+                          setHistoryOpen(false);
+                        }}
+                      >
+                        <div className="cluster-history-cmd">{item.command}</div>
+                        <div className="cluster-history-meta">
+                          <span>
+                            {item.summary.succeeded}/{item.summary.targetTotal} OK
+                          </span>
+                          <span>{item.execMode}</span>
+                          <span>{item.createdAt.slice(11, 19)}</span>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Shared Target Selector */}
+      <div className="cluster-target-bar">
+        <div className="cluster-target-top">
+          <div className="cluster-seg-group">
+            <button
+              type="button"
+              className={`cluster-seg-btn ${targetMode === 'group' ? 'active' : ''}`}
+              onClick={() => setTargetMode('group')}
+            >
+              {t('cluster.targetByGroup')}
+            </button>
+            <button
+              type="button"
+              className={`cluster-seg-btn ${targetMode === 'hosts' ? 'active' : ''}`}
+              onClick={() => setTargetMode('hosts')}
+            >
+              {t('cluster.targetByHosts')} ({selectedHostIds.length})
+            </button>
+            <button
+              type="button"
+              className={`cluster-seg-btn ${targetMode === 'sessions' ? 'active' : ''}`}
+              onClick={() => {
+                setTargetMode('sessions');
+                setExecMode('interactive_pty');
+              }}
+            >
+              {t('cluster.targetBySessions')} ({runningSessions.length})
+            </button>
+          </div>
+
+          {targetMode === 'group' && (
+            <div className="cluster-group-controls">
+              <select
+                className="cluster-select"
+                value={selectedGroupId}
+                onChange={(e) => setSelectedGroupId(e.target.value)}
+              >
+                <option value="">{t('cluster.allGroups')}</option>
+                {groupPathList.map((g) => (
+                  <option key={g.id} value={g.id}>
+                    {g.path}
+                  </option>
+                ))}
+              </select>
+              <label className="cluster-check">
+                <input
+                  type="checkbox"
+                  checked={includeSubgroups}
+                  onChange={(e) => setIncludeSubgroups(e.target.checked)}
+                />
+                <span>{t('cluster.includeSubgroups')}</span>
+              </label>
+            </div>
+          )}
+
+          <div className="cluster-target-summary">
+            <span className="cluster-pill tone-info">
+              <Server size={11} />
+              <span>
+                {t('cluster.selectedTargets')}: {targetCount}
+              </span>
+            </span>
+            {prodTargets.length > 0 && (
+              <span className="cluster-pill tone-danger">PROD ×{prodTargets.length}</span>
+            )}
+            {protectedHostTargets.length > 0 && (
+              <span className="cluster-pill tone-warn">
+                <ShieldAlert size={11} />
+                <span>Protected ×{protectedHostTargets.length}</span>
+              </span>
+            )}
+          </div>
+        </div>
+
+        {targetMode === 'hosts' && (
+          <div className="cluster-picker-box">
+            <div className="cluster-picker-toolbar">
+              <div className="cluster-search-input">
+                <Search size={12} />
+                <input
+                  type="text"
+                  value={targetFilter}
+                  onChange={(e) => setTargetFilter(e.target.value)}
+                  placeholder={t('cluster.filterTargets')}
+                />
+              </div>
+              <button
+                type="button"
+                className="btn-ghost btn-xs"
+                onClick={() =>
+                  setSelectedHostIds(visibleHostPickerList.slice(0, 24).map((h) => h.id))
+                }
+              >
+                {t('cluster.selectAll')}
+              </button>
+              <button
+                type="button"
+                className="btn-ghost btn-xs"
+                onClick={() => setSelectedHostIds([])}
+              >
+                {t('cluster.clearSel')}
+              </button>
+            </div>
+            <div className="cluster-chip-list">
+              {visibleHostPickerList.map((h) => {
+                const checked = selectedHostIds.includes(h.id);
+                const env = inferHostEnv(h);
+                return (
+                  <button
+                    key={h.id}
+                    type="button"
+                    className={`cluster-target-chip ${checked ? 'selected' : ''} env-${env}`}
+                    onClick={() =>
+                      setSelectedHostIds((prev) =>
+                        prev.includes(h.id) ? prev.filter((id) => id !== h.id) : [...prev, h.id],
+                      )
+                    }
+                  >
+                    <span className="chip-dot" />
+                    <span>{h.label}</span>
+                    {env !== 'unknown' && <span className="chip-env">{env.toUpperCase()}</span>}
+                    {h.effectiveProtectionMode && h.effectiveProtectionMode !== 'standard' && (
+                      <ShieldAlert size={11} />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {targetMode === 'sessions' && (
+          <div className="cluster-picker-box">
+            <div className="cluster-picker-toolbar">
+              <button
+                type="button"
+                className="btn-ghost btn-xs"
+                onClick={() =>
+                  setSelectedSessionIds(
+                    runningSessions
+                      .filter((s) => !s.privateMode)
+                      .slice(0, 24)
+                      .map((s) => s.sessionId),
+                  )
+                }
+              >
+                {t('cluster.selectAll')}
+              </button>
+              <button
+                type="button"
+                className="btn-ghost btn-xs"
+                onClick={() => setSelectedSessionIds([])}
+              >
+                {t('cluster.clearSel')}
+              </button>
+            </div>
+            <div className="cluster-chip-list">
+              {runningSessions.map((s) => {
+                const checked = selectedSessionIds.includes(s.sessionId);
+                return (
+                  <button
+                    key={s.sessionId}
+                    type="button"
+                    className={`cluster-target-chip ${checked ? 'selected' : ''}`}
+                    onClick={() =>
+                      setSelectedSessionIds((prev) =>
+                        prev.includes(s.sessionId)
+                          ? prev.filter((id) => id !== s.sessionId)
+                          : [...prev, s.sessionId],
+                      )
+                    }
+                  >
+                    <span className="chip-dot" />
+                    <span>{s.title}</span>
+                    <span className="chip-env">{s.kind.toUpperCase()}</span>
+                    {s.privateMode && <EyeOff size={11} />}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {hasMixedPrivacySessions && (
+          <div className="error-banner">{t('cluster.privateMixedError')}</div>
+        )}
+      </div>
+
+      {/* SUB-TAB 1: HEALTH CHECK */}
+      {subTab === 'health' && (
+        <div className="cluster-body">
+          <div className="cluster-action-strip">
+            <label className="cluster-check" title={t('cluster.onDemandHint')}>
+              <input
+                type="checkbox"
+                checked={healthOnDemand}
+                disabled={targetMode === 'sessions'}
+                onChange={(e) => setHealthOnDemand(e.target.checked)}
+              />
+              <span>{t('cluster.onDemandConnect')}</span>
+            </label>
+            <label className="cluster-check" title={t('cluster.sampleTrueCpuHint')}>
+              <input
+                type="checkbox"
+                checked={sampleTrueCpu}
+                onChange={(e) => setSampleTrueCpu(e.target.checked)}
+              />
+              <span>{t('cluster.sampleTrueCpu')}</span>
+            </label>
+            <label className="cluster-check">
+              <input
+                type="checkbox"
+                checked={healthAnomaliesOnly}
+                onChange={(e) => setHealthAnomaliesOnly(e.target.checked)}
+              />
+              <span>{t('cluster.anomaliesOnly')}</span>
+            </label>
+            <button
+              type="button"
+              className="btn-primary btn-sm"
+              disabled={healthLoading || targetCount === 0 || hasMixedPrivacySessions}
+              onClick={() => void handleRunHealthCheck()}
+            >
+              <RefreshCw size={13} className={healthLoading ? 'spin' : ''} />
+              <span>{healthLoading ? t('cluster.runningHealth') : t('cluster.runHealth')}</span>
+            </button>
+          </div>
+
+          {healthError && <div className="error-banner">{healthError}</div>}
+
+          {!healthReport ? (
+            <div className="cluster-empty-state">
+              <Activity size={28} strokeWidth={1.4} />
+              <p>{t('cluster.noHealthYet')}</p>
+            </div>
+          ) : (
+            <>
+              <div className="cluster-kpi-strip">
+                <div className="cluster-kpi">
+                  <span className="kpi-label">Collected</span>
+                  <span className="kpi-val">
+                    {healthReport.summary.collectedCount}/{healthReport.summary.matchedHosts}
+                  </span>
+                </div>
+                <div className="cluster-kpi tone-ok">
+                  <span className="kpi-label">Healthy</span>
+                  <span className="kpi-val">{healthReport.summary.healthyCount}</span>
+                </div>
+                <div className="cluster-kpi tone-warn">
+                  <span className="kpi-label">Warn</span>
+                  <span className="kpi-val">{healthReport.summary.warnCount}</span>
+                </div>
+                <div className="cluster-kpi tone-danger">
+                  <span className="kpi-label">Danger</span>
+                  <span className="kpi-val">{healthReport.summary.dangerCount}</span>
+                </div>
+                <div className="cluster-kpi">
+                  <span className="kpi-label">Unconnected</span>
+                  <span className="kpi-val">{healthReport.summary.unconnectedCount}</span>
+                </div>
+                <div className="cluster-kpi">
+                  <span className="kpi-label">Peak Load/Core</span>
+                  <span className="kpi-val">
+                    {healthReport.summary.maxLoadRatioPct != null
+                      ? `${healthReport.summary.maxLoadRatioPct.toFixed(1)}%`
+                      : '-'}
+                  </span>
+                  {healthReport.summary.maxLoadRatioHost && (
+                    <span className="kpi-sub">{healthReport.summary.maxLoadRatioHost}</span>
+                  )}
+                </div>
+                <div className="cluster-kpi">
+                  <span className="kpi-label">Peak Disk Mount</span>
+                  <span className="kpi-val">
+                    {healthReport.summary.maxMountDiskPct != null
+                      ? `${healthReport.summary.maxMountDiskPct}%`
+                      : '-'}
+                  </span>
+                  {healthReport.summary.maxMountDiskTarget && (
+                    <span className="kpi-sub">{healthReport.summary.maxMountDiskTarget}</span>
+                  )}
+                </div>
+              </div>
+
+              <div className="cluster-table-wrap">
+                <table className="cluster-table">
+                  <thead>
+                    <tr>
+                      <th>Host</th>
+                      <th>Status</th>
+                      <th className="num">Load (1/5/15m)</th>
+                      <th className="num">Load/Core</th>
+                      <th className="num">
+                        {healthReport.sampleTrueCpu ? 'CPU (/proc/stat)' : 'CPU Est.'}
+                      </th>
+                      <th className="num">Memory</th>
+                      <th>Disk Mounts</th>
+                      <th>Alerts / Error</th>
+                      <th />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {visibleHealthRows.map((row) => {
+                      const meta = getHealthStatusMeta(row.status);
+                      const st = row.stats;
+                      return (
+                        <tr key={row.targetKey} className={`row-tone-${meta.tone}`}>
+                          <td>
+                            <div className="cell-host">
+                              <strong>{row.hostLabel}</strong>
+                              <span className={`env-badge env-${row.environment}`}>
+                                {row.environment.toUpperCase()}
+                              </span>
+                            </div>
+                            {row.address && <div className="cell-sub">{row.address}</div>}
+                          </td>
+                          <td>
+                            <span className={`cluster-pill tone-${meta.tone}`}>{meta.label}</span>
+                            {row.onDemandConnected && (
+                              <span className="cell-sub">on-demand</span>
+                            )}
+                          </td>
+                          <td className="num mono">
+                            {st?.loadAvg1m != null
+                              ? `${st.loadAvg1m.toFixed(2)} / ${st.loadAvg5m?.toFixed(2) ?? '-'} / ${st.loadAvg15m?.toFixed(2) ?? '-'}`
+                              : '-'}
+                          </td>
+                          <td className="num mono">
+                            {st?.loadRatioPct != null ? (
+                              <span
+                                className={
+                                  st.loadRatioPct >= 100
+                                    ? 'text-danger'
+                                    : st.loadRatioPct >= 80
+                                      ? 'text-warn'
+                                      : ''
+                                }
+                              >
+                                {st.loadRatioPct.toFixed(1)}%
+                              </span>
+                            ) : (
+                              '-'
+                            )}
+                          </td>
+                          <td className="num mono">
+                            {st?.cpuSamplePct != null
+                              ? `${st.cpuSamplePct.toFixed(1)}%`
+                              : st?.cpuUsagePct != null
+                                ? `${st.cpuUsagePct.toFixed(1)}%`
+                                : '-'}
+                          </td>
+                          <td className="num mono">
+                            {row.memUsagePct != null ? (
+                              <div>
+                                <div>{row.memUsagePct.toFixed(1)}%</div>
+                                {st?.memUsedMib != null && st?.memTotalMib != null && (
+                                  <div className="cell-sub">
+                                    {st.memUsedMib}/{st.memTotalMib} MiB
+                                  </div>
+                                )}
+                              </div>
+                            ) : (
+                              '-'
+                            )}
+                          </td>
+                          <td>
+                            {st?.disks && st.disks.length > 0 ? (
+                              <div className="mount-pills">
+                                {st.disks.map((d) => (
+                                  <span
+                                    key={d.mountPoint}
+                                    className={`cluster-pill ${
+                                      d.usedPct >= 90
+                                        ? 'tone-danger'
+                                        : d.usedPct >= 80
+                                          ? 'tone-warn'
+                                          : 'tone-muted'
+                                    }`}
+                                    title={d.filesystem}
+                                  >
+                                    {d.mountPoint} {d.usedPct}%
+                                  </span>
+                                ))}
+                              </div>
+                            ) : st?.diskRootPct != null ? (
+                              <span className="mono">/ {st.diskRootPct}%</span>
+                            ) : (
+                              '-'
+                            )}
+                          </td>
+                          <td>
+                            {row.alerts.length > 0 ? (
+                              <div className="alert-list">
+                                {row.alerts.map((a, idx) => (
+                                  <div
+                                    key={`${a.metric}-${idx}`}
+                                    className={`alert-line tone-${a.level}`}
+                                  >
+                                    {a.message}
+                                  </div>
+                                ))}
+                              </div>
+                            ) : row.error ? (
+                              <div className="cell-error">{row.error}</div>
+                            ) : (
+                              <span className="cell-sub">OK ({formatDurationMs(row.durationMs)})</span>
+                            )}
+                          </td>
+                          <td>
+                            {row.hostId &&
+                              (row.status === 'unconnected' ||
+                                row.status === 'needs_manual_auth' ||
+                                row.status === 'exec_restricted') && (
+                                <button
+                                  type="button"
+                                  className="btn-secondary btn-xs"
+                                  onClick={() => openHostInTerminal(row.hostId)}
+                                >
+                                  {t('cluster.connectHost')}
+                                </button>
+                              )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* SUB-TAB 2: BATCH COMMAND RUNNER + THREE VIEWS */}
+      {subTab === 'batch' && (
+        <div className="cluster-body">
+          {/* Built-in Presets */}
+          {presets.length > 0 && (
+            <div className="cluster-presets-row">
+              <span className="presets-label">{t('cluster.presets')}:</span>
+              {presets.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  className={`cluster-preset-chip ${trimmedCommand === p.command ? 'active' : ''}`}
+                  title={`${p.description}\n${p.command}`}
+                  onClick={() => {
+                    setCommand(p.command);
+                    if (targetMode !== 'sessions') {
+                      setExecMode('exec_only');
+                    }
+                    setPendingConfirmKey(null);
+                  }}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* Command Composer */}
+          <div className="cluster-composer">
+            <textarea
+              className="cluster-cmd-input"
+              rows={2}
+              value={command}
+              onChange={(e) => {
+                setCommand(e.target.value);
+                setPendingConfirmKey(null);
+              }}
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                  e.preventDefault();
+                  handleRunClick();
+                }
+              }}
+              placeholder={t('cluster.commandPlaceholder')}
+            />
+            <div className="cluster-composer-controls">
+              <label className="cluster-field">
+                <span>{t('cluster.channelMode')}</span>
+                <select
+                  className="cluster-select"
+                  value={execMode}
+                  onChange={(e) => setExecMode(e.target.value as ClusterExecMode)}
+                >
+                  <option value="exec_only">{t('cluster.channelExecOnly')}</option>
+                  <option value="auto">{t('cluster.channelAuto')}</option>
+                  <option value="interactive_pty">{t('cluster.channelPty')}</option>
+                </select>
+              </label>
+
+              <label className="cluster-field">
+                <span>{t('cluster.strategy')}</span>
+                <select
+                  className="cluster-select"
+                  value={strategy}
+                  onChange={(e) => setStrategy(e.target.value as ClusterStrategy)}
+                >
+                  <option value="parallel">{t('cluster.strategyParallel')}</option>
+                  <option value="canary">{t('cluster.strategyCanary')}</option>
+                  <option value="serial">{t('cluster.strategySerial')}</option>
+                </select>
+              </label>
+
+              <label className="cluster-field">
+                <span>{t('cluster.timeoutSec')}</span>
+                <input
+                  type="number"
+                  className="cluster-num-input"
+                  min={2}
+                  max={300}
+                  value={timeoutSecs}
+                  onChange={(e) => setTimeoutSecs(Number(e.target.value) || 30)}
+                />
+              </label>
+
+              <label className="cluster-check">
+                <input
+                  type="checkbox"
+                  checked={failFast}
+                  onChange={(e) => setFailFast(e.target.checked)}
+                />
+                <span>{t('cluster.failFast')}</span>
+              </label>
+
+              {targetMode !== 'sessions' && (
+                <label className="cluster-check" title={t('cluster.onDemandHint')}>
+                  <input
+                    type="checkbox"
+                    checked={batchOnDemand}
+                    onChange={(e) => setBatchOnDemand(e.target.checked)}
+                  />
+                  <span>{t('cluster.onDemandConnect')}</span>
+                </label>
+              )}
+
+              {execMode === 'auto' && (
+                <label className="cluster-check">
+                  <input
+                    type="checkbox"
+                    checked={allowPtyFallback}
+                    onChange={(e) => setAllowPtyFallback(e.target.checked)}
+                  />
+                  <span>{t('cluster.allowPtyFallback')}</span>
+                </label>
+              )}
+
+              <div className="cluster-run-actions">
+                {runningTaskId ? (
+                  <button
+                    type="button"
+                    className="btn-danger btn-sm"
+                    disabled={taskCancelling}
+                    onClick={() => void handleCancelRunningTask()}
+                  >
+                    <Square size={12} />
+                    <span>{t('cluster.cancelTask')}</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn-primary btn-sm"
+                    disabled={!trimmedCommand || targetCount === 0 || hasMixedPrivacySessions}
+                    onClick={handleRunClick}
+                  >
+                    <Play size={12} />
+                    <span>{t('cluster.runCommand')}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Inline PROD / Protected / Dangerous Confirmation */}
+          {pendingConfirmKey === currentConfirmKey && !runningTaskId && (
+            <div className="cluster-confirm-banner">
+              <div className="confirm-head">
+                <AlertTriangle size={15} />
+                <strong>{t('cluster.confirmProtectedTitle')}</strong>
+              </div>
+              <div className="confirm-meta">
+                <span>
+                  Targets: {targetCount}
+                  {prodTargets.length > 0 ? ` (PROD ×${prodTargets.length})` : ''}
+                  {protectedHostTargets.length > 0
+                    ? ` (Protected: ${protectedHostTargets.map((h) => h.label).join(', ')})`
+                    : ''}
+                  {isDangerous ? ' [Dangerous Command]' : ''}
+                </span>
+                <code className="confirm-cmd">{trimmedCommand}</code>
+              </div>
+              <div className="confirm-actions">
+                <button
+                  type="button"
+                  className="btn-danger btn-xs"
+                  onClick={() => void executeBatchTask(true)}
+                >
+                  {t('cluster.confirmProtectedProceed')}
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost btn-xs"
+                  onClick={() => setPendingConfirmKey(null)}
+                >
+                  {t('cluster.confirmCancel')}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Live Window-Isolated Progress Strip */}
+          {runningTaskId && progressTotals && (
+            <div className="cluster-progress-panel">
+              <div className="progress-head">
+                <span>
+                  <Clock size={12} /> {t('cluster.runningTask')} ({progressTotals.done}/
+                  {progressTotals.total})
+                </span>
+                <span className="mono">{runningTaskId.slice(0, 8)}</span>
+              </div>
+              <div className="progress-bar-track">
+                <div
+                  className="progress-bar-fill"
+                  style={{
+                    width: `${
+                      progressTotals.total > 0
+                        ? Math.round((progressTotals.done / progressTotals.total) * 100)
+                        : 0
+                    }%`,
+                  }}
+                />
+              </div>
+              <div className="progress-chips">
+                {Object.values(progressByKey)
+                  .sort((a, b) => a.hostIndex - b.hostIndex)
+                  .map((ev) => {
+                    const m = getHostStatusMeta(ev.status);
+                    return (
+                      <span key={ev.targetKey} className={`cluster-pill tone-${m.tone}`}>
+                        {ev.hostLabel}: {m.label}
+                      </span>
+                    );
+                  })}
+              </div>
+            </div>
+          )}
+
+          {taskError && <div className="error-banner">{taskError}</div>}
+
+          {/* Results Area: Four-Layer Status + Three-View Switcher */}
+          {!activeReport ? (
+            <div className="cluster-empty-state">
+              <Terminal size={28} strokeWidth={1.4} />
+              <p>{t('cluster.noTaskYet')}</p>
+            </div>
+          ) : (
+            <>
+              <div className="cluster-result-bar">
+                <div className="cluster-view-tabs" role="tablist">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={resultView === 'terminal'}
+                    className={`cluster-seg-btn ${resultView === 'terminal' ? 'active' : ''}`}
+                    onClick={() => setResultView('terminal')}
+                  >
+                    <Terminal size={12} />
+                    <span>
+                      {t('cluster.viewTerminal')} ({activeReport.results.length})
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={resultView === 'aggregated'}
+                    className={`cluster-seg-btn ${resultView === 'aggregated' ? 'active' : ''}`}
+                    onClick={() => setResultView('aggregated')}
+                  >
+                    <Table2 size={12} />
+                    <span>
+                      {t('cluster.viewAggregated')}
+                      {activeReport.structured
+                        ? ` (${activeReport.structured.rows.length})`
+                        : ` (${activeReport.outputGroups.length})`}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={resultView === 'anomaly'}
+                    className={`cluster-seg-btn ${resultView === 'anomaly' ? 'active' : ''}`}
+                    onClick={() => setResultView('anomaly')}
+                  >
+                    <AlertTriangle size={12} />
+                    <span>
+                      {t('cluster.viewAnomaly')} ({anomalyResults.length})
+                    </span>
+                  </button>
+                </div>
+
+                {/* Four-Layer Decoupled Status Pills */}
+                <div className="cluster-status-badges">
+                  <span className="cluster-pill tone-ok">
+                    OK {activeReport.summary.succeeded}/{activeReport.summary.targetTotal}
+                  </span>
+                  {activeReport.summary.failed > 0 && (
+                    <span className="cluster-pill tone-danger">
+                      Failed {activeReport.summary.failed}
+                    </span>
+                  )}
+                  {activeReport.summary.unknownOutcome > 0 && (
+                    <span className="cluster-pill tone-danger">
+                      Unknown {activeReport.summary.unknownOutcome}
+                    </span>
+                  )}
+                  <span
+                    className={`cluster-pill tone-${activeReport.summary.allComplete ? 'ok' : 'danger'}`}
+                  >
+                    {activeReport.summary.allComplete ? 'Complete' : 'Incomplete'}
+                  </span>
+                  <span
+                    className={`cluster-pill tone-${getConsensusMeta(activeReport.summary.consensus).tone}`}
+                  >
+                    {getConsensusMeta(activeReport.summary.consensus).label}
+                  </span>
+                  <span
+                    className={`cluster-pill tone-${getParseStatusMeta(activeReport.summary.parseStatus).tone}`}
+                  >
+                    {getParseStatusMeta(activeReport.summary.parseStatus).label}
+                  </span>
+                  {activeReport.privateTask && (
+                    <span className="cluster-pill tone-muted">
+                      <EyeOff size={11} /> Private
+                    </span>
+                  )}
+                </div>
+
+                <div className="cluster-export-actions">
+                  <button
+                    type="button"
+                    className="btn-secondary btn-xs"
+                    onClick={() => void handleExportCsv()}
+                  >
+                    {copiedFlag === 'csv' ? <Check size={12} /> : <Download size={12} />}
+                    <span>{t('cluster.exportCsv')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-ghost btn-xs"
+                    onClick={() => void handleCopyJson()}
+                  >
+                    {copiedFlag === 'json' ? <Check size={12} /> : <Copy size={12} />}
+                    <span>{t('cluster.copyJson')}</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* VIEW 1: TERMINAL VIEW */}
+              {resultView === 'terminal' && (
+                <div className="cluster-terminal-grid">
+                  {activeReport.results.map((r) => {
+                    const sm = getHostStatusMeta(r.status);
+                    return (
+                      <div key={r.targetKey} className={`cluster-host-card tone-${sm.tone}`}>
+                        <div className="host-card-head">
+                          <div className="cell-host">
+                            <strong>{r.hostLabel}</strong>
+                            <span className={`env-badge env-${r.environment}`}>
+                              {r.environment.toUpperCase()}
+                            </span>
+                            <span className={`cluster-pill tone-${sm.tone}`}>{sm.label}</span>
+                            <span className="cluster-pill tone-muted">{r.channelUsed}</span>
+                            {r.exitCode != null && (
+                              <span className="mono cell-sub">exit {r.exitCode}</span>
+                            )}
+                            {r.exitSignal && (
+                              <span className="cluster-pill tone-danger">{r.exitSignal}</span>
+                            )}
+                            {r.truncated && (
+                              <span className="cluster-pill tone-warn">TRUNCATED</span>
+                            )}
+                          </div>
+                          <div className="row-actions">
+                            <span className="cell-sub mono">{formatDurationMs(r.durationMs)}</span>
+                            {r.hostId &&
+                              (r.status === 'needs_manual_auth' ||
+                                r.status === 'connect_failed' ||
+                                r.status === 'exec_rejected_before_send') && (
+                                <button
+                                  type="button"
+                                  className="btn-secondary btn-xs"
+                                  onClick={() => openHostInTerminal(r.hostId)}
+                                >
+                                  {t('cluster.connectHost')}
+                                </button>
+                              )}
+                          </div>
+                        </div>
+                        {r.error && <div className="cell-error">{r.error}</div>}
+                        {r.stdout && <pre className="cluster-pre">{r.stdout}</pre>}
+                        {r.stderr && (
+                          <pre className="cluster-pre cluster-pre-stderr">{r.stderr}</pre>
+                        )}
+                        {!r.stdout && !r.stderr && !r.error && (
+                          <div className="cell-sub">(empty output)</div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* VIEW 2: AGGREGATED VIEW */}
+              {resultView === 'aggregated' && (
+                <div className="cluster-aggregated">
+                  {activeReport.structured ? (
+                    <>
+                      <div className="cluster-table-controls">
+                        <strong className="lens-title">{activeReport.structured.title}</strong>
+                        <div className="cluster-search-input">
+                          <Search size={12} />
+                          <input
+                            type="text"
+                            value={tableFilter}
+                            onChange={(e) => setTableFilter(e.target.value)}
+                            placeholder={t('cluster.filterTargets')}
+                          />
+                        </div>
+                        <label className="cluster-check">
+                          <input
+                            type="checkbox"
+                            checked={tableAnomaliesOnly}
+                            onChange={(e) => setTableAnomaliesOnly(e.target.checked)}
+                          />
+                          <span>
+                            {t('cluster.anomaliesOnly')} ({activeReport.structured.anomalyRowCount})
+                          </span>
+                        </label>
+                      </div>
+
+                      {activeReport.structured.skippedIncompleteHosts.length > 0 && (
+                        <div className="cluster-warn-banner">
+                          <AlertTriangle size={13} />
+                          <span>
+                            {t('cluster.skippedIncompleteNotice')}:{' '}
+                            {activeReport.structured.skippedIncompleteHosts.join(', ')}
+                          </span>
+                        </div>
+                      )}
+
+                      <div className="cluster-table-wrap">
+                        <table className="cluster-table">
+                          <thead>
+                            <tr>
+                              <th>
+                                <button
+                                  type="button"
+                                  className="th-sort-btn"
+                                  onClick={() => handleHeaderSort('host')}
+                                >
+                                  <span>Host</span>
+                                  <ArrowUpDown size={11} />
+                                </button>
+                              </th>
+                              <th>Status</th>
+                              {activeReport.structured.columns.map((c, idx) => (
+                                <th key={c.key} className={c.numeric ? 'num' : ''}>
+                                  <button
+                                    type="button"
+                                    className="th-sort-btn"
+                                    onClick={() => handleHeaderSort(idx)}
+                                  >
+                                    <span>{c.label}</span>
+                                    <ArrowUpDown size={11} />
+                                  </button>
+                                </th>
+                              ))}
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {sortedStructuredRows.map((row, idx) => (
+                              <tr
+                                key={`${row.targetKey}-${idx}`}
+                                className={`row-tone-${row.severity === 'normal' ? 'ok' : row.severity}`}
+                              >
+                                <td>
+                                  <div className="cell-host">
+                                    <strong>{row.hostLabel}</strong>
+                                    <span className={`env-badge env-${row.environment}`}>
+                                      {row.environment.toUpperCase()}
+                                    </span>
+                                  </div>
+                                </td>
+                                <td>
+                                  {row.severity === 'danger' ? (
+                                    <span
+                                      className="cluster-pill tone-danger"
+                                      title={row.anomalyReason ?? undefined}
+                                    >
+                                      Danger
+                                    </span>
+                                  ) : row.severity === 'warn' ? (
+                                    <span
+                                      className="cluster-pill tone-warn"
+                                      title={row.anomalyReason ?? undefined}
+                                    >
+                                      Warn
+                                    </span>
+                                  ) : (
+                                    <span className="cluster-pill tone-ok">OK</span>
+                                  )}
+                                </td>
+                                {row.cells.map((cell, cIdx) => {
+                                  const isNum =
+                                    activeReport.structured?.columns[cIdx]?.numeric ?? false;
+                                  return (
+                                    <td
+                                      key={cIdx}
+                                      className={`${isNum ? 'num mono' : ''} cell-trunc`}
+                                      title={cell}
+                                    >
+                                      {cell}
+                                    </td>
+                                  );
+                                })}
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </>
+                  ) : (
+                    <div className="cluster-info-note">{t('cluster.fallbackRawNotice')}</div>
+                  )}
+
+                  {/* Output Cluster Groups */}
+                  {activeReport.outputGroups.length > 0 && (
+                    <div className="cluster-groups-section">
+                      <h4>Output Clusters ({activeReport.outputGroups.length})</h4>
+                      {activeReport.summary.consensus === 'split' && (
+                        <div className="cluster-warn-banner">
+                          <AlertTriangle size={13} />
+                          <span>{t('cluster.splitNotice')}</span>
+                        </div>
+                      )}
+                      <div className="cluster-groups-list">
+                        {activeReport.outputGroups.map((g, idx) => (
+                          <div key={idx} className="cluster-group-card">
+                            <div className="host-card-head">
+                              <div className="cell-host">
+                                <span className="cluster-pill tone-info">
+                                  Group #{idx + 1} · {g.count} host(s)
+                                </span>
+                                <span className="cluster-pill tone-muted">{g.channelUsed}</span>
+                                {g.exitCode != null && (
+                                  <span className="mono cell-sub">exit {g.exitCode}</span>
+                                )}
+                                {g.truncated && (
+                                  <span className="cluster-pill tone-warn">TRUNCATED</span>
+                                )}
+                                {g.timedOut && (
+                                  <span className="cluster-pill tone-danger">TIMED OUT</span>
+                                )}
+                              </div>
+                            </div>
+                            <div className="group-hosts-row">
+                              {g.hosts.map((h) => (
+                                <span key={h} className="cluster-pill tone-muted">
+                                  {h}
+                                </span>
+                              ))}
+                            </div>
+                            {g.sampleOutput && <pre className="cluster-pre">{g.sampleOutput}</pre>}
+                            {g.sampleStderr && (
+                              <pre className="cluster-pre cluster-pre-stderr">{g.sampleStderr}</pre>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* VIEW 3: ANOMALY & LCS DIFF VIEW */}
+              {resultView === 'anomaly' && (
+                <div className="cluster-anomaly-view">
+                  {activeReport.summary.consensus === 'split' && (
+                    <div className="cluster-warn-banner">
+                      <AlertTriangle size={13} />
+                      <span>{t('cluster.splitNotice')}</span>
+                    </div>
+                  )}
+
+                  {anomalyResults.length === 0 ? (
+                    <div className="cluster-empty-state">
+                      <CheckCircle2 size={28} strokeWidth={1.5} />
+                      <p>{t('cluster.noAnomalies')}</p>
+                    </div>
+                  ) : (
+                    <div className="cluster-terminal-grid">
+                      {anomalyResults.map((r) => {
+                        const sm = getHostStatusMeta(r.status);
+                        return (
+                          <div key={r.targetKey} className={`cluster-host-card tone-${sm.tone}`}>
+                            <div className="host-card-head">
+                              <div className="cell-host">
+                                <strong>{r.hostLabel}</strong>
+                                <span className={`cluster-pill tone-${sm.tone}`}>{sm.label}</span>
+                                {r.truncated && (
+                                  <span className="cluster-pill tone-warn">TRUNCATED</span>
+                                )}
+                                {activeReport.outliers.includes(r.hostLabel) && (
+                                  <span className="cluster-pill tone-warn">OUTLIER</span>
+                                )}
+                              </div>
+                              <button
+                                type="button"
+                                className="btn-ghost btn-xs"
+                                onClick={() => setDiffCompareKey(r.targetKey)}
+                              >
+                                Diff vs A
+                              </button>
+                            </div>
+                            {r.error && <div className="cell-error">{r.error}</div>}
+                            {r.stdout && <pre className="cluster-pre">{r.stdout}</pre>}
+                            {r.stderr && (
+                              <pre className="cluster-pre cluster-pre-stderr">{r.stderr}</pre>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {/* Interactive LCS Diff Panel */}
+                  {activeReport.results.length >= 2 && (
+                    <div className="cluster-diff-panel">
+                      <div className="cluster-diff-head">
+                        <label className="cluster-field">
+                          <span>{t('cluster.diffBase')}</span>
+                          <select
+                            className="cluster-select"
+                            value={diffBaseKey}
+                            onChange={(e) => setDiffBaseKey(e.target.value)}
+                          >
+                            {activeReport.results.map((r) => (
+                              <option key={r.targetKey} value={r.targetKey}>
+                                {r.hostLabel} ({getHostStatusMeta(r.status).label})
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                        <label className="cluster-field">
+                          <span>{t('cluster.diffCompare')}</span>
+                          <select
+                            className="cluster-select"
+                            value={diffCompareKey}
+                            onChange={(e) => setDiffCompareKey(e.target.value)}
+                          >
+                            {activeReport.results.map((r) => (
+                              <option key={r.targetKey} value={r.targetKey}>
+                                {r.hostLabel} ({getHostStatusMeta(r.status).label})
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                        {diffResult && (
+                          <div className="diff-stats mono">
+                            <span className="diff-stat-add">+{diffResult.added}</span>
+                            <span className="diff-stat-del">-{diffResult.removed}</span>
+                            <span className="cell-sub">={diffResult.unchanged}</span>
+                          </div>
+                        )}
+                      </div>
+                      {diffResult && diffResult.added === 0 && diffResult.removed === 0 ? (
+                        <div className="cluster-info-note">{t('cluster.diffIdentical')}</div>
+                      ) : diffResult ? (
+                        <div className="cluster-diff-body mono">
+                          {diffResult.lines.map((ln, idx) => (
+                            <div key={idx} className={`diff-line diff-${ln.kind}`}>
+                              <span className="diff-ln">{ln.lineA ?? ''}</span>
+                              <span className="diff-ln">{ln.lineB ?? ''}</span>
+                              <span className="diff-sig">
+                                {ln.kind === 'add' ? '+' : ln.kind === 'del' ? '-' : ' '}
+                              </span>
+                              <span className="diff-txt">{ln.text}</span>
+                            </div>
+                          ))}
+                        </div>
+                      ) : null}
+                    </div>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};

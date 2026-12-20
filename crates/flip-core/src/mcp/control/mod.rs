@@ -317,6 +317,16 @@ impl McpRuntime {
         })
     }
 
+    pub fn cluster(&self) -> Arc<ClusterManager> {
+        Arc::clone(&self.cluster)
+    }
+
+    pub fn session_write_locks(
+        &self,
+    ) -> Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> {
+        Arc::clone(&self.session_write_locks)
+    }
+
     pub fn subscribe_approvals(&self) -> broadcast::Receiver<McpApprovalRequest> {
         self.approvals_tx.subscribe()
     }

@@ -22,6 +22,20 @@ use flip_core::cli_install::{
     CliInstallScope, CliInstallStatus, get_cli_install_status, install_cli_entry,
     uninstall_cli_entry,
 };
+use flip_core::cluster::health::{
+    ClusterHealthReport, ClusterHealthRequest, HealthThresholds, collect_cluster_health,
+};
+use flip_core::cluster::runner::{
+    ClusterManager, ClusterRunRequest, ClusterTaskSnapshot, DEFAULT_CLUSTER_CONCURRENCY,
+    MAX_CLUSTER_CONCURRENCY,
+};
+use flip_core::cluster::structured::{
+    BuiltInClusterPreset, ClusterCsvExportMode, builtin_cluster_presets, export_cluster_report_csv,
+};
+use flip_core::cluster::{
+    ClusterActor, ClusterCallSource, ClusterExecMode, ClusterOperationKind, ClusterStrategy,
+    ClusterTaskAuthorization, ClusterTaskReport, FrozenTargetSet, sha256_hex_str,
+};
 use flip_core::crypto::VaultStatus;
 use flip_core::discovery::{
     ContainerDiscoveryResult, ContainerExecRequest, SshAgentOption, TailscaleDiscoveryResult,
@@ -113,6 +127,7 @@ pub struct AppState {
     pub pf: Arc<PortForwardManager>,
     pub recovery: Arc<RecoveryOrchestrator>,
     pub mcp: Arc<McpRuntime>,
+    pub cluster: Arc<ClusterManager>,
     pub ai_gate: Arc<AiOutboundGate>,
     pub allow_exit: Arc<AtomicBool>,
 }
@@ -3336,6 +3351,340 @@ pub fn reveal_in_finder_cmd(path: String) -> Result<(), FlipErrorPayload> {
         let _ = p;
     }
     Ok(())
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterHealthCheckCmdInput {
+    pub group_id: Option<String>,
+    pub host_ids: Option<Vec<String>>,
+    pub session_ids: Option<Vec<String>>,
+    pub include_subgroups: Option<bool>,
+    pub on_demand_connect: Option<bool>,
+    pub sample_true_cpu: Option<bool>,
+    pub max_concurrency: Option<usize>,
+    pub per_host_timeout_secs: Option<u64>,
+    pub thresholds: Option<HealthThresholds>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterRunTaskCmdInput {
+    pub task_id: Option<String>,
+    pub group_id: Option<String>,
+    pub host_ids: Option<Vec<String>>,
+    pub session_ids: Option<Vec<String>>,
+    pub include_subgroups: Option<bool>,
+    pub command: String,
+    pub exec_mode: Option<ClusterExecMode>,
+    pub allow_pty_fallback: Option<bool>,
+    pub on_demand_connect: Option<bool>,
+    pub strategy: Option<ClusterStrategy>,
+    pub fail_fast: Option<bool>,
+    pub max_concurrency: Option<usize>,
+    pub per_host_timeout_secs: Option<u64>,
+    pub max_bytes_per_host: Option<usize>,
+    pub strip_ansi: Option<bool>,
+    /// Explicit GUI confirmation for protected (`Guarded`/`StrictReadonly`) hosts in a host-targeted
+    /// run; issues a short-lived `ClusterTaskAuthorization` scoped strictly to this window, frozen
+    /// target set, command hash, exec mode, and the listed host IDs.
+    pub confirmed_protected_host_ids: Option<Vec<String>>,
+}
+
+fn resolve_cluster_hosts_for_gui(
+    store: &Store,
+    group_id: Option<&str>,
+    host_ids: Option<&[String]>,
+    include_subgroups: bool,
+) -> FlipResult<Vec<HostRecord>> {
+    let all_hosts = store.list_hosts()?;
+    let mut selected: Vec<HostRecord> = if let Some(ids) = host_ids
+        && !ids.is_empty()
+    {
+        let mut by_id: std::collections::HashMap<String, HostRecord> = all_hosts
+            .into_iter()
+            .map(|h| (h.id.clone(), h))
+            .collect();
+        let mut out = Vec::with_capacity(ids.len());
+        let mut seen = HashSet::new();
+        for id in ids {
+            if seen.insert(id.as_str())
+                && let Some(h) = by_id.remove(id)
+            {
+                out.push(h);
+            }
+        }
+        out
+    } else if let Some(gid) = group_id
+        && !gid.trim().is_empty()
+    {
+        let gid = gid.trim();
+        let mut allowed_groups = HashSet::from([gid.to_string()]);
+        if include_subgroups {
+            let groups = store.list_groups()?;
+            loop {
+                let before = allowed_groups.len();
+                for g in &groups {
+                    if let Some(ref parent) = g.parent_group_id
+                        && allowed_groups.contains(parent)
+                    {
+                        allowed_groups.insert(g.id.clone());
+                    }
+                }
+                if allowed_groups.len() == before {
+                    break;
+                }
+            }
+        }
+        all_hosts
+            .into_iter()
+            .filter(|h| {
+                h.group_id
+                    .as_deref()
+                    .is_some_and(|g| allowed_groups.contains(g))
+            })
+            .collect()
+    } else {
+        all_hosts
+    };
+
+    if selected.len() > MAX_CLUSTER_CONCURRENCY {
+        selected.truncate(MAX_CLUSTER_CONCURRENCY);
+    }
+    Ok(selected)
+}
+
+#[tauri::command]
+pub fn cluster_list_presets_cmd() -> Vec<BuiltInClusterPreset> {
+    builtin_cluster_presets()
+}
+
+#[tauri::command]
+pub async fn cluster_health_check_cmd(
+    req: ClusterHealthCheckCmdInput,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<ClusterHealthReport, FlipErrorPayload> {
+    let frozen_set = if let Some(ref sids) = req.session_ids
+        && !sids.is_empty()
+    {
+        let capped: Vec<String> = sids.iter().take(MAX_CLUSTER_CONCURRENCY).cloned().collect();
+        FrozenTargetSet::from_sessions(&state.store, &state.sessions, &capped).map_err(map_err)?
+    } else {
+        let hosts = resolve_cluster_hosts_for_gui(
+            &state.store,
+            req.group_id.as_deref(),
+            req.host_ids.as_deref(),
+            req.include_subgroups.unwrap_or(true),
+        )
+        .map_err(map_err)?;
+        if hosts.is_empty() {
+            return Err(
+                FlipError::InvalidArgument("no matching target hosts for health check".into())
+                    .to_payload(),
+            );
+        }
+        FrozenTargetSet::from_hosts(&state.store, &hosts).map_err(map_err)?
+    };
+
+    let health_req = ClusterHealthRequest {
+        actor: ClusterActor::HumanGui {
+            owner_window: window.label().to_string(),
+        },
+        on_demand_connect: req.on_demand_connect.unwrap_or(false),
+        sample_true_cpu: req.sample_true_cpu.unwrap_or(false),
+        max_concurrency: req
+            .max_concurrency
+            .unwrap_or(DEFAULT_CLUSTER_CONCURRENCY)
+            .clamp(1, MAX_CLUSTER_CONCURRENCY),
+        per_host_timeout: std::time::Duration::from_secs(
+            req.per_host_timeout_secs.unwrap_or(8).clamp(2, 60),
+        ),
+        total_deadline: None,
+        thresholds: req.thresholds.unwrap_or_default(),
+    };
+
+    Ok(collect_cluster_health(
+        Arc::clone(&state.store),
+        Arc::clone(&state.sessions),
+        Arc::new(frozen_set),
+        health_req,
+    )
+    .await)
+}
+
+#[tauri::command]
+pub async fn cluster_run_task_cmd(
+    req: ClusterRunTaskCmdInput,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<ClusterTaskReport, FlipErrorPayload> {
+    let cmd_trim = req.command.trim();
+    if cmd_trim.is_empty() {
+        return Err(FlipError::InvalidArgument("command must not be empty".into()).to_payload());
+    }
+
+    let explicit_sessions = req
+        .session_ids
+        .as_deref()
+        .filter(|s| !s.is_empty());
+
+    let frozen_set = if let Some(sids) = explicit_sessions {
+        let capped: Vec<String> = sids.iter().take(MAX_CLUSTER_CONCURRENCY).cloned().collect();
+        FrozenTargetSet::from_sessions(&state.store, &state.sessions, &capped).map_err(map_err)?
+    } else {
+        let hosts = resolve_cluster_hosts_for_gui(
+            &state.store,
+            req.group_id.as_deref(),
+            req.host_ids.as_deref(),
+            req.include_subgroups.unwrap_or(true),
+        )
+        .map_err(map_err)?;
+        if hosts.is_empty() {
+            return Err(
+                FlipError::InvalidArgument("no matching target hosts for cluster task".into())
+                    .to_payload(),
+            );
+        }
+        FrozenTargetSet::from_hosts(&state.store, &hosts).map_err(map_err)?
+    };
+
+    let is_builtin_preset = builtin_cluster_presets()
+        .iter()
+        .any(|p| p.command == cmd_trim);
+    let exec_mode = req.exec_mode.unwrap_or_else(|| {
+        if explicit_sessions.is_some() {
+            ClusterExecMode::default_for_source(ClusterCallSource::ExplicitSessionIds)
+        } else if is_builtin_preset {
+            ClusterExecMode::default_for_source(ClusterCallSource::GuiBuiltinPreset)
+        } else {
+            ClusterExecMode::default_for_source(ClusterCallSource::GuiFreeformHostBatch)
+        }
+    });
+
+    let task_id = req
+        .task_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(new_uuid_v7);
+    let owner_window = window.label().to_string();
+
+    // Scoped GUI task authorization for explicitly confirmed protected host-targeted runs.
+    // Explicit session targets continue to require per-session temporary unlock!
+    let task_auth = if explicit_sessions.is_none()
+        && let Some(ref confirmed_ids) = req.confirmed_protected_host_ids
+        && !confirmed_ids.is_empty()
+    {
+        let allowed_set: HashSet<String> = confirmed_ids.iter().cloned().collect();
+        Some(ClusterTaskAuthorization::new(
+            task_id.clone(),
+            owner_window.clone(),
+            frozen_set.target_set_hash.clone(),
+            sha256_hex_str(cmd_trim),
+            exec_mode,
+            allowed_set,
+            std::time::Duration::from_secs(300),
+        ))
+    } else {
+        None
+    };
+
+    let run_req = ClusterRunRequest {
+        task_id: Some(task_id),
+        owner_window: owner_window.clone(),
+        actor: ClusterActor::HumanGui { owner_window },
+        op_kind: ClusterOperationKind::CommandExec,
+        command: cmd_trim.to_string(),
+        exec_mode,
+        allow_pty_fallback: req.allow_pty_fallback.unwrap_or(exec_mode == ClusterExecMode::Auto),
+        on_demand_connect: req.on_demand_connect.unwrap_or(false),
+        strategy: req.strategy.unwrap_or(ClusterStrategy::Parallel),
+        fail_fast: req.fail_fast.unwrap_or(false),
+        max_concurrency: req
+            .max_concurrency
+            .unwrap_or(DEFAULT_CLUSTER_CONCURRENCY)
+            .clamp(1, MAX_CLUSTER_CONCURRENCY),
+        per_host_timeout: std::time::Duration::from_secs(
+            req.per_host_timeout_secs.unwrap_or(30).clamp(2, 300),
+        ),
+        total_deadline: None,
+        max_bytes_per_host: req
+            .max_bytes_per_host
+            .unwrap_or(64 * 1024)
+            .clamp(1024, 256 * 1024),
+        strip_ansi: req.strip_ansi.unwrap_or(true),
+        task_auth,
+    };
+
+    let outcome = state
+        .cluster
+        .run_task(
+            Arc::clone(&state.store),
+            Arc::clone(&state.sessions),
+            Arc::new(frozen_set),
+            run_req,
+            Some(state.mcp.session_write_locks()),
+        )
+        .await;
+
+    Ok(outcome.report)
+}
+
+#[tauri::command]
+pub fn cluster_cancel_task_cmd(
+    task_id: String,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> bool {
+    state.cluster.cancel_task(window.label(), &task_id)
+}
+
+#[tauri::command]
+pub fn cluster_get_task_snapshot_cmd(
+    task_id: String,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Option<ClusterTaskSnapshot> {
+    state.cluster.get_task_snapshot(window.label(), &task_id)
+}
+
+#[tauri::command]
+pub fn cluster_list_history_cmd(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Vec<ClusterTaskReport> {
+    state.cluster.history().list_for_window(window.label())
+}
+
+#[tauri::command]
+pub fn cluster_clear_history_cmd(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> usize {
+    state.cluster.history().clear_for_window(window.label())
+}
+
+#[tauri::command]
+pub fn cluster_export_csv_cmd(
+    task_id: Option<String>,
+    mode: Option<ClusterCsvExportMode>,
+    report: Option<ClusterTaskReport>,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<String, FlipErrorPayload> {
+    let resolved_report = if let Some(ref tid) = task_id
+        && let Some(hist_rep) = state.cluster.history().get_for_window(window.label(), tid)
+    {
+        hist_rep
+    } else if let Some(rep) = report {
+        rep
+    } else {
+        return Err(FlipError::NotFound("cluster task report not found".into()).to_payload());
+    };
+    Ok(export_cluster_report_csv(
+        &resolved_report,
+        mode.unwrap_or(ClusterCsvExportMode::Structured),
+    ))
 }
 
 #[cfg(test)]

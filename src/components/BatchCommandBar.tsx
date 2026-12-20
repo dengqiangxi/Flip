@@ -5,6 +5,7 @@ import {
   Code2,
   CornerDownLeft,
   EyeOff,
+  Layers,
   Radio,
   Send,
   Trash2,
@@ -61,6 +62,7 @@ interface BatchCommandBarProps {
     summaryLabel: string,
     rawCommand?: string | null,
   ) => Promise<{ ok: number; failed: number }>;
+  onOpenClusterWorkbench?: (draft: { command: string; sessionIds: string[] }) => void;
   onClose: () => void;
 }
 
@@ -95,6 +97,7 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
   snippets,
   t,
   onSendBatch,
+  onOpenClusterWorkbench,
   onClose,
 }) => {
   const [scope, setScope] = useState<BatchTargetScope>('currentSplit');
@@ -491,6 +494,23 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
           >
             ^C
           </button>
+
+          {onOpenClusterWorkbench && (
+            <button
+              type="button"
+              className="btn-ghost btn-xs"
+              title={t('cluster.openWorkbench')}
+              onClick={() => {
+                onOpenClusterWorkbench({
+                  command: command.trim(),
+                  sessionIds: resolvedTargets.map((x) => x.sessionId),
+                });
+              }}
+            >
+              <Layers size={12} />
+              <span>{t('nav.cluster')}</span>
+            </button>
+          )}
 
           <button
             type="button"

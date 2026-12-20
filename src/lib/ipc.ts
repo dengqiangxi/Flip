@@ -18,6 +18,14 @@ import type {
   BundleValidationReport,
   CliInstallScope,
   CliInstallStatus,
+  BuiltInClusterPreset,
+  ClusterCsvExportMode,
+  ClusterHealthCheckCmdInput,
+  ClusterHealthReport,
+  ClusterRunTaskCmdInput,
+  ClusterTaskProgressEvent,
+  ClusterTaskReport,
+  ClusterTaskSnapshot,
   CommandBlock,
   CommandHistoryRecord,
   ConfirmCloseRequest,
@@ -1544,4 +1552,56 @@ export function sftpResumeTransfer(
     checkpointId,
     sftpId,
   });
+}
+
+// =========================================================================
+// v0.4.0 M4: Cluster Operations Workbench IPC
+// =========================================================================
+
+export function clusterListPresets(): Promise<BuiltInClusterPreset[]> {
+  return invoke<BuiltInClusterPreset[]>('cluster_list_presets_cmd');
+}
+
+export function clusterHealthCheck(
+  req: ClusterHealthCheckCmdInput,
+): Promise<ClusterHealthReport> {
+  return invoke<ClusterHealthReport>('cluster_health_check_cmd', { req });
+}
+
+export function clusterRunTask(req: ClusterRunTaskCmdInput): Promise<ClusterTaskReport> {
+  return invoke<ClusterTaskReport>('cluster_run_task_cmd', { req });
+}
+
+export function clusterCancelTask(taskId: string): Promise<boolean> {
+  return invoke<boolean>('cluster_cancel_task_cmd', { taskId });
+}
+
+export function clusterGetTaskSnapshot(taskId: string): Promise<ClusterTaskSnapshot | null> {
+  return invoke<ClusterTaskSnapshot | null>('cluster_get_task_snapshot_cmd', { taskId });
+}
+
+export function clusterListHistory(): Promise<ClusterTaskReport[]> {
+  return invoke<ClusterTaskReport[]>('cluster_list_history_cmd');
+}
+
+export function clusterClearHistory(): Promise<number> {
+  return invoke<number>('cluster_clear_history_cmd');
+}
+
+export function clusterExportCsv(opts: {
+  taskId?: string | null;
+  mode?: ClusterCsvExportMode;
+  report?: ClusterTaskReport | null;
+}): Promise<string> {
+  return invoke<string>('cluster_export_csv_cmd', {
+    taskId: opts.taskId ?? null,
+    mode: opts.mode ?? 'structured',
+    report: opts.report ?? null,
+  });
+}
+
+export function onClusterTaskProgress(
+  handler: (ev: ClusterTaskProgressEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<ClusterTaskProgressEvent>('cluster_task_progress', (ev) => handler(ev.payload));
 }
