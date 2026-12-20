@@ -811,6 +811,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   />
                 </div>
                 <div className="info-kv">
+                  <span>{t('settings.keepAliveInTray')}</span>
+                  <Switch
+                    checked={Boolean(draft.terminal.keepAliveInTray)}
+                    onChange={(keepAliveInTray) =>
+                      void commit({ ...draft, terminal: { ...draft.terminal, keepAliveInTray } })
+                    }
+                  />
+                </div>
+                {Boolean(draft.terminal.keepAliveInTray) && (
+                  <div className="info-kv" style={{ paddingLeft: 12 }}>
+                    <span>{t('settings.closePrivateOnHide')}</span>
+                    <Switch
+                      checked={draft.terminal.closePrivateOnHide !== false}
+                      onChange={(closePrivateOnHide) =>
+                        void commit({
+                          ...draft,
+                          terminal: { ...draft.terminal, closePrivateOnHide },
+                        })
+                      }
+                    />
+                  </div>
+                )}
+                <div className="info-kv">
                   <span>{t('settings.notifyBgCmd')}</span>
                   <Switch
                     checked={draft.terminal.notifyBackgroundCommand !== false}

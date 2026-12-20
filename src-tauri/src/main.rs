@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
+mod tray;
 
 use std::collections::HashSet;
 use std::fs::OpenOptions;
@@ -62,7 +63,7 @@ fn restore_window_geometry(win: &tauri::WebviewWindow, store: &Store) {
     }
 }
 
-fn capture_window_geometry(win: &tauri::WebviewWindow) -> Option<WindowGeometry> {
+pub(crate) fn capture_window_geometry(win: &tauri::WebviewWindow) -> Option<WindowGeometry> {
     let maximized = win.is_maximized().unwrap_or(false);
     let size = win.inner_size().ok()?;
     let pos = win.outer_position().ok()?;
@@ -342,39 +343,7 @@ fn main() {
                 return;
             }
             if id == "request_quit" {
-                let state = app.state::<AppState>();
-                let confirm_enabled = state
-                    .store
-                    .get_settings()
-                    .map(|s| s.terminal.confirm_on_close)
-                    .unwrap_or(true);
-                let (active_ssh, active_tunnels) = count_active_protected_work(&state);
-                if confirm_enabled
-                    && !state.allow_exit.load(Ordering::SeqCst)
-                    && (active_ssh > 0 || active_tunnels > 0)
-                {
-                    if let Some(win) = app.get_webview_window("main") {
-                        let _ = win.show();
-                        let _ = win.set_focus();
-                    }
-                    let _ = app.emit_to(
-                        "main",
-                        "confirm_close_requested",
-                        serde_json::json!({
-                            "activeSshCount": active_ssh,
-                            "activeTunnelCount": active_tunnels,
-                            "isQuit": true,
-                        }),
-                    );
-                } else {
-                    if let Some(win) = app.get_webview_window("main")
-                        && let Some(geo) = capture_window_geometry(&win)
-                    {
-                        let _ = state.store.save_window_geometry(&geo);
-                    }
-                    state.allow_exit.store(true, Ordering::SeqCst);
-                    app.exit(0);
-                }
+                tray::handle_request_quit(app);
                 return;
             }
             if let Some(win) = focused_win {
@@ -420,11 +389,29 @@ fn main() {
                     if state.allow_exit.load(Ordering::SeqCst) {
                         return;
                     }
-                    let confirm_enabled = state
+                    let term_cfg = state
                         .store
                         .get_settings()
-                        .map(|s| s.terminal.confirm_on_close)
-                        .unwrap_or(true);
+                        .map(|s| s.terminal)
+                        .unwrap_or_default();
+                    if term_cfg.keep_alive_in_tray {
+                        api.prevent_close();
+                        if term_cfg.close_private_on_hide {
+                            let closed_sess = state.sessions.close_private_sessions();
+                            let closed_sftp = state.sftp.close_private_sessions();
+                            if closed_sess > 0 || closed_sftp > 0 {
+                                tracing::info!(
+                                    closed_private_sessions = closed_sess,
+                                    closed_private_sftp = closed_sftp,
+                                    "closed active private sessions upon hiding main window to tray"
+                                );
+                            }
+                        }
+                        let _ = window.hide();
+                        tray::sync_tray(app_handle);
+                        return;
+                    }
+                    let confirm_enabled = term_cfg.confirm_on_close;
                     let (active_ssh, active_tunnels) = count_active_protected_work(&state);
                     if confirm_enabled && (active_ssh > 0 || active_tunnels > 0) {
                         api.prevent_close();
@@ -504,6 +491,9 @@ fn main() {
                 }
             }
 
+            // Sync optional menu-bar tray icon on startup (no-op unless keep_alive_in_tray is enabled)
+            tray::sync_tray(app.handle());
+
             // 1. Forward session state transitions (+ stop or suspend PF rules when host SSH disconnects)
             let handle_ev = app.handle().clone();
             let sessions_ev = Arc::clone(&sessions);
@@ -520,6 +510,7 @@ fn main() {
                         None
                     };
                     let _ = handle_ev.emit("session_state_changed", ev);
+                    tray::refresh_tray_if_enabled(&handle_ev);
                     if let Some((hid, st)) = disconnected_info
                         && !sessions_ev.has_running_ssh_for_host(&hid)
                     {
@@ -675,6 +666,7 @@ fn main() {
             tauri::async_runtime::spawn(async move {
                 while let Ok(ev) = rx_pf.recv().await {
                     let _ = handle_pf.emit("pf_state", ev);
+                    tray::refresh_tray_if_enabled(&handle_pf);
                 }
             });
 
@@ -719,6 +711,7 @@ fn main() {
                                 let _ = win.set_focus();
                             }
                             let _ = handle_mcp_appr.emit("mcp_approval_requested", req);
+                            tray::refresh_tray_if_enabled(&handle_mcp_appr);
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                             let _ = handle_mcp_appr.emit("mcp_approval_resync_required", ());
@@ -735,6 +728,7 @@ fn main() {
                     match rx_mcp_appr_resolved.recv().await {
                         Ok(ev) => {
                             let _ = handle_mcp_appr_resolved.emit("mcp_approval_resolved", ev);
+                            tray::refresh_tray_if_enabled(&handle_mcp_appr_resolved);
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                             let _ =

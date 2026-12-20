@@ -325,6 +325,10 @@ pub fn save_settings(
     }
     state.store.save_settings(&normalized).map_err(map_err)?;
     let _ = app.emit("settings_changed", &normalized);
+    let app_tray = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        crate::tray::sync_tray(&app_tray);
+    });
     Ok(normalized)
 }
 

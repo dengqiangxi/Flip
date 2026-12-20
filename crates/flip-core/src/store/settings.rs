@@ -34,6 +34,13 @@ pub struct TerminalSettings {
     /// Show subtle completion badge / toast when a long (>5s) command finishes in a background tab.
     #[serde(default = "default_true_term")]
     pub notify_background_command: bool,
+    /// Optional v0.5.x menu-bar keep-alive: closing the main window hides it to the tray instead of exiting.
+    /// Defaults to `false` to preserve standard close behavior.
+    #[serde(default)]
+    pub keep_alive_in_tray: bool,
+    /// When `keep_alive_in_tray` hides the main window, automatically terminate active private terminal & SFTP sessions.
+    #[serde(default = "default_true_term")]
+    pub close_private_on_hide: bool,
 }
 
 fn default_true_term() -> bool {
@@ -67,6 +74,8 @@ impl Default for TerminalSettings {
             copy_on_select: false,
             confirm_on_close: true,
             notify_background_command: true,
+            keep_alive_in_tray: false,
+            close_private_on_hide: true,
         }
     }
 }

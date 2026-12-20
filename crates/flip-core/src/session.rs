@@ -3428,6 +3428,29 @@ impl SessionManager {
         Ok(())
     }
 
+    pub fn close_private_sessions(&self) -> usize {
+        let private_ids: Vec<String> = {
+            let guard = self.sessions.lock().unwrap();
+            guard
+                .iter()
+                .filter_map(|(sid, rt)| {
+                    if rt.info.lock().unwrap().private_mode {
+                        Some(sid.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        let mut closed = 0;
+        for sid in private_ids {
+            if self.close_session(&sid).is_ok() {
+                closed += 1;
+            }
+        }
+        closed
+    }
+
     pub fn close_all(&self) {
         let ids: Vec<String> = self.sessions.lock().unwrap().keys().cloned().collect();
         for id in ids {

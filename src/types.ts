@@ -19,6 +19,8 @@ export interface TerminalSettings {
   copyOnSelect?: boolean;
   confirmOnClose?: boolean;
   notifyBackgroundCommand?: boolean;
+  keepAliveInTray?: boolean;
+  closePrivateOnHide?: boolean;
 }
 
 export type UiStyle = 'obsidian' | 'quartz' | 'braun' | 'zen';

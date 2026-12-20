@@ -2701,7 +2701,17 @@ export const App: React.FC = () => {
           case 'next_tab':
             handleSwitchTabDelta(1);
             break;
+          case 'open_ai_ops':
+            setActiveSection('aiOps');
+            break;
           default:
+            if (actionId.startsWith('connect_host:')) {
+              const hostId = actionId.slice('connect_host:'.length);
+              if (hostId) {
+                setActiveSection('terminals');
+                void openSshTab({ hostId });
+              }
+            }
             break;
         }
       }),
@@ -2741,6 +2751,7 @@ export const App: React.FC = () => {
     handleToggleZoomPane,
     handleReloadWindowUi,
     handleSwitchTabDelta,
+    openSshTab,
   ]);
 
   const activeSessionId = useMemo(() => {
