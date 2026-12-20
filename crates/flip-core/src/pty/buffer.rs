@@ -219,6 +219,10 @@ impl SessionBuffer {
         self.inner.lock().unwrap().total_bytes_written
     }
 
+    pub fn is_in_alt_screen(&self) -> bool {
+        self.inner.lock().unwrap().in_alt_screen
+    }
+
     /// Read-only tail snapshot for MCP `read_terminal_output` without disturbing GUI attachment.
     /// Returns `(bytes, total_bytes_written, truncated)`.
     pub fn peek_recent_bytes(&self, max_bytes: usize) -> (Vec<u8>, u64, bool) {

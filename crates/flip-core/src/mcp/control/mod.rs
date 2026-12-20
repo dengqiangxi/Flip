@@ -986,6 +986,18 @@ impl McpRuntime {
                 .unwrap_or(true)
         {
             secondary_scopes.push("sessions:write");
+        } else if tool_name == "get_group_stats"
+            && args
+                .get("sessionIds")
+                .and_then(|v| v.as_array())
+                .is_none_or(|a| a.is_empty())
+            && (args.get("group").is_some() || args.get("hostIds").is_some())
+            && args
+                .get("onDemandConnect")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        {
+            secondary_scopes.push("sessions:write");
         } else if tool_name == "broadcast_sftp_patch" {
             secondary_scopes.push("sftp:read");
             if args
@@ -1137,7 +1149,10 @@ impl McpRuntime {
             // Policy `smart` (default): auto-approve non-destructive host/SFTP connections and
             // provably read-only inspection commands (even pipelines with `|`, `;`, `&&`).
             if policy == "smart" {
-                if matches!(tool, "connect_host" | "open_group_split" | "open_sftp") {
+                if matches!(
+                    tool,
+                    "connect_host" | "open_group_split" | "open_sftp" | "get_group_stats"
+                ) {
                     return Ok(());
                 }
                 if matches!(tool, "run_command" | "broadcast_command")

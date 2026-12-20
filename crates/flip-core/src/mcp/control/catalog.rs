@@ -112,7 +112,7 @@ impl McpRuntime {
             },
             McpToolSpec {
                 name: "get_group_stats".into(),
-                description: "Concurrently collect live CPU, memory, root disk usage, and load average across multiple active SSH sessions (by group, hostIds, or sessionIds) and return a cluster summary highlighting peak CPU/memory/disk nodes.".into(),
+                description: "Concurrently collect live CPU, memory, root disk usage, and load average across multiple active SSH sessions (by group, hostIds, or sessionIds) and return a cluster summary highlighting peak CPU/memory/disk nodes. Set onDemandConnect=true (requires sessions:write scope and PROD approval policy) to probe unconnected saved hosts via non-interactive SSH exec without opening terminal tabs.".into(),
                 scope: "sessions:read".into(),
                 read_only: true,
                 destructive: false,
@@ -126,7 +126,8 @@ impl McpRuntime {
                         "query": { "type": "string", "description": "Filter group hosts by label/address/tag substring" },
                         "tag": { "type": "string", "description": "Filter group hosts by exact tag" },
                         "excludeLabels": { "type": "array", "items": { "type": "string" }, "description": "Exclude hosts matching these labels (e.g. ['gateway'])" },
-                        "maxHosts": { "type": "integer", "minimum": 1, "maximum": 24, "description": "Maximum hosts to sample (default 12, max 24)" }
+                        "maxHosts": { "type": "integer", "minimum": 1, "maximum": 24, "description": "Maximum hosts to sample (default 12, max 24)" },
+                        "onDemandConnect": { "type": "boolean", "description": "Open temporary non-interactive SSH exec connections to probe unconnected saved hosts without creating terminal tabs (default false; requires sessions:write scope and PROD policy approval)" }
                     }
                 }),
             },

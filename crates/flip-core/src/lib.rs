@@ -2,6 +2,7 @@ pub mod ai;
 pub mod bundle;
 pub mod cli;
 pub mod cli_install;
+pub mod cluster;
 pub mod crypto;
 pub mod discovery;
 pub mod error;

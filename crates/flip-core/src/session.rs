@@ -892,31 +892,81 @@ impl SessionManager {
         }
     }
 
-    /// Return any live SSH handle currently held by a `Running` SSH session for `host_id`.
-    pub fn get_ssh_handle_for_host(
+    /// Return the monotonic SSH connection generation for an SSH session (used to detect
+    /// reconnect/re-binding drift in frozen cluster targets).
+    pub fn get_ssh_generation(&self, session_id: &str) -> Option<u64> {
+        let rt = self.get_runtime(session_id).ok()?;
+        match &rt.transport {
+            SessionTransport::Ssh { generation, .. } => Some(generation.load(Ordering::Acquire)),
+            SessionTransport::Local { .. } | SessionTransport::Serial { .. } => None,
+        }
+    }
+
+    /// Strict idle-prompt check for `Auto` mode PTY fallback (v0.4.0 P1-2):
+    /// requires a live, non-private session that is NOT in alternate screen (`vim`/`top`),
+    /// has active Shell Integration, has observed a fresh prompt (`OSC 133;A`), has no active
+    /// running command block, and has no uncommitted user keystrokes since the prompt appeared.
+    pub fn is_pty_idle_for_auto_fallback(&self, session_id: &str) -> bool {
+        let Ok(rt) = self.get_runtime(session_id) else {
+            return false;
+        };
+        let (running, private_mode) = {
+            let info = rt.info.lock().unwrap();
+            (info.state == SessionState::Running, info.private_mode)
+        };
+        if !running || private_mode {
+            return false;
+        }
+        if rt.buffer.is_in_alt_screen() {
+            return false;
+        }
+        rt.osc_tracker.lock().unwrap().is_at_idle_prompt()
+    }
+
+    /// Return a live, NON-PRIVATE SSH handle for `host_id` together with its `(session_id, ssh_generation)`.
+    /// Private sessions are strictly excluded so normal cluster tasks NEVER implicitly ride on a private
+    /// session's SSH transport (v0.4.0 P1-3).
+    pub fn get_non_private_ssh_handle_for_host(
         &self,
         host_id: &str,
-    ) -> Option<Arc<client::Handle<FlipSshHandler>>> {
+    ) -> Option<(String, u64, Arc<client::Handle<FlipSshHandler>>)> {
         let candidates: Vec<Arc<SessionRuntime>> = {
             let map = self.sessions.lock().unwrap();
             map.values().cloned().collect()
         };
         for rt in candidates {
-            let matches_host = {
+            let (matches_host, sid) = {
                 let info = rt.info.lock().unwrap();
-                info.kind == SessionKind::Ssh
-                    && info.state == SessionState::Running
-                    && info.host_id.as_deref() == Some(host_id)
+                (
+                    info.kind == SessionKind::Ssh
+                        && info.state == SessionState::Running
+                        && !info.private_mode
+                        && info.host_id.as_deref() == Some(host_id),
+                    info.session_id.clone(),
+                )
             };
             if matches_host
-                && let SessionTransport::Ssh { ssh_handle, .. } = &rt.transport
+                && let SessionTransport::Ssh {
+                    ssh_handle,
+                    generation,
+                    ..
+                } = &rt.transport
                 && let Some(h) = ssh_handle.lock().unwrap().clone()
                 && !h.is_closed()
             {
-                return Some(h);
+                return Some((sid, generation.load(Ordering::Acquire), h));
             }
         }
         None
+    }
+
+    /// Return any live SSH handle currently held by a `Running` SSH session for `host_id`.
+    pub fn get_ssh_handle_for_host(
+        &self,
+        host_id: &str,
+    ) -> Option<Arc<client::Handle<FlipSshHandler>>> {
+        self.get_non_private_ssh_handle_for_host(host_id)
+            .map(|(_, _, h)| h)
     }
 
     /// Force-disconnect a half-open zombie SSH session detected by active ping probing (v0.3 M1).
@@ -3190,6 +3240,7 @@ impl SessionManager {
             }
             return Ok(());
         }
+        rt.osc_tracker.lock().unwrap().mark_prompt_input_dirty();
         let len = data.len();
         let reserved = rt
             .input_queued_bytes

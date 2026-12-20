@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 
 use crate::bundle::{ExportOptions, ImportStrategy, export_bundle, import_bundle};
+use crate::cluster::{ConnectionIdentitySnapshot, verify_host_connection_identity_unchanged};
 use crate::mcp::policy::{
     ResolvedMcpTargets, build_host_governance_map, is_group_visible_to_deny,
     is_history_record_visible_to_deny, is_pf_rule_visible_to_deny, is_session_log_visible_to_deny,
@@ -21,6 +22,11 @@ use crate::session::{SessionInputActor, SessionState};
 use crate::sftp::{
     MAX_SAFE_INTEGRITY_BYTES, SftpConflictPolicy, SftpSafeWriteOptions, SftpWriteCaller,
 };
+use crate::ssh::client::{
+    RECOVERY_NEEDS_MANUAL_AUTH, SshConnectContext, make_non_interactive_prompt_requester,
+    open_ssh_authenticated_handle, resolve_connect_target,
+};
+use crate::ssh::stats::collect_ssh_host_stats;
 use crate::ssh::types::SshConnectRequest;
 use crate::store::new_uuid_v7;
 
@@ -267,8 +273,15 @@ impl McpRuntime {
             }
             "get_group_stats" => {
                 let explicit_sids = &resolved.explicit_session_ids;
+                let on_demand_connect = explicit_sids.is_empty()
+                    && args
+                        .get("onDemandConnect")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
 
                 let mut targets: Vec<(String, Option<String>, String)> = Vec::new();
+                let mut to_dial: Vec<(crate::store::entities::HostRecord, ConnectionIdentitySnapshot)> =
+                    Vec::new();
                 let mut unconnected: Vec<serde_json::Value> = Vec::new();
                 let matched_hosts_count: usize;
 
@@ -305,11 +318,26 @@ impl McpRuntime {
                             .as_deref()
                             .and_then(|gid| gmap.get(gid))
                             .map(|(_, p)| p.clone());
+                        // Never implicitly reuse a private-mode session's SSH transport (v0.4.0 P1-3)
                         if let Some(sess) = active_sessions.iter().find(|s| {
                             s.host_id.as_deref() == Some(h.id.as_str())
                                 && matches!(s.state, SessionState::Running)
+                                && !s.private_mode
                         }) {
                             targets.push((sess.session_id.clone(), Some(h.id.clone()), h.label.clone()));
+                        } else if on_demand_connect {
+                            match ConnectionIdentitySnapshot::for_host(&self.store, &h.id) {
+                                Ok(snap) => to_dial.push((h.clone(), snap)),
+                                Err(e) => {
+                                    unconnected.push(serde_json::json!({
+                                        "hostId": h.id,
+                                        "hostLabel": h.label,
+                                        "groupPath": gp,
+                                        "address": h.address,
+                                        "error": e.to_string(),
+                                    }));
+                                }
+                            }
                         } else {
                             unconnected.push(serde_json::json!({
                                 "hostId": h.id,
@@ -322,12 +350,115 @@ impl McpRuntime {
                     }
                 }
 
+                // Control Point 4 (v0.4.0 Rev.2.1 P1-1): explicitly enforce approval + post-approval
+                // TOCTOU re-check + frozen connection identity check BEFORE dialing ANY new SSH host!
+                if on_demand_connect && !to_dial.is_empty() {
+                    let dial_lines: Vec<String> = to_dial
+                        .iter()
+                        .map(|(h, _)| {
+                            format!(
+                                "  - {} ({}:{}) [{}]",
+                                h.label,
+                                h.address,
+                                h.port,
+                                h.effective_environment.as_str().to_ascii_uppercase()
+                            )
+                        })
+                        .collect();
+                    let target_title = resolved
+                        .group_arg
+                        .clone()
+                        .unwrap_or_else(|| format!("{} host(s)", to_dial.len()));
+                    let summary = format!(
+                        "On-demand read-only cluster stats probe (no terminal tabs opened):\n{}",
+                        dial_lines.join("\n")
+                    );
+                    if let Err((code, msg)) = self
+                        .confirm_write_op(
+                            client_id,
+                            client_name,
+                            required_scopes,
+                            "get_group_stats",
+                            args,
+                            resolved,
+                            target_title,
+                            None,
+                            summary,
+                            None,
+                            settings.approval_timeout_secs,
+                        )
+                        .await
+                    {
+                        return McpControlRpcResponse::err(code, msg);
+                    }
+
+                    // Verify none of the approved hosts changed connection identity while waiting
+                    for (h, snap) in &to_dial {
+                        if let Err(drift_msg) =
+                            verify_host_connection_identity_unchanged(&self.store, snap)
+                        {
+                            return McpControlRpcResponse::err(
+                                "POLICY_CHANGED_DURING_APPROVAL",
+                                format!(
+                                    "Host '{}' connection identity changed during approval: {drift_msg}",
+                                    h.label
+                                ),
+                            );
+                        }
+                    }
+                }
+
                 let mut join_set = JoinSet::new();
-                for (idx, (sid, host_id, label)) in targets.into_iter().enumerate() {
+                let mut total_spawned = 0usize;
+                for (sid, host_id, label) in targets {
+                    let idx = total_spawned;
+                    total_spawned += 1;
                     let sessions_arc = Arc::clone(&self.sessions);
                     join_set.spawn(async move {
                         let res = sessions_arc.collect_session_host_stats(&sid).await;
-                        (idx, sid, host_id, label, res)
+                        (idx, Some(sid), host_id, label, false, res)
+                    });
+                }
+
+                for (h, _snap) in to_dial {
+                    let idx = total_spawned;
+                    total_spawned += 1;
+                    let store_arc = Arc::clone(&self.store);
+                    let host_id = h.id.clone();
+                    let label = h.label.clone();
+                    join_set.spawn(async move {
+                        let probe_res = async {
+                            let req = SshConnectRequest {
+                                host_id: Some(host_id.clone()),
+                                enable_shell_integration: false,
+                                ..Default::default()
+                            };
+                            let target = resolve_connect_target(&store_arc, &req)?;
+                            let ctx = Arc::new(SshConnectContext {
+                                session_id: format!("mcp-stats-{}", new_uuid_v7()),
+                                store: Arc::clone(&store_arc),
+                                request_prompt: make_non_interactive_prompt_requester(),
+                                emit_log: Arc::new(|_| {}),
+                                emit_stage: Arc::new(|_| {}),
+                                cancel: Arc::new(tokio::sync::Notify::new()),
+                            });
+                            let auth = open_ssh_authenticated_handle(ctx, target).await?;
+                            let handle = Arc::new(auth.handle);
+                            let stats_res = collect_ssh_host_stats(&handle).await;
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(500),
+                                handle.disconnect(
+                                    russh::Disconnect::ByApplication,
+                                    "cluster stats probe finished",
+                                    "en",
+                                ),
+                            )
+                            .await;
+                            drop(auth.chain_guard);
+                            stats_res
+                        }
+                        .await;
+                        (idx, None, Some(host_id), label, true, probe_res)
                     });
                 }
 
@@ -335,8 +466,8 @@ impl McpRuntime {
                     Vec::new();
                 let mut errors: Vec<serde_json::Value> = Vec::new();
                 while let Some(joined) = join_set.join_next().await {
-                    if let Ok((idx, sid, host_id, label, res)) = joined {
-                        match res {
+                    match joined {
+                        Ok((idx, sid_opt, host_id, label, on_demand, res)) => match res {
                             Ok(st) => {
                                 let mem_pct = match (st.mem_used_mib, st.mem_total_mib) {
                                     (Some(used), Some(total)) if total > 0 => {
@@ -345,9 +476,10 @@ impl McpRuntime {
                                     _ => None,
                                 };
                                 let row = serde_json::json!({
-                                    "sessionId": sid,
+                                    "sessionId": sid_opt,
                                     "hostId": host_id,
                                     "hostLabel": label,
+                                    "onDemandConnected": on_demand,
                                     "osName": st.os_name,
                                     "hostname": st.hostname,
                                     "uptimeSecs": st.uptime_secs,
@@ -363,13 +495,23 @@ impl McpRuntime {
                                 collected_rows.push((idx, row, Some(st), label));
                             }
                             Err(e) => {
+                                let err_str = e.to_string();
+                                let needs_manual_auth =
+                                    err_str.contains(RECOVERY_NEEDS_MANUAL_AUTH);
                                 errors.push(serde_json::json!({
-                                    "sessionId": sid,
+                                    "sessionId": sid_opt,
                                     "hostId": host_id,
                                     "hostLabel": label,
-                                    "error": e.to_string(),
+                                    "onDemandConnected": on_demand,
+                                    "needsManualAuth": needs_manual_auth,
+                                    "error": err_str,
                                 }));
                             }
+                        },
+                        Err(join_err) => {
+                            errors.push(serde_json::json!({
+                                "error": format!("stats task terminated abnormally: {join_err}"),
+                            }));
                         }
                     }
                 }

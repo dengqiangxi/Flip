@@ -70,6 +70,25 @@ pub enum McpToolAccessClass {
     LocalOnly,
 }
 
+pub fn classify_mcp_tool_with_args(
+    tool: &str,
+    args: &serde_json::Value,
+) -> McpToolAccessClass {
+    if tool == "get_group_stats"
+        && args
+            .get("sessionIds")
+            .and_then(|v| v.as_array())
+            .is_none_or(|a| a.is_empty())
+        && args
+            .get("onDemandConnect")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    {
+        return McpToolAccessClass::TransportOpenOrResize;
+    }
+    classify_mcp_tool(tool)
+}
+
 pub fn classify_mcp_tool(tool: &str) -> McpToolAccessClass {
     match tool {
         "list_groups"
@@ -700,7 +719,7 @@ pub fn evaluate_mcp_policy(
     args: &serde_json::Value,
     resolved: &ResolvedMcpTargets,
 ) -> McpPolicyDecision {
-    let class = classify_mcp_tool(tool);
+    let class = classify_mcp_tool_with_args(tool, args);
     let has_prod = resolved.has_prod();
     let has_unknown = resolved.has_unknown();
     let max_prot = resolved.max_protection();

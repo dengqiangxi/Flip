@@ -86,6 +86,8 @@ pub struct CoreOscTracker {
     cmd_started_at: Option<Instant>,
     next_block_seq: u64,
     active_block_idx: Option<usize>,
+    prompt_ready: bool,
+    dirty_prompt_input: bool,
     pub status: ShellIntegrationStatus,
 }
 
@@ -103,12 +105,30 @@ impl CoreOscTracker {
             cmd_started_at: None,
             next_block_seq: 1,
             active_block_idx: None,
+            prompt_ready: false,
+            dirty_prompt_input: false,
             status: initial_status,
         }
     }
 
     pub fn is_active(&self) -> bool {
         self.status == ShellIntegrationStatus::Active
+    }
+
+    /// Mark that keystrokes/input were written to the PTY since the last prompt marker,
+    /// so `Auto` PTY fallback will not inject into an uncommitted half-typed command line.
+    pub fn mark_prompt_input_dirty(&mut self) {
+        self.dirty_prompt_input = true;
+    }
+
+    /// True ONLY when Shell Integration is active, a fresh prompt marker (`OSC 133;A` / `4545;ShellPromptBegins`)
+    /// has been observed, no command block is currently executing, and no uncommitted user input has been typed
+    /// since the prompt appeared.
+    pub fn is_at_idle_prompt(&self) -> bool {
+        self.status == ShellIntegrationStatus::Active
+            && self.prompt_ready
+            && self.active_block_idx.is_none()
+            && !self.dirty_prompt_input
     }
 
     pub fn feed(&mut self, bytes: &[u8]) -> (Vec<ShellEvent>, bool) {
@@ -217,9 +237,17 @@ impl CoreOscTracker {
         match parts.next() {
             Some("A") => {
                 self.mark_active(emitted);
+                self.prompt_ready = true;
+                self.dirty_prompt_input = false;
                 false
             }
-            Some("B") => false,
+            Some("B") => {
+                self.mark_active(emitted);
+                if self.active_block_idx.is_none() {
+                    self.prompt_ready = true;
+                }
+                false
+            }
             Some("C") => self.start_command(emitted),
             Some("D") => {
                 let exit = parts
@@ -242,6 +270,8 @@ impl CoreOscTracker {
             false
         } else if body == "ShellPromptBegins" || body == "B" {
             self.mark_active(emitted);
+            self.prompt_ready = true;
+            self.dirty_prompt_input = false;
             false
         } else if body == "CommandStarted" {
             self.start_command(emitted)
@@ -280,6 +310,8 @@ impl CoreOscTracker {
 
     fn start_command(&mut self, emitted: &mut Vec<ShellEvent>) -> bool {
         self.mark_active(emitted);
+        self.prompt_ready = false;
+        self.dirty_prompt_input = false;
         self.cmd_started_at = Some(Instant::now());
         let raw_cmd = self.pending_command.take();
         let (cmd_text, src) = match raw_cmd {
@@ -317,6 +349,8 @@ impl CoreOscTracker {
     }
 
     fn finish_command(&mut self, code: i32, emitted: &mut Vec<ShellEvent>) {
+        // Stay not-prompt-ready until the next explicit prompt marker (OSC 133;A) arrives.
+        self.prompt_ready = false;
         let dur = self
             .cmd_started_at
             .take()
@@ -433,5 +467,32 @@ mod tests {
         assert!(t.blocks[2].secret_filtered);
         assert!(t.blocks[2].command.contains("REDACTED"));
         assert!(!all_events.is_empty());
+    }
+
+    #[test]
+    fn osc_tracker_idle_prompt_rejects_running_dirty_and_unready_states() {
+        let mut t = CoreOscTracker::new("sess-idle".into(), None, ShellIntegrationStatus::Injecting);
+        // Not active yet -> never idle
+        assert!(!t.is_at_idle_prompt());
+
+        // Fresh prompt (OSC 133;A) -> idle!
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        assert!(t.is_at_idle_prompt());
+
+        // User starts typing uncommitted characters -> NOT idle!
+        t.mark_prompt_input_dirty();
+        assert!(!t.is_at_idle_prompt());
+
+        // Command starts (OSC 133;C) -> NOT idle!
+        t.feed(b"\x1b]1337;SetUserVar=flip_command=dmltIG5naW54LmNvbmY=\x07\x1b]133;C\x07");
+        assert!(!t.is_at_idle_prompt());
+
+        // Command exits (OSC 133;D;0), before next prompt arrives -> STILL NOT idle!
+        t.feed(b"\x1b]133;D;0\x07");
+        assert!(!t.is_at_idle_prompt());
+
+        // Next prompt arrives (OSC 133;A) -> idle again!
+        t.feed(b"\x1b]133;A\x07$ ");
+        assert!(t.is_at_idle_prompt());
     }
 }
