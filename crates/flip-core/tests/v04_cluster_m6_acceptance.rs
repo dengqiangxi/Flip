@@ -5,9 +5,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use flip_core::cluster::exec::run_pty_marker_command;
+use flip_core::cluster::health::{ClusterHealthRequest, ClusterHealthStatus, collect_cluster_health};
 use flip_core::cluster::patch::{
     ClusterPatchHostStatus, ClusterPatchManager, ClusterPatchSpec, ExecutePreparedPatchRequest,
-    PendingVerifyOutcome, PrepareClusterPatchRequest,
+    MAX_PREPARED_PATCHES, PendingVerifyOutcome, PrepareClusterPatchRequest,
+    open_or_reuse_non_private_host_sftp,
 };
 use flip_core::cluster::runner::{ClusterManager, ClusterRunRequest};
 use flip_core::cluster::{
@@ -903,4 +906,391 @@ async fn v4_m6_pending_verify_distinguishes_unchanged_and_external_divergence() 
         check2.last_check,
         Some(PendingVerifyOutcome::DivergedExternal { .. })
     ));
+}
+
+// =========================================================================
+// CR Regression Tests: Private SFTP Isolation, Blackhole Dial Cancel/Timeout,
+// Patch Total-Deadline + Prepared Cap, and PTY Lock Wait Cancel/Timeout
+// =========================================================================
+
+fn make_store(dir: &TempDirGuard) -> Arc<Store> {
+    Arc::new(
+        Store::open(
+            &FlipPaths::from_data_dir(dir.0.clone()),
+            Arc::new(InMemoryKeychain::default()),
+        )
+        .unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn cr_private_sftp_session_is_never_reused_by_cluster_patch() {
+    let dir = TempDirGuard::new("cr-priv-sftp");
+    let store = make_store(&dir);
+    let sessions = Arc::new(SessionManager::new());
+    let sftp = Arc::new(SftpManager::new());
+
+    let host = store
+        .save_host(&HostInput {
+            label: "priv-sftp-host".into(),
+            address: "127.0.0.1".into(),
+            port: 1, // unreachable if dial attempted
+            environment: Some(HostEnvironment::Dev),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let fs = Arc::new(Mutex::new(SimpleMockFs {
+        files: BTreeMap::from([("/etc/a.conf".into(), b"v=1\n".to_vec())]),
+        drop_before_apply_rename: false,
+    }));
+
+    // 1. Register an SFTP session marked `private_mode = true`
+    let priv_sftp_id = spawn_simple_sftp(&sftp, Arc::clone(&store), &host.id, Arc::clone(&fs)).await;
+    sftp.set_session_private_mode(&priv_sftp_id, true).unwrap();
+
+    // `find_non_private_sftp_session_for_host` MUST exclude the private session
+    assert_eq!(sftp.find_non_private_sftp_session_for_host(&host.id), None);
+
+    // `open_or_reuse_non_private_host_sftp` MUST NOT return `priv_sftp_id`
+    let err = open_or_reuse_non_private_host_sftp(
+        Arc::clone(&store),
+        Arc::clone(&sessions),
+        Arc::clone(&sftp),
+        &host.id,
+    )
+    .await
+    .expect_err("must not reuse private SFTP session (and port 1 dial must fail)");
+    assert!(!err.contains(&priv_sftp_id));
+
+    // 2. Register a second NON-PRIVATE SFTP session -> MUST reuse ONLY the non-private one!
+    let pub_sftp_id = spawn_simple_sftp(&sftp, Arc::clone(&store), &host.id, Arc::clone(&fs)).await;
+    assert_eq!(
+        sftp.find_non_private_sftp_session_for_host(&host.id).as_deref(),
+        Some(pub_sftp_id.as_str())
+    );
+    let (chosen, created_new) = open_or_reuse_non_private_host_sftp(
+        Arc::clone(&store),
+        Arc::clone(&sessions),
+        Arc::clone(&sftp),
+        &host.id,
+    )
+    .await
+    .expect("should reuse non-private SFTP");
+    assert_eq!(chosen, pub_sftp_id);
+    assert!(!created_new);
+}
+
+#[tokio::test]
+async fn cr_on_demand_ssh_dial_respects_per_host_timeout_and_cancel_without_hanging() {
+    let dir = TempDirGuard::new("cr-blackhole");
+    let store = make_store(&dir);
+    let sessions = Arc::new(SessionManager::new());
+
+    // Blackhole TCP listener: accepts connections and NEVER sends an SSH banner (simulates hung dial)
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let blackhole_port = listener.local_addr().unwrap().port();
+    let _blackhole = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((sock, _)) = listener.accept().await {
+            held.push(sock);
+        }
+    });
+
+    let host = store
+        .save_host(&HostInput {
+            label: "blackhole-01".into(),
+            address: "127.0.0.1".into(),
+            port: blackhole_port,
+            environment: Some(HostEnvironment::Dev),
+            ssh_config: SshConfigData {
+                username: Some("ops".into()),
+                strict_host_key_checking: Some(false),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    let frozen = Arc::new(FrozenTargetSet::from_hosts(&store, &[host]).unwrap());
+    let mgr = Arc::new(ClusterManager::new());
+
+    // 1. Runner on-demand dial MUST honor per_host_timeout (250ms) and return ConnectFailed promptly
+    let t0 = Instant::now();
+    let out1 = mgr
+        .run_task(
+            Arc::clone(&store),
+            Arc::clone(&sessions),
+            Arc::clone(&frozen),
+            ClusterRunRequest {
+                task_id: None,
+                owner_window: "main".into(),
+                actor: ClusterActor::HumanGui {
+                    owner_window: "main".into(),
+                },
+                op_kind: ClusterOperationKind::CommandExec,
+                command: "uname".into(),
+                exec_mode: ClusterExecMode::ExecOnly,
+                allow_pty_fallback: false,
+                on_demand_connect: true,
+                strategy: ClusterStrategy::Parallel,
+                fail_fast: false,
+                max_concurrency: 4,
+                per_host_timeout: Duration::from_millis(250),
+                total_deadline: None,
+                max_bytes_per_host: 4096,
+                strip_ansi: true,
+                task_auth: None,
+            },
+            None,
+        )
+        .await;
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "blackhole dial ignored per_host_timeout: {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(out1.report.results[0].status, ClusterHostStatus::ConnectFailed);
+
+    // 2. Runner on-demand dial with 30s timeout MUST abort immediately when task is cancelled
+    let t1 = Instant::now();
+    let tid = format!("cr-cancel-dial-{}", new_uuid_v7());
+    let mgr_c = Arc::clone(&mgr);
+    let tid_c = tid.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(mgr_c.cancel_task("main", &tid_c));
+    });
+    let out2 = mgr
+        .run_task(
+            Arc::clone(&store),
+            Arc::clone(&sessions),
+            Arc::clone(&frozen),
+            ClusterRunRequest {
+                task_id: Some(tid),
+                owner_window: "main".into(),
+                actor: ClusterActor::HumanGui {
+                    owner_window: "main".into(),
+                },
+                op_kind: ClusterOperationKind::CommandExec,
+                command: "uname".into(),
+                exec_mode: ClusterExecMode::ExecOnly,
+                allow_pty_fallback: false,
+                on_demand_connect: true,
+                strategy: ClusterStrategy::Parallel,
+                fail_fast: false,
+                max_concurrency: 4,
+                per_host_timeout: Duration::from_secs(30),
+                total_deadline: None,
+                max_bytes_per_host: 4096,
+                strip_ansi: true,
+                task_auth: None,
+            },
+            None,
+        )
+        .await;
+    assert!(
+        t1.elapsed() < Duration::from_secs(3),
+        "blackhole dial ignored cancel_task: {:?}",
+        t1.elapsed()
+    );
+    assert_eq!(
+        out2.report.results[0].status,
+        ClusterHostStatus::CancelledBeforeStart
+    );
+
+    // 3. Health probe on-demand dial MUST honor per_host_timeout (250ms) promptly
+    let t2 = Instant::now();
+    let hrep = collect_cluster_health(
+        Arc::clone(&store),
+        Arc::clone(&sessions),
+        Arc::clone(&frozen),
+        ClusterHealthRequest {
+            on_demand_connect: true,
+            per_host_timeout: Duration::from_millis(250),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(
+        t2.elapsed() < Duration::from_secs(3),
+        "health blackhole dial ignored per_host_timeout: {:?}",
+        t2.elapsed()
+    );
+    assert_eq!(hrep.rows[0].status, ClusterHealthStatus::Failed);
+}
+
+#[tokio::test]
+async fn cr_patch_execute_enforces_total_deadline_and_caps_prepared_cache() {
+    let dir = TempDirGuard::new("cr-patch-cap");
+    let store = make_store(&dir);
+    let sessions = Arc::new(SessionManager::new());
+    let sftp = Arc::new(SftpManager::new());
+    let patches = ClusterPatchManager::default();
+
+    let host = store
+        .save_host(&HostInput {
+            label: "cap-host-01".into(),
+            address: "127.0.0.1".into(),
+            port: 22,
+            environment: Some(HostEnvironment::Dev),
+            ..Default::default()
+        })
+        .unwrap();
+    let fs = Arc::new(Mutex::new(SimpleMockFs {
+        files: BTreeMap::from([("/etc/app.conf".into(), b"mode=old\n".to_vec())]),
+        drop_before_apply_rename: false,
+    }));
+    let _sftp_id = spawn_simple_sftp(&sftp, Arc::clone(&store), &host.id, Arc::clone(&fs)).await;
+    let frozen = Arc::new(FrozenTargetSet::from_hosts(&store, &[host]).unwrap());
+    let actor = ClusterActor::HumanGui {
+        owner_window: "main".into(),
+    };
+
+    // 1. Prepare MAX_PREPARED_PATCHES + 2 patches -> oldest MUST be evicted so memory stays bounded
+    let mut patch_ids = Vec::new();
+    for _ in 0..(MAX_PREPARED_PATCHES + 2) {
+        let p = patches
+            .prepare_cluster_patch(
+                Arc::clone(&store),
+                Arc::clone(&sessions),
+                Arc::clone(&sftp),
+                Arc::clone(&frozen),
+                PrepareClusterPatchRequest {
+                    owner_window: "main".into(),
+                    actor: actor.clone(),
+                    remote_path: "/etc/app.conf".into(),
+                    patch_spec: ClusterPatchSpec::Hunks {
+                        hunks: vec![TextPatchHunk {
+                            old_text: "mode=old".into(),
+                            new_text: "mode=new".into(),
+                            replace_all: false,
+                        }],
+                    },
+                    strategy: ClusterStrategy::Serial,
+                    fail_fast: true,
+                    backup: false,
+                    abort_on_precheck_fail: true,
+                    verify_command: None,
+                    verify_exec_mode: ClusterExecMode::ExecOnly,
+                    verify_timeout_secs: 10,
+                    rollback_on_verify_fail: true,
+                    rollback_on_verify_timeout: false,
+                    display_names: HashMap::new(),
+                    keep_new_sftp_open: false,
+                },
+            )
+            .await
+            .expect("prepare");
+        patch_ids.push(p.patch_id);
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    // Oldest prepared patch (index 0) MUST have been evicted!
+    assert!(
+        !patches.discard_prepared_patch("main", &patch_ids[0], &sftp),
+        "oldest prepared patch must be evicted once MAX_PREPARED_PATCHES is exceeded"
+    );
+
+    // 2. Execute latest prepared patch with an already-expired `total_deadline` -> MUST skip host & NOT write file!
+    let latest_id = patch_ids.pop().unwrap();
+    let rep = patches
+        .execute_prepared_patch(
+            Arc::clone(&store),
+            Arc::clone(&sessions),
+            Arc::clone(&sftp),
+            Arc::new(Mutex::new(HashMap::new())),
+            ExecutePreparedPatchRequest {
+                patch_id: latest_id,
+                owner_window: "main".into(),
+                actor,
+                expected_remote_path: Some("/etc/app.conf".into()),
+                expected_target_set_hash: None,
+                allow_without_full_rollback: false,
+                task_auth: None,
+                total_deadline: Some(Instant::now() - Duration::from_secs(1)),
+            },
+        )
+        .await
+        .expect("execute");
+    assert_eq!(rep.succeeded, 0);
+    assert_eq!(rep.skipped, 1);
+    assert_eq!(
+        rep.skipped_hosts[0].status,
+        ClusterPatchHostStatus::SkippedByFailFast
+    );
+    assert_eq!(
+        fs.lock().unwrap().files.get("/etc/app.conf").unwrap(),
+        b"mode=old\n",
+        "expired total_deadline must prevent writing to remote file"
+    );
+}
+
+#[tokio::test]
+async fn cr_pty_lock_wait_honors_cancel_and_timeout_immediately() {
+    let dir = TempDirGuard::new("cr-pty-lock");
+    let store = make_store(&dir);
+    let sessions = Arc::new(SessionManager::new());
+    sessions
+        .configure_shell_integration(Arc::clone(&store), &dir.0)
+        .unwrap();
+
+    let local = sessions
+        .create_local_session(LocalPtyOptions {
+            shell: Some("/bin/sh".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Hold write_lock externally to simulate a long-running earlier command on the same PTY
+    let write_lock = Arc::new(tokio::sync::Mutex::new(()));
+    let _held_guard = write_lock.lock().await;
+
+    // 1. Cancel while blocked on write_lock -> MUST return CancelledBeforeStart immediately
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let submitted = std::sync::atomic::AtomicBool::new(false);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let _ = cancel_tx.send(true);
+    });
+    let t0 = Instant::now();
+    let out_cancel = run_pty_marker_command(
+        Arc::clone(&sessions),
+        Arc::clone(&write_lock),
+        &local.session_id,
+        "echo never_sent",
+        SessionInputActor::AutomatedGui,
+        Duration::from_secs(10),
+        4096,
+        true,
+        cancel_rx,
+        &submitted,
+    )
+    .await;
+    assert!(t0.elapsed() < Duration::from_secs(2));
+    assert_eq!(out_cancel.status, ClusterHostStatus::CancelledBeforeStart);
+    assert!(!submitted.load(Ordering::Acquire));
+
+    // 2. Timeout while blocked on write_lock -> MUST return TimedOut promptly without sending
+    let (_cancel_tx2, cancel_rx2) = tokio::sync::watch::channel(false);
+    let submitted2 = std::sync::atomic::AtomicBool::new(false);
+    let t1 = Instant::now();
+    let out_to = run_pty_marker_command(
+        Arc::clone(&sessions),
+        Arc::clone(&write_lock),
+        &local.session_id,
+        "echo never_sent",
+        SessionInputActor::AutomatedGui,
+        Duration::from_millis(120),
+        4096,
+        true,
+        cancel_rx2,
+        &submitted2,
+    )
+    .await;
+    assert!(t1.elapsed() < Duration::from_secs(2));
+    assert_eq!(out_to.status, ClusterHostStatus::TimedOut);
+    assert!(!submitted2.load(Ordering::Acquire));
+
+    drop(_held_guard);
+    sessions.close_all();
 }

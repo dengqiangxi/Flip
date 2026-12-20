@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::{Id as TaskId, JoinSet};
 
+use crate::cluster::exec::{DialSshError, dial_non_interactive_ssh_handle};
 use crate::cluster::runner::{DEFAULT_CLUSTER_CONCURRENCY, MAX_CLUSTER_CONCURRENCY};
 use crate::cluster::{
     ClusterActor, ClusterExecMode, ClusterOperationKind, FrozenClusterTarget, FrozenTargetSet,
@@ -26,14 +27,9 @@ use crate::cluster::{
 };
 use crate::error::FlipError;
 use crate::session::SessionManager;
-use crate::ssh::client::{
-    RECOVERY_NEEDS_MANUAL_AUTH, SshConnectContext, make_non_interactive_prompt_requester,
-    open_ssh_authenticated_handle, resolve_connect_target,
-};
 use crate::ssh::stats::{RemoteHostStats, collect_cluster_host_stats};
-use crate::ssh::types::SshConnectRequest;
 use crate::store::entities::HostEnvironment;
-use crate::store::{Store, new_uuid_v7, now_iso_utc};
+use crate::store::{Store, now_iso_utc};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -386,7 +382,37 @@ pub async fn collect_cluster_health(
         let cancel_c = cancel_rx.clone();
 
         let abort_handle = join_set.spawn(async move {
-            let _permit = sem_c.acquire_owned().await.ok();
+            let deadline_fut = async {
+                if let Some(dl) = req_c.total_deadline {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            let _permit = tokio::select! {
+                biased;
+                _ = deadline_fut => {
+                    return ClusterHealthHostRow {
+                        index: target_c.index,
+                        target_key: target_c.target_key.clone(),
+                        host_id: target_c.host_id.clone(),
+                        session_id: target_c.session_id.clone(),
+                        host_label: target_c.host_label.clone(),
+                        address: target_c.connection_identity.address.clone(),
+                        environment: target_c.environment,
+                        on_demand_connected: false,
+                        status: ClusterHealthStatus::Failed,
+                        stats: None,
+                        mem_usage_pct: None,
+                        max_disk_pct: None,
+                        max_disk_mount: None,
+                        alerts: Vec::new(),
+                        duration_ms: 0,
+                        error: Some("overall health check time budget exceeded while waiting for concurrency slot".into()),
+                    };
+                }
+                p = sem_c.acquire_owned() => p.ok(),
+            };
             probe_single_health_target(store_c, sessions_c, frozen_c, target_c, &req_c, cancel_c)
                 .await
         });
@@ -541,6 +567,7 @@ async fn probe_single_health_target(
     let mut used_sid = target.session_id.clone();
     let mut on_demand_connected = false;
 
+    let host_deadline = Instant::now() + effective_timeout;
     let ssh_handle = if let Some(ref sid) = target.session_id {
         match sessions.get_ssh_handle(sid) {
             Some(h) if !h.is_closed() => h,
@@ -558,45 +585,37 @@ async fn probe_single_health_target(
             used_sid = Some(sid);
             h
         } else if req.on_demand_connect {
-            let connect_req = SshConnectRequest {
-                host_id: Some(hid.clone()),
-                enable_shell_integration: false,
-                ..Default::default()
-            };
-            let resolved_target = match resolve_connect_target(&store, &connect_req) {
-                Ok(t) => t,
-                Err(e) => {
-                    return mk_row(
-                        ClusterHealthStatus::Failed,
-                        None,
-                        true,
-                        Some(e.to_string()),
-                    );
-                }
-            };
-            let ctx = Arc::new(SshConnectContext {
-                session_id: format!("cluster-health-{}", new_uuid_v7()),
-                store: Arc::clone(&store),
-                request_prompt: make_non_interactive_prompt_requester(),
-                emit_log: Arc::new(|_| {}),
-                emit_stage: Arc::new(|_| {}),
-                cancel: Arc::new(tokio::sync::Notify::new()),
-            });
-            match open_ssh_authenticated_handle(ctx, resolved_target).await {
+            match dial_non_interactive_ssh_handle(
+                Arc::clone(&store),
+                hid,
+                "cluster-health",
+                host_deadline,
+                cancel_rx.clone(),
+            )
+            .await
+            {
                 Ok(auth) => {
                     let h = Arc::new(auth.handle);
                     temp_handle_to_close = Some((Arc::clone(&h), auth.chain_guard));
                     on_demand_connected = true;
                     h
                 }
-                Err(e) => {
-                    let msg = e.to_string();
-                    let status = if msg.contains(RECOVERY_NEEDS_MANUAL_AUTH) {
-                        ClusterHealthStatus::NeedsManualAuth
-                    } else {
-                        ClusterHealthStatus::Failed
-                    };
-                    return mk_row(status, None, true, Some(msg));
+                Err(DialSshError::NeedsManualAuth(msg)) => {
+                    return mk_row(ClusterHealthStatus::NeedsManualAuth, None, true, Some(msg));
+                }
+                Err(DialSshError::TimedOut(msg)) => {
+                    return mk_row(ClusterHealthStatus::Failed, None, true, Some(msg));
+                }
+                Err(DialSshError::Cancelled) => {
+                    return mk_row(
+                        ClusterHealthStatus::Failed,
+                        None,
+                        true,
+                        Some("health check cancelled while dialing SSH host".into()),
+                    );
+                }
+                Err(DialSshError::Failed(msg)) => {
+                    return mk_row(ClusterHealthStatus::Failed, None, true, Some(msg));
                 }
             }
         } else {
@@ -616,10 +635,32 @@ async fn probe_single_health_target(
         );
     };
 
+    let remaining_probe_timeout = host_deadline.saturating_duration_since(Instant::now());
+    if remaining_probe_timeout.is_zero() {
+        if let Some((temp_h, chain_guard)) = temp_handle_to_close {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(300),
+                temp_h.disconnect(
+                    russh::Disconnect::ByApplication,
+                    "cluster health timeout",
+                    "en",
+                ),
+            )
+            .await;
+            drop(chain_guard);
+        }
+        return mk_row(
+            ClusterHealthStatus::Failed,
+            used_sid,
+            on_demand_connected,
+            Some("per-host health probe timeout exhausted during SSH connect".into()),
+        );
+    }
+
     let res = collect_cluster_host_stats(
         &ssh_handle,
         req.sample_true_cpu,
-        effective_timeout,
+        remaining_probe_timeout,
         cancel_rx,
     )
     .await;

@@ -632,6 +632,19 @@ impl SftpManager {
         Ok(())
     }
 
+    /// Return the `sftp_id` of an active NON-PRIVATE SFTP session for `host_id`.
+    /// Private sessions (e.g., opened from a private terminal) are strictly excluded so normal
+    /// cluster patch / rollback / verification tasks never implicitly reuse them.
+    pub fn find_non_private_sftp_session_for_host(&self, host_id: &str) -> Option<String> {
+        let map = self.sessions.lock().unwrap();
+        map.values()
+            .find(|active| {
+                active.info.host_id.as_deref() == Some(host_id)
+                    && !active.private_mode.load(Ordering::Acquire)
+            })
+            .map(|active| active.info.sftp_id.clone())
+    }
+
     /// Resolve effective host environment (`dev` | `staging` | `unknown` | `prod`) from Schema v6
     /// `hosts.environment` / ancestor `groups.environment` inheritance.
     pub fn resolve_session_env(&self, sftp_id: &str) -> SftpWriteEnv {

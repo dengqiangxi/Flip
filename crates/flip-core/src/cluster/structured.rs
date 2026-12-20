@@ -487,7 +487,7 @@ fn parse_docker_ps_output(stdout: &str) -> ParsedHostResult {
                 return None;
             }
             let (sev, reason) = docker_severity(&state, &status);
-            let short_id = if id.len() > 12 { &id[..12] } else { &id };
+            let short_id: String = id.chars().take(12).collect();
             rows.push((
                 sev,
                 reason,
@@ -497,7 +497,7 @@ fn parse_docker_ps_output(stdout: &str) -> ParsedHostResult {
                     safe_cell(&state),
                     safe_cell(&status),
                     safe_cell(&ports),
-                    safe_cell(short_id),
+                    safe_cell(&short_id),
                 ],
             ));
         }
@@ -947,7 +947,7 @@ fn parse_ss_output(stdout: &str) -> ParsedHostResult {
                 continue;
             }
             (
-                "tcp",
+                "-",
                 parts[0],
                 parts[3],
                 parts[4],
@@ -982,6 +982,16 @@ fn parse_free_output(stdout: &str) -> ParsedHostResult {
     if lines.len() < 2 || !lines[0].contains("total") || !lines[0].contains("used") {
         return None;
     }
+    let header_cols: Vec<String> = lines[0]
+        .split_whitespace()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    // Row tokens start with `Mem:`/`Swap:` at index 0, so header col `i` maps to `parts[i + 1]`.
+    let avail_part_idx = header_cols
+        .iter()
+        .position(|c| c == "available")
+        .map(|i| i + 1)
+        .unwrap_or(6);
     let columns = vec![
         col("type", "Type", false),
         col("total", "Total", true),
@@ -1000,7 +1010,7 @@ fn parse_free_output(stdout: &str) -> ParsedHostResult {
         let total = parts[1];
         let used = parts[2];
         let free = parts[3];
-        let avail = parts.get(6).copied().unwrap_or("-");
+        let avail = parts.get(avail_part_idx).copied().unwrap_or("-");
 
         let pct = match (total.parse::<f64>(), used.parse::<f64>()) {
             (Ok(t), Ok(u)) if t > 0.0 => Some(((u / t) * 1000.0).round() / 10.0),
@@ -1662,5 +1672,29 @@ app       9999  0.0  0.0      0     0 ?        Z    10:05   0:00 [defunct] <defu
         assert!(csv.contains("'+SUM(A1:A2)"));
         assert!(csv.contains("'-1+1"));
         assert!(csv.contains("'@evil"));
+    }
+
+    #[test]
+    fn parser_edge_cases_utf8_docker_id_free_wide_and_ss_without_netid() {
+        // 1. Docker JSON with multi-byte UTF-8 ID must never panic on char boundary
+        let utf8_docker = "{\"ID\":\"容器编号一二三四五六七八九十\",\"Names\":\"cn-app\",\"Image\":\"nginx\",\"State\":\"running\",\"Status\":\"Up 1m\",\"Ports\":\"\"}";
+        let mut dres = vec![mk_host_result("cn-01", ClusterHostStatus::Succeeded, false, utf8_docker)];
+        let (dst, dtbl) = parse_cluster_results_structured("docker ps --format '{{json .}}'", &mut dres);
+        assert_eq!(dst, ClusterParseStatus::Parsed);
+        assert_eq!(dtbl.unwrap().rows[0].cells[5].chars().count(), 12);
+
+        // 2. `ss -ulnp` without Netid column should report `-` rather than mislabeling as `tcp`
+        let ss_udp = "State   Recv-Q Send-Q Local Address:Port Peer Address:Port Process\nUNCONN  0      0      0.0.0.0:53         0.0.0.0:*         users:((\"dnsmasq\",pid=99,fd=4))\n";
+        let mut sres = vec![mk_host_result("dns-01", ClusterHostStatus::Succeeded, false, ss_udp)];
+        let (sst, stbl) = parse_cluster_results_structured("ss -ulnp", &mut sres);
+        assert_eq!(sst, ClusterParseStatus::Parsed);
+        assert_eq!(stbl.unwrap().rows[0].cells[0], "-");
+
+        // 3. `free -w` splits buffers and cache into two columns, shifting `available` to index 7
+        let free_w = "              total        used        free      shared     buffers       cache   available\nMem:          16000        4000        8000         100         500        3500       11500\n";
+        let mut fres = vec![mk_host_result("mem-01", ClusterHostStatus::Succeeded, false, free_w)];
+        let (fst, ftbl) = parse_cluster_results_structured("free -w", &mut fres);
+        assert_eq!(fst, ClusterParseStatus::Parsed);
+        assert_eq!(ftbl.unwrap().rows[0].cells[4], "11500");
     }
 }

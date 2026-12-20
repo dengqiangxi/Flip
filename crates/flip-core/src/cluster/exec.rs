@@ -26,8 +26,12 @@ use crate::mcp::control::cluster::BoundedMarkerCollector;
 use crate::mcp::strip_ansi_and_osc;
 use crate::redact::redact_text;
 use crate::session::{SessionInputActor, SessionManager, SessionState};
-use crate::ssh::client::FlipSshHandler;
-use crate::store::new_uuid_v7;
+use crate::ssh::client::{
+    AuthenticatedSshHandle, FlipSshHandler, RECOVERY_NEEDS_MANUAL_AUTH, SshConnectContext,
+    make_non_interactive_prompt_requester, open_ssh_authenticated_handle, resolve_connect_target,
+};
+use crate::ssh::types::SshConnectRequest;
+use crate::store::{Store, new_uuid_v7};
 
 /// Capture slack above `max_bytes` so ANSI stripping and redaction of secrets straddling the
 /// truncation boundary see complete tokens before final head truncation.
@@ -116,15 +120,22 @@ pub(crate) fn finalize_stream_with_redaction(
     let cleaned = cleaned.trim_end_matches('\n');
 
     let (raw_prefix, raw_cut) = truncate_utf8_head(cleaned, max_bytes);
-    let truncated = raw_overflowed || raw_cut;
-
     // Redact across the FULL captured buffer (including slack past `max_bytes`) BEFORE final head
     // truncation so a secret straddling the `max_bytes` boundary is redacted cleanly without leaking
     // a partial prefix.
     let redacted_full = redact_text(cleaned, &[]).redacted_text;
-    let (redacted_prefix, _) = truncate_utf8_head(&redacted_full, max_bytes);
+    let (redacted_prefix, redacted_cut) = truncate_utf8_head(&redacted_full, max_bytes);
+    let truncated = raw_overflowed || raw_cut || redacted_cut;
 
     (raw_prefix, redacted_prefix, truncated)
+}
+
+fn finalize_pty_captured(raw_captured: &str, raw_trunc: bool, max_bytes: usize) -> (String, String, bool) {
+    let (raw_prefix, cut) = truncate_utf8_head(raw_captured, max_bytes);
+    let redacted_full = redact_text(raw_captured, &[]).redacted_text;
+    let (display_prefix, redacted_cut) = truncate_utf8_head(&redacted_full, max_bytes);
+    let truncated = raw_trunc || cut || redacted_cut;
+    (raw_prefix, display_prefix, truncated)
 }
 
 pub(crate) fn compute_pre_redaction_compare_hash(
@@ -157,7 +168,7 @@ pub(crate) fn compute_pre_redaction_compare_hash(
     HEXLOWER.encode(&h.finalize())
 }
 
-async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+pub(crate) async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
     if *rx.borrow() {
         return;
     }
@@ -167,6 +178,85 @@ async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
         }
     }
     std::future::pending::<()>().await;
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum DialSshError {
+    Cancelled,
+    TimedOut(String),
+    NeedsManualAuth(String),
+    Failed(String),
+}
+
+/// Open a temporary non-interactive SSH handle bounded strictly by `deadline` and `cancel_rx`,
+/// bridging task cancellation into `SshConnectContext.cancel` so blackholed TCP/SSH handshakes
+/// abort immediately instead of hanging past per-host or MCP overall deadlines.
+pub(crate) async fn dial_non_interactive_ssh_handle(
+    store: Arc<Store>,
+    host_id: &str,
+    session_prefix: &str,
+    deadline: Instant,
+    mut cancel_rx: watch::Receiver<bool>,
+) -> Result<AuthenticatedSshHandle, DialSshError> {
+    if *cancel_rx.borrow() {
+        return Err(DialSshError::Cancelled);
+    }
+    if Instant::now() >= deadline {
+        return Err(DialSshError::TimedOut(
+            "time budget exceeded before dialing SSH host".into(),
+        ));
+    }
+
+    let connect_req = SshConnectRequest {
+        host_id: Some(host_id.to_string()),
+        enable_shell_integration: false,
+        ..Default::default()
+    };
+    let resolved_target = resolve_connect_target(&store, &connect_req)
+        .map_err(|e| DialSshError::Failed(e.to_string()))?;
+
+    let cancel_notify = Arc::new(tokio::sync::Notify::new());
+    let ctx = Arc::new(SshConnectContext {
+        session_id: format!("{session_prefix}-{}", new_uuid_v7()),
+        store,
+        request_prompt: make_non_interactive_prompt_requester(),
+        emit_log: Arc::new(|_| {}),
+        emit_stage: Arc::new(|_| {}),
+        cancel: Arc::clone(&cancel_notify),
+    });
+
+    let mut dial_fut = Box::pin(open_ssh_authenticated_handle(ctx, resolved_target));
+    let mut bridge_cancel_rx = cancel_rx.clone();
+    let bridge_notify = Arc::clone(&cancel_notify);
+    let bridge_task = tokio::spawn(async move {
+        wait_cancelled(&mut bridge_cancel_rx).await;
+        bridge_notify.notify_waiters();
+    });
+
+    let res = tokio::select! {
+        biased;
+        _ = wait_cancelled(&mut cancel_rx) => {
+            cancel_notify.notify_waiters();
+            Err(DialSshError::Cancelled)
+        }
+        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+            cancel_notify.notify_waiters();
+            Err(DialSshError::TimedOut("SSH connect timed out".into()))
+        }
+        dial_res = &mut dial_fut => match dial_res {
+            Ok(auth) => Ok(auth),
+            Err(e) => {
+                let msg = e.to_string();
+                if msg.contains(RECOVERY_NEEDS_MANUAL_AUTH) {
+                    Err(DialSshError::NeedsManualAuth(msg))
+                } else {
+                    Err(DialSshError::Failed(msg))
+                }
+            }
+        }
+    };
+    bridge_task.abort();
+    res
 }
 
 /// Execute a command on an independent SSH `exec` channel with strict RFC 4254 §5.3 / §6.10
@@ -256,7 +346,57 @@ pub async fn run_ssh_exec_command(
     // Stage B: Mark submitted BEFORE sending `exec(true, command)` so any panic/disconnect
     // after this point is strictly treated as OutcomeUnknown (never auto-retried).
     submitted_flag.store(true, Ordering::Release);
-    if let Err(e) = channel.exec(true, command).await {
+    let exec_send_res = tokio::select! {
+        biased;
+        _ = wait_cancelled(&mut cancel_rx) => {
+            let _ = tokio::time::timeout(Duration::from_millis(200), channel.close()).await;
+            return SingleExecOutput {
+                status: ClusterHostStatus::CancelledOutcomeUnknown,
+                channel_used: ClusterChannelUsed::Exec,
+                exit_code: None,
+                exit_signal: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                stdout_truncated: false,
+                stderr_truncated: false,
+                truncated: false,
+                raw_compare_hash: compute_pre_redaction_compare_hash(
+                    ClusterChannelUsed::Exec,
+                    None,
+                    None,
+                    "",
+                    "cancelled during exec submission",
+                ),
+                duration_ms: started.elapsed().as_millis() as u64,
+                error: Some("task cancelled while submitting SSH exec request (remote outcome unknown)".into()),
+            };
+        }
+        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+            let _ = tokio::time::timeout(Duration::from_millis(200), channel.close()).await;
+            return SingleExecOutput {
+                status: ClusterHostStatus::TimedOut,
+                channel_used: ClusterChannelUsed::Exec,
+                exit_code: None,
+                exit_signal: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                stdout_truncated: false,
+                stderr_truncated: false,
+                truncated: false,
+                raw_compare_hash: compute_pre_redaction_compare_hash(
+                    ClusterChannelUsed::Exec,
+                    None,
+                    None,
+                    "",
+                    "timed out submitting exec",
+                ),
+                duration_ms: started.elapsed().as_millis() as u64,
+                error: Some(format!("SSH exec timed out after {}ms while submitting request", timeout.as_millis())),
+            };
+        }
+        res = channel.exec(true, command) => res,
+    };
+    if let Err(e) = exec_send_res {
         let _ = tokio::time::timeout(Duration::from_millis(200), channel.close()).await;
         return SingleExecOutput {
             status: ClusterHostStatus::OutcomeUnknown,
@@ -467,7 +607,7 @@ pub async fn run_pty_marker_command(
     timeout: Duration,
     max_bytes: usize,
     strip_ansi: bool,
-    cancel_rx: watch::Receiver<bool>,
+    mut cancel_rx: watch::Receiver<bool>,
     submitted_flag: &AtomicBool,
 ) -> SingleExecOutput {
     let started = Instant::now();
@@ -493,6 +633,8 @@ pub async fn run_pty_marker_command(
         error: Some(msg),
     };
 
+    let deadline = started + timeout.max(Duration::from_millis(50));
+
     if *cancel_rx.borrow() {
         return mk_err(
             ClusterHostStatus::CancelledBeforeStart,
@@ -500,11 +642,32 @@ pub async fn run_pty_marker_command(
         );
     }
 
-    let _guard = write_lock.lock().await;
+    let _guard = tokio::select! {
+        biased;
+        _ = wait_cancelled(&mut cancel_rx) => {
+            return mk_err(
+                ClusterHostStatus::CancelledBeforeStart,
+                "task cancelled while waiting for PTY session lock".into(),
+            );
+        }
+        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+            return mk_err(
+                ClusterHostStatus::TimedOut,
+                format!("timed out after {}ms waiting for PTY session lock", timeout.as_millis()),
+            );
+        }
+        g = write_lock.lock() => g,
+    };
     if *cancel_rx.borrow() {
         return mk_err(
             ClusterHostStatus::CancelledBeforeStart,
             "task cancelled before sending PTY command".into(),
+        );
+    }
+    if Instant::now() >= deadline {
+        return mk_err(
+            ClusterHostStatus::TimedOut,
+            format!("timed out after {}ms before sending PTY command", timeout.as_millis()),
         );
     }
 
@@ -540,7 +703,6 @@ pub async fn run_pty_marker_command(
         return mk_err(status, code_str);
     }
 
-    let deadline = Instant::now() + timeout.max(Duration::from_millis(50));
     let mut offset = start_off;
     // Capture with extra slack so secrets straddling `max_bytes` get redacted completely before cut
     let capture_budget = max_bytes.saturating_add(EXEC_CAPTURE_SLACK_BYTES);
@@ -549,9 +711,8 @@ pub async fn run_pty_marker_command(
     while Instant::now() < deadline {
         if *cancel_rx.borrow() {
             let (raw_captured, raw_trunc) = collector.finish(strip_ansi);
-            let (raw_prefix, cut) = truncate_utf8_head(&raw_captured, max_bytes);
-            let (display_prefix, _) = truncate_utf8_head(&redact_text(&raw_captured, &[]).redacted_text, max_bytes);
-            let truncated = raw_trunc || cut;
+            let (raw_prefix, display_prefix, truncated) =
+                finalize_pty_captured(&raw_captured, raw_trunc, max_bytes);
             return SingleExecOutput {
                 status: ClusterHostStatus::CancelledOutcomeUnknown,
                 channel_used: ClusterChannelUsed::Pty,
@@ -584,9 +745,8 @@ pub async fn run_pty_marker_command(
             )
         {
             let (raw_captured, raw_trunc) = collector.finish(strip_ansi);
-            let (raw_prefix, cut) = truncate_utf8_head(&raw_captured, max_bytes);
-            let (display_prefix, _) = truncate_utf8_head(&redact_text(&raw_captured, &[]).redacted_text, max_bytes);
-            let truncated = raw_trunc || cut;
+            let (raw_prefix, display_prefix, truncated) =
+                finalize_pty_captured(&raw_captured, raw_trunc, max_bytes);
             return SingleExecOutput {
                 status: ClusterHostStatus::OutcomeUnknown,
                 channel_used: ClusterChannelUsed::Pty,
@@ -613,10 +773,8 @@ pub async fn run_pty_marker_command(
             offset = next_off;
             if let Some(parsed_code) = collector.push_chunk(&chunk, gap) {
                 let (raw_captured, raw_trunc) = collector.finish(strip_ansi);
-                let (raw_prefix, cut) = truncate_utf8_head(&raw_captured, max_bytes);
-                let (display_prefix, _) =
-                    truncate_utf8_head(&redact_text(&raw_captured, &[]).redacted_text, max_bytes);
-                let truncated = raw_trunc || cut;
+                let (raw_prefix, display_prefix, truncated) =
+                    finalize_pty_captured(&raw_captured, raw_trunc, max_bytes);
                 let (status, error) = if parsed_code == 0 {
                     (ClusterHostStatus::Succeeded, None)
                 } else {
@@ -647,13 +805,17 @@ pub async fn run_pty_marker_command(
                 };
             }
         }
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        let poll_until = (Instant::now() + Duration::from_millis(30)).min(deadline);
+        tokio::select! {
+            biased;
+            _ = wait_cancelled(&mut cancel_rx) => {}
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(poll_until)) => {}
+        }
     }
 
     let (raw_captured, raw_trunc) = collector.finish(strip_ansi);
-    let (raw_prefix, cut) = truncate_utf8_head(&raw_captured, max_bytes);
-    let (display_prefix, _) = truncate_utf8_head(&redact_text(&raw_captured, &[]).redacted_text, max_bytes);
-    let truncated = raw_trunc || cut;
+    let (raw_prefix, display_prefix, truncated) =
+        finalize_pty_captured(&raw_captured, raw_trunc, max_bytes);
     SingleExecOutput {
         status: ClusterHostStatus::TimedOut,
         channel_used: ClusterChannelUsed::Pty,
@@ -673,5 +835,23 @@ pub async fn run_pty_marker_command(
         ),
         duration_ms: started.elapsed().as_millis() as u64,
         error: Some(format!("PTY command timed out after {}ms", timeout.as_millis())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redaction_expansion_past_max_bytes_marks_truncated_honestly() {
+        // `password=ab` (11 bytes) redacts to `password=[REDACTED]` (19 bytes), exceeding max_bytes=14.
+        let raw = b"password=ab";
+        let (_raw_prefix, redacted_prefix, truncated) =
+            finalize_stream_with_redaction(raw, false, 14, false);
+        assert!(redacted_prefix.len() <= 14);
+        assert!(
+            truncated,
+            "redacted display output clipped to max_bytes must set truncated=true"
+        );
     }
 }

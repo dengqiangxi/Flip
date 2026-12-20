@@ -2347,6 +2347,7 @@ impl McpRuntime {
                     client_id: client_id.to_string(),
                     client_name: client_name.to_string(),
                 };
+                let mcp_owner_window = format!("mcp:{client_id}");
                 let patches = self.cluster.patches();
 
                 // Stage 1: Unified precheck + multi-variant Diff preview + single-use PreparedPatch
@@ -2357,7 +2358,7 @@ impl McpRuntime {
                         Arc::clone(&self.sftp),
                         Arc::clone(&frozen_set),
                         PrepareClusterPatchRequest {
-                            owner_window: "mcp".into(),
+                            owner_window: mcp_owner_window.clone(),
                             actor: actor.clone(),
                             remote_path: remote_path.to_string(),
                             patch_spec: ClusterPatchSpec::Hunks { hunks },
@@ -2385,6 +2386,29 @@ impl McpRuntime {
                     Err(e) => return McpControlRpcResponse::err("PATCH_FAILED", e.to_string()),
                 };
 
+                // RAII cleanup guard: if the MCP client disconnects / cancels mid-approval before
+                // Stage 3 consumes `prep.patch_id`, immediately discard and close newly opened SFTP channels.
+                struct PreparedPatchCleanupGuard<'a> {
+                    patches: Arc<crate::cluster::patch::ClusterPatchManager>,
+                    sftp: &'a crate::sftp::SftpManager,
+                    owner_window: String,
+                    patch_id: Option<String>,
+                }
+                impl Drop for PreparedPatchCleanupGuard<'_> {
+                    fn drop(&mut self) {
+                        if let Some(pid) = self.patch_id.take() {
+                            self.patches
+                                .discard_prepared_patch(&self.owner_window, &pid, self.sftp);
+                        }
+                    }
+                }
+                let mut prep_guard = PreparedPatchCleanupGuard {
+                    patches: Arc::clone(&patches),
+                    sftp: &self.sftp,
+                    owner_window: mcp_owner_window.clone(),
+                    patch_id: Some(prep.patch_id.clone()),
+                };
+
                 // Stage 2: Interactive approval with unified multi-diff card
                 let base = group_arg.as_deref().unwrap_or("Cluster");
                 let target_label = format!(
@@ -2408,12 +2432,13 @@ impl McpRuntime {
                     )
                     .await
                 {
-                    patches.discard_prepared_patch("mcp", &prep.patch_id, &self.sftp);
+                    drop(prep_guard);
                     return McpControlRpcResponse::err(code, msg);
                 }
 
                 // Stage 3: Execute single-use PreparedPatch with rollback capacity reservation,
                 // independent RollbackRecord, PendingVerifyRecord on unknown replace, and fail vs timeout split
+                prep_guard.patch_id = None;
                 let report = match patches
                     .execute_prepared_patch(
                         Arc::clone(&self.store),
@@ -2422,7 +2447,7 @@ impl McpRuntime {
                         self.session_write_lock_map(),
                         ExecutePreparedPatchRequest {
                             patch_id: prep.patch_id.clone(),
-                            owner_window: "mcp".into(),
+                            owner_window: mcp_owner_window,
                             actor,
                             expected_remote_path: Some(remote_path.to_string()),
                             expected_target_set_hash: Some(prep.target_set_hash.clone()),

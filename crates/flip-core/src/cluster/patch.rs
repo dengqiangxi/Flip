@@ -14,7 +14,9 @@ use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use tokio::task::{Id as TaskId, JoinSet};
 
-use crate::cluster::exec::{run_pty_marker_command, run_ssh_exec_command};
+use crate::cluster::exec::{
+    DialSshError, dial_non_interactive_ssh_handle, run_pty_marker_command, run_ssh_exec_command,
+};
 use crate::cluster::{
     ClusterActor, ClusterExecMode, ClusterHostStatus, ClusterOperationKind, ClusterStrategy,
     ClusterTaskAuthorization, ConnectionIdentitySnapshot, FrozenClusterTarget, FrozenTargetSet,
@@ -28,16 +30,17 @@ use crate::sftp::{
     MAX_SAFE_INTEGRITY_BYTES, RemoteFileSnapshot, SftpConflictPolicy, SftpManager,
     SftpSafeWriteOptions, SftpWriteCaller,
 };
-use crate::ssh::client::{
-    SshConnectContext, make_non_interactive_prompt_requester, open_ssh_authenticated_handle,
-    resolve_connect_target,
-};
+use crate::ssh::client::make_non_interactive_prompt_requester;
 use crate::ssh::types::SshConnectRequest;
 use crate::store::entities::{HostEnvironment, HostProtectionMode};
 use crate::store::{Store, new_uuid_v7, now_iso_utc};
 
 /// Short TTL for single-use `PreparedPatch` precheck tokens (5 minutes).
 pub const PREPARED_PATCH_TTL: Duration = Duration::from_secs(300);
+/// Maximum concurrent unconsumed `PreparedPatch` snapshots retained in memory.
+pub const MAX_PREPARED_PATCHES: usize = 8;
+/// Maximum total buffered bytes (`original_bytes + patched_bytes`) across all unconsumed `PreparedPatch` snapshots.
+pub const MAX_PREPARED_TOTAL_BYTES: usize = 192 * 1024 * 1024;
 /// Default run-scoped global memory cap for committed `RollbackRecord` bytes (96 MiB = 24 × 4 MiB).
 pub const DEFAULT_ROLLBACK_MAX_BYTES: usize = 96 * 1024 * 1024;
 /// Default maximum number of retained rollback batches in memory.
@@ -1020,7 +1023,48 @@ impl ClusterPatchManager {
             failed_precheck_hosts: failed_precheck_hosts.clone(),
         };
 
-        self.prepared.lock().unwrap().insert(patch_id.clone(), stored);
+        let new_prepared_bytes: usize = stored
+            .ready_hosts
+            .iter()
+            .map(|h| h.original_bytes.len().saturating_add(h.patched_bytes.len()))
+            .sum();
+        let evicted_patches: Vec<StoredPreparedPatch> = {
+            let mut map = self.prepared.lock().unwrap();
+            let mut evicted = Vec::new();
+            let total_bytes_of = |m: &HashMap<String, StoredPreparedPatch>| -> usize {
+                m.values()
+                    .flat_map(|p| p.ready_hosts.iter())
+                    .map(|h| h.original_bytes.len().saturating_add(h.patched_bytes.len()))
+                    .sum()
+            };
+            while map.len() >= MAX_PREPARED_PATCHES
+                || (!map.is_empty()
+                    && total_bytes_of(&map).saturating_add(new_prepared_bytes)
+                        > MAX_PREPARED_TOTAL_BYTES)
+            {
+                let Some(oldest_id) = map
+                    .iter()
+                    .min_by_key(|(_, p)| p.expires_at)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                if let Some(old) = map.remove(&oldest_id) {
+                    evicted.push(old);
+                }
+            }
+            map.insert(patch_id.clone(), stored);
+            evicted
+        };
+        for ev in evicted_patches {
+            for h in ev.ready_hosts {
+                if h.created_new_sftp
+                    && let Some(sid) = h.sftp_id
+                {
+                    let _ = sftp.close_sftp_session(&sid);
+                }
+            }
+        }
 
         Ok(PreparedPatchPreview {
             patch_id,
@@ -1178,6 +1222,7 @@ impl ClusterPatchManager {
             let rb_on_timeout = stored.rollback_on_verify_timeout;
             let owner_window_c = stored.owner_window.clone();
             let task_id_c = task_id.clone();
+            let total_deadline = req.total_deadline;
             async move {
                 apply_and_verify_prepared_host(
                     store_c,
@@ -1200,10 +1245,66 @@ impl ClusterPatchManager {
                     rb_on_timeout,
                     &owner_window_c,
                     &task_id_c,
+                    total_deadline,
                 )
                 .await
             }
         };
+
+        let make_join_err_result =
+            |prep: StoredPreparedHost, join_err: tokio::task::JoinError| -> SingleHostApplyResult {
+                let host_id = prep.target.host_id.clone().unwrap_or_default();
+                let host_label = prep.target.host_label.clone();
+                let target_path = if prep.snapshot.resolved_path.is_empty() {
+                    stored.remote_path.clone()
+                } else {
+                    prep.snapshot.resolved_path.clone()
+                };
+                if prep.created_new_sftp
+                    && let Some(ref sid) = prep.sftp_id
+                {
+                    let _ = sftp.close_sftp_session(sid);
+                }
+                let err_text = format!(
+                    "[SFTP_REPLACE_OUTCOME_UNKNOWN] patch worker terminated abnormally (remote file state unknown; verify before retry): {join_err}"
+                );
+                SingleHostApplyResult {
+                    outcome: ClusterPatchHostOutcome {
+                        host_id: host_id.clone(),
+                        host_label: host_label.clone(),
+                        sftp_id: prep.sftp_id.unwrap_or_default(),
+                        resolved_path: target_path.clone(),
+                        ok: false,
+                        status: ClusterPatchHostStatus::ReplaceOutcomeUnknown,
+                        replacements: prep.replacements,
+                        bytes_written: 0,
+                        new_sha256: None,
+                        backup_path: None,
+                        verify_exit_code: None,
+                        verify_output: None,
+                        rolled_back: false,
+                        rollback_aborted_conflict: false,
+                        pending_verify_id: None,
+                        error: Some(err_text.clone()),
+                    },
+                    rollback_entry: None,
+                    pending_verify: Some(PendingVerifyRecord {
+                        verify_id: new_uuid_v7(),
+                        task_id: task_id.clone(),
+                        owner_window: stored.owner_window.clone(),
+                        created_at: now_iso_utc(),
+                        host_id,
+                        host_label,
+                        environment: prep.target.environment,
+                        connection_identity: prep.target.connection_identity,
+                        resolved_path: target_path,
+                        original_sha256: prep.original_sha256,
+                        written_sha256: prep.patched_sha256,
+                        error_detail: err_text,
+                        last_check: None,
+                    }),
+                }
+            };
 
         let mut absorb = |res: SingleHostApplyResult| {
             let mut outcome = res.outcome;
@@ -1227,6 +1328,22 @@ impl ClusterPatchManager {
                 let mut remaining: Vec<StoredPreparedHost> = iter_hosts.collect();
                 let mut idx = 0;
                 while idx < remaining.len() {
+                    if req.total_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                        aborted_by_fail_fast = true;
+                        for rem in remaining.drain(idx..) {
+                            if rem.created_new_sftp
+                                && let Some(ref sid) = rem.sftp_id
+                            {
+                                let _ = sftp.close_sftp_session(sid);
+                            }
+                            skipped_hosts.push(make_skipped_patch_outcome(
+                                &rem,
+                                "overall cluster patch time budget exceeded before starting host"
+                                    .into(),
+                            ));
+                        }
+                        break;
+                    }
                     let h = remaining[idx].clone();
                     let label = h.target.host_label.clone();
                     let ok = absorb(handle_single(h).await);
@@ -1250,12 +1367,9 @@ impl ClusterPatchManager {
             }
             ClusterStrategy::Canary => {
                 if let Some(first) = iter_hosts.next() {
-                    let first_label = first.target.host_label.clone();
-                    let canary_ok = absorb(handle_single(first).await);
-                    let rest: Vec<StoredPreparedHost> = iter_hosts.collect();
-                    if !canary_ok && stored.fail_fast && !rest.is_empty() {
+                    if req.total_deadline.is_some_and(|dl| Instant::now() >= dl) {
                         aborted_by_fail_fast = true;
-                        for rem in rest {
+                        for rem in std::iter::once(first).chain(iter_hosts) {
                             if rem.created_new_sftp
                                 && let Some(ref sid) = rem.sftp_id
                             {
@@ -1263,43 +1377,115 @@ impl ClusterPatchManager {
                             }
                             skipped_hosts.push(make_skipped_patch_outcome(
                                 &rem,
-                                format!("aborted after canary host '{first_label}' failed"),
+                                "overall cluster patch time budget exceeded before starting canary host"
+                                    .into(),
                             ));
                         }
-                    } else if !rest.is_empty() {
-                        let mut join_set = JoinSet::new();
-                        for (idx, h) in rest.into_iter().enumerate() {
-                            let fut = handle_single(h);
-                            join_set.spawn(async move { (idx, fut.await) });
-                        }
-                        let mut collected = Vec::new();
-                        while let Some(joined) = join_set.join_next().await {
-                            if let Ok(pair) = joined {
-                                collected.push(pair);
+                    } else {
+                        let first_label = first.target.host_label.clone();
+                        let canary_ok = absorb(handle_single(first).await);
+                        let rest: Vec<StoredPreparedHost> = iter_hosts.collect();
+                        if !canary_ok && stored.fail_fast && !rest.is_empty() {
+                            aborted_by_fail_fast = true;
+                            for rem in rest {
+                                if rem.created_new_sftp
+                                    && let Some(ref sid) = rem.sftp_id
+                                {
+                                    let _ = sftp.close_sftp_session(sid);
+                                }
+                                skipped_hosts.push(make_skipped_patch_outcome(
+                                    &rem,
+                                    format!("aborted after canary host '{first_label}' failed"),
+                                ));
                             }
-                        }
-                        collected.sort_by_key(|(idx, _)| *idx);
-                        for (_, r) in collected {
-                            absorb(r);
+                        } else if !rest.is_empty()
+                            && req.total_deadline.is_some_and(|dl| Instant::now() >= dl)
+                        {
+                            aborted_by_fail_fast = true;
+                            for rem in rest {
+                                if rem.created_new_sftp
+                                    && let Some(ref sid) = rem.sftp_id
+                                {
+                                    let _ = sftp.close_sftp_session(sid);
+                                }
+                                skipped_hosts.push(make_skipped_patch_outcome(
+                                    &rem,
+                                    "overall cluster patch time budget exceeded after canary host"
+                                        .into(),
+                                ));
+                            }
+                        } else if !rest.is_empty() {
+                            let mut join_set = JoinSet::new();
+                            let mut spawned_meta: HashMap<TaskId, (usize, StoredPreparedHost)> =
+                                HashMap::with_capacity(rest.len());
+                            for (idx, h) in rest.into_iter().enumerate() {
+                                let meta_h = h.clone();
+                                let fut = handle_single(h);
+                                let abort_h = join_set.spawn(async move { (idx, fut.await) });
+                                spawned_meta.insert(abort_h.id(), (idx, meta_h));
+                            }
+                            let mut collected = Vec::new();
+                            while let Some(joined) = join_set.join_next().await {
+                                match joined {
+                                    Ok(pair) => collected.push(pair),
+                                    Err(join_err) => {
+                                        if let Some((idx, meta_h)) =
+                                            spawned_meta.remove(&join_err.id())
+                                        {
+                                            collected
+                                                .push((idx, make_join_err_result(meta_h, join_err)));
+                                        }
+                                    }
+                                }
+                            }
+                            collected.sort_by_key(|(idx, _)| *idx);
+                            for (_, r) in collected {
+                                absorb(r);
+                            }
                         }
                     }
                 }
             }
             ClusterStrategy::Parallel => {
-                let mut join_set = JoinSet::new();
-                for (idx, h) in iter_hosts.enumerate() {
-                    let fut = handle_single(h);
-                    join_set.spawn(async move { (idx, fut.await) });
-                }
-                let mut collected = Vec::new();
-                while let Some(joined) = join_set.join_next().await {
-                    if let Ok(pair) = joined {
-                        collected.push(pair);
+                if req.total_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    aborted_by_fail_fast = true;
+                    for rem in iter_hosts {
+                        if rem.created_new_sftp
+                            && let Some(ref sid) = rem.sftp_id
+                        {
+                            let _ = sftp.close_sftp_session(sid);
+                        }
+                        skipped_hosts.push(make_skipped_patch_outcome(
+                            &rem,
+                            "overall cluster patch time budget exceeded before starting parallel patch"
+                                .into(),
+                        ));
                     }
-                }
-                collected.sort_by_key(|(idx, _)| *idx);
-                for (_, r) in collected {
-                    absorb(r);
+                } else {
+                    let mut join_set = JoinSet::new();
+                    let mut spawned_meta: HashMap<TaskId, (usize, StoredPreparedHost)> =
+                        HashMap::new();
+                    for (idx, h) in iter_hosts.enumerate() {
+                        let meta_h = h.clone();
+                        let fut = handle_single(h);
+                        let abort_h = join_set.spawn(async move { (idx, fut.await) });
+                        spawned_meta.insert(abort_h.id(), (idx, meta_h));
+                    }
+                    let mut collected = Vec::new();
+                    while let Some(joined) = join_set.join_next().await {
+                        match joined {
+                            Ok(pair) => collected.push(pair),
+                            Err(join_err) => {
+                                if let Some((idx, meta_h)) = spawned_meta.remove(&join_err.id()) {
+                                    collected.push((idx, make_join_err_result(meta_h, join_err)));
+                                }
+                            }
+                        }
+                    }
+                    collected.sort_by_key(|(idx, _)| *idx);
+                    for (_, r) in collected {
+                        absorb(r);
+                    }
                 }
             }
         }
@@ -1653,8 +1839,17 @@ impl ClusterPatchManager {
                         follow_symlink_to_real_target: true,
                         verify_after_replace: true,
                     };
-                    let gui_rb_authorized =
-                        matches!(actor, ClusterActor::HumanGui { .. }) && task_auth.is_some();
+                    let gui_rb_authorized = matches!(
+                        actor,
+                        ClusterActor::HumanGui { owner_window: w }
+                            if task_auth.is_some_and(|a| a.is_valid_for(
+                                w,
+                                rollback_id,
+                                &cmd_hash,
+                                ClusterExecMode::ExecOnly,
+                                &host_id,
+                            ))
+                    );
                     match sftp
                         .safe_write_remote_bytes_for_cluster_task(
                             &sftp_id,
@@ -1850,19 +2045,15 @@ impl ClusterPatchManager {
     }
 }
 
-/// Open or reuse a NON-PRIVATE SFTP session for `host_id` (never reuses private-mode SSH handles!).
+/// Open or reuse a NON-PRIVATE SFTP session for `host_id` (never reuses private-mode SFTP or SSH handles!).
 pub async fn open_or_reuse_non_private_host_sftp(
     store: Arc<Store>,
     sessions: Arc<SessionManager>,
     sftp: Arc<SftpManager>,
     host_id: &str,
 ) -> Result<(String, bool), String> {
-    if let Some(existing) = sftp
-        .list_sessions()
-        .into_iter()
-        .find(|s| s.host_id.as_deref() == Some(host_id))
-    {
-        return Ok((existing.sftp_id, false));
+    if let Some(existing_id) = sftp.find_non_private_sftp_session_for_host(host_id) {
+        return Ok((existing_id, false));
     }
     let reuse_handle = sessions
         .get_non_private_ssh_handle_for_host(host_id)
@@ -2081,6 +2272,7 @@ async fn apply_and_verify_prepared_host(
     rollback_on_verify_timeout: bool,
     owner_window: &str,
     task_id: &str,
+    total_deadline: Option<Instant>,
 ) -> SingleHostApplyResult {
     let host_id = prep.target.host_id.clone().unwrap_or_default();
     let host_label = prep.target.host_label.clone();
@@ -2269,8 +2461,17 @@ async fn apply_and_verify_prepared_host(
         verify_after_replace: true,
     };
 
-    let gui_task_authorized =
-        matches!(actor, ClusterActor::HumanGui { .. }) && task_auth.is_some();
+    let gui_task_authorized = matches!(
+        actor,
+        ClusterActor::HumanGui { owner_window: w }
+            if task_auth.is_some_and(|a| a.is_valid_for(
+                w,
+                &frozen_set.target_set_hash,
+                cmd_hash,
+                ClusterExecMode::ExecOnly,
+                &host_id,
+            ))
+    );
     let write_outcome = match sftp
         .safe_write_remote_bytes_for_cluster_task(
             &sftp_id,
@@ -2368,45 +2569,63 @@ async fn apply_and_verify_prepared_host(
     let mut verify_exit_code: Option<i32> = None;
     let mut verify_output: Option<String> = None;
     let verify_result = if let Some(vcmd) = verify_cmd {
-        let vres = run_patch_verify_command(
-            Arc::clone(&store),
-            Arc::clone(&sessions),
-            Arc::clone(&write_locks),
-            &host_id,
-            actor,
-            &vcmd,
-            verify_exec_mode,
-            Duration::from_secs(verify_timeout_secs.clamp(2, 300)),
-        )
-        .await;
-        verify_exit_code = vres.exit_code;
-        verify_output = Some(if vres.stderr.trim().is_empty() {
-            vres.stdout.clone()
-        } else if vres.stdout.trim().is_empty() {
-            vres.stderr.clone()
+        let base_verify_timeout = Duration::from_secs(verify_timeout_secs.clamp(2, 300));
+        let eff_verify_timeout = if let Some(dl) = total_deadline {
+            let now = Instant::now();
+            if now >= dl {
+                None
+            } else {
+                Some(base_verify_timeout.min(dl.saturating_duration_since(now)))
+            }
         } else {
-            format!("{}\n{}", vres.stdout.trim_end(), vres.stderr.trim())
-        });
-        match vres.status {
-            ClusterHostStatus::Succeeded => VerifyOutcome::Passed,
-            ClusterHostStatus::Failed => VerifyOutcome::ExplicitFail {
-                error: vres
-                    .error
-                    .unwrap_or_else(|| format!("verifyCommand exited with code {:?}", vres.exit_code)),
-            },
-            ClusterHostStatus::TimedOut
-            | ClusterHostStatus::OutcomeUnknown
-            | ClusterHostStatus::CompletedMissingExit
-            | ClusterHostStatus::CancelledOutcomeUnknown => VerifyOutcome::TimedOutOrUnknown {
-                error: vres
-                    .error
-                    .unwrap_or_else(|| "verifyCommand timed out or outcome unknown".into()),
-            },
-            other => VerifyOutcome::TimedOutOrUnknown {
-                error: vres
-                    .error
-                    .unwrap_or_else(|| format!("verifyCommand did not complete cleanly ({other:?})")),
-            },
+            Some(base_verify_timeout)
+        };
+        if let Some(v_timeout) = eff_verify_timeout {
+            let vres = run_patch_verify_command(
+                Arc::clone(&store),
+                Arc::clone(&sessions),
+                Arc::clone(&write_locks),
+                &host_id,
+                actor,
+                &vcmd,
+                verify_exec_mode,
+                v_timeout,
+            )
+            .await;
+            verify_exit_code = vres.exit_code;
+            verify_output = Some(if vres.stderr.trim().is_empty() {
+                vres.stdout.clone()
+            } else if vres.stdout.trim().is_empty() {
+                vres.stderr.clone()
+            } else {
+                format!("{}\n{}", vres.stdout.trim_end(), vres.stderr.trim())
+            });
+            match vres.status {
+                ClusterHostStatus::Succeeded => VerifyOutcome::Passed,
+                ClusterHostStatus::Failed => VerifyOutcome::ExplicitFail {
+                    error: vres.error.unwrap_or_else(|| {
+                        format!("verifyCommand exited with code {:?}", vres.exit_code)
+                    }),
+                },
+                ClusterHostStatus::TimedOut
+                | ClusterHostStatus::OutcomeUnknown
+                | ClusterHostStatus::CompletedMissingExit
+                | ClusterHostStatus::CancelledOutcomeUnknown => VerifyOutcome::TimedOutOrUnknown {
+                    error: vres
+                        .error
+                        .unwrap_or_else(|| "verifyCommand timed out or outcome unknown".into()),
+                },
+                other => VerifyOutcome::TimedOutOrUnknown {
+                    error: vres.error.unwrap_or_else(|| {
+                        format!("verifyCommand did not complete cleanly ({other:?})")
+                    }),
+                },
+            }
+        } else {
+            VerifyOutcome::TimedOutOrUnknown {
+                error: "overall cluster patch time budget exceeded before running verifyCommand"
+                    .into(),
+            }
         }
     } else {
         VerifyOutcome::Passed
@@ -2632,52 +2851,46 @@ async fn run_patch_verify_command(
     }
 
     // Preferred Exec path: reuse existing non-private SSH handle or open temporary non-interactive handle
+    let verify_deadline = Instant::now() + timeout;
     let mut temp_handle = None;
     let ssh_handle = if let Some((_, _, h)) = sessions.get_non_private_ssh_handle_for_host(host_id) {
-        Some(h)
+        h
     } else {
-        let req = SshConnectRequest {
-            host_id: Some(host_id.to_string()),
-            enable_shell_integration: false,
-            ..Default::default()
-        };
-        match resolve_connect_target(&store, &req) {
-            Ok(target) => {
-                let ctx = Arc::new(SshConnectContext {
-                    session_id: format!("cluster-verify-{}", new_uuid_v7()),
-                    store: Arc::clone(&store),
-                    request_prompt: make_non_interactive_prompt_requester(),
-                    emit_log: Arc::new(|_| {}),
-                    emit_stage: Arc::new(|_| {}),
-                    cancel: Arc::new(tokio::sync::Notify::new()),
-                });
-                match open_ssh_authenticated_handle(ctx, target).await {
-                    Ok(auth) => {
-                        let h = Arc::new(auth.handle);
-                        temp_handle = Some((Arc::clone(&h), auth.chain_guard));
-                        Some(h)
-                    }
-                    Err(e) => {
-                        return crate::cluster::exec::SingleExecOutput {
-                            status: ClusterHostStatus::ConnectFailed,
-                            channel_used: crate::cluster::ClusterChannelUsed::None,
-                            exit_code: None,
-                            exit_signal: None,
-                            stdout: String::new(),
-                            stderr: String::new(),
-                            stdout_truncated: false,
-                            stderr_truncated: false,
-                            truncated: false,
-                            raw_compare_hash: String::new(),
-                            duration_ms: 0,
-                            error: Some(format!("failed to connect for verifyCommand: {e}")),
-                        };
-                    }
-                }
+        match dial_non_interactive_ssh_handle(
+            Arc::clone(&store),
+            host_id,
+            "cluster-verify",
+            verify_deadline,
+            cancel_rx.clone(),
+        )
+        .await
+        {
+            Ok(auth) => {
+                let h = Arc::new(auth.handle);
+                temp_handle = Some((Arc::clone(&h), auth.chain_guard));
+                h
             }
-            Err(e) => {
+            Err(err) => {
+                let (status, msg) = match err {
+                    DialSshError::TimedOut(m) => (
+                        ClusterHostStatus::TimedOut,
+                        format!("timed out connecting for verifyCommand: {m}"),
+                    ),
+                    DialSshError::NeedsManualAuth(m) => (
+                        ClusterHostStatus::NeedsManualAuth,
+                        format!("manual auth required for verifyCommand: {m}"),
+                    ),
+                    DialSshError::Cancelled => (
+                        ClusterHostStatus::CancelledBeforeStart,
+                        "verifyCommand dial cancelled".into(),
+                    ),
+                    DialSshError::Failed(m) => (
+                        ClusterHostStatus::ConnectFailed,
+                        format!("failed to connect for verifyCommand: {m}"),
+                    ),
+                };
                 return crate::cluster::exec::SingleExecOutput {
-                    status: ClusterHostStatus::ConnectFailed,
+                    status,
                     channel_used: crate::cluster::ClusterChannelUsed::None,
                     exit_code: None,
                     exit_signal: None,
@@ -2688,17 +2901,42 @@ async fn run_patch_verify_command(
                     truncated: false,
                     raw_compare_hash: String::new(),
                     duration_ms: 0,
-                    error: Some(format!("failed to resolve host for verifyCommand: {e}")),
+                    error: Some(msg),
                 };
             }
         }
     };
 
-    let handle = ssh_handle.unwrap();
+    let remaining_timeout = verify_deadline.saturating_duration_since(Instant::now());
+    if remaining_timeout.is_zero() {
+        if let Some((temp_h, guard)) = temp_handle {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(300),
+                temp_h.disconnect(russh::Disconnect::ByApplication, "verify timeout", "en"),
+            )
+            .await;
+            drop(guard);
+        }
+        return crate::cluster::exec::SingleExecOutput {
+            status: ClusterHostStatus::TimedOut,
+            channel_used: crate::cluster::ClusterChannelUsed::None,
+            exit_code: None,
+            exit_signal: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            truncated: false,
+            raw_compare_hash: String::new(),
+            duration_ms: 0,
+            error: Some("verifyCommand timeout exhausted during SSH connect".into()),
+        };
+    }
+
     let out = run_ssh_exec_command(
-        &handle,
+        &ssh_handle,
         vcmd,
-        timeout,
+        remaining_timeout,
         16 * 1024,
         true,
         cancel_rx,

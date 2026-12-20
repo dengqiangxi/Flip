@@ -3682,6 +3682,14 @@ pub fn cluster_export_csv_cmd(
     {
         hist_rep
     } else if let Some(rep) = report {
+        if rep.owner_window != window.label() {
+            return Err(FlipError::PolicyDenied {
+                code: "WINDOW_ISOLATION_DENIED".into(),
+                stage: "cluster_export".into(),
+                message: "Cannot export a cluster task report owned by another window.".into(),
+            }
+            .to_payload());
+        }
         rep
     } else {
         return Err(FlipError::NotFound("cluster task report not found".into()).to_payload());

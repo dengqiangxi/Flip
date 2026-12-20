@@ -708,8 +708,14 @@ fn main() {
             let handle_mcp_appr_resolved = app.handle().clone();
             let mut rx_mcp_appr_resolved = mcp.subscribe_approval_resolutions();
             tauri::async_runtime::spawn(async move {
-                while let Ok(ev) = rx_mcp_appr_resolved.recv().await {
-                    let _ = handle_mcp_appr_resolved.emit("mcp_approval_resolved", ev);
+                loop {
+                    match rx_mcp_appr_resolved.recv().await {
+                        Ok(ev) => {
+                            let _ = handle_mcp_appr_resolved.emit("mcp_approval_resolved", ev);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
                 }
             });
 
@@ -764,14 +770,20 @@ fn main() {
             let handle_cluster_prog = app.handle().clone();
             let mut rx_cluster_prog = cluster.subscribe_progress();
             tauri::async_runtime::spawn(async move {
-                while let Ok(ev) = rx_cluster_prog.recv().await {
-                    let target_win = ev.owner_window.clone();
-                    if handle_cluster_prog.get_webview_window(&target_win).is_some() {
-                        let _ = handle_cluster_prog.emit_to(
-                            &target_win,
-                            "cluster_task_progress",
-                            ev,
-                        );
+                loop {
+                    match rx_cluster_prog.recv().await {
+                        Ok(ev) => {
+                            let target_win = ev.owner_window.clone();
+                            if handle_cluster_prog.get_webview_window(&target_win).is_some() {
+                                let _ = handle_cluster_prog.emit_to(
+                                    &target_win,
+                                    "cluster_task_progress",
+                                    ev,
+                                );
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
             });

@@ -18,8 +18,8 @@ use tokio::sync::{Semaphore, broadcast, watch};
 use tokio::task::{Id as TaskId, JoinSet};
 
 use crate::cluster::exec::{
-    SingleExecOutput, compute_pre_redaction_compare_hash, run_pty_marker_command,
-    run_ssh_exec_command,
+    DialSshError, SingleExecOutput, compute_pre_redaction_compare_hash,
+    dial_non_interactive_ssh_handle, run_pty_marker_command, run_ssh_exec_command, wait_cancelled,
 };
 use crate::cluster::patch::ClusterPatchManager;
 use crate::cluster::structured::parse_cluster_results_structured;
@@ -31,11 +31,6 @@ use crate::cluster::{
     determine_consensus, evaluate_target_execution_policy, sha256_hex_str,
 };
 use crate::session::{SessionInputActor, SessionManager, SessionState};
-use crate::ssh::client::{
-    RECOVERY_NEEDS_MANUAL_AUTH, SshConnectContext, make_non_interactive_prompt_requester,
-    open_ssh_authenticated_handle, resolve_connect_target,
-};
-use crate::ssh::types::SshConnectRequest;
 use crate::store::{Store, new_uuid_v7, now_iso_utc};
 
 pub const DEFAULT_CLUSTER_CONCURRENCY: usize = 8;
@@ -267,9 +262,10 @@ impl ClusterManager {
             })
             .collect();
 
+        let redacted_command = crate::redact::redact_text(&req.command, &[]).redacted_text;
         let active_entry = Arc::new(ActiveTaskEntry {
             owner_window: req.owner_window.clone(),
-            command: req.command.clone(),
+            command: redacted_command,
             cancel_tx,
             snapshot_statuses: Mutex::new(initial_statuses),
             done_count: AtomicU64::new(0),
@@ -301,11 +297,16 @@ impl ClusterManager {
         match req.strategy {
             ClusterStrategy::Serial => {
                 for (pos, target) in frozen_set.targets.iter().enumerate() {
-                    if *cancel_rx.borrow() {
+                    if *cancel_rx.borrow() || req.total_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                        let reason = if *cancel_rx.borrow() {
+                            "task cancelled before starting host"
+                        } else {
+                            "overall cluster task time budget exceeded before starting host"
+                        };
                         let res = make_non_exec_result(
                             target,
                             ClusterHostStatus::CancelledBeforeStart,
-                            "task cancelled before starting host".into(),
+                            reason.into(),
                         );
                         self.record_progress(
                             &active_entry,
@@ -552,24 +553,59 @@ impl ClusterManager {
             let target_c = target.clone();
             let req_c = req.clone();
             let cmd_hash_c = command_hash.to_string();
-            let cancel_c = cancel_rx.clone();
+            let mut cancel_c = cancel_rx.clone();
             let sem_c = Arc::clone(&sem);
             let ext_locks_c = external_write_locks.cloned();
             let submitted = Arc::new(AtomicBool::new(false));
             let submitted_c = Arc::clone(&submitted);
 
             let abort_handle = join_set.spawn(async move {
-                // Acquire concurrency permit while respecting cancellation
-                let _permit = if *cancel_c.borrow() {
+                // Acquire concurrency permit while immediately respecting cancellation & total_deadline
+                let pre_stop_reason = if *cancel_c.borrow() {
+                    Some("task cancelled before acquiring concurrency slot")
+                } else if req_c.total_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    Some("overall cluster task time budget exceeded before starting host")
+                } else {
+                    None
+                };
+                if let Some(reason) = pre_stop_reason {
                     let res = make_non_exec_result(
                         &target_c,
                         ClusterHostStatus::CancelledBeforeStart,
-                        "task cancelled before acquiring concurrency slot".into(),
+                        reason.into(),
                     );
                     mgr.record_progress(&entry_c, &tid_c, &target_c, res.0.status, res.0.channel_used);
                     return (target_c.target_key.clone(), res);
-                } else {
-                    match sem_c.acquire_owned().await {
+                }
+
+                let deadline_fut = async {
+                    if let Some(dl) = req_c.total_deadline {
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                };
+                let _permit = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut cancel_c) => {
+                        let res = make_non_exec_result(
+                            &target_c,
+                            ClusterHostStatus::CancelledBeforeStart,
+                            "task cancelled while waiting for concurrency slot".into(),
+                        );
+                        mgr.record_progress(&entry_c, &tid_c, &target_c, res.0.status, res.0.channel_used);
+                        return (target_c.target_key.clone(), res);
+                    }
+                    _ = deadline_fut => {
+                        let res = make_non_exec_result(
+                            &target_c,
+                            ClusterHostStatus::CancelledBeforeStart,
+                            "overall cluster task time budget exceeded while waiting for concurrency slot".into(),
+                        );
+                        mgr.record_progress(&entry_c, &tid_c, &target_c, res.0.status, res.0.channel_used);
+                        return (target_c.target_key.clone(), res);
+                    }
+                    res = sem_c.acquire_owned() => match res {
                         Ok(p) => p,
                         Err(_) => {
                             let res = make_non_exec_result(
@@ -589,11 +625,16 @@ impl ClusterManager {
                     }
                 };
 
-                if *cancel_c.borrow() {
+                if *cancel_c.borrow() || req_c.total_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    let reason = if *cancel_c.borrow() {
+                        "task cancelled before starting host"
+                    } else {
+                        "overall cluster task time budget exceeded before starting host"
+                    };
                     let res = make_non_exec_result(
                         &target_c,
                         ClusterHostStatus::CancelledBeforeStart,
-                        "task cancelled before starting host".into(),
+                        reason.into(),
                     );
                     mgr.record_progress(&entry_c, &tid_c, &target_c, res.0.status, res.0.channel_used);
                     return (target_c.target_key.clone(), res);
@@ -781,6 +822,7 @@ impl ClusterManager {
         )> = None;
         let mut reused_session_id: Option<String> = target.session_id.clone();
 
+        let host_deadline = Instant::now() + effective_timeout;
         let ssh_handle = if let Some(ref sid) = target.session_id {
             match sessions.get_ssh_handle(sid) {
                 Some(h) if !h.is_closed() => h,
@@ -797,44 +839,47 @@ impl ClusterManager {
                 reused_session_id = Some(sid);
                 h
             } else if req.on_demand_connect {
-                let connect_req = SshConnectRequest {
-                    host_id: Some(hid.clone()),
-                    enable_shell_integration: false,
-                    ..Default::default()
-                };
-                let resolved_target = match resolve_connect_target(&store, &connect_req) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        return make_non_exec_result(
-                            &target,
-                            ClusterHostStatus::ConnectFailed,
-                            e.to_string(),
-                        );
-                    }
-                };
-                let cancel_notify = Arc::new(tokio::sync::Notify::new());
-                let ctx = Arc::new(SshConnectContext {
-                    session_id: format!("cluster-exec-{}", new_uuid_v7()),
-                    store: Arc::clone(&store),
-                    request_prompt: make_non_interactive_prompt_requester(),
-                    emit_log: Arc::new(|_| {}),
-                    emit_stage: Arc::new(|_| {}),
-                    cancel: cancel_notify,
-                });
-                match open_ssh_authenticated_handle(ctx, resolved_target).await {
+                match dial_non_interactive_ssh_handle(
+                    Arc::clone(&store),
+                    hid,
+                    "cluster-exec",
+                    host_deadline,
+                    cancel_rx.clone(),
+                )
+                .await
+                {
                     Ok(auth) => {
                         let handle = Arc::new(auth.handle);
                         temp_handle_to_close = Some((Arc::clone(&handle), auth.chain_guard));
                         handle
                     }
-                    Err(e) => {
-                        let msg = e.to_string();
-                        let status = if msg.contains(RECOVERY_NEEDS_MANUAL_AUTH) {
-                            ClusterHostStatus::NeedsManualAuth
-                        } else {
-                            ClusterHostStatus::ConnectFailed
-                        };
-                        return make_non_exec_result(&target, status, msg);
+                    Err(DialSshError::Cancelled) => {
+                        return make_non_exec_result(
+                            &target,
+                            ClusterHostStatus::CancelledBeforeStart,
+                            "task cancelled while dialing SSH host".into(),
+                        );
+                    }
+                    Err(DialSshError::TimedOut(msg)) => {
+                        return make_non_exec_result(
+                            &target,
+                            ClusterHostStatus::ConnectFailed,
+                            msg,
+                        );
+                    }
+                    Err(DialSshError::NeedsManualAuth(msg)) => {
+                        return make_non_exec_result(
+                            &target,
+                            ClusterHostStatus::NeedsManualAuth,
+                            msg,
+                        );
+                    }
+                    Err(DialSshError::Failed(msg)) => {
+                        return make_non_exec_result(
+                            &target,
+                            ClusterHostStatus::ConnectFailed,
+                            msg,
+                        );
                     }
                 }
             } else {
@@ -853,10 +898,31 @@ impl ClusterManager {
             );
         };
 
+        let remaining_exec_timeout = host_deadline.saturating_duration_since(Instant::now());
+        if remaining_exec_timeout.is_zero() {
+            if let Some((temp_h, chain_guard)) = temp_handle_to_close {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(300),
+                    temp_h.disconnect(
+                        russh::Disconnect::ByApplication,
+                        "cluster exec budget expired before command start",
+                        "en",
+                    ),
+                )
+                .await;
+                drop(chain_guard);
+            }
+            return make_non_exec_result(
+                &target,
+                ClusterHostStatus::ConnectFailed,
+                "per-host timeout exhausted during SSH connect before submitting command".into(),
+            );
+        }
+
         let exec_out = run_ssh_exec_command(
             &ssh_handle,
             &req.command,
-            effective_timeout,
+            remaining_exec_timeout,
             req.max_bytes_per_host,
             req.strip_ansi,
             cancel_rx.clone(),
@@ -884,6 +950,9 @@ impl ClusterManager {
             && req.allow_pty_fallback
             && exec_out.status == ClusterHostStatus::ExecRejectedBeforeSend
         {
+            // Server explicitly rejected `exec` BEFORE execution started -> reset submitted flag
+            // so a pre-send panic during PTY fallback is not misclassified as OutcomeUnknown.
+            submitted_flag.store(false, Ordering::Release);
             let fallback_sid = reused_session_id.clone().or_else(|| {
                 target
                     .host_id
@@ -899,6 +968,14 @@ impl ClusterManager {
                     .ok()
                     .is_some_and(|info| info.state == SessionState::Running && info.host_id == target.host_id)
             {
+                let remaining_pty_timeout = host_deadline.saturating_duration_since(Instant::now());
+                if remaining_pty_timeout.is_zero() {
+                    return make_non_exec_result(
+                        &target,
+                        ClusterHostStatus::CancelledBeforeStart,
+                        "per-host timeout exhausted before PTY fallback started".into(),
+                    );
+                }
                 let lock = get_lock(&sid);
                 let pty_out = run_pty_marker_command(
                     sessions,
@@ -906,7 +983,7 @@ impl ClusterManager {
                     &sid,
                     &req.command,
                     input_actor,
-                    effective_timeout,
+                    remaining_pty_timeout,
                     req.max_bytes_per_host,
                     req.strip_ansi,
                     cancel_rx,

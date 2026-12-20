@@ -140,9 +140,10 @@ function makeClientTaskId(): string {
 function extractErrorMessage(err: unknown): string {
   if (typeof err === 'string') return err;
   if (err && typeof err === 'object') {
-    const e = err as { code?: string; message?: string };
-    if (e.code && e.message) return `[${e.code}] ${e.message}`;
-    if (e.message) return e.message;
+    const e = err as { code?: string; detail?: string; message?: string; title?: string };
+    const msg = e.detail || e.message || e.title;
+    if (e.code && msg) return `[${e.code}] ${msg}`;
+    if (msg) return msg;
   }
   return String(err);
 }
@@ -226,8 +227,8 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
     void clusterListHistory()
       .then((list) => {
         setHistory(list);
-        if (list.length > 0 && !activeReport) {
-          setActiveReport(list[0]);
+        if (list.length > 0) {
+          setActiveReport((prev) => prev ?? list[0]);
         }
       })
       .catch(() => {});
@@ -349,7 +350,7 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
   const isDangerous = trimmedCommand.length > 0 && isDangerousSnippet(trimmedCommand);
   const needsConfirmation =
     prodTargets.length > 0 || protectedHostTargets.length > 0 || isDangerous;
-  const currentConfirmKey = `${targetMode}|${resolvedHosts.map((h) => h.id).join(',')}|${resolvedSessions.map((s) => s.sessionId).join(',')}|${execMode}|${strategy}|${trimmedCommand}`;
+  const currentConfirmKey = `${targetMode}|${resolvedHosts.map((h) => h.id).join(',')}|${resolvedSessions.map((s) => s.sessionId).join(',')}|${execMode}|${allowPtyFallback ? 1 : 0}|${batchOnDemand ? 1 : 0}|${strategy}|${failFast ? 1 : 0}|${trimmedCommand}`;
 
   const visibleHostPickerList = useMemo(() => {
     const q = targetFilter.trim().toLowerCase();
@@ -368,8 +369,8 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
     setHealthError(null);
     try {
       const report = await clusterHealthCheck({
-        groupId: targetMode === 'group' && selectedGroupId ? selectedGroupId : null,
-        hostIds: targetMode === 'hosts' ? resolvedHosts.map((h) => h.id) : null,
+        groupId: null,
+        hostIds: targetMode !== 'sessions' ? resolvedHosts.map((h) => h.id) : null,
         sessionIds: targetMode === 'sessions' ? resolvedSessions.map((s) => s.sessionId) : null,
         includeSubgroups,
         onDemandConnect: healthOnDemand,
@@ -398,8 +399,8 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
     try {
       const report = await clusterRunTask({
         taskId: tid,
-        groupId: targetMode === 'group' && selectedGroupId ? selectedGroupId : null,
-        hostIds: targetMode === 'hosts' ? resolvedHosts.map((h) => h.id) : null,
+        groupId: null,
+        hostIds: targetMode !== 'sessions' ? resolvedHosts.map((h) => h.id) : null,
         sessionIds: targetMode === 'sessions' ? resolvedSessions.map((s) => s.sessionId) : null,
         includeSubgroups,
         command: trimmedCommand,
@@ -415,8 +416,9 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
             : null,
       });
       setActiveReport(report);
-      const updatedHist = await clusterListHistory().catch(() => history);
-      setHistory(updatedHist);
+      void clusterListHistory()
+        .then(setHistory)
+        .catch(() => {});
     } catch (err) {
       setTaskError(extractErrorMessage(err));
     } finally {
@@ -1547,6 +1549,8 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
                                     >
                                       Warn
                                     </span>
+                                  ) : row.severity === 'muted' ? (
+                                    <span className="cluster-pill tone-muted">Inactive</span>
                                   ) : (
                                     <span className="cluster-pill tone-ok">OK</span>
                                   )}
@@ -1743,7 +1747,6 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
       {subTab === 'patch' && (
         <ClusterPatchTab
           targetMode={targetMode}
-          selectedGroupId={selectedGroupId}
           includeSubgroups={includeSubgroups}
           resolvedHosts={resolvedHosts}
           t={t}

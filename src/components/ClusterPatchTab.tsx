@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -32,7 +32,6 @@ import { getManualRollbackStatusMeta, getPatchStatusMeta } from '../lib/clusterH
 
 interface ClusterPatchTabProps {
   targetMode: 'group' | 'hosts' | 'sessions';
-  selectedGroupId: string;
   includeSubgroups: boolean;
   resolvedHosts: HostRecord[];
   t: (key: I18nKey) => string;
@@ -58,7 +57,6 @@ function extractErr(err: unknown): string {
 
 export const ClusterPatchTab: React.FC<ClusterPatchTabProps> = ({
   targetMode,
-  selectedGroupId,
   includeSubgroups,
   resolvedHosts,
   t,
@@ -84,14 +82,30 @@ export const ClusterPatchTab: React.FC<ClusterPatchTabProps> = ({
   const [patchError, setPatchError] = useState<string | null>(null);
   const [prepared, setPrepared] = useState<PreparedPatchPreview | null>(null);
   const [allowNoFullRollback, setAllowNoFullRollback] = useState(false);
+  const [confirmProtectedPatch, setConfirmProtectedPatch] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const [execReport, setExecReport] = useState<ClusterPatchExecutionReport | null>(null);
   const [rollbacks, setRollbacks] = useState<RollbackBatchSummary[]>([]);
   const [pendingVerifies, setPendingVerifies] = useState<PendingVerifyRecord[]>([]);
   const [rollingBackId, setRollingBackId] = useState<string | null>(null);
+  const [confirmRollbackId, setConfirmRollbackId] = useState<string | null>(null);
   const [lastRollbackReport, setLastRollbackReport] = useState<ManualRollbackReport | null>(null);
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
+  const preparedIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    preparedIdRef.current = prepared?.patchId ?? null;
+  }, [prepared]);
+
+  // Discard any unconsumed server-side PreparedPatch when leaving this tab to free memory immediately
+  useEffect(() => {
+    return () => {
+      if (preparedIdRef.current) {
+        void clusterDiscardPreparedPatch(preparedIdRef.current).catch(() => {});
+      }
+    };
+  }, []);
 
   const refreshPostRunLists = async () => {
     const [rbs, pvs] = await Promise.all([
@@ -125,18 +139,30 @@ export const ClusterPatchTab: React.FC<ClusterPatchTabProps> = ({
     remotePath.trim().length > 0 &&
     (patchMode === 'hunks' ? oldText.length > 0 : fullContent.length > 0);
 
+  const preparedProdHosts = prepared
+    ? prepared.readyHosts.filter((h) => h.environment === 'prod')
+    : [];
+  const preparedProtectedHosts = prepared
+    ? prepared.readyHosts.filter(
+        (h) => h.protectionMode === 'guarded' || h.protectionMode === 'strict_readonly',
+      )
+    : [];
+  const preparedNeedsExplicitConfirm =
+    preparedProdHosts.length > 0 || preparedProtectedHosts.length > 0;
+
   const handlePrecheck = async () => {
     if (!canPrecheck || prechecking) return;
     setPrechecking(true);
     setPatchError(null);
     setAllowNoFullRollback(false);
+    setConfirmProtectedPatch(false);
     try {
       if (prepared) {
         await clusterDiscardPreparedPatch(prepared.patchId).catch(() => {});
       }
       const preview = await clusterPreparePatch({
-        groupId: targetMode === 'group' && selectedGroupId ? selectedGroupId : null,
-        hostIds: targetMode === 'hosts' ? resolvedHosts.map((h) => h.id) : null,
+        groupId: null,
+        hostIds: resolvedHosts.map((h) => h.id),
         includeSubgroups,
         remotePath: remotePath.trim(),
         patchSpec:
@@ -166,27 +192,29 @@ export const ClusterPatchTab: React.FC<ClusterPatchTabProps> = ({
     await clusterDiscardPreparedPatch(prepared.patchId).catch(() => {});
     setPrepared(null);
     setAllowNoFullRollback(false);
+    setConfirmProtectedPatch(false);
   };
 
   const handleApplyPrepared = async () => {
     if (!prepared || applying || preparedExpired) return;
     const capInsufficient = prepared.rollbackCapacity.status === 'insufficient';
     if (capInsufficient && !allowNoFullRollback) return;
+    if (preparedNeedsExplicitConfirm && !confirmProtectedPatch) return;
 
     setApplying(true);
     setPatchError(null);
     try {
-      const protectedIds = prepared.readyHosts
-        .filter((h) => h.protectionMode === 'guarded' || h.protectionMode === 'strict_readonly')
-        .map((h) => h.hostId);
+      const protectedIds = preparedProtectedHosts.map((h) => h.hostId);
       const report = await clusterExecutePatch({
         patchId: prepared.patchId,
         expectedRemotePath: prepared.remotePath,
         expectedTargetSetHash: prepared.targetSetHash,
         allowWithoutFullRollback: capInsufficient && allowNoFullRollback,
-        confirmedProtectedHostIds: protectedIds.length > 0 ? protectedIds : null,
+        confirmedProtectedHostIds:
+          confirmProtectedPatch && protectedIds.length > 0 ? protectedIds : null,
       });
       setPrepared(null);
+      setConfirmProtectedPatch(false);
       setExecReport(report);
       await refreshPostRunLists();
       onNotify?.(
@@ -202,6 +230,7 @@ export const ClusterPatchTab: React.FC<ClusterPatchTabProps> = ({
 
   const handleManualRollback = async (batch: RollbackBatchSummary, singleHostId?: string) => {
     if (rollingBackId) return;
+    setConfirmRollbackId(null);
     setRollingBackId(batch.rollbackId);
     setPatchError(null);
     try {
@@ -469,7 +498,8 @@ export const ClusterPatchTab: React.FC<ClusterPatchTabProps> = ({
                 disabled={
                   applying ||
                   preparedExpired ||
-                  (prepared.rollbackCapacity.status === 'insufficient' && !allowNoFullRollback)
+                  (prepared.rollbackCapacity.status === 'insufficient' && !allowNoFullRollback) ||
+                  (preparedNeedsExplicitConfirm && !confirmProtectedPatch)
                 }
                 onClick={() => void handleApplyPrepared()}
               >
@@ -479,6 +509,31 @@ export const ClusterPatchTab: React.FC<ClusterPatchTabProps> = ({
               </button>
             </div>
           </div>
+
+          {preparedNeedsExplicitConfirm && (
+            <div className="cluster-confirm-banner">
+              <div className="confirm-head">
+                <ShieldAlert size={14} />
+                <strong>
+                  {preparedProdHosts.length > 0
+                    ? `PROD ×${preparedProdHosts.length}`
+                    : ''}
+                  {preparedProdHosts.length > 0 && preparedProtectedHosts.length > 0 ? ' · ' : ''}
+                  {preparedProtectedHosts.length > 0
+                    ? `Protected: ${preparedProtectedHosts.map((h) => `${h.hostLabel} (${h.protectionMode})`).join(', ')}`
+                    : ''}
+                </strong>
+              </div>
+              <label className="cluster-check">
+                <input
+                  type="checkbox"
+                  checked={confirmProtectedPatch}
+                  onChange={(e) => setConfirmProtectedPatch(e.target.checked)}
+                />
+                <span>{t('cluster.patchConfirmProtected')}</span>
+              </label>
+            </div>
+          )}
 
           {prepared.rollbackCapacity.status === 'insufficient' && (
             <div className="cluster-confirm-banner">
@@ -567,10 +622,10 @@ export const ClusterPatchTab: React.FC<ClusterPatchTabProps> = ({
                 </tr>
               </thead>
               <tbody>
-                {[...execReport.results, ...execReport.skippedHosts].map((r) => {
+                {[...execReport.results, ...execReport.skippedHosts].map((r, idx) => {
                   const m = getPatchStatusMeta(r.status);
                   return (
-                    <tr key={r.hostId + r.resolvedPath} className={`row-tone-${m.tone}`}>
+                    <tr key={`${r.hostId}-${r.resolvedPath}-${idx}`} className={`row-tone-${m.tone}`}>
                       <td>
                         <strong>{r.hostLabel}</strong>
                       </td>
@@ -713,21 +768,46 @@ export const ClusterPatchTab: React.FC<ClusterPatchTabProps> = ({
                     <span className="cell-sub">{formatBytes(b.totalBytes)}</span>
                     <span className="cell-sub">{b.createdAt.slice(11, 19)}</span>
                   </div>
-                  <button
-                    type="button"
-                    className="btn-secondary btn-xs"
-                    disabled={
-                      b.remainingRollbackableCount === 0 || rollingBackId === b.rollbackId
-                    }
-                    onClick={() => void handleManualRollback(b)}
-                  >
-                    <RotateCcw size={11} />
-                    <span>
-                      {rollingBackId === b.rollbackId
-                        ? t('cluster.patchRollingBack')
-                        : t('cluster.patchRollbackNow')}
-                    </span>
-                  </button>
+                  <div className="row-actions">
+                    {confirmRollbackId === b.rollbackId ? (
+                      <>
+                        <button
+                          type="button"
+                          className="btn-danger btn-xs"
+                          disabled={rollingBackId === b.rollbackId}
+                          onClick={() => void handleManualRollback(b)}
+                        >
+                          <RotateCcw size={11} />
+                          <span>
+                            {t('cluster.patchConfirmRollbackBtn')} ({b.remainingRollbackableCount})
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-ghost btn-xs"
+                          onClick={() => setConfirmRollbackId(null)}
+                        >
+                          {t('cluster.confirmCancel')}
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn-secondary btn-xs"
+                        disabled={
+                          b.remainingRollbackableCount === 0 || rollingBackId === b.rollbackId
+                        }
+                        onClick={() => setConfirmRollbackId(b.rollbackId)}
+                      >
+                        <RotateCcw size={11} />
+                        <span>
+                          {rollingBackId === b.rollbackId
+                            ? t('cluster.patchRollingBack')
+                            : t('cluster.patchRollbackNow')}
+                        </span>
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <div className="group-hosts-row">
                   {b.hosts.map((h) => (
