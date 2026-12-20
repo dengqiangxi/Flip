@@ -6,9 +6,9 @@ Thank you for your interest in contributing to **flip**!
 
 ```text
 flip/
-├── crates/flip-core/     # Pure Rust core engine (SSH, SFTP, PTY, Port Forward, Vault, SQLite, Recording, Bundles, MCP, CLI)
+├── crates/flip-core/     # Pure Rust core engine (SSH, SFTP, PTY, Cluster, Port Forward, Vault, SQLite, Recording, Bundles, MCP, CLI)
 │   ├── src/
-│   └── tests/            # Integration test suites (SSH, SFTP/PF/Shell, Jump/Recording, Bundles, MCP)
+│   └── tests/            # Integration test suites (SSH, SFTP/PF/Shell, Jump/Recording, Bundles, MCP, Cluster)
 ├── src-tauri/            # Tauri 2 desktop shell, native menus, macOS AppKit bridge, IPC commands
 ├── src/                  # React 19 + TypeScript + xterm.js 6.0 UI
 ├── public/               # Static assets & zero-flash boot theme hydration script
@@ -61,7 +61,7 @@ npm run typecheck
 npm run test
 npm run build
 
-# Full Rust workspace unit + integration tests (114 tests)
+# Full Rust workspace unit + integration tests (152 tests)
 cargo test --workspace
 ```
 
@@ -81,8 +81,8 @@ cargo test --workspace
    - Cross-platform advisory locking (`crates/flip-core/src/paths.rs`) and serial console enumeration (`crates/flip-core/src/serial.rs`).
 2. **Cross-platform E2EE sync backends**: Git / WebDAV / S3-compatible sync reusing `.flip` encrypted bundles.
 3. **Frontend test coverage**: Vitest unit tests for workspace split-tree layout, shortcuts, and PROD broadcast guards.
-4. **Module decomposition**: Splitting large files (`crates/flip-core/src/mcp/control.rs`, `src/App.tsx`, `src/components/HostsView.tsx`, `src/components/SettingsModal.tsx`) cleanly without behavior regressions.
-5. **Power-user protocols**: `trzsz` / Zmodem in-terminal transfer, `ProxyCommand`, multi-window detach, and `tmux -CC`.
+4. **Module decomposition**: Splitting large files (`src/App.tsx`, `src/components/HostsView.tsx`, `src/components/SettingsModal.tsx`) cleanly without behavior regressions.
+5. **Power-user protocols**: `tmux` session management & `tmux -CC` native pane mapping, Zmodem in-terminal transfer, native FIDO2/SK direct signing, and GSSAPI/Kerberos.
 
 ## License
 
