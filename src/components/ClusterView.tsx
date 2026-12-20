@@ -166,8 +166,8 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
   const [selectedSessionIds, setSelectedSessionIds] = useState<string[]>([]);
   const [targetFilter, setTargetFilter] = useState('');
 
-  // Health tab state
-  const [healthOnDemand, setHealthOnDemand] = useState(false);
+  // Health tab state (GUI defaults to on-demand probing; MCP still defaults to false)
+  const [healthOnDemand, setHealthOnDemand] = useState(true);
   const [sampleTrueCpu, setSampleTrueCpu] = useState(false);
   const [healthLoading, setHealthLoading] = useState(false);
   const [healthError, setHealthError] = useState<string | null>(null);
@@ -179,7 +179,7 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
   const [command, setCommand] = useState('df -Pk');
   const [execMode, setExecMode] = useState<ClusterExecMode>('exec_only');
   const [allowPtyFallback, setAllowPtyFallback] = useState(false);
-  const [batchOnDemand, setBatchOnDemand] = useState(false);
+  const [batchOnDemand, setBatchOnDemand] = useState(true);
   const [strategy, setStrategy] = useState<ClusterStrategy>('parallel');
   const [failFast, setFailFast] = useState(false);
   const [timeoutSecs, setTimeoutSecs] = useState(30);
@@ -363,8 +363,12 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
     );
   }, [hosts, targetFilter]);
 
-  const handleRunHealthCheck = async () => {
+  const handleRunHealthCheck = async (overrideOnDemand?: boolean) => {
     if (healthLoading || targetCount === 0 || hasMixedPrivacySessions) return;
+    const effectiveOnDemand = overrideOnDemand ?? healthOnDemand;
+    if (overrideOnDemand !== undefined) {
+      setHealthOnDemand(overrideOnDemand);
+    }
     setHealthLoading(true);
     setHealthError(null);
     try {
@@ -373,7 +377,7 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
         hostIds: targetMode !== 'sessions' ? resolvedHosts.map((h) => h.id) : null,
         sessionIds: targetMode === 'sessions' ? resolvedSessions.map((s) => s.sessionId) : null,
         includeSubgroups,
-        onDemandConnect: healthOnDemand,
+        onDemandConnect: effectiveOnDemand,
         sampleTrueCpu,
       });
       setHealthReport(report);
@@ -924,6 +928,24 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
                 </div>
               </div>
 
+              {healthReport.summary.unconnectedCount > 0 &&
+                targetMode !== 'sessions' &&
+                !healthOnDemand && (
+                  <div className="cluster-info-note" style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                    <span>{t('cluster.unconnectedBanner')}</span>
+                    <button
+                      type="button"
+                      className="btn-secondary btn-xs"
+                      style={{ marginLeft: 'auto' }}
+                      disabled={healthLoading}
+                      onClick={() => void handleRunHealthCheck(true)}
+                    >
+                      <RefreshCw size={11} className={healthLoading ? 'spin' : ''} />
+                      <span>{t('cluster.retryWithOnDemand')}</span>
+                    </button>
+                  </div>
+                )}
+
               <div className="cluster-table-wrap">
                 <table className="cluster-table">
                   <thead>
@@ -1042,6 +1064,8 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
                                   </div>
                                 ))}
                               </div>
+                            ) : row.status === 'unconnected' ? (
+                              <span className="cell-sub">{t('cluster.unconnectedHint')}</span>
                             ) : row.error ? (
                               <div className="cell-error">{row.error}</div>
                             ) : (
