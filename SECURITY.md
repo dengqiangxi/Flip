@@ -6,7 +6,7 @@ Security is a foundational design principle of **Flip**—an SSH workbench and M
 
 | Version | Supported |
 | :--- | :---: |
-| `0.1.x` (`main`, including v0.2 & v0.3 milestones) | Yes |
+| `0.3.x` (`main`) | Yes |
 
 ## Reporting a Vulnerability
 

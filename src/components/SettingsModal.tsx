@@ -136,7 +136,7 @@ interface SettingsModalProps {
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
   initialTab,
-  appVersion = '0.1.0',
+  appVersion = '0.3.0',
   settings,
   themes,
   hosts = [],
