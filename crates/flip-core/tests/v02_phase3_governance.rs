@@ -1565,6 +1565,7 @@ async fn t4_mcp_full_entry_prod_policies_history_isolation_and_toctou() {
                     granted_scopes: scopes_a,
                     allow_session_prefix: None,
                     trust_client_for_run: false,
+                    ..Default::default()
                 },
             );
         });
@@ -1587,6 +1588,7 @@ async fn t4_mcp_full_entry_prod_policies_history_isolation_and_toctou() {
             &client_id,
             &McpClientPolicy {
                 prod_access: ProdAccessPolicy::Deny,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1782,6 +1784,7 @@ async fn t4_mcp_full_entry_prod_policies_history_isolation_and_toctou() {
             &client_id,
             &McpClientPolicy {
                 prod_access: ProdAccessPolicy::Readonly,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1824,6 +1827,7 @@ async fn t4_mcp_full_entry_prod_policies_history_isolation_and_toctou() {
             &client_id,
             &McpClientPolicy {
                 prod_access: ProdAccessPolicy::Approve,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1900,6 +1904,7 @@ async fn t4_mcp_full_entry_prod_policies_history_isolation_and_toctou() {
                     granted_scopes: vec![],
                     allow_session_prefix: Some("echo ".into()),
                     trust_client_for_run: true, // MUST BE IGNORED FOR PROD
+                    ..Default::default()
                 },
             );
         });
@@ -1961,6 +1966,7 @@ async fn t4_mcp_full_entry_prod_policies_history_isolation_and_toctou() {
                     granted_scopes: vec![],
                     allow_session_prefix: None,
                     trust_client_for_run: false,
+                    ..Default::default()
                 },
             );
         });
@@ -2040,6 +2046,7 @@ async fn t4_mcp_full_entry_prod_policies_history_isolation_and_toctou() {
                     granted_scopes: vec![],
                     allow_session_prefix: None,
                     trust_client_for_run: false,
+                    ..Default::default()
                 },
             );
         });

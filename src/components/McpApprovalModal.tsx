@@ -1,8 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import {
   ALL_MCP_SCOPES,
+  type GroupRecord,
+  type HostRecord,
   type McpApprovalDecision,
   type McpApprovalRequest,
+  type McpTargetScopeMode,
+  type ProdAccessPolicy,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import {
@@ -14,6 +18,8 @@ import {
 interface McpApprovalModalProps {
   request: McpApprovalRequest | null;
   queueLength: number;
+  hosts?: HostRecord[];
+  groups?: GroupRecord[];
   t: (key: I18nKey) => string;
   onRespond: (requestId: string, decision: McpApprovalDecision) => Promise<void>;
   onDismissExpired: (requestId: string) => void;
@@ -22,11 +28,18 @@ interface McpApprovalModalProps {
 export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
   request,
   queueLength,
+  hosts = [],
+  groups = [],
   t,
   onRespond,
   onDismissExpired,
 }) => {
   const [selectedScopes, setSelectedScopes] = useState<string[]>([]);
+  const [initialProdPolicy, setInitialProdPolicy] = useState<ProdAccessPolicy>('approve');
+  const [initialScopeMode, setInitialScopeMode] = useState<McpTargetScopeMode>('all');
+  const [initialAllowedGroupIds, setInitialAllowedGroupIds] = useState<string[]>([]);
+  const [initialAllowedHostIds, setInitialAllowedHostIds] = useState<string[]>([]);
+  const [initialAllowLocal, setInitialAllowLocal] = useState(true);
   const [rememberPrefix, setRememberPrefix] = useState(false);
   const [remainingSecs, setRemainingSecs] = useState<number>(60);
   const [submitting, setSubmitting] = useState(false);
@@ -39,6 +52,11 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
     if (request.detail.kind === 'clientAuthorize') {
       // Minimal default scopes from backend (`hosts:read`, `sessions:read`)
       setSelectedScopes([...(request.detail.suggestedScopes ?? [])]);
+      setInitialProdPolicy('approve');
+      setInitialScopeMode('all');
+      setInitialAllowedGroupIds([]);
+      setInitialAllowedHostIds([]);
+      setInitialAllowLocal(true);
     } else {
       setSelectedScopes([]);
     }
@@ -120,6 +138,17 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
       void onRespond(request.requestId, {
         approved: true,
         grantedScopes: selectedScopes,
+        grantedPolicy: {
+          prodAccess: initialProdPolicy,
+          targetScopeMode: initialScopeMode,
+          allowedGroupIds: initialScopeMode === 'allowlist' ? initialAllowedGroupIds : [],
+          allowedHostIds: initialScopeMode === 'allowlist' ? initialAllowedHostIds : [],
+          deniedGroupIds: [],
+          deniedHostIds: [],
+          groupOverrides: {},
+          hostOverrides: {},
+          allowLocalSessions: initialAllowLocal,
+        },
         allowSessionPrefix: null,
       });
     };
@@ -208,6 +237,130 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
                   minimal scopes and denies this call.
                 </div>
               )}
+            </div>
+
+            <div className="info-card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <strong style={{ fontSize: 12 }}>{t('mcp.initialPolicyTitle')}</strong>
+              <div className="info-kv">
+                <span className="muted-text" style={{ fontSize: 11.5 }}>
+                  {t('mcp.prodPolicyLabel')}
+                </span>
+                <div className="page-header-actions" style={{ gap: 4 }}>
+                  {(
+                    [
+                      ['approve', t('mcp.prodPolicyApprove')],
+                      ['readonly', t('mcp.prodPolicyReadonly')],
+                      ['deny', t('mcp.prodPolicyDeny')],
+                    ] as const
+                  ).map(([pol, lbl]) => (
+                    <button
+                      key={pol}
+                      type="button"
+                      className={`btn-xs ${
+                        initialProdPolicy === pol
+                          ? pol === 'deny'
+                            ? 'btn-danger'
+                            : 'btn-primary'
+                          : 'btn-secondary'
+                      }`}
+                      onClick={() => setInitialProdPolicy(pol)}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="info-kv">
+                <span className="muted-text" style={{ fontSize: 11.5 }}>
+                  {t('mcp.targetScopeModeLabel')}
+                </span>
+                <div className="page-header-actions" style={{ gap: 4 }}>
+                  <button
+                    type="button"
+                    className={`btn-xs ${initialScopeMode === 'all' ? 'btn-primary' : 'btn-secondary'}`}
+                    onClick={() => setInitialScopeMode('all')}
+                  >
+                    {t('mcp.targetScopeAll')}
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn-xs ${initialScopeMode === 'allowlist' ? 'btn-primary' : 'btn-secondary'}`}
+                    onClick={() => setInitialScopeMode('allowlist')}
+                  >
+                    {t('mcp.targetScopeAllowlist')}
+                  </button>
+                </div>
+              </div>
+              {initialScopeMode === 'allowlist' && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  {groups.length > 0 && (
+                    <div>
+                      <div className="muted-text" style={{ fontSize: 11, marginBottom: 4 }}>
+                        {t('mcp.allowedGroups')}
+                      </div>
+                      <div className="mcp-scope-grid">
+                        {groups.map((g) => {
+                          const on = initialAllowedGroupIds.includes(g.id);
+                          return (
+                            <button
+                              key={g.id}
+                              type="button"
+                              className={`tag-chip ${on ? 'active' : ''}`}
+                              onClick={() =>
+                                setInitialAllowedGroupIds((prev) =>
+                                  prev.includes(g.id)
+                                    ? prev.filter((x) => x !== g.id)
+                                    : [...prev, g.id],
+                                )
+                              }
+                            >
+                              {on ? '✓ ' : ''}
+                              {g.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                  {hosts.length > 0 && (
+                    <div>
+                      <div className="muted-text" style={{ fontSize: 11, marginBottom: 4 }}>
+                        {t('mcp.allowedHosts')}
+                      </div>
+                      <div className="mcp-scope-grid" style={{ maxHeight: 96, overflowY: 'auto' }}>
+                        {hosts.map((h) => {
+                          const on = initialAllowedHostIds.includes(h.id);
+                          return (
+                            <button
+                              key={h.id}
+                              type="button"
+                              className={`tag-chip ${on ? 'active' : ''}`}
+                              onClick={() =>
+                                setInitialAllowedHostIds((prev) =>
+                                  prev.includes(h.id)
+                                    ? prev.filter((x) => x !== h.id)
+                                    : [...prev, h.id],
+                                )
+                              }
+                            >
+                              {on ? '✓ ' : ''}
+                              {h.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+              <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5 }}>
+                <input
+                  type="checkbox"
+                  checked={initialAllowLocal}
+                  onChange={(e) => setInitialAllowLocal(e.target.checked)}
+                />
+                <span>{t('mcp.allowLocalSessions')}</span>
+              </label>
             </div>
           </div>
 

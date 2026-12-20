@@ -476,6 +476,7 @@ async fn v4_m4_mcp_broadcast_command_includes_structured_table_for_docker_ndjson
                     ],
                     allow_session_prefix: None,
                     trust_client_for_run: true,
+                    ..Default::default()
                 },
             );
         });

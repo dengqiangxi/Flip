@@ -5,7 +5,7 @@ mod tools;
 
 pub use http::{ParsedHttpRequest, read_http_request, write_http_json_response};
 use cluster::{
-    build_group_path_map, sanitize_host_for_mcp, summarize_groups_for_mcp, summarize_pf_rules_for_mcp,
+    sanitize_host_for_mcp, summarize_groups_for_mcp, summarize_pf_rules_for_mcp,
 };
 use http::handle_control_http_conn;
 
@@ -21,12 +21,13 @@ use tokio::sync::{Semaphore, broadcast, oneshot};
 use crate::cluster::runner::ClusterManager;
 use crate::error::FlipResult;
 use crate::mcp::policy::{
-    McpPolicyDecision, ResolvedMcpTargets, build_host_governance_map, evaluate_mcp_policy,
-    is_group_visible_to_deny, is_history_record_visible_to_deny, is_pf_rule_visible_to_deny,
-    is_session_visible_to_deny, is_sftp_visible_to_deny, recheck_policy_after_approval,
-    resolve_mcp_targets,
+    HostTargetAccess, McpPolicyDecision, McpVisibilityContext, ResolvedMcpTargets,
+    evaluate_host_target_access, evaluate_mcp_policy, is_group_visible_to_client,
+    is_history_record_visible_to_client, is_history_record_visible_to_deny,
+    is_host_visible_to_client, is_pf_rule_visible_to_client, is_session_visible_to_client,
+    is_sftp_visible_to_client, recheck_policy_after_approval, resolve_mcp_targets,
 };
-use crate::mcp::store::{McpClientRecord, ProdAccessPolicy};
+use crate::mcp::store::{McpClientPolicy, McpClientRecord, ProdAccessPolicy};
 use crate::mcp::{
     ControlFile, MAX_GLOBAL_MCP_CONCURRENCY, McpCallerIdentity, has_shell_metacharacters,
     is_allowlist_blocked_binary, is_catastrophic_command, is_dangerous_command,
@@ -194,12 +195,16 @@ fn now_unix_ms() -> u64 {
         .as_millis() as u64
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpApprovalDecision {
     pub approved: bool,
     #[serde(default)]
     pub granted_scopes: Vec<String>,
+    /// Optional initial client policy (PROD access + host/group allowlist/denylist) chosen
+    /// directly during first-time client authorization (v0.5 M1 / Rev.2 P1-1).
+    #[serde(default)]
+    pub granted_policy: Option<McpClientPolicy>,
     #[serde(default)]
     pub allow_session_prefix: Option<String>,
     /// Trust this MCP client for the remainder of the current flip run (auto-approve non-catastrophic ops).
@@ -475,9 +480,7 @@ impl McpRuntime {
         for (req_id, tx) in drained {
             let _ = tx.send(McpApprovalDecision {
                 approved: false,
-                granted_scopes: Vec::new(),
-                allow_session_prefix: None,
-                trust_client_for_run: false,
+                ..Default::default()
             });
             self.emit_approval_resolved(req_id, McpApprovalResolutionReason::ServerStopped);
         }
@@ -638,7 +641,12 @@ impl McpRuntime {
         };
         let saved = self
             .store
-            .upsert_mcp_client(&caller.client_name, &caller.fingerprint, &granted)
+            .upsert_mcp_client_with_policy(
+                &caller.client_name,
+                &caller.fingerprint,
+                &granted,
+                decision.granted_policy.as_ref(),
+            )
             .map_err(|e| ("STORAGE_ERROR", e.to_string()))?;
 
         if !saved.scopes.iter().any(|s| s == required_scope) {
@@ -766,19 +774,33 @@ impl McpRuntime {
             }
         };
         let client_id = client.id.clone();
+        if client.policy_corrupted {
+            let _ = self.store.append_mcp_audit_log(
+                &client_id,
+                &format!("resource:{uri}"),
+                &params.to_string(),
+                "denied:MCP_POLICY_CORRUPTED",
+                None,
+            );
+            return McpControlRpcResponse::err(
+                "MCP_POLICY_CORRUPTED",
+                format!(
+                    "MCP client '{}' has corrupted policy JSON; repair policy in Settings -> MCP",
+                    client.client_name
+                ),
+            );
+        }
+        let ctx = McpVisibilityContext::build(&self.store);
         let deny_prod = client.policy.prod_access == ProdAccessPolicy::Deny;
-        let host_gov = build_host_governance_map(&self.store);
 
         let res: Result<serde_json::Value, (&'static str, String)> = if uri == "flip://hosts" {
-            let groups = self.store.list_groups().unwrap_or_default();
-            let gmap = build_group_path_map(&groups);
             self.store
                 .list_hosts()
                 .map(|hosts| {
                     let sanitized: Vec<serde_json::Value> = hosts
                         .into_iter()
-                        .filter(|h| !deny_prod || !h.effective_environment.is_prod())
-                        .map(|h| sanitize_host_for_mcp(h, &gmap))
+                        .filter(|h| is_host_visible_to_client(&client, h, &ctx))
+                        .map(|h| sanitize_host_for_mcp(h, &ctx.group_path_map))
                         .collect();
                     serde_json::json!({ "hosts": sanitized })
                 })
@@ -789,14 +811,14 @@ impl McpRuntime {
                 .list_hosts()
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|h| !deny_prod || !h.effective_environment.is_prod())
+                .filter(|h| is_host_visible_to_client(&client, h, &ctx))
                 .collect();
             self.store
                 .list_groups()
                 .map(|groups| {
                     let visible_groups: Vec<_> = groups
                         .into_iter()
-                        .filter(|g| !deny_prod || is_group_visible_to_deny(g))
+                        .filter(|g| is_group_visible_to_client(&client, g, &ctx))
                         .collect();
                     serde_json::json!({ "groups": summarize_groups_for_mcp(&visible_groups, &hosts) })
                 })
@@ -806,7 +828,7 @@ impl McpRuntime {
                 .sessions
                 .list_sessions()
                 .into_iter()
-                .filter(|s| !deny_prod || is_session_visible_to_deny(s, &host_gov))
+                .filter(|s| is_session_visible_to_client(&client, s, &ctx))
                 .collect();
             Ok(serde_json::json!({ "sessions": sessions }))
         } else if uri == "flip://sftp" {
@@ -814,7 +836,7 @@ impl McpRuntime {
                 .sftp
                 .list_sessions()
                 .into_iter()
-                .filter(|s| !deny_prod || is_sftp_visible_to_deny(s, &host_gov))
+                .filter(|s| is_sftp_visible_to_client(&client, s, &ctx))
                 .collect();
             Ok(serde_json::json!({ "sessions": sessions }))
         } else if uri == "flip://port-forwards" {
@@ -824,7 +846,7 @@ impl McpRuntime {
                 .map(|rules| {
                     let filtered: Vec<_> = rules
                         .into_iter()
-                        .filter(|r| !deny_prod || is_pf_rule_visible_to_deny(r, &host_gov))
+                        .filter(|r| is_pf_rule_visible_to_client(&client, r, &ctx))
                         .collect();
                     serde_json::json!({ "rules": summarize_pf_rules_for_mcp(filtered, &states) })
                 })
@@ -836,65 +858,75 @@ impl McpRuntime {
             } else {
                 Some(host_key)
             };
-            if deny_prod && let Some(hid) = host_filter {
-                match host_gov.get(hid) {
-                    Some(g) if g.environment.is_prod() => {
-                        let _ = self.store.append_mcp_audit_log(
-                            &client_id,
-                            &format!("resource:{uri}"),
-                            &params.to_string(),
-                            "denied:PROD_ACCESS_DENIED",
-                            None,
-                        );
-                        return McpControlRpcResponse::err(
-                            "PROD_ACCESS_DENIED",
-                            format!(
-                                "MCP client '{}' has prodAccess=deny and cannot read history for PROD host '{hid}'",
-                                client.client_name
-                            ),
-                        );
-                    }
-                    None => {
-                        // Deleted host: fail-closed if any row is PROD or legacy NULL
-                        let has_restricted = self
-                            .store
-                            .search_command_history(None, Some(hid), 50)
-                            .map(|rows| {
-                                rows.iter()
-                                    .any(|r| !is_history_record_visible_to_deny(r, &host_gov))
-                            })
-                            .unwrap_or(true);
-                        if has_restricted {
+            if let Some(hid) = host_filter {
+                match ctx.hosts_by_id.get(hid) {
+                    Some(host) => {
+                        if let HostTargetAccess::Denied { code, reason } =
+                            evaluate_host_target_access(&client, host, &ctx)
+                        {
                             let _ = self.store.append_mcp_audit_log(
                                 &client_id,
                                 &format!("resource:{uri}"),
                                 &params.to_string(),
-                                "denied:PROD_ACCESS_DENIED",
+                                &format!("denied:{code}"),
+                                None,
+                            );
+                            return McpControlRpcResponse::err(code, reason);
+                        }
+                    }
+                    None => {
+                        if client.policy.has_target_restrictions() {
+                            let _ = self.store.append_mcp_audit_log(
+                                &client_id,
+                                &format!("resource:{uri}"),
+                                &params.to_string(),
+                                "denied:MCP_TARGET_DENIED",
                                 None,
                             );
                             return McpControlRpcResponse::err(
-                                "PROD_ACCESS_DENIED",
+                                "MCP_TARGET_DENIED",
                                 format!(
-                                    "MCP client '{}' has prodAccess=deny and cannot read unverifiable history for deleted host '{hid}'",
+                                    "MCP client '{}' cannot read history for deleted/unverified host '{hid}' under target restrictions",
                                     client.client_name
                                 ),
                             );
                         }
+                        if deny_prod {
+                            let has_restricted = self
+                                .store
+                                .search_command_history(None, Some(hid), 50)
+                                .map(|rows| {
+                                    rows.iter()
+                                        .any(|r| !is_history_record_visible_to_deny(r, &ctx.host_gov))
+                                })
+                                .unwrap_or(true);
+                            if has_restricted {
+                                let _ = self.store.append_mcp_audit_log(
+                                    &client_id,
+                                    &format!("resource:{uri}"),
+                                    &params.to_string(),
+                                    "denied:PROD_ACCESS_DENIED",
+                                    None,
+                                );
+                                return McpControlRpcResponse::err(
+                                    "PROD_ACCESS_DENIED",
+                                    format!(
+                                        "MCP client '{}' has prodAccess=deny and cannot read unverifiable history for deleted host '{hid}'",
+                                        client.client_name
+                                    ),
+                                );
+                            }
+                        }
                     }
-                    _ => {}
                 }
             }
             self.store
                 .search_command_history(None, host_filter, 100)
                 .map(|entries| {
-                    let filtered: Vec<_> = if deny_prod {
-                        entries
-                            .into_iter()
-                            .filter(|e| is_history_record_visible_to_deny(e, &host_gov))
-                            .collect()
-                    } else {
-                        entries
-                    };
+                    let filtered: Vec<_> = entries
+                        .into_iter()
+                        .filter(|e| is_history_record_visible_to_client(&client, e, &ctx))
+                        .collect();
                     serde_json::json!({ "history": filtered })
                 })
                 .map_err(|e| ("TOOL_ERROR", e.to_string()))
@@ -1055,11 +1087,30 @@ impl McpRuntime {
             }
         }
 
+        // Fail-closed immediately if persisted policy JSON is corrupted before resolving targets
+        if client.policy_corrupted {
+            let _ = self.store.append_mcp_audit_log(
+                &client.id,
+                tool_name,
+                &args_str,
+                "denied:MCP_POLICY_CORRUPTED",
+                session_id_opt.as_deref(),
+            );
+            return McpControlRpcResponse::err(
+                "MCP_POLICY_CORRUPTED",
+                format!(
+                    "MCP client '{}' has corrupted policy JSON; repair policy in Settings -> MCP",
+                    client.client_name
+                ),
+            );
+        }
+
         // Single authoritative target resolution + full-entry policy evaluation BEFORE execution
         let resolved_targets = match resolve_mcp_targets(
             &self.store,
             &self.sessions,
             &self.sftp,
+            &client,
             tool_name,
             &args,
         ) {
@@ -1077,7 +1128,7 @@ impl McpRuntime {
         };
 
         if let McpPolicyDecision::Deny { code, message } =
-            evaluate_mcp_policy(&client, tool_name, &args, &resolved_targets)
+            evaluate_mcp_policy(&self.store, &client, tool_name, &args, &resolved_targets)
         {
             let _ = self.store.append_mcp_audit_log(
                 &client.id,
@@ -1152,13 +1203,14 @@ impl McpRuntime {
         let catastrophic = raw_command_for_allowlist.is_some_and(is_catastrophic_command);
         let is_prod = resolved.has_prod();
         let is_unknown = resolved.has_unknown();
+        let has_forced_approve = resolved.has_forced_approve();
         let affected_hosts = resolved.affected_host_labels();
         let target_environment = resolved.max_env().map(|e| e.as_str().to_string());
 
-        // IRON RULE (M2): PROD targets NEVER bypass interactive UI approval via `auto`, `smart`,
+        // IRON RULE (M2 + v0.5 M1): PROD targets, Unknown targets, AND targets with an explicit
+        // `Approve` host/group override NEVER bypass interactive UI approval via `auto`, `smart`,
         // `trusted_clients`, or `session_prefix_allowlist`!
-        // Unknown targets are also protected conservatively (never treated as Dev).
-        if !is_prod && !is_unknown {
+        if !is_prod && !is_unknown && !has_forced_approve {
             // Policy `auto` or explicit runtime client trust: auto-approve everything authorized by scope
             // EXCEPT catastrophic commands and config bundle export/import.
             if (policy == "auto" || client_trusted)
@@ -1198,9 +1250,14 @@ impl McpRuntime {
                     .next()
                     .map(str::to_string)
                     .filter(|s| !s.is_empty());
-                // PROD and Unknown targets NEVER qualify for session prefix allowlist!
-                let eligible =
-                    !is_prod && !is_unknown && !meta && !dang && !blocked_bin && first_tok.is_some();
+                // PROD, Unknown, and forced-Approve targets NEVER qualify for session prefix allowlist!
+                let eligible = !is_prod
+                    && !is_unknown
+                    && !has_forced_approve
+                    && !meta
+                    && !dang
+                    && !blocked_bin
+                    && first_tok.is_some();
 
                 // Check session prefix allowlist ONLY for clean, non-dangerous, non-blocked, non-PROD/Unknown `run_command` (§6.16A)!
                 if eligible && let Some(ref sid) = session_id {
@@ -1222,7 +1279,8 @@ impl McpRuntime {
                 (dang, meta, false, None)
             };
 
-        let allow_trust_client = !is_prod && !is_unknown && !dangerous && !catastrophic;
+        let allow_trust_client =
+            !is_prod && !is_unknown && !has_forced_approve && !dangerous && !catastrophic;
         let expected_prefix = suggested_prefix.clone();
         let decision = self
             .request_ui_approval(
@@ -1246,7 +1304,7 @@ impl McpRuntime {
             )
             .await?;
 
-        // Mandatory post-approval re-check (prevents TOCTOU drift while user was deciding)
+        // Mandatory post-approval per-target re-check (prevents TOCTOU drift while user was deciding)
         recheck_policy_after_approval(
             &self.store,
             &self.sessions,
@@ -1256,11 +1314,15 @@ impl McpRuntime {
             tool,
             args,
             resolved,
-            is_prod,
         )?;
 
-        // PROD approvals strictly ignore `trust_client_for_run` and `allow_session_prefix` even if sent!
-        if allow_trust_client && decision.trust_client_for_run && !catastrophic && !is_prod {
+        // PROD / forced-Approve approvals strictly ignore `trust_client_for_run` and `allow_session_prefix`!
+        if allow_trust_client
+            && decision.trust_client_for_run
+            && !catastrophic
+            && !is_prod
+            && !has_forced_approve
+        {
             self.trusted_clients
                 .lock()
                 .unwrap()
@@ -1270,6 +1332,7 @@ impl McpRuntime {
         if can_allow_prefix
             && !is_prod
             && !is_unknown
+            && !has_forced_approve
             && let (Some(sid), Some(prefix), Some(expected)) =
                 (session_id, decision.allow_session_prefix, expected_prefix)
         {
@@ -1372,9 +1435,7 @@ mod tests {
             &req.request_id,
             McpApprovalDecision {
                 approved: true,
-                granted_scopes: vec![],
-                allow_session_prefix: None,
-                trust_client_for_run: false,
+                ..Default::default()
             },
         );
         assert!(!accepted);
@@ -1397,18 +1458,14 @@ mod tests {
             &req1.request_id,
             McpApprovalDecision {
                 approved: true,
-                granted_scopes: vec![],
-                allow_session_prefix: None,
-                trust_client_for_run: false,
+                ..Default::default()
             },
         ));
         assert!(!rt.respond_approval(
             &req1.request_id,
             McpApprovalDecision {
                 approved: true,
-                granted_scopes: vec![],
-                allow_session_prefix: None,
-                trust_client_for_run: false,
+                ..Default::default()
             },
         ));
         let ev1 = rx_res.recv().await.unwrap();
@@ -1431,9 +1488,7 @@ mod tests {
             &req2.request_id,
             McpApprovalDecision {
                 approved: true,
-                granted_scopes: vec![],
-                allow_session_prefix: None,
-                trust_client_for_run: false,
+                ..Default::default()
             },
         ));
 
@@ -1455,9 +1510,7 @@ mod tests {
             &req3.request_id,
             McpApprovalDecision {
                 approved: true,
-                granted_scopes: vec![],
-                allow_session_prefix: None,
-                trust_client_for_run: false,
+                ..Default::default()
             },
         ));
 

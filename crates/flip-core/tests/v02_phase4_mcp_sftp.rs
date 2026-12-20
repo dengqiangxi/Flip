@@ -790,6 +790,7 @@ async fn setup_authorized_mcp(
                 granted_scopes: all_scopes,
                 allow_session_prefix: None,
                 trust_client_for_run: false,
+                ..Default::default()
             },
         );
     });
@@ -896,6 +897,7 @@ async fn t3_1_sftp_write_file_bounds_and_five_point_integrity() {
                     granted_scopes: vec![],
                     allow_session_prefix: None,
                     trust_client_for_run: false,
+                    ..Default::default()
                 },
             );
         });
@@ -940,6 +942,7 @@ async fn t3_1_sftp_write_file_bounds_and_five_point_integrity() {
                     granted_scopes: vec![],
                     allow_session_prefix: None,
                     trust_client_for_run: false,
+                    ..Default::default()
                 },
             );
         });
@@ -982,6 +985,7 @@ async fn t3_1_sftp_write_file_bounds_and_five_point_integrity() {
                     granted_scopes: vec![],
                     allow_session_prefix: None,
                     trust_client_for_run: false,
+                    ..Default::default()
                 },
             );
         });
@@ -1025,6 +1029,7 @@ async fn t3_1_sftp_write_file_bounds_and_five_point_integrity() {
                     granted_scopes: vec![],
                     allow_session_prefix: None,
                     trust_client_for_run: false,
+                    ..Default::default()
                 },
             );
         });
@@ -1071,6 +1076,7 @@ async fn t3_1_sftp_write_file_bounds_and_five_point_integrity() {
                     granted_scopes: vec![],
                     allow_session_prefix: None,
                     trust_client_for_run: false,
+                    ..Default::default()
                 },
             );
         });
@@ -1173,6 +1179,7 @@ async fn t3_2_sftp_patch_file_integrity_and_forbids_non_atomic_fallback() {
                     granted_scopes: vec![],
                     allow_session_prefix: None,
                     trust_client_for_run: false,
+                    ..Default::default()
                 },
             );
         });
@@ -1233,6 +1240,7 @@ async fn t3_2_sftp_patch_file_integrity_and_forbids_non_atomic_fallback() {
                     granted_scopes: vec![],
                     allow_session_prefix: None,
                     trust_client_for_run: false,
+                    ..Default::default()
                 },
             );
         });
@@ -1428,6 +1436,7 @@ async fn t3_3_broadcast_sftp_patch_multi_diff_precheck_and_rollback_conflict() {
                     granted_scopes: vec![],
                     allow_session_prefix: None,
                     trust_client_for_run: false,
+                    ..Default::default()
                 },
             );
         });
@@ -1504,6 +1513,7 @@ async fn t3_3_broadcast_sftp_patch_multi_diff_precheck_and_rollback_conflict() {
                     granted_scopes: vec![],
                     allow_session_prefix: None,
                     trust_client_for_run: false,
+                    ..Default::default()
                 },
             );
         });
@@ -1551,6 +1561,7 @@ async fn t3_3_broadcast_sftp_patch_multi_diff_precheck_and_rollback_conflict() {
                     granted_scopes: vec![],
                     allow_session_prefix: None,
                     trust_client_for_run: false,
+                    ..Default::default()
                 },
             );
         });
@@ -1616,6 +1627,7 @@ async fn t3_3_broadcast_sftp_patch_multi_diff_precheck_and_rollback_conflict() {
                     granted_scopes: vec![],
                     allow_session_prefix: None,
                     trust_client_for_run: false,
+                    ..Default::default()
                 },
             );
         });
@@ -1682,6 +1694,7 @@ async fn t3_3_broadcast_sftp_patch_multi_diff_precheck_and_rollback_conflict() {
                     granted_scopes: vec![],
                     allow_session_prefix: None,
                     trust_client_for_run: false,
+                    ..Default::default()
                 },
             );
         });

@@ -209,12 +209,34 @@ pub(crate) fn dedup_non_empty_strings(val: Option<&serde_json::Value>) -> Vec<St
     out
 }
 
+#[cfg(test)]
 pub(crate) fn select_cluster_hosts_from_args(
     store: &Store,
     args: &serde_json::Value,
     default_max: u64,
 ) -> Result<
     (
+        Vec<crate::store::entities::HostRecord>,
+        usize,
+        HashMap<String, (String, String)>,
+        Option<String>,
+    ),
+    (&'static str, String),
+> {
+    let (selected, _all_matched, total_matched, gmap, group_arg) =
+        select_cluster_hosts_from_args_full(store, args, default_max)?;
+    Ok((selected, total_matched, gmap, group_arg))
+}
+
+/// Like `select_cluster_hosts_from_args`, also returning the complete pre-truncation matched host
+/// list so policy evaluation can check every matched target before pagination.
+pub(crate) fn select_cluster_hosts_from_args_full(
+    store: &Store,
+    args: &serde_json::Value,
+    default_max: u64,
+) -> Result<
+    (
+        Vec<crate::store::entities::HostRecord>,
         Vec<crate::store::entities::HostRecord>,
         usize,
         HashMap<String, (String, String)>,
@@ -311,8 +333,9 @@ pub(crate) fn select_cluster_hosts_from_args(
             "no saved hosts matched the requested cluster filter".into(),
         ));
     }
+    let all_matched = targets.clone();
     targets.truncate(max_hosts);
-    Ok((targets, total_matched, gmap, group_arg))
+    Ok((targets, all_matched, total_matched, gmap, group_arg))
 }
 
 pub(super) struct ClusterOpenOutcome {
@@ -663,12 +686,28 @@ pub(super) fn summarize_pf_rules_for_mcp(
         .collect()
 }
 
+#[cfg(test)]
 pub(crate) fn resolve_host_for_mcp(
     store: &Store,
     host_id: Option<&str>,
     label: Option<&str>,
     group: Option<&str>,
     gmap: &HashMap<String, (String, String)>,
+) -> Result<crate::store::entities::HostRecord, (&'static str, String)> {
+    resolve_host_for_mcp_filtered(store, host_id, label, group, gmap, None)
+}
+
+/// Resolve a saved host for MCP while optionally filtering `label`-based disambiguation candidates
+/// to hosts visible to the calling client (preventing hidden/denied hosts from leaking in
+/// `AMBIGUOUS_HOST` errors). Explicit `hostId` lookup still returns the record so `evaluate_mcp_policy`
+/// emits the exact `PROD_ACCESS_DENIED` / `MCP_TARGET_DENIED` code.
+pub(crate) fn resolve_host_for_mcp_filtered(
+    store: &Store,
+    host_id: Option<&str>,
+    label: Option<&str>,
+    group: Option<&str>,
+    gmap: &HashMap<String, (String, String)>,
+    visibility: Option<&dyn Fn(&crate::store::entities::HostRecord) -> bool>,
 ) -> Result<crate::store::entities::HostRecord, (&'static str, String)> {
     let hosts = store
         .list_hosts()
@@ -683,13 +722,48 @@ pub(crate) fn resolve_host_for_mcp(
         return Err(("INVALID_ARGUMENT", "provide hostId or label".into()));
     };
     let group_trim = group.map(str::trim).filter(|s| !s.is_empty());
-    let matches: Vec<crate::store::entities::HostRecord> = hosts
+    let all_matches: Vec<crate::store::entities::HostRecord> = hosts
         .into_iter()
         .filter(|h| {
             h.label.eq_ignore_ascii_case(lbl)
                 && group_trim.is_none_or(|gf| host_matches_group(h, gf, gmap))
         })
         .collect();
+    if all_matches.is_empty() {
+        return Err((
+            "NOT_FOUND",
+            match group_trim {
+                Some(g) => format!("saved host '{lbl}' not found in group '{g}'"),
+                None => format!("saved host '{lbl}' not found"),
+            },
+        ));
+    }
+    let matches: Vec<crate::store::entities::HostRecord> = match visibility {
+        Some(pred) => {
+            let visible: Vec<_> = all_matches.iter().filter(|h| pred(h)).cloned().collect();
+            if visible.is_empty() {
+                // Every matching host is hidden/denied to this client: return the first match
+                // ONLY if it's a single match (so `evaluate_mcp_policy` produces exact deny code),
+                // or reject cleanly without enumerating hidden candidate paths/IDs.
+                if all_matches.len() == 1 {
+                    return Ok(all_matches.into_iter().next().unwrap());
+                }
+                let all_prod = all_matches.iter().all(|h| h.effective_environment.is_prod());
+                if all_prod {
+                    return Err((
+                        "PROD_ACCESS_DENIED",
+                        format!("host '{lbl}' is not accessible under this client's PROD access policy"),
+                    ));
+                }
+                return Err((
+                    "MCP_TARGET_DENIED",
+                    format!("host '{lbl}' is not accessible under this client's target policy"),
+                ));
+            }
+            visible
+        }
+        None => all_matches,
+    };
     match matches.len() {
         0 => Err((
             "NOT_FOUND",

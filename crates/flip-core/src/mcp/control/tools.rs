@@ -17,11 +17,11 @@ use crate::cluster::{
     verify_host_connection_identity_unchanged,
 };
 use crate::mcp::policy::{
-    ResolvedMcpTargets, build_host_governance_map, is_group_visible_to_deny,
-    is_history_record_visible_to_deny, is_pf_rule_visible_to_deny, is_session_log_visible_to_deny,
-    is_session_visible_to_deny, is_sftp_visible_to_deny,
+    McpVisibilityContext, ResolvedMcpTargets, is_group_visible_to_client,
+    is_history_record_visible_to_client, is_host_visible_to_client, is_pf_rule_visible_to_client,
+    is_session_log_visible_to_client, is_session_visible_to_client, is_sftp_visible_to_client,
 };
-use crate::mcp::store::{McpClientRecord, ProdAccessPolicy};
+use crate::mcp::store::McpClientRecord;
 use crate::mcp::{
     TextPatchHunk, apply_text_patches, build_compact_diff_preview, is_safe_readonly_command,
     strip_ansi_and_osc,
@@ -36,7 +36,7 @@ use crate::ssh::types::SshConnectRequest;
 use crate::store::new_uuid_v7;
 
 use super::cluster::{
-    build_group_path_map, host_matches_group, run_command_in_session_arc, sanitize_host_for_mcp,
+    host_matches_group, run_command_in_session_arc, sanitize_host_for_mcp,
     summarize_groups_for_mcp, summarize_pf_rules_for_mcp,
 };
 use super::{McpControlRpcResponse, McpFocusSessionEvent, McpRuntime, McpSessionOpenedEvent};
@@ -54,21 +54,21 @@ impl McpRuntime {
     ) -> McpControlRpcResponse {
         let client_id = client.id.as_str();
         let client_name = client.client_name.as_str();
-        let deny_prod = client.policy.prod_access == ProdAccessPolicy::Deny;
         match tool {
             "list_groups" => {
+                let ctx = McpVisibilityContext::build(&self.store);
                 let hosts: Vec<_> = self
                     .store
                     .list_hosts()
                     .unwrap_or_default()
                     .into_iter()
-                    .filter(|h| !deny_prod || !h.effective_environment.is_prod())
+                    .filter(|h| is_host_visible_to_client(client, h, &ctx))
                     .collect();
                 match self.store.list_groups() {
                     Ok(groups) => {
                         let visible_groups: Vec<_> = groups
                             .into_iter()
-                            .filter(|g| !deny_prod || is_group_visible_to_deny(g))
+                            .filter(|g| is_group_visible_to_client(client, g, &ctx))
                             .collect();
                         let out = summarize_groups_for_mcp(&visible_groups, &hosts);
                         McpControlRpcResponse::success(serde_json::json!({
@@ -96,18 +96,18 @@ impl McpRuntime {
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                let groups = self.store.list_groups().unwrap_or_default();
-                let gmap = build_group_path_map(&groups);
+                let ctx = McpVisibilityContext::build(&self.store);
+                let gmap = &ctx.group_path_map;
                 match self.store.list_hosts() {
                     Ok(hosts) => {
                         let out: Vec<serde_json::Value> = hosts
                             .into_iter()
                             .filter(|h| {
-                                if deny_prod && h.effective_environment.is_prod() {
+                                if !is_host_visible_to_client(client, h, &ctx) {
                                     return false;
                                 }
                                 if let Some(gf) = group_filter
-                                    && !host_matches_group(h, gf, &gmap)
+                                    && !host_matches_group(h, gf, gmap)
                                 {
                                     return false;
                                 }
@@ -133,7 +133,7 @@ impl McpRuntime {
                                 }
                                 true
                             })
-                            .map(|h| sanitize_host_for_mcp(h, &gmap))
+                            .map(|h| sanitize_host_for_mcp(h, gmap))
                             .collect();
                         McpControlRpcResponse::success(serde_json::json!({
                             "hosts": out,
@@ -198,12 +198,12 @@ impl McpRuntime {
             }
             "list_port_forwards" => {
                 let states = self.pf.list_states();
-                let host_gov = build_host_governance_map(&self.store);
+                let ctx = McpVisibilityContext::build(&self.store);
                 match self.store.list_port_forward_rules() {
                     Ok(rules) => {
                         let visible: Vec<_> = rules
                             .into_iter()
-                            .filter(|r| !deny_prod || is_pf_rule_visible_to_deny(r, &host_gov))
+                            .filter(|r| is_pf_rule_visible_to_client(client, r, &ctx))
                             .collect();
                         let out = summarize_pf_rules_for_mcp(visible, &states);
                         McpControlRpcResponse::success(serde_json::json!({
@@ -216,12 +216,12 @@ impl McpRuntime {
                 }
             }
             "list_sessions" => {
-                let host_gov = build_host_governance_map(&self.store);
+                let ctx = McpVisibilityContext::build(&self.store);
                 let sessions: Vec<_> = self
                     .sessions
                     .list_sessions()
                     .into_iter()
-                    .filter(|s| !deny_prod || is_session_visible_to_deny(s, &host_gov))
+                    .filter(|s| is_session_visible_to_client(client, s, &ctx))
                     .collect();
                 McpControlRpcResponse::success(serde_json::json!({
                     "sessions": sessions,
@@ -591,37 +591,34 @@ impl McpRuntime {
                     .and_then(|v| v.as_u64())
                     .map(|n| (n as usize).clamp(1, 200))
                     .unwrap_or(50);
-                let host_gov = build_host_governance_map(&self.store);
-                match self.store.search_command_history(query, host_id, limit) {
+                let ctx = McpVisibilityContext::build(&self.store);
+                // Fetch bounded headroom so filtering hidden hosts does not artificially starve results
+                let fetch_limit = (limit.saturating_mul(3)).min(500);
+                match self.store.search_command_history(query, host_id, fetch_limit) {
                     Ok(entries) => {
-                        let visible: Vec<_> = if deny_prod {
-                            entries
-                                .into_iter()
-                                .filter(|e| is_history_record_visible_to_deny(e, &host_gov))
-                                .collect()
-                        } else {
-                            entries
-                        };
+                        let mut visible: Vec<_> = entries
+                            .into_iter()
+                            .filter(|e| is_history_record_visible_to_client(client, e, &ctx))
+                            .collect();
+                        let truncated = visible.len() > limit;
+                        visible.truncate(limit);
                         McpControlRpcResponse::success(serde_json::json!({
                             "entries": visible,
                             "count": visible.len(),
-                            "truncated": visible.len() >= limit
+                            "truncated": truncated
                         }))
                     }
                     Err(e) => McpControlRpcResponse::err("STORAGE_ERROR", e.to_string()),
                 }
             }
             "list_session_logs" => {
-                let host_gov = build_host_governance_map(&self.store);
+                let ctx = McpVisibilityContext::build(&self.store);
                 match list_session_logs(&self.store) {
                     Ok(logs) => {
-                        let visible: Vec<_> = if deny_prod {
-                            logs.into_iter()
-                                .filter(|l| is_session_log_visible_to_deny(l, &host_gov))
-                                .collect()
-                        } else {
-                            logs
-                        };
+                        let visible: Vec<_> = logs
+                            .into_iter()
+                            .filter(|l| is_session_log_visible_to_client(client, l, &ctx))
+                            .collect();
                         McpControlRpcResponse::success(serde_json::json!({
                             "logs": visible,
                             "count": visible.len(),
@@ -1692,12 +1689,12 @@ impl McpRuntime {
                 }))
             }
             "list_sftp_sessions" => {
-                let host_gov = build_host_governance_map(&self.store);
+                let ctx = McpVisibilityContext::build(&self.store);
                 let sessions: Vec<_> = self
                     .sftp
                     .list_sessions()
                     .into_iter()
-                    .filter(|s| !deny_prod || is_sftp_visible_to_deny(s, &host_gov))
+                    .filter(|s| is_sftp_visible_to_client(client, s, &ctx))
                     .collect();
                 McpControlRpcResponse::success(serde_json::json!({
                     "sessions": sessions,
@@ -1712,12 +1709,39 @@ impl McpRuntime {
                 };
                 let gmap = &resolved.group_path_map;
 
-                // Reuse already-open SFTP session to this host if present
-                if let Some(existing) = self
-                    .sftp
-                    .list_sessions()
-                    .into_iter()
-                    .find(|s| s.host_id.as_deref() == Some(target.id.as_str()))
+                // Validate explicit `reuseSessionId` belongs to the SAME authorized non-private host
+                if let Some(rsid) = reuse_sid_arg {
+                    match self.sessions.get_session(rsid) {
+                        Ok(sinfo) => {
+                            if sinfo.private_mode {
+                                return McpControlRpcResponse::err(
+                                    "PRIVATE_SESSION_REUSE_DENIED",
+                                    "cannot reuse a private terminal SSH session for MCP SFTP",
+                                );
+                            }
+                            if sinfo.host_id.as_deref() != Some(target.id.as_str()) {
+                                return McpControlRpcResponse::err(
+                                    "MCP_TARGET_DENIED",
+                                    "reuseSessionId does not belong to the authorized target host",
+                                );
+                            }
+                        }
+                        Err(_) => {
+                            return McpControlRpcResponse::err(
+                                "NOT_FOUND",
+                                format!("reuseSessionId '{rsid}' not found"),
+                            );
+                        }
+                    }
+                }
+
+                // Reuse already-open non-private SFTP session ONLY if bound to the exact target host
+                if let Some(existing_id) = self.sftp.find_non_private_sftp_session_for_host(&target.id)
+                    && let Some(existing) = self
+                        .sftp
+                        .list_sessions()
+                        .into_iter()
+                        .find(|s| s.sftp_id == existing_id)
                 {
                     return McpControlRpcResponse::success(serde_json::json!({
                         "sftpId": existing.sftp_id,
@@ -1758,13 +1782,20 @@ impl McpRuntime {
                 }
 
                 let reuse_handle = reuse_sid_arg
-                    .and_then(|sid| self.sessions.get_ssh_handle(sid))
+                    .and_then(|sid| {
+                        let sinfo = self.sessions.get_session(sid).ok()?;
+                        if sinfo.private_mode || sinfo.host_id.as_deref() != Some(target.id.as_str()) {
+                            return None;
+                        }
+                        self.sessions.get_ssh_handle(sid)
+                    })
                     .or_else(|| {
                         self.sessions
                             .list_sessions()
                             .into_iter()
                             .find(|s| {
-                                s.host_id.as_deref() == Some(target.id.as_str())
+                                !s.private_mode
+                                    && s.host_id.as_deref() == Some(target.id.as_str())
                                     && matches!(s.state, SessionState::Running)
                             })
                             .and_then(|s| self.sessions.get_ssh_handle(&s.session_id))
@@ -1793,7 +1824,7 @@ impl McpRuntime {
                 let Some(sftp_id) = args.get("sftpId").and_then(|v| v.as_str()) else {
                     return McpControlRpcResponse::err("INVALID_ARGUMENT", "missing sftpId");
                 };
-                if resolved.has_prod() {
+                if resolved.has_prod() || resolved.has_unknown() || resolved.has_forced_approve() {
                     let sftp_label = self
                         .sftp
                         .list_sessions()

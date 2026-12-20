@@ -4,8 +4,11 @@ import {
   ALL_MCP_SCOPES,
   type AppSettings,
   type FlipErrorPayload,
+  type GroupRecord,
+  type HostRecord,
   type McpAuditLogRecord,
   type McpClientConfigSnippet,
+  type McpClientPolicyPatch,
   type McpClientRecord,
   type McpServerHealthReport,
   type McpServerRecord,
@@ -18,6 +21,8 @@ import { Switch } from './ui/Controls';
 import {
   clipboardWriteText,
   deleteNamedSecret,
+  listGroups,
+  listHosts,
   listSecretNames,
   mcpClearAuditLogs,
   mcpDeleteServer,
@@ -95,21 +100,28 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
 
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [hosts, setHosts] = useState<HostRecord[]>([]);
+  const [groups, setGroups] = useState<GroupRecord[]>([]);
+  const [expandedPolicyClientId, setExpandedPolicyClientId] = useState<string | null>(null);
 
   const refreshAll = useCallback(async () => {
     try {
-      const [st, cl, sv, au, sec] = await Promise.all([
+      const [st, cl, sv, au, sec, hs, gs] = await Promise.all([
         mcpGetStatus(),
         mcpListClients(),
         mcpListServers(),
         mcpListAuditLogs(100),
         listSecretNames(),
+        listHosts(),
+        listGroups(),
       ]);
       setStatus(st);
       setClients(cl);
       setServers(sv);
       setAuditLogs(au);
       setSecretNames(sec);
+      setHosts(hs);
+      setGroups(gs);
     } catch (e) {
       setErr((e as FlipErrorPayload)?.detail || String(e));
     }
@@ -147,18 +159,23 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
     }
   };
 
-  const handleUpdateClientProdPolicy = async (
+  const handlePatchClientPolicy = async (
     client: McpClientRecord,
-    prodAccess: ProdAccessPolicy,
+    patch: McpClientPolicyPatch,
   ) => {
     setErr(null);
     try {
-      await mcpUpdateClientPolicy(client.id, { prodAccess });
+      await mcpUpdateClientPolicy(client.id, patch);
       await refreshAll();
     } catch (e) {
       setErr((e as FlipErrorPayload)?.detail || String(e));
     }
   };
+
+  const handleUpdateClientProdPolicy = async (
+    client: McpClientRecord,
+    prodAccess: ProdAccessPolicy,
+  ) => handlePatchClientPolicy(client, { prodAccess });
 
   const handleRevokeClient = async (clientId: string) => {
     setErr(null);
@@ -508,6 +525,41 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
                   </div>
                   {!revoked && (
                     <>
+                      {cl.policyCorrupted && (
+                        <div
+                          className="warn-box"
+                          style={{
+                            marginTop: 6,
+                            marginBottom: 6,
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 8,
+                          }}
+                        >
+                          <span>{t('mcp.policyCorruptedBanner')}</span>
+                          <button
+                            type="button"
+                            className="btn-danger btn-xs"
+                            onClick={() =>
+                              void handlePatchClientPolicy(cl, {
+                                prodAccess: 'approve',
+                                targetScopeMode: 'all',
+                                allowedGroupIds: [],
+                                allowedHostIds: [],
+                                deniedGroupIds: [],
+                                deniedHostIds: [],
+                                groupOverrides: {},
+                                hostOverrides: {},
+                                allowLocalSessions: true,
+                                resetCorrupted: true,
+                              })
+                            }
+                          >
+                            {t('mcp.policyCorruptedRepair')}
+                          </button>
+                        </div>
+                      )}
                       <div className="info-kv" style={{ marginTop: 6, marginBottom: 6 }}>
                         <span className="muted-text" style={{ fontSize: 11.5 }}>
                           {t('mcp.prodPolicyLabel')}
@@ -539,8 +591,228 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
                               </button>
                             );
                           })}
+                          <button
+                            type="button"
+                            className={`btn-xs ${expandedPolicyClientId === cl.id ? 'btn-primary' : 'btn-ghost'}`}
+                            onClick={() =>
+                              setExpandedPolicyClientId((cur) => (cur === cl.id ? null : cl.id))
+                            }
+                          >
+                            {t('mcp.targetScopeBtn')}
+                          </button>
                         </div>
                       </div>
+                      {expandedPolicyClientId === cl.id && (() => {
+                        const pol = cl.policy ?? { prodAccess: 'approve' as ProdAccessPolicy };
+                        const mode = pol.targetScopeMode ?? 'all';
+                        const allowedG = pol.allowedGroupIds ?? [];
+                        const allowedH = pol.allowedHostIds ?? [];
+                        const deniedG = pol.deniedGroupIds ?? [];
+                        const deniedH = pol.deniedHostIds ?? [];
+                        const allowLocal = pol.allowLocalSessions !== false;
+                        const hostOverrides = pol.hostOverrides ?? {};
+                        const toggleId = (arr: string[], id: string) =>
+                          arr.includes(id) ? arr.filter((x) => x !== id) : [...arr, id];
+                        return (
+                          <div
+                            className="info-card"
+                            style={{
+                              marginBottom: 8,
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: 8,
+                              background: 'var(--ui-bg)',
+                            }}
+                          >
+                            <div className="info-kv">
+                              <span className="muted-text" style={{ fontSize: 11.5 }}>
+                                {t('mcp.targetScopeModeLabel')}
+                              </span>
+                              <div className="page-header-actions" style={{ gap: 4 }}>
+                                <button
+                                  type="button"
+                                  className={`btn-xs ${mode === 'all' ? 'btn-primary' : 'btn-secondary'}`}
+                                  onClick={() =>
+                                    void handlePatchClientPolicy(cl, { targetScopeMode: 'all' })
+                                  }
+                                >
+                                  {t('mcp.targetScopeAll')}
+                                </button>
+                                <button
+                                  type="button"
+                                  className={`btn-xs ${mode === 'allowlist' ? 'btn-primary' : 'btn-secondary'}`}
+                                  onClick={() =>
+                                    void handlePatchClientPolicy(cl, { targetScopeMode: 'allowlist' })
+                                  }
+                                >
+                                  {t('mcp.targetScopeAllowlist')}
+                                </button>
+                              </div>
+                            </div>
+                            <label
+                              style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5 }}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={allowLocal}
+                                onChange={(e) =>
+                                  void handlePatchClientPolicy(cl, {
+                                    allowLocalSessions: e.target.checked,
+                                  })
+                                }
+                              />
+                              <span>{t('mcp.allowLocalSessions')}</span>
+                            </label>
+                            {mode === 'allowlist' && (
+                              <>
+                                {groups.length > 0 && (
+                                  <div>
+                                    <div className="muted-text" style={{ fontSize: 11, marginBottom: 4 }}>
+                                      {t('mcp.allowedGroups')}
+                                    </div>
+                                    <div className="mcp-scope-grid">
+                                      {groups.map((g) => {
+                                        const on = allowedG.includes(g.id);
+                                        return (
+                                          <button
+                                            key={g.id}
+                                            type="button"
+                                            className={`tag-chip ${on ? 'active' : ''}`}
+                                            onClick={() =>
+                                              void handlePatchClientPolicy(cl, {
+                                                allowedGroupIds: toggleId(allowedG, g.id),
+                                              })
+                                            }
+                                          >
+                                            {on ? '✓ ' : ''}
+                                            {g.label}
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+                                )}
+                                {hosts.length > 0 && (
+                                  <div>
+                                    <div className="muted-text" style={{ fontSize: 11, marginBottom: 4 }}>
+                                      {t('mcp.allowedHosts')}
+                                    </div>
+                                    <div className="mcp-scope-grid" style={{ maxHeight: 96, overflowY: 'auto' }}>
+                                      {hosts.map((h) => {
+                                        const on = allowedH.includes(h.id);
+                                        return (
+                                          <button
+                                            key={h.id}
+                                            type="button"
+                                            className={`tag-chip ${on ? 'active' : ''}`}
+                                            onClick={() =>
+                                              void handlePatchClientPolicy(cl, {
+                                                allowedHostIds: toggleId(allowedH, h.id),
+                                              })
+                                            }
+                                          >
+                                            {on ? '✓ ' : ''}
+                                            {h.label}
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+                                )}
+                              </>
+                            )}
+                            {groups.length > 0 && (
+                              <div>
+                                <div className="muted-text" style={{ fontSize: 11, marginBottom: 4 }}>
+                                  {t('mcp.deniedGroups')}
+                                </div>
+                                <div className="mcp-scope-grid">
+                                  {groups.map((g) => {
+                                    const on = deniedG.includes(g.id);
+                                    return (
+                                      <button
+                                        key={g.id}
+                                        type="button"
+                                        className={`tag-chip ${on ? 'active' : ''}`}
+                                        style={on ? { borderColor: 'var(--ui-danger)', color: 'var(--ui-danger)' } : undefined}
+                                        onClick={() =>
+                                          void handlePatchClientPolicy(cl, {
+                                            deniedGroupIds: toggleId(deniedG, g.id),
+                                          })
+                                        }
+                                      >
+                                        {on ? '✕ ' : ''}
+                                        {g.label}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            )}
+                            {hosts.length > 0 && (
+                              <div>
+                                <div className="muted-text" style={{ fontSize: 11, marginBottom: 4 }}>
+                                  {t('mcp.deniedHosts')}
+                                </div>
+                                <div className="mcp-scope-grid" style={{ maxHeight: 96, overflowY: 'auto' }}>
+                                  {hosts.map((h) => {
+                                    const on = deniedH.includes(h.id);
+                                    return (
+                                      <button
+                                        key={h.id}
+                                        type="button"
+                                        className={`tag-chip ${on ? 'active' : ''}`}
+                                        style={on ? { borderColor: 'var(--ui-danger)', color: 'var(--ui-danger)' } : undefined}
+                                        onClick={() =>
+                                          void handlePatchClientPolicy(cl, {
+                                            deniedHostIds: toggleId(deniedH, h.id),
+                                          })
+                                        }
+                                      >
+                                        {on ? '✕ ' : ''}
+                                        {h.label}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            )}
+                            {hosts.length > 0 && (
+                              <div>
+                                <div className="muted-text" style={{ fontSize: 11, marginBottom: 4 }}>
+                                  {t('mcp.targetOverrides')}
+                                </div>
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 110, overflowY: 'auto' }}>
+                                  {hosts.map((h) => {
+                                    const ov = hostOverrides[h.id] ?? '';
+                                    return (
+                                      <div key={h.id} className="info-kv" style={{ fontSize: 11.5 }}>
+                                        <span>{h.label}</span>
+                                        <select
+                                          value={ov}
+                                          style={{ height: 22, fontSize: 11, padding: '0 6px' }}
+                                          onChange={(e) => {
+                                            const next = { ...hostOverrides };
+                                            const val = e.target.value as ProdAccessPolicy | '';
+                                            if (!val) delete next[h.id];
+                                            else next[h.id] = val;
+                                            void handlePatchClientPolicy(cl, { hostOverrides: next });
+                                          }}
+                                        >
+                                          <option value="">{t('mcp.targetOverrideNone')}</option>
+                                          <option value="approve">{t('mcp.prodPolicyApprove')}</option>
+                                          <option value="readonly">{t('mcp.prodPolicyReadonly')}</option>
+                                          <option value="deny">{t('mcp.prodPolicyDeny')}</option>
+                                        </select>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
                       <div className="mcp-scope-grid">
                         {ALL_MCP_SCOPES.map((sc) => {
                           const active = cl.scopes.includes(sc);

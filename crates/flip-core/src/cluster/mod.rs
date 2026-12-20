@@ -717,6 +717,93 @@ pub fn evaluate_target_execution_policy(
         };
     }
 
+    // 1b. For MCP actors, re-read fresh client authorization & fine-grained host/group policy
+    //     right before each target executes (catches mid-run revocations, allowlist/denylist edits,
+    //     or group migrations during serial/canary queues — Rev.2 P1-3).
+    if let ClusterActor::McpClient {
+        client_id,
+        client_name,
+    } = actor
+    {
+        let fresh_client = match store.get_mcp_client_by_id(client_id) {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                return TargetPolicyDecision::Deny {
+                    code: "MCP_CLIENT_REVOKED",
+                    reason: format!("MCP client '{client_name}' authorization no longer exists"),
+                };
+            }
+            Err(e) => {
+                return TargetPolicyDecision::Deny {
+                    code: "MCP_POLICY_CHECK_FAILED",
+                    reason: format!("failed to re-check MCP client '{client_name}': {e}"),
+                };
+            }
+        };
+        if fresh_client.revoked_at.is_some() {
+            return TargetPolicyDecision::Deny {
+                code: "MCP_CLIENT_REVOKED",
+                reason: format!("MCP client '{client_name}' was revoked mid-run"),
+            };
+        }
+        if fresh_client.policy_corrupted {
+            return TargetPolicyDecision::Deny {
+                code: "MCP_POLICY_CORRUPTED",
+                reason: format!("MCP client '{client_name}' policy JSON is corrupted"),
+            };
+        }
+        let ctx = crate::mcp::policy::McpVisibilityContext::build(store);
+        if let Some(ref hid) = target.host_id {
+            match ctx.hosts_by_id.get(hid) {
+                Some(host) => match crate::mcp::policy::evaluate_host_target_access(
+                    &fresh_client,
+                    host,
+                    &ctx,
+                ) {
+                    crate::mcp::policy::HostTargetAccess::Denied { code, reason } => {
+                        return TargetPolicyDecision::Deny { code, reason };
+                    }
+                    crate::mcp::policy::HostTargetAccess::Allowed {
+                        forced_rule: Some(crate::mcp::store::ProdAccessPolicy::Readonly),
+                        readonly_from_prod,
+                    } => {
+                        let is_mutating_op = !matches!(
+                            op_kind,
+                            ClusterOperationKind::BuiltinHealthProbe
+                        );
+                        if is_mutating_op {
+                            return TargetPolicyDecision::Deny {
+                                code: if readonly_from_prod {
+                                    "PROD_ACCESS_DENIED"
+                                } else {
+                                    "MCP_TARGET_READONLY_DENIED"
+                                },
+                                reason: format!(
+                                    "MCP client '{client_name}' is restricted to readonly on '{}'",
+                                    target.host_label
+                                ),
+                            };
+                        }
+                    }
+                    crate::mcp::policy::HostTargetAccess::Allowed { .. } => {}
+                },
+                None => {
+                    return TargetPolicyDecision::Deny {
+                        code: "TARGET_HOST_UNAVAILABLE",
+                        reason: format!("Target host '{hid}' no longer exists"),
+                    };
+                }
+            }
+        } else if target.session_id.is_some() && !fresh_client.policy.allow_local_sessions {
+            return TargetPolicyDecision::Deny {
+                code: "MCP_TARGET_DENIED",
+                reason: format!(
+                    "MCP client '{client_name}' is not permitted to access local terminal sessions"
+                ),
+            };
+        }
+    }
+
     // 2. Re-evaluate live host protection mode (catches mid-run tightening during serial/canary runs).
     let live_protection = if let Some(ref sid) = target.session_id {
         sessions.resolve_session_governance(sid).1
@@ -1372,6 +1459,9 @@ mod tests {
             }
         ));
         // MCP client NEVER inherits human task auth!
+        let mcp_client = store
+            .upsert_mcp_client("codex", "fp-unit-codex", &["sessions:exec".into()])
+            .unwrap();
         assert!(matches!(
             evaluate_target_execution_policy(
                 &store,
@@ -1380,7 +1470,7 @@ mod tests {
                 &frozen_host.targets[0],
                 ClusterOperationKind::CommandExec,
                 &ClusterActor::McpClient {
-                    client_id: "c1".into(),
+                    client_id: mcp_client.id.clone(),
                     client_name: "codex".into()
                 },
                 ClusterExecMode::ExecOnly,

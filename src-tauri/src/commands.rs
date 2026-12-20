@@ -56,7 +56,7 @@ use flip_core::mcp::client::{
 use flip_core::mcp::config_gen::{McpClientConfigSnippet, generate_client_config_snippet};
 use flip_core::mcp::control::{McpApprovalDecision, McpRuntime, McpServerRuntimeStatus};
 use flip_core::mcp::store::{
-    McpAuditLogRecord, McpClientPolicy, McpClientRecord, McpServerInput,
+    McpAuditLogRecord, McpClientPolicyPatch, McpClientRecord, McpServerInput,
 };
 use flip_core::mosh::{MoshAvailability, MoshConnectRequest, check_mosh_availability};
 use flip_core::paths::{AdvisoryLock, FlipPaths};
@@ -2110,12 +2110,12 @@ pub fn mcp_update_client_scopes_cmd(
 #[tauri::command]
 pub fn mcp_update_client_policy_cmd(
     client_id: String,
-    policy: McpClientPolicy,
+    policy: McpClientPolicyPatch,
     state: State<'_, AppState>,
 ) -> Result<McpClientRecord, FlipErrorPayload> {
     let updated = state
         .store
-        .update_mcp_client_policy(&client_id, &policy)
+        .patch_mcp_client_policy(&client_id, policy)
         .map_err(map_err)?;
     // Immediately drop runtime trust & session allowlists so tightened policy takes effect now
     state.mcp.clear_client_allowlist(&client_id);

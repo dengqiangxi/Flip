@@ -255,6 +255,7 @@ async fn m6_rmcp_duplex_e2e_auth_scopes_read_exec_truncation_danger_and_audit() 
                         granted_scopes: suggested_scopes,
                         allow_session_prefix: None,
                         trust_client_for_run: false,
+                        ..Default::default()
                     },
                 ));
             }
@@ -360,6 +361,7 @@ async fn m6_rmcp_duplex_e2e_auth_scopes_read_exec_truncation_danger_and_audit() 
                         granted_scopes: vec![],
                         allow_session_prefix: Some("echo".into()),
                         trust_client_for_run: false,
+                        ..Default::default()
                     },
                 );
             }
@@ -437,6 +439,7 @@ async fn m6_rmcp_duplex_e2e_auth_scopes_read_exec_truncation_danger_and_audit() 
                         granted_scopes: vec![],
                         allow_session_prefix: None,
                         trust_client_for_run: false,
+                        ..Default::default()
                     },
                 );
             }
@@ -481,6 +484,7 @@ async fn m6_rmcp_duplex_e2e_auth_scopes_read_exec_truncation_danger_and_audit() 
                         granted_scopes: vec![],
                         allow_session_prefix: None,
                         trust_client_for_run: false,
+                        ..Default::default()
                     },
                 );
             }
@@ -526,6 +530,7 @@ async fn m6_rmcp_duplex_e2e_auth_scopes_read_exec_truncation_danger_and_audit() 
                         granted_scopes: vec![],
                         allow_session_prefix: Some("bash".into()),
                         trust_client_for_run: false,
+                        ..Default::default()
                     },
                 );
             }
@@ -570,6 +575,7 @@ async fn m6_rmcp_duplex_e2e_auth_scopes_read_exec_truncation_danger_and_audit() 
                         granted_scopes: vec![],
                         allow_session_prefix: None,
                         trust_client_for_run: false,
+                        ..Default::default()
                     },
                 );
             }
@@ -614,6 +620,7 @@ async fn m6_rmcp_duplex_e2e_auth_scopes_read_exec_truncation_danger_and_audit() 
                         granted_scopes: vec![],
                         allow_session_prefix: None,
                         trust_client_for_run: false,
+                        ..Default::default()
                     },
                 );
             }
@@ -686,6 +693,7 @@ async fn m6_rmcp_duplex_e2e_auth_scopes_read_exec_truncation_danger_and_audit() 
                         granted_scopes: vec![],
                         allow_session_prefix: None,
                         trust_client_for_run: false,
+                        ..Default::default()
                     },
                 );
             }
@@ -737,6 +745,7 @@ async fn m6_rmcp_duplex_e2e_auth_scopes_read_exec_truncation_danger_and_audit() 
                 granted_scopes: vec![],
                 allow_session_prefix: None,
                 trust_client_for_run: false,
+                ..Default::default()
             },
         );
     });
@@ -799,6 +808,7 @@ async fn m6_rmcp_duplex_e2e_auth_scopes_read_exec_truncation_danger_and_audit() 
                 granted_scopes: vec![],
                 allow_session_prefix: None,
                 trust_client_for_run: false,
+                ..Default::default()
             },
         );
     });

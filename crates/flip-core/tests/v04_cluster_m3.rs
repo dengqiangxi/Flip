@@ -734,6 +734,7 @@ async fn v4_m3_mcp_get_group_stats_supports_sample_true_cpu_and_multi_mount_fiel
                     granted_scopes: vec!["hosts:read".into(), "sessions:read".into()],
                     allow_session_prefix: None,
                     trust_client_for_run: false,
+                    ..Default::default()
                 },
             );
         });
@@ -750,6 +751,7 @@ async fn v4_m3_mcp_get_group_stats_supports_sample_true_cpu_and_multi_mount_fiel
             &cid,
             &McpClientPolicy {
                 prod_access: ProdAccessPolicy::Readonly,
+                ..Default::default()
             },
         )
         .unwrap();

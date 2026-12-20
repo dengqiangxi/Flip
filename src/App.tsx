@@ -4696,6 +4696,8 @@ export const App: React.FC = () => {
       <McpApprovalModal
         request={mcpApprovalQueue[0] ?? null}
         queueLength={mcpApprovalQueue.length}
+        hosts={hosts}
+        groups={groups}
         t={t}
         onRespond={handleRespondMcpApproval}
         onDismissExpired={handleDismissExpiredMcpApproval}

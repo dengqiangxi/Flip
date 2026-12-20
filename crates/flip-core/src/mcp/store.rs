@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, HashSet};
+
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
@@ -16,11 +18,191 @@ pub enum ProdAccessPolicy {
     Deny,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+impl ProdAccessPolicy {
+    /// Strictness ordering: `Approve (1) < Readonly (2) < Deny (3)`.
+    pub fn strictness_rank(self) -> u8 {
+        match self {
+            ProdAccessPolicy::Approve => 1,
+            ProdAccessPolicy::Readonly => 2,
+            ProdAccessPolicy::Deny => 3,
+        }
+    }
+
+    pub fn strictest(self, other: Self) -> Self {
+        if self.strictness_rank() >= other.strictness_rank() {
+            self
+        } else {
+            other
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpTargetScopeMode {
+    /// Default (backwards-compatible): all targets accessible unless excluded by denylist or PROD policy.
+    #[default]
+    All,
+    /// Restrict client strictly to `allowed_group_ids` (including subgroups) and `allowed_host_ids`.
+    Allowlist,
+}
+
+fn default_true_policy() -> bool {
+    true
+}
+
+fn clean_id_list(ids: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in ids {
+        let t = raw.trim();
+        if !t.is_empty() && seen.insert(t.to_string()) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpClientPolicy {
     #[serde(default)]
     pub prod_access: ProdAccessPolicy,
+    #[serde(default)]
+    pub target_scope_mode: McpTargetScopeMode,
+    #[serde(default)]
+    pub allowed_group_ids: Vec<String>,
+    #[serde(default)]
+    pub allowed_host_ids: Vec<String>,
+    #[serde(default)]
+    pub denied_group_ids: Vec<String>,
+    #[serde(default)]
+    pub denied_host_ids: Vec<String>,
+    /// Per-group narrowing-only overrides (`Deny > Readonly > Approve`).
+    #[serde(default)]
+    pub group_overrides: BTreeMap<String, ProdAccessPolicy>,
+    /// Per-host narrowing-only overrides (`Deny > Readonly > Approve`).
+    #[serde(default)]
+    pub host_overrides: BTreeMap<String, ProdAccessPolicy>,
+    /// Whether this client may access/open local terminal sessions (default `true`).
+    #[serde(default = "default_true_policy")]
+    pub allow_local_sessions: bool,
+}
+
+impl Default for McpClientPolicy {
+    fn default() -> Self {
+        Self {
+            prod_access: ProdAccessPolicy::Approve,
+            target_scope_mode: McpTargetScopeMode::All,
+            allowed_group_ids: Vec::new(),
+            allowed_host_ids: Vec::new(),
+            denied_group_ids: Vec::new(),
+            denied_host_ids: Vec::new(),
+            group_overrides: BTreeMap::new(),
+            host_overrides: BTreeMap::new(),
+            allow_local_sessions: true,
+        }
+    }
+}
+
+impl McpClientPolicy {
+    /// True whenever any fine-grained target restriction is active on this client.
+    pub fn has_target_restrictions(&self) -> bool {
+        self.target_scope_mode == McpTargetScopeMode::Allowlist
+            || !self.denied_group_ids.is_empty()
+            || !self.denied_host_ids.is_empty()
+            || !self.group_overrides.is_empty()
+            || !self.host_overrides.is_empty()
+            || !self.allow_local_sessions
+    }
+
+    pub fn normalize(&mut self) {
+        self.allowed_group_ids = clean_id_list(std::mem::take(&mut self.allowed_group_ids));
+        self.allowed_host_ids = clean_id_list(std::mem::take(&mut self.allowed_host_ids));
+        self.denied_group_ids = clean_id_list(std::mem::take(&mut self.denied_group_ids));
+        self.denied_host_ids = clean_id_list(std::mem::take(&mut self.denied_host_ids));
+        self.group_overrides
+            .retain(|k, _| !k.trim().is_empty());
+        self.host_overrides
+            .retain(|k, _| !k.trim().is_empty());
+    }
+
+    pub fn apply_patch(&mut self, patch: McpClientPolicyPatch) {
+        if let Some(v) = patch.prod_access {
+            self.prod_access = v;
+        }
+        if let Some(v) = patch.target_scope_mode {
+            self.target_scope_mode = v;
+        }
+        if let Some(v) = patch.allowed_group_ids {
+            self.allowed_group_ids = v;
+        }
+        if let Some(v) = patch.allowed_host_ids {
+            self.allowed_host_ids = v;
+        }
+        if let Some(v) = patch.denied_group_ids {
+            self.denied_group_ids = v;
+        }
+        if let Some(v) = patch.denied_host_ids {
+            self.denied_host_ids = v;
+        }
+        if let Some(v) = patch.group_overrides {
+            self.group_overrides = v;
+        }
+        if let Some(v) = patch.host_overrides {
+            self.host_overrides = v;
+        }
+        if let Some(v) = patch.allow_local_sessions {
+            self.allow_local_sessions = v;
+        }
+        self.normalize();
+    }
+}
+
+/// Partial update contract for `McpClientPolicy` (Rev.2 P1-1): updating `{ prodAccess }`
+/// preserves all existing host/group allowlists, denylists, and overrides.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpClientPolicyPatch {
+    #[serde(default)]
+    pub prod_access: Option<ProdAccessPolicy>,
+    #[serde(default)]
+    pub target_scope_mode: Option<McpTargetScopeMode>,
+    #[serde(default)]
+    pub allowed_group_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub allowed_host_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub denied_group_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub denied_host_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub group_overrides: Option<BTreeMap<String, ProdAccessPolicy>>,
+    #[serde(default)]
+    pub host_overrides: Option<BTreeMap<String, ProdAccessPolicy>>,
+    #[serde(default)]
+    pub allow_local_sessions: Option<bool>,
+    /// Explicit admin confirmation required to overwrite a previously corrupted `policy_json`.
+    #[serde(default)]
+    pub reset_corrupted: Option<bool>,
+}
+
+/// Distinguish legacy absent/empty JSON (`NULL` / `""` / `{}`) from corrupted policy JSON (fail-closed!).
+fn parse_stored_client_policy(raw: Option<String>) -> (McpClientPolicy, bool) {
+    let Some(s) = raw else {
+        return (McpClientPolicy::default(), false);
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed == "{}" {
+        return (McpClientPolicy::default(), false);
+    }
+    match serde_json::from_str::<McpClientPolicy>(trimmed) {
+        Ok(mut p) => {
+            p.normalize();
+            (p, false)
+        }
+        Err(_) => (McpClientPolicy::default(), true),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -32,6 +214,9 @@ pub struct McpClientRecord {
     pub scopes: Vec<String>,
     #[serde(default)]
     pub policy: McpClientPolicy,
+    /// True if persisted `policy_json` failed to deserialize; policy engine fails closed until repaired.
+    #[serde(default)]
+    pub policy_corrupted: bool,
     pub granted_at: String,
     pub last_used_at: Option<String>,
     pub revoked_at: Option<String>,
@@ -84,15 +269,16 @@ impl Store {
         let rows = stmt
             .query_map([], |r| {
                 let scopes_raw: String = r.get(3)?;
-                let policy_raw: String = r.get::<_, Option<String>>(4)?.unwrap_or_else(|| "{}".into());
+                let policy_raw: Option<String> = r.get(4)?;
                 let scopes: Vec<String> = serde_json::from_str(&scopes_raw).unwrap_or_default();
-                let policy: McpClientPolicy = serde_json::from_str(&policy_raw).unwrap_or_default();
+                let (policy, policy_corrupted) = parse_stored_client_policy(policy_raw);
                 Ok(McpClientRecord {
                     id: r.get(0)?,
                     client_name: r.get(1)?,
                     client_fingerprint: r.get(2)?,
                     scopes,
                     policy,
+                    policy_corrupted,
                     granted_at: r.get(5)?,
                     last_used_at: r.get(6)?,
                     revoked_at: r.get(7)?,
@@ -114,15 +300,16 @@ impl Store {
             params![client_id],
             |r| {
                 let scopes_raw: String = r.get(3)?;
-                let policy_raw: String = r.get::<_, Option<String>>(4)?.unwrap_or_else(|| "{}".into());
+                let policy_raw: Option<String> = r.get(4)?;
                 let scopes: Vec<String> = serde_json::from_str(&scopes_raw).unwrap_or_default();
-                let policy: McpClientPolicy = serde_json::from_str(&policy_raw).unwrap_or_default();
+                let (policy, policy_corrupted) = parse_stored_client_policy(policy_raw);
                 Ok(McpClientRecord {
                     id: r.get(0)?,
                     client_name: r.get(1)?,
                     client_fingerprint: r.get(2)?,
                     scopes,
                     policy,
+                    policy_corrupted,
                     granted_at: r.get(5)?,
                     last_used_at: r.get(6)?,
                     revoked_at: r.get(7)?,
@@ -145,15 +332,16 @@ impl Store {
             params![fingerprint],
             |r| {
                 let scopes_raw: String = r.get(3)?;
-                let policy_raw: String = r.get::<_, Option<String>>(4)?.unwrap_or_else(|| "{}".into());
+                let policy_raw: Option<String> = r.get(4)?;
                 let scopes: Vec<String> = serde_json::from_str(&scopes_raw).unwrap_or_default();
-                let policy: McpClientPolicy = serde_json::from_str(&policy_raw).unwrap_or_default();
+                let (policy, policy_corrupted) = parse_stored_client_policy(policy_raw);
                 Ok(McpClientRecord {
                     id: r.get(0)?,
                     client_name: r.get(1)?,
                     client_fingerprint: r.get(2)?,
                     scopes,
                     policy,
+                    policy_corrupted,
                     granted_at: r.get(5)?,
                     last_used_at: r.get(6)?,
                     revoked_at: r.get(7)?,
@@ -170,37 +358,70 @@ impl Store {
         fingerprint: &str,
         scopes: &[String],
     ) -> FlipResult<McpClientRecord> {
+        self.upsert_mcp_client_with_policy(client_name, fingerprint, scopes, None)
+    }
+
+    pub fn upsert_mcp_client_with_policy(
+        &self,
+        client_name: &str,
+        fingerprint: &str,
+        scopes: &[String],
+        explicit_policy: Option<&McpClientPolicy>,
+    ) -> FlipResult<McpClientRecord> {
         let now = now_iso_utc();
         let scopes_json = serde_json::to_string(scopes)
             .map_err(|e| FlipError::Storage(e.to_string()))?;
         let existing = self.get_active_mcp_client_by_fingerprint(fingerprint)?;
-        let preserved_policy = existing
-            .as_ref()
-            .map(|c| c.policy.clone())
-            .unwrap_or_default();
-        let policy_json = serde_json::to_string(&preserved_policy)
+        let (final_policy, final_corrupted, update_policy_col) = match explicit_policy {
+            Some(p) => {
+                let mut cloned = p.clone();
+                cloned.normalize();
+                (cloned, false, true)
+            }
+            None => match existing.as_ref() {
+                Some(ex) => (ex.policy.clone(), ex.policy_corrupted, false),
+                None => (McpClientPolicy::default(), false, true),
+            },
+        };
+        let policy_json = serde_json::to_string(&final_policy)
             .map_err(|e| FlipError::Storage(e.to_string()))?;
         let id = existing.map(|c| c.id).unwrap_or_else(new_uuid_v7);
         {
             let conn = self.conn_lock();
-            conn.execute(
-                "INSERT INTO mcp_clients (id, client_name, client_fingerprint, scopes_json, policy_json, granted_at, last_used_at, revoked_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, NULL)
-                 ON CONFLICT(id) DO UPDATE SET
-                   client_name = excluded.client_name,
-                   scopes_json = excluded.scopes_json,
-                   last_used_at = excluded.last_used_at,
-                   revoked_at = NULL",
-                params![id, client_name.trim(), fingerprint, scopes_json, policy_json, now],
-            )
-            .map_err(|e| FlipError::Storage(e.to_string()))?;
+            if update_policy_col {
+                conn.execute(
+                    "INSERT INTO mcp_clients (id, client_name, client_fingerprint, scopes_json, policy_json, granted_at, last_used_at, revoked_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, NULL)
+                     ON CONFLICT(id) DO UPDATE SET
+                       client_name = excluded.client_name,
+                       scopes_json = excluded.scopes_json,
+                       policy_json = excluded.policy_json,
+                       last_used_at = excluded.last_used_at,
+                       revoked_at = NULL",
+                    params![id, client_name.trim(), fingerprint, scopes_json, policy_json, now],
+                )
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            } else {
+                conn.execute(
+                    "INSERT INTO mcp_clients (id, client_name, client_fingerprint, scopes_json, policy_json, granted_at, last_used_at, revoked_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, NULL)
+                     ON CONFLICT(id) DO UPDATE SET
+                       client_name = excluded.client_name,
+                       scopes_json = excluded.scopes_json,
+                       last_used_at = excluded.last_used_at,
+                       revoked_at = NULL",
+                    params![id, client_name.trim(), fingerprint, scopes_json, policy_json, now],
+                )
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            }
         }
         Ok(McpClientRecord {
             id,
             client_name: client_name.trim().to_string(),
             client_fingerprint: fingerprint.to_string(),
             scopes: scopes.to_vec(),
-            policy: preserved_policy,
+            policy: final_policy,
+            policy_corrupted: final_corrupted,
             granted_at: now.clone(),
             last_used_at: Some(now),
             revoked_at: None,
@@ -212,7 +433,9 @@ impl Store {
         client_id: &str,
         policy: &McpClientPolicy,
     ) -> FlipResult<McpClientRecord> {
-        let policy_json = serde_json::to_string(policy)
+        let mut normalized = policy.clone();
+        normalized.normalize();
+        let policy_json = serde_json::to_string(&normalized)
             .map_err(|e| FlipError::Storage(e.to_string()))?;
         {
             let conn = self.conn_lock();
@@ -230,6 +453,30 @@ impl Store {
         }
         self.get_mcp_client_by_id(client_id)?
             .ok_or_else(|| FlipError::NotFound(format!("MCP client not found: {client_id}")))
+    }
+
+    /// Merge a partial `McpClientPolicyPatch` onto the client's existing policy so updating one
+    /// field (e.g. `prodAccess`) never silently erases host/group allowlists, denylists, or overrides.
+    pub fn patch_mcp_client_policy(
+        &self,
+        client_id: &str,
+        patch: McpClientPolicyPatch,
+    ) -> FlipResult<McpClientRecord> {
+        let existing = self
+            .get_mcp_client_by_id(client_id)?
+            .ok_or_else(|| FlipError::NotFound(format!("MCP client not found: {client_id}")))?;
+        if existing.policy_corrupted && patch.reset_corrupted != Some(true) {
+            return Err(FlipError::InvalidArgument(
+                "MCP client policy JSON is corrupted; pass resetCorrupted=true to repair and overwrite".into(),
+            ));
+        }
+        let mut next = if existing.policy_corrupted {
+            McpClientPolicy::default()
+        } else {
+            existing.policy
+        };
+        next.apply_patch(patch);
+        self.update_mcp_client_policy(client_id, &next)
     }
 
     pub fn update_mcp_client_scopes(&self, client_id: &str, scopes: &[String]) -> FlipResult<()> {

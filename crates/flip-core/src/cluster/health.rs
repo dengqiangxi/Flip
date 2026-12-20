@@ -589,6 +589,36 @@ async fn probe_single_health_target(
             used_sid = Some(sid);
             h
         } else if req.on_demand_connect {
+            // Re-check that MCP client is not restricted to `Readonly` on this host before dialing a new SSH connection
+            if let ClusterActor::McpClient {
+                ref client_id,
+                ref client_name,
+            } = req.actor
+            {
+                let ctx = crate::mcp::policy::McpVisibilityContext::build(&store);
+                if let Ok(Some(fresh_client)) = store.get_mcp_client_by_id(client_id)
+                    && let Some(host_rec) = ctx.hosts_by_id.get(hid)
+                    && let crate::mcp::policy::HostTargetAccess::Allowed {
+                        forced_rule: Some(crate::mcp::store::ProdAccessPolicy::Readonly),
+                        readonly_from_prod,
+                    } = crate::mcp::policy::evaluate_host_target_access(&fresh_client, host_rec, &ctx)
+                {
+                    let code = if readonly_from_prod {
+                        "PROD_ACCESS_DENIED"
+                    } else {
+                        "MCP_TARGET_READONLY_DENIED"
+                    };
+                    return mk_row(
+                        ClusterHealthStatus::BlockedByPolicy,
+                        None,
+                        false,
+                        Some(format!(
+                            "[{code}] MCP client '{client_name}' is readonly on '{}' and cannot dial on-demand SSH",
+                            target.host_label
+                        )),
+                    );
+                }
+            }
             let allow_tofu =
                 req.accept_new_host_keys && matches!(req.actor, ClusterActor::HumanGui { .. });
             match dial_non_interactive_ssh_handle(

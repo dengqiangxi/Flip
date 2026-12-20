@@ -1,11 +1,12 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use crate::cluster::ConnectionIdentitySnapshot;
 use crate::mcp::control::cluster::{
-    build_group_path_map, dedup_non_empty_strings, resolve_host_for_mcp,
-    select_cluster_hosts_from_args,
+    build_group_path_map, dedup_non_empty_strings, resolve_host_for_mcp_filtered,
+    select_cluster_hosts_from_args_full,
 };
-use crate::mcp::store::{McpClientRecord, ProdAccessPolicy};
+use crate::mcp::store::{McpClientRecord, McpTargetScopeMode, ProdAccessPolicy};
 use crate::recording::{SessionLogRecord, list_session_logs};
 use crate::session::{SessionInfo, SessionKind, SessionManager};
 use crate::sftp::{SftpManager, SftpSessionInfo};
@@ -133,6 +134,9 @@ pub struct ResolvedMcpTarget {
     pub display_label: String,
     pub env: TargetRiskEnv,
     pub protection: HostProtectionMode,
+    pub is_local: bool,
+    pub forced_policy: Option<ProdAccessPolicy>,
+    pub connection_identity_hash: Option<String>,
 }
 
 /// Single authoritative resolution output shared across policy evaluation, approval display,
@@ -155,6 +159,12 @@ impl ResolvedMcpTargets {
 
     pub fn has_unknown(&self) -> bool {
         self.targets.iter().any(|t| t.env == TargetRiskEnv::Unknown)
+    }
+
+    pub fn has_forced_approve(&self) -> bool {
+        self.targets
+            .iter()
+            .any(|t| t.forced_policy == Some(ProdAccessPolicy::Approve))
     }
 
     pub fn max_env(&self) -> Option<TargetRiskEnv> {
@@ -190,12 +200,399 @@ pub enum McpPolicyDecision {
     RequireApproval {
         has_prod: bool,
         has_unknown: bool,
+        forced_approval: bool,
         affected_hosts: Vec<String>,
     },
     Deny {
         code: &'static str,
         message: String,
     },
+}
+
+/// Cycle-safe map `group_id -> [group_id, parent_id, grandparent_id, ...]`.
+pub fn build_group_ancestor_map(groups: &[GroupRecord]) -> HashMap<String, Vec<String>> {
+    let by_id: HashMap<&str, &GroupRecord> = groups.iter().map(|g| (g.id.as_str(), g)).collect();
+    let mut out = HashMap::with_capacity(groups.len());
+    for g in groups {
+        let mut chain = vec![g.id.clone()];
+        let mut seen = HashSet::new();
+        seen.insert(g.id.as_str());
+        let mut cur = g.parent_group_id.as_deref();
+        while let Some(pid) = cur {
+            if !seen.insert(pid) {
+                break;
+            }
+            chain.push(pid.to_string());
+            cur = by_id.get(pid).and_then(|p| p.parent_group_id.as_deref());
+        }
+        out.insert(g.id.clone(), chain);
+    }
+    out
+}
+
+/// Precomputed host + group topology snapshot for consistent fine-grained MCP visibility and
+/// authorization evaluation across all tools and resources (v0.5 M1).
+#[derive(Debug, Clone)]
+pub struct McpVisibilityContext {
+    pub hosts_by_id: HashMap<String, HostRecord>,
+    pub host_gov: HashMap<String, ResolvedHostGovernance>,
+    pub groups: Vec<GroupRecord>,
+    pub group_ancestors: HashMap<String, Vec<String>>,
+    pub group_path_map: HashMap<String, (String, String)>,
+}
+
+impl McpVisibilityContext {
+    pub fn build(store: &Store) -> Self {
+        let hosts = store.list_hosts().unwrap_or_default();
+        let groups = store.list_groups().unwrap_or_default();
+        let group_ancestors = build_group_ancestor_map(&groups);
+        let group_path_map = build_group_path_map(&groups);
+        let mut hosts_by_id = HashMap::with_capacity(hosts.len());
+        let mut host_gov = HashMap::with_capacity(hosts.len());
+        for h in hosts {
+            host_gov.insert(
+                h.id.clone(),
+                ResolvedHostGovernance {
+                    environment: h.effective_environment,
+                    protection_mode: h.effective_protection_mode,
+                    environment_source: if h.environment.is_some() {
+                        "host".into()
+                    } else {
+                        "inherited".into()
+                    },
+                    protection_source: if h.protection_mode.is_some() {
+                        "host".into()
+                    } else {
+                        "inherited".into()
+                    },
+                    is_unclassified: h.environment.is_none()
+                        && h.effective_environment == HostEnvironment::Unknown,
+                },
+            );
+            hosts_by_id.insert(h.id.clone(), h);
+        }
+        Self {
+            hosts_by_id,
+            host_gov,
+            groups,
+            group_ancestors,
+            group_path_map,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostTargetAccess {
+    Allowed {
+        /// Strictest effective policy rule (`Readonly` or `Approve`) forced on this target, if any.
+        forced_rule: Option<ProdAccessPolicy>,
+        /// True when `forced_rule == Some(Readonly)` originates from global `prod_access=readonly`.
+        readonly_from_prod: bool,
+    },
+    Denied {
+        code: &'static str,
+        reason: String,
+    },
+}
+
+/// Evaluate fine-grained host/group access for a single saved host under Deny-Wins & Narrowing-Only
+/// precedence (Rev.2 P1-1 / P1-2):
+/// 1. Corrupted `policy_json` -> `MCP_POLICY_CORRUPTED` (fail-closed)
+/// 2. Explicit `denied_host_ids` or ancestor `denied_group_ids` -> `MCP_TARGET_DENIED`
+/// 3. `target_scope_mode == Allowlist` -> must match `allowed_host_ids` or ancestor `allowed_group_ids`
+/// 4. Strictest of `(global prod_access if host is PROD, ancestor group_overrides, host_override)`
+///    where `Deny > Readonly > Approve` (overrides NEVER relax global PROD restrictions).
+pub fn evaluate_host_target_access(
+    client: &McpClientRecord,
+    host: &HostRecord,
+    ctx: &McpVisibilityContext,
+) -> HostTargetAccess {
+    if client.policy_corrupted {
+        return HostTargetAccess::Denied {
+            code: "MCP_POLICY_CORRUPTED",
+            reason: format!(
+                "MCP client '{}' has corrupted policy JSON; all access denied until repaired in Settings",
+                client.client_name
+            ),
+        };
+    }
+
+    let ancestors: &[String] = host
+        .group_id
+        .as_deref()
+        .and_then(|gid| ctx.group_ancestors.get(gid))
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    // 1. Explicit denylist always wins over allowlist
+    if client.policy.denied_host_ids.iter().any(|id| id == &host.id)
+        || ancestors
+            .iter()
+            .any(|gid| client.policy.denied_group_ids.iter().any(|d| d == gid))
+    {
+        return HostTargetAccess::Denied {
+            code: "MCP_TARGET_DENIED",
+            reason: format!(
+                "MCP client '{}' is explicitly denied access to target host by host/group policy",
+                client.client_name
+            ),
+        };
+    }
+
+    // 2. Allowlist mode requires explicit host or ancestor group membership
+    if client.policy.target_scope_mode == McpTargetScopeMode::Allowlist {
+        let allowed = client.policy.allowed_host_ids.iter().any(|id| id == &host.id)
+            || ancestors
+                .iter()
+                .any(|gid| client.policy.allowed_group_ids.iter().any(|a| a == gid));
+        if !allowed {
+            return HostTargetAccess::Denied {
+                code: "MCP_TARGET_DENIED",
+                reason: format!(
+                    "MCP client '{}' is restricted to an allowlist that does not include this target",
+                    client.client_name
+                ),
+            };
+        }
+    }
+
+    // 3. Narrowing-only combination of global PROD policy + ancestor group overrides + host override
+    let mut strictest: Option<ProdAccessPolicy> = None;
+    let mut prod_caused_deny = false;
+    let mut prod_caused_readonly = false;
+
+    if host.effective_environment.is_prod() {
+        strictest = Some(client.policy.prod_access);
+        if client.policy.prod_access == ProdAccessPolicy::Deny {
+            prod_caused_deny = true;
+        } else if client.policy.prod_access == ProdAccessPolicy::Readonly {
+            prod_caused_readonly = true;
+        }
+    }
+
+    for gid in ancestors {
+        if let Some(&rule) = client.policy.group_overrides.get(gid) {
+            strictest = Some(strictest.map_or(rule, |s| s.strictest(rule)));
+        }
+    }
+    if let Some(&rule) = client.policy.host_overrides.get(&host.id) {
+        strictest = Some(strictest.map_or(rule, |s| s.strictest(rule)));
+    }
+
+    if strictest == Some(ProdAccessPolicy::Deny) {
+        if prod_caused_deny {
+            return HostTargetAccess::Denied {
+                code: "PROD_ACCESS_DENIED",
+                reason: format!(
+                    "MCP client '{}' has prodAccess=deny and cannot access PROD host '{}'",
+                    client.client_name, host.label
+                ),
+            };
+        }
+        return HostTargetAccess::Denied {
+            code: "MCP_TARGET_DENIED",
+            reason: format!(
+                "MCP client '{}' is denied access to target host by host/group override",
+                client.client_name
+            ),
+        };
+    }
+
+    HostTargetAccess::Allowed {
+        forced_rule: strictest,
+        readonly_from_prod: prod_caused_readonly && strictest == Some(ProdAccessPolicy::Readonly),
+    }
+}
+
+pub fn is_host_visible_to_client(
+    client: &McpClientRecord,
+    host: &HostRecord,
+    ctx: &McpVisibilityContext,
+) -> bool {
+    matches!(
+        evaluate_host_target_access(client, host, ctx),
+        HostTargetAccess::Allowed { .. }
+    )
+}
+
+pub fn is_group_visible_to_client(
+    client: &McpClientRecord,
+    group: &GroupRecord,
+    ctx: &McpVisibilityContext,
+) -> bool {
+    if client.policy_corrupted {
+        return false;
+    }
+    if client.policy.prod_access == ProdAccessPolicy::Deny && !is_group_visible_to_deny(group) {
+        return false;
+    }
+    let ancestors: &[String] = ctx
+        .group_ancestors
+        .get(&group.id)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if ancestors.iter().any(|gid| {
+        client.policy.denied_group_ids.iter().any(|d| d == gid)
+            || client.policy.group_overrides.get(gid) == Some(&ProdAccessPolicy::Deny)
+    }) {
+        return false;
+    }
+    if client.policy.target_scope_mode == McpTargetScopeMode::Allowlist {
+        // Group is visible if itself/an ancestor is explicitly allowed, OR if it is an ancestor
+        // of an allowed group or an allowed visible host (keeps parent path coherent without leaking siblings).
+        if ancestors
+            .iter()
+            .any(|gid| client.policy.allowed_group_ids.iter().any(|a| a == gid))
+        {
+            return true;
+        }
+        let is_ancestor_of_allowed_group = client.policy.allowed_group_ids.iter().any(|agid| {
+            ctx.group_ancestors
+                .get(agid)
+                .is_some_and(|chain| chain.iter().any(|x| x == &group.id))
+        });
+        if is_ancestor_of_allowed_group {
+            return true;
+        }
+        let has_visible_descendant_host = ctx.hosts_by_id.values().any(|h| {
+            h.group_id.as_deref().is_some_and(|hgid| {
+                ctx.group_ancestors
+                    .get(hgid)
+                    .is_some_and(|chain| chain.iter().any(|x| x == &group.id))
+            }) && is_host_visible_to_client(client, h, ctx)
+        });
+        return has_visible_descendant_host;
+    }
+    true
+}
+
+pub fn is_session_visible_to_client(
+    client: &McpClientRecord,
+    info: &SessionInfo,
+    ctx: &McpVisibilityContext,
+) -> bool {
+    if client.policy_corrupted {
+        return false;
+    }
+    if info.kind == SessionKind::Local && info.host_id.is_none() {
+        return client.policy.allow_local_sessions;
+    }
+    if let Some(hid) = info.host_id.as_deref() {
+        if let Some(host) = ctx.hosts_by_id.get(hid) {
+            return is_host_visible_to_client(client, host, ctx);
+        }
+        // Deleted host: fail-closed when client has target restrictions or prod_access=deny
+        if client.policy.has_target_restrictions() {
+            return false;
+        }
+        return client.policy.prod_access != ProdAccessPolicy::Deny
+            || is_session_visible_to_deny(info, &ctx.host_gov);
+    }
+    // Ad-hoc unmanaged remote session (no host_id): fail-closed under Allowlist
+    if client.policy.target_scope_mode == McpTargetScopeMode::Allowlist {
+        return false;
+    }
+    client.policy.prod_access != ProdAccessPolicy::Deny
+        || is_session_visible_to_deny(info, &ctx.host_gov)
+}
+
+pub fn is_sftp_visible_to_client(
+    client: &McpClientRecord,
+    info: &SftpSessionInfo,
+    ctx: &McpVisibilityContext,
+) -> bool {
+    if client.policy_corrupted {
+        return false;
+    }
+    if let Some(hid) = info.host_id.as_deref() {
+        if let Some(host) = ctx.hosts_by_id.get(hid) {
+            return is_host_visible_to_client(client, host, ctx);
+        }
+        if client.policy.has_target_restrictions() {
+            return false;
+        }
+        return client.policy.prod_access != ProdAccessPolicy::Deny
+            || is_sftp_visible_to_deny(info, &ctx.host_gov);
+    }
+    if client.policy.target_scope_mode == McpTargetScopeMode::Allowlist {
+        return false;
+    }
+    client.policy.prod_access != ProdAccessPolicy::Deny
+        || is_sftp_visible_to_deny(info, &ctx.host_gov)
+}
+
+pub fn is_pf_rule_visible_to_client(
+    client: &McpClientRecord,
+    rule: &PortForwardRuleRecord,
+    ctx: &McpVisibilityContext,
+) -> bool {
+    if client.policy_corrupted {
+        return false;
+    }
+    if let Some(host) = ctx.hosts_by_id.get(&rule.host_id) {
+        return is_host_visible_to_client(client, host, ctx);
+    }
+    if client.policy.has_target_restrictions() {
+        return false;
+    }
+    client.policy.prod_access != ProdAccessPolicy::Deny
+        || is_pf_rule_visible_to_deny(rule, &ctx.host_gov)
+}
+
+/// Dual historical-snapshot + current fine-grained visibility predicate for `command_history` rows.
+pub fn is_history_record_visible_to_client(
+    client: &McpClientRecord,
+    entry: &CommandHistoryRecord,
+    ctx: &McpVisibilityContext,
+) -> bool {
+    if client.policy_corrupted {
+        return false;
+    }
+    if client.policy.prod_access == ProdAccessPolicy::Deny
+        && !is_history_record_visible_to_deny(entry, &ctx.host_gov)
+    {
+        return false;
+    }
+    if let Some(hid) = entry.host_id.as_deref() {
+        if let Some(host) = ctx.hosts_by_id.get(hid) {
+            return is_host_visible_to_client(client, host, ctx);
+        }
+        // Deleted host: fail-closed whenever fine-grained restrictions are active
+        return !client.policy.has_target_restrictions();
+    }
+    let snap = parse_env_snapshot(entry.environment.as_deref());
+    if snap == Some(TargetRiskEnv::Local) {
+        return client.policy.allow_local_sessions;
+    }
+    // Unattributed row (no host_id, not local): fail-closed under Allowlist
+    client.policy.target_scope_mode != McpTargetScopeMode::Allowlist
+}
+
+/// Dual historical-snapshot + current fine-grained visibility predicate for `session_logs` rows.
+pub fn is_session_log_visible_to_client(
+    client: &McpClientRecord,
+    log: &SessionLogRecord,
+    ctx: &McpVisibilityContext,
+) -> bool {
+    if client.policy_corrupted {
+        return false;
+    }
+    if client.policy.prod_access == ProdAccessPolicy::Deny
+        && !is_session_log_visible_to_deny(log, &ctx.host_gov)
+    {
+        return false;
+    }
+    if let Some(hid) = log.host_id.as_deref() {
+        if let Some(host) = ctx.hosts_by_id.get(hid) {
+            return is_host_visible_to_client(client, host, ctx);
+        }
+        return !client.policy.has_target_restrictions();
+    }
+    let snap = parse_env_snapshot(log.environment.as_deref());
+    if snap == Some(TargetRiskEnv::Local) || log.session_kind == "local" {
+        return client.policy.allow_local_sessions;
+    }
+    client.policy.target_scope_mode != McpTargetScopeMode::Allowlist
 }
 
 /// Build `host_id -> ResolvedHostGovernance` in one pass from SQLite.
@@ -384,15 +781,24 @@ pub fn db_contains_prod_inventory(store: &Store) -> bool {
 }
 
 fn target_from_host(
+    store: &Store,
+    client: &McpClientRecord,
     h: &HostRecord,
-    gmap: &HashMap<String, (String, String)>,
+    ctx: &McpVisibilityContext,
 ) -> ResolvedMcpTarget {
     let disp = h
         .group_id
         .as_deref()
-        .and_then(|gid| gmap.get(gid))
+        .and_then(|gid| ctx.group_path_map.get(gid))
         .map(|(_, p)| format!("{p}/{}", h.label))
         .unwrap_or_else(|| h.label.clone());
+    let forced_policy = match evaluate_host_target_access(client, h, ctx) {
+        HostTargetAccess::Allowed { forced_rule, .. } => forced_rule,
+        HostTargetAccess::Denied { .. } => Some(ProdAccessPolicy::Deny),
+    };
+    let connection_identity_hash = ConnectionIdentitySnapshot::for_host(store, &h.id)
+        .ok()
+        .map(|s| s.identity_hash);
     ResolvedMcpTarget {
         host_id: Some(h.id.clone()),
         session_id: None,
@@ -402,32 +808,72 @@ fn target_from_host(
         display_label: disp,
         env: TargetRiskEnv::from_host_env(h.effective_environment),
         protection: h.effective_protection_mode,
+        is_local: false,
+        forced_policy,
+        connection_identity_hash,
     }
 }
 
-/// Unified single-pass target resolver for ALL 33 MCP tools (including explicit `sessionIds`,
-/// `hostId`/`label`+`group`, cluster filters, `sftpId`, `ruleId`, `logId`, and config bundles).
+fn forced_policy_for_host_id(
+    client: &McpClientRecord,
+    host_id: Option<&str>,
+    ctx: &McpVisibilityContext,
+) -> Option<ProdAccessPolicy> {
+    let hid = host_id?;
+    let host = ctx.hosts_by_id.get(hid)?;
+    match evaluate_host_target_access(client, host, ctx) {
+        HostTargetAccess::Allowed { forced_rule, .. } => forced_rule,
+        HostTargetAccess::Denied { .. } => Some(ProdAccessPolicy::Deny),
+    }
+}
+
+/// Unified single-pass target resolver for ALL MCP tools (including explicit `sessionIds`,
+/// `hostId`/`label`+`group`, cluster filters, `sftpId`, `ruleId`, `logId`, local sessions, and config bundles).
 pub fn resolve_mcp_targets(
     store: &Store,
     sessions: &SessionManager,
     sftp: &SftpManager,
+    client: &McpClientRecord,
     tool: &str,
     args: &serde_json::Value,
 ) -> Result<ResolvedMcpTargets, (&'static str, String)> {
-    let host_gov = build_host_governance_map(store);
+    let ctx = McpVisibilityContext::build(store);
+    let host_gov = &ctx.host_gov;
     let mut out = ResolvedMcpTargets::default();
 
     match tool {
+        "open_local_terminal" => {
+            out.targets.push(ResolvedMcpTarget {
+                host_id: None,
+                session_id: None,
+                sftp_id: None,
+                rule_id: None,
+                log_id: None,
+                display_label: "local-terminal".into(),
+                env: TargetRiskEnv::Local,
+                protection: HostProtectionMode::Standard,
+                is_local: true,
+                forced_policy: None,
+                connection_identity_hash: None,
+            });
+            out.total_matched = 1;
+        }
         "get_host" | "connect_host" => {
             let host_id = args.get("hostId").and_then(|v| v.as_str());
             let label = args.get("label").and_then(|v| v.as_str());
             let group = args.get("group").and_then(|v| v.as_str());
-            let groups = store.list_groups().unwrap_or_default();
-            let gmap = build_group_path_map(&groups);
-            let h = resolve_host_for_mcp(store, host_id, label, group, &gmap)?;
-            out.targets.push(target_from_host(&h, &gmap));
+            let vis = |h: &HostRecord| is_host_visible_to_client(client, h, &ctx);
+            let h = resolve_host_for_mcp_filtered(
+                store,
+                host_id,
+                label,
+                group,
+                &ctx.group_path_map,
+                Some(&vis),
+            )?;
+            out.targets.push(target_from_host(store, client, &h, &ctx));
             out.host_records.push(h);
-            out.group_path_map = gmap;
+            out.group_path_map = ctx.group_path_map;
             out.total_matched = 1;
         }
         "open_sftp" => {
@@ -443,18 +889,18 @@ pub fn resolve_mcp_targets(
             } else {
                 None
             };
-            let groups = store.list_groups().unwrap_or_default();
-            let gmap = build_group_path_map(&groups);
-            let h = resolve_host_for_mcp(
+            let vis = |h: &HostRecord| is_host_visible_to_client(client, h, &ctx);
+            let h = resolve_host_for_mcp_filtered(
                 store,
                 host_id_arg.or(inferred_host_id.as_deref()),
                 label_arg,
                 group_arg,
-                &gmap,
+                &ctx.group_path_map,
+                Some(&vis),
             )?;
-            out.targets.push(target_from_host(&h, &gmap));
+            out.targets.push(target_from_host(store, client, &h, &ctx));
             out.host_records.push(h);
-            out.group_path_map = gmap;
+            out.group_path_map = ctx.group_path_map;
             out.total_matched = 1;
         }
         "read_terminal_output"
@@ -473,7 +919,14 @@ pub fn resolve_mcp_targets(
                 return Err(("INVALID_ARGUMENT", "missing sessionId".into()));
             };
             if let Ok(info) = sessions.get_session(sid) {
-                let (env, prot) = resolve_session_risk(&info, &host_gov);
+                let (env, prot) = resolve_session_risk(&info, host_gov);
+                let is_local = info.kind == SessionKind::Local && info.host_id.is_none();
+                let forced_policy = forced_policy_for_host_id(client, info.host_id.as_deref(), &ctx);
+                let connection_identity_hash = info
+                    .host_id
+                    .as_deref()
+                    .and_then(|hid| ConnectionIdentitySnapshot::for_host(store, hid).ok())
+                    .map(|s| s.identity_hash);
                 out.targets.push(ResolvedMcpTarget {
                     host_id: info.host_id.clone(),
                     session_id: Some(info.session_id.clone()),
@@ -483,6 +936,9 @@ pub fn resolve_mcp_targets(
                     display_label: info.title.clone(),
                     env,
                     protection: prot,
+                    is_local,
+                    forced_policy,
+                    connection_identity_hash,
                 });
                 out.explicit_session_ids.push(sid.to_string());
                 out.total_matched = 1;
@@ -495,7 +951,15 @@ pub fn resolve_mcp_targets(
                 out.total_matched = explicit_sids.len();
                 for sid in explicit_sids {
                     if let Ok(info) = sessions.get_session(&sid) {
-                        let (env, prot) = resolve_session_risk(&info, &host_gov);
+                        let (env, prot) = resolve_session_risk(&info, host_gov);
+                        let is_local = info.kind == SessionKind::Local && info.host_id.is_none();
+                        let forced_policy =
+                            forced_policy_for_host_id(client, info.host_id.as_deref(), &ctx);
+                        let connection_identity_hash = info
+                            .host_id
+                            .as_deref()
+                            .and_then(|hid| ConnectionIdentitySnapshot::for_host(store, hid).ok())
+                            .map(|s| s.identity_hash);
                         out.targets.push(ResolvedMcpTarget {
                             host_id: info.host_id.clone(),
                             session_id: Some(info.session_id.clone()),
@@ -505,14 +969,19 @@ pub fn resolve_mcp_targets(
                             display_label: info.title.clone(),
                             env,
                             protection: prot,
+                            is_local,
+                            forced_policy,
+                            connection_identity_hash,
                         });
                     }
                 }
             } else {
-                let (selected, total_matched, gmap, group_arg) =
-                    select_cluster_hosts_from_args(store, args, 12)?;
-                for h in &selected {
-                    out.targets.push(target_from_host(h, &gmap));
+                let (selected, all_matched, total_matched, gmap, group_arg) =
+                    select_cluster_hosts_from_args_full(store, args, 12)?;
+                // Evaluate EVERY matched host (before maxHosts pagination) so unauthorized targets
+                // cannot slip past truncation.
+                for h in &all_matched {
+                    out.targets.push(target_from_host(store, client, h, &ctx));
                 }
                 out.host_records = selected;
                 out.group_path_map = gmap;
@@ -522,10 +991,10 @@ pub fn resolve_mcp_targets(
         }
         "open_group_split" | "broadcast_sftp_patch" => {
             let default_max = if tool == "open_group_split" { 6 } else { 12 };
-            let (selected, total_matched, gmap, group_arg) =
-                select_cluster_hosts_from_args(store, args, default_max)?;
-            for h in &selected {
-                out.targets.push(target_from_host(h, &gmap));
+            let (selected, all_matched, total_matched, gmap, group_arg) =
+                select_cluster_hosts_from_args_full(store, args, default_max)?;
+            for h in &all_matched {
+                out.targets.push(target_from_host(store, client, h, &ctx));
             }
             out.host_records = selected;
             out.group_path_map = gmap;
@@ -546,7 +1015,13 @@ pub fn resolve_mcp_targets(
                 .into_iter()
                 .find(|s| s.sftp_id == sftp_id)
             {
-                let (env, prot) = resolve_sftp_risk(&info, &host_gov);
+                let (env, prot) = resolve_sftp_risk(&info, host_gov);
+                let forced_policy = forced_policy_for_host_id(client, info.host_id.as_deref(), &ctx);
+                let connection_identity_hash = info
+                    .host_id
+                    .as_deref()
+                    .and_then(|hid| ConnectionIdentitySnapshot::for_host(store, hid).ok())
+                    .map(|s| s.identity_hash);
                 out.targets.push(ResolvedMcpTarget {
                     host_id: info.host_id.clone(),
                     session_id: None,
@@ -556,6 +1031,9 @@ pub fn resolve_mcp_targets(
                     display_label: info.label.clone(),
                     env,
                     protection: prot,
+                    is_local: false,
+                    forced_policy,
+                    connection_identity_hash,
                 });
                 out.total_matched = 1;
             }
@@ -583,6 +1061,10 @@ pub fn resolve_mcp_targets(
                     .get_host(&r.host_id)
                     .map(|h| h.label)
                     .unwrap_or_else(|_| r.host_id.clone());
+                let forced_policy = forced_policy_for_host_id(client, Some(&r.host_id), &ctx);
+                let connection_identity_hash = ConnectionIdentitySnapshot::for_host(store, &r.host_id)
+                    .ok()
+                    .map(|s| s.identity_hash);
                 out.targets.push(ResolvedMcpTarget {
                     host_id: Some(r.host_id.clone()),
                     session_id: None,
@@ -592,6 +1074,9 @@ pub fn resolve_mcp_targets(
                     display_label: format!("{host_lbl} ({}:{})", r.bind_address, r.local_port),
                     env,
                     protection: prot,
+                    is_local: false,
+                    forced_policy,
+                    connection_identity_hash,
                 });
                 out.resolved_pf_rule = Some(r);
                 out.total_matched = 1;
@@ -609,11 +1094,17 @@ pub fn resolve_mcp_targets(
             if let Ok(logs) = list_session_logs(store)
                 && let Some(meta) = logs.into_iter().find(|l| l.id == log_id)
             {
-                let env = if !is_session_log_visible_to_deny(&meta, &host_gov) {
+                let is_local = meta.host_id.is_none()
+                    && (parse_env_snapshot(meta.environment.as_deref()) == Some(TargetRiskEnv::Local)
+                        || meta.session_kind == "local");
+                let env = if !is_session_log_visible_to_deny(&meta, host_gov) {
                     TargetRiskEnv::Prod
+                } else if is_local {
+                    TargetRiskEnv::Local
                 } else {
                     parse_env_snapshot(meta.environment.as_deref()).unwrap_or(TargetRiskEnv::Dev)
                 };
+                let forced_policy = forced_policy_for_host_id(client, meta.host_id.as_deref(), &ctx);
                 out.targets.push(ResolvedMcpTarget {
                     host_id: meta.host_id.clone(),
                     session_id: None,
@@ -623,6 +1114,9 @@ pub fn resolve_mcp_targets(
                     display_label: meta.host_label,
                     env,
                     protection: HostProtectionMode::Standard,
+                    is_local,
+                    forced_policy,
+                    connection_identity_hash: None,
                 });
                 out.total_matched = 1;
             }
@@ -637,12 +1131,11 @@ pub fn resolve_mcp_targets(
                 let env = match host_gov.get(hid) {
                     Some(g) => TargetRiskEnv::from_host_env(g.environment),
                     None => {
-                        // Deleted host: fail-closed as Prod for Deny clients if any history row is PROD or NULL.
                         let has_restricted = store
                             .search_command_history(None, Some(hid), 50)
                             .map(|rows| {
                                 rows.iter()
-                                    .any(|r| !is_history_record_visible_to_deny(r, &host_gov))
+                                    .any(|r| !is_history_record_visible_to_deny(r, host_gov))
                             })
                             .unwrap_or(true);
                         if has_restricted {
@@ -652,6 +1145,7 @@ pub fn resolve_mcp_targets(
                         }
                     }
                 };
+                let forced_policy = forced_policy_for_host_id(client, Some(hid), &ctx);
                 out.targets.push(ResolvedMcpTarget {
                     host_id: Some(hid.to_string()),
                     session_id: None,
@@ -661,6 +1155,9 @@ pub fn resolve_mcp_targets(
                     display_label: format!("history:{hid}"),
                     env,
                     protection: HostProtectionMode::Standard,
+                    is_local: false,
+                    forced_policy,
+                    connection_identity_hash: None,
                 });
                 out.total_matched = 1;
             }
@@ -676,6 +1173,9 @@ pub fn resolve_mcp_targets(
                     display_label: "config_bundle (contains PROD hosts)".into(),
                     env: TargetRiskEnv::Prod,
                     protection: HostProtectionMode::Standard,
+                    is_local: false,
+                    forced_policy: None,
+                    connection_identity_hash: None,
                 });
                 out.total_matched = 1;
             }
@@ -686,8 +1186,6 @@ pub fn resolve_mcp_targets(
                 .and_then(|v| v.as_str())
                 .map(Path::new)
                 .map(|p| {
-                    // Fail-closed: if the bundle cannot be inspected (e.g. encrypted or unreadable),
-                    // conservatively treat it as potentially containing PROD inventory.
                     crate::bundle::bundle_contains_prod_inventory(p, None).unwrap_or(true)
                 })
                 .unwrap_or(false);
@@ -701,6 +1199,9 @@ pub fn resolve_mcp_targets(
                     display_label: "config_bundle (PROD inventory present)".into(),
                     env: TargetRiskEnv::Prod,
                     protection: HostProtectionMode::Standard,
+                    is_local: false,
+                    forced_policy: None,
+                    connection_identity_hash: None,
                 });
                 out.total_matched = 1;
             }
@@ -711,20 +1212,170 @@ pub fn resolve_mcp_targets(
     Ok(out)
 }
 
-/// Evaluate unified MCP policy (`ProdAccessPolicy` × `HostProtectionMode` × `McpToolAccessClass`)
-/// against a resolved target set.
+/// Evaluate unified MCP policy (`policy_corrupted` × fine-grained host/group rules ×
+/// `ProdAccessPolicy` × `HostProtectionMode` × `McpToolAccessClass`) against a resolved target set.
 pub fn evaluate_mcp_policy(
+    store: &Store,
     client: &McpClientRecord,
     tool: &str,
     args: &serde_json::Value,
     resolved: &ResolvedMcpTargets,
 ) -> McpPolicyDecision {
+    // 0. Corrupted persisted policy JSON ALWAYS fails closed!
+    if client.policy_corrupted {
+        return McpPolicyDecision::Deny {
+            code: "MCP_POLICY_CORRUPTED",
+            message: format!(
+                "MCP client '{}' has corrupted policy JSON; repair policy in Settings -> MCP before executing '{}'",
+                client.client_name, tool
+            ),
+        };
+    }
+
     let class = classify_mcp_tool_with_args(tool, args);
+    let mutating = matches!(
+        class,
+        McpToolAccessClass::HostWriteOrExec
+            | McpToolAccessClass::TransportOpenOrResize
+            | McpToolAccessClass::TransportClose
+            | McpToolAccessClass::ConfigBundle
+    );
+
+    // 1. Restricted clients cannot use full config bundle export/import (prevents inventory exfil)
+    if class == McpToolAccessClass::ConfigBundle && client.policy.has_target_restrictions() {
+        return McpPolicyDecision::Deny {
+            code: "MCP_RESTRICTED_CLIENT_BUNDLE_DENIED",
+            message: format!(
+                "MCP client '{}' has host/group target restrictions and cannot invoke full-bundle '{}'",
+                client.client_name, tool
+            ),
+        };
+    }
+
+    // 2. Per-target fine-grained host/group & local-session authorization (Deny-Wins & Narrowing-Only)
+    let ctx = McpVisibilityContext::build(store);
+    let mut any_forced_approve = false;
+    let mut denied_non_prod_count = 0usize;
+    let mut denied_prod_labels: Vec<String> = Vec::new();
+    let mut readonly_blocked_non_prod: Vec<String> = Vec::new();
+    let mut readonly_blocked_prod: Vec<String> = Vec::new();
+
+    for t in &resolved.targets {
+        if t.is_local || t.env == TargetRiskEnv::Local {
+            if !client.policy.allow_local_sessions {
+                return McpPolicyDecision::Deny {
+                    code: "MCP_TARGET_DENIED",
+                    message: format!(
+                        "MCP client '{}' is not permitted to access local terminal sessions",
+                        client.client_name
+                    ),
+                };
+            }
+            continue;
+        }
+
+        if let Some(ref hid) = t.host_id {
+            match ctx.hosts_by_id.get(hid) {
+                Some(host) => match evaluate_host_target_access(client, host, &ctx) {
+                    HostTargetAccess::Denied { code, .. } => {
+                        if code == "PROD_ACCESS_DENIED" {
+                            denied_prod_labels.push(t.display_label.clone());
+                        } else {
+                            denied_non_prod_count += 1;
+                        }
+                    }
+                    HostTargetAccess::Allowed {
+                        forced_rule,
+                        readonly_from_prod,
+                    } => match forced_rule {
+                        Some(ProdAccessPolicy::Readonly) => {
+                            let blocked_readonly = match class {
+                                McpToolAccessClass::ListFiltered
+                                | McpToolAccessClass::ExplicitReadonly
+                                | McpToolAccessClass::LocalOnly => false,
+                                McpToolAccessClass::ConfigBundle if tool == "export_config" => false,
+                                _ => true,
+                            };
+                            if blocked_readonly {
+                                if readonly_from_prod {
+                                    readonly_blocked_prod.push(t.display_label.clone());
+                                } else {
+                                    readonly_blocked_non_prod.push(t.display_label.clone());
+                                }
+                            }
+                        }
+                        Some(ProdAccessPolicy::Approve) => {
+                            any_forced_approve = true;
+                        }
+                        Some(ProdAccessPolicy::Deny) => {
+                            denied_non_prod_count += 1;
+                        }
+                        None => {}
+                    },
+                },
+                None => {
+                    // Deleted host: fail-closed when client has target restrictions
+                    if client.policy.has_target_restrictions() {
+                        denied_non_prod_count += 1;
+                    }
+                }
+            }
+        } else if (t.session_id.is_some() || t.sftp_id.is_some() || t.log_id.is_some())
+            && client.policy.target_scope_mode == McpTargetScopeMode::Allowlist
+        {
+            // Unmanaged ad-hoc remote session / unattributed log cannot prove allowlist membership
+            denied_non_prod_count += 1;
+        }
+    }
+
+    if denied_non_prod_count > 0 {
+        return McpPolicyDecision::Deny {
+            code: "MCP_TARGET_DENIED",
+            message: format!(
+                "MCP client '{}' denied: {} target(s) are outside this client's authorized host/group policy",
+                client.client_name, denied_non_prod_count
+            ),
+        };
+    }
+    if !denied_prod_labels.is_empty() {
+        return McpPolicyDecision::Deny {
+            code: "PROD_ACCESS_DENIED",
+            message: format!(
+                "MCP client '{}' has prodAccess=deny and cannot access PROD target(s): {}",
+                client.client_name,
+                denied_prod_labels.join(", ")
+            ),
+        };
+    }
+    if !readonly_blocked_prod.is_empty() {
+        return McpPolicyDecision::Deny {
+            code: "PROD_ACCESS_DENIED",
+            message: format!(
+                "MCP client '{}' has prodAccess=readonly and cannot invoke '{}' on PROD target(s): {}",
+                client.client_name,
+                tool,
+                readonly_blocked_prod.join(", ")
+            ),
+        };
+    }
+    if !readonly_blocked_non_prod.is_empty() {
+        return McpPolicyDecision::Deny {
+            code: "MCP_TARGET_READONLY_DENIED",
+            message: format!(
+                "MCP client '{}' has readonly override and cannot invoke '{}' on target(s): {}",
+                client.client_name,
+                tool,
+                readonly_blocked_non_prod.join(", ")
+            ),
+        };
+    }
+
     let has_prod = resolved.has_prod();
     let has_unknown = resolved.has_unknown();
     let max_prot = resolved.max_protection();
 
-    // 1. Client PROD access policy checks
+    // 3. Global client PROD access policy checks (covers config bundles, deleted PROD logs/history,
+    //    and ad-hoc PROD sessions without a saved host record).
     match client.policy.prod_access {
         ProdAccessPolicy::Deny => {
             if has_prod {
@@ -764,7 +1415,7 @@ pub fn evaluate_mcp_policy(
         ProdAccessPolicy::Approve => {}
     }
 
-    // 2. Host dual-tier protection mode enforcement (NEVER bypassed by `is_safe_readonly_command`,
+    // 4. Host dual-tier protection mode enforcement (NEVER bypassed by `is_safe_readonly_command`,
     //    `approval_policy=auto`, `trusted_clients`, or human GUI temporary unlocks!)
     if max_prot.is_protected() {
         let prot_code = if max_prot == HostProtectionMode::StrictReadonly {
@@ -799,18 +1450,13 @@ pub fn evaluate_mcp_policy(
         }
     }
 
-    // 3. Determine whether interactive approval is required by governance policy
-    let mutating = matches!(
-        class,
-        McpToolAccessClass::HostWriteOrExec
-            | McpToolAccessClass::TransportOpenOrResize
-            | McpToolAccessClass::TransportClose
-            | McpToolAccessClass::ConfigBundle
-    );
-    if mutating && (has_prod || has_unknown) {
+    // 5. Determine whether interactive approval is required by governance or target override policy
+    let forced_approval = any_forced_approve || resolved.has_forced_approve();
+    if mutating && (has_prod || has_unknown || forced_approval) {
         return McpPolicyDecision::RequireApproval {
             has_prod,
             has_unknown,
+            forced_approval,
             affected_hosts: resolved.affected_host_labels(),
         };
     }
@@ -818,8 +1464,8 @@ pub fn evaluate_mcp_policy(
     McpPolicyDecision::Allow
 }
 
-/// Re-verify client authorization, scopes, policy, and exact target environments/protection modes
-/// AFTER interactive UI approval completes (prevents TOCTOU drift while the approval modal was open).
+/// Re-verify client authorization, scopes, fine-grained policy, and per-target risk/protection/
+/// connection-identity snapshots AFTER interactive UI approval completes (Rev.2 P1-3).
 pub fn recheck_policy_after_approval(
     store: &Store,
     sessions: &SessionManager,
@@ -829,7 +1475,6 @@ pub fn recheck_policy_after_approval(
     tool: &str,
     args: &serde_json::Value,
     original_targets: &ResolvedMcpTargets,
-    was_prod: bool,
 ) -> Result<(), (&'static str, String)> {
     let fresh_client = store
         .get_mcp_client_by_id(client_id)
@@ -849,6 +1494,16 @@ pub fn recheck_policy_after_approval(
         ));
     }
 
+    if fresh_client.policy_corrupted {
+        return Err((
+            "POLICY_CHANGED_DURING_APPROVAL",
+            format!(
+                "MCP client '{}' policy JSON is corrupted",
+                fresh_client.client_name
+            ),
+        ));
+    }
+
     for sc in required_scopes {
         if !fresh_client.scopes.iter().any(|s| s == sc) {
             return Err((
@@ -861,8 +1516,9 @@ pub fn recheck_policy_after_approval(
         }
     }
 
-    // Re-evaluate the EXACT approved target identities against fresh DB governance
-    let fresh_gov = build_host_governance_map(store);
+    // Re-evaluate EVERY individual approved target against fresh DB governance & connection identity
+    let fresh_ctx = McpVisibilityContext::build(store);
+    let fresh_gov = &fresh_ctx.host_gov;
     let mut fresh_targets = ResolvedMcpTargets {
         group_arg: original_targets.group_arg.clone(),
         total_matched: original_targets.total_matched,
@@ -879,7 +1535,7 @@ pub fn recheck_policy_after_approval(
                         format!("Session '{sid}' changed host binding during approval"),
                     ));
                 }
-                let (env, prot) = resolve_session_risk(&info, &fresh_gov);
+                let (env, prot) = resolve_session_risk(&info, fresh_gov);
                 updated.env = env;
                 updated.protection = prot;
             }
@@ -889,7 +1545,13 @@ pub fn recheck_policy_after_approval(
                 .into_iter()
                 .find(|s| &s.sftp_id == sftp_id)
             {
-                let (env, prot) = resolve_sftp_risk(&info, &fresh_gov);
+                if info.host_id != orig.host_id {
+                    return Err((
+                        "POLICY_CHANGED_DURING_APPROVAL",
+                        format!("SFTP session '{sftp_id}' changed host binding during approval"),
+                    ));
+                }
+                let (env, prot) = resolve_sftp_risk(&info, fresh_gov);
                 updated.env = env;
                 updated.protection = prot;
             }
@@ -907,23 +1569,65 @@ pub fn recheck_policy_after_approval(
                 }
             }
         }
+
+        // Per-target risk escalation check (catches DEV -> PROD escalation even inside a mixed
+        // PROD+DEV batch where batch-level `was_prod` was already true!).
+        if updated.env > orig.env {
+            return Err((
+                "POLICY_CHANGED_DURING_APPROVAL",
+                format!(
+                    "Target '{}' escalated from {} to {} during approval; re-approval required",
+                    updated.display_label,
+                    orig.env.as_str().to_ascii_uppercase(),
+                    updated.env.as_str().to_ascii_uppercase(),
+                ),
+            ));
+        }
+
+        // Per-target protection tightening check
+        if updated.protection > orig.protection {
+            return Err((
+                "POLICY_CHANGED_DURING_APPROVAL",
+                format!(
+                    "Target '{}' protection tightened from {} to {} during approval",
+                    updated.display_label,
+                    orig.protection.as_str(),
+                    updated.protection.as_str(),
+                ),
+            ));
+        }
+
+        // Per-target connection identity drift check (address/port/proxy/jump chain edited)
+        if let (Some(hid), Some(orig_hash)) =
+            (orig.host_id.as_deref(), orig.connection_identity_hash.as_deref())
+        {
+            let fresh_hash = ConnectionIdentitySnapshot::for_host(store, hid)
+                .map_err(|_| {
+                    (
+                        "POLICY_CHANGED_DURING_APPROVAL",
+                        format!("Target host '{hid}' could not be resolved after approval"),
+                    )
+                })?
+                .identity_hash;
+            if fresh_hash != orig_hash {
+                return Err((
+                    "POLICY_CHANGED_DURING_APPROVAL",
+                    format!(
+                        "Target '{}' connection configuration changed during approval; re-approval required",
+                        updated.display_label
+                    ),
+                ));
+            }
+            updated.connection_identity_hash = Some(fresh_hash);
+        }
+
+        updated.forced_policy = forced_policy_for_host_id(&fresh_client, updated.host_id.as_deref(), &fresh_ctx);
         fresh_targets.targets.push(updated);
     }
 
-    // Check if any non-PROD target escalated into PROD while user was viewing a non-PROD approval card
-    if !was_prod && fresh_targets.has_prod() {
-        return Err((
-            "POLICY_CHANGED_DURING_APPROVAL",
-            format!(
-                "Target moved into PROD environment during approval ({}); re-approval with PROD warning required",
-                fresh_targets.affected_host_labels().join(", ")
-            ),
-        ));
-    }
-
-    // Re-evaluate full policy with fresh client policy + fresh target governance
+    // Re-evaluate full policy with fresh client policy + fresh per-target states
     if let McpPolicyDecision::Deny { message, .. } =
-        evaluate_mcp_policy(&fresh_client, tool, args, &fresh_targets)
+        evaluate_mcp_policy(store, &fresh_client, tool, args, &fresh_targets)
     {
         return Err((
             "POLICY_CHANGED_DURING_APPROVAL",

@@ -74,7 +74,7 @@ import type {
   McpApprovalResolvedEvent,
   McpAuditLogRecord,
   McpClientConfigSnippet,
-  McpClientPolicy,
+  McpClientPolicyPatch,
   McpClientRecord,
   McpFocusSessionEvent,
   McpServerHealthReport,
@@ -1052,7 +1052,7 @@ export function mcpUpdateClientScopes(clientId: string, scopes: string[]): Promi
 
 export function mcpUpdateClientPolicy(
   clientId: string,
-  policy: McpClientPolicy,
+  policy: McpClientPolicyPatch,
 ): Promise<McpClientRecord> {
   return invoke<McpClientRecord>('mcp_update_client_policy_cmd', { clientId, policy });
 }

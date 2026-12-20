@@ -1380,6 +1380,13 @@ async fn cr_gui_only_tofu_accepts_unseen_key_but_blocks_changed_key_and_mcp() {
     );
 
     // 2. MCP actor with accept_new_host_keys=true -> STILL blocked! MCP NEVER honors TOFU!
+    let mcp_client = store
+        .upsert_mcp_client(
+            "codex",
+            "fp-m6-tofu-codex",
+            &["sessions:exec".into(), "sessions:write".into()],
+        )
+        .unwrap();
     let out_mcp = mgr
         .run_task(
             Arc::clone(&store),
@@ -1387,7 +1394,7 @@ async fn cr_gui_only_tofu_accepts_unseen_key_but_blocks_changed_key_and_mcp() {
             Arc::clone(&frozen1),
             mk_req(
                 ClusterActor::McpClient {
-                    client_id: "c-mcp".into(),
+                    client_id: mcp_client.id.clone(),
                     client_name: "codex".into(),
                 },
                 true,

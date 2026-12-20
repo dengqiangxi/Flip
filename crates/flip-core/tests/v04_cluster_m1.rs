@@ -257,6 +257,7 @@ async fn v4_m1_get_group_stats_ondemand_connect_4point_security_and_toctou_matri
                     granted_scopes: vec!["hosts:read".into(), "sessions:read".into()],
                     allow_session_prefix: None,
                     trust_client_for_run: false,
+                    ..Default::default()
                 },
             );
         });
@@ -277,6 +278,7 @@ async fn v4_m1_get_group_stats_ondemand_connect_4point_security_and_toctou_matri
             &client_id,
             &McpClientPolicy {
                 prod_access: ProdAccessPolicy::Readonly,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -341,6 +343,7 @@ async fn v4_m1_get_group_stats_ondemand_connect_4point_security_and_toctou_matri
             &client_id,
             &McpClientPolicy {
                 prod_access: ProdAccessPolicy::Approve,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -372,6 +375,7 @@ async fn v4_m1_get_group_stats_ondemand_connect_4point_security_and_toctou_matri
                     granted_scopes: vec![],
                     allow_session_prefix: None,
                     trust_client_for_run: false,
+                    ..Default::default()
                 },
             );
         });
@@ -409,6 +413,7 @@ async fn v4_m1_get_group_stats_ondemand_connect_4point_security_and_toctou_matri
                     granted_scopes: vec![],
                     allow_session_prefix: None,
                     trust_client_for_run: false,
+                    ..Default::default()
                 },
             );
         });
@@ -446,6 +451,7 @@ async fn v4_m1_get_group_stats_ondemand_connect_4point_security_and_toctou_matri
                     ],
                     allow_session_prefix: None,
                     trust_client_for_run: false,
+                    ..Default::default()
                 },
             );
         });
@@ -467,6 +473,7 @@ async fn v4_m1_get_group_stats_ondemand_connect_4point_security_and_toctou_matri
             &fresh_cid,
             &McpClientPolicy {
                 prod_access: ProdAccessPolicy::Approve,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -503,6 +510,7 @@ async fn v4_m1_get_group_stats_ondemand_connect_4point_security_and_toctou_matri
                     granted_scopes: vec![],
                     allow_session_prefix: None,
                     trust_client_for_run: false,
+                    ..Default::default()
                 },
             );
         });
@@ -551,6 +559,7 @@ async fn v4_m1_get_group_stats_ondemand_connect_4point_security_and_toctou_matri
                     granted_scopes: vec![],
                     allow_session_prefix: None,
                     trust_client_for_run: false,
+                    ..Default::default()
                 },
             );
         });
@@ -707,6 +716,9 @@ async fn v4_m1_session_unlock_isolation_private_handle_exclusion_and_alt_screen_
         }
     ));
     // MCP client on sess_a MUST NEVER inherit HumanGui temp unlock!
+    let mcp_client = store
+        .upsert_mcp_client("codex", "fp-m1-codex", &["sessions:exec".into()])
+        .unwrap();
     assert!(matches!(
         evaluate_target_execution_policy(
             &store,
@@ -715,7 +727,7 @@ async fn v4_m1_session_unlock_isolation_private_handle_exclusion_and_alt_screen_
             &frozen_sessions.targets[0],
             ClusterOperationKind::CommandExec,
             &ClusterActor::McpClient {
-                client_id: "c1".into(),
+                client_id: mcp_client.id.clone(),
                 client_name: "codex".into()
             },
             ClusterExecMode::InteractivePty,

@@ -1417,8 +1417,31 @@ export interface McpCallerIdentity {
 
 export type ProdAccessPolicy = 'approve' | 'readonly' | 'deny';
 
+export type McpTargetScopeMode = 'all' | 'allowlist';
+
 export interface McpClientPolicy {
   prodAccess: ProdAccessPolicy;
+  targetScopeMode?: McpTargetScopeMode;
+  allowedGroupIds?: string[];
+  allowedHostIds?: string[];
+  deniedGroupIds?: string[];
+  deniedHostIds?: string[];
+  groupOverrides?: Record<string, ProdAccessPolicy>;
+  hostOverrides?: Record<string, ProdAccessPolicy>;
+  allowLocalSessions?: boolean;
+}
+
+export interface McpClientPolicyPatch {
+  prodAccess?: ProdAccessPolicy;
+  targetScopeMode?: McpTargetScopeMode;
+  allowedGroupIds?: string[];
+  allowedHostIds?: string[];
+  deniedGroupIds?: string[];
+  deniedHostIds?: string[];
+  groupOverrides?: Record<string, ProdAccessPolicy>;
+  hostOverrides?: Record<string, ProdAccessPolicy>;
+  allowLocalSessions?: boolean;
+  resetCorrupted?: boolean;
 }
 
 export type McpApprovalDetail =
@@ -1468,6 +1491,7 @@ export interface McpApprovalResolvedEvent {
 export interface McpApprovalDecision {
   approved: boolean;
   grantedScopes: string[];
+  grantedPolicy?: McpClientPolicy | null;
   allowSessionPrefix: string | null;
   trustClientForRun?: boolean;
 }
@@ -1511,6 +1535,7 @@ export interface McpClientRecord {
   clientFingerprint: string;
   scopes: string[];
   policy?: McpClientPolicy;
+  policyCorrupted?: boolean;
   grantedAt: string;
   lastUsedAt: string | null;
   revokedAt: string | null;
