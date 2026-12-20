@@ -27,6 +27,7 @@ import type {
   SftpConflictEntry,
   SftpConflictPolicy,
   SftpEntry,
+  SftpResumeCheckpointRecord,
   SftpSessionInfo,
   SftpTransferProgress,
   TempProtectionUnlockStatus,
@@ -45,15 +46,18 @@ import {
   sftpClose,
   sftpDelete,
   sftpDiscardEdit,
+  sftpDiscardResumeCheckpoint,
   sftpDownload,
   sftpDownloadPath,
   sftpListLocal,
   sftpListRemote,
+  sftpListResumeCheckpoints,
   sftpListSessions,
   sftpMkdir,
   sftpOpen,
   sftpPrepareEdit,
   sftpRename,
+  sftpResumeTransfer,
   sftpSaveEdit,
   sftpSetEditAutoSync,
   sftpUpload,
@@ -194,6 +198,30 @@ export const SftpView: React.FC<SftpViewProps> = ({
     activeSftpProtection === 'guarded' || activeSftpProtection === 'strict_readonly';
   const [sftpUnlock, setSftpUnlock] = useState<TempProtectionUnlockStatus | null>(null);
   const [sftpUnlockRemaining, setSftpUnlockRemaining] = useState<number>(0);
+  const [resumeCheckpoints, setResumeCheckpoints] = useState<SftpResumeCheckpointRecord[]>([]);
+
+  const refreshResumeCheckpoints = useCallback(async () => {
+    if (!activeSftp) {
+      setResumeCheckpoints([]);
+      return;
+    }
+    try {
+      const list = await sftpListResumeCheckpoints(activeSftp.hostId ?? null);
+      setResumeCheckpoints(
+        activeSftp.hostId ? list : list.filter((ck) => ck.hostId === null),
+      );
+    } catch {
+      // Ignore transient errors
+    }
+  }, [activeSftp?.sftpId, activeSftp?.hostId]);
+
+  const transferStatusKey = Object.values(transfers)
+    .map((tr) => `${tr.transferId}:${tr.status}:${tr.checkpointId ?? ''}`)
+    .join('|');
+
+  useEffect(() => {
+    void refreshResumeCheckpoints();
+  }, [refreshResumeCheckpoints, transferStatusKey]);
 
   useEffect(() => {
     if (!activeSftp || !isActiveSftpProtected) {
@@ -357,6 +385,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
           );
         }
         void refreshRemote(ev.sftpId, ev.cwd);
+        void refreshResumeCheckpoints();
       }
     })
       .then((fn) => {
@@ -366,7 +395,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
     return () => {
       unlisten?.();
     };
-  }, [refreshRemote]);
+  }, [refreshRemote, refreshResumeCheckpoints]);
 
   // Native Finder Drag-and-Drop directly onto dual-pane SFTP view (uploads files & folders recursively)
   useEffect(() => {
@@ -737,6 +766,55 @@ export const SftpView: React.FC<SftpViewProps> = ({
       localPath,
       true,
     );
+  };
+
+  const handleResumeCheckpoint = async (checkpointId: string, sftpId: string) => {
+    setErrorMsg(null);
+    setBusy(true);
+    try {
+      const res = await sftpResumeTransfer(checkpointId, sftpId);
+      setInfoMsg(
+        res.resumedFromBytes && res.resumedFromBytes > 0
+          ? `${t('sftp.resumeTransfer')} OK (${t('sftp.resumedFrom')} ${formatBytes(res.resumedFromBytes)}): ${res.remotePath}`
+          : `${t('sftp.resumeTransfer')} OK: ${res.remotePath}`,
+      );
+      if (activeSftp && activeSftp.sftpId === sftpId) {
+        await refreshRemote(activeSftp.sftpId, remotePath);
+      }
+      await refreshLocal(localPath);
+      await refreshResumeCheckpoints();
+    } catch (err) {
+      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+      await refreshResumeCheckpoints();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDiscardCheckpoint = async (
+    checkpointId: string,
+    sftpId?: string | null,
+  ): Promise<boolean> => {
+    setErrorMsg(null);
+    try {
+      await sftpDiscardResumeCheckpoint(checkpointId, sftpId ?? activeSftp?.sftpId ?? null);
+      await refreshResumeCheckpoints();
+      return true;
+    } catch (err) {
+      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+      return false;
+    }
+  };
+
+  const handleDiscardAndRestart = async (tr: SftpTransferProgress) => {
+    if (!tr.checkpointId) {
+      await handleRetryTransfer(tr);
+      return;
+    }
+    const ok = await handleDiscardCheckpoint(tr.checkpointId, tr.sftpId);
+    if (ok) {
+      await handleRetryTransfer(tr);
+    }
   };
 
   const handleRetryTransfer = async (
@@ -1520,51 +1598,145 @@ export const SftpView: React.FC<SftpViewProps> = ({
         </div>
       )}
 
-      {/* Transfer Queue */}
-      {transferList.length > 0 && (
+      {/* Transfer Queue & Persisted Resumable Checkpoints (v0.3 M5) */}
+      {(transferList.length > 0 || (activeSftp && resumeCheckpoints.length > 0)) && (
         <div className="sftp-bottom-panel">
-          <div className="sftp-bottom-title">{t('sftp.transfers')}</div>
-          {transferList.map((tr) => {
-            const pct =
-              tr.totalBytes > 0
-                ? Math.min(100, Math.round((tr.bytesTransferred / tr.totalBytes) * 100))
-                : tr.status === 'completed'
-                  ? 100
-                  : 0;
-            return (
-              <div key={tr.transferId} className="sftp-transfer-row">
-                <span className="pill-badge">
-                  {tr.direction === 'upload' ? '↑ UP' : '↓ DN'}
-                </span>
-                <span className="mono truncate">{tr.remotePath}</span>
-                <div className="progress-track">
-                  <div className="progress-fill" style={{ width: `${pct}%` }} />
-                </div>
-                <span className="muted-text" title={tr.error ?? undefined}>
-                  {formatBytes(tr.bytesTransferred)} / {formatBytes(tr.totalBytes)} ({tr.status})
-                </span>
-                {tr.status === 'running' && (
-                  <button
-                    className="btn-danger-ghost btn-xs"
-                    onClick={() => void sftpCancelTransfer(tr.transferId)}
-                  >
-                    {t('sftp.cancel')}
-                  </button>
-                )}
-                {(tr.status === 'failed' || tr.status === 'cancelled') &&
-                  !(tr.error && tr.error.includes('SFTP_REPLACE_OUTCOME_UNKNOWN')) &&
-                  sftpSessions.some((s) => s.sftpId === tr.sftpId) && (
-                    <button
-                      className="btn-secondary btn-xs"
-                      disabled={busy}
-                      onClick={() => void handleRetryTransfer(tr)}
-                    >
-                      <RefreshCw size={11} /> {t('sftp.retryTransfer')}
-                    </button>
-                  )}
-              </div>
-            );
-          })}
+          {transferList.length > 0 && (
+            <>
+              <div className="sftp-bottom-title">{t('sftp.transfers')}</div>
+              {transferList.map((tr) => {
+                const pct =
+                  tr.totalBytes > 0
+                    ? Math.min(100, Math.round((tr.bytesTransferred / tr.totalBytes) * 100))
+                    : tr.status === 'completed'
+                      ? 100
+                      : 0;
+                const canActOnSession = sftpSessions.some((s) => s.sftpId === tr.sftpId);
+                const hasActiveCheckpoint = Boolean(
+                  tr.checkpointId &&
+                    resumeCheckpoints.some((ck) => ck.id === tr.checkpointId),
+                );
+                const isResumableFailure = Boolean(
+                  tr.status === 'failed' &&
+                    tr.resumable &&
+                    hasActiveCheckpoint &&
+                    canActOnSession &&
+                    !(tr.error && tr.error.includes('SFTP_REPLACE_OUTCOME_UNKNOWN')),
+                );
+                return (
+                  <div key={tr.transferId} className="sftp-transfer-row">
+                    <span className="pill-badge">
+                      {tr.direction === 'upload' ? '↑ UP' : '↓ DN'}
+                    </span>
+                    <span className="mono truncate">{tr.remotePath}</span>
+                    <div className="progress-track">
+                      <div className="progress-fill" style={{ width: `${pct}%` }} />
+                    </div>
+                    <span className="muted-text" title={tr.error ?? undefined}>
+                      {formatBytes(tr.bytesTransferred)} / {formatBytes(tr.totalBytes)} ({tr.status})
+                      {tr.resumedFromBytes && tr.resumedFromBytes > 0
+                        ? ` · ${t('sftp.resumedFrom')} ${formatBytes(tr.resumedFromBytes)}`
+                        : ''}
+                    </span>
+                    {tr.status === 'running' && (
+                      <button
+                        className="btn-danger-ghost btn-xs"
+                        onClick={() => void sftpCancelTransfer(tr.transferId)}
+                      >
+                        {t('sftp.cancel')}
+                      </button>
+                    )}
+                    {isResumableFailure && tr.checkpointId && (
+                      <>
+                        <button
+                          className="btn-primary btn-xs"
+                          disabled={busy}
+                          onClick={() => void handleResumeCheckpoint(tr.checkpointId!, tr.sftpId)}
+                        >
+                          <RefreshCw size={11} /> {t('sftp.resumeTransfer')}
+                        </button>
+                        <button
+                          className="btn-ghost btn-xs"
+                          disabled={busy}
+                          onClick={() => void handleDiscardAndRestart(tr)}
+                        >
+                          {t('sftp.discardAndRestart')}
+                        </button>
+                      </>
+                    )}
+                    {!isResumableFailure &&
+                      (tr.status === 'failed' || tr.status === 'cancelled') &&
+                      !(tr.error && tr.error.includes('SFTP_REPLACE_OUTCOME_UNKNOWN')) &&
+                      canActOnSession && (
+                        <button
+                          className="btn-secondary btn-xs"
+                          disabled={busy}
+                          onClick={() => void handleRetryTransfer(tr)}
+                        >
+                          <RefreshCw size={11} /> {t('sftp.retryTransfer')}
+                        </button>
+                      )}
+                  </div>
+                );
+              })}
+            </>
+          )}
+
+          {activeSftp &&
+            resumeCheckpoints
+              .filter(
+                (ck) =>
+                  !transferList.some(
+                    (tr) =>
+                      tr.status === 'failed' &&
+                      tr.resumable &&
+                      tr.checkpointId === ck.id &&
+                      sftpSessions.some((s) => s.sftpId === tr.sftpId),
+                  ),
+              )
+              .map((ck, idx) => {
+                const pct =
+                  ck.sourceSize > 0
+                    ? Math.min(100, Math.round((ck.transferredBytes / ck.sourceSize) * 100))
+                    : 0;
+                return (
+                  <React.Fragment key={ck.id}>
+                    {idx === 0 && (
+                      <div className="sftp-bottom-title" style={{ marginTop: transferList.length > 0 ? 8 : 0 }}>
+                        {t('sftp.resumableCheckpoints')}
+                      </div>
+                    )}
+                    <div className="sftp-transfer-row">
+                      <span className="pill-badge">
+                        {ck.direction === 'upload' ? '↑ UP' : '↓ DN'}
+                      </span>
+                      <span className="mono truncate" title={`${ck.localPath} ↔ ${ck.remotePath}`}>
+                        {ck.remotePath}
+                      </span>
+                      <div className="progress-track">
+                        <div className="progress-fill" style={{ width: `${pct}%` }} />
+                      </div>
+                      <span className="muted-text">
+                        {formatBytes(ck.transferredBytes)} / {formatBytes(ck.sourceSize)} ({pct}%)
+                      </span>
+                      <button
+                        className="btn-primary btn-xs"
+                        disabled={busy}
+                        onClick={() => void handleResumeCheckpoint(ck.id, activeSftp.sftpId)}
+                      >
+                        <RefreshCw size={11} /> {t('sftp.resumeTransfer')}
+                      </button>
+                      <button
+                        className="btn-danger-ghost btn-xs"
+                        disabled={busy}
+                        onClick={() => void handleDiscardCheckpoint(ck.id, activeSftp.sftpId)}
+                      >
+                        {t('sftp.discardCheckpoint')}
+                      </button>
+                    </div>
+                  </React.Fragment>
+                );
+              })}
         </div>
       )}
 

@@ -3033,6 +3033,231 @@ impl Store {
             .map_err(|e| FlipError::Storage(e.to_string()))?;
         Ok(())
     }
+
+    // =========================================================================
+    // v0.3 M5: SFTP Large-File Resumable Transfer Checkpoints (local-only)
+    // =========================================================================
+
+    pub fn upsert_sftp_resume_checkpoint(
+        &self,
+        rec: &SftpResumeCheckpointRecord,
+    ) -> FlipResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO sftp_resume_checkpoints (
+                id, host_id, direction, local_path, remote_path, temp_path,
+                source_size, source_mtime, source_head_sha256,
+                transferred_bytes, tail_window_offset, tail_window_sha256,
+                conflict_policy, created_at, updated_at, expires_at
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6,
+                ?7, ?8, ?9,
+                ?10, ?11, ?12,
+                ?13, ?14, ?15, ?16
+             )
+             ON CONFLICT(id) DO UPDATE SET
+                temp_path = excluded.temp_path,
+                source_size = excluded.source_size,
+                source_mtime = excluded.source_mtime,
+                source_head_sha256 = excluded.source_head_sha256,
+                transferred_bytes = excluded.transferred_bytes,
+                tail_window_offset = excluded.tail_window_offset,
+                tail_window_sha256 = excluded.tail_window_sha256,
+                conflict_policy = excluded.conflict_policy,
+                updated_at = excluded.updated_at,
+                expires_at = excluded.expires_at",
+            params![
+                rec.id,
+                rec.host_id,
+                rec.direction,
+                rec.local_path,
+                rec.remote_path,
+                rec.temp_path,
+                rec.source_size as i64,
+                rec.source_mtime.map(|m| m as i64),
+                rec.source_head_sha256,
+                rec.transferred_bytes as i64,
+                rec.tail_window_offset as i64,
+                rec.tail_window_sha256,
+                rec.conflict_policy,
+                rec.created_at,
+                rec.updated_at,
+                rec.expires_at,
+            ],
+        )
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn find_sftp_resume_checkpoint(
+        &self,
+        host_id: Option<&str>,
+        direction: &str,
+        local_path: &str,
+        remote_path: &str,
+    ) -> FlipResult<Option<SftpResumeCheckpointRecord>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, host_id, direction, local_path, remote_path, temp_path,
+                    source_size, source_mtime, source_head_sha256,
+                    transferred_bytes, tail_window_offset, tail_window_sha256,
+                    conflict_policy, created_at, updated_at, expires_at
+             FROM sftp_resume_checkpoints
+             WHERE host_id IS ?1 AND direction = ?2 AND local_path = ?3 AND remote_path = ?4
+             ORDER BY CAST(updated_at AS INTEGER) DESC
+             LIMIT 1",
+            params![host_id, direction, local_path, remote_path],
+            map_resume_checkpoint_row,
+        )
+        .optional()
+        .map_err(|e| FlipError::Storage(e.to_string()))
+    }
+
+    pub fn get_sftp_resume_checkpoint(
+        &self,
+        id: &str,
+    ) -> FlipResult<Option<SftpResumeCheckpointRecord>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, host_id, direction, local_path, remote_path, temp_path,
+                    source_size, source_mtime, source_head_sha256,
+                    transferred_bytes, tail_window_offset, tail_window_sha256,
+                    conflict_policy, created_at, updated_at, expires_at
+             FROM sftp_resume_checkpoints
+             WHERE id = ?1",
+            params![id],
+            map_resume_checkpoint_row,
+        )
+        .optional()
+        .map_err(|e| FlipError::Storage(e.to_string()))
+    }
+
+    pub fn list_sftp_resume_checkpoints(
+        &self,
+        host_id: Option<&str>,
+    ) -> FlipResult<Vec<SftpResumeCheckpointRecord>> {
+        let now_str = now_iso_utc();
+        let conn = self.conn.lock().unwrap();
+        let mut out = Vec::new();
+        if let Some(hid) = host_id {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, host_id, direction, local_path, remote_path, temp_path,
+                            source_size, source_mtime, source_head_sha256,
+                            transferred_bytes, tail_window_offset, tail_window_sha256,
+                            conflict_policy, created_at, updated_at, expires_at
+                     FROM sftp_resume_checkpoints
+                     WHERE host_id = ?1 AND CAST(expires_at AS INTEGER) > CAST(?2 AS INTEGER)
+                     ORDER BY CAST(updated_at AS INTEGER) DESC",
+                )
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![hid, now_str], map_resume_checkpoint_row)
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            for r in rows {
+                out.push(r.map_err(|e| FlipError::Storage(e.to_string()))?);
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, host_id, direction, local_path, remote_path, temp_path,
+                            source_size, source_mtime, source_head_sha256,
+                            transferred_bytes, tail_window_offset, tail_window_sha256,
+                            conflict_policy, created_at, updated_at, expires_at
+                     FROM sftp_resume_checkpoints
+                     WHERE CAST(expires_at AS INTEGER) > CAST(?1 AS INTEGER)
+                     ORDER BY CAST(updated_at AS INTEGER) DESC",
+                )
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![now_str], map_resume_checkpoint_row)
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            for r in rows {
+                out.push(r.map_err(|e| FlipError::Storage(e.to_string()))?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_expired_sftp_resume_checkpoints(
+        &self,
+        now_unix_secs: u64,
+    ) -> FlipResult<Vec<SftpResumeCheckpointRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, host_id, direction, local_path, remote_path, temp_path,
+                        source_size, source_mtime, source_head_sha256,
+                        transferred_bytes, tail_window_offset, tail_window_sha256,
+                        conflict_policy, created_at, updated_at, expires_at
+                 FROM sftp_resume_checkpoints
+                 WHERE CAST(expires_at AS INTEGER) <= ?1",
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![now_unix_secs as i64], map_resume_checkpoint_row)
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| FlipError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_sftp_resume_checkpoint(
+        &self,
+        id: &str,
+    ) -> FlipResult<Option<SftpResumeCheckpointRecord>> {
+        let existing = self.get_sftp_resume_checkpoint(id)?;
+        if existing.is_some() {
+            let conn = self.conn.lock().unwrap();
+            conn.execute("DELETE FROM sftp_resume_checkpoints WHERE id = ?1", params![id])
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+        }
+        Ok(existing)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SftpResumeCheckpointRecord {
+    pub id: String,
+    pub host_id: Option<String>,
+    pub direction: String,
+    pub local_path: String,
+    pub remote_path: String,
+    pub temp_path: String,
+    pub source_size: u64,
+    pub source_mtime: Option<u64>,
+    pub source_head_sha256: String,
+    pub transferred_bytes: u64,
+    pub tail_window_offset: u64,
+    pub tail_window_sha256: String,
+    pub conflict_policy: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub expires_at: String,
+}
+
+fn map_resume_checkpoint_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SftpResumeCheckpointRecord> {
+    Ok(SftpResumeCheckpointRecord {
+        id: r.get(0)?,
+        host_id: r.get(1)?,
+        direction: r.get(2)?,
+        local_path: r.get(3)?,
+        remote_path: r.get(4)?,
+        temp_path: r.get(5)?,
+        source_size: r.get::<_, i64>(6)?.max(0) as u64,
+        source_mtime: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
+        source_head_sha256: r.get(8)?,
+        transferred_bytes: r.get::<_, i64>(9)?.max(0) as u64,
+        tail_window_offset: r.get::<_, i64>(10)?.max(0) as u64,
+        tail_window_sha256: r.get(11)?,
+        conflict_policy: r.get(12)?,
+        created_at: r.get(13)?,
+        updated_at: r.get(14)?,
+        expires_at: r.get(15)?,
+    })
 }
 
 #[cfg(test)]

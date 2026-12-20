@@ -98,6 +98,7 @@ import type {
   SftpDirListing,
   SftpEditSyncEvent,
   SftpReconnectResult,
+  SftpResumeCheckpointRecord,
   SftpSessionInfo,
   SftpTransferProgress,
   SnippetExpandPreview,
@@ -1504,4 +1505,36 @@ export function onSftpReconnected(
   handler: (ev: SftpReconnectResult) => void,
 ): Promise<UnlistenFn> {
   return listen<SftpReconnectResult>('sftp_reconnected', (ev) => handler(ev.payload));
+}
+
+// =========================================================================
+// v0.3 M5: SFTP Large-File Resumable Transfer Checkpoints
+// =========================================================================
+
+export function sftpListResumeCheckpoints(
+  hostId?: string | null,
+): Promise<SftpResumeCheckpointRecord[]> {
+  return invoke<SftpResumeCheckpointRecord[]>('sftp_list_resume_checkpoints', {
+    hostId: hostId ?? null,
+  });
+}
+
+export function sftpDiscardResumeCheckpoint(
+  checkpointId: string,
+  sftpId?: string | null,
+): Promise<boolean> {
+  return invoke<boolean>('sftp_discard_resume_checkpoint', {
+    checkpointId,
+    sftpId: sftpId ?? null,
+  });
+}
+
+export function sftpResumeTransfer(
+  checkpointId: string,
+  sftpId: string,
+): Promise<SftpTransferProgress> {
+  return invoke<SftpTransferProgress>('sftp_resume_transfer', {
+    checkpointId,
+    sftpId,
+  });
 }

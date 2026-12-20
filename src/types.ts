@@ -872,6 +872,28 @@ export interface SftpTransferProgress {
   totalBytes: number;
   status: 'running' | 'completed' | 'skipped' | 'failed' | 'cancelled';
   error: string | null;
+  resumedFromBytes?: number;
+  resumable?: boolean;
+  checkpointId?: string | null;
+}
+
+export interface SftpResumeCheckpointRecord {
+  id: string;
+  hostId: string | null;
+  direction: 'upload' | 'download';
+  localPath: string;
+  remotePath: string;
+  tempPath: string;
+  sourceSize: number;
+  sourceMtime: number | null;
+  sourceHeadSha256: string;
+  transferredBytes: number;
+  tailWindowOffset: number;
+  tailWindowSha256: string;
+  conflictPolicy: SftpConflictPolicy;
+  createdAt: string;
+  updatedAt: string;
+  expiresAt: string;
 }
 
 export interface RemoteEditHandle {

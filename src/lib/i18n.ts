@@ -906,6 +906,11 @@ const zhCN = {
   'block.saveSnippetScript': '命令内容',
   'block.saveSnippetSecretBlocked': '检测到疑似敏感凭据（密钥/Token/密码），请先将其替换为 ${secret:NAME} 后再保存。',
   'block.saveSnippetSaved': '已保存为 Snippet',
+  'sftp.resumeTransfer': '断点续传',
+  'sftp.discardAndRestart': '清理分片并重传',
+  'sftp.discardCheckpoint': '清理分片',
+  'sftp.resumableCheckpoints': '可续传任务',
+  'sftp.resumedFrom': '续传起点',
 } as const;
 
 export type I18nKey = keyof typeof zhCN;
@@ -1816,6 +1821,11 @@ const en: Record<I18nKey, string> = {
   'block.saveSnippetScript': 'Command Script',
   'block.saveSnippetSecretBlocked': 'Potential secret detected (key/token/password). Replace sensitive values with ${secret:NAME} before saving.',
   'block.saveSnippetSaved': 'Saved as Snippet',
+  'sftp.resumeTransfer': 'Resume',
+  'sftp.discardAndRestart': 'Discard Part & Restart',
+  'sftp.discardCheckpoint': 'Discard Part',
+  'sftp.resumableCheckpoints': 'Resumable Transfers',
+  'sftp.resumedFrom': 'Resumed from',
 };
 
 const dict: Record<Locale, Record<I18nKey, string>> = {

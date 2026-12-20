@@ -84,8 +84,9 @@ use flip_core::ssh::types::{AuthPromptResponse, ConnectionLogEntry, SshConnectRe
 use flip_core::store::entities::{
     GroupInput, GroupRecord, HostChainRecord, HostEnvSuggestion, HostGovernanceUpdateItem,
     HostInput, HostRecord, IdentityInput, IdentityRecord, KeyStorageMode, KnownHostRecord,
-    MergedHostConfig, PortForwardRuleRecord, SnippetInput, SnippetRecord, SshCertificateRecord,
-    SshKeyGenerateInput, SshKeyImportInput, SshKeyRecord, TempProtectionUnlockStatus,
+    MergedHostConfig, PortForwardRuleRecord, SftpResumeCheckpointRecord, SnippetInput,
+    SnippetRecord, SshCertificateRecord, SshKeyGenerateInput, SshKeyImportInput, SshKeyRecord,
+    TempProtectionUnlockStatus,
 };
 use flip_core::store::history::CommandHistoryRecord;
 use flip_core::store::settings::{AppSettings, ThemeDefinition, parse_external_theme_json};
@@ -955,13 +956,22 @@ pub fn redact_check_text(text: String) -> RedactionResult {
 
 #[tauri::command]
 pub async fn sftp_open(
-    request: SshConnectRequest,
+    mut request: SshConnectRequest,
     reuse_session_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<SftpSessionInfo, FlipErrorPayload> {
     let reuse_handle = reuse_session_id
         .as_deref()
         .and_then(|sid| state.sessions.get_ssh_handle(sid));
+    if let Some(sid) = reuse_session_id.as_deref()
+        && state
+            .sessions
+            .get_session(sid)
+            .ok()
+            .is_some_and(|s| s.private_mode)
+    {
+        request.private_mode = true;
+    }
     let prompt_owner = format!("sftp-{}", new_uuid_v7());
     let prompt_req = state.sessions.make_prompt_requester(prompt_owner);
     state
@@ -2797,6 +2807,47 @@ pub fn get_recovery_status_cmd(state: State<'_, AppState>) -> Option<RecoveryPro
 #[tauri::command]
 pub fn dismiss_recovery_status_cmd(state: State<'_, AppState>) {
     state.recovery.clear_status();
+}
+
+// =========================================================================
+// v0.3 M5: SFTP Large-File Resumable Transfer Checkpoints
+// =========================================================================
+
+#[tauri::command]
+pub fn sftp_list_resume_checkpoints(
+    host_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Vec<SftpResumeCheckpointRecord>, FlipErrorPayload> {
+    state
+        .sftp
+        .list_resume_checkpoints(&state.store, host_id.as_deref())
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn sftp_discard_resume_checkpoint(
+    checkpoint_id: String,
+    sftp_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<bool, FlipErrorPayload> {
+    state
+        .sftp
+        .discard_resume_checkpoint(&state.store, &checkpoint_id, sftp_id.as_deref())
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn sftp_resume_transfer(
+    checkpoint_id: String,
+    sftp_id: String,
+    state: State<'_, AppState>,
+) -> Result<SftpTransferProgress, FlipErrorPayload> {
+    state
+        .sftp
+        .resume_transfer(&state.store, &checkpoint_id, &sftp_id)
+        .await
+        .map_err(map_err)
 }
 
 pub fn parse_hex_rgb(raw: &str) -> Option<(u8, u8, u8)> {

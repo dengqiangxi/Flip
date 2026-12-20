@@ -269,6 +269,12 @@ fn main() {
     }
     let sftp = Arc::new(SftpManager::new());
     sftp.set_data_dir(paths.data_dir.clone());
+    // v0.3 M5: Best-effort local GC of expired SFTP download staging parts (7-day TTL)
+    if let Ok(cleaned) = SftpManager::gc_expired_local_checkpoints(&store)
+        && cleaned > 0
+    {
+        tracing::info!(cleaned, "cleaned expired local SFTP resume checkpoints");
+    }
     let pf = Arc::new(PortForwardManager::new());
     let recovery = Arc::new(RecoveryOrchestrator::new(
         Arc::clone(&store),
@@ -900,6 +906,9 @@ fn main() {
             commands::recover_host_interactive_cmd,
             commands::get_recovery_status_cmd,
             commands::dismiss_recovery_status_cmd,
+            commands::sftp_list_resume_checkpoints,
+            commands::sftp_discard_resume_checkpoint,
+            commands::sftp_resume_transfer,
             commands::show_main_window,
             commands::sync_window_theme,
             commands::open_new_window_cmd,
