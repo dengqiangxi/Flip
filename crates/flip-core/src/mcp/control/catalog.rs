@@ -112,7 +112,7 @@ impl McpRuntime {
             },
             McpToolSpec {
                 name: "get_group_stats".into(),
-                description: "Concurrently collect live CPU, memory, root disk usage, and load average across multiple active SSH sessions (by group, hostIds, or sessionIds) and return a cluster summary highlighting peak CPU/memory/disk nodes. Set onDemandConnect=true (requires sessions:write scope and PROD approval policy) to probe unconnected saved hosts via non-interactive SSH exec without opening terminal tabs.".into(),
+                description: "Concurrently collect live cluster health telemetry (unclamped Load/Core ratio, 1m/5m/15m load, optional true Linux CPU sampling, memory, multi-mount disk usage, and threshold alerts) across multiple SSH hosts (by group, hostIds, or sessionIds). Set onDemandConnect=true (requires sessions:write scope and PROD approval policy) to probe unconnected saved hosts via non-interactive SSH exec without opening terminal tabs.".into(),
                 scope: "sessions:read".into(),
                 read_only: true,
                 destructive: false,
@@ -127,7 +127,8 @@ impl McpRuntime {
                         "tag": { "type": "string", "description": "Filter group hosts by exact tag" },
                         "excludeLabels": { "type": "array", "items": { "type": "string" }, "description": "Exclude hosts matching these labels (e.g. ['gateway'])" },
                         "maxHosts": { "type": "integer", "minimum": 1, "maximum": 24, "description": "Maximum hosts to sample (default 12, max 24)" },
-                        "onDemandConnect": { "type": "boolean", "description": "Open temporary non-interactive SSH exec connections to probe unconnected saved hosts without creating terminal tabs (default false; requires sessions:write scope and PROD policy approval)" }
+                        "onDemandConnect": { "type": "boolean", "description": "Open temporary non-interactive SSH exec connections to probe unconnected saved hosts without creating terminal tabs (default false; requires sessions:write scope and PROD policy approval)" },
+                        "sampleTrueCpu": { "type": "boolean", "description": "Opt-in Linux /proc/stat instantaneous CPU sampling (~200ms delta); default false uses low-latency unclamped Load/Core ratio" }
                     }
                 }),
             },

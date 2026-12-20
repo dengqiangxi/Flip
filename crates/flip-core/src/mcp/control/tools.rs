@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -5,6 +6,9 @@ use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 
 use crate::bundle::{ExportOptions, ImportStrategy, export_bundle, import_bundle};
+use crate::cluster::health::{
+    ClusterHealthRequest, ClusterHealthStatus, HealthThresholds, collect_cluster_health,
+};
 use crate::cluster::runner::{ClusterRunRequest, DEFAULT_CLUSTER_CONCURRENCY};
 use crate::cluster::{
     ClusterActor, ClusterCallSource, ClusterConsensus, ClusterExecMode, ClusterHostStatus,
@@ -27,11 +31,6 @@ use crate::session::{SessionInputActor, SessionState};
 use crate::sftp::{
     MAX_SAFE_INTEGRITY_BYTES, SftpConflictPolicy, SftpSafeWriteOptions, SftpWriteCaller,
 };
-use crate::ssh::client::{
-    RECOVERY_NEEDS_MANUAL_AUTH, SshConnectContext, make_non_interactive_prompt_requester,
-    open_ssh_authenticated_handle, resolve_connect_target,
-};
-use crate::ssh::stats::collect_ssh_host_stats;
 use crate::ssh::types::SshConnectRequest;
 use crate::store::new_uuid_v7;
 
@@ -284,301 +283,278 @@ impl McpRuntime {
                         .get("onDemandConnect")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
+                let sample_true_cpu = args
+                    .get("sampleTrueCpu")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
 
-                let mut targets: Vec<(String, Option<String>, String)> = Vec::new();
-                let mut to_dial: Vec<(crate::store::entities::HostRecord, ConnectionIdentitySnapshot)> =
-                    Vec::new();
-                let mut unconnected: Vec<serde_json::Value> = Vec::new();
+                let mut pre_unconnected: Vec<serde_json::Value> = Vec::new();
+                let mut pre_anomalies: Vec<String> = Vec::new();
+                let mut host_group_paths: HashMap<String, Option<String>> = HashMap::new();
                 let matched_hosts_count: usize;
 
-                if !explicit_sids.is_empty() {
+                let frozen_set = if !explicit_sids.is_empty() {
                     matched_hosts_count = explicit_sids.len();
+                    let mut running_sids = Vec::new();
                     for sid in explicit_sids {
                         match self.sessions.get_session(sid) {
                             Ok(info) if matches!(info.state, SessionState::Running) => {
-                                targets.push((info.session_id, info.host_id, info.title));
+                                running_sids.push(info.session_id);
                             }
                             Ok(info) => {
-                                unconnected.push(serde_json::json!({
+                                pre_anomalies.push(info.title.clone());
+                                pre_unconnected.push(serde_json::json!({
                                     "sessionId": sid,
                                     "hostLabel": info.title,
+                                    "healthStatus": "unconnected",
                                     "reason": format!("session state is {:?}", info.state),
                                 }));
                             }
                             Err(_) => {
-                                unconnected.push(serde_json::json!({
+                                pre_anomalies.push(sid.clone());
+                                pre_unconnected.push(serde_json::json!({
                                     "sessionId": sid,
+                                    "healthStatus": "unconnected",
                                     "reason": "session not found",
                                 }));
                             }
                         }
                     }
+                    match FrozenTargetSet::from_sessions(&self.store, &self.sessions, &running_sids)
+                    {
+                        Ok(set) => set,
+                        Err(crate::error::FlipError::PolicyDenied { code, message, .. }) => {
+                            return McpControlRpcResponse::err(code, message);
+                        }
+                        Err(e) => return McpControlRpcResponse::err("SESSION_ERROR", e.to_string()),
+                    }
                 } else {
                     let selected = &resolved.host_records;
                     let gmap = &resolved.group_path_map;
                     matched_hosts_count = selected.len();
-                    let active_sessions = self.sessions.list_sessions();
                     for h in selected {
                         let gp = h
                             .group_id
                             .as_deref()
                             .and_then(|gid| gmap.get(gid))
                             .map(|(_, p)| p.clone());
-                        // Never implicitly reuse a private-mode session's SSH transport (v0.4.0 P1-3)
-                        if let Some(sess) = active_sessions.iter().find(|s| {
-                            s.host_id.as_deref() == Some(h.id.as_str())
-                                && matches!(s.state, SessionState::Running)
-                                && !s.private_mode
-                        }) {
-                            targets.push((sess.session_id.clone(), Some(h.id.clone()), h.label.clone()));
-                        } else if on_demand_connect {
-                            match ConnectionIdentitySnapshot::for_host(&self.store, &h.id) {
-                                Ok(snap) => to_dial.push((h.clone(), snap)),
-                                Err(e) => {
-                                    unconnected.push(serde_json::json!({
-                                        "hostId": h.id,
-                                        "hostLabel": h.label,
-                                        "groupPath": gp,
-                                        "address": h.address,
-                                        "error": e.to_string(),
-                                    }));
-                                }
-                            }
-                        } else {
-                            unconnected.push(serde_json::json!({
-                                "hostId": h.id,
-                                "hostLabel": h.label,
-                                "groupPath": gp,
-                                "address": h.address,
-                                "hint": "Call open_group_split or connect_host first to open an active SSH session"
-                            }));
-                        }
+                        host_group_paths.insert(h.id.clone(), gp);
                     }
-                }
+                    match FrozenTargetSet::from_hosts(&self.store, selected) {
+                        Ok(set) => set,
+                        Err(crate::error::FlipError::PolicyDenied { code, message, .. }) => {
+                            return McpControlRpcResponse::err(code, message);
+                        }
+                        Err(e) => return McpControlRpcResponse::err("HOST_ERROR", e.to_string()),
+                    }
+                };
 
                 // Control Point 4 (v0.4.0 Rev.2.1 P1-1): explicitly enforce approval + post-approval
                 // TOCTOU re-check + frozen connection identity check BEFORE dialing ANY new SSH host!
-                if on_demand_connect && !to_dial.is_empty() {
-                    let dial_lines: Vec<String> = to_dial
+                if on_demand_connect {
+                    let to_dial_targets: Vec<_> = frozen_set
+                        .targets
                         .iter()
-                        .map(|(h, _)| {
-                            format!(
-                                "  - {} ({}:{}) [{}]",
-                                h.label,
-                                h.address,
-                                h.port,
-                                h.effective_environment.as_str().to_ascii_uppercase()
-                            )
+                        .filter(|t| {
+                            t.host_id.as_deref().is_some_and(|hid| {
+                                self.sessions
+                                    .get_non_private_ssh_handle_for_host(hid)
+                                    .is_none()
+                            })
                         })
                         .collect();
-                    let target_title = resolved
-                        .group_arg
-                        .clone()
-                        .unwrap_or_else(|| format!("{} host(s)", to_dial.len()));
-                    let summary = format!(
-                        "On-demand read-only cluster stats probe (no terminal tabs opened):\n{}",
-                        dial_lines.join("\n")
-                    );
-                    if let Err((code, msg)) = self
-                        .confirm_write_op(
-                            client_id,
-                            client_name,
-                            required_scopes,
-                            "get_group_stats",
-                            args,
-                            resolved,
-                            target_title,
-                            None,
-                            summary,
-                            None,
-                            settings.approval_timeout_secs,
-                        )
-                        .await
-                    {
-                        return McpControlRpcResponse::err(code, msg);
-                    }
-
-                    // Verify none of the approved hosts changed connection identity while waiting
-                    for (h, snap) in &to_dial {
-                        if let Err(drift_msg) =
-                            verify_host_connection_identity_unchanged(&self.store, snap)
-                        {
-                            return McpControlRpcResponse::err(
-                                "POLICY_CHANGED_DURING_APPROVAL",
+                    if !to_dial_targets.is_empty() {
+                        let dial_lines: Vec<String> = to_dial_targets
+                            .iter()
+                            .map(|t| {
                                 format!(
-                                    "Host '{}' connection identity changed during approval: {drift_msg}",
-                                    h.label
-                                ),
-                            );
+                                    "  - {} ({}:{}) [{}]",
+                                    t.host_label,
+                                    t.connection_identity.address.as_deref().unwrap_or("?"),
+                                    t.connection_identity.port.unwrap_or(22),
+                                    t.environment.as_str().to_ascii_uppercase()
+                                )
+                            })
+                            .collect();
+                        let target_title = resolved
+                            .group_arg
+                            .clone()
+                            .unwrap_or_else(|| format!("{} host(s)", to_dial_targets.len()));
+                        let summary = format!(
+                            "On-demand read-only cluster health probe (no terminal tabs opened):\n{}",
+                            dial_lines.join("\n")
+                        );
+                        if let Err((code, msg)) = self
+                            .confirm_write_op(
+                                client_id,
+                                client_name,
+                                required_scopes,
+                                "get_group_stats",
+                                args,
+                                resolved,
+                                target_title,
+                                None,
+                                summary,
+                                None,
+                                settings.approval_timeout_secs,
+                            )
+                            .await
+                        {
+                            return McpControlRpcResponse::err(code, msg);
+                        }
+
+                        // Verify none of the approved hosts changed connection identity while waiting
+                        for t in &to_dial_targets {
+                            if let Err(drift_msg) = verify_host_connection_identity_unchanged(
+                                &self.store,
+                                &t.connection_identity,
+                            ) {
+                                return McpControlRpcResponse::err(
+                                    "POLICY_CHANGED_DURING_APPROVAL",
+                                    format!(
+                                        "Host '{}' connection identity changed during approval: {drift_msg}",
+                                        t.host_label
+                                    ),
+                                );
+                            }
                         }
                     }
                 }
 
-                let mut join_set = JoinSet::new();
-                let mut total_spawned = 0usize;
-                for (sid, host_id, label) in targets {
-                    let idx = total_spawned;
-                    total_spawned += 1;
-                    let sessions_arc = Arc::clone(&self.sessions);
-                    join_set.spawn(async move {
-                        let res = sessions_arc.collect_session_host_stats(&sid).await;
-                        (idx, Some(sid), host_id, label, false, res)
-                    });
-                }
+                let report = collect_cluster_health(
+                    Arc::clone(&self.store),
+                    Arc::clone(&self.sessions),
+                    Arc::new(frozen_set),
+                    ClusterHealthRequest {
+                        actor: ClusterActor::McpClient {
+                            client_id: client_id.to_string(),
+                            client_name: client_name.to_string(),
+                        },
+                        on_demand_connect,
+                        sample_true_cpu,
+                        max_concurrency: DEFAULT_CLUSTER_CONCURRENCY,
+                        per_host_timeout: Duration::from_secs(8),
+                        total_deadline: Some(rpc_deadline),
+                        thresholds: HealthThresholds::default(),
+                    },
+                )
+                .await;
 
-                for (h, _snap) in to_dial {
-                    let idx = total_spawned;
-                    total_spawned += 1;
-                    let store_arc = Arc::clone(&self.store);
-                    let host_id = h.id.clone();
-                    let label = h.label.clone();
-                    join_set.spawn(async move {
-                        let probe_res = async {
-                            let req = SshConnectRequest {
-                                host_id: Some(host_id.clone()),
-                                enable_shell_integration: false,
-                                ..Default::default()
-                            };
-                            let target = resolve_connect_target(&store_arc, &req)?;
-                            let ctx = Arc::new(SshConnectContext {
-                                session_id: format!("mcp-stats-{}", new_uuid_v7()),
-                                store: Arc::clone(&store_arc),
-                                request_prompt: make_non_interactive_prompt_requester(),
-                                emit_log: Arc::new(|_| {}),
-                                emit_stage: Arc::new(|_| {}),
-                                cancel: Arc::new(tokio::sync::Notify::new()),
-                            });
-                            let auth = open_ssh_authenticated_handle(ctx, target).await?;
-                            let handle = Arc::new(auth.handle);
-                            let stats_res = collect_ssh_host_stats(&handle).await;
-                            let _ = tokio::time::timeout(
-                                Duration::from_millis(500),
-                                handle.disconnect(
-                                    russh::Disconnect::ByApplication,
-                                    "cluster stats probe finished",
-                                    "en",
-                                ),
-                            )
-                            .await;
-                            drop(auth.chain_guard);
-                            stats_res
-                        }
-                        .await;
-                        (idx, None, Some(host_id), label, true, probe_res)
-                    });
-                }
+                let mut hosts_json = Vec::new();
+                let mut errors = Vec::new();
+                let mut unconnected = pre_unconnected;
+                let mut anomaly_hosts = pre_anomalies;
 
-                let mut collected_rows: Vec<(usize, serde_json::Value, Option<crate::ssh::stats::RemoteHostStats>, String)> =
-                    Vec::new();
-                let mut errors: Vec<serde_json::Value> = Vec::new();
-                while let Some(joined) = join_set.join_next().await {
-                    match joined {
-                        Ok((idx, sid_opt, host_id, label, on_demand, res)) => match res {
-                            Ok(st) => {
-                                let mem_pct = match (st.mem_used_mib, st.mem_total_mib) {
-                                    (Some(used), Some(total)) if total > 0 => {
-                                        Some(((used as f64 / total as f64) * 1000.0).round() / 10.0)
-                                    }
-                                    _ => None,
-                                };
-                                let row = serde_json::json!({
-                                    "sessionId": sid_opt,
-                                    "hostId": host_id,
-                                    "hostLabel": label,
-                                    "onDemandConnected": on_demand,
+                for row in report.rows {
+                    if row.status.is_anomaly() {
+                        anomaly_hosts.push(row.host_label.clone());
+                    }
+                    match row.status {
+                        ClusterHealthStatus::Healthy
+                        | ClusterHealthStatus::Warn
+                        | ClusterHealthStatus::Danger => {
+                            if let Some(st) = row.stats {
+                                hosts_json.push(serde_json::json!({
+                                    "sessionId": row.session_id,
+                                    "hostId": row.host_id,
+                                    "hostLabel": row.host_label,
+                                    "address": row.address,
+                                    "environment": row.environment,
+                                    "onDemandConnected": row.on_demand_connected,
+                                    "healthStatus": row.status,
                                     "osName": st.os_name,
                                     "hostname": st.hostname,
                                     "uptimeSecs": st.uptime_secs,
                                     "loadAvg1m": st.load_avg_1m,
+                                    "loadAvg5m": st.load_avg_5m,
+                                    "loadAvg15m": st.load_avg_15m,
                                     "cpuCores": st.cpu_cores,
+                                    "loadRatioPct": st.load_ratio_pct,
+                                    "cpuSamplePct": st.cpu_sample_pct,
                                     "cpuUsagePct": st.cpu_usage_pct,
                                     "memUsedMib": st.mem_used_mib,
                                     "memTotalMib": st.mem_total_mib,
-                                    "memUsagePct": mem_pct,
+                                    "memUsagePct": row.mem_usage_pct,
                                     "diskRootPct": st.disk_root_pct,
+                                    "disks": st.disks,
+                                    "maxDiskPct": row.max_disk_pct,
+                                    "maxDiskMount": row.max_disk_mount,
+                                    "alerts": row.alerts,
+                                    "durationMs": row.duration_ms,
                                     "sampledAt": st.sampled_at,
-                                });
-                                collected_rows.push((idx, row, Some(st), label));
-                            }
-                            Err(e) => {
-                                let err_str = e.to_string();
-                                let needs_manual_auth =
-                                    err_str.contains(RECOVERY_NEEDS_MANUAL_AUTH);
-                                errors.push(serde_json::json!({
-                                    "sessionId": sid_opt,
-                                    "hostId": host_id,
-                                    "hostLabel": label,
-                                    "onDemandConnected": on_demand,
-                                    "needsManualAuth": needs_manual_auth,
-                                    "error": err_str,
                                 }));
                             }
-                        },
-                        Err(join_err) => {
+                        }
+                        ClusterHealthStatus::Unconnected => {
+                            if let Some(ref hid) = row.host_id {
+                                let gp = host_group_paths.get(hid).cloned().flatten();
+                                unconnected.push(serde_json::json!({
+                                    "hostId": hid,
+                                    "hostLabel": row.host_label,
+                                    "groupPath": gp,
+                                    "address": row.address,
+                                    "healthStatus": row.status,
+                                    "hint": "Call open_group_split or connect_host first (or pass onDemandConnect=true with sessions:write) to probe this host",
+                                }));
+                            } else {
+                                unconnected.push(serde_json::json!({
+                                    "sessionId": row.session_id,
+                                    "hostLabel": row.host_label,
+                                    "healthStatus": row.status,
+                                    "reason": row.error.unwrap_or_else(|| "session has no active SSH connection".into()),
+                                }));
+                            }
+                        }
+                        ClusterHealthStatus::ExecRestricted
+                        | ClusterHealthStatus::NeedsManualAuth
+                        | ClusterHealthStatus::BlockedByPolicy
+                        | ClusterHealthStatus::Failed => {
                             errors.push(serde_json::json!({
-                                "error": format!("stats task terminated abnormally: {join_err}"),
+                                "sessionId": row.session_id,
+                                "hostId": row.host_id,
+                                "hostLabel": row.host_label,
+                                "address": row.address,
+                                "onDemandConnected": row.on_demand_connected,
+                                "healthStatus": row.status,
+                                "needsManualAuth": row.status == ClusterHealthStatus::NeedsManualAuth,
+                                "execRestricted": row.status == ClusterHealthStatus::ExecRestricted,
+                                "error": row.error.unwrap_or_else(|| "health probe failed".into()),
                             }));
                         }
                     }
                 }
-                collected_rows.sort_by_key(|(idx, _, _, _)| *idx);
-
-                let mut cpu_sum = 0.0f64;
-                let mut cpu_cnt = 0usize;
-                let mut max_cpu: Option<(f64, String)> = None;
-                let mut max_mem: Option<(f64, String)> = None;
-                let mut max_disk: Option<(u8, String)> = None;
-                let mut hosts_json = Vec::with_capacity(collected_rows.len());
-
-                for (_, row, st_opt, label) in collected_rows {
-                    if let Some(st) = st_opt {
-                        if let Some(cpu) = st.cpu_usage_pct {
-                            cpu_sum += cpu;
-                            cpu_cnt += 1;
-                            if max_cpu.as_ref().is_none_or(|(m, _)| cpu > *m) {
-                                max_cpu = Some((cpu, label.clone()));
-                            }
-                        }
-                        if let (Some(used), Some(total)) = (st.mem_used_mib, st.mem_total_mib)
-                            && total > 0
-                        {
-                            let pct = ((used as f64 / total as f64) * 1000.0).round() / 10.0;
-                            if max_mem.as_ref().is_none_or(|(m, _)| pct > *m) {
-                                max_mem = Some((pct, label.clone()));
-                            }
-                        }
-                        if let Some(disk) = st.disk_root_pct
-                            && max_disk.as_ref().is_none_or(|(m, _)| disk > *m)
-                        {
-                            max_disk = Some((disk, label.clone()));
-                        }
-                    }
-                    hosts_json.push(row);
-                }
-
-                let avg_cpu = if cpu_cnt > 0 {
-                    Some(((cpu_sum / cpu_cnt as f64) * 10.0).round() / 10.0)
-                } else {
-                    None
-                };
 
                 McpControlRpcResponse::success(serde_json::json!({
+                    "sampledAt": report.sampled_at,
+                    "sampleTrueCpu": report.sample_true_cpu,
                     "summary": {
                         "matchedHosts": matched_hosts_count,
                         "collectedCount": hosts_json.len(),
+                        "healthyCount": report.summary.healthy_count,
+                        "warnCount": report.summary.warn_count,
+                        "dangerCount": report.summary.danger_count,
                         "errorCount": errors.len(),
                         "unconnectedCount": unconnected.len(),
-                        "avgCpuUsagePct": avg_cpu,
-                        "maxCpuUsagePct": max_cpu.as_ref().map(|(v, _)| *v),
-                        "maxCpuHost": max_cpu.map(|(_, h)| h),
-                        "maxMemUsagePct": max_mem.as_ref().map(|(v, _)| *v),
-                        "maxMemHost": max_mem.map(|(_, h)| h),
-                        "maxDiskRootPct": max_disk.as_ref().map(|(v, _)| *v),
-                        "maxDiskHost": max_disk.map(|(_, h)| h),
+                        "execRestrictedCount": report.summary.exec_restricted_count,
+                        "needsManualAuthCount": report.summary.needs_manual_auth_count,
+                        "blockedByPolicyCount": report.summary.blocked_by_policy_count,
+                        "avgLoadRatioPct": report.summary.avg_load_ratio_pct,
+                        "maxLoadRatioPct": report.summary.max_load_ratio_pct,
+                        "maxLoadRatioHost": report.summary.max_load_ratio_host,
+                        "avgCpuUsagePct": report.summary.avg_cpu_usage_pct,
+                        "maxCpuUsagePct": report.summary.max_cpu_usage_pct,
+                        "maxCpuHost": report.summary.max_cpu_host,
+                        "maxMemUsagePct": report.summary.max_mem_usage_pct,
+                        "maxMemHost": report.summary.max_mem_host,
+                        "maxDiskRootPct": report.summary.max_disk_root_pct,
+                        "maxDiskHost": report.summary.max_disk_host,
+                        "maxMountDiskPct": report.summary.max_mount_disk_pct,
+                        "maxMountDiskTarget": report.summary.max_mount_disk_target,
                     },
                     "hosts": hosts_json,
                     "errors": errors,
                     "unconnectedHosts": unconnected,
+                    "anomalyHosts": anomaly_hosts,
                 }))
             }
             "focus_session" => {
