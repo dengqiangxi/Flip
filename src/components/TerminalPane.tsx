@@ -41,6 +41,7 @@ import type {
   CommandHistoryRecord,
   ConnectionLogEntry,
   EnvTag,
+  FaultHandoffBundle,
   HostProtectionMode,
   PasteConfirmation,
   RemoteHostStats,
@@ -52,6 +53,7 @@ import type {
 import type { I18nKey } from '../lib/i18n';
 import {
   ackTerminalOutput,
+  buildFaultHandoff,
   clipboardReadText,
   clipboardWriteText,
   dispatchAutomatedInput,
@@ -148,6 +150,7 @@ interface TerminalPaneProps {
   onBackgroundOutput?: (sessionId: string) => void;
   onNotify?: (text: string, tone?: 'ok' | 'info' | 'warn' | 'danger') => void;
   onExplainError?: (structuredContext: string) => void;
+  onFaultHandoff?: (bundle: FaultHandoffBundle) => void;
   onSnippetSaved?: () => void;
   onRegisterHandle?: (sessionId: string, handle: TerminalPaneHandle | null) => void;
   onFirstOutput?: (sessionId: string) => void;
@@ -231,6 +234,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   onBackgroundOutput,
   onNotify,
   onExplainError,
+  onFaultHandoff,
   onSnippetSaved,
   onRegisterHandle,
   onFirstOutput,
@@ -1609,6 +1613,50 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     [fetchBlockDetail],
   );
 
+  const handleBlockFaultHandoff = useCallback(
+    async (blockId: string, fallbackBlock?: CommandBlock) => {
+      onFocusPane(paneId);
+      try {
+        const bundle = await buildFaultHandoff({
+          kind: 'single_pane_block',
+          sessionId,
+          blockId,
+        });
+        if (onFaultHandoff) {
+          onFaultHandoff(bundle);
+          return;
+        }
+        onExplainError?.(bundle.contextText);
+      } catch (err) {
+        if (fallbackBlock && onExplainError) {
+          const res = await resolveBlockOutputAsync(fallbackBlock.id);
+          const out = !res.evicted ? res.text : extractBlockOutput(fallbackBlock.id);
+          onExplainError(buildFailedBlockExplainContext(fallbackBlock, out));
+        } else {
+          onNotify?.((err as { detail?: string })?.detail || String(err), 'danger');
+        }
+      }
+    },
+    [onFocusPane, paneId, sessionId, onFaultHandoff, onExplainError, resolveBlockOutputAsync, onNotify],
+  );
+
+  const handleCopyBlockFaultContext = useCallback(
+    async (blockId: string) => {
+      try {
+        const bundle = await buildFaultHandoff({
+          kind: 'single_pane_block',
+          sessionId,
+          blockId,
+        });
+        await clipboardWriteText(bundle.markdown);
+        onNotify?.(t('ai.faultContextCopied'), 'ok');
+      } catch (err) {
+        onNotify?.((err as { detail?: string })?.detail || String(err), 'danger');
+      }
+    },
+    [sessionId, onNotify, t],
+  );
+
   const handleOpenSaveBlockAsSnippet = async (blk: CommandBlock) => {
     const cmd = blk.command.trim();
     if (!cmd) return;
@@ -2426,20 +2474,25 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                           >
                             {isPreviewOpen ? t('block.hideOutput') : t('block.previewOutput')}
                           </button>
-                          {blk.exitCode !== null && blk.exitCode !== 0 && onExplainError && (
+                          {blk.exitCode !== null && (onFaultHandoff || onExplainError) && (
                             <button
                               type="button"
                               className="btn-ghost btn-xs"
-                              onClick={() => {
-                                onFocusPane(paneId);
-                                void resolveBlockOutputAsync(blk.id).then((res) => {
-                                  const out = !res.evicted ? res.text : extractBlockOutput(blk.id);
-                                  onExplainError(buildFailedBlockExplainContext(blk, out));
-                                });
-                              }}
+                              onClick={() => void handleBlockFaultHandoff(blk.id, blk)}
                             >
                               <Sparkles size={11} />
-                              {t('block.aiExplain')}
+                              {blk.exitCode !== 0 ? t('block.aiExplain') : t('ai.handoffBtn')}
+                            </button>
+                          )}
+                          {blk.exitCode !== null && (
+                            <button
+                              type="button"
+                              className="btn-ghost btn-xs"
+                              title={t('ai.copyFaultContext')}
+                              onClick={() => void handleCopyBlockFaultContext(blk.id)}
+                            >
+                              <Copy size={11} />
+                              {t('ai.copyFaultContext')}
                             </button>
                           )}
                           <button
@@ -2596,6 +2649,12 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           fallbackRawText={extractBlockOutputWithMeta(lensCardBlockId).text}
           t={t}
           onNotify={onNotify}
+          onFaultHandoff={
+            onFaultHandoff || onExplainError
+              ? (blockId) => void handleBlockFaultHandoff(blockId, lensCardDetail?.block)
+              : undefined
+          }
+          onCopyFaultContext={(blockId) => void handleCopyBlockFaultContext(blockId)}
           onClose={() => {
             setLensCardBlockId(null);
             setLensCardDetail(null);
@@ -2690,19 +2749,16 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           >
             {latestCompletedFailedBlock.command}
           </code>
-          {onExplainError && (
+          {(onFaultHandoff || onExplainError) && (
             <button
               type="button"
               className="btn-primary btn-xs"
-              onClick={() => {
-                onFocusPane(paneId);
-                void resolveBlockOutputAsync(latestCompletedFailedBlock.id).then((res) => {
-                  const out = !res.evicted
-                    ? res.text
-                    : extractBlockOutput(latestCompletedFailedBlock.id);
-                  onExplainError(buildFailedBlockExplainContext(latestCompletedFailedBlock, out));
-                });
-              }}
+              onClick={() =>
+                void handleBlockFaultHandoff(
+                  latestCompletedFailedBlock.id,
+                  latestCompletedFailedBlock,
+                )
+              }
             >
               <Sparkles size={11} />
               {t('block.aiExplain')}
@@ -2711,19 +2767,10 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           <button
             type="button"
             className="btn-secondary btn-xs"
-            onClick={() => {
-              void resolveBlockOutputAsync(latestCompletedFailedBlock.id).then((res) => {
-                const out = !res.evicted
-                  ? res.text
-                  : extractBlockOutput(latestCompletedFailedBlock.id);
-                const payload = `# ${latestCompletedFailedBlock.command} (exit ${latestCompletedFailedBlock.exitCode})\n${out}`;
-                void clipboardWriteText(payload);
-                onNotify?.(t('block.copyError'), 'ok');
-              });
-            }}
+            onClick={() => void handleCopyBlockFaultContext(latestCompletedFailedBlock.id)}
           >
             <Copy size={11} />
-            {t('block.copyError')}
+            {t('ai.copyFaultContext')}
           </button>
           <button
             type="button"

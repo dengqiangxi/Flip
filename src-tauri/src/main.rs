@@ -992,6 +992,7 @@ fn main() {
             commands::ai_preview_outbound_cmd,
             commands::ai_generate_command_cmd,
             commands::ai_explain_selection_cmd,
+            commands::build_fault_handoff_cmd,
             commands::dispatch_automated_input,
             commands::set_session_private_mode,
             commands::list_batch_command_history,

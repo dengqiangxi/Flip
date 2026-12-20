@@ -13,16 +13,22 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use zeroize::Zeroizing;
 
+use crate::cluster::ClusterHostStatus;
+use crate::cluster::runner::ClusterManager;
 use crate::error::{FlipError, FlipResult};
 use crate::mcp::client::ExternalMcpToolFull;
 use crate::mcp::is_strict_loopback_http_url;
+use crate::mcp::store::McpAuditInsert;
 use crate::redact::{RedactionHit, redact_text, truncate_preserving_redaction};
+use crate::session::SessionManager;
+use crate::store::knowledge::{ResolvedHostOpsKnowledge, redact_resolved_host_knowledge};
 use crate::store::{Store, new_uuid_v7};
 
 const MAX_PROMPT_BYTES: usize = 8 * 1024;
 const MAX_SELECTION_BYTES: usize = 24 * 1024;
 const MAX_TOOL_RESULT_CONTEXT_BYTES: usize = 16 * 1024;
 const MAX_AI_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_FAULT_HANDOFF_BYTES: usize = 24 * 1024;
 const AI_PREVIEW_TTL_SECS: u64 = 300;
 const MAX_PENDING_AI_PREVIEWS: usize = 32;
 
@@ -48,6 +54,8 @@ pub struct AiContextInput {
     pub session_kind: Option<String>,
     pub host_label: Option<String>,
     pub language: Option<String>,
+    #[serde(default)]
+    pub private_session: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,6 +92,8 @@ pub struct AiGenerateCommandRequest {
     pub tool_results: Vec<AiToolResultInput>,
     #[serde(default)]
     pub confirmation_token: Option<String>,
+    #[serde(default)]
+    pub expected_payload_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,6 +120,8 @@ pub struct AiExplainSelectionRequest {
     pub context: AiContextInput,
     #[serde(default)]
     pub confirmation_token: Option<String>,
+    #[serde(default)]
+    pub expected_payload_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -171,14 +183,18 @@ struct PendingAiOutbound {
     system_prompt: String,
     user_message: String,
     context_summary: String,
+    canonical_payload_hash: String,
+    request_fingerprint: String,
+    manual_edited: bool,
     redaction_hits: Vec<RedactionHit>,
     created_at: Instant,
     expires_at: Instant,
 }
 
-/// Stateful, single-use backend outbound gate for AI previews.
-/// Binds `(mode, provider, endpoint_url, model, canonical_system_prompt, canonical_user_message)`
-/// so changing AI provider/model in another window or mutating preview text invalidates the token.
+/// Stateful, single-use backend outbound gate for AI previews (v0.5.0 P1-4).
+/// Binds `(mode, provider, endpoint_url, model, canonical_payload_hash, request_fingerprint)`
+/// so changing AI provider/model, mutating prompt/tool_results, or omitting a confirmation token
+/// is unconditionally blocked.
 #[derive(Default)]
 pub struct AiOutboundGate {
     pending: Mutex<HashMap<String, PendingAiOutbound>>,
@@ -209,6 +225,7 @@ impl AiOutboundGate {
         token
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn consume(
         &self,
         token: &str,
@@ -216,6 +233,8 @@ impl AiOutboundGate {
         live_provider: &str,
         live_endpoint: &str,
         live_model: &str,
+        expected_payload_sha256: Option<&str>,
+        live_request_fingerprint: &str,
     ) -> FlipResult<PendingAiOutbound> {
         let now = Instant::now();
         let entry = {
@@ -253,8 +272,53 @@ impl AiOutboundGate {
                 ),
             });
         }
+        if let Some(exp_hash) = expected_payload_sha256
+            && !exp_hash.trim().is_empty()
+            && exp_hash.trim() != pending.canonical_payload_hash
+        {
+            return Err(FlipError::PolicyDenied {
+                code: "AI_OUTBOUND_CONFIRMATION_REQUIRED".into(),
+                stage: "ai_outbound".into(),
+                message: "Confirmed payload SHA-256 does not match the previewed message. Re-preview before sending.".into(),
+            });
+        }
+        if !pending.manual_edited && pending.request_fingerprint != live_request_fingerprint {
+            return Err(FlipError::PolicyDenied {
+                code: "AI_OUTBOUND_CONFIRMATION_REQUIRED".into(),
+                stage: "ai_outbound".into(),
+                message: "Request content or attached tool results changed since preview. Re-preview to obtain a fresh confirmation token.".into(),
+            });
+        }
         Ok(pending)
     }
+}
+
+fn fingerprint_generate_request(req: &AiGenerateCommandRequest) -> String {
+    let mut h = Sha256::new();
+    h.update(b"generate\0");
+    h.update(req.prompt.trim().as_bytes());
+    h.update(b"\0");
+    if let Ok(ctx_json) = serde_json::to_vec(&req.context) {
+        h.update(&ctx_json);
+    }
+    h.update(b"\0");
+    if let Ok(tr_json) = serde_json::to_vec(&req.tool_results) {
+        h.update(&tr_json);
+    }
+    HEXLOWER.encode(&h.finalize())
+}
+
+fn fingerprint_explain_request(req: &AiExplainSelectionRequest) -> String {
+    let mut h = Sha256::new();
+    h.update(b"explain\0");
+    h.update(req.selection.trim().as_bytes());
+    h.update(b"\0");
+    h.update(req.question.as_deref().unwrap_or("").trim().as_bytes());
+    h.update(b"\0");
+    if let Ok(ctx_json) = serde_json::to_vec(&req.context) {
+        h.update(&ctx_json);
+    }
+    HEXLOWER.encode(&h.finalize())
 }
 
 /// RAII guard for the temporary `0600` curl config file that holds auth headers.
@@ -822,6 +886,7 @@ fn redact_context_input(
         session_kind: redact_opt_field(&ctx.session_kind, extra_literals, acc),
         host_label: redact_opt_field(&ctx.host_label, extra_literals, acc),
         language: ctx.language.clone(),
+        private_session: ctx.private_session,
     }
 }
 
@@ -1071,25 +1136,28 @@ pub fn ai_preview_outbound(
         .filter(|s| s.len() >= 8)
         .into_iter()
         .collect();
-    let (mode, prepared, edited_opt, keep_manual) = match req {
+    let (mode, prepared, edited_opt, keep_manual, req_fp) = match req {
         AiPreviewOutboundRequest::Generate {
             request,
             edited_user_message,
             keep_manual_edit,
         } => {
+            let fp = fingerprint_generate_request(&request);
             let (prep, _) = prepare_generate_prompt(store, &request, &extra_lits)?;
-            ("generate".to_string(), prep, edited_user_message, keep_manual_edit)
+            ("generate".to_string(), prep, edited_user_message, keep_manual_edit, fp)
         }
         AiPreviewOutboundRequest::Explain {
             request,
             edited_user_message,
             keep_manual_edit,
         } => {
+            let fp = fingerprint_explain_request(&request);
             let prep = prepare_explain_prompt(&request, &extra_lits)?;
-            ("explain".to_string(), prep, edited_user_message, keep_manual_edit)
+            ("explain".to_string(), prep, edited_user_message, keep_manual_edit, fp)
         }
     };
 
+    let manual_edited = edited_opt.is_some();
     let (final_user_msg, final_hits, manual_unredacted) = if let Some(edited) = edited_opt {
         let trimmed = edited.trim();
         if trimmed.is_empty() {
@@ -1134,6 +1202,9 @@ pub fn ai_preview_outbound(
         system_prompt: prepared.system_prompt,
         user_message: final_user_msg.clone(),
         context_summary: prepared.context_summary.clone(),
+        canonical_payload_hash: payload_sha256.clone(),
+        request_fingerprint: req_fp,
+        manual_edited,
         redaction_hits: final_hits.clone(),
         created_at: now,
         expires_at: now + Duration::from_secs(AI_PREVIEW_TTL_SECS),
@@ -1169,6 +1240,7 @@ pub async fn ai_generate_command_with_gate(
     gate: Option<&AiOutboundGate>,
     req: AiGenerateCommandRequest,
 ) -> FlipResult<AiGenerateCommandResponse> {
+    let started_at = Instant::now();
     let target = resolve_ai_target(store)?;
     let settings = store.get_settings()?;
     let allowed_tools: Vec<ExternalMcpToolFull> = if settings.ai.enable_external_mcp_tools {
@@ -1177,45 +1249,102 @@ pub async fn ai_generate_command_with_gate(
         Vec::new()
     };
 
-    let (system_prompt, user_msg, context_summary, redaction_hits) =
-        if let Some(ref token) = req.confirmation_token {
-            let g = gate.ok_or_else(|| {
-                FlipError::InvalidArgument(
-                    "confirmation_token requires stateful AiOutboundGate".into(),
-                )
-            })?;
-            let pending = g.consume(
-                token,
-                "generate",
-                &target.provider,
-                &target.endpoint,
-                &target.model,
-            )?;
-            (
-                pending.system_prompt,
-                pending.user_message,
-                pending.context_summary,
-                pending.redaction_hits,
-            )
-        } else {
-            let extra_lits: Vec<&str> = target
-                .api_key
-                .as_ref()
-                .map(|k| k.as_str())
-                .filter(|s| s.len() >= 8)
-                .into_iter()
-                .collect();
-            let (prep, _) = prepare_generate_prompt(store, &req, &extra_lits)?;
-            (
-                prep.system_prompt,
-                prep.user_message,
-                prep.context_summary,
-                prep.redaction_hits,
-            )
-        };
+    // Mandatory outbound confirmation gate (v0.5.0 P1-4): NEVER allow unconfirmed direct sends!
+    let token = req
+        .confirmation_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| FlipError::PolicyDenied {
+            code: "AI_OUTBOUND_CONFIRMATION_REQUIRED".into(),
+            stage: "ai_outbound".into(),
+            message: "Built-in AI outbound requests require explicit preview and a single-use confirmation token.".into(),
+        })?;
+    let g = gate.ok_or_else(|| FlipError::PolicyDenied {
+        code: "AI_OUTBOUND_CONFIRMATION_REQUIRED".into(),
+        stage: "ai_outbound".into(),
+        message: "Built-in AI outbound gate is required to validate confirmation tokens.".into(),
+    })?;
+    let live_fp = fingerprint_generate_request(&req);
+    let pending = g.consume(
+        token,
+        "generate",
+        &target.provider,
+        &target.endpoint,
+        &target.model,
+        req.expected_payload_sha256.as_deref(),
+        &live_fp,
+    )?;
+    let (system_prompt, user_msg, context_summary, redaction_hits) = (
+        pending.system_prompt,
+        pending.user_message,
+        pending.context_summary,
+        pending.redaction_hits,
+    );
 
-    let (raw_text, model, provider) =
-        invoke_llm_with_target(&target, &system_prompt, &user_msg).await?;
+    let invoke_res = invoke_llm_with_target(&target, &system_prompt, &user_msg).await;
+    let total_redacted: usize = redaction_hits.iter().map(|h| h.count).sum();
+    let duration_ms = started_at.elapsed().as_millis() as u64;
+    let target_hosts = req
+        .context
+        .host_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| vec![s.to_string()])
+        .unwrap_or_default();
+
+    let (raw_text, model, provider) = match invoke_res {
+        Ok(ok_tuple) => {
+            let _ = store.append_rich_mcp_audit_log(McpAuditInsert {
+                actor_kind: "builtin_ai".into(),
+                client_id: format!("ai:{}", ok_tuple.2),
+                client_name: Some(format!("Built-in AI ({}/{})", ok_tuple.2, ok_tuple.1)),
+                tool: "ai_generate_command".into(),
+                params_summary: serde_json::json!({
+                    "provider": ok_tuple.2,
+                    "model": ok_tuple.1,
+                    "payloadBytes": user_msg.len(),
+                    "redactedHits": total_redacted,
+                    "toolResultsAttached": req.tool_results.len(),
+                })
+                .to_string(),
+                result_status: "ok".into(),
+                target_hosts,
+                approval_outcome: Some("approved".into()),
+                execution_outcome: Some("succeeded".into()),
+                duration_ms: Some(duration_ms),
+                private_session: req.context.private_session,
+                ..Default::default()
+            });
+            ok_tuple
+        }
+        Err(err) => {
+            let p = err.to_payload();
+            let _ = store.append_rich_mcp_audit_log(McpAuditInsert {
+                actor_kind: "builtin_ai".into(),
+                client_id: format!("ai:{}", target.provider),
+                client_name: Some(format!("Built-in AI ({}/{})", target.provider, target.model)),
+                tool: "ai_generate_command".into(),
+                params_summary: serde_json::json!({
+                    "provider": target.provider,
+                    "model": target.model,
+                    "payloadBytes": user_msg.len(),
+                    "redactedHits": total_redacted,
+                })
+                .to_string(),
+                result_status: format!("error:{}", p.code),
+                target_hosts,
+                approval_outcome: Some("approved".into()),
+                execution_outcome: Some("failed".into()),
+                duration_ms: Some(duration_ms),
+                error_code: Some(p.code),
+                private_session: req.context.private_session,
+                ..Default::default()
+            });
+            return Err(err);
+        }
+    };
 
     let (command, explanation, llm_dangerous, raw_calls) =
         if let Some(val) = parse_json_lenient(&raw_text) {
@@ -1323,47 +1452,104 @@ pub async fn ai_explain_selection_with_gate(
     gate: Option<&AiOutboundGate>,
     req: AiExplainSelectionRequest,
 ) -> FlipResult<AiExplainSelectionResponse> {
+    let started_at = Instant::now();
     let target = resolve_ai_target(store)?;
 
-    let (system_prompt, user_msg, context_summary, redaction_hits) =
-        if let Some(ref token) = req.confirmation_token {
-            let g = gate.ok_or_else(|| {
-                FlipError::InvalidArgument(
-                    "confirmation_token requires stateful AiOutboundGate".into(),
-                )
-            })?;
-            let pending = g.consume(
-                token,
-                "explain",
-                &target.provider,
-                &target.endpoint,
-                &target.model,
-            )?;
-            (
-                pending.system_prompt,
-                pending.user_message,
-                pending.context_summary,
-                pending.redaction_hits,
-            )
-        } else {
-            let extra_lits: Vec<&str> = target
-                .api_key
-                .as_ref()
-                .map(|k| k.as_str())
-                .filter(|s| s.len() >= 8)
-                .into_iter()
-                .collect();
-            let prep = prepare_explain_prompt(&req, &extra_lits)?;
-            (
-                prep.system_prompt,
-                prep.user_message,
-                prep.context_summary,
-                prep.redaction_hits,
-            )
-        };
+    // Mandatory outbound confirmation gate (v0.5.0 P1-4): NEVER allow unconfirmed direct sends!
+    let token = req
+        .confirmation_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| FlipError::PolicyDenied {
+            code: "AI_OUTBOUND_CONFIRMATION_REQUIRED".into(),
+            stage: "ai_outbound".into(),
+            message: "Built-in AI outbound requests require explicit preview and a single-use confirmation token.".into(),
+        })?;
+    let g = gate.ok_or_else(|| FlipError::PolicyDenied {
+        code: "AI_OUTBOUND_CONFIRMATION_REQUIRED".into(),
+        stage: "ai_outbound".into(),
+        message: "Built-in AI outbound gate is required to validate confirmation tokens.".into(),
+    })?;
+    let live_fp = fingerprint_explain_request(&req);
+    let pending = g.consume(
+        token,
+        "explain",
+        &target.provider,
+        &target.endpoint,
+        &target.model,
+        req.expected_payload_sha256.as_deref(),
+        &live_fp,
+    )?;
+    let (system_prompt, user_msg, context_summary, redaction_hits) = (
+        pending.system_prompt,
+        pending.user_message,
+        pending.context_summary,
+        pending.redaction_hits,
+    );
 
-    let (raw_text, model, provider) =
-        invoke_llm_with_target(&target, &system_prompt, &user_msg).await?;
+    let invoke_res = invoke_llm_with_target(&target, &system_prompt, &user_msg).await;
+    let total_redacted: usize = redaction_hits.iter().map(|h| h.count).sum();
+    let duration_ms = started_at.elapsed().as_millis() as u64;
+    let target_hosts = req
+        .context
+        .host_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| vec![s.to_string()])
+        .unwrap_or_default();
+
+    let (raw_text, model, provider) = match invoke_res {
+        Ok(ok_tuple) => {
+            let _ = store.append_rich_mcp_audit_log(McpAuditInsert {
+                actor_kind: "builtin_ai".into(),
+                client_id: format!("ai:{}", ok_tuple.2),
+                client_name: Some(format!("Built-in AI ({}/{})", ok_tuple.2, ok_tuple.1)),
+                tool: "ai_explain_selection".into(),
+                params_summary: serde_json::json!({
+                    "provider": ok_tuple.2,
+                    "model": ok_tuple.1,
+                    "payloadBytes": user_msg.len(),
+                    "redactedHits": total_redacted,
+                })
+                .to_string(),
+                result_status: "ok".into(),
+                target_hosts,
+                approval_outcome: Some("approved".into()),
+                execution_outcome: Some("succeeded".into()),
+                duration_ms: Some(duration_ms),
+                private_session: req.context.private_session,
+                ..Default::default()
+            });
+            ok_tuple
+        }
+        Err(err) => {
+            let p = err.to_payload();
+            let _ = store.append_rich_mcp_audit_log(McpAuditInsert {
+                actor_kind: "builtin_ai".into(),
+                client_id: format!("ai:{}", target.provider),
+                client_name: Some(format!("Built-in AI ({}/{})", target.provider, target.model)),
+                tool: "ai_explain_selection".into(),
+                params_summary: serde_json::json!({
+                    "provider": target.provider,
+                    "model": target.model,
+                    "payloadBytes": user_msg.len(),
+                    "redactedHits": total_redacted,
+                })
+                .to_string(),
+                result_status: format!("error:{}", p.code),
+                target_hosts,
+                approval_outcome: Some("approved".into()),
+                execution_outcome: Some("failed".into()),
+                duration_ms: Some(duration_ms),
+                error_code: Some(p.code),
+                private_session: req.context.private_session,
+                ..Default::default()
+            });
+            return Err(err);
+        }
+    };
 
     let (explanation, suggested_command, llm_dangerous) =
         if let Some(val) = parse_json_lenient(&raw_text) {
@@ -1411,6 +1597,444 @@ pub async fn ai_explain_selection_with_gate(
         provider,
         redaction_hits,
     })
+}
+
+// =========================================================================
+// v0.5 M4 Authoritative Fault Context Handoff (P2-7 & D3)
+// =========================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FaultHandoffSource {
+    SinglePaneBlock {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(rename = "blockId")]
+        block_id: String,
+    },
+    ClusterTask {
+        #[serde(rename = "taskId")]
+        task_id: String,
+        #[serde(default, rename = "hostTargetKeys")]
+        host_target_keys: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FaultHandoffBundle {
+    pub source_kind: String,
+    pub title: String,
+    pub suggested_question: String,
+    pub context_text: String,
+    pub markdown: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
+    pub exact_osc: bool,
+    pub output_truncated: bool,
+    pub output_evicted: bool,
+    pub alt_screen: bool,
+    pub private_session: bool,
+    pub included_ops_knowledge: bool,
+    pub redaction_hits: Vec<RedactionHit>,
+    pub byte_len: usize,
+}
+
+/// Escape any spoofed `<untrusted_terminal_output>` or `</untrusted_terminal_output>` markers
+/// case-insensitively BEFORE wrapping untrusted terminal output (P2-7).
+pub fn escape_untrusted_boundary_tags(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let lower = raw.to_ascii_lowercase();
+    let bytes = raw.as_bytes();
+    let lower_bytes = lower.as_bytes();
+    let open_pat = b"<untrusted_terminal_output";
+    let close_pat = b"</untrusted_terminal_output";
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let matched_len = if lower_bytes[i..].starts_with(open_pat) {
+            Some(open_pat.len())
+        } else if lower_bytes[i..].starts_with(close_pat) {
+            Some(close_pat.len())
+        } else {
+            None
+        };
+        if let Some(plen) = matched_len {
+            let mut end = i + plen;
+            while end < bytes.len() && bytes[end] != b'>' {
+                end += 1;
+            }
+            if end < bytes.len() && bytes[end] == b'>' {
+                end += 1;
+            }
+            out.push_str("[ESCAPED_TAG]");
+            i = end;
+        } else {
+            let ch = raw[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// Redact, escape boundary tags, and safely head+tail truncate INSIDE `<untrusted_terminal_output>`
+/// tags so closing tags can NEVER be severed by byte limits (P2-7).
+pub fn wrap_untrusted_terminal_output(
+    raw: &str,
+    max_inner_bytes: usize,
+    hit_counts: &mut BTreeMap<String, usize>,
+) -> (String, bool) {
+    let red = redact_text(raw, &[]);
+    merge_redaction_hits(hit_counts, &red.hits);
+    let escaped = escape_untrusted_boundary_tags(&red.redacted_text);
+    let cap = max_inner_bytes.max(128);
+    if escaped.len() <= cap {
+        return (
+            format!("<untrusted_terminal_output>\n{escaped}\n</untrusted_terminal_output>"),
+            false,
+        );
+    }
+    let marker = "\n... [output truncated for handoff] ...\n";
+    let budget = cap.saturating_sub(marker.len());
+    let head_budget = (budget * 60) / 100;
+    let tail_budget = budget.saturating_sub(head_budget);
+    let (head, _) = truncate_preserving_redaction(&escaped, head_budget);
+    // Walk forward from target tail byte index to a valid UTF-8 char boundary
+    let mut tail_start = escaped.len().saturating_sub(tail_budget);
+    while tail_start < escaped.len() && !escaped.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    // Avoid slicing inside a `[REDACTED:...]` token at the tail boundary
+    if let Some(open_b) = escaped[..tail_start].rfind("[REDACTED:")
+        && escaped[open_b..tail_start].find(']').is_none()
+        && let Some(close_rel) = escaped[tail_start..].find(']')
+    {
+        tail_start = tail_start + close_rel + 1;
+    }
+    let tail = &escaped[tail_start..];
+    (
+        format!("<untrusted_terminal_output>\n{head}{marker}{tail}\n</untrusted_terminal_output>"),
+        true,
+    )
+}
+
+fn format_ops_knowledge_brief(k: &ResolvedHostOpsKnowledge) -> String {
+    let mut lines = Vec::new();
+    if !k.role_summary.is_empty() {
+        lines.push(format!("- Role: {}", k.role_summary));
+    }
+    if !k.guardrails_text.is_empty() {
+        lines.push(format!("- Guardrails: {}", k.guardrails_text));
+    }
+    if !k.services.is_empty() {
+        let svcs: Vec<String> = k
+            .services
+            .iter()
+            .take(8)
+            .map(|s| match s.port {
+                Some(p) => format!("{} ({}, :{})", s.name, s.kind, p),
+                None if !s.kind.is_empty() => format!("{} ({})", s.name, s.kind),
+                None => s.name.clone(),
+            })
+            .collect();
+        lines.push(format!("- Services: {}", svcs.join(", ")));
+    }
+    if !k.log_paths.is_empty() {
+        let logs: Vec<String> = k.log_paths.iter().take(6).map(|l| l.path.clone()).collect();
+        lines.push(format!("- Logs: {}", logs.join(", ")));
+    }
+    if !k.runbooks.is_empty() {
+        let rbs: Vec<String> = k
+            .runbooks
+            .iter()
+            .take(5)
+            .map(|r| format!("{} (`{}`)", r.title, r.command))
+            .collect();
+        lines.push(format!("- Runbooks: {}", rbs.join("; ")));
+    }
+    lines.join("\n")
+}
+
+/// Authoritatively build a redacted, injection-hardened Fault Context Handoff bundle from
+/// backend-owned `CoreOscTracker` block details or window-scoped `ClusterManager` task history (P2-7).
+pub fn build_fault_handoff_bundle(
+    store: &Store,
+    sessions: &SessionManager,
+    cluster: &ClusterManager,
+    owner_window: &str,
+    source: FaultHandoffSource,
+) -> FlipResult<FaultHandoffBundle> {
+    let mut hit_counts: BTreeMap<String, usize> = BTreeMap::new();
+    match source {
+        FaultHandoffSource::SinglePaneBlock {
+            session_id,
+            block_id,
+        } => {
+            let info = sessions.get_session(&session_id)?;
+            let detail = sessions.get_command_block_detail(&session_id, &block_id)?;
+            let blk = &detail.block;
+            let env = info
+                .host_id
+                .as_deref()
+                .and_then(|hid| store.resolve_host_governance(hid).ok())
+                .map(|g| g.environment.as_str().to_string());
+
+            let cmd_red = redact_text(&blk.command, &[]);
+            merge_redaction_hits(&mut hit_counts, &cmd_red.hits);
+            let cwd_red = redact_text(&blk.cwd, &[]);
+            merge_redaction_hits(&mut hit_counts, &cwd_red.hits);
+
+            let mut knowledge_section = String::new();
+            let mut included_ops_knowledge = false;
+            if let Some(ref hid) = info.host_id
+                && let Ok(mut k) = store.resolve_host_ops_knowledge(hid)
+            {
+                redact_resolved_host_knowledge(&mut k);
+                let brief = format_ops_knowledge_brief(&k);
+                if !brief.is_empty() {
+                    included_ops_knowledge = true;
+                    knowledge_section = format!("## Host Ops Knowledge\n{brief}\n\n");
+                }
+            }
+
+            let raw_out = if detail.alt_screen {
+                "[Interactive full-screen TUI command; output capture skipped]".to_string()
+            } else if detail.output_evicted {
+                "[Command output was evicted from the 4 MiB in-memory ring buffer]".to_string()
+            } else {
+                detail
+                    .captured_output
+                    .clone()
+                    .unwrap_or_else(|| "[No captured output available for this command block]".into())
+            };
+
+            let header = format!(
+                "# Fault Context (Single-Pane Command Block)\n\
+                 - Host: {} (env: {})\n\
+                 - CWD: `{}`\n\
+                 - Command: `{}`\n\
+                 - Exit Code: {} · Duration: {}ms\n\
+                 - Capture Flags: exactOsc={}, truncated={}, evicted={}, altScreen={}, private={}\n\n\
+                 {knowledge_section}",
+                info.title,
+                env.as_deref().unwrap_or("local/unknown"),
+                cwd_red.redacted_text,
+                cmd_red.redacted_text,
+                blk.exit_code
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "unknown".into()),
+                blk.duration_ms,
+                blk.has_captured_output,
+                detail.output_truncated,
+                detail.output_evicted,
+                detail.alt_screen,
+                info.private_mode,
+            );
+            let inner_budget = MAX_FAULT_HANDOFF_BYTES
+                .saturating_sub(header.len())
+                .saturating_sub(80);
+            let (wrapped_out, local_trunc) =
+                wrap_untrusted_terminal_output(&raw_out, inner_budget, &mut hit_counts);
+
+            let context_text = format!("{header}{wrapped_out}");
+            let markdown = context_text.clone();
+            let byte_len = context_text.len();
+            let suggested_question = match blk.exit_code {
+                Some(code) if code != 0 => format!(
+                    "Diagnose why `{}` exited with code {code} and suggest safe read-only verification steps.",
+                    cmd_red.redacted_text.chars().take(80).collect::<String>()
+                ),
+                _ => format!(
+                    "Analyze the output of `{}` and highlight any anomalies or next diagnostic steps.",
+                    cmd_red.redacted_text.chars().take(80).collect::<String>()
+                ),
+            };
+
+            Ok(FaultHandoffBundle {
+                source_kind: "single_pane_block".into(),
+                title: format!(
+                    "{} · {}",
+                    info.title,
+                    cmd_red.redacted_text.chars().take(60).collect::<String>()
+                ),
+                suggested_question,
+                context_text,
+                markdown,
+                host_label: Some(info.title),
+                environment: env,
+                exact_osc: blk.has_captured_output,
+                output_truncated: detail.output_truncated || local_trunc,
+                output_evicted: detail.output_evicted,
+                alt_screen: detail.alt_screen,
+                private_session: info.private_mode,
+                included_ops_knowledge,
+                redaction_hits: collect_hits(hit_counts),
+                byte_len,
+            })
+        }
+        FaultHandoffSource::ClusterTask {
+            task_id,
+            host_target_keys,
+        } => {
+            // Strictly window-isolated lookup: cross-window reads are rejected (P2-7)
+            let report = cluster
+                .history()
+                .get_for_window(owner_window, &task_id)
+                .ok_or_else(|| {
+                    FlipError::NotFound(format!(
+                        "cluster task '{task_id}' not found for window '{owner_window}'"
+                    ))
+                })?;
+
+            let cmd_red = redact_text(&report.command, &[]);
+            merge_redaction_hits(&mut hit_counts, &cmd_red.hits);
+
+            let filter_set: std::collections::HashSet<&str> =
+                host_target_keys.iter().map(|s| s.as_str()).collect();
+            let selected_hosts: Vec<_> = if !filter_set.is_empty() {
+                report
+                    .results
+                    .iter()
+                    .filter(|r| filter_set.contains(r.target_key.as_str()))
+                    .collect()
+            } else {
+                let outliers: std::collections::HashSet<&str> =
+                    report.outliers.iter().map(|s| s.as_str()).collect();
+                let anomalies: Vec<_> = report
+                    .results
+                    .iter()
+                    .filter(|r| {
+                        r.status != ClusterHostStatus::Succeeded
+                            || r.exit_code.is_some_and(|c| c != 0)
+                            || outliers.contains(r.host_label.as_str())
+                    })
+                    .collect();
+                if anomalies.is_empty() {
+                    report.results.iter().take(6).collect()
+                } else {
+                    anomalies.into_iter().take(8).collect()
+                }
+            };
+
+            let mut knowledge_lines = Vec::new();
+            let mut included_ops_knowledge = false;
+            for r in selected_hosts.iter().take(3) {
+                if let Some(ref hid) = r.host_id
+                    && let Ok(mut k) = store.resolve_host_ops_knowledge(hid)
+                {
+                    redact_resolved_host_knowledge(&mut k);
+                    let brief = format_ops_knowledge_brief(&k);
+                    if !brief.is_empty() {
+                        included_ops_knowledge = true;
+                        knowledge_lines.push(format!("### {}\n{}", r.host_label, brief));
+                    }
+                }
+            }
+            let knowledge_section = if knowledge_lines.is_empty() {
+                String::new()
+            } else {
+                format!("## Host Ops Knowledge\n{}\n\n", knowledge_lines.join("\n"))
+            };
+
+            let header = format!(
+                "# Fault Context (Cluster Task `{}`)\n\
+                 - Command: `{}`\n\
+                 - Targets: {} total · {} succeeded · {} failed · {} unknown · consensus={:?}\n\
+                 - Included Hosts: {}\n\n\
+                 {knowledge_section}",
+                report.task_id,
+                cmd_red.redacted_text,
+                report.summary.target_total,
+                report.summary.succeeded,
+                report.summary.failed,
+                report.summary.unknown_outcome,
+                report.summary.consensus,
+                selected_hosts
+                    .iter()
+                    .map(|r| format!("{} [{}]", r.host_label, r.environment.as_str().to_uppercase()))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+
+            let mut body_parts = Vec::new();
+            let mut any_truncated = report.summary.truncated > 0;
+            let host_count = selected_hosts.len().max(1);
+            let total_body_budget = MAX_FAULT_HANDOFF_BYTES
+                .saturating_sub(header.len())
+                .saturating_sub(120 * host_count);
+            let per_host_budget = (total_body_budget / host_count).max(256);
+
+            for r in &selected_hosts {
+                let mut raw = String::new();
+                if let Some(ref err) = r.error {
+                    raw.push_str(&format!("[error] {err}\n"));
+                }
+                if !r.stderr.is_empty() {
+                    raw.push_str("[stderr]\n");
+                    raw.push_str(&r.stderr);
+                    if !raw.ends_with('\n') {
+                        raw.push('\n');
+                    }
+                }
+                if !r.stdout.is_empty() {
+                    raw.push_str("[stdout]\n");
+                    raw.push_str(&r.stdout);
+                }
+                if raw.is_empty() {
+                    raw.push_str("[no output captured]");
+                }
+                let (wrapped, loc_trunc) =
+                    wrap_untrusted_terminal_output(&raw, per_host_budget, &mut hit_counts);
+                any_truncated |= r.truncated || loc_trunc;
+                body_parts.push(format!(
+                    "### {} ({}, status={:?}, exit={})\n{}",
+                    r.host_label,
+                    r.environment.as_str().to_uppercase(),
+                    r.status,
+                    r.exit_code
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "none".into()),
+                    wrapped
+                ));
+            }
+
+            let context_text = format!("{header}{}", body_parts.join("\n\n"));
+            let markdown = context_text.clone();
+            let byte_len = context_text.len();
+            let max_env = selected_hosts
+                .iter()
+                .map(|r| r.environment)
+                .max()
+                .map(|e| e.as_str().to_string());
+
+            Ok(FaultHandoffBundle {
+                source_kind: "cluster_task".into(),
+                title: format!(
+                    "Cluster: {} ({} host(s))",
+                    cmd_red.redacted_text.chars().take(48).collect::<String>(),
+                    selected_hosts.len()
+                ),
+                suggested_question: format!(
+                    "Compare these anomalous cluster hosts for `{}` and identify root cause & safe read-only checks.",
+                    cmd_red.redacted_text.chars().take(72).collect::<String>()
+                ),
+                context_text,
+                markdown,
+                host_label: Some(format!("{} cluster host(s)", selected_hosts.len())),
+                environment: max_env,
+                exact_osc: false,
+                output_truncated: any_truncated,
+                output_evicted: false,
+                alt_screen: false,
+                private_session: report.private_task,
+                included_ops_knowledge,
+                redaction_hits: collect_hits(hit_counts),
+                byte_len,
+            })
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1524,31 +2148,44 @@ mod tests {
         store.save_settings(&cfg).unwrap();
         ai_set_api_key(&store, "sk-test-secret-999").unwrap();
 
-        let res = ai_generate_command(
+        let gate = AiOutboundGate::new();
+        let mut req = AiGenerateCommandRequest {
+            prompt: "clean build dir".into(),
+            context: AiContextInput {
+                os: Some("macOS".into()),
+                shell: Some("zsh".into()),
+                cwd: Some("/tmp/demo".into()),
+                ..Default::default()
+            },
+            available_mcp_tools: vec![ExternalMcpToolFull {
+                server_id: "srv-real".into(),
+                server_name: "K8s".into(),
+                tool_name: "k8s_pods".into(),
+                description: Some("List pods".into()),
+                input_schema: serde_json::json!({"type": "object"}),
+                read_only_hint: Some(true),
+                destructive_hint: Some(false),
+            }],
+            tool_results: vec![],
+            confirmation_token: None,
+            expected_payload_sha256: None,
+        };
+        let preview = ai_preview_outbound(
             &store,
-            AiGenerateCommandRequest {
-                prompt: "clean build dir".into(),
-                context: AiContextInput {
-                    os: Some("macOS".into()),
-                    shell: Some("zsh".into()),
-                    cwd: Some("/tmp/demo".into()),
-                    ..Default::default()
-                },
-                available_mcp_tools: vec![ExternalMcpToolFull {
-                    server_id: "srv-real".into(),
-                    server_name: "K8s".into(),
-                    tool_name: "k8s_pods".into(),
-                    description: Some("List pods".into()),
-                    input_schema: serde_json::json!({"type": "object"}),
-                    read_only_hint: Some(true),
-                    destructive_hint: Some(false),
-                }],
-                tool_results: vec![],
-                confirmation_token: None,
+            &gate,
+            AiPreviewOutboundRequest::Generate {
+                request: req.clone(),
+                edited_user_message: None,
+                keep_manual_edit: false,
             },
         )
-        .await
         .unwrap();
+        req.confirmation_token = Some(preview.confirmation_token);
+        req.expected_payload_sha256 = Some(preview.payload_sha256);
+
+        let res = ai_generate_command_with_gate(&store, Some(&gate), req)
+            .await
+            .unwrap();
 
         let raw_req = server_task.await.unwrap();
         assert!(raw_req.contains("Authorization: Bearer sk-test-secret-999"));
@@ -1580,21 +2217,34 @@ mod tests {
         store.save_settings(&cfg).unwrap();
         ai_set_api_key(&store, "sk-ant-test-key").unwrap();
 
-        let res = ai_explain_selection(
+        let gate = AiOutboundGate::new();
+        let mut req = AiExplainSelectionRequest {
+            selection: "Error: listen EADDRINUSE: address already in use :::8080".into(),
+            question: None,
+            context: AiContextInput {
+                os: Some("macOS".into()),
+                language: Some("en".into()),
+                ..Default::default()
+            },
+            confirmation_token: None,
+            expected_payload_sha256: None,
+        };
+        let preview = ai_preview_outbound(
             &store,
-            AiExplainSelectionRequest {
-                selection: "Error: listen EADDRINUSE: address already in use :::8080".into(),
-                question: None,
-                context: AiContextInput {
-                    os: Some("macOS".into()),
-                    language: Some("en".into()),
-                    ..Default::default()
-                },
-                confirmation_token: None,
+            &gate,
+            AiPreviewOutboundRequest::Explain {
+                request: req.clone(),
+                edited_user_message: None,
+                keep_manual_edit: false,
             },
         )
-        .await
         .unwrap();
+        req.confirmation_token = Some(preview.confirmation_token);
+        req.expected_payload_sha256 = Some(preview.payload_sha256);
+
+        let res = ai_explain_selection_with_gate(&store, Some(&gate), req)
+            .await
+            .unwrap();
 
         let raw_req = server_task.await.unwrap();
         assert!(raw_req.contains("POST /v1/messages"));
@@ -1762,6 +2412,7 @@ mod tests {
                 host_label: Some(format!("prod-api Authorization: Bearer {secret_bearer}")),
                 session_kind: Some("ssh".into()),
                 language: Some("en".into()),
+                private_session: false,
             },
             available_mcp_tools: vec![ExternalMcpToolFull {
                 server_id: "srv-1".into(),
@@ -1781,6 +2432,7 @@ mod tests {
                 truncated: true,
             }],
             confirmation_token: None,
+            expected_payload_sha256: None,
         };
 
         let gate = AiOutboundGate::new();

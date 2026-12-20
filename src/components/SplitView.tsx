@@ -5,6 +5,7 @@ import type {
   CommandBlock,
   ConnectionLogEntry,
   EnvTag,
+  FaultHandoffBundle,
   HostProtectionMode,
   HostRecord,
   PasteConfirmation,
@@ -58,6 +59,7 @@ interface SplitViewProps {
   onBackgroundOutput?: (sessionId: string) => void;
   onNotify?: (text: string, tone?: 'ok' | 'info' | 'warn' | 'danger') => void;
   onExplainError?: (structuredContext: string) => void;
+  onFaultHandoff?: (bundle: FaultHandoffBundle) => void;
   onSnippetSaved?: () => void;
   onRegisterHandle?: (sessionId: string, handle: TerminalPaneHandle | null) => void;
   onFirstOutput?: (sessionId: string) => void;
@@ -108,6 +110,7 @@ export const SplitView: React.FC<SplitViewProps> = ({
   onBackgroundOutput,
   onNotify,
   onExplainError,
+  onFaultHandoff,
   onSnippetSaved,
   onRegisterHandle,
   onFirstOutput,
@@ -176,6 +179,7 @@ export const SplitView: React.FC<SplitViewProps> = ({
         onBackgroundOutput={onBackgroundOutput}
         onNotify={onNotify}
         onExplainError={onExplainError}
+        onFaultHandoff={onFaultHandoff}
         onSnippetSaved={onSnippetSaved}
         onRegisterHandle={onRegisterHandle}
         onFirstOutput={onFirstOutput}
@@ -268,6 +272,7 @@ export const SplitView: React.FC<SplitViewProps> = ({
           onBackgroundOutput={onBackgroundOutput}
           onNotify={onNotify}
           onExplainError={onExplainError}
+          onFaultHandoff={onFaultHandoff}
           onSnippetSaved={onSnippetSaved}
           onRegisterHandle={onRegisterHandle}
           onFirstOutput={onFirstOutput}
@@ -333,6 +338,7 @@ export const SplitView: React.FC<SplitViewProps> = ({
           onBackgroundOutput={onBackgroundOutput}
           onNotify={onNotify}
           onExplainError={onExplainError}
+          onFaultHandoff={onFaultHandoff}
           onSnippetSaved={onSnippetSaved}
           onRegisterHandle={onRegisterHandle}
           onFirstOutput={onFirstOutput}

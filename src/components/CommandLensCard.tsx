@@ -5,6 +5,7 @@ import {
   Download,
   FileCode2,
   Search,
+  Sparkles,
   Table2,
   X,
 } from 'lucide-react';
@@ -21,6 +22,8 @@ interface CommandLensCardProps {
   fallbackRawText?: string | null;
   t: (key: I18nKey) => string;
   onNotify?: (msg: string, tone?: 'info' | 'ok' | 'warn' | 'danger') => void;
+  onFaultHandoff?: (blockId: string) => void;
+  onCopyFaultContext?: (blockId: string) => void;
   onClose: () => void;
 }
 
@@ -31,6 +34,8 @@ export const CommandLensCard: React.FC<CommandLensCardProps> = ({
   fallbackRawText,
   t,
   onNotify,
+  onFaultHandoff,
+  onCopyFaultContext,
   onClose,
 }) => {
   const hasStructured = Boolean(detail?.structured);
@@ -155,6 +160,27 @@ export const CommandLensCard: React.FC<CommandLensCardProps> = ({
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+          {blk && onFaultHandoff && (
+            <button
+              type="button"
+              className="btn-secondary btn-xs"
+              onClick={() => onFaultHandoff(blk.id)}
+            >
+              <Sparkles size={11} />
+              {t('ai.handoffBtn')}
+            </button>
+          )}
+          {blk && onCopyFaultContext && (
+            <button
+              type="button"
+              className="btn-ghost btn-xs"
+              title={t('ai.copyFaultContext')}
+              onClick={() => onCopyFaultContext(blk.id)}
+            >
+              <Copy size={11} />
+              {t('ai.copyFaultContext')}
+            </button>
+          )}
           <button
             type="button"
             className={viewMode === 'table' ? 'btn-primary btn-xs' : 'btn-ghost btn-xs'}

@@ -1956,6 +1956,7 @@ export interface AiContextInput {
   sessionKind?: string | null;
   hostLabel?: string | null;
   language?: string | null;
+  privateSession?: boolean;
 }
 
 export interface ExternalMcpToolFull {
@@ -2007,6 +2008,7 @@ export interface AiGenerateCommandRequest {
   availableMcpTools?: ExternalMcpToolFull[];
   toolResults?: AiToolResultInput[];
   confirmationToken?: string | null;
+  expectedPayloadSha256?: string | null;
 }
 
 export interface AiGenerateCommandResponse {
@@ -2026,6 +2028,37 @@ export interface AiExplainSelectionRequest {
   question?: string | null;
   context?: AiContextInput;
   confirmationToken?: string | null;
+  expectedPayloadSha256?: string | null;
+}
+
+export type FaultHandoffSource =
+  | {
+      kind: 'single_pane_block';
+      sessionId: string;
+      blockId: string;
+    }
+  | {
+      kind: 'cluster_task';
+      taskId: string;
+      hostTargetKeys?: string[];
+    };
+
+export interface FaultHandoffBundle {
+  sourceKind: 'single_pane_block' | 'cluster_task' | string;
+  title: string;
+  suggestedQuestion: string;
+  contextText: string;
+  markdown: string;
+  hostLabel?: string | null;
+  environment?: string | null;
+  exactOsc: boolean;
+  outputTruncated: boolean;
+  outputEvicted: boolean;
+  altScreen: boolean;
+  privateSession: boolean;
+  includedOpsKnowledge: boolean;
+  redactionHits: RedactionHit[];
+  byteLen: number;
 }
 
 export interface AiExplainSelectionResponse {

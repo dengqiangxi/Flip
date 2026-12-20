@@ -12,6 +12,7 @@ import type {
   ConnectionLogEntry,
   ContainerTarget,
   EnvTag,
+  FaultHandoffBundle,
   GroupRecord,
   HostChainRecord,
   HostRecord,
@@ -287,6 +288,7 @@ export const App: React.FC = () => {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [aiModalOpen, setAiModalOpen] = useState(false);
   const [aiInitialSelection, setAiInitialSelection] = useState('');
+  const [aiInitialHandoff, setAiInitialHandoff] = useState<FaultHandoffBundle | null>(null);
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -3514,9 +3516,16 @@ export const App: React.FC = () => {
         : activeSessionId
           ? (paneHandlesRef.current.get(activeSessionId)?.getSelectedText() ?? '')
           : '';
+    setAiInitialHandoff(null);
     setAiInitialSelection(sel);
     setAiModalOpen(true);
   }, [activeSessionId]);
+
+  const handleOpenFaultHandoff = useCallback((bundle: FaultHandoffBundle) => {
+    setAiInitialSelection('');
+    setAiInitialHandoff(bundle);
+    setAiModalOpen(true);
+  }, []);
 
   const handleInsertAiCommand = useCallback(
     (rawCommand: string) => {
@@ -4461,6 +4470,7 @@ export const App: React.FC = () => {
                 setActiveSection('terminals');
                 void openSshTab({ hostId: h.id });
               }}
+              onFaultHandoff={handleOpenFaultHandoff}
               onNotify={(msg, tone) => pushToast(msg, tone ?? 'info')}
             />
           )}
@@ -4678,6 +4688,7 @@ export const App: React.FC = () => {
                   onBackgroundOutput={handlePaneBackgroundOutput}
                   onNotify={pushToast}
                   onExplainError={(ctx) => handleOpenAiAssistant(ctx)}
+                  onFaultHandoff={handleOpenFaultHandoff}
                   onSnippetSaved={() => void refreshEntities()}
                   onRegisterHandle={registerHandle}
                   onFirstOutput={handleFirstOutput}
@@ -4929,8 +4940,13 @@ export const App: React.FC = () => {
             activeSession={activeSessionId ? (sessions[activeSessionId] ?? null) : null}
             activeHostLabel={activeSnippetContext.hostLabel}
             initialSelection={aiInitialSelection}
+            initialHandoff={aiInitialHandoff}
             t={t}
-            onClose={() => setAiModalOpen(false)}
+            onClose={() => {
+              setAiModalOpen(false);
+              setAiInitialHandoff(null);
+            }}
+            onConsumeInitialHandoff={() => setAiInitialHandoff(null)}
             onOpenAiSettings={() => {
               setSettingsTab('ai');
               setSettingsOpen(true);

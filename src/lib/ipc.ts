@@ -50,6 +50,8 @@ import type {
   ExportOptions,
   ExportResult,
   ExportSensitiveSummary,
+  FaultHandoffBundle,
+  FaultHandoffSource,
   GroupInput,
   GroupRecord,
   HostChainRecord,
@@ -1734,4 +1736,10 @@ export function deleteOpsKnowledge(
 
 export function resolveHostOpsKnowledge(hostId: string): Promise<ResolvedHostOpsKnowledge> {
   return invoke<ResolvedHostOpsKnowledge>('resolve_host_ops_knowledge_cmd', { hostId });
+}
+
+// ---- v0.5 M4 Authoritative Fault Context Handoff ----
+
+export function buildFaultHandoff(source: FaultHandoffSource): Promise<FaultHandoffBundle> {
+  return invoke<FaultHandoffBundle>('build_fault_handoff_cmd', { source });
 }

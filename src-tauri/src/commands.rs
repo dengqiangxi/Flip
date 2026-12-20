@@ -9,8 +9,9 @@ use std::time::Instant;
 use flip_core::ai::{
     AiExplainSelectionRequest, AiExplainSelectionResponse, AiGenerateCommandRequest,
     AiGenerateCommandResponse, AiOutboundGate, AiOutboundPreviewResponse, AiPreviewOutboundRequest,
-    AiStatus, ai_clear_api_key, ai_explain_selection_with_gate, ai_generate_command_with_gate,
-    ai_get_status, ai_preview_outbound, ai_set_api_key, validate_ai_base_url,
+    AiStatus, FaultHandoffBundle, FaultHandoffSource, ai_clear_api_key,
+    ai_explain_selection_with_gate, ai_generate_command_with_gate, ai_get_status,
+    ai_preview_outbound, ai_set_api_key, build_fault_handoff_bundle, validate_ai_base_url,
 };
 use flip_core::bundle::{
     BundleValidationReport, ExportOptions, ExportResult, ExportSensitiveSummary,
@@ -4165,6 +4166,22 @@ pub async fn cluster_takeover_mcp_rollback_cmd(
 #[tauri::command]
 pub fn cluster_list_mcp_pending_verifies_cmd(state: State<'_, AppState>) -> Vec<PendingVerifyRecord> {
     state.cluster.patches().list_mcp_pending_verifies()
+}
+
+#[tauri::command]
+pub fn build_fault_handoff_cmd(
+    source: FaultHandoffSource,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<FaultHandoffBundle, FlipErrorPayload> {
+    build_fault_handoff_bundle(
+        &state.store,
+        &state.sessions,
+        &state.cluster,
+        window.label(),
+        source,
+    )
+    .map_err(map_err)
 }
 
 #[tauri::command]

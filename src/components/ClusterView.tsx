@@ -17,6 +17,7 @@ import {
   Search,
   Server,
   ShieldAlert,
+  Sparkles,
   Square,
   Table2,
   Terminal,
@@ -31,12 +32,14 @@ import type {
   ClusterStrategy,
   ClusterTaskProgressEvent,
   ClusterTaskReport,
+  FaultHandoffBundle,
   GroupRecord,
   HostRecord,
   SessionInfo,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import {
+  buildFaultHandoff,
   clipboardWriteText,
   clusterCancelTask,
   clusterClearHistory,
@@ -79,6 +82,7 @@ interface ClusterViewProps {
   t: (key: I18nKey) => string;
   onConsumeInitialDraft?: () => void;
   onConnectHost: (host: HostRecord) => void;
+  onFaultHandoff?: (bundle: FaultHandoffBundle) => void;
   onNotify?: (message: string, tone?: 'info' | 'ok' | 'warn' | 'danger') => void;
 }
 
@@ -158,6 +162,7 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
   t,
   onConsumeInitialDraft,
   onConnectHost,
+  onFaultHandoff,
   onNotify,
 }) => {
   const [subTab, setSubTab] = useState<ClusterSubTab>('health');
@@ -207,7 +212,7 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
   const [diffBaseKey, setDiffBaseKey] = useState<string>('');
   const [diffCompareKey, setDiffCompareKey] = useState<string>('');
-  const [copiedFlag, setCopiedFlag] = useState<'csv' | 'json' | null>(null);
+  const [copiedFlag, setCopiedFlag] = useState<'csv' | 'json' | 'handoff' | null>(null);
 
   const runningTaskIdRef = useRef<string | null>(null);
   const lastSeqRef = useRef<number>(0);
@@ -499,6 +504,28 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
       onNotify?.(t('cluster.copied'), 'ok');
       setCopiedFlag('json');
       window.setTimeout(() => setCopiedFlag(null), 1800);
+    } catch (err) {
+      onNotify?.(extractErrorMessage(err), 'danger');
+    }
+  };
+
+  const handleClusterFaultHandoff = async (action: 'ai' | 'copy') => {
+    if (!activeReport || activeReport.privateTask) return;
+    try {
+      const hostTargetKeys = anomalyResults.map((r) => r.targetKey);
+      const bundle = await buildFaultHandoff({
+        kind: 'cluster_task',
+        taskId: activeReport.taskId,
+        hostTargetKeys,
+      });
+      if (action === 'copy') {
+        await clipboardWriteText(bundle.markdown);
+        onNotify?.(t('ai.faultContextCopied'), 'ok');
+        setCopiedFlag('handoff');
+        window.setTimeout(() => setCopiedFlag(null), 1800);
+      } else {
+        onFaultHandoff?.(bundle);
+      }
     } catch (err) {
       onNotify?.(extractErrorMessage(err), 'danger');
     }
@@ -1444,6 +1471,26 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
                 </div>
 
                 <div className="cluster-export-actions">
+                  {!activeReport.privateTask && onFaultHandoff && (
+                    <button
+                      type="button"
+                      className="btn-primary btn-xs"
+                      onClick={() => void handleClusterFaultHandoff('ai')}
+                    >
+                      <Sparkles size={12} />
+                      <span>{t('ai.handoffBtn')}</span>
+                    </button>
+                  )}
+                  {!activeReport.privateTask && (
+                    <button
+                      type="button"
+                      className="btn-secondary btn-xs"
+                      onClick={() => void handleClusterFaultHandoff('copy')}
+                    >
+                      {copiedFlag === 'handoff' ? <Check size={12} /> : <Copy size={12} />}
+                      <span>{t('ai.copyFaultContext')}</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="btn-secondary btn-xs"

@@ -24,6 +24,7 @@ import type {
   AppSettings,
   ExternalMcpToolCallResult,
   ExternalMcpToolFull,
+  FaultHandoffBundle,
   FlipErrorPayload,
   SessionInfo,
 } from '../types';
@@ -43,12 +44,14 @@ interface AiAssistantModalProps {
   activeSession: SessionInfo | null;
   activeHostLabel?: string | null;
   initialSelection?: string;
+  initialHandoff?: FaultHandoffBundle | null;
   t: (key: I18nKey) => string;
   onClose: () => void;
   onOpenAiSettings: () => void;
   onInsertCommand: (command: string) => void;
   onGrabSelection: () => string;
   onGrabLastOutput: () => string;
+  onConsumeInitialHandoff?: () => void;
 }
 
 export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
@@ -57,12 +60,14 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
   activeSession,
   activeHostLabel,
   initialSelection = '',
+  initialHandoff = null,
   t,
   onClose,
   onOpenAiSettings,
   onInsertCommand,
   onGrabSelection,
   onGrabLastOutput,
+  onConsumeInitialHandoff,
 }) => {
   const aiEnabled = Boolean(settings.ai?.enabled);
   const mcpBridgeEnabled = Boolean(settings.ai?.enableExternalMcpTools);
@@ -82,8 +87,10 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
   const [editableCmd, setEditableCmd] = useState('');
   const [explainResp, setExplainResp] = useState<AiExplainSelectionResponse | null>(null);
   const [copiedFlag, setCopiedFlag] = useState(false);
+  const [handoffCopiedFlag, setHandoffCopiedFlag] = useState(false);
+  const [activeHandoff, setActiveHandoff] = useState<FaultHandoffBundle | null>(null);
 
-  // Stateful outbound preview & single-use confirmation token state (v0.2 M3)
+  // Stateful outbound preview & single-use confirmation token state (v0.2 M3 / v0.5 M4 mandatory gate)
   const [previewData, setPreviewData] = useState<AiOutboundPreviewResponse | null>(null);
   const [previewDraft, setPreviewDraft] = useState('');
   const [previewKeepManual, setPreviewKeepManual] = useState(false);
@@ -96,24 +103,38 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
   const [toolOutputs, setToolOutputs] = useState<ExternalMcpToolCallResult[]>([]);
 
   const promptRef = useRef<HTMLTextAreaElement | null>(null);
+  const autoPreviewedHandoffRef = useRef<FaultHandoffBundle | null>(null);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      autoPreviewedHandoffRef.current = null;
+      return;
+    }
     setError(null);
     setCopiedFlag(false);
+    setHandoffCopiedFlag(false);
     setPreviewData(null);
     setPreviewDraft('');
     setPreviewKeepManual(false);
-    if (initialSelection.trim()) {
+    if (initialHandoff) {
+      setActiveHandoff(initialHandoff);
+      setSelection(initialHandoff.contextText);
+      setQuestion(initialHandoff.suggestedQuestion);
+      setExplainResp(null);
+      setMode('explain');
+      onConsumeInitialHandoff?.();
+    } else if (initialSelection.trim()) {
+      setActiveHandoff(null);
       setSelection(initialSelection.trim());
       setMode('explain');
     } else {
+      setActiveHandoff(null);
       setMode('generate');
     }
     requestAnimationFrame(() => {
       promptRef.current?.focus();
     });
-  }, [open, initialSelection]);
+  }, [open, initialSelection, initialHandoff, onConsumeInitialHandoff]);
 
   const refreshMcpTools = useCallback(async () => {
     if (!aiEnabled || !mcpBridgeEnabled) {
@@ -151,15 +172,18 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
   }, [open, onClose]);
 
   const contextPayload = useMemo<AiContextInput>(() => {
+    const resolvedHostLabel =
+      activeHandoff?.hostLabel || activeHostLabel || activeSession?.title || null;
     return {
       os: activeSession?.kind === 'local' ? 'macOS' : 'Linux/POSIX (remote)',
       shell: activeSession?.shell || 'zsh',
       sessionKind: activeSession?.kind || 'local',
       cwd: includeCwd ? (activeSession?.cwd ?? null) : null,
-      hostLabel: includeHost ? (activeHostLabel || activeSession?.title || null) : null,
+      hostLabel: includeHost ? resolvedHostLabel : null,
       language: settings.appearance.language || 'zh-CN',
+      privateSession: Boolean(activeHandoff?.privateSession || activeSession?.privateMode),
     };
-  }, [activeSession, activeHostLabel, includeCwd, includeHost, settings.appearance.language]);
+  }, [activeSession, activeHostLabel, activeHandoff, includeCwd, includeHost, settings.appearance.language]);
 
   const contextPreviewChips = useMemo(() => {
     const chips: string[] = [];
@@ -168,14 +192,53 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
     if (contextPayload.sessionKind) chips.push(`session=${contextPayload.sessionKind}`);
     if (contextPayload.hostLabel) chips.push(`host=${contextPayload.hostLabel}`);
     if (contextPayload.cwd) chips.push(`cwd=${contextPayload.cwd}`);
+    if (contextPayload.privateSession) chips.push(t('ai.privateSessionBadge'));
     return chips;
-  }, [contextPayload]);
+  }, [contextPayload, t]);
 
   useEffect(() => {
     setPreviewData(null);
     setPreviewDraft('');
     setPreviewKeepManual(false);
   }, [prompt, selection, question, toolOutputs, includeCwd, includeHost]);
+
+  // Auto-generate mandatory outbound preview when opened from a Fault Context Handoff
+  useEffect(() => {
+    if (!open || !aiEnabled || !activeHandoff) return;
+    if (autoPreviewedHandoffRef.current === activeHandoff) return;
+    if (selection !== activeHandoff.contextText || question !== activeHandoff.suggestedQuestion) {
+      return;
+    }
+    autoPreviewedHandoffRef.current = activeHandoff;
+    let cancelled = false;
+    setPreviewBusy(true);
+    setError(null);
+    void aiPreviewOutbound({
+      mode: 'explain',
+      request: {
+        selection: activeHandoff.contextText.trim(),
+        question: activeHandoff.suggestedQuestion.trim() || null,
+        context: contextPayload,
+      },
+      editedUserMessage: null,
+      keepManualEdit: false,
+    })
+      .then((resp) => {
+        if (cancelled) return;
+        setPreviewData(resp);
+        setPreviewDraft(resp.userMessage);
+      })
+      .catch((e) => {
+        if (cancelled) return;
+        setError((e as FlipErrorPayload)?.detail || String(e));
+      })
+      .finally(() => {
+        if (!cancelled) setPreviewBusy(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, aiEnabled, activeHandoff, selection, question, contextPayload]);
 
   if (!open) return null;
 
@@ -237,12 +300,13 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
     }
   };
 
-  const handleGenerate = async (
-    withToolOutputs?: ExternalMcpToolCallResult[],
-    confirmationToken?: string | null,
+  const handleConfirmedGenerate = async (
+    withToolOutputs: ExternalMcpToolCallResult[] | undefined,
+    confirmationToken: string,
+    expectedPayloadSha256: string,
   ) => {
     const p = prompt.trim();
-    if ((!p && !confirmationToken) || busy) return;
+    if (!confirmationToken || !expectedPayloadSha256 || busy) return;
     setBusy(true);
     setError(null);
     setCopiedFlag(false);
@@ -253,7 +317,8 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
         context: contextPayload,
         availableMcpTools: mcpBridgeEnabled ? availableTools : [],
         toolResults: attachedResults,
-        confirmationToken: confirmationToken ?? null,
+        confirmationToken,
+        expectedPayloadSha256,
       });
       setGenResp(res);
       setEditableCmd(res.command);
@@ -270,9 +335,12 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
     }
   };
 
-  const handleExplain = async (confirmationToken?: string | null) => {
+  const handleConfirmedExplain = async (
+    confirmationToken: string,
+    expectedPayloadSha256: string,
+  ) => {
     const sel = selection.trim();
-    if ((!sel && !confirmationToken) || busy) return;
+    if (!confirmationToken || !expectedPayloadSha256 || busy) return;
     setBusy(true);
     setError(null);
     setCopiedFlag(false);
@@ -281,7 +349,8 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
         selection: sel,
         question: question.trim() || null,
         context: contextPayload,
-        confirmationToken: confirmationToken ?? null,
+        confirmationToken,
+        expectedPayloadSha256,
       });
       setExplainResp(res);
       setPreviewData(null);
@@ -292,6 +361,13 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleCopyHandoffMarkdown = async () => {
+    if (!activeHandoff?.markdown) return;
+    await clipboardWriteText(activeHandoff.markdown).catch(() => {});
+    setHandoffCopiedFlag(true);
+    window.setTimeout(() => setHandoffCopiedFlag(false), 1600);
   };
 
   const previewDirty = Boolean(previewData && previewDraft !== previewData.userMessage);
@@ -366,16 +442,28 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
               <p className="hint-text" style={{ maxWidth: 460, margin: '0 auto 14px' }}>
                 {t('ai.disabledHint')}
               </p>
-              <button
-                type="button"
-                className="btn-primary"
-                onClick={() => {
-                  onClose();
-                  onOpenAiSettings();
-                }}
-              >
-                <Settings size={13} /> {t('ai.openSettings')}
-              </button>
+              <div style={{ display: 'flex', justifyContent: 'center', gap: 8, flexWrap: 'wrap' }}>
+                {activeHandoff && (
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={() => void handleCopyHandoffMarkdown()}
+                  >
+                    {handoffCopiedFlag ? <Check size={13} /> : <Copy size={13} />}{' '}
+                    {t('ai.copyFaultContext')}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn-primary"
+                  onClick={() => {
+                    onClose();
+                    onOpenAiSettings();
+                  }}
+                >
+                  <Settings size={13} /> {t('ai.openSettings')}
+                </button>
+              </div>
             </div>
           ) : (
             <>
@@ -463,27 +551,23 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                       onKeyDown={(e) => {
                         if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
                           e.preventDefault();
-                          void handleGenerate();
+                          void handleRequestPreview('generate');
                         }
                       }}
                     />
                   </div>
-                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-                    <button
-                      type="button"
-                      className="btn-secondary"
-                      disabled={busy || previewBusy || !prompt.trim()}
-                      onClick={() => void handleRequestPreview('generate')}
-                    >
-                      <Eye size={13} /> {previewBusy ? '...' : t('ai.previewBtn')}
-                    </button>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                    <span className="muted-text" style={{ fontSize: 11 }}>
+                      <ShieldCheck size={11} style={{ verticalAlign: -1, marginRight: 4 }} />
+                      {t('ai.previewRequiredHint')}
+                    </span>
                     <button
                       type="button"
                       className="btn-primary"
                       disabled={busy || previewBusy || !prompt.trim()}
-                      onClick={() => void handleGenerate()}
+                      onClick={() => void handleRequestPreview('generate')}
                     >
-                      <Sparkles size={13} /> {busy ? '...' : t('ai.generateBtn')}
+                      <Eye size={13} /> {previewBusy ? '...' : t('ai.previewAndGenerateBtn')}
                     </button>
                   </div>
 
@@ -553,7 +637,13 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                           type="button"
                           className="btn-primary btn-xs"
                           disabled={busy || previewBusy || previewDirty}
-                          onClick={() => void handleGenerate(toolOutputs, previewData.confirmationToken)}
+                          onClick={() =>
+                            void handleConfirmedGenerate(
+                              toolOutputs,
+                              previewData.confirmationToken,
+                              previewData.payloadSha256,
+                            )
+                          }
                         >
                           <Sparkles size={11} /> {t('ai.previewConfirmSend')}
                         </button>
@@ -709,8 +799,12 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                             <button
                               type="button"
                               className="btn-secondary btn-xs"
-                              disabled={busy}
-                              onClick={() => void handleGenerate(toolOutputs)}
+                              disabled={busy || previewBusy}
+                              onClick={() =>
+                                void handleRequestPreview('generate', {
+                                  withToolOutputs: toolOutputs,
+                                })
+                              }
                             >
                               <RefreshCw size={11} /> {t('ai.mcpRegenerateWithTools')}
                             </button>
@@ -722,6 +816,63 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                 </>
               ) : (
                 <>
+                  {activeHandoff && (
+                    <div
+                      className="info-card"
+                      style={{
+                        padding: '8px 10px',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 6,
+                        borderColor: 'color-mix(in srgb, var(--ui-accent) 45%, var(--ui-border))',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                        <strong style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                          <ShieldCheck size={13} style={{ color: 'var(--ui-accent)' }} />
+                          {activeHandoff.title}
+                        </strong>
+                        <button
+                          type="button"
+                          className="btn-secondary btn-xs"
+                          onClick={() => void handleCopyHandoffMarkdown()}
+                        >
+                          {handoffCopiedFlag ? <Check size={11} /> : <Copy size={11} />}{' '}
+                          {t('ai.copyFaultContext')}
+                        </button>
+                      </div>
+                      <div className="muted-text" style={{ fontSize: 11 }}>
+                        {t('ai.handoffBanner')}
+                      </div>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                        {activeHandoff.environment && (
+                          <span className="mini-tag">{activeHandoff.environment.toUpperCase()}</span>
+                        )}
+                        {activeHandoff.exactOsc && (
+                          <span className="mini-tag">{t('block.lensExactCapture')}</span>
+                        )}
+                        {activeHandoff.includedOpsKnowledge && (
+                          <span className="mini-tag">{t('ai.opsKnowledgeAttached')}</span>
+                        )}
+                        {activeHandoff.privateSession && (
+                          <span className="mini-tag text-danger">{t('ai.privateSessionBadge')}</span>
+                        )}
+                        {activeHandoff.outputTruncated && (
+                          <span className="mini-tag">TRUNCATED</span>
+                        )}
+                        {activeHandoff.outputEvicted && (
+                          <span className="mini-tag">EVICTED</span>
+                        )}
+                        {activeHandoff.redactionHits.length > 0 && (
+                          <span className="mini-tag">
+                            {t('ai.previewRedactedBadge')} (
+                            {activeHandoff.redactionHits.reduce((acc, h) => acc + h.count, 0)})
+                          </span>
+                        )}
+                        <span className="mini-tag">{(activeHandoff.byteLen / 1024).toFixed(1)} KiB</span>
+                      </div>
+                    </div>
+                  )}
                   <div style={{ display: 'flex', gap: 6 }}>
                     <button
                       type="button"
@@ -764,27 +915,23 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                       onKeyDown={(e) => {
                         if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
                           e.preventDefault();
-                          void handleExplain();
+                          void handleRequestPreview('explain');
                         }
                       }}
                     />
                   </div>
-                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-                    <button
-                      type="button"
-                      className="btn-secondary"
-                      disabled={busy || previewBusy || !selection.trim()}
-                      onClick={() => void handleRequestPreview('explain')}
-                    >
-                      <Eye size={13} /> {previewBusy ? '...' : t('ai.previewBtn')}
-                    </button>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                    <span className="muted-text" style={{ fontSize: 11 }}>
+                      <ShieldCheck size={11} style={{ verticalAlign: -1, marginRight: 4 }} />
+                      {t('ai.previewRequiredHint')}
+                    </span>
                     <button
                       type="button"
                       className="btn-primary"
                       disabled={busy || previewBusy || !selection.trim()}
-                      onClick={() => void handleExplain()}
+                      onClick={() => void handleRequestPreview('explain')}
                     >
-                      <Sparkles size={13} /> {busy ? '...' : t('ai.explainBtn')}
+                      <Eye size={13} /> {previewBusy ? '...' : t('ai.previewAndExplainBtn')}
                     </button>
                   </div>
 
@@ -854,7 +1001,12 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                           type="button"
                           className="btn-primary btn-xs"
                           disabled={busy || previewBusy || previewDirty}
-                          onClick={() => void handleExplain(previewData.confirmationToken)}
+                          onClick={() =>
+                            void handleConfirmedExplain(
+                              previewData.confirmationToken,
+                              previewData.payloadSha256,
+                            )
+                          }
                         >
                           <Sparkles size={11} /> {t('ai.previewConfirmSend')}
                         </button>
