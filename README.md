@@ -4,7 +4,7 @@
   <p><strong>Local-first, zero-telemetry, MCP-native SSH &amp; terminal workbench built with Rust and Tauri 2.</strong></p>
 
   <p>
-    <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License: Apache-2.0" /></a>
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MITNC--1.0-blue.svg" alt="License: MITNC-1.0" /></a>
     <img src="https://img.shields.io/badge/platform-macOS%2013%2B%20(arm64)-000000.svg" alt="Platform: macOS 13+ (arm64)" />
     <img src="https://img.shields.io/badge/core-Rust%202024%20%2B%20Tauri%202-orange.svg" alt="Rust + Tauri 2" />
     <img src="https://img.shields.io/badge/MCP-33%20Tools%20%7C%206%20Resources%20%7C%205%20Prompts-10b981.svg" alt="MCP Native" />
@@ -17,12 +17,12 @@
 
 ---
 
-**Flip** combines a pure-Rust SSH/SFTP/PTY engine with a lightweight Tauri 2 + WebGL `xterm.js 6.0` interface (~8.7 MB macOS `.dmg`). Everything runs locally with zero cloud accounts and zero telemetry—while exposing a hardened, human-in-the-loop **Model Context Protocol (MCP)** server so AI agents (Claude Desktop, Cursor, Codex, VS Code, Antigravity) can inspect hosts, open live split-screen terminals, and patch remote configs under your real-time visual approval.
+**Flip** combines a pure-Rust SSH/SFTP/PTY engine with a lightweight Tauri 2 + WebGL `xterm.js 6.0` interface (~9.5 MB macOS `.dmg`). Everything runs locally with zero cloud accounts and zero telemetry—pairing production-grade file safety, environment governance, and wake-resilient recovery with a hardened, human-in-the-loop **Model Context Protocol (MCP)** server so external AI agents (Codex, Cursor, VS Code, Antigravity, etc.) can inspect hosts, open live split-screen terminals, and patch remote configs under your real-time visual approval.
 
 > **Platform status**: Currently a **macOS 13+ (Apple Silicon)** preview. The Rust core is structured for cross-platform expansion; Linux and Windows ports are on the [Roadmap](#roadmap).
 
 <p align="center">
-  <img src="docs/assets/demo.gif" alt="flip demo: MCP 2x2 cluster split, interactive approval modal, outlier highlight, and batch broadcast with PROD guard" width="960" />
+  <img src="docs/assets/demo.gif" alt="Flip demo: MCP 2x2 cluster split, interactive approval modal, outlier highlight, and batch broadcast with PROD guard" width="960" />
   <br />
   <sub><em>Live demo: MCP <code>open_group_split</code> (4-node cluster) → interactive approval modal → parallel reload with outlier highlight → docked Batch Command Bar with PROD guard.</em></sub>
 </p>
@@ -32,38 +32,58 @@
 ## Highlights
 
 ### 1. MCP-Native, Human-in-the-Loop Cluster Operations
-Unlike headless `ssh-mcp` wrappers that run blind without credentials management or visual oversight, **flip** makes AI operations observable, scoped, and interruptible:
+Unlike headless `ssh-mcp` wrappers that run blind without credential isolation or visual oversight, **Flip** makes AI operations observable, policy-bound, and interruptible:
 - **33 MCP Tools, 6 Resources, 5 Built-in Ops Prompts** over official `rmcp` (`stdio` proxy or loopback-only HTTP):
   - Single-host & session control: `connect_host`, `open_local_terminal`, `run_command`, `send_input`, `read_terminal_output`, `get_host_stats`, `sftp_list/read/write/patch_file`, `start/stop_port_forward`, `search_command_history`, `read_session_log`.
-  - Cluster orchestration: `open_group_split` (filtered & paginated multi-pane split tabs), `broadcast_command` (parallel / canary / serial rollout with output-fingerprint outlier detection), `get_group_stats`, and `broadcast_sftp_patch` (cluster-wide pre-validated patching with unified diff approval, `.bak` backups, and optional post-verify rollback).
-- **Defense-in-depth guardrails**:
+  - Cluster orchestration: `open_group_split` (filtered & paginated multi-pane split tabs), `broadcast_command` (parallel / canary / serial rollout with output-fingerprint outlier detection), `get_group_stats`, and `broadcast_sftp_patch` (cluster-wide pre-validated patching with multi-variant diff approval, hidden `.flip-bak.*` backups, 5-point conflict checks, and conflict-safe rollback).
+- **Defense-in-depth & Full-Entry PROD Governance**:
   - Disabled by default (**Settings → MCP**).
   - Process-ancestor client identification + SHA-256 fingerprint + interactive client authorization card.
-  - Least-privilege scopes (defaults to read-only `hosts:read`, `sessions:read`), interactive approval policies (`strict` / `smart` / `auto`) with hard blocks on shell metacharacters, destructive patterns, and raw `send_input`.
+  - Least-privilege scopes (default read-only `hosts:read`, `sessions:read`) plus per-client **production access policies** (`deny` / `readonly` / `approval`) enforced across every MCP tool, resource, history query, session log, and explicit `sessionIds` target—with post-approval TOCTOU re-checks and historical environment snapshot isolation.
   - Loopback-only control plane (`127.0.0.1` + atomic `0600` `control.json` + constant-time Bearer token + `Host`/`Origin` DNS-rebinding checks).
   - Credentials never leave the core; every tool call is logged to a local redacted audit table.
 - **Live takeover**: Sessions started by MCP appear as normal split panes with an `MCP` badge—you can watch output live, type directly, or close them anytime.
 
-### 2. Rust Protocol Core & High-Throughput Terminal
+### 2. Production Safety, Privacy & Environment Governance
+- **Formal Environment Inheritance & Dual Protection Modes**:
+  - Hosts and nested groups carry explicit environments (`dev` / `staging` / `unknown` / `prod`) with ancestor inheritance and one-click migration confirmation for legacy hosts.
+  - Two distinct Rust-enforced protection modes: **Guarded** (blocks automated batch, Snippet, and MCP writes while allowing interactive typing) and **Strict Read-Only** (blocks all terminal input and remote writes), with subject-scoped, time-limited temporary unlocks.
+  - Persistent PROD visual framing and bundle/sync governance-downgrade protection.
+- **Atomic, Tamper-Safe SFTP & Large-File Resume**:
+  - All uploads, downloads, editor saves, and MCP file writes stream into `0600` + `O_EXCL` staging files and replace via `posix-rename@openssh.com`—cancelling mid-transfer preserves the original file with zero temp residue.
+  - Preserves file permissions & UID/GID ownership (blocking silent ownership loss on PROD), enforces 5-point SHA-256/mtime concurrency checks, rotates hidden remote backups (`.flip-bak.*`, default ON for PROD & Unknown), strictly forbids non-atomic fallback on PROD/Unknown/MCP/batch writes, and surfaces `SFTP_REPLACE_OUTCOME_UNKNOWN` on rename disconnects instead of blind retries.
+  - **Resumable Large-File Transfers (`≥ 1 MiB`)**: Interactive GUI uploads & downloads persist SQLite resume checkpoints using 7-point dual 64 KiB head/tail SHA-256 + symlink anti-tamper validation, 512 KiB server-ACK flush barriers, explicit-Cancel immediate cleanup, and automatic 7-day TTL local & remote GC (disabled for private sessions and MCP writes).
+- **Unified Redaction, AI Outbound Gate & Private Mode**:
+  - Central Rust redaction engine filters secrets across terminal history, batch command history, Snippet variables, and external MCP tool outputs (redacted *before* 128 KiB truncation).
+  - Built-in BYO-Key AI assistant (`⌘I`) requires a mandatory **outbound preview & single-use confirmation** bound to provider, endpoint, model, and canonical payload before sending any context.
+  - **Private Mode** sessions disable auto/split recording, skip command/batch history, parameter memory, resume checkpoints, and workspace restore, and forbid mixing private and non-private targets in the same batch dispatch.
+
+### 3. Resilient Connection Recovery & Daily Terminal UX
+- **Native macOS Sleep/Wake & 3-Stage Unified Recovery**:
+  - Listens to macOS `NSWorkspaceWillSleepNotification` / `NSWorkspaceDidWakeNotification`, actively probes zombie SSH/SFTP/Port-Forward connections, debounces wake/network bursts, and orchestrates per-host serial 3-stage recovery (`SSH → in-place SFTP reconnect & cwd restore → PF health probe & resume`) without triggering auth-prompt storms.
+  - Aggregated top **Recovery Status Bar** shows live progress, exposes one-click manual-auth takeover for interactive hosts, and auto-dismisses once cleanly recovered.
+- **Unified `⌘K` Search & Instant Pane Switching**:
+  - Single keyboard-first entry point with prefix filters: `@` active panes (cross-tab & split-pane jump with auto-unzoom), `/` hosts (favorites, address, tags, notes, owner, purpose), `!` debounced SQLite FTS5 command history (safely inserted without trailing newline; `⇧↵` copies), `#` Snippets & Workspace Presets, and `>` commands & themes.
+- **Failed Command Action Bar & Command Blocks**:
+  - Non-zero exit codes surface an inline floating action bar (`AI Explain Error` routed through the redaction gate with bounded 16 KiB output, `Copy Error`, and secret-checked `Save as Snippet`).
+  - Command Block drawer supports All/Failed filtering, keyword search, foldable output previews, and a 2-block LCS unified Diff viewer.
+- **Host Asset Management & Deduplicated Imports**:
+  - Favorites pinning, structured metadata (`notes`, `owner`, `purpose`), batch tag & governance editing, `~/.ssh/config` duplicate preview (`skip` / `merge` / `overwrite` preserving governance & non-SSH-config fields), and conflict precheck in both Dual-Pane SFTP and Inline SFTP Drawer.
+- **Multi-Window & Reload-Safe Split Layouts**:
+  - Drag tabs outside windows (`⌘⇧N`) with zero SSH disconnect; window-isolated monotonic layout snapshots restore full split-pane trees across WebView reloads without losing live sessions.
+
+### 4. Rust Protocol Core & High-Throughput Terminal
 - **Modern SSH (`russh`)**: Password, public key (Ed25519 / ECDSA / RSA / legacy PKCS#1 / PKCS#8 / SEC1 / PuTTY PPK), keyboard-interactive (OTP/2FA), OpenSSH user certificates, `ssh-agent` (`IdentitiesOnly` + optional Agent Forwarding), 1Password & Secretive (Touch ID) agent auto-discovery, FIDO2 `sk-*` prompts, and **post-quantum key exchange (`mlkem768x25519-sha256`)** out of the box.
-- **Layered `known_hosts` verification**: Built on `ssh-key` with `@revoked` hard-deny, `@cert-authority`, hashed hostnames, and logical destination host verification across jump chains.
-- **Jump-Host Chains, Proxies & `ProxyCommand`**: Up to 8 hops with cycle detection, per-hop auth/attribution, cascading teardown, SOCKS4 / SOCKS5 / HTTP CONNECT pre-tunnels, and OpenSSH `ProxyCommand` (`%h` / `%p` / `%r` expansion for AWS SSM, Cloudflare Access, Teleport, etc.).
-- **Lossless Backpressure**: Binary Tauri 2 `ipc::Channel` streaming with ack-driven flow control and WebGL-accelerated `xterm.js 6.0` (automatic DOM fallback); UI reloads re-attach to live core sessions without dropping SSH connections.
-- **Shell Integration & Command Blocks**: OSC 133 / 7 / 1337 (+ OSC 4545 compatibility) for local & remote bash/zsh/fish/sh/tcsh. Remote sessions probe via `exec` first and inject **0 bytes** on bastion menus or restricted hosts. Tracks exit code, duration, cwd, and secret-filtered SQLite FTS5 command history.
+- **Layered `known_hosts` Verification**: Built on `ssh-key` with `@revoked` hard-deny, `@cert-authority`, hashed hostnames, and logical destination host verification across up to 8-hop jump chains, SOCKS4/SOCKS5/HTTP CONNECT proxies, and OpenSSH `ProxyCommand` (`%h` / `%p` / `%r`).
+- **Lossless Backpressure & Shell Integration**: Binary Tauri 2 `ipc::Channel` streaming with ack-driven flow control, WebGL `xterm.js 6.0` (automatic DOM fallback), and OSC 133 / 7 / 1337 / 4545 shell integration (remote `exec` probe with **0-byte** fallback on bastion menus).
+- **Beyond SSH**: Local Docker & Kubernetes Pod discovery and one-click `exec`, **Tailscale peer auto-discovery**, **pure-Rust `trzsz` in-terminal file transfer**, Local/Remote/Dynamic SOCKS5 port forwarding, Mosh UDP roaming, POSIX Serial console, and opt-in zero-agent remote host telemetry.
+- **Encrypted Split-Screen Recording & Offline Replay**: Default-OFF, encrypted `FLIPCAST1` recordings (XChaCha20-Poly1305 + HKDF seek sidecar), synchronized multi-pane playback theater, `asciicast v3` (`.cast`), and standalone offline HTML export.
+- **Precision Appearance System**: 4 composable UI styles (`Obsidian`, `Quartz`, `Tactile Braun`, `Zen Void`), built-in dark/light themes, custom JSON theme import/export, and bilingual UI (`zh-CN` / `en`).
 
-### 3. Production Operations UX
-- **Broadcast Input & Batch Command Bar**: Multi-pane broadcast input and a docked batch command compose bar targeting the active split, all SSH sessions, all tabs, or custom selections—with automatic **PROD** environment detection and confirmation guards.
-- **SFTP (Dual-Pane + Inline Drawer)**: Concurrent transfers, recursive folder upload/download/delete with symlink-escape guards, built-in lightweight text editor with conflict detection, external-editor auto-sync watcher, Finder drag-and-drop, and `MaxSessions=1` independent-connection fallback.
-- **Port Forwarding**: Local, Remote, and built-in Dynamic SOCKS5 server (RFC 1928 CONNECT, loopback default, optional auth) with visual topology and auto-start on connect.
-- **Beyond SSH**: Local Docker & Kubernetes Pod discovery and one-click `exec`, **Tailscale peer auto-discovery** (`tailscale status --json`), **pure-Rust `trzsz` in-terminal file transfer** (upload/download/directories over SSH, jump chains, Docker, or tmux), Mosh UDP roaming sessions, POSIX Serial console, and opt-in zero-agent remote host telemetry (CPU / Load / Memory / Disk).
-- **Encrypted Split-Screen Recording & Offline Replay**: Default-OFF, encrypted `FLIPCAST1` recordings (XChaCha20-Poly1305 + HKDF-derived sidecar seek index), whole-tab split-screen synchronized recording & multi-pane playback theater, `asciicast v3` (`.cast`) export, and zero-dependency offline HTML export.
-- **Precision Appearance System**: 4 composable UI styles (`Obsidian`, `Quartz`, `Tactile Braun`, `Zen Void`) paired with built-in dark/light themes, custom JSON theme import/export, and bilingual UI (`zh-CN` / `en`).
-
-### 4. Local-First Vault, Migration & Portability
+### 5. Local-First Vault, Migration & Portability
 - **Two-Tier KEK/DEK Vault**: Single OS Keychain KEK (`flip/localKey`, with Argon2id passphrase fallback) wrapping a 32-byte DEK; field-level XChaCha20-Poly1305 encryption with `v1|<table>|<row_id>|<column>` AAD.
-- **Portable `.flip` Bundles**: Dry-run diff preview, conflict strategies (`merge` / `replace` / `skip`), transactional SQLite import with UUIDv7 remapping, optional passphrase-encrypted `secrets.enc` + HMAC-verified manifest, and sanitized plaintext JSON export.
-- **iCloud Drive E2EE Sync**: Atomic push / pull / bidirectional merge using encrypted `.flip` bundles (zero plaintext secrets on disk).
-- **Importers**: `~/.ssh/config` (`Include`, wildcards, `ProxyJump`, `IdentitiesOnly`, `LocalForward`), PuTTY `.reg`, Termius CSV, and `~/.ssh/known_hosts`.
+- **Portable `.flip` Bundles & iCloud Drive E2EE Sync**: Dry-run diff preview, conflict strategies (`merge` / `replace` / `skip`) with governance-downgrade protection, transactional SQLite import with UUIDv7 remapping, passphrase-encrypted `secrets.enc` + HMAC-verified manifest, and atomic iCloud Drive E2EE sync.
+- **Importers**: `~/.ssh/config` (with duplicate detection & governance preservation), PuTTY `.reg`, Termius CSV, and `~/.ssh/known_hosts`.
 
 ---
 
@@ -72,24 +92,26 @@ Unlike headless `ssh-mcp` wrappers that run blind without credentials management
 ```text
 ┌──────────────────────────────────────────────────────────────────────┐
 │  Desktop UI (Tauri 2 WebView · React 19 · TypeScript · xterm.js 6.0) │
-│  Terminals (WebGL/DOM) · Split Layouts · SFTP · Batch Bar · MCP UI   │
+│  Terminals · Split Layouts · ⌘K Search · Recovery Bar · SFTP · MCP   │
 └───────────────────────────────▲──────────────────────────────────────┘
                                 │ Tauri IPC Commands + Raw Binary Channel
 ┌───────────────────────────────┴──────────────────────────────────────┐
 │  flip-core (Single-Process Rust Engine · Tokio)                      │
 │  ├─ SessionManager & SessionBuffer (ack backpressure, atomic attach) │
-│  ├─ SSH (russh + PQC + Jump Chains + Proxy) & SFTP (russh-sftp)      │
+│  ├─ RecoveryOrchestrator (macOS wake, zombie probe, 3-stage serial)  │
+│  ├─ SSH (russh + PQC + Jump Chains + Proxy) & Atomic/Resumable SFTP  │
+│  ├─ Environment Governance, Protection Modes & Redaction Engine      │
 │  ├─ Local PTY (portable-pty) · Mosh · Serial · Docker/K8s Discovery  │
 │  ├─ PortForwardManager (local / remote / built-in SOCKS5 server)     │
 │  ├─ ShellIntegration (OSC 133/7/1337/4545) & FTS5 Command History    │
 │  ├─ Recorder / Split-Group Player (FLIPCAST1 / asciicast v3 / HTML)  │
 │  ├─ Vault (Keychain KEK + SQLite DEK + XChaCha20-Poly1305 AAD)       │
 │  ├─ Config Bundles (.flip) · iCloud E2EE Sync · Ed25519 Updater      │
-│  └─ MCP Control Server (127.0.0.1 + 0600 control.json + Audit)       │
+│  └─ MCP Control Server (127.0.0.1 + Policy Engine + Redacted Audit)  │
 └───────────────────────────────▲──────────────────────────────────────┘
                                 │ stdio / loopback HTTP (`flip mcp serve`)
 ┌───────────────────────────────┴──────────────────────────────────────┐
-│  External AI Clients (Claude Desktop · Cursor · Codex · VS Code ...) │
+│  External AI Clients (Codex · Cursor · VS Code · Antigravity · ...)  │
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -104,11 +126,13 @@ The same single `flip` binary dispatches CLI subcommands (`doctor`, `config`, `m
 Prerequisites: **macOS 13+**, **Rust stable (edition 2024, `rustc 1.85+`)**, **Node.js 20+**, and Xcode Command Line Tools.
 
 ```bash
-git clone https://github.com/dengqiangxi/flip.git
-cd flip
+git clone https://github.com/dengqiangxi/Flip.git
+cd Flip
 npm install
 
-# Run tests
+# Run frontend & full Rust workspace tests
+npm run typecheck
+npm run test
 npm run build
 cargo test --workspace
 
@@ -131,13 +155,13 @@ npm run package:install
 2. Open **Flip** and enable **Settings → MCP → Enable MCP Server**.
 3. Generate a zero-secret client configuration snippet:
    ```bash
-   flip mcp config --client claude       # Claude Desktop
-   flip mcp config --client cursor       # Cursor
    flip mcp config --client codex        # Codex
+   flip mcp config --client cursor       # Cursor
    flip mcp config --client vscode       # VS Code
    flip mcp config --client antigravity  # Antigravity
+   flip mcp config --client claude       # Claude Desktop
    ```
-4. Paste the generated snippet into your MCP client and restart it. On first connection, flip displays an interactive authorization card where you choose allowed scopes.
+4. Paste the generated snippet into your MCP client and restart it. On first connection, Flip displays an interactive authorization card where you choose allowed scopes and production environment access policy.
 
 ---
 
@@ -165,7 +189,7 @@ flip config export-themes -o themes.json
 # MCP Server bridge & client config generator
 flip mcp serve --stdio
 flip mcp serve --http 127.0.0.1:48321
-flip mcp config --client claude|cursor|codex|vscode|antigravity [--json]
+flip mcp config --client codex|cursor|vscode|antigravity|claude [--json]
 flip mcp status [--json]
 
 # Signed release updates (Ed25519 + SHA-256; opt-in, zero telemetry)
@@ -183,8 +207,8 @@ All bindings are customizable with conflict detection in **Settings → Shortcut
 
 | Action | macOS Default |
 | :--- | :--- |
-| Command Palette | `⌘K` |
-| AI Terminal Assistant (BYO-Key) | `⌘I` |
+| Unified Command Palette (`@` `/` `!` `#` `>`) | `⌘K` |
+| AI Terminal Assistant (BYO-Key, Redaction Gate) | `⌘I` |
 | New Tab / New Window | `⌘T` / `⌘⇧N` |
 | Close Pane / Tab | `⌘W` |
 | Split Right (Vertical) | `⌘D` |
@@ -199,12 +223,12 @@ All bindings are customizable with conflict detection in **Settings → Shortcut
 
 ## Roadmap
 
-- [x] **In-terminal file transfer (`trzsz`)**, **OpenSSH `ProxyCommand`**, **Tailscale peer discovery**, and **Vitest frontend test suite**
-- [x] **Multi-window & zero-disconnect Tab detach** (`⌘⇧N` independent windows, drag tabs outside the window or right-click to tear off live SSH sessions at the cursor)
-- [x] **Built-in BYO-Key AI assistant (`⌘I`)** (OpenAI / Anthropic / local Ollama / Custom, Vault-encrypted keys, danger checks, and per-call human-approved External MCP tool execution)
-- [ ] **Linux & Windows support** (Secret Service / Windows Credential Manager keychain backends, cross-platform file locks & serial ports, multi-OS release builds)
-- [ ] **Cross-platform E2EE sync backends** (Git private repo / WebDAV / S3-compatible storage alongside iCloud Drive)
-- [ ] **Native FIDO2/SK direct hardware signing**, **GSSAPI/Kerberos**, and `tmux -CC` integration
+- [x] **v0.1 Foundation**: Pure-Rust SSH/SFTP/PTY core, PQC, jump chains, `ProxyCommand`, `trzsz`, Tailscale discovery, multi-window zero-disconnect detach, encrypted split-screen recording, BYO-Key AI assistant, and 33-tool MCP server
+- [x] **v0.2 Safety, Governance & Privacy**: Atomic SFTP (`0600+EXCLUDE` + `posix-rename` + 5-point integrity checks + hidden backups), formal environment inheritance & dual protection modes, full-entry MCP PROD policy, unified redaction & AI outbound confirmation gate, private session lifecycle, and multi-window reload split recovery
+- [x] **v0.3 Daily UX, Recovery & Resumable SFTP**: macOS sleep/wake observer & 3-stage unified recovery orchestrator, unified `⌘K` search & pane switching, failed command floating action bar & LCS block diff, host favorites/assets/SSH import dedup, and dual SHA-256 large-file SFTP resume with 7-day TTL GC
+- [ ] **v0.4 Cluster Operations Workbench**: GUI batch task execution panel (parallel / canary / serial / stop-on-error), output clustering & outlier comparison, on-demand cluster health check, and GUI batch config patch with unified diff & rollback
+- [ ] **v0.5 AI Ops Center**: Agent activity timeline & diff audit UI, fine-grained per-host/group MCP authorization, structured host ops knowledge, and fault context handoff
+- [ ] **v0.6+ Ecosystem & Cross-Platform**: Optional `tmux` session integration, cross-platform E2EE sync (Git / WebDAV / S3), native FIDO2/SK direct signing, GSSAPI/Kerberos, and Linux / Windows ports
 
 ---
 
@@ -215,4 +239,4 @@ All bindings are customizable with conflict detection in **Settings → Shortcut
 
 ## License
 
-Licensed under the [Apache License, Version 2.0](./LICENSE).
+Licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE) (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`).

@@ -107,7 +107,7 @@ export type SettingsTab =
 const DEFAULT_UPDATE_SETTINGS: UpdateSettings = {
   enabled: true,
   autoCheckOnLaunch: false,
-  endpointUrl: 'https://github.com/dengqiangxi/flip/releases/latest/download/latest.json',
+  endpointUrl: 'https://github.com/dengqiangxi/Flip/releases/latest/download/latest.json',
   publicKey: '',
   skippedVersion: null,
   lastCheckedAt: null,
@@ -3147,7 +3147,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <label>{t('app.updateEndpoint')}</label>
                     <input
                       value={upd.endpointUrl}
-                      placeholder="https://github.com/dengqiangxi/flip/releases/latest/download/latest.json"
+                      placeholder="https://github.com/dengqiangxi/Flip/releases/latest/download/latest.json"
                       onChange={(e) =>
                         setDraft({
                           ...draft,

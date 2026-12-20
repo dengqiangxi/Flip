@@ -2,8 +2,8 @@
 name = "flip"
 version = "0.1.0"
 edition = "2024"
-license = "Apache-2.0"
-repository = "https://github.com/dengqiangxi/flip"
+license-file = "../LICENSE"
+repository = "https://github.com/dengqiangxi/Flip"
 description = "flip — local-first, zero-telemetry modern terminal & SSH client"
 
 [[bin]]

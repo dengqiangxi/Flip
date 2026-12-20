@@ -23,7 +23,7 @@ const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Official GitHub Releases signed manifest endpoint used when no custom endpoint is set.
 pub const DEFAULT_UPDATE_ENDPOINT: &str =
-    "https://github.com/dengqiangxi/flip/releases/latest/download/latest.json";
+    "https://github.com/dengqiangxi/Flip/releases/latest/download/latest.json";
 
 /// Built-in default Ed25519 release verification public key (corresponding private key lives
 /// exclusively in GitHub Actions Secret `FLIP_UPDATE_SECRET_KEY`).

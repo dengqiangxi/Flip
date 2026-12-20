@@ -47,8 +47,8 @@ Because macOS Keychain ACLs bind to the app's signing identity, creating a fixed
 
 ```bash
 npm run signing:setup
-npm run package:macos        # Builds dist-release/flip.app and .dmg
-npm run package:install      # Builds and installs to /Applications/flip.app
+npm run package:macos        # Builds dist-release/Flip.app and .dmg
+npm run package:install      # Builds and installs to /Applications/Flip.app
 ```
 
 ## Running Tests & Checks
@@ -56,11 +56,12 @@ npm run package:install      # Builds and installs to /Applications/flip.app
 Before opening a pull request, please verify:
 
 ```bash
-# Frontend TypeScript check & Vite production bundle
+# Frontend TypeScript check, Vitest unit tests & Vite production bundle
 npm run typecheck
+npm run test
 npm run build
 
-# Full Rust workspace unit + integration tests (63 tests)
+# Full Rust workspace unit + integration tests (114 tests)
 cargo test --workspace
 ```
 
@@ -85,4 +86,4 @@ cargo test --workspace
 
 ## License
 
-By contributing, you agree that your contributions will be licensed under the [Apache License 2.0](./LICENSE).
+By contributing, you agree that your contributions will be licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE) (`LicenseRef-MITNC-1.0`).
