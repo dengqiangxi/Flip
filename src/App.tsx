@@ -56,6 +56,7 @@ import {
   expandSnippetPreview,
   finishSmokeTest,
   getBootstrapState,
+  getLiveWindowLayout,
   getRuntimeMetrics,
   getUptimeMs,
   icloudSyncNow,
@@ -93,6 +94,7 @@ import {
   resizeSession,
   respondAuthPrompt,
   respondTrzsz,
+  saveLiveWindowLayout,
   saveSettings,
   saveWorkspace,
   saveWorkspacePreset,
@@ -133,8 +135,10 @@ import {
   findSiblingPaneId,
   nextUiId,
   parseWorkspaceLayout,
+  recoverLiveWindowLayout,
   removePane,
   replacePaneSession,
+  serializeLiveWindowLayout,
   serializeWorkspaceLayout,
   splitPane,
   splitPaneWithNode,
@@ -290,7 +294,12 @@ export const App: React.FC = () => {
   activeSectionRef.current = activeSection;
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
+  const zoomedPaneByTabRef = useRef(zoomedPaneByTab);
+  zoomedPaneByTabRef.current = zoomedPaneByTab;
   const lastSavedWorkspaceJsonRef = useRef<string | null>(null);
+  const liveLayoutSeqRef = useRef<number>(0);
+  const lastSavedLiveLayoutJsonRef = useRef<string | null>(null);
+  const liveLayoutHydratedRef = useRef<boolean>(false);
   const tabRecordingGroupRef = useRef<
     Map<
       string,
@@ -615,6 +624,65 @@ export const App: React.FC = () => {
     [],
   );
 
+  const persistLiveWindowLayoutNow = useCallback(
+    async (
+      curTabs: TabState[],
+      curActiveTabId: string,
+      curZoomed: Record<string, string | null>,
+      force = false,
+      isRetry = false,
+    ): Promise<void> => {
+      if (!liveLayoutHydratedRef.current || curTabs.length === 0) return;
+      const json = serializeLiveWindowLayout(curTabs, curActiveTabId, curZoomed);
+      if (!force && json === lastSavedLiveLayoutJsonRef.current) return;
+      const nextSeq = liveLayoutSeqRef.current + 1;
+      liveLayoutSeqRef.current = nextSeq;
+      try {
+        const res = await saveLiveWindowLayout(nextSeq, json);
+        if (res.accepted) {
+          lastSavedLiveLayoutJsonRef.current = json;
+          if (res.seq > liveLayoutSeqRef.current) {
+            liveLayoutSeqRef.current = res.seq;
+          }
+        } else {
+          const wasLatest = liveLayoutSeqRef.current === nextSeq;
+          if (res.seq > liveLayoutSeqRef.current) {
+            liveLayoutSeqRef.current = res.seq;
+          }
+          // If backend atomically bumped seq (e.g. session detached to another window),
+          // resync once with latest tabs using `res.seq + 1` (never retry closed windows).
+          if (!res.closed && !isRetry && wasLatest && res.seq >= nextSeq) {
+            await persistLiveWindowLayoutNow(
+              tabsRef.current,
+              activeTabIdRef.current,
+              zoomedPaneByTabRef.current,
+              true,
+              true,
+            );
+          }
+        }
+      } catch {
+        // Ignore transient IPC errors during shutdown
+      }
+    },
+    [],
+  );
+
+  const handleReloadWindowUi = useCallback(async () => {
+    await persistLiveWindowLayoutNow(
+      tabsRef.current,
+      activeTabIdRef.current,
+      zoomedPaneByTabRef.current,
+      true,
+    );
+    await persistWorkspaceNow(
+      tabsRef.current,
+      activeTabIdRef.current,
+      sessionsRef.current,
+    );
+    window.location.reload();
+  }, [persistLiveWindowLayoutNow, persistWorkspaceNow]);
+
   // Initial bootstrap + event listeners
   useEffect(() => {
     let cancelled = false;
@@ -666,6 +734,7 @@ export const App: React.FC = () => {
           uMcpFocus,
           uMcpSplit,
           rawExistingSessions,
+          liveLayoutSnapshot,
         ] = await Promise.all([
           onSessionStateChanged((ev) => {
             const prevSeq = sessionEventSeqRef.current.get(ev.sessionId) ?? 0;
@@ -1043,6 +1112,17 @@ export const App: React.FC = () => {
             }
           }),
           boot.smokeMode ? Promise.resolve([] as SessionInfo[]) : listSessions(),
+          boot.smokeMode
+            ? Promise.resolve({
+                windowLabel: IS_SECONDARY_WINDOW ? 'secondary' : 'main',
+                seq: 0,
+                layoutJson: null,
+              })
+            : getLiveWindowLayout().catch(() => ({
+                windowLabel: IS_SECONDARY_WINDOW ? '' : 'main',
+                seq: 0,
+                layoutJson: null,
+              })),
         ]);
 
         unlistenState = uState;
@@ -1074,23 +1154,48 @@ export const App: React.FC = () => {
           return;
         }
 
-        // M4 UI reload attach recovery (§7.7 / §10): if Rust core already has active sessions
-        // owned by the main window (e.g. after WebView reload), re-attach to them without
-        // stealing sessions owned by open secondary windows.
-        const existingCoreSessions = rawExistingSessions.filter(
-          (s) =>
-            (s.state === 'running' || s.state === 'starting') &&
-            (!s.ownerWindow || s.ownerWindow === 'main'),
-        );
+        // v0.2 M4: Multi-window isolated live split-tree recovery across WebView reloads.
+        // Inherit backend's authoritative seq for THIS window so subsequent saves strictly increase.
+        const curWindowLabel =
+          liveLayoutSnapshot.windowLabel || (IS_SECONDARY_WINDOW ? '' : 'main');
+        liveLayoutSeqRef.current = liveLayoutSnapshot.seq;
+        lastSavedLiveLayoutJsonRef.current = liveLayoutSnapshot.layoutJson;
+
+        // Filter strictly to live sessions owned by THIS window (never steal sessions from other windows).
+        const existingWindowSessions = rawExistingSessions.filter((s) => {
+          if (s.state !== 'running' && s.state !== 'starting') return false;
+          if (curWindowLabel === 'main') {
+            return !s.ownerWindow || s.ownerWindow === 'main';
+          }
+          return curWindowLabel !== '' && s.ownerWindow === curWindowLabel;
+        });
 
         const persisted = boot.smokeMode
           ? null
           : parseWorkspaceLayout(boot.workspaceLayout);
         lastSavedWorkspaceJsonRef.current = boot.workspaceLayout ?? null;
 
-        if (INITIAL_DETACH_SESSION_ID && !cancelled) {
+        if (liveLayoutSnapshot.layoutJson && existingWindowSessions.length > 0 && !cancelled) {
+          // Recover exact split tree(s), ratios, active pane/tab, zoomed pane, and append any orphan sessions
+          const map: Record<string, SessionInfo> = {};
+          for (const info of existingWindowSessions) {
+            map[info.sessionId] = info;
+          }
+          const recovered = recoverLiveWindowLayout(
+            liveLayoutSnapshot.layoutJson,
+            existingWindowSessions,
+          );
+          sessionsRef.current = map;
+          setSessions(map);
+          setZoomedPaneByTab(recovered.zoomedPaneByTab);
+          setTabs(recovered.tabs);
+          setActiveTabId(recovered.activeTabId);
+        } else if (INITIAL_DETACH_SESSION_ID && !cancelled) {
           const detached = rawExistingSessions.find(
-            (s) => s.sessionId === INITIAL_DETACH_SESSION_ID,
+            (s) =>
+              s.sessionId === INITIAL_DETACH_SESSION_ID &&
+              (s.state === 'running' || s.state === 'starting') &&
+              (!s.ownerWindow || !curWindowLabel || s.ownerWindow === curWindowLabel),
           );
           if (detached) {
             const pane: PaneNode = {
@@ -1105,10 +1210,49 @@ export const App: React.FC = () => {
               root: pane,
               activePaneId: pane.id,
             };
-            sessionsRef.current = { [detached.sessionId]: detached };
-            setSessions({ [detached.sessionId]: detached });
-            setTabs([detachedTab]);
+            const map: Record<string, SessionInfo> = { [detached.sessionId]: detached };
+            const extraTabs: TabState[] = [];
+            for (const s of existingWindowSessions) {
+              if (s.sessionId === detached.sessionId) continue;
+              map[s.sessionId] = s;
+              const ep: PaneNode = {
+                kind: 'pane',
+                id: nextUiId('pane'),
+                sessionId: s.sessionId,
+                title: s.title,
+              };
+              extraTabs.push({
+                id: nextUiId('tab'),
+                title: s.title,
+                root: ep,
+                activePaneId: ep.id,
+              });
+            }
+            sessionsRef.current = map;
+            setSessions(map);
+            setTabs([detachedTab, ...extraTabs]);
             setActiveTabId(detachedTab.id);
+          } else if (existingWindowSessions.length > 0) {
+            const map: Record<string, SessionInfo> = {};
+            const recoveredTabs: TabState[] = existingWindowSessions.map((info) => {
+              map[info.sessionId] = info;
+              const pane: PaneNode = {
+                kind: 'pane',
+                id: nextUiId('pane'),
+                sessionId: info.sessionId,
+                title: info.title,
+              };
+              return {
+                id: nextUiId('tab'),
+                title: info.title,
+                root: pane,
+                activePaneId: pane.id,
+              };
+            });
+            sessionsRef.current = map;
+            setSessions(map);
+            setTabs(recoveredTabs);
+            setActiveTabId(recoveredTabs[0].id);
           } else {
             const { pane, info } = await spawnLocalPane();
             if (!cancelled) {
@@ -1122,21 +1266,9 @@ export const App: React.FC = () => {
               setActiveTabId(fallbackTab.id);
             }
           }
-        } else if (IS_SECONDARY_WINDOW && !cancelled) {
-          const { pane, info } = await spawnLocalPane();
-          if (!cancelled) {
-            const freshTab: TabState = {
-              id: nextUiId('tab'),
-              title: info.title,
-              root: pane,
-              activePaneId: pane.id,
-            };
-            setTabs([freshTab]);
-            setActiveTabId(freshTab.id);
-          }
-        } else if (existingCoreSessions.length > 0 && !cancelled) {
+        } else if (existingWindowSessions.length > 0 && !cancelled) {
           const map: Record<string, SessionInfo> = {};
-          const recoveredTabs: TabState[] = existingCoreSessions.map((info) => {
+          const recoveredTabs: TabState[] = existingWindowSessions.map((info) => {
             map[info.sessionId] = info;
             const pane: PaneNode = {
               kind: 'pane',
@@ -1151,9 +1283,22 @@ export const App: React.FC = () => {
               activePaneId: pane.id,
             };
           });
+          sessionsRef.current = map;
           setSessions(map);
           setTabs(recoveredTabs);
           setActiveTabId(recoveredTabs[0].id);
+        } else if (IS_SECONDARY_WINDOW && !cancelled) {
+          const { pane, info } = await spawnLocalPane();
+          if (!cancelled) {
+            const freshTab: TabState = {
+              id: nextUiId('tab'),
+              title: info.title,
+              root: pane,
+              activePaneId: pane.id,
+            };
+            setTabs([freshTab]);
+            setActiveTabId(freshTab.id);
+          }
         } else if (persisted && persisted.tabs.length > 0 && persisted.tabs.length <= 24) {
           let totalRemoteFailed = 0;
           const restoredTabs: TabState[] = await Promise.all(
@@ -1202,6 +1347,9 @@ export const App: React.FC = () => {
             setTabs([firstTab]);
             setActiveTabId(firstTab.id);
           }
+        }
+        if (!cancelled) {
+          liveLayoutHydratedRef.current = true;
         }
 
         // Load M2 entities lazily AFTER first terminal is mounted so cold start stays <400ms
@@ -1295,6 +1443,15 @@ export const App: React.FC = () => {
     };
   }, [bootError, bootstrap, settings, activeTheme, vault, tabs.length, activeSection]);
 
+  // Persist live window split layout to Rust RAM (per-window isolated, strict monotonic seq, 120ms debounce)
+  useEffect(() => {
+    if (!bootstrap || bootstrap.smokeMode || tabs.length === 0) return;
+    const timer = window.setTimeout(() => {
+      void persistLiveWindowLayoutNow(tabs, activeTabId, zoomedPaneByTab);
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [tabs, activeTabId, zoomedPaneByTab, bootstrap, persistLiveWindowLayoutNow]);
+
   // Persist workspace layout with session bindings (debounced 300ms; deduplicated; skipped in smoke mode)
   useEffect(() => {
     if (!bootstrap || bootstrap.smokeMode || tabs.length === 0) return;
@@ -1304,15 +1461,20 @@ export const App: React.FC = () => {
     return () => window.clearTimeout(timer);
   }, [tabs, activeTabId, sessions, bootstrap, persistWorkspaceNow]);
 
-  // Flush latest workspace snapshot before window unload so recently opened SSH tabs are preserved
+  // Flush latest workspace + live window layout snapshots before window unload
   useEffect(() => {
     if (!bootstrap || bootstrap.smokeMode) return;
     const onBeforeUnload = () => {
+      void persistLiveWindowLayoutNow(
+        tabsRef.current,
+        activeTabIdRef.current,
+        zoomedPaneByTabRef.current,
+      );
       void persistWorkspaceNow(tabsRef.current, activeTabIdRef.current, sessionsRef.current);
     };
     window.addEventListener('beforeunload', onBeforeUnload);
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
-  }, [bootstrap, persistWorkspaceNow]);
+  }, [bootstrap, persistLiveWindowLayoutNow, persistWorkspaceNow]);
 
   // Automatically bind split-pane tabs with >=2 actively recording sessions into ONE split recording group
   useEffect(() => {
@@ -2436,6 +2598,9 @@ export const App: React.FC = () => {
           case 'zoom_pane':
             handleToggleZoomPane();
             break;
+          case 'reload_webview':
+            void handleReloadWindowUi();
+            break;
           case 'prev_tab':
             handleSwitchTabDelta(-1);
             break;
@@ -2480,6 +2645,7 @@ export const App: React.FC = () => {
     handleToggleSidebar,
     handleZoomTerminalFont,
     handleToggleZoomPane,
+    handleReloadWindowUi,
     handleSwitchTabDelta,
   ]);
 
@@ -3587,6 +3753,12 @@ export const App: React.FC = () => {
         run: () => handleToggleZoomPane(),
       },
       {
+        id: 'reload-webview',
+        label: t('palette.reloadWebview'),
+        keywords: 'reload webview refresh ui recover split layout window 重载 刷新 恢复分屏',
+        run: () => void handleReloadWindowUi(),
+      },
+      {
         id: 'clear-buffer',
         label: t('palette.clearBuffer'),
         shortcut: '⌘⇧K',
@@ -3813,6 +3985,7 @@ export const App: React.FC = () => {
     pushToast,
     handleToggleSidebar,
     handleToggleZoomPane,
+    handleReloadWindowUi,
     handleCycleBroadcast,
     handleTriggerSnippet,
     handleLaunchPreset,

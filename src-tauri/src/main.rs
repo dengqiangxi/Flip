@@ -159,6 +159,7 @@ fn build_native_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<
         )
         .separator()
         .item(&MenuItemBuilder::with_id("zoom_pane", "Zoom / Restore Pane").build(app)?)
+        .item(&MenuItemBuilder::with_id("reload_webview", "Reload Window UI").build(app)?)
         .item(&PredefinedMenuItem::fullscreen(app, None)?)
         .build()?;
 
@@ -423,8 +424,9 @@ fn main() {
                     }
                 }
                 WindowEvent::Destroyed => {
+                    let state = window.app_handle().state::<AppState>();
+                    state.sessions.mark_window_closed(window.label());
                     if window.label() != "main" {
-                        let state = window.app_handle().state::<AppState>();
                         let closed = state.sessions.close_sessions_for_window(window.label());
                         if closed > 0 {
                             tracing::info!(
@@ -809,6 +811,8 @@ fn main() {
             commands::show_main_window,
             commands::sync_window_theme,
             commands::open_new_window_cmd,
+            commands::save_live_window_layout,
+            commands::get_live_window_layout,
             commands::check_cursor_outside_window_cmd,
             commands::ai_get_status_cmd,
             commands::ai_set_api_key_cmd,

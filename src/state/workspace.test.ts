@@ -7,7 +7,9 @@ import {
   findAdjacentPaneId,
   findPane,
   parseWorkspaceLayout,
+  recoverLiveWindowLayout,
   removePane,
+  serializeLiveWindowLayout,
   serializeWorkspaceLayout,
   splitPane,
   updateSplitRatio,
@@ -237,5 +239,130 @@ describe('workspace split-tree operations', () => {
       layout: { kind: 'pane', logId: 'log-1', title: 'web-1' },
       logIds: ['log-1'],
     });
+  });
+
+  it('recovers live multi-tab split trees, collapses dead branches, and appends orphan sessions with zero loss', () => {
+    const nested: SplitNode = {
+      kind: 'split',
+      id: 'sp-outer',
+      direction: 'horizontal',
+      ratio: 0.62,
+      first: makePane('p1', 's1', 'web-01'),
+      second: {
+        kind: 'split',
+        id: 'sp-inner',
+        direction: 'vertical',
+        ratio: 0.35,
+        first: makePane('p2', 's2', 'web-02'),
+        second: makePane('p3', 's3', 'web-03'),
+      },
+    };
+    const tabs: TabState[] = [
+      {
+        id: 'tab-cluster',
+        title: 'Cluster',
+        customTitle: 'PROD Web',
+        envTag: 'prod',
+        pinned: true,
+        mcpGroupPath: 'prod/web',
+        root: nested,
+        activePaneId: 'p2',
+      },
+      {
+        id: 'tab-secondary',
+        title: 'Logs',
+        root: {
+          kind: 'split',
+          id: 'sp-logs',
+          direction: 'horizontal',
+          ratio: 0.5,
+          first: makePane('p4', 's4', 'log-a'),
+          second: makePane('p5', 's5', 'log-b'),
+        },
+        activePaneId: 'p5',
+      },
+    ];
+
+    const json = serializeLiveWindowLayout(tabs, 'tab-secondary', {
+      'tab-cluster': 'p2',
+      'tab-secondary': 'p5',
+    });
+
+    // Simulate reload: s3 exited, s5 moved to another window, s6 is a new orphan session on this window
+    const liveSessions: SessionInfo[] = [
+      makeSession({ sessionId: 's1', title: 'web-01', ownerWindow: 'main' }),
+      makeSession({ sessionId: 's2', title: 'web-02', ownerWindow: 'main' }),
+      makeSession({ sessionId: 's4', title: 'log-a', ownerWindow: 'main' }),
+      makeSession({ sessionId: 's6', title: 'orphan-shell', ownerWindow: 'main' }),
+    ];
+
+    const rec = recoverLiveWindowLayout(json, liveSessions);
+    expect(rec.recoveredFromLayout).toBe(true);
+    expect(rec.activeTabId).toBe('tab-secondary');
+    expect(rec.tabs).toHaveLength(3);
+
+    // Tab 1: inner split [s2 | s3(dead)] collapsed to p2, outer split [p1 | p2] kept ratio 0.62 & zoom p2
+    expect(rec.tabs[0].customTitle).toBe('PROD Web');
+    expect(rec.tabs[0].envTag).toBe('prod');
+    expect(rec.tabs[0].pinned).toBe(true);
+    expect(rec.tabs[0].mcpGroupPath).toBe('prod/web');
+    expect(rec.tabs[0].activePaneId).toBe('p2');
+    expect(rec.zoomedPaneByTab['tab-cluster']).toBe('p2');
+    expect(rec.tabs[0].root.kind).toBe('split');
+    if (rec.tabs[0].root.kind === 'split') {
+      expect(rec.tabs[0].root.ratio).toBeCloseTo(0.62, 3);
+      expect(rec.tabs[0].root.first.kind === 'pane' && rec.tabs[0].root.first.sessionId).toBe('s1');
+      expect(rec.tabs[0].root.second.kind === 'pane' && rec.tabs[0].root.second.sessionId).toBe('s2');
+    }
+
+    // Tab 2: s5 detached -> collapsed cleanly to single pane p4, activePaneId repaired to p4, zoom cleared
+    expect(rec.tabs[1].root.kind).toBe('pane');
+    expect(rec.tabs[1].activePaneId).toBe('p4');
+    expect(rec.zoomedPaneByTab['tab-secondary']).toBeUndefined();
+
+    // Tab 3: orphan s6 appended -> zero session loss
+    expect(collectPanes(rec.tabs[2].root).map((p) => p.sessionId)).toEqual(['s6']);
+  });
+
+  it('gracefully handles corrupt live layout JSON and deduplicates repeated session IDs', () => {
+    const live = [
+      makeSession({ sessionId: 'sa', title: 'a', ownerWindow: 'win-1' }),
+      makeSession({ sessionId: 'sb', title: 'b', ownerWindow: 'win-1' }),
+    ];
+    const corrupt = recoverLiveWindowLayout('{broken-json', live);
+    expect(corrupt.recoveredFromLayout).toBe(false);
+    expect(corrupt.tabs).toHaveLength(2);
+    expect(corrupt.tabs.flatMap((t) => collectPanes(t.root).map((p) => p.sessionId))).toEqual([
+      'sa',
+      'sb',
+    ]);
+
+    // Duplicate sessionId in snapshot must be deduplicated
+    const dupJson = JSON.stringify({
+      version: 1,
+      activeTabId: 't1',
+      tabs: [
+        {
+          id: 't1',
+          title: 'dup',
+          activePaneId: 'p1',
+          root: {
+            kind: 'split',
+            id: 'sp',
+            direction: 'horizontal',
+            ratio: 0.5,
+            first: { kind: 'pane', id: 'p1', sessionId: 'sa', title: 'a1' },
+            second: { kind: 'pane', id: 'p2', sessionId: 'sa', title: 'a2' },
+          },
+        },
+      ],
+    });
+    const dedup = recoverLiveWindowLayout(dupJson, live);
+    expect(dedup.tabs[0].root.kind).toBe('pane');
+    expect(dedup.tabs).toHaveLength(2);
+    expect(dedup.tabs.flatMap((t) => collectPanes(t.root).map((p) => p.sessionId))).toEqual([
+      'sa',
+      'sb',
+    ]);
   });
 });

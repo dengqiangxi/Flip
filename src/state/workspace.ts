@@ -1,6 +1,9 @@
 import type {
   EnvTag,
+  LiveLayoutNode,
+  LiveWindowLayoutDoc,
   PaneNode,
+  SessionInfo,
   SplitDirection,
   SplitDropPlacement,
   SplitNode,
@@ -438,5 +441,192 @@ export function buildSplitRecordingLayout(
       second: right.layout,
     },
     logIds: [...left.logIds, ...right.logIds],
+  };
+}
+
+function toLiveLayoutNode(node: SplitNode): LiveLayoutNode {
+  if (node.kind === 'pane') {
+    return {
+      kind: 'pane',
+      id: node.id,
+      sessionId: node.sessionId,
+      title: node.title,
+    };
+  }
+  return {
+    kind: 'split',
+    id: node.id,
+    direction: node.direction,
+    ratio: Number(Math.min(0.85, Math.max(0.15, node.ratio)).toFixed(4)),
+    first: toLiveLayoutNode(node.first),
+    second: toLiveLayoutNode(node.second),
+  };
+}
+
+/**
+ * Serialize this window's live tab + split tree (bound by real `sessionId`) for RAM-only
+ * WebView reload recovery (v0.2 M4). Isolated per window by the Rust backend.
+ */
+export function serializeLiveWindowLayout(
+  tabs: TabState[],
+  activeTabId: string,
+  zoomedPaneByTab?: Record<string, string | null>,
+): string {
+  const doc: LiveWindowLayoutDoc = {
+    version: 1,
+    activeTabId,
+    tabs: tabs.map((t) => {
+      const panes = collectPanes(t.root);
+      const rawZoom = zoomedPaneByTab?.[t.id] ?? null;
+      const zoomedPaneId =
+        rawZoom && panes.length > 1 && panes.some((p) => p.id === rawZoom) ? rawZoom : undefined;
+      return {
+        id: t.id,
+        title: t.title,
+        ...(t.customTitle ? { customTitle: t.customTitle } : {}),
+        activePaneId: t.activePaneId,
+        ...(t.envTag ? { envTag: t.envTag } : {}),
+        ...(t.pinned ? { pinned: true } : {}),
+        ...(t.mcpGroupPath ? { mcpGroupPath: t.mcpGroupPath } : {}),
+        ...(zoomedPaneId ? { zoomedPaneId } : {}),
+        root: toLiveLayoutNode(t.root),
+      };
+    }),
+  };
+  return JSON.stringify(doc);
+}
+
+function hydrateLiveLayoutNode(
+  node: LiveLayoutNode,
+  liveById: Map<string, SessionInfo>,
+  claimed: Set<string>,
+): SplitNode | null {
+  if (!node || typeof node !== 'object') return null;
+  if (node.kind === 'pane') {
+    const sess = liveById.get(node.sessionId);
+    if (!sess || claimed.has(node.sessionId)) return null;
+    claimed.add(node.sessionId);
+    return {
+      kind: 'pane',
+      id: node.id || nextUiId('pane'),
+      sessionId: sess.sessionId,
+      title: node.title || sess.title,
+    };
+  }
+  if (node.kind === 'split') {
+    const first = hydrateLiveLayoutNode(node.first, liveById, claimed);
+    const second = hydrateLiveLayoutNode(node.second, liveById, claimed);
+    if (!first && !second) return null;
+    if (!first) return second;
+    if (!second) return first;
+    const rawRatio = typeof node.ratio === 'number' && Number.isFinite(node.ratio) ? node.ratio : 0.5;
+    return {
+      kind: 'split',
+      id: node.id || nextUiId('split'),
+      direction: node.direction === 'vertical' ? 'vertical' : 'horizontal',
+      ratio: Math.min(0.85, Math.max(0.15, rawRatio)),
+      first,
+      second,
+    };
+  }
+  return null;
+}
+
+export interface RecoveredLiveWindowLayout {
+  tabs: TabState[];
+  activeTabId: string;
+  zoomedPaneByTab: Record<string, string | null>;
+  recoveredFromLayout: boolean;
+}
+
+/**
+ * Recover this window's split trees after a WebView reload:
+ * - Matches only sessions present in `windowLiveSessions` (already filtered to this window).
+ * - Automatically collapses single-survivor split nodes cleanly.
+ * - Preserves split ratios, active pane, zoomed pane, envTag, pinned, and customTitle.
+ * - Appends any unclaimed live sessions owned by this window as tabs at the end (zero session loss).
+ */
+export function recoverLiveWindowLayout(
+  layoutJson: string | null,
+  windowLiveSessions: SessionInfo[],
+): RecoveredLiveWindowLayout {
+  const liveById = new Map<string, SessionInfo>();
+  for (const s of windowLiveSessions) {
+    liveById.set(s.sessionId, s);
+  }
+  const claimed = new Set<string>();
+  const tabs: TabState[] = [];
+  const zoomedPaneByTab: Record<string, string | null> = {};
+  let parsedActiveTabId = '';
+  let recoveredFromLayout = false;
+
+  if (layoutJson) {
+    try {
+      const parsed = JSON.parse(layoutJson) as LiveWindowLayoutDoc;
+      if (parsed && parsed.version === 1 && Array.isArray(parsed.tabs)) {
+        parsedActiveTabId = typeof parsed.activeTabId === 'string' ? parsed.activeTabId : '';
+        for (const tSpec of parsed.tabs) {
+          if (!tSpec || !tSpec.root) continue;
+          const root = hydrateLiveLayoutNode(tSpec.root, liveById, claimed);
+          if (!root) continue;
+          const survivingPanes = collectPanes(root);
+          const tabId = tSpec.id || nextUiId('tab');
+          const activePaneId = survivingPanes.some((p) => p.id === tSpec.activePaneId)
+            ? tSpec.activePaneId
+            : survivingPanes[0].id;
+          if (
+            tSpec.zoomedPaneId &&
+            survivingPanes.length > 1 &&
+            survivingPanes.some((p) => p.id === tSpec.zoomedPaneId)
+          ) {
+            zoomedPaneByTab[tabId] = tSpec.zoomedPaneId;
+          }
+          tabs.push({
+            id: tabId,
+            title: tSpec.title || survivingPanes[0].title,
+            customTitle: tSpec.customTitle || undefined,
+            root,
+            activePaneId,
+            envTag: tSpec.envTag || undefined,
+            pinned: Boolean(tSpec.pinned),
+            mcpGroupPath: tSpec.mcpGroupPath ?? null,
+          });
+        }
+        if (tabs.length > 0) {
+          recoveredFromLayout = true;
+        }
+      }
+    } catch {
+      // Ignore corrupt live snapshot and fall back to appending live sessions
+    }
+  }
+
+  // Append any orphan live sessions owned by this window so zero sessions are ever lost
+  for (const s of windowLiveSessions) {
+    if (claimed.has(s.sessionId)) continue;
+    claimed.add(s.sessionId);
+    const pane: PaneNode = {
+      kind: 'pane',
+      id: nextUiId('pane'),
+      sessionId: s.sessionId,
+      title: s.title,
+    };
+    tabs.push({
+      id: nextUiId('tab'),
+      title: s.title,
+      root: pane,
+      activePaneId: pane.id,
+    });
+  }
+
+  const activeTabId = tabs.some((t) => t.id === parsedActiveTabId)
+    ? parsedActiveTabId
+    : tabs[0]?.id ?? '';
+
+  return {
+    tabs,
+    activeTabId,
+    zoomedPaneByTab,
+    recoveredFromLayout,
   };
 }

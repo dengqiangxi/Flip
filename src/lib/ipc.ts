@@ -50,6 +50,8 @@ import type {
   KnownHostRecord,
   KnownHostsImportPreview,
   KnownHostsImportResult,
+  LiveWindowLayoutSaveResult,
+  LiveWindowLayoutSnapshot,
   McpApprovalDecision,
   McpApprovalRequest,
   McpAuditLogRecord,
@@ -1282,6 +1284,20 @@ export function openNewWindow(opts?: {
     x: opts?.x ?? null,
     y: opts?.y ?? null,
   });
+}
+
+export function saveLiveWindowLayout(
+  seq: number,
+  layoutJson: string,
+): Promise<LiveWindowLayoutSaveResult> {
+  return invoke<LiveWindowLayoutSaveResult>('save_live_window_layout', {
+    seq,
+    layoutJson,
+  });
+}
+
+export function getLiveWindowLayout(): Promise<LiveWindowLayoutSnapshot> {
+  return invoke<LiveWindowLayoutSnapshot>('get_live_window_layout');
 }
 
 export function syncWindowTheme(uiBg: string, isLight: boolean): Promise<void> {

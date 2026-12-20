@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -243,6 +243,211 @@ struct SessionRuntime {
     trzsz_hub: Arc<TrzszHub>,
 }
 
+const MAX_LIVE_LAYOUT_JSON_BYTES: usize = 512 * 1024;
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Live in-memory split-tree node persisted across WebView reloads (RAM-only, per-window).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum LiveLayoutNode {
+    Pane {
+        id: String,
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        title: String,
+    },
+    Split {
+        id: String,
+        direction: String,
+        ratio: f64,
+        first: Box<LiveLayoutNode>,
+        second: Box<LiveLayoutNode>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveLayoutTab {
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_title: Option<String>,
+    pub active_pane_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_group_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoomed_pane_id: Option<String>,
+    pub root: LiveLayoutNode,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveWindowLayoutDoc {
+    pub version: u32,
+    pub active_tab_id: String,
+    pub tabs: Vec<LiveLayoutTab>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveWindowLayoutSnapshot {
+    pub window_label: String,
+    pub seq: u64,
+    pub layout_json: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveWindowLayoutSaveResult {
+    pub accepted: bool,
+    pub seq: u64,
+    pub closed: bool,
+    pub pruned_session_ids: Vec<String>,
+}
+
+struct LiveWindowLayoutEntry {
+    seq: u64,
+    layout_json: String,
+    closed: bool,
+}
+
+fn collect_live_pane_ids(node: &LiveLayoutNode, out: &mut Vec<String>) {
+    match node {
+        LiveLayoutNode::Pane { id, .. } => out.push(id.clone()),
+        LiveLayoutNode::Split { first, second, .. } => {
+            collect_live_pane_ids(first, out);
+            collect_live_pane_ids(second, out);
+        }
+    }
+}
+
+fn prune_live_layout_node(
+    node: LiveLayoutNode,
+    is_allowed: &mut dyn FnMut(&str) -> bool,
+    pruned: &mut Vec<String>,
+) -> Option<LiveLayoutNode> {
+    match node {
+        LiveLayoutNode::Pane {
+            id,
+            session_id,
+            title,
+        } => {
+            if is_allowed(&session_id) {
+                Some(LiveLayoutNode::Pane {
+                    id,
+                    session_id,
+                    title,
+                })
+            } else {
+                pruned.push(session_id);
+                None
+            }
+        }
+        LiveLayoutNode::Split {
+            id,
+            direction,
+            ratio,
+            first,
+            second,
+        } => {
+            let next_first = prune_live_layout_node(*first, is_allowed, pruned);
+            let next_second = prune_live_layout_node(*second, is_allowed, pruned);
+            match (next_first, next_second) {
+                (None, None) => None,
+                (Some(f), None) => Some(f),
+                (None, Some(s)) => Some(s),
+                (Some(f), Some(s)) => {
+                    let clamped_ratio = if ratio.is_finite() {
+                        ratio.clamp(0.15, 0.85)
+                    } else {
+                        0.5
+                    };
+                    let norm_dir = if direction == "vertical" {
+                        "vertical".to_string()
+                    } else {
+                        "horizontal".to_string()
+                    };
+                    Some(LiveLayoutNode::Split {
+                        id,
+                        direction: norm_dir,
+                        ratio: clamped_ratio,
+                        first: Box::new(f),
+                        second: Box::new(s),
+                    })
+                }
+            }
+        }
+    }
+}
+
+fn sanitize_live_layout_doc(
+    doc: LiveWindowLayoutDoc,
+    mut is_allowed: impl FnMut(&str) -> bool,
+) -> (LiveWindowLayoutDoc, Vec<String>) {
+    let mut seen_sessions: HashSet<String> = HashSet::new();
+    let mut pruned = Vec::new();
+    let mut tabs = Vec::with_capacity(doc.tabs.len());
+
+    let mut check = |sid: &str| {
+        if !is_allowed(sid) {
+            return false;
+        }
+        seen_sessions.insert(sid.to_string())
+    };
+
+    for tab in doc.tabs {
+        let Some(root) = prune_live_layout_node(tab.root, &mut check, &mut pruned) else {
+            continue;
+        };
+        let mut pane_ids = Vec::new();
+        collect_live_pane_ids(&root, &mut pane_ids);
+        let active_pane_id = if pane_ids.iter().any(|p| p == &tab.active_pane_id) {
+            tab.active_pane_id
+        } else {
+            pane_ids.first().cloned().unwrap_or_default()
+        };
+        let zoomed_pane_id = if pane_ids.len() > 1 {
+            tab.zoomed_pane_id
+                .filter(|zp| pane_ids.iter().any(|p| p == zp))
+        } else {
+            None
+        };
+        tabs.push(LiveLayoutTab {
+            id: tab.id,
+            title: tab.title,
+            custom_title: tab.custom_title,
+            active_pane_id,
+            env_tag: tab.env_tag,
+            pinned: tab.pinned,
+            mcp_group_path: tab.mcp_group_path,
+            zoomed_pane_id,
+            root,
+        });
+    }
+
+    let active_tab_id = if tabs.iter().any(|t| t.id == doc.active_tab_id) {
+        doc.active_tab_id
+    } else {
+        tabs.first().map(|t| t.id.clone()).unwrap_or_default()
+    };
+
+    (
+        LiveWindowLayoutDoc {
+            version: 1,
+            active_tab_id,
+            tabs,
+        },
+        pruned,
+    )
+}
+
 /// Manages local PTY and SSH sessions with per-session panic isolation,
 /// 2 MiB atomic-attach ring buffers, ack-driven backpressure, 1 MiB bounded input queues,
 /// async interactive auth prompts, connection logs, shell integration OSC tracking,
@@ -262,6 +467,9 @@ pub struct SessionManager {
     /// Subject-scoped temporary protection unlocks (`session_id -> expires_at`).
     /// Strictly limited to `HumanGui` actions — NEVER expands external MCP client permissions!
     temp_unlocks: Mutex<HashMap<String, Instant>>,
+    /// Per-window live split layout snapshots keyed by `window.label()` (RAM-only, v0.2 M4).
+    /// Lock ordering: ALWAYS acquire `live_window_layouts` before `sessions` / `rt.owner_window`.
+    live_window_layouts: Mutex<HashMap<String, LiveWindowLayoutEntry>>,
 }
 
 impl Default for SessionManager {
@@ -289,6 +497,7 @@ impl SessionManager {
             integration_assets: Mutex::new(None),
             reconnect_base_delay_ms: AtomicU64::new(1000),
             temp_unlocks: Mutex::new(HashMap::new()),
+            live_window_layouts: Mutex::new(HashMap::new()),
         }
     }
 
@@ -2334,8 +2543,7 @@ impl SessionManager {
         let rt = self.get_runtime(session_id)?;
         let attach_token = rt.attach_seq.fetch_add(1, Ordering::AcqRel) + 1;
         if let Some(lbl) = window_label {
-            *rt.owner_window.lock().unwrap() = Some(lbl.to_string());
-            rt.info.lock().unwrap().owner_window = Some(lbl.to_string());
+            self.assign_session_owner_atomic(&rt, session_id, lbl);
         }
         let (snapshot, receiver) = rt.buffer.attach();
         rt.inflight_bytes.store(0, Ordering::Release);
@@ -2359,15 +2567,222 @@ impl SessionManager {
         })
     }
 
+    /// Assign initial `owner_window` right when a Tauri window creates a session so there is no
+    /// transient `owner_window == None` race before `session_attach` runs.
+    pub fn set_initial_session_owner(
+        &self,
+        session_id: &str,
+        window_label: &str,
+    ) -> FlipResult<SessionInfo> {
+        let rt = self.get_runtime(session_id)?;
+        let _layouts = self.live_window_layouts.lock().unwrap();
+        let mut owner = rt.owner_window.lock().unwrap();
+        if owner.is_none() {
+            *owner = Some(window_label.to_string());
+            let mut info = rt.info.lock().unwrap();
+            info.owner_window = Some(window_label.to_string());
+            return Ok(info.clone());
+        }
+        Ok(rt.info.lock().unwrap().clone())
+    }
+
+    fn assign_session_owner_atomic(
+        &self,
+        rt: &Arc<SessionRuntime>,
+        session_id: &str,
+        new_window_label: &str,
+    ) {
+        // Strict lock order: live_window_layouts -> rt.owner_window -> rt.info
+        let mut layouts = self.live_window_layouts.lock().unwrap();
+        let prev_owner = {
+            let mut owner = rt.owner_window.lock().unwrap();
+            let prev = owner.clone();
+            if prev.as_deref() != Some(new_window_label) {
+                *owner = Some(new_window_label.to_string());
+                rt.info.lock().unwrap().owner_window = Some(new_window_label.to_string());
+            }
+            prev
+        };
+
+        // Determine source window that may hold `session_id` in its live layout snapshot.
+        // Sessions created before explicit attachment (e.g. MCP-opened) live in `"main"`.
+        let source_label = prev_owner.as_deref().unwrap_or("main");
+        if source_label != new_window_label
+            && let Some(entry) = layouts.get_mut(source_label)
+            && !entry.closed
+        {
+            let mut removed_any = false;
+            if !entry.layout_json.is_empty()
+                && let Ok(doc) = serde_json::from_str::<LiveWindowLayoutDoc>(&entry.layout_json)
+            {
+                let (sanitized, pruned) = sanitize_live_layout_doc(doc, |sid| sid != session_id);
+                if !pruned.is_empty() {
+                    removed_any = true;
+                    entry.layout_json = if sanitized.tabs.is_empty() {
+                        String::new()
+                    } else {
+                        serde_json::to_string(&sanitized).unwrap_or_default()
+                    };
+                }
+            }
+            // Atomically bump source window seq whenever a session leaves it (or was pruned from its snapshot)
+            // so any in-flight stale debounced save from the source window is rejected.
+            if removed_any || prev_owner.is_some() {
+                entry.seq = entry.seq.saturating_add(1);
+            }
+        }
+    }
+
     pub fn transfer_session_owner(
         &self,
         session_id: &str,
         new_window_label: &str,
     ) -> FlipResult<()> {
         let rt = self.get_runtime(session_id)?;
-        *rt.owner_window.lock().unwrap() = Some(new_window_label.to_string());
-        rt.info.lock().unwrap().owner_window = Some(new_window_label.to_string());
+        self.assign_session_owner_atomic(&rt, session_id, new_window_label);
         Ok(())
+    }
+
+    fn session_belongs_to_window(&self, session_id: &str, window_label: &str) -> bool {
+        let rt = {
+            let guard = self.sessions.lock().unwrap();
+            guard.get(session_id).cloned()
+        };
+        let Some(rt) = rt else {
+            return false;
+        };
+        let owner = rt.owner_window.lock().unwrap();
+        match owner.as_deref() {
+            Some(lbl) => lbl == window_label,
+            None => window_label == "main",
+        }
+    }
+
+    /// Save the live split-tree snapshot for `window_label` (RAM-only, isolated per window).
+    /// - Rejects writes after `mark_window_closed(window_label)`.
+    /// - Enforces strictly increasing `seq > current.seq` (rejects stale or equal `seq`).
+    /// - Validates every `sessionId` ownership against `window_label` and prunes cross-window or missing nodes.
+    pub fn save_live_window_layout(
+        &self,
+        window_label: &str,
+        seq: u64,
+        layout_json: &str,
+    ) -> FlipResult<LiveWindowLayoutSaveResult> {
+        let lbl = window_label.trim();
+        if lbl.is_empty() {
+            return Err(FlipError::InvalidArgument("window_label cannot be empty".into()));
+        }
+        if layout_json.len() > MAX_LIVE_LAYOUT_JSON_BYTES {
+            return Err(FlipError::InvalidArgument(format!(
+                "live layout snapshot exceeds {MAX_LIVE_LAYOUT_JSON_BYTES} bytes"
+            )));
+        }
+        let doc: LiveWindowLayoutDoc = serde_json::from_str(layout_json)
+            .map_err(|e| FlipError::InvalidArgument(format!("invalid live layout JSON: {e}")))?;
+        if doc.version != 1 {
+            return Err(FlipError::InvalidArgument(format!(
+                "unsupported live layout version: {}",
+                doc.version
+            )));
+        }
+
+        // Strict lock order: live_window_layouts -> sessions -> rt.owner_window
+        let mut layouts = self.live_window_layouts.lock().unwrap();
+        let entry = layouts.entry(lbl.to_string()).or_insert_with(|| LiveWindowLayoutEntry {
+            seq: 0,
+            layout_json: String::new(),
+            closed: false,
+        });
+
+        if entry.closed {
+            return Ok(LiveWindowLayoutSaveResult {
+                accepted: false,
+                seq: entry.seq,
+                closed: true,
+                pruned_session_ids: Vec::new(),
+            });
+        }
+        if seq <= entry.seq {
+            return Ok(LiveWindowLayoutSaveResult {
+                accepted: false,
+                seq: entry.seq,
+                closed: false,
+                pruned_session_ids: Vec::new(),
+            });
+        }
+
+        let (sanitized, pruned) =
+            sanitize_live_layout_doc(doc, |sid| self.session_belongs_to_window(sid, lbl));
+        entry.seq = seq;
+        entry.layout_json = if sanitized.tabs.is_empty() {
+            String::new()
+        } else {
+            serde_json::to_string(&sanitized)
+                .map_err(|e| FlipError::Storage(format!("serialize live layout failed: {e}")))?
+        };
+
+        Ok(LiveWindowLayoutSaveResult {
+            accepted: true,
+            seq: entry.seq,
+            closed: false,
+            pruned_session_ids: pruned,
+        })
+    }
+
+    /// Retrieve the latest live split-tree snapshot and authoritative `seq` for `window_label`.
+    /// Cross-window or closed sessions are pruned on read as well.
+    pub fn get_live_window_layout(&self, window_label: &str) -> LiveWindowLayoutSnapshot {
+        let lbl = window_label.trim();
+        let mut layouts = self.live_window_layouts.lock().unwrap();
+        let Some(entry) = layouts.get_mut(lbl) else {
+            return LiveWindowLayoutSnapshot {
+                window_label: lbl.to_string(),
+                seq: 0,
+                layout_json: None,
+            };
+        };
+        if entry.closed || entry.layout_json.is_empty() {
+            return LiveWindowLayoutSnapshot {
+                window_label: lbl.to_string(),
+                seq: entry.seq,
+                layout_json: None,
+            };
+        }
+        let cleaned = match serde_json::from_str::<LiveWindowLayoutDoc>(&entry.layout_json) {
+            Ok(doc) => {
+                let (sanitized, _) =
+                    sanitize_live_layout_doc(doc, |sid| self.session_belongs_to_window(sid, lbl));
+                if sanitized.tabs.is_empty() {
+                    None
+                } else {
+                    serde_json::to_string(&sanitized).ok()
+                }
+            }
+            Err(_) => None,
+        };
+        LiveWindowLayoutSnapshot {
+            window_label: lbl.to_string(),
+            seq: entry.seq,
+            layout_json: cleaned,
+        }
+    }
+
+    /// Mark a destroyed window closed so any late debounced layout writes are rejected
+    /// and its in-memory layout snapshot is wiped immediately.
+    pub fn mark_window_closed(&self, window_label: &str) {
+        let lbl = window_label.trim();
+        if lbl.is_empty() {
+            return;
+        }
+        let mut layouts = self.live_window_layouts.lock().unwrap();
+        let entry = layouts.entry(lbl.to_string()).or_insert_with(|| LiveWindowLayoutEntry {
+            seq: 0,
+            layout_json: String::new(),
+            closed: true,
+        });
+        entry.seq = entry.seq.saturating_add(1);
+        entry.layout_json.clear();
+        entry.closed = true;
     }
 
     pub fn close_sessions_for_window(&self, window_label: &str) -> usize {

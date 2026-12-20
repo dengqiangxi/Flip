@@ -820,6 +820,7 @@ const zhCN = {
   'settings.sftpAutoBackupAlways': '所有环境开启',
   'settings.sftpAutoBackupNever': '关闭自动备份',
   'settings.sftpMaxBackups': '单文件保留最大隐藏备份数',
+  'palette.reloadWebview': '重载当前窗口界面（保留会话与分屏）',
 } as const;
 
 export type I18nKey = keyof typeof zhCN;
@@ -1644,6 +1645,7 @@ const en: Record<I18nKey, string> = {
   'settings.sftpAutoBackupAlways': 'Always (All Environments)',
   'settings.sftpAutoBackupNever': 'Disabled',
   'settings.sftpMaxBackups': 'Max Hidden Backups Per Remote File',
+  'palette.reloadWebview': 'Reload Window UI (Keep Sessions & Splits)',
 };
 
 const dict: Record<Locale, Record<I18nKey, string>> = {

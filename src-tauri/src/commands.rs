@@ -53,8 +53,8 @@ use flip_core::recording::{
 use flip_core::redact::{RedactionResult, redact_text};
 use flip_core::serial::{SerialConnectRequest, SerialPortInfo, list_serial_ports};
 use flip_core::session::{
-    AutomatedInputDispatchResult, AutomatedInputOrigin, MAX_FRAME_BYTES, SessionInfo,
-    SessionManager,
+    AutomatedInputDispatchResult, AutomatedInputOrigin, LiveWindowLayoutSaveResult,
+    LiveWindowLayoutSnapshot, MAX_FRAME_BYTES, SessionInfo, SessionManager,
 };
 use flip_core::sftp::{
     DEFAULT_EDITOR_MAX_BYTES, RemoteEditHandle, RemoteTextFile, SaveRemoteEditResult,
@@ -569,6 +569,7 @@ pub async fn create_local_session(
     cols: Option<u16>,
     rows: Option<u16>,
     private_mode: Option<bool>,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<SessionInfo, FlipErrorPayload> {
     let settings = state.store.get_settings().ok();
@@ -600,13 +601,18 @@ pub async fn create_local_session(
         integration_assets: None,
     };
     let info = state.sessions.create_local_session(opts).map_err(map_err)?;
-    tracing::info!(session_id = %info.session_id, shell = %info.shell, "ipc: create_local_session");
+    let info = state
+        .sessions
+        .set_initial_session_owner(&info.session_id, window.label())
+        .unwrap_or(info);
+    tracing::info!(session_id = %info.session_id, shell = %info.shell, window = %window.label(), "ipc: create_local_session");
     Ok(info)
 }
 
 #[tauri::command]
 pub async fn connect_ssh_session(
     mut request: SshConnectRequest,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<SessionInfo, FlipErrorPayload> {
     if let Ok(settings) = state.store.get_settings()
@@ -618,7 +624,11 @@ pub async fn connect_ssh_session(
         .sessions
         .create_ssh_session(Arc::clone(&state.store), request)
         .map_err(map_err)?;
-    tracing::info!(session_id = %info.session_id, target = %info.shell, "ipc: connect_ssh_session");
+    let info = state
+        .sessions
+        .set_initial_session_owner(&info.session_id, window.label())
+        .unwrap_or(info);
+    tracing::info!(session_id = %info.session_id, target = %info.shell, window = %window.label(), "ipc: connect_ssh_session");
     Ok(info)
 }
 
@@ -2193,9 +2203,14 @@ pub fn check_mosh_availability_cmd(custom_binary: Option<String>) -> MoshAvailab
 #[tauri::command]
 pub fn connect_mosh_session_cmd(
     request: MoshConnectRequest,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<SessionInfo, FlipErrorPayload> {
-    state.sessions.create_mosh_session(request).map_err(map_err)
+    let info = state.sessions.create_mosh_session(request).map_err(map_err)?;
+    Ok(state
+        .sessions
+        .set_initial_session_owner(&info.session_id, window.label())
+        .unwrap_or(info))
 }
 
 #[tauri::command]
@@ -2228,12 +2243,17 @@ pub async fn discover_tailscale_cmd() -> Result<TailscaleDiscoveryResult, FlipEr
 #[tauri::command]
 pub fn connect_container_session_cmd(
     request: ContainerExecRequest,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<SessionInfo, FlipErrorPayload> {
-    state
+    let info = state
         .sessions
         .create_container_session(request)
-        .map_err(map_err)
+        .map_err(map_err)?;
+    Ok(state
+        .sessions
+        .set_initial_session_owner(&info.session_id, window.label())
+        .unwrap_or(info))
 }
 
 #[tauri::command]
@@ -2244,18 +2264,23 @@ pub fn list_serial_ports_cmd(include_bluetooth: Option<bool>) -> Vec<SerialPortI
 #[tauri::command]
 pub fn connect_serial_session_cmd(
     request: SerialConnectRequest,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<SessionInfo, FlipErrorPayload> {
     #[cfg(unix)]
     {
-        state
+        let info = state
             .sessions
             .create_serial_session(request)
-            .map_err(map_err)
+            .map_err(map_err)?;
+        Ok(state
+            .sessions
+            .set_initial_session_owner(&info.session_id, window.label())
+            .unwrap_or(info))
     }
     #[cfg(not(unix))]
     {
-        let _ = (request, state);
+        let _ = (request, window, state);
         Err(FlipError::InvalidArgument("Serial console is supported on Unix/macOS only".into()).to_payload())
     }
 }
@@ -2843,12 +2868,7 @@ pub fn spawn_secondary_window(
     pos_x: Option<f64>,
     pos_y: Option<f64>,
 ) -> FlipResult<String> {
-    let short_id = flip_core::store::new_uuid_v7()
-        .replace('-', "")
-        .chars()
-        .take(12)
-        .collect::<String>();
-    let label = format!("win-{short_id}");
+    let label = format!("win-{}", flip_core::store::new_uuid_v7());
 
     let mut qs = vec!["windowMode=secondary".to_string()];
     if let Some(ref sid) = detach_session_id
@@ -2946,6 +2966,27 @@ pub fn open_new_window_cmd(
         y,
     )
     .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn save_live_window_layout(
+    seq: u64,
+    layout_json: String,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<LiveWindowLayoutSaveResult, FlipErrorPayload> {
+    state
+        .sessions
+        .save_live_window_layout(window.label(), seq, &layout_json)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn get_live_window_layout(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> LiveWindowLayoutSnapshot {
+    state.sessions.get_live_window_layout(window.label())
 }
 
 // =========================================================================

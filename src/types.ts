@@ -1890,3 +1890,50 @@ export interface AiOutboundPreviewResponse {
   redactionHits: RedactionHit[];
   expiresInSecs: number;
 }
+
+export type LiveLayoutNode =
+  | {
+      kind: 'pane';
+      id: string;
+      sessionId: string;
+      title: string;
+    }
+  | {
+      kind: 'split';
+      id: string;
+      direction: SplitDirection;
+      ratio: number;
+      first: LiveLayoutNode;
+      second: LiveLayoutNode;
+    };
+
+export interface LiveLayoutTab {
+  id: string;
+  title: string;
+  customTitle?: string | null;
+  activePaneId: string;
+  envTag?: EnvTag | null;
+  pinned?: boolean;
+  mcpGroupPath?: string | null;
+  zoomedPaneId?: string | null;
+  root: LiveLayoutNode;
+}
+
+export interface LiveWindowLayoutDoc {
+  version: 1;
+  activeTabId: string;
+  tabs: LiveLayoutTab[];
+}
+
+export interface LiveWindowLayoutSnapshot {
+  windowLabel: string;
+  seq: number;
+  layoutJson: string | null;
+}
+
+export interface LiveWindowLayoutSaveResult {
+  accepted: boolean;
+  seq: number;
+  closed: boolean;
+  prunedSessionIds: string[];
+}
