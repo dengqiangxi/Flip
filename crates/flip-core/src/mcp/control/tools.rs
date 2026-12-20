@@ -431,6 +431,7 @@ impl McpRuntime {
                             client_name: client_name.to_string(),
                         },
                         on_demand_connect,
+                        accept_new_host_keys: false,
                         sample_true_cpu,
                         max_concurrency: DEFAULT_CLUSTER_CONCURRENCY,
                         per_host_timeout: Duration::from_secs(8),
@@ -1579,6 +1580,7 @@ impl McpRuntime {
                             exec_mode,
                             allow_pty_fallback: exec_mode == ClusterExecMode::Auto,
                             on_demand_connect: auto_connect,
+                            accept_new_host_keys: false,
                             strategy: cluster_strategy,
                             fail_fast,
                             max_concurrency: DEFAULT_CLUSTER_CONCURRENCY,
@@ -2375,6 +2377,7 @@ impl McpRuntime {
                             rollback_on_verify_timeout,
                             display_names,
                             keep_new_sftp_open: true,
+                            accept_new_host_keys: false,
                         },
                     )
                     .await

@@ -72,6 +72,9 @@ pub struct ClusterRunRequest {
     pub exec_mode: ClusterExecMode,
     pub allow_pty_fallback: bool,
     pub on_demand_connect: bool,
+    /// GUI-only opt-in Trust-On-First-Use (TOFU) for brand-new unseen host keys (`NotFound` only;
+    /// `Changed` and `@revoked` remain strictly denied, and MCP actors NEVER honor this flag).
+    pub accept_new_host_keys: bool,
     pub strategy: ClusterStrategy,
     pub fail_fast: bool,
     pub max_concurrency: usize,
@@ -839,12 +842,15 @@ impl ClusterManager {
                 reused_session_id = Some(sid);
                 h
             } else if req.on_demand_connect {
+                let allow_tofu =
+                    req.accept_new_host_keys && matches!(req.actor, ClusterActor::HumanGui { .. });
                 match dial_non_interactive_ssh_handle(
                     Arc::clone(&store),
                     hid,
                     "cluster-exec",
                     host_deadline,
                     cancel_rx.clone(),
+                    allow_tofu,
                 )
                 .await
                 {

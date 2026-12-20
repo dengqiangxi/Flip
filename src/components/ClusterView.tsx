@@ -169,8 +169,9 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
   const [selectedSessionIds, setSelectedSessionIds] = useState<string[]>([]);
   const [targetFilter, setTargetFilter] = useState('');
 
-  // Health tab state (GUI defaults to on-demand probing; MCP still defaults to false)
+  // Health tab state (GUI defaults to on-demand probing + GUI-only TOFU for unseen keys; MCP stays strict false)
   const [healthOnDemand, setHealthOnDemand] = useState(true);
+  const [acceptNewHostKeys, setAcceptNewHostKeys] = useState(true);
   const [sampleTrueCpu, setSampleTrueCpu] = useState(false);
   const [healthLoading, setHealthLoading] = useState(false);
   const [healthError, setHealthError] = useState<string | null>(null);
@@ -365,7 +366,7 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
   const isDangerous = trimmedCommand.length > 0 && isDangerousSnippet(trimmedCommand);
   const needsConfirmation =
     prodTargets.length > 0 || protectedHostTargets.length > 0 || isDangerous;
-  const currentConfirmKey = `${targetMode}|${resolvedHosts.map((h) => h.id).join(',')}|${resolvedSessions.map((s) => s.sessionId).join(',')}|${execMode}|${allowPtyFallback ? 1 : 0}|${batchOnDemand ? 1 : 0}|${strategy}|${failFast ? 1 : 0}|${trimmedCommand}`;
+  const currentConfirmKey = `${targetMode}|${resolvedHosts.map((h) => h.id).join(',')}|${resolvedSessions.map((s) => s.sessionId).join(',')}|${execMode}|${allowPtyFallback ? 1 : 0}|${batchOnDemand ? 1 : 0}|${acceptNewHostKeys ? 1 : 0}|${strategy}|${failFast ? 1 : 0}|${trimmedCommand}`;
 
   const visibleHostPickerList = useMemo(() => {
     const q = targetFilter.trim().toLowerCase();
@@ -393,6 +394,7 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
         sessionIds: targetMode === 'sessions' ? resolvedSessions.map((s) => s.sessionId) : null,
         includeSubgroups,
         onDemandConnect: effectiveOnDemand,
+        acceptNewHostKeys,
         sampleTrueCpu,
       });
       setHealthReport(report);
@@ -426,6 +428,7 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
         execMode,
         allowPtyFallback: execMode === 'auto' ? allowPtyFallback : false,
         onDemandConnect: batchOnDemand,
+        acceptNewHostKeys,
         strategy,
         failFast,
         perHostTimeoutSecs: Math.max(2, Math.min(300, timeoutSecs || 30)),
@@ -863,6 +866,15 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
               />
               <span>{t('cluster.onDemandConnect')}</span>
             </label>
+            <label className="cluster-check" title={t('cluster.acceptNewHostKeysHint')}>
+              <input
+                type="checkbox"
+                checked={acceptNewHostKeys}
+                disabled={targetMode === 'sessions' || !healthOnDemand}
+                onChange={(e) => setAcceptNewHostKeys(e.target.checked)}
+              />
+              <span>{t('cluster.acceptNewHostKeys')}</span>
+            </label>
             <label className="cluster-check" title={t('cluster.sampleTrueCpuHint')}>
               <input
                 type="checkbox"
@@ -1209,14 +1221,25 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
               </label>
 
               {targetMode !== 'sessions' && (
-                <label className="cluster-check" title={t('cluster.onDemandHint')}>
-                  <input
-                    type="checkbox"
-                    checked={batchOnDemand}
-                    onChange={(e) => setBatchOnDemand(e.target.checked)}
-                  />
-                  <span>{t('cluster.onDemandConnect')}</span>
-                </label>
+                <>
+                  <label className="cluster-check" title={t('cluster.onDemandHint')}>
+                    <input
+                      type="checkbox"
+                      checked={batchOnDemand}
+                      onChange={(e) => setBatchOnDemand(e.target.checked)}
+                    />
+                    <span>{t('cluster.onDemandConnect')}</span>
+                  </label>
+                  <label className="cluster-check" title={t('cluster.acceptNewHostKeysHint')}>
+                    <input
+                      type="checkbox"
+                      checked={acceptNewHostKeys}
+                      disabled={!batchOnDemand}
+                      onChange={(e) => setAcceptNewHostKeys(e.target.checked)}
+                    />
+                    <span>{t('cluster.acceptNewHostKeys')}</span>
+                  </label>
+                </>
               )}
 
               {execMode === 'auto' && (
@@ -1792,6 +1815,8 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
           targetMode={targetMode}
           includeSubgroups={includeSubgroups}
           resolvedHosts={resolvedHosts}
+          acceptNewHostKeys={acceptNewHostKeys}
+          onChangeAcceptNewHostKeys={setAcceptNewHostKeys}
           t={t}
           onSwitchToGroupMode={() => setTargetMode('group')}
           onNotify={onNotify}

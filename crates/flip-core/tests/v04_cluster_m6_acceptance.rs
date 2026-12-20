@@ -323,6 +323,7 @@ async fn v4_m6_drop_before_success_alt_screen_guard_mixed_channels_deadline_and_
                 exec_mode: ClusterExecMode::Auto,
                 allow_pty_fallback: true,
                 on_demand_connect: true,
+                accept_new_host_keys: false,
                 strategy: ClusterStrategy::Parallel,
                 fail_fast: false,
                 max_concurrency: 4,
@@ -373,6 +374,7 @@ async fn v4_m6_drop_before_success_alt_screen_guard_mixed_channels_deadline_and_
                 exec_mode: ClusterExecMode::Auto,
                 allow_pty_fallback: true,
                 on_demand_connect: false,
+                accept_new_host_keys: false,
                 strategy: ClusterStrategy::Parallel,
                 fail_fast: false,
                 max_concurrency: 4,
@@ -424,6 +426,7 @@ async fn v4_m6_drop_before_success_alt_screen_guard_mixed_channels_deadline_and_
                 exec_mode: ClusterExecMode::Auto,
                 allow_pty_fallback: true,
                 on_demand_connect: true,
+                accept_new_host_keys: false,
                 strategy: ClusterStrategy::Parallel,
                 fail_fast: false,
                 max_concurrency: 4,
@@ -478,6 +481,7 @@ async fn v4_m6_drop_before_success_alt_screen_guard_mixed_channels_deadline_and_
                 exec_mode: ClusterExecMode::ExecOnly,
                 allow_pty_fallback: false,
                 on_demand_connect: true,
+                accept_new_host_keys: false,
                 strategy: ClusterStrategy::Serial,
                 fail_fast: false,
                 max_concurrency: 1,
@@ -554,6 +558,7 @@ async fn v4_m6_drop_before_success_alt_screen_guard_mixed_channels_deadline_and_
                 exec_mode: ClusterExecMode::InteractivePty,
                 allow_pty_fallback: false,
                 on_demand_connect: false,
+                accept_new_host_keys: false,
                 strategy: ClusterStrategy::Parallel,
                 fail_fast: false,
                 max_concurrency: 2,
@@ -840,6 +845,7 @@ async fn v4_m6_pending_verify_distinguishes_unchanged_and_external_divergence() 
                 rollback_on_verify_timeout: false,
                 display_names: HashMap::new(),
                 keep_new_sftp_open: false,
+                accept_new_host_keys: false,
             },
         )
         .await
@@ -1032,6 +1038,7 @@ async fn cr_on_demand_ssh_dial_respects_per_host_timeout_and_cancel_without_hang
                 exec_mode: ClusterExecMode::ExecOnly,
                 allow_pty_fallback: false,
                 on_demand_connect: true,
+                accept_new_host_keys: false,
                 strategy: ClusterStrategy::Parallel,
                 fail_fast: false,
                 max_concurrency: 4,
@@ -1076,6 +1083,7 @@ async fn cr_on_demand_ssh_dial_respects_per_host_timeout_and_cancel_without_hang
                 exec_mode: ClusterExecMode::ExecOnly,
                 allow_pty_fallback: false,
                 on_demand_connect: true,
+                accept_new_host_keys: false,
                 strategy: ClusterStrategy::Parallel,
                 fail_fast: false,
                 max_concurrency: 4,
@@ -1106,6 +1114,7 @@ async fn cr_on_demand_ssh_dial_respects_per_host_timeout_and_cancel_without_hang
         Arc::clone(&frozen),
         ClusterHealthRequest {
             on_demand_connect: true,
+                accept_new_host_keys: false,
             per_host_timeout: Duration::from_millis(250),
             ..Default::default()
         },
@@ -1177,6 +1186,7 @@ async fn cr_patch_execute_enforces_total_deadline_and_caps_prepared_cache() {
                     rollback_on_verify_timeout: false,
                     display_names: HashMap::new(),
                     keep_new_sftp_open: false,
+                accept_new_host_keys: false,
                 },
             )
             .await
@@ -1293,4 +1303,186 @@ async fn cr_pty_lock_wait_honors_cancel_and_timeout_immediately() {
 
     drop(_held_guard);
     sessions.close_all();
+}
+
+#[tokio::test]
+async fn cr_gui_only_tofu_accepts_unseen_key_but_blocks_changed_key_and_mcp() {
+    let dir = TempDirGuard::new("cr-tofu");
+    let store = make_store(&dir);
+    let sessions = Arc::new(SessionManager::new());
+
+    let (port1, _, _) = start_m6_ssh(&dir.0, "tofu1", M6ServerMode::ExecStaticDelay { delay_ms: 0 }).await;
+    let (port2, _, _) = start_m6_ssh(&dir.0, "tofu2", M6ServerMode::ExecStaticDelay { delay_ms: 0 }).await;
+
+    let alias = format!("tofu-alias-{}", &new_uuid_v7()[..8]);
+    let host = store
+        .save_host(&HostInput {
+            label: "tofu-node-01".into(),
+            address: "127.0.0.1".into(),
+            port: port1,
+            environment: Some(HostEnvironment::Prod),
+            protection_mode: Some(HostProtectionMode::Standard),
+            password: Some("testpw".into()),
+            ssh_config: SshConfigData {
+                username: Some("tester".into()),
+                strict_host_key_checking: Some(true),
+                host_key_alias: Some(alias.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    let frozen1 = Arc::new(FrozenTargetSet::from_hosts(&store, std::slice::from_ref(&host)).unwrap());
+    let mgr = Arc::new(ClusterManager::new());
+
+    let mk_req = |actor: ClusterActor, accept_new: bool| ClusterRunRequest {
+        task_id: None,
+        owner_window: "main".into(),
+        actor,
+        op_kind: ClusterOperationKind::CommandExec,
+        command: "uname".into(),
+        exec_mode: ClusterExecMode::ExecOnly,
+        allow_pty_fallback: false,
+        on_demand_connect: true,
+        accept_new_host_keys: accept_new,
+        strategy: ClusterStrategy::Parallel,
+        fail_fast: false,
+        max_concurrency: 4,
+        per_host_timeout: Duration::from_secs(5),
+        total_deadline: None,
+        max_bytes_per_host: 4096,
+        strip_ansi: true,
+        task_auth: None,
+    };
+
+    // 1. GUI with accept_new_host_keys=false -> blocked with NeedsManualAuth (new host key)
+    let out_strict = mgr
+        .run_task(
+            Arc::clone(&store),
+            Arc::clone(&sessions),
+            Arc::clone(&frozen1),
+            mk_req(
+                ClusterActor::HumanGui {
+                    owner_window: "main".into(),
+                },
+                false,
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(out_strict.report.results[0].status, ClusterHostStatus::NeedsManualAuth);
+    assert!(
+        out_strict.report.results[0]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("new host key verification required")
+    );
+
+    // 2. MCP actor with accept_new_host_keys=true -> STILL blocked! MCP NEVER honors TOFU!
+    let out_mcp = mgr
+        .run_task(
+            Arc::clone(&store),
+            Arc::clone(&sessions),
+            Arc::clone(&frozen1),
+            mk_req(
+                ClusterActor::McpClient {
+                    client_id: "c-mcp".into(),
+                    client_name: "codex".into(),
+                },
+                true,
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(out_mcp.report.results[0].status, ClusterHostStatus::NeedsManualAuth);
+
+    // 3. GUI with accept_new_host_keys=true -> accepts unseen key, persists to known_hosts, succeeds!
+    let out_tofu = mgr
+        .run_task(
+            Arc::clone(&store),
+            Arc::clone(&sessions),
+            Arc::clone(&frozen1),
+            mk_req(
+                ClusterActor::HumanGui {
+                    owner_window: "main".into(),
+                },
+                true,
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(
+        out_tofu.report.results[0].status,
+        ClusterHostStatus::Succeeded,
+        "GUI TOFU should accept first-time unseen key: {:?}",
+        out_tofu.report.results[0].error
+    );
+    let saved_kh = store
+        .list_app_known_hosts()
+        .unwrap()
+        .into_iter()
+        .find(|kh| kh.hostnames.contains(&alias))
+        .expect("accepted TOFU host key must be persisted in app known_hosts");
+
+    // 4. Pin srv1's saved key to `[alias]:port2`, then dial srv2 on port2 (DIFFERENT server key -> Changed / MITM):
+    //    GUI with accept_new_host_keys=true MUST STILL BLOCK with NeedsManualAuth!
+    store
+        .upsert_app_known_host(
+            &format!("[{alias}]:{port2}"),
+            "",
+            &saved_kh.key_type,
+            &saved_kh.public_key,
+            "app",
+            false,
+        )
+        .unwrap();
+    let host_mitm = store
+        .save_host(&HostInput {
+            id: Some(host.id.clone()),
+            label: "tofu-node-01".into(),
+            address: "127.0.0.1".into(),
+            port: port2,
+            environment: Some(HostEnvironment::Prod),
+            protection_mode: Some(HostProtectionMode::Standard),
+            password: Some("testpw".into()),
+            ssh_config: SshConfigData {
+                username: Some("tester".into()),
+                strict_host_key_checking: Some(true),
+                host_key_alias: Some(alias.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    let frozen2 = Arc::new(FrozenTargetSet::from_hosts(&store, &[host_mitm]).unwrap());
+    let out_changed = mgr
+        .run_task(
+            Arc::clone(&store),
+            Arc::clone(&sessions),
+            frozen2,
+            mk_req(
+                ClusterActor::HumanGui {
+                    owner_window: "main".into(),
+                },
+                true,
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(
+        out_changed.report.results[0].status,
+        ClusterHostStatus::NeedsManualAuth,
+        "changed host key MUST NEVER be auto-accepted by TOFU: {:?}",
+        out_changed.report.results[0].error
+    );
+    assert!(
+        out_changed.report.results[0]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("host key changed"),
+        "expected changed host key warning, got: {:?}",
+        out_changed.report.results[0].error
+    );
 }

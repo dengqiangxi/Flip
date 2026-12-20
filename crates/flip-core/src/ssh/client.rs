@@ -80,7 +80,30 @@ pub async fn probe_ssh_handle_alive(
 /// immediately with `RECOVERY_NEEDS_MANUAL_AUTH` so the UI surfaces a single manual
 /// "Authenticate & Reconnect" action instead of overlapping modals.
 pub fn make_non_interactive_prompt_requester() -> PromptRequester {
-    Arc::new(move |req: AuthPromptRequest, _responder: oneshot::Sender<AuthPromptResponse>| {
+    make_non_interactive_prompt_requester_inner(false)
+}
+
+/// Create a non-interactive `PromptRequester` with GUI-only Trust-On-First-Use (TOFU / `accept-new`)
+/// enabled for **brand-new unseen** host keys (`AuthPromptKind::Fingerprint` ONLY).
+///
+/// Security invariants preserved:
+/// - `@revoked` keys are hard-denied before `prompt()` is ever called.
+/// - Changed host keys (`AuthPromptKind::FingerprintChanged`) are ALWAYS rejected (`RECOVERY_NEEDS_MANUAL_AUTH`).
+/// - Passwords, 2FA, passphrases, and interactive auth are ALWAYS rejected (`RECOVERY_NEEDS_MANUAL_AUTH`).
+/// - Accepted first-time keys are immediately persisted to `known_hosts` with `replace_existing: false`.
+pub fn make_non_interactive_tofu_prompt_requester() -> PromptRequester {
+    make_non_interactive_prompt_requester_inner(true)
+}
+
+fn make_non_interactive_prompt_requester_inner(accept_new_host_keys: bool) -> PromptRequester {
+    Arc::new(move |req: AuthPromptRequest, responder: oneshot::Sender<AuthPromptResponse>| {
+        if accept_new_host_keys && matches!(&req.kind, AuthPromptKind::Fingerprint { .. }) {
+            let _ = responder.send(AuthPromptResponse::HostKeyDecision {
+                accept: true,
+                replace_existing: false,
+            });
+            return Ok(());
+        }
         let kind_desc = match &req.kind {
             AuthPromptKind::Password { .. } => "password required",
             AuthPromptKind::KeyboardInteractive { .. } => "2FA / keyboard-interactive required",

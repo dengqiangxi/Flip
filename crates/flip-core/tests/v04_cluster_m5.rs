@@ -576,6 +576,7 @@ async fn v4_m5_dual_lifecycle_prepared_patch_rollback_conflict_identity_drift_an
                 rollback_on_verify_timeout: false,
                 display_names: HashMap::new(),
                 keep_new_sftp_open: false,
+                accept_new_host_keys: false,
             },
         )
         .await
@@ -759,6 +760,7 @@ async fn v4_m5_dual_lifecycle_prepared_patch_rollback_conflict_identity_drift_an
                 rollback_on_verify_timeout: false,
                 display_names: HashMap::new(),
                 keep_new_sftp_open: false,
+                accept_new_host_keys: false,
             },
         )
         .await
@@ -821,6 +823,7 @@ async fn v4_m5_dual_lifecycle_prepared_patch_rollback_conflict_identity_drift_an
                 rollback_on_verify_timeout: false,
                 display_names: HashMap::new(),
                 keep_new_sftp_open: false,
+                accept_new_host_keys: false,
             },
         )
         .await
@@ -949,6 +952,7 @@ async fn v4_m5_replace_outcome_unknown_pending_verify_and_verify_timeout_vs_fail
                 rollback_on_verify_timeout: false,
                 display_names: HashMap::new(),
                 keep_new_sftp_open: false,
+                accept_new_host_keys: false,
             },
         )
         .await
@@ -1036,6 +1040,7 @@ async fn v4_m5_replace_outcome_unknown_pending_verify_and_verify_timeout_vs_fail
                 rollback_on_verify_timeout: false, // Default: do NOT auto-rollback on verify timeout!
                 display_names: HashMap::new(),
                 keep_new_sftp_open: false,
+                accept_new_host_keys: false,
             },
         )
         .await
@@ -1100,6 +1105,7 @@ async fn v4_m5_replace_outcome_unknown_pending_verify_and_verify_timeout_vs_fail
                 rollback_on_verify_timeout: false,
                 display_names: HashMap::new(),
                 keep_new_sftp_open: false,
+                accept_new_host_keys: false,
             },
         )
         .await

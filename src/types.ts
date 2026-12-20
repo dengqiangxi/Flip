@@ -2342,6 +2342,7 @@ export interface ClusterHealthCheckCmdInput {
   sessionIds?: string[] | null;
   includeSubgroups?: boolean;
   onDemandConnect?: boolean;
+  acceptNewHostKeys?: boolean;
   sampleTrueCpu?: boolean;
   maxConcurrency?: number;
   perHostTimeoutSecs?: number;
@@ -2358,6 +2359,7 @@ export interface ClusterRunTaskCmdInput {
   execMode?: ClusterExecMode | null;
   allowPtyFallback?: boolean;
   onDemandConnect?: boolean;
+  acceptNewHostKeys?: boolean;
   strategy?: ClusterStrategy;
   failFast?: boolean;
   maxConcurrency?: number;
@@ -2608,6 +2610,7 @@ export interface ClusterPreparePatchCmdInput {
   verifyTimeoutSecs?: number;
   rollbackOnVerifyFail?: boolean;
   rollbackOnVerifyTimeout?: boolean;
+  acceptNewHostKeys?: boolean;
 }
 
 export interface ClusterExecutePatchCmdInput {

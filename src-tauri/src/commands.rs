@@ -3366,6 +3366,7 @@ pub struct ClusterHealthCheckCmdInput {
     pub session_ids: Option<Vec<String>>,
     pub include_subgroups: Option<bool>,
     pub on_demand_connect: Option<bool>,
+    pub accept_new_host_keys: Option<bool>,
     pub sample_true_cpu: Option<bool>,
     pub max_concurrency: Option<usize>,
     pub per_host_timeout_secs: Option<u64>,
@@ -3384,6 +3385,7 @@ pub struct ClusterRunTaskCmdInput {
     pub exec_mode: Option<ClusterExecMode>,
     pub allow_pty_fallback: Option<bool>,
     pub on_demand_connect: Option<bool>,
+    pub accept_new_host_keys: Option<bool>,
     pub strategy: Option<ClusterStrategy>,
     pub fail_fast: Option<bool>,
     pub max_concurrency: Option<usize>,
@@ -3497,6 +3499,7 @@ pub async fn cluster_health_check_cmd(
             owner_window: window.label().to_string(),
         },
         on_demand_connect: req.on_demand_connect.unwrap_or(false),
+        accept_new_host_keys: req.accept_new_host_keys.unwrap_or(false),
         sample_true_cpu: req.sample_true_cpu.unwrap_or(false),
         max_concurrency: req
             .max_concurrency
@@ -3603,6 +3606,7 @@ pub async fn cluster_run_task_cmd(
         exec_mode,
         allow_pty_fallback: req.allow_pty_fallback.unwrap_or(exec_mode == ClusterExecMode::Auto),
         on_demand_connect: req.on_demand_connect.unwrap_or(false),
+        accept_new_host_keys: req.accept_new_host_keys.unwrap_or(false),
         strategy: req.strategy.unwrap_or(ClusterStrategy::Parallel),
         fail_fast: req.fail_fast.unwrap_or(false),
         max_concurrency: req
@@ -3717,6 +3721,7 @@ pub struct ClusterPreparePatchCmdInput {
     pub verify_timeout_secs: Option<u64>,
     pub rollback_on_verify_fail: Option<bool>,
     pub rollback_on_verify_timeout: Option<bool>,
+    pub accept_new_host_keys: Option<bool>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -3793,6 +3798,7 @@ pub async fn cluster_prepare_patch_cmd(
                 // Close any freshly created SFTP channels after GUI precheck so abandoned dialogs
                 // never leak remote SFTP sessions; execute re-opens & re-verifies SHA-256 cleanly.
                 keep_new_sftp_open: false,
+                accept_new_host_keys: req.accept_new_host_keys.unwrap_or(false),
             },
         )
         .await

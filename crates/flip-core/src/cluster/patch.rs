@@ -30,7 +30,9 @@ use crate::sftp::{
     MAX_SAFE_INTEGRITY_BYTES, RemoteFileSnapshot, SftpConflictPolicy, SftpManager,
     SftpSafeWriteOptions, SftpWriteCaller,
 };
-use crate::ssh::client::make_non_interactive_prompt_requester;
+use crate::ssh::client::{
+    make_non_interactive_prompt_requester, make_non_interactive_tofu_prompt_requester,
+};
 use crate::ssh::types::SshConnectRequest;
 use crate::store::entities::{HostEnvironment, HostProtectionMode};
 use crate::store::{Store, new_uuid_v7, now_iso_utc};
@@ -410,6 +412,9 @@ pub struct PrepareClusterPatchRequest {
     /// Keep freshly created SFTP channels open until execute (used for single-RPC MCP flow;
     /// GUI two-step flow sets `false` so abandoned dialogs never hold open SFTP channels).
     pub keep_new_sftp_open: bool,
+    /// GUI-only opt-in Trust-On-First-Use (TOFU) for brand-new unseen host keys (`NotFound` only;
+    /// `Changed` and `@revoked` remain strictly denied, and MCP actors NEVER honor this flag).
+    pub accept_new_host_keys: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -457,6 +462,7 @@ struct StoredPreparedPatch {
     verify_timeout_secs: u64,
     rollback_on_verify_fail: bool,
     rollback_on_verify_timeout: bool,
+    accept_new_host_keys: bool,
     distinct_diff_groups: usize,
     ready_hosts: Vec<StoredPreparedHost>,
     failed_precheck_hosts: Vec<PreparedPatchFailedPrecheck>,
@@ -847,6 +853,9 @@ impl ClusterPatchManager {
             return Err(FlipError::InvalidArgument("edits cannot be empty".into()));
         }
 
+        let allow_tofu =
+            req.accept_new_host_keys && matches!(req.actor, ClusterActor::HumanGui { .. });
+
         let mut join_set = JoinSet::new();
         let mut spawned_targets: HashMap<TaskId, FrozenClusterTarget> =
             HashMap::with_capacity(frozen_set.targets.len());
@@ -875,6 +884,7 @@ impl ClusterPatchManager {
                     &remote_path_c,
                     &spec_c,
                     keep_open,
+                    allow_tofu,
                 )
                 .await;
                 (target_c, disp, res)
@@ -1018,6 +1028,7 @@ impl ClusterPatchManager {
             verify_timeout_secs: req.verify_timeout_secs,
             rollback_on_verify_fail: req.rollback_on_verify_fail,
             rollback_on_verify_timeout: req.rollback_on_verify_timeout,
+            accept_new_host_keys: allow_tofu,
             distinct_diff_groups: diff_groups.len(),
             ready_hosts,
             failed_precheck_hosts: failed_precheck_hosts.clone(),
@@ -1220,6 +1231,8 @@ impl ClusterPatchManager {
             let do_backup = stored.backup;
             let rb_on_fail = stored.rollback_on_verify_fail;
             let rb_on_timeout = stored.rollback_on_verify_timeout;
+            let allow_tofu = stored.accept_new_host_keys
+                && matches!(req.actor, ClusterActor::HumanGui { .. });
             let owner_window_c = stored.owner_window.clone();
             let task_id_c = task_id.clone();
             let total_deadline = req.total_deadline;
@@ -1243,6 +1256,7 @@ impl ClusterPatchManager {
                     verify_timeout_secs,
                     rb_on_fail,
                     rb_on_timeout,
+                    allow_tofu,
                     &owner_window_c,
                     &task_id_c,
                     total_deadline,
@@ -2052,13 +2066,27 @@ pub async fn open_or_reuse_non_private_host_sftp(
     sftp: Arc<SftpManager>,
     host_id: &str,
 ) -> Result<(String, bool), String> {
+    open_or_reuse_non_private_host_sftp_with_tofu(store, sessions, sftp, host_id, false).await
+}
+
+async fn open_or_reuse_non_private_host_sftp_with_tofu(
+    store: Arc<Store>,
+    sessions: Arc<SessionManager>,
+    sftp: Arc<SftpManager>,
+    host_id: &str,
+    accept_new_host_keys: bool,
+) -> Result<(String, bool), String> {
     if let Some(existing_id) = sftp.find_non_private_sftp_session_for_host(host_id) {
         return Ok((existing_id, false));
     }
     let reuse_handle = sessions
         .get_non_private_ssh_handle_for_host(host_id)
         .map(|(_, _, h)| h);
-    let prompt_req = make_non_interactive_prompt_requester();
+    let prompt_req = if accept_new_host_keys {
+        make_non_interactive_tofu_prompt_requester()
+    } else {
+        make_non_interactive_prompt_requester()
+    };
     let req = SshConnectRequest {
         host_id: Some(host_id.to_string()),
         ..Default::default()
@@ -2079,14 +2107,20 @@ async fn precheck_single_host(
     remote_path: &str,
     spec: &ClusterPatchSpec,
     keep_open: bool,
+    accept_new_host_keys: bool,
 ) -> Result<StoredPreparedHost, String> {
     let Some(ref host_id) = target.host_id else {
         return Err("target lacks host_id".into());
     };
-    let (sftp_id, created_new) =
-        open_or_reuse_non_private_host_sftp(store, sessions, Arc::clone(&sftp), host_id)
-            .await
-            .map_err(|e| format!("SFTP open failed: {e}"))?;
+    let (sftp_id, created_new) = open_or_reuse_non_private_host_sftp_with_tofu(
+        store,
+        sessions,
+        Arc::clone(&sftp),
+        host_id,
+        accept_new_host_keys,
+    )
+    .await
+    .map_err(|e| format!("SFTP open failed: {e}"))?;
 
     let inner: Result<StoredPreparedHost, String> = async {
         let snap = sftp
@@ -2270,6 +2304,7 @@ async fn apply_and_verify_prepared_host(
     verify_timeout_secs: u64,
     rollback_on_verify_fail: bool,
     rollback_on_verify_timeout: bool,
+    accept_new_host_keys: bool,
     owner_window: &str,
     task_id: &str,
     total_deadline: Option<Instant>,
@@ -2363,11 +2398,12 @@ async fn apply_and_verify_prepared_host(
     let (sftp_id, should_close_sftp) = if let Some(existing_sid) = prep.sftp_id.clone() {
         (existing_sid, prep.created_new_sftp)
     } else {
-        match open_or_reuse_non_private_host_sftp(
+        match open_or_reuse_non_private_host_sftp_with_tofu(
             Arc::clone(&store),
             Arc::clone(&sessions),
             Arc::clone(&sftp),
             &host_id,
+            accept_new_host_keys,
         )
         .await
         {
@@ -2590,6 +2626,7 @@ async fn apply_and_verify_prepared_host(
                 &vcmd,
                 verify_exec_mode,
                 v_timeout,
+                accept_new_host_keys,
             )
             .await;
             verify_exit_code = vres.exit_code;
@@ -2806,6 +2843,7 @@ async fn run_patch_verify_command(
     vcmd: &str,
     mode: ClusterExecMode,
     timeout: Duration,
+    accept_new_host_keys: bool,
 ) -> crate::cluster::exec::SingleExecOutput {
     let (_cancel_tx, cancel_rx) = watch::channel(false);
     let submitted = AtomicBool::new(false);
@@ -2862,6 +2900,7 @@ async fn run_patch_verify_command(
             "cluster-verify",
             verify_deadline,
             cancel_rx.clone(),
+            accept_new_host_keys && matches!(actor, ClusterActor::HumanGui { .. }),
         )
         .await
         {

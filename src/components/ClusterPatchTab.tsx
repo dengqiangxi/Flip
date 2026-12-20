@@ -35,6 +35,8 @@ interface ClusterPatchTabProps {
   targetMode: 'group' | 'hosts' | 'sessions';
   includeSubgroups: boolean;
   resolvedHosts: HostRecord[];
+  acceptNewHostKeys: boolean;
+  onChangeAcceptNewHostKeys: (val: boolean) => void;
   t: (key: I18nKey) => string;
   onSwitchToGroupMode: () => void;
   onNotify?: (message: string, tone?: 'info' | 'ok' | 'warn' | 'danger') => void;
@@ -61,6 +63,8 @@ export const ClusterPatchTab: React.FC<ClusterPatchTabProps> = ({
   targetMode,
   includeSubgroups,
   resolvedHosts,
+  acceptNewHostKeys,
+  onChangeAcceptNewHostKeys,
   t,
   onSwitchToGroupMode,
   onNotify,
@@ -178,6 +182,7 @@ export const ClusterPatchTab: React.FC<ClusterPatchTabProps> = ({
         verifyCommand: verifyCommand.trim() || null,
         rollbackOnVerifyFail,
         rollbackOnVerifyTimeout,
+        acceptNewHostKeys,
       });
       setPrepared(preview);
       setExecReport(null);
@@ -418,6 +423,14 @@ export const ClusterPatchTab: React.FC<ClusterPatchTabProps> = ({
               onChange={(e) => setAbortOnPrecheckFail(e.target.checked)}
             />
             <span>{t('cluster.patchAbortPrecheck')}</span>
+          </label>
+          <label className="cluster-check" title={t('cluster.acceptNewHostKeysHint')}>
+            <input
+              type="checkbox"
+              checked={acceptNewHostKeys}
+              onChange={(e) => onChangeAcceptNewHostKeys(e.target.checked)}
+            />
+            <span>{t('cluster.acceptNewHostKeys')}</span>
           </label>
           {verifyCommand.trim().length > 0 && (
             <>

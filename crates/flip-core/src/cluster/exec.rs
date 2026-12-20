@@ -28,7 +28,8 @@ use crate::redact::redact_text;
 use crate::session::{SessionInputActor, SessionManager, SessionState};
 use crate::ssh::client::{
     AuthenticatedSshHandle, FlipSshHandler, RECOVERY_NEEDS_MANUAL_AUTH, SshConnectContext,
-    make_non_interactive_prompt_requester, open_ssh_authenticated_handle, resolve_connect_target,
+    make_non_interactive_prompt_requester, make_non_interactive_tofu_prompt_requester,
+    open_ssh_authenticated_handle, resolve_connect_target,
 };
 use crate::ssh::types::SshConnectRequest;
 use crate::store::{Store, new_uuid_v7};
@@ -197,6 +198,7 @@ pub(crate) async fn dial_non_interactive_ssh_handle(
     session_prefix: &str,
     deadline: Instant,
     mut cancel_rx: watch::Receiver<bool>,
+    accept_new_host_keys: bool,
 ) -> Result<AuthenticatedSshHandle, DialSshError> {
     if *cancel_rx.borrow() {
         return Err(DialSshError::Cancelled);
@@ -216,10 +218,15 @@ pub(crate) async fn dial_non_interactive_ssh_handle(
         .map_err(|e| DialSshError::Failed(e.to_string()))?;
 
     let cancel_notify = Arc::new(tokio::sync::Notify::new());
+    let prompt_req = if accept_new_host_keys {
+        make_non_interactive_tofu_prompt_requester()
+    } else {
+        make_non_interactive_prompt_requester()
+    };
     let ctx = Arc::new(SshConnectContext {
         session_id: format!("{session_prefix}-{}", new_uuid_v7()),
         store,
-        request_prompt: make_non_interactive_prompt_requester(),
+        request_prompt: prompt_req,
         emit_log: Arc::new(|_| {}),
         emit_stage: Arc::new(|_| {}),
         cancel: Arc::clone(&cancel_notify),

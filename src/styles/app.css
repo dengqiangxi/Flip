@@ -3020,6 +3020,12 @@ button:disabled {
   text-align: right;
 }
 
+.cluster-table td:last-child .btn-xs,
+.cluster-table td:last-child .btn-secondary {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .cluster-table tbody tr:last-child td {
   border-bottom: none;
 }

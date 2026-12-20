@@ -177,6 +177,9 @@ pub struct ClusterHealthReport {
 pub struct ClusterHealthRequest {
     pub actor: ClusterActor,
     pub on_demand_connect: bool,
+    /// GUI-only opt-in Trust-On-First-Use (TOFU) for brand-new unseen host keys (`NotFound` only;
+    /// `Changed` and `@revoked` remain strictly denied, and MCP actors NEVER honor this flag).
+    pub accept_new_host_keys: bool,
     pub sample_true_cpu: bool,
     pub max_concurrency: usize,
     pub per_host_timeout: Duration,
@@ -191,6 +194,7 @@ impl Default for ClusterHealthRequest {
                 owner_window: "main".into(),
             },
             on_demand_connect: false,
+            accept_new_host_keys: false,
             sample_true_cpu: false,
             max_concurrency: DEFAULT_CLUSTER_CONCURRENCY,
             per_host_timeout: Duration::from_secs(8),
@@ -585,12 +589,15 @@ async fn probe_single_health_target(
             used_sid = Some(sid);
             h
         } else if req.on_demand_connect {
+            let allow_tofu =
+                req.accept_new_host_keys && matches!(req.actor, ClusterActor::HumanGui { .. });
             match dial_non_interactive_ssh_handle(
                 Arc::clone(&store),
                 hid,
                 "cluster-health",
                 host_deadline,
                 cancel_rx.clone(),
+                allow_tofu,
             )
             .await
             {
