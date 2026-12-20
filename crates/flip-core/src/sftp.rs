@@ -351,8 +351,28 @@ pub struct SftpEditSyncEvent {
     pub original_size: Option<u64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SftpProbeOutcome {
+    Alive,
+    Timeout,
+    Dead(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SftpReconnectResult {
+    pub sftp_id: String,
+    pub host_id: Option<String>,
+    pub cwd: String,
+    pub previous_cwd: String,
+    pub cwd_fallback: bool,
+    pub used_independent_fallback: bool,
+}
+
 struct ActiveSftp {
     info: SftpSessionInfo,
+    connect_req: Option<SshConnectRequest>,
+    current_cwd: Mutex<String>,
     sftp: Arc<SftpSession>,
     store: Option<Arc<Store>>,
     supports_posix_rename: AtomicBool,
@@ -569,7 +589,7 @@ impl SftpManager {
             sftp_id: sftp_id.clone(),
             host_id,
             label,
-            cwd,
+            cwd: cwd.clone(),
             used_independent_fallback: false,
             fallback_reason: None,
         };
@@ -577,6 +597,8 @@ impl SftpManager {
             sftp_id,
             Arc::new(ActiveSftp {
                 info: info.clone(),
+                connect_req: None,
+                current_cwd: Mutex::new(cwd),
                 sftp: Arc::new(sftp_session),
                 store,
                 supports_posix_rename: AtomicBool::new(true),
@@ -609,8 +631,199 @@ impl SftpManager {
             .lock()
             .unwrap()
             .values()
-            .map(|s| s.info.clone())
+            .map(|s| {
+                let mut info = s.info.clone();
+                info.cwd = s.current_cwd.lock().unwrap().clone();
+                info
+            })
             .collect()
+    }
+
+    pub fn get_session_cwd(&self, sftp_id: &str) -> Option<String> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(sftp_id)
+            .map(|s| s.current_cwd.lock().unwrap().clone())
+    }
+
+    /// Actively probe whether an open SFTP session's underlying channel & transport are responsive (v0.3 M1).
+    pub async fn probe_session(&self, sftp_id: &str, timeout: Duration) -> SftpProbeOutcome {
+        let active = match self.get_active(sftp_id) {
+            Ok(a) => a,
+            Err(_) => return SftpProbeOutcome::Dead("sftp session not found".into()),
+        };
+        if let Some(ref h) = active._dedicated_handle
+            && h.is_closed()
+        {
+            return SftpProbeOutcome::Dead("dedicated ssh handle closed".into());
+        }
+        let cwd = active.current_cwd.lock().unwrap().clone();
+        match tokio::time::timeout(timeout, active.sftp.metadata(&cwd)).await {
+            Err(_) => SftpProbeOutcome::Timeout,
+            Ok(Ok(_)) => SftpProbeOutcome::Alive,
+            Ok(Err(e)) => {
+                let is_server_status = is_no_such_file_error(&e)
+                    || matches!(
+                        e,
+                        SftpClientError::Status(ref st)
+                            if st.status_code == StatusCode::PermissionDenied
+                    );
+                if is_server_status {
+                    match tokio::time::timeout(timeout, active.sftp.canonicalize(".")).await {
+                        Ok(Ok(_)) => SftpProbeOutcome::Alive,
+                        Err(_) => SftpProbeOutcome::Timeout,
+                        Ok(Err(e2)) => SftpProbeOutcome::Dead(e2.to_string()),
+                    }
+                } else {
+                    SftpProbeOutcome::Dead(e.to_string())
+                }
+            }
+        }
+    }
+
+    /// Reconnect an existing SFTP session **in-place**, preserving its `sftp_id` so UI drawers and
+    /// views stay attached, and restoring its previous `cwd` (falling back to `$HOME` if removed) (v0.3 M1).
+    pub async fn reconnect_sftp_in_place(
+        &self,
+        sftp_id: &str,
+        store: Arc<Store>,
+        reuse_handle: Option<Arc<client::Handle<FlipSshHandler>>>,
+        request_prompt: PromptRequester,
+    ) -> FlipResult<SftpReconnectResult> {
+        let old = self.get_active(sftp_id)?;
+        let previous_cwd = old.current_cwd.lock().unwrap().clone();
+        let req = old
+            .connect_req
+            .clone()
+            .or_else(|| {
+                old.info.host_id.clone().map(|hid| SshConnectRequest {
+                    host_id: Some(hid),
+                    enable_shell_integration: false,
+                    ..Default::default()
+                })
+            })
+            .ok_or_else(|| {
+                FlipError::InvalidArgument(format!(
+                    "sftp session {sftp_id} has no stored reconnect parameters"
+                ))
+            })?;
+
+        let target = resolve_connect_target(&store, &req)?;
+        let mut used_fallback = false;
+        let mut fallback_reason: Option<String> = None;
+        let mut dedicated_handle: Option<Arc<client::Handle<FlipSshHandler>>> = None;
+        let mut chain_guard: Option<Arc<JumpChainGuard>> = None;
+
+        let sftp_session = if let Some(existing) = reuse_handle {
+            match open_sftp_channel_on(&existing).await {
+                Ok(s) => s,
+                Err(reuse_err) => {
+                    used_fallback = true;
+                    fallback_reason = Some(format!(
+                        "Channel reuse failed ({reuse_err}); automatically opened independent SSH connection"
+                    ));
+                    let (fresh, cg) =
+                        open_dedicated_ssh(&store, target.clone(), request_prompt).await?;
+                    let s = open_sftp_channel_on(&fresh).await?;
+                    dedicated_handle = Some(fresh);
+                    chain_guard = cg;
+                    s
+                }
+            }
+        } else {
+            let (fresh, cg) = open_dedicated_ssh(&store, target.clone(), request_prompt).await?;
+            let s = open_sftp_channel_on(&fresh).await?;
+            dedicated_handle = Some(fresh);
+            chain_guard = cg;
+            s
+        };
+
+        // Restore previous cwd if it still exists and is a directory; otherwise fall back to $HOME
+        let (restored_cwd, cwd_fallback) = if !previous_cwd.trim().is_empty() {
+            match tokio::time::timeout(
+                Duration::from_secs(4),
+                sftp_session.metadata(&previous_cwd),
+            )
+            .await
+            {
+                Ok(Ok(meta)) if meta.is_dir() => (previous_cwd.clone(), false),
+                _ => {
+                    let home = sftp_session
+                        .canonicalize(".")
+                        .await
+                        .unwrap_or_else(|_| "/".into());
+                    let fell_back = home != previous_cwd;
+                    (home, fell_back)
+                }
+            }
+        } else {
+            let home = sftp_session
+                .canonicalize(".")
+                .await
+                .unwrap_or_else(|_| "/".into());
+            (home, false)
+        };
+
+        let new_info = SftpSessionInfo {
+            sftp_id: sftp_id.to_string(),
+            host_id: target.host_id.clone(),
+            label: target.label.clone(),
+            cwd: restored_cwd.clone(),
+            used_independent_fallback: used_fallback,
+            fallback_reason,
+        };
+
+        let replaced = {
+            let mut guard = self.sessions.lock().unwrap();
+            if !guard.contains_key(sftp_id) {
+                return Err(FlipError::SessionNotFound(sftp_id.to_string()));
+            }
+            guard.insert(
+                sftp_id.to_string(),
+                Arc::new(ActiveSftp {
+                    info: new_info,
+                    connect_req: Some(req),
+                    current_cwd: Mutex::new(restored_cwd.clone()),
+                    sftp: Arc::new(sftp_session),
+                    store: Some(store),
+                    supports_posix_rename: AtomicBool::new(true),
+                    _dedicated_handle: dedicated_handle,
+                    _chain_guard: chain_guard,
+                }),
+            )
+        };
+
+        // Gracefully tear down stale session/dedicated transport in background with bounded timeout
+        // (lets any hung in-flight transfer fail via transport error -> preserves M5 checkpoint, never explicit Cancel).
+        if let Some(prev) = replaced {
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(Duration::from_millis(500), prev.sftp.close()).await;
+                if let Some(ref h) = prev._dedicated_handle {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        h.disconnect(
+                            russh::Disconnect::ByApplication,
+                            "sftp session replaced by recovery",
+                            "en",
+                        ),
+                    )
+                    .await;
+                }
+                if let Some(ref cg) = prev._chain_guard {
+                    cg.teardown_now();
+                }
+            });
+        }
+
+        Ok(SftpReconnectResult {
+            sftp_id: sftp_id.to_string(),
+            host_id: target.host_id,
+            cwd: restored_cwd,
+            previous_cwd,
+            cwd_fallback,
+            used_independent_fallback: used_fallback,
+        })
     }
 
     /// Open an SFTP session. If `reuse_handle` is given, tries opening an SFTP channel on it first;
@@ -663,7 +876,7 @@ impl SftpManager {
             sftp_id: sftp_id.clone(),
             host_id: target.host_id,
             label: target.label,
-            cwd,
+            cwd: cwd.clone(),
             used_independent_fallback: used_fallback,
             fallback_reason,
         };
@@ -672,6 +885,8 @@ impl SftpManager {
             sftp_id,
             Arc::new(ActiveSftp {
                 info: info.clone(),
+                connect_req: Some(req),
+                current_cwd: Mutex::new(cwd),
                 sftp: Arc::new(sftp_session),
                 store: Some(store),
                 supports_posix_rename: AtomicBool::new(true),
@@ -733,7 +948,8 @@ impl SftpManager {
     }
 
     pub async fn list_remote_dir(&self, sftp_id: &str, path: &str) -> FlipResult<(String, Vec<SftpEntry>)> {
-        let sftp = self.get_sftp(sftp_id)?;
+        let active = self.get_active(sftp_id)?;
+        let sftp = Arc::clone(&active.sftp);
         let resolved = sftp
             .canonicalize(path)
             .await
@@ -742,6 +958,7 @@ impl SftpManager {
             .read_dir(&resolved)
             .await
             .map_err(|e| map_sftp_error("read_dir", e))?;
+        *active.current_cwd.lock().unwrap() = resolved.clone();
 
         let mut entries = Vec::new();
         for entry in dir {

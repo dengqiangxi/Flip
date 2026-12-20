@@ -36,6 +36,7 @@ import {
   getSftpTempUnlock,
   grantSftpTempUnlock,
   onSftpEditSync,
+  onSftpReconnected,
   pickLocalPath,
   revokeSftpTempUnlock,
   sftpCancelTransfer,
@@ -330,6 +331,32 @@ export const SftpView: React.FC<SftpViewProps> = ({
         }
       } else {
         setErrorMsg(ev.message);
+      }
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      unlisten?.();
+    };
+  }, [refreshRemote]);
+
+  // Listen to backend in-place SFTP recovery events (v0.3 M1) so open tabs keep sftpId & reload restored cwd
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    void onSftpReconnected((ev) => {
+      setSftpSessions((prev) =>
+        prev.map((s) => (s.sftpId === ev.sftpId ? { ...s, cwd: ev.cwd } : s)),
+      );
+      if (activeSftpRef.current?.sftpId === ev.sftpId) {
+        setErrorMsg(null);
+        if (ev.cwdFallback) {
+          setInfoMsg(
+            `SFTP reconnected; previous directory (${ev.previousCwd}) unavailable, fell back to ${ev.cwd}`,
+          );
+        }
+        void refreshRemote(ev.sftpId, ev.cwd);
       }
     })
       .then((fn) => {

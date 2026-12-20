@@ -76,6 +76,8 @@ import type {
   RecordingGroupRecord,
   RecordingIndexResult,
   RecordingPlaybackSlice,
+  RecoveryProgressEvent,
+  RecoveryTrigger,
   RedactionResult,
   RemoteEditHandle,
   RemoteHostStats,
@@ -95,6 +97,7 @@ import type {
   SftpConflictPolicy,
   SftpDirListing,
   SftpEditSyncEvent,
+  SftpReconnectResult,
   SftpSessionInfo,
   SftpTransferProgress,
   SnippetExpandPreview,
@@ -1465,4 +1468,40 @@ export function onConfirmCloseRequested(
   handler: (req: ConfirmCloseRequest) => void,
 ): Promise<UnlistenFn> {
   return listen<ConfirmCloseRequest>('confirm_close_requested', (ev) => handler(ev.payload));
+}
+
+// =========================================================================
+// v0.3 M1: Sleep/Wake & Unified 3-Stage Connection Recovery
+// =========================================================================
+
+export function triggerNetworkRecovery(
+  reason?: RecoveryTrigger,
+): Promise<RecoveryProgressEvent> {
+  return invoke<RecoveryProgressEvent>('trigger_network_recovery_cmd', {
+    reason: reason ?? 'manual_retry',
+  });
+}
+
+export function recoverHostInteractive(groupKey: string): Promise<RecoveryProgressEvent> {
+  return invoke<RecoveryProgressEvent>('recover_host_interactive_cmd', { groupKey });
+}
+
+export function getRecoveryStatus(): Promise<RecoveryProgressEvent | null> {
+  return invoke<RecoveryProgressEvent | null>('get_recovery_status_cmd');
+}
+
+export function dismissRecoveryStatus(): Promise<void> {
+  return invoke<void>('dismiss_recovery_status_cmd');
+}
+
+export function onRecoveryProgress(
+  handler: (ev: RecoveryProgressEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<RecoveryProgressEvent>('recovery_progress', (ev) => handler(ev.payload));
+}
+
+export function onSftpReconnected(
+  handler: (ev: SftpReconnectResult) => void,
+): Promise<UnlistenFn> {
+  return listen<SftpReconnectResult>('sftp_reconnected', (ev) => handler(ev.payload));
 }

@@ -23,6 +23,7 @@ import type {
   PaneNode,
   PasteConfirmation,
   PortForwardState,
+  RecoveryProgressEvent,
   SerialConnectRequest,
   SessionInfo,
   SftpTransferProgress,
@@ -52,11 +53,13 @@ import {
   connectSshSession,
   createLocalSession,
   deleteWorkspacePreset,
+  dismissRecoveryStatus,
   dispatchAutomatedInput,
   expandSnippetPreview,
   finishSmokeTest,
   getBootstrapState,
   getLiveWindowLayout,
+  getRecoveryStatus,
   getRuntimeMetrics,
   getUptimeMs,
   icloudSyncNow,
@@ -82,6 +85,7 @@ import {
   onMcpSplitGroupOpened,
   onMenuAction,
   onPfState,
+  onRecoveryProgress,
   onSessionStateChanged,
   onSettingsChanged,
   onSftpProgress,
@@ -91,6 +95,7 @@ import {
   openNewWindow,
   pickLocalPaths,
   reconnectSshSession,
+  recoverHostInteractive,
   resizeSession,
   respondAuthPrompt,
   respondTrzsz,
@@ -107,8 +112,10 @@ import {
   startPfRule,
   startSessionRecording,
   stopSessionRecording,
+  triggerNetworkRecovery,
   upsertRecordingGroup,
 } from './lib/ipc';
+import { RecoveryStatusBar } from './components/RecoveryStatusBar';
 import {
   DEFAULT_HIGHLIGHT_SETTINGS,
   extractSnippetCustomVars,
@@ -266,6 +273,7 @@ export const App: React.FC = () => {
   const [tabDragOutsideWindow, setTabDragOutsideWindow] = useState(false);
   const nativeFileDragRef = useRef(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [recoveryEvent, setRecoveryEvent] = useState<RecoveryProgressEvent | null>(null);
   const [trzszProgress, setTrzszProgress] = useState<TrzszProgressEvent | null>(null);
   const [fontZoomHud, setFontZoomHud] = useState<string | null>(null);
   const [confirmCloseReq, setConfirmCloseReq] = useState<ConfirmCloseRequest | null>(null);
@@ -2947,36 +2955,48 @@ export const App: React.FC = () => {
     };
   }, [pushToast]);
 
-  // P0-4: Sleep/Wake & Network-Online Smart SSH Auto-Reconnect
+  // v0.3 M1: Sleep/Wake & Network-Online Unified Rust Recovery Orchestrator
   useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    void onRecoveryProgress((ev) => {
+      setRecoveryEvent(ev);
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    void getRecoveryStatus()
+      .then((snap) => {
+        if (snap) setRecoveryEvent(snap);
+      })
+      .catch(() => {});
+
+    // Secondary windows subscribe to status bar updates, while only primary window fires fallback browser triggers
+    if (IS_SECONDARY_WINDOW) {
+      return () => {
+        unlisten?.();
+      };
+    }
+
     let lastWall = Date.now();
-    const triggerSmartReconnect = (reason: string) => {
-      const list = Object.values(sessionsRef.current).filter(
-        (s) => s.kind === 'ssh' && s.autoReconnect && (s.state === 'exited' || s.state === 'failed'),
-      );
-      if (list.length === 0) return;
-      pushToast(`${reason}: reconnecting ${list.length} SSH session(s)…`, 'info');
-      for (const s of list) {
-        void reconnectSshSession(s.sessionId)
-          .then((info) => setSessions((prev) => ({ ...prev, [s.sessionId]: info })))
-          .catch(() => {});
-      }
+    const onOnline = () => {
+      void triggerNetworkRecovery('network_online').catch(() => {});
     };
-    const onOnline = () => triggerSmartReconnect('Network restored');
     window.addEventListener('online', onOnline);
     const timer = window.setInterval(() => {
       const now = Date.now();
       const gap = now - lastWall;
       lastWall = now;
       if (gap > 20_000) {
-        triggerSmartReconnect('System wake detected');
+        void triggerNetworkRecovery('wall_clock_gap').catch(() => {});
       }
     }, 10_000);
     return () => {
+      unlisten?.();
       window.removeEventListener('online', onOnline);
       window.clearInterval(timer);
     };
-  }, [pushToast]);
+  }, []);
 
   // P1-1: Optional iCloud Drive Auto-Sync on Startup (zero blocking, Vault must be unlocked)
   useEffect(() => {
@@ -4152,6 +4172,20 @@ export const App: React.FC = () => {
         />
 
         <div className="workspace-stage">
+          <RecoveryStatusBar
+            event={recoveryEvent}
+            t={t}
+            onRetryFailed={() => {
+              void triggerNetworkRecovery('manual_retry').catch(() => {});
+            }}
+            onAuthHost={(groupKey) => {
+              void recoverHostInteractive(groupKey).catch(() => {});
+            }}
+            onDismiss={() => {
+              setRecoveryEvent(null);
+              void dismissRecoveryStatus().catch(() => {});
+            }}
+          />
           <div className="viewport-frame">
           <Suspense fallback={<div className="page-shell" />}>
           {activeSection === 'hosts' && (

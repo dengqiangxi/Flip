@@ -27,7 +27,7 @@ use crate::shell_integration::scripts::{
 };
 use crate::ssh::client::{
     DISCONNECT_RESET_SEQ, FlipSshHandler, JumpChainGuard, PromptRequester, SshConnectContext,
-    open_ssh_shell_connection, resolve_connect_target,
+    make_non_interactive_prompt_requester, open_ssh_shell_connection, resolve_connect_target,
 };
 use crate::ssh::stats::{RemoteHostStats, collect_ssh_host_stats};
 use crate::ssh::types::{
@@ -190,7 +190,8 @@ enum SessionTransport {
     },
     Ssh {
         resize_tx: Mutex<mpsc::UnboundedSender<(u16, u16)>>,
-        cancel: Arc<Notify>,
+        cancel: Mutex<Arc<Notify>>,
+        generation: Arc<AtomicU64>,
         request: Mutex<SshConnectRequest>,
         ssh_handle: Mutex<Option<Arc<client::Handle<FlipSshHandler>>>>,
         chain_guard: Mutex<Option<Arc<JumpChainGuard>>>,
@@ -889,6 +890,109 @@ impl SessionManager {
             SessionTransport::Ssh { ssh_handle, .. } => ssh_handle.lock().unwrap().clone(),
             SessionTransport::Local { .. } | SessionTransport::Serial { .. } => None,
         }
+    }
+
+    /// Return any live SSH handle currently held by a `Running` SSH session for `host_id`.
+    pub fn get_ssh_handle_for_host(
+        &self,
+        host_id: &str,
+    ) -> Option<Arc<client::Handle<FlipSshHandler>>> {
+        let candidates: Vec<Arc<SessionRuntime>> = {
+            let map = self.sessions.lock().unwrap();
+            map.values().cloned().collect()
+        };
+        for rt in candidates {
+            let matches_host = {
+                let info = rt.info.lock().unwrap();
+                info.kind == SessionKind::Ssh
+                    && info.state == SessionState::Running
+                    && info.host_id.as_deref() == Some(host_id)
+            };
+            if matches_host
+                && let SessionTransport::Ssh { ssh_handle, .. } = &rt.transport
+                && let Some(h) = ssh_handle.lock().unwrap().clone()
+                && !h.is_closed()
+            {
+                return Some(h);
+            }
+        }
+        None
+    }
+
+    /// Force-disconnect a half-open zombie SSH session detected by active ping probing (v0.3 M1).
+    /// Increments the worker generation, signals the old SSH worker to exit cleanly without
+    /// mutating state, tears down stale handles with a bounded timeout, and transitions state
+    /// to `Starting / Reconnecting` so the recovery orchestrator can immediately reconnect.
+    pub fn force_disconnect_zombie_session(&self, session_id: &str, reason: &str) -> FlipResult<()> {
+        let rt = self.get_runtime(session_id)?;
+        let stale_handle = match &rt.transport {
+            SessionTransport::Ssh {
+                cancel,
+                generation,
+                ssh_handle,
+                chain_guard,
+                ..
+            } => {
+                generation.fetch_add(1, Ordering::AcqRel);
+                let old_cancel = {
+                    let mut guard = cancel.lock().unwrap();
+                    std::mem::replace(&mut *guard, Arc::new(Notify::new()))
+                };
+                old_cancel.notify_waiters();
+                if let Some(cg) = chain_guard.lock().unwrap().take() {
+                    cg.teardown_now();
+                }
+                ssh_handle.lock().unwrap().take()
+            }
+            _ => {
+                return Err(FlipError::InvalidArgument(
+                    "force_disconnect_zombie_session only applies to SSH sessions".into(),
+                ));
+            }
+        };
+
+        if let Some(h) = stale_handle {
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    h.disconnect(
+                        russh::Disconnect::ByApplication,
+                        "zombie ssh connection detected",
+                        "en",
+                    ),
+                )
+                .await;
+            });
+        }
+
+        let entry = ConnectionLogEntry {
+            ts: now_iso_utc(),
+            stage: ConnectionStage::Reconnecting,
+            level: "warn".into(),
+            message: format!("Zombie SSH connection detected after wake/network change: {reason}"),
+        };
+        {
+            let mut q = rt.logs.lock().unwrap();
+            if q.len() >= MAX_CONNECTION_LOGS {
+                q.pop_front();
+            }
+            q.push_back(entry.clone());
+        }
+        let _ = self.logs_tx.send(SessionLogEvent {
+            session_id: session_id.to_string(),
+            entry,
+        });
+
+        emit_state_event(
+            &self.events_tx,
+            &rt,
+            SessionState::Starting,
+            Some(ConnectionStage::Reconnecting),
+            None,
+            Some(reason.to_string()),
+            None,
+        );
+        Ok(())
     }
 
     pub async fn collect_session_host_stats(
@@ -1667,6 +1771,7 @@ impl SessionManager {
         let (input_tx, input_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (resize_tx, resize_rx) = mpsc::unbounded_channel::<(u16, u16)>();
         let cancel = Arc::new(Notify::new());
+        let generation = Arc::new(AtomicU64::new(1));
         let osc_tracker = CoreOscTracker::new(
             session_id.clone(),
             resolved.host_id.clone(),
@@ -1678,7 +1783,8 @@ impl SessionManager {
             buffer,
             transport: SessionTransport::Ssh {
                 resize_tx: Mutex::new(resize_tx),
-                cancel: Arc::clone(&cancel),
+                cancel: Mutex::new(Arc::clone(&cancel)),
+                generation: Arc::clone(&generation),
                 request: Mutex::new(req),
                 ssh_handle: Mutex::new(None),
                 chain_guard: Mutex::new(None),
@@ -1715,7 +1821,7 @@ impl SessionManager {
             let _ = self.start_recording(&session_id, None, None);
         }
 
-        self.spawn_ssh_task(store, Arc::clone(&rt), input_rx, resize_rx);
+        self.spawn_ssh_task(store, Arc::clone(&rt), input_rx, resize_rx, cancel, 1, false);
         Ok(rt.info.lock().unwrap().clone())
     }
 
@@ -1724,8 +1830,20 @@ impl SessionManager {
         store: Arc<Store>,
         session_id: &str,
     ) -> FlipResult<SessionInfo> {
+        self.reconnect_ssh_session_with_options(store, session_id, false)
+    }
+
+    /// Reconnect an SSH session in-place. When `non_interactive_recovery` is `true`, the initial
+    /// recovery attempt uses a non-interactive prompt requester so password/2FA/host-key prompts
+    /// fail fast with `RECOVERY_NEEDS_MANUAL_AUTH` instead of popping overlapping auth modals.
+    pub fn reconnect_ssh_session_with_options(
+        &self,
+        store: Arc<Store>,
+        session_id: &str,
+        non_interactive_recovery: bool,
+    ) -> FlipResult<SessionInfo> {
         let rt = self.get_runtime(session_id)?;
-        let (input_rx, resize_rx) = {
+        let (input_rx, resize_rx, my_cancel, my_gen, stale_handle) = {
             let (new_in_tx, new_in_rx) = mpsc::unbounded_channel::<Vec<u8>>();
             *rt.input_tx.lock().unwrap() = new_in_tx;
             rt.input_queued_bytes.store(0, Ordering::Release);
@@ -1734,12 +1852,19 @@ impl SessionManager {
                 SessionTransport::Ssh {
                     resize_tx,
                     cancel,
+                    generation,
                     request,
                     ssh_handle,
                     chain_guard,
                 } => {
-                    cancel.notify_waiters();
-                    *ssh_handle.lock().unwrap() = None;
+                    let my_gen = generation.fetch_add(1, Ordering::AcqRel) + 1;
+                    let fresh_cancel = Arc::new(Notify::new());
+                    let old_cancel = {
+                        let mut guard = cancel.lock().unwrap();
+                        std::mem::replace(&mut *guard, Arc::clone(&fresh_cancel))
+                    };
+                    old_cancel.notify_waiters();
+                    let stale_handle = ssh_handle.lock().unwrap().take();
                     if let Some(cg) = chain_guard.lock().unwrap().take() {
                         cg.teardown_now();
                     }
@@ -1761,7 +1886,7 @@ impl SessionManager {
                         req.rows = rows;
                         req.private_mode = is_private;
                     }
-                    (new_in_rx, new_resize_rx)
+                    (new_in_rx, new_resize_rx, fresh_cancel, my_gen, stale_handle)
                 }
                 SessionTransport::Local { .. } | SessionTransport::Serial { .. } => {
                     return Err(FlipError::InvalidArgument(
@@ -1771,16 +1896,38 @@ impl SessionManager {
             }
         };
 
-        self.spawn_ssh_task(store, Arc::clone(&rt), input_rx, resize_rx);
+        if let Some(h) = stale_handle {
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    h.disconnect(russh::Disconnect::ByApplication, "reconnecting", "en"),
+                )
+                .await;
+            });
+        }
+
+        self.spawn_ssh_task(
+            store,
+            Arc::clone(&rt),
+            input_rx,
+            resize_rx,
+            my_cancel,
+            my_gen,
+            non_interactive_recovery,
+        );
         Ok(rt.info.lock().unwrap().clone())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_ssh_task(
         &self,
         store: Arc<Store>,
         rt: Arc<SessionRuntime>,
         mut input_rx: mpsc::UnboundedReceiver<Vec<u8>>,
         mut resize_rx: mpsc::UnboundedReceiver<(u16, u16)>,
+        cancel: Arc<Notify>,
+        my_gen: u64,
+        non_interactive_recovery: bool,
     ) {
         let events_tx = self.events_tx.clone();
         let logs_tx = self.logs_tx.clone();
@@ -1797,15 +1944,17 @@ impl SessionManager {
         tokio::spawn(async move {
             let worker = tokio::spawn(async move {
                 let session_id = rt.info.lock().unwrap().session_id.clone();
-                let cancel = match &rt.transport {
-                    SessionTransport::Ssh { cancel, .. } => Arc::clone(cancel),
+                let generation = match &rt.transport {
+                    SessionTransport::Ssh { generation, .. } => Arc::clone(generation),
                     _ => return,
                 };
+                let is_superseded = || generation.load(Ordering::Acquire) != my_gen;
 
                 let mut attempt: u32 = 0;
+                let mut use_non_interactive = non_interactive_recovery;
 
                 loop {
-                    if rt.info.lock().unwrap().state == SessionState::Closed {
+                    if is_superseded() || rt.info.lock().unwrap().state == SessionState::Closed {
                         return;
                     }
 
@@ -1861,7 +2010,11 @@ impl SessionManager {
 
                     let st_rt = Arc::clone(&rt);
                     let st_events = events_tx.clone();
+                    let st_gen = Arc::clone(&generation);
                     let emit_stage = Arc::new(move |stage: ConnectionStage| {
+                        if st_gen.load(Ordering::Acquire) != my_gen {
+                            return;
+                        }
                         let cur_state = st_rt.info.lock().unwrap().state;
                         if cur_state != SessionState::Closed {
                             emit_state_event(
@@ -1876,20 +2029,24 @@ impl SessionManager {
                         }
                     });
 
-                    let pm_map = Arc::clone(&pending_prompts);
-                    let pm_tx = prompts_tx.clone();
-                    let sid_pm = session_id.clone();
-                    let request_prompt = Arc::new(
-                        move |prompt_req: AuthPromptRequest,
-                              responder: oneshot::Sender<AuthPromptResponse>| {
-                            pm_map
-                                .lock()
-                                .unwrap()
-                                .insert(prompt_req.request_id.clone(), (sid_pm.clone(), responder));
-                            let _ = pm_tx.send(prompt_req);
-                            Ok(())
-                        },
-                    );
+                    let request_prompt: PromptRequester = if use_non_interactive {
+                        make_non_interactive_prompt_requester()
+                    } else {
+                        let pm_map = Arc::clone(&pending_prompts);
+                        let pm_tx = prompts_tx.clone();
+                        let sid_pm = session_id.clone();
+                        Arc::new(
+                            move |prompt_req: AuthPromptRequest,
+                                  responder: oneshot::Sender<AuthPromptResponse>| {
+                                pm_map.lock().unwrap().insert(
+                                    prompt_req.request_id.clone(),
+                                    (sid_pm.clone(), responder),
+                                );
+                                let _ = pm_tx.send(prompt_req);
+                                Ok(())
+                            },
+                        )
+                    };
 
                     let ctx = Arc::new(SshConnectContext {
                         session_id: session_id.clone(),
@@ -1902,7 +2059,20 @@ impl SessionManager {
 
                     match open_ssh_shell_connection(ctx, target, cols, rows).await {
                         Ok(connected) => {
+                            if is_superseded() || rt.info.lock().unwrap().state == SessionState::Closed {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(500),
+                                    connected.handle.disconnect(
+                                        russh::Disconnect::ByApplication,
+                                        "superseded",
+                                        "en",
+                                    ),
+                                )
+                                .await;
+                                return;
+                            }
                             attempt = 0;
+                            use_non_interactive = false;
                             let handle = connected.handle;
                             if let SessionTransport::Ssh {
                                 ssh_handle,
@@ -2036,19 +2206,32 @@ impl SessionManager {
 
                                 tokio::select! {
                                     _ = rt.shutdown.notified() => {
-                                        if let SessionTransport::Ssh {
-                                            ssh_handle,
-                                            chain_guard,
-                                            ..
-                                        } = &rt.transport
+                                        if !is_superseded()
+                                            && let SessionTransport::Ssh {
+                                                ssh_handle,
+                                                chain_guard,
+                                                ..
+                                            } = &rt.transport
                                         {
                                             *ssh_handle.lock().unwrap() = None;
                                             if let Some(cg) = chain_guard.lock().unwrap().take() {
                                                 cg.teardown_now();
                                             }
                                         }
-                                        let _ = channel.close().await;
-                                        let _ = handle.disconnect(russh::Disconnect::ByApplication, "closed by user", "en").await;
+                                        let _ = tokio::time::timeout(Duration::from_millis(500), channel.close()).await;
+                                        let _ = tokio::time::timeout(
+                                            Duration::from_millis(500),
+                                            handle.disconnect(russh::Disconnect::ByApplication, "closed by user", "en"),
+                                        ).await;
+                                        return;
+                                    }
+                                    _ = cancel.notified() => {
+                                        // Superseded by reconnect or zombie force-disconnect: do not mutate newer generation's handle or emit Exited.
+                                        let _ = tokio::time::timeout(Duration::from_millis(500), channel.close()).await;
+                                        let _ = tokio::time::timeout(
+                                            Duration::from_millis(500),
+                                            handle.disconnect(russh::Disconnect::ByApplication, "superseded by reconnect", "en"),
+                                        ).await;
                                         return;
                                     }
                                     _ = async {
@@ -2277,6 +2460,19 @@ impl SessionManager {
                                 }
                             }
 
+                            if is_superseded() {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(500),
+                                    handle.disconnect(
+                                        russh::Disconnect::ByApplication,
+                                        "superseded",
+                                        "en",
+                                    ),
+                                )
+                                .await;
+                                return;
+                            }
+
                             if let SessionTransport::Ssh {
                                 ssh_handle,
                                 chain_guard,
@@ -2291,11 +2487,17 @@ impl SessionManager {
 
                             // Emit terminal state reset sequence on disconnect (§6.4)
                             push_batched_output(&rt, &shell_events_tx, DISCONNECT_RESET_SEQ);
-                            let _ = handle
-                                .disconnect(russh::Disconnect::ByApplication, "session ended", "en")
-                                .await;
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(800),
+                                handle.disconnect(
+                                    russh::Disconnect::ByApplication,
+                                    "session ended",
+                                    "en",
+                                ),
+                            )
+                            .await;
 
-                            if rt.info.lock().unwrap().state == SessionState::Closed {
+                            if is_superseded() || rt.info.lock().unwrap().state == SessionState::Closed {
                                 return;
                             }
 
@@ -2388,7 +2590,7 @@ impl SessionManager {
                             }
                         }
                         Err(err) => {
-                            if rt.info.lock().unwrap().state == SessionState::Closed {
+                            if is_superseded() || rt.info.lock().unwrap().state == SessionState::Closed {
                                 return;
                             }
 
@@ -3124,15 +3326,17 @@ impl SessionManager {
             }
             SessionTransport::Ssh {
                 cancel,
+                generation,
                 ssh_handle,
                 chain_guard,
                 ..
             } => {
+                generation.fetch_add(1, Ordering::AcqRel);
                 *ssh_handle.lock().unwrap() = None;
                 if let Some(cg) = chain_guard.lock().unwrap().take() {
                     cg.teardown_now();
                 }
-                cancel.notify_waiters();
+                cancel.lock().unwrap().notify_waiters();
             }
         }
         Ok(())

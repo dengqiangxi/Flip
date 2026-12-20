@@ -24,6 +24,7 @@ import type {
 import type { I18nKey } from '../lib/i18n';
 import {
   onSftpEditSync,
+  onSftpReconnected,
   pickLocalPath,
   sftpCheckConflicts,
   sftpClose,
@@ -157,6 +158,26 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [remoteCwd]);
+
+  // Listen to backend in-place SFTP recovery events so drawer refreshes at restored cwd (v0.3 M1)
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    void onSftpReconnected((ev) => {
+      if (!sftpSession || ev.sftpId !== sftpSession.sftpId) return;
+      setError(null);
+      if (ev.cwdFallback) {
+        onNotify?.(`SFTP reconnected; previous directory unavailable, fell back to ${ev.cwd}`, 'warn');
+      }
+      void loadDir(ev.sftpId, ev.cwd);
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      unlisten?.();
+    };
+  }, [sftpSession, loadDir, onNotify]);
 
   // Listen to backend auto-sync events for external edits started from this drawer
   useEffect(() => {

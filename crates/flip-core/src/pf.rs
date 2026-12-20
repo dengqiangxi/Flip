@@ -1,7 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use russh::client;
 use serde::{Deserialize, Serialize};
@@ -12,8 +13,9 @@ use tokio::task::JoinHandle;
 
 use crate::error::{FlipError, FlipResult};
 use crate::ssh::client::{
-    FlipSshHandler, JumpChainGuard, PromptRequester, RemoteForwardTable, RemoteForwardTarget,
-    SshConnectContext, open_ssh_authenticated_handle, resolve_connect_target,
+    FlipSshHandler, HandleProbeOutcome, JumpChainGuard, PromptRequester, RemoteForwardTable,
+    RemoteForwardTarget, SshConnectContext, open_ssh_authenticated_handle, probe_ssh_handle_alive,
+    resolve_connect_target,
 };
 use crate::ssh::types::{ConnectionLogEntry, SshConnectRequest};
 use crate::store::entities::PortForwardRuleRecord;
@@ -47,6 +49,15 @@ pub struct PortForwardState {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PfHealthOutcome {
+    Alive,
+    NotRunning,
+    TaskFinished,
+    ZombieTimeout,
+    Dead(String),
+}
+
 struct RunningRule {
     host_id: String,
     state: Mutex<PortForwardState>,
@@ -58,6 +69,7 @@ struct RunningRule {
     remote_forwards: RemoteForwardTable,
     remote_bound_port: Option<u32>,
     bind_address: String,
+    socks5_auth: Option<(String, Zeroizing<String>)>,
     active_conns: Arc<AtomicU64>,
     bytes_tx: Arc<AtomicU64>,
     bytes_rx: Arc<AtomicU64>,
@@ -75,6 +87,12 @@ pub fn is_loopback_bind(addr: &str) -> bool {
 /// RFC 1928 CONNECT-only SOCKS5 server) port forwarding rules (§6.9 / E1.7).
 pub struct PortForwardManager {
     running: Mutex<HashMap<String, Arc<RunningRule>>>,
+    /// Rule IDs suspended by unexpected host disconnect / network drop, eligible for Stage 3 recovery (v0.3 M1).
+    suspended_by_host: Mutex<HashMap<String, HashSet<String>>>,
+    /// In-memory SOCKS5 auth remembered only across unexpected suspend -> recovery (zeroized on drop).
+    suspended_socks5_auth: Mutex<HashMap<String, (String, Zeroizing<String>)>>,
+    /// Rule IDs explicitly stopped by the user; prevents Stage 3 recovery from resurrecting them.
+    user_stopped: Mutex<HashSet<String>>,
     events_tx: broadcast::Sender<PortForwardState>,
 }
 
@@ -89,6 +107,9 @@ impl PortForwardManager {
         let (events_tx, _) = broadcast::channel(256);
         Self {
             running: Mutex::new(HashMap::new()),
+            suspended_by_host: Mutex::new(HashMap::new()),
+            suspended_socks5_auth: Mutex::new(HashMap::new()),
+            user_stopped: Mutex::new(HashSet::new()),
             events_tx,
         }
     }
@@ -114,8 +135,11 @@ impl PortForwardManager {
         socks5_auth: Option<(String, String)>,
         request_prompt: PromptRequester,
     ) -> FlipResult<PortForwardState> {
-        // Stop existing runtime if already active
-        let _ = self.stop_rule(&rule.id, None).await;
+        // Stop existing runtime if already active without flagging as user-stopped
+        let _ = self.stop_rule_internal(&rule.id, None).await;
+        let stored_socks5_auth = socks5_auth
+            .as_ref()
+            .map(|(u, p)| (u.clone(), Zeroizing::new(p.clone())));
 
         let req = connect_override.unwrap_or_else(|| SshConnectRequest {
             host_id: Some(rule.host_id.clone()),
@@ -303,6 +327,8 @@ impl PortForwardManager {
             error: None,
         };
 
+        let host_id_key = rule.host_id.clone();
+        let rule_id_key = rule.id.clone();
         let runtime = Arc::new(RunningRule {
             host_id: rule.host_id,
             state: Mutex::new(st.clone()),
@@ -313,16 +339,29 @@ impl PortForwardManager {
             remote_forwards,
             remote_bound_port,
             bind_address: bind_addr,
+            socks5_auth: stored_socks5_auth,
             active_conns,
             bytes_tx,
             bytes_rx,
         });
         self.running.lock().unwrap().insert(rule.id, runtime);
+        self.user_stopped.lock().unwrap().remove(&rule_id_key);
+        self.suspended_socks5_auth
+            .lock()
+            .unwrap()
+            .remove(&rule_id_key);
+        if let Some(set) = self.suspended_by_host.lock().unwrap().get_mut(&host_id_key) {
+            set.remove(&rule_id_key);
+        }
         let _ = self.events_tx.send(st.clone());
         Ok(st)
     }
 
-    pub async fn stop_rule(&self, rule_id: &str, reason: Option<String>) -> FlipResult<Option<PortForwardState>> {
+    async fn stop_rule_internal(
+        &self,
+        rule_id: &str,
+        reason: Option<String>,
+    ) -> FlipResult<Option<PortForwardState>> {
         let removed = self.running.lock().unwrap().remove(rule_id);
         let Some(rt) = removed else {
             return Ok(None);
@@ -333,15 +372,18 @@ impl PortForwardManager {
         }
         if let Some(rport) = rt.remote_bound_port {
             rt.remote_forwards.lock().unwrap().remove(&rport);
-            let _ = rt
-                .ssh_handle
-                .cancel_tcpip_forward(&rt.bind_address, rport)
-                .await;
-        }
-        let _ = rt
-            .ssh_handle
-            .disconnect(russh::Disconnect::ByApplication, "port forward stopped", "en")
+            let _ = tokio::time::timeout(
+                Duration::from_millis(800),
+                rt.ssh_handle.cancel_tcpip_forward(&rt.bind_address, rport),
+            )
             .await;
+        }
+        let _ = tokio::time::timeout(
+            Duration::from_millis(800),
+            rt.ssh_handle
+                .disconnect(russh::Disconnect::ByApplication, "port forward stopped", "en"),
+        )
+        .await;
 
         let mut st = snapshot_rule_state(&rt);
         st.status = if reason.is_some() {
@@ -354,8 +396,149 @@ impl PortForwardManager {
         Ok(Some(st))
     }
 
-    /// Automatically stop all running rules belonging to a host when it disconnects (§6.9).
+    /// Explicitly stop a rule on user action (marks `user_stopped` so wake recovery will NOT resurrect it).
+    pub async fn stop_rule_user(&self, rule_id: &str) -> FlipResult<Option<PortForwardState>> {
+        self.user_stopped
+            .lock()
+            .unwrap()
+            .insert(rule_id.to_string());
+        self.suspended_socks5_auth.lock().unwrap().remove(rule_id);
+        for set in self.suspended_by_host.lock().unwrap().values_mut() {
+            set.remove(rule_id);
+        }
+        self.stop_rule_internal(rule_id, None).await
+    }
+
+    pub async fn stop_rule(
+        &self,
+        rule_id: &str,
+        reason: Option<String>,
+    ) -> FlipResult<Option<PortForwardState>> {
+        if reason.is_none() {
+            return self.stop_rule_user(rule_id).await;
+        }
+        self.stop_rule_internal(rule_id, reason).await
+    }
+
+    /// Stop all running rules for `host_id` due to an unexpected disconnect / network drop,
+    /// recording them in `suspended_by_host` so Stage 3 of recovery can automatically restart them (v0.3 M1).
+    pub async fn suspend_rules_for_host(&self, host_id: &str, reason: &str) -> Vec<String> {
+        let targets: Vec<(String, Option<(String, Zeroizing<String>)>)> = {
+            let guard = self.running.lock().unwrap();
+            guard
+                .iter()
+                .filter(|(_, r)| r.host_id == host_id)
+                .map(|(id, r)| (id.clone(), r.socks5_auth.clone()))
+                .collect()
+        };
+        let mut suspended_ids = Vec::with_capacity(targets.len());
+        if !targets.is_empty() {
+            let mut by_host = self.suspended_by_host.lock().unwrap();
+            let entry = by_host.entry(host_id.to_string()).or_default();
+            let mut auth_cache = self.suspended_socks5_auth.lock().unwrap();
+            for (id, auth) in &targets {
+                entry.insert(id.clone());
+                if let Some(a) = auth {
+                    auth_cache.insert(id.clone(), a.clone());
+                }
+                suspended_ids.push(id.clone());
+            }
+        }
+        for (id, _) in targets {
+            let _ = self
+                .stop_rule_internal(&id, Some(reason.to_string()))
+                .await;
+        }
+        suspended_ids
+    }
+
+    /// Suspend a single unhealthy rule (e.g. detected by `probe_rule_health`) before recovery restarts it.
+    pub async fn suspend_rule(&self, rule_id: &str, reason: &str) -> Option<(String, Option<(String, String)>)> {
+        let meta = {
+            let guard = self.running.lock().unwrap();
+            guard
+                .get(rule_id)
+                .map(|r| (r.host_id.clone(), r.socks5_auth.clone()))
+        };
+        if let Some((host_id, auth)) = meta {
+            self.suspended_by_host
+                .lock()
+                .unwrap()
+                .entry(host_id.clone())
+                .or_default()
+                .insert(rule_id.to_string());
+            if let Some(ref a) = auth {
+                self.suspended_socks5_auth
+                    .lock()
+                    .unwrap()
+                    .insert(rule_id.to_string(), a.clone());
+            }
+            let _ = self
+                .stop_rule_internal(rule_id, Some(reason.to_string()))
+                .await;
+            return Some((host_id, auth.map(|(u, p)| (u, p.to_string()))));
+        }
+        None
+    }
+
+    pub fn suspended_rule_ids_for_host(&self, host_id: &str) -> Vec<String> {
+        self.suspended_by_host
+            .lock()
+            .unwrap()
+            .get(host_id)
+            .map(|s| s.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn suspended_host_ids(&self) -> Vec<String> {
+        self.suspended_by_host
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, s)| !s.is_empty())
+            .map(|(h, _)| h.clone())
+            .collect()
+    }
+
+    pub fn take_suspended_socks5_auth(&self, rule_id: &str) -> Option<(String, String)> {
+        self.suspended_socks5_auth
+            .lock()
+            .unwrap()
+            .get(rule_id)
+            .map(|(u, p)| (u.clone(), p.to_string()))
+    }
+
+    pub fn is_user_stopped(&self, rule_id: &str) -> bool {
+        self.user_stopped.lock().unwrap().contains(rule_id)
+    }
+
+    /// Actively probe whether a running port-forward rule's SSH transport AND accept task are healthy (v0.3 M1).
+    pub async fn probe_rule_health(&self, rule_id: &str, timeout: Duration) -> PfHealthOutcome {
+        let rt = match self.running.lock().unwrap().get(rule_id).cloned() {
+            Some(r) => r,
+            None => return PfHealthOutcome::NotRunning,
+        };
+        if let Some(ref task) = rt.task
+            && task.is_finished()
+        {
+            return PfHealthOutcome::TaskFinished;
+        }
+        match probe_ssh_handle_alive(&rt.ssh_handle, timeout).await {
+            HandleProbeOutcome::Alive => PfHealthOutcome::Alive,
+            HandleProbeOutcome::ZombieTimeout => PfHealthOutcome::ZombieTimeout,
+            HandleProbeOutcome::Dead(e) => PfHealthOutcome::Dead(e),
+        }
+    }
+
+    /// Automatically stop all running rules belonging to a host when the user closes its last session (§6.9).
+    /// Clears any suspended recovery entries for that host.
     pub async fn stop_rules_for_host(&self, host_id: &str, reason: &str) {
+        if let Some(removed_set) = self.suspended_by_host.lock().unwrap().remove(host_id) {
+            let mut auth_cache = self.suspended_socks5_auth.lock().unwrap();
+            for rid in removed_set {
+                auth_cache.remove(&rid);
+            }
+        }
         let ids: Vec<String> = self
             .running
             .lock()
@@ -365,14 +548,18 @@ impl PortForwardManager {
             .map(|(id, _)| id.clone())
             .collect();
         for id in ids {
-            let _ = self.stop_rule(&id, Some(reason.to_string())).await;
+            let _ = self
+                .stop_rule_internal(&id, Some(reason.to_string()))
+                .await;
         }
     }
 
     pub async fn stop_all(&self) {
+        self.suspended_by_host.lock().unwrap().clear();
+        self.suspended_socks5_auth.lock().unwrap().clear();
         let ids: Vec<String> = self.running.lock().unwrap().keys().cloned().collect();
         for id in ids {
-            let _ = self.stop_rule(&id, None).await;
+            let _ = self.stop_rule_internal(&id, None).await;
         }
     }
 }

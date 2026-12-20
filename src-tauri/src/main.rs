@@ -13,6 +13,7 @@ use flip_core::mcp::control::McpRuntime;
 use flip_core::paths::{AdvisoryLock, FlipPaths, set_mode_0600};
 use flip_core::pf::PortForwardManager;
 use flip_core::recording::{enforce_recording_retention, recover_orphaned_recordings};
+use flip_core::recovery::{RecoveryOrchestrator, RecoveryTrigger};
 use flip_core::session::{SessionManager, SessionState};
 use flip_core::sftp::SftpManager;
 use flip_core::store::settings::WindowGeometry;
@@ -269,6 +270,12 @@ fn main() {
     let sftp = Arc::new(SftpManager::new());
     sftp.set_data_dir(paths.data_dir.clone());
     let pf = Arc::new(PortForwardManager::new());
+    let recovery = Arc::new(RecoveryOrchestrator::new(
+        Arc::clone(&store),
+        Arc::clone(&sessions),
+        Arc::clone(&sftp),
+        Arc::clone(&pf),
+    ));
     let mcp = McpRuntime::new(
         Arc::clone(&store),
         paths.data_dir.clone(),
@@ -290,6 +297,7 @@ fn main() {
         sessions: Arc::clone(&sessions),
         sftp: Arc::clone(&sftp),
         pf: Arc::clone(&pf),
+        recovery: Arc::clone(&recovery),
         mcp: Arc::clone(&mcp),
         ai_gate: Arc::clone(&ai_gate),
         allow_exit: Arc::clone(&allow_exit),
@@ -488,31 +496,109 @@ fn main() {
                 }
             }
 
-            // 1. Forward session state transitions (+ auto-stop PF rules when host SSH disconnects)
+            // 1. Forward session state transitions (+ stop or suspend PF rules when host SSH disconnects)
             let handle_ev = app.handle().clone();
             let sessions_ev = Arc::clone(&sessions);
             let pf_ev = Arc::clone(&pf);
             let mut rx_ev = sessions.subscribe_events();
             tauri::async_runtime::spawn(async move {
                 while let Ok(ev) = rx_ev.recv().await {
-                    let disconnected_host = if matches!(
+                    let disconnected_info = if matches!(
                         ev.state,
                         SessionState::Exited | SessionState::Failed | SessionState::Closed
                     ) {
-                        ev.host_id.clone()
+                        ev.host_id.clone().map(|hid| (hid, ev.state))
                     } else {
                         None
                     };
                     let _ = handle_ev.emit("session_state_changed", ev);
-                    if let Some(hid) = disconnected_host
+                    if let Some((hid, st)) = disconnected_info
                         && !sessions_ev.has_running_ssh_for_host(&hid)
                     {
-                        pf_ev
-                            .stop_rules_for_host(&hid, "Host SSH session disconnected")
-                            .await;
+                        if matches!(st, SessionState::Closed | SessionState::Exited) {
+                            pf_ev
+                                .stop_rules_for_host(&hid, "Host SSH session closed")
+                                .await;
+                        } else {
+                            pf_ev
+                                .suspend_rules_for_host(&hid, "Host SSH session disconnected")
+                                .await;
+                        }
                     }
                 }
             });
+
+            // 1b. Forward unified connection recovery progress & in-place SFTP reconnect events (v0.3 M1)
+            let handle_rec = app.handle().clone();
+            let mut rx_rec = recovery.subscribe_progress();
+            tauri::async_runtime::spawn(async move {
+                while let Ok(ev) = rx_rec.recv().await {
+                    let _ = handle_rec.emit("recovery_progress", ev);
+                }
+            });
+
+            let handle_sftp_rec = app.handle().clone();
+            let mut rx_sftp_rec = recovery.subscribe_sftp_reconnected();
+            tauri::async_runtime::spawn(async move {
+                while let Ok(ev) = rx_sftp_rec.recv().await {
+                    let _ = handle_sftp_rec.emit("sftp_reconnected", ev);
+                }
+            });
+
+            // 1c. macOS native NSWorkspace sleep/wake observer -> Rust recovery orchestrator (v0.3 M1)
+            #[cfg(target_os = "macos")]
+            {
+                use std::ptr::NonNull;
+                use block2::RcBlock;
+                use objc2_app_kit::{
+                    NSWorkspace, NSWorkspaceDidWakeNotification, NSWorkspaceWillSleepNotification,
+                };
+                use objc2_foundation::NSNotification;
+
+                let nc = NSWorkspace::sharedWorkspace().notificationCenter();
+
+                let rec_sleep = Arc::clone(&recovery);
+                let sleep_block = RcBlock::new(move |_notif: NonNull<NSNotification>| {
+                    tracing::info!("macOS NSWorkspaceWillSleepNotification received");
+                    rec_sleep.on_system_will_sleep();
+                });
+                let sleep_obs = unsafe {
+                    nc.addObserverForName_object_queue_usingBlock(
+                        Some(NSWorkspaceWillSleepNotification),
+                        None,
+                        None,
+                        &sleep_block,
+                    )
+                };
+                std::mem::forget(sleep_obs);
+
+                let rec_wake = Arc::clone(&recovery);
+                let wake_block = RcBlock::new(move |_notif: NonNull<NSNotification>| {
+                    tracing::info!(
+                        "macOS NSWorkspaceDidWakeNotification received; scheduling recovery in 1500ms"
+                    );
+                    let epoch = rec_wake.on_system_did_wake();
+                    let rec_task = Arc::clone(&rec_wake);
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                        if rec_task.current_wake_epoch() != epoch || rec_task.is_sleeping() {
+                            return;
+                        }
+                        let _ = rec_task
+                            .run_recovery(RecoveryTrigger::SystemWake, None)
+                            .await;
+                    });
+                });
+                let wake_obs = unsafe {
+                    nc.addObserverForName_object_queue_usingBlock(
+                        Some(NSWorkspaceDidWakeNotification),
+                        None,
+                        None,
+                        &wake_block,
+                    )
+                };
+                std::mem::forget(wake_obs);
+            }
 
             // 2. Forward live connection logs (already redacted in core)
             let handle_log = app.handle().clone();
@@ -810,6 +896,10 @@ fn main() {
             commands::batch_delete_hosts_cmd,
             commands::toggle_host_favorite_cmd,
             commands::batch_update_host_tags_cmd,
+            commands::trigger_network_recovery_cmd,
+            commands::recover_host_interactive_cmd,
+            commands::get_recovery_status_cmd,
+            commands::dismiss_recovery_status_cmd,
             commands::show_main_window,
             commands::sync_window_theme,
             commands::open_new_window_cmd,

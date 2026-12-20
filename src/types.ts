@@ -1961,3 +1961,68 @@ export interface LiveWindowLayoutSaveResult {
   closed: boolean;
   prunedSessionIds: string[];
 }
+
+// =========================================================================
+// v0.3 M1: Sleep/Wake & Unified 3-Stage Connection Recovery
+// =========================================================================
+
+export type RecoveryTrigger =
+  | 'system_wake'
+  | 'network_online'
+  | 'wall_clock_gap'
+  | 'manual_retry'
+  | 'manual_auth_host';
+
+export type RecoveryStageStatus =
+  | 'idle'
+  | 'probing'
+  | 'recovering'
+  | 'healthy'
+  | 'recovered'
+  | 'needs_manual_auth'
+  | 'failed'
+  | 'skipped';
+
+export interface SftpReconnectResult {
+  sftpId: string;
+  hostId: string | null;
+  cwd: string;
+  previousCwd: string;
+  cwdFallback: boolean;
+  usedIndependentFallback: boolean;
+}
+
+export interface HostRecoveryItem {
+  groupKey: string;
+  hostId: string | null;
+  label: string;
+  sshStatus: RecoveryStageStatus;
+  sshSessionIds: string[];
+  sshRecoveredCount: number;
+  sshFailedCount: number;
+  sftpStatus: RecoveryStageStatus;
+  sftpIds: string[];
+  sftpRecoveredCount: number;
+  sftpCwdFallbackCount: number;
+  pfStatus: RecoveryStageStatus;
+  pfRuleIds: string[];
+  pfRecoveredCount: number;
+  pfFailedCount: number;
+  overall: RecoveryStageStatus;
+  error?: string | null;
+  sftpReconnected?: SftpReconnectResult[];
+}
+
+export interface RecoveryProgressEvent {
+  runId: string;
+  trigger: RecoveryTrigger;
+  inProgress: boolean;
+  hadActionableWork: boolean;
+  startedAt: string;
+  finishedAt?: string | null;
+  hosts: HostRecoveryItem[];
+  totalHosts: number;
+  completedHosts: number;
+  needsManualAuthCount: number;
+  failedCount: number;
+}

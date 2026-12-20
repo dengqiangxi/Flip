@@ -50,6 +50,7 @@ use flip_core::recording::{
     export_recording_group_html, list_recording_groups, list_session_logs, read_session_log_events,
     read_session_log_index, rename_recording_group, rename_session_log, upsert_recording_group,
 };
+use flip_core::recovery::{RecoveryOrchestrator, RecoveryProgressEvent, RecoveryTrigger};
 use flip_core::redact::{RedactionResult, redact_text};
 use flip_core::serial::{SerialConnectRequest, SerialPortInfo, list_serial_ports};
 use flip_core::session::{
@@ -109,6 +110,7 @@ pub struct AppState {
     pub sessions: Arc<SessionManager>,
     pub sftp: Arc<SftpManager>,
     pub pf: Arc<PortForwardManager>,
+    pub recovery: Arc<RecoveryOrchestrator>,
     pub mcp: Arc<McpRuntime>,
     pub ai_gate: Arc<AiOutboundGate>,
     pub allow_exit: Arc<AtomicBool>,
@@ -2755,6 +2757,46 @@ pub fn batch_update_host_tags_cmd(
         .store
         .batch_update_host_tags(&host_ids, &add_tags, &remove_tags)
         .map_err(map_err)
+}
+
+// =========================================================================
+// v0.3 M1: Sleep/Wake & Unified 3-Stage Connection Recovery
+// =========================================================================
+
+#[tauri::command]
+pub async fn trigger_network_recovery_cmd(
+    reason: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<RecoveryProgressEvent, FlipErrorPayload> {
+    let trigger = match reason.as_deref().unwrap_or("manual_retry") {
+        "system_wake" => RecoveryTrigger::SystemWake,
+        "network_online" => RecoveryTrigger::NetworkOnline,
+        "wall_clock_gap" => RecoveryTrigger::WallClockGap,
+        "manual_auth_host" => RecoveryTrigger::ManualAuthHost,
+        _ => RecoveryTrigger::ManualRetry,
+    };
+    Ok(state.recovery.run_recovery(trigger, None).await)
+}
+
+#[tauri::command]
+pub async fn recover_host_interactive_cmd(
+    group_key: String,
+    state: State<'_, AppState>,
+) -> Result<RecoveryProgressEvent, FlipErrorPayload> {
+    Ok(state
+        .recovery
+        .run_recovery(RecoveryTrigger::ManualAuthHost, Some(group_key.trim()))
+        .await)
+}
+
+#[tauri::command]
+pub fn get_recovery_status_cmd(state: State<'_, AppState>) -> Option<RecoveryProgressEvent> {
+    state.recovery.latest_status()
+}
+
+#[tauri::command]
+pub fn dismiss_recovery_status_cmd(state: State<'_, AppState>) {
+    state.recovery.clear_status();
 }
 
 pub fn parse_hex_rgb(raw: &str) -> Option<(u8, u8, u8)> {

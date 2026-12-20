@@ -37,6 +37,69 @@ const CONNECT_TIMEOUT_SECS: u64 = 15;
 /// never leave the local xterm pane in a corrupted mode (§6.4).
 pub const DISCONNECT_RESET_SEQ: &[u8] = b"\x1b[?47l\x1b[?1000l\x1b[?25h\x1b[39m\x1b[49m\x1b[?2004l";
 
+/// Sentinel error marker emitted when non-interactive background recovery encounters an
+/// interactive prompt (password / 2FA / passphrase / host-key confirmation), preventing
+/// concurrent authentication modal storms during sleep/wake recovery (v0.3 M1).
+pub const RECOVERY_NEEDS_MANUAL_AUTH: &str = "RECOVERY_NEEDS_MANUAL_AUTH";
+
+/// Result of actively probing an existing `russh` SSH client handle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandleProbeOutcome {
+    Alive,
+    ZombieTimeout,
+    Dead(String),
+}
+
+/// Strictly probe whether an existing `russh` handle is still alive over the wire.
+///
+/// Guards against the `russh 0.66.2` `Handle::send_ping()` pitfall where dropping the
+/// internal response channel during disconnect returns `Ok(())`: we ALWAYS wrap `send_ping()`
+/// in a bounded timeout AND re-verify `!handle.is_closed()` immediately afterward.
+pub async fn probe_ssh_handle_alive(
+    handle: &client::Handle<FlipSshHandler>,
+    timeout: Duration,
+) -> HandleProbeOutcome {
+    if handle.is_closed() {
+        return HandleProbeOutcome::Dead("ssh handle closed".into());
+    }
+    match tokio::time::timeout(timeout, handle.send_ping()).await {
+        Err(_) => HandleProbeOutcome::ZombieTimeout,
+        Ok(Err(e)) => HandleProbeOutcome::Dead(e.to_string()),
+        Ok(Ok(())) => {
+            if handle.is_closed() {
+                HandleProbeOutcome::Dead("ssh handle closed during ping".into())
+            } else {
+                HandleProbeOutcome::Alive
+            }
+        }
+    }
+}
+
+/// Create a non-interactive `PromptRequester` for automatic wake/network recovery.
+/// Any password, keyboard-interactive 2FA, passphrase, or host-key prompt is rejected
+/// immediately with `RECOVERY_NEEDS_MANUAL_AUTH` so the UI surfaces a single manual
+/// "Authenticate & Reconnect" action instead of overlapping modals.
+pub fn make_non_interactive_prompt_requester() -> PromptRequester {
+    Arc::new(move |req: AuthPromptRequest, _responder: oneshot::Sender<AuthPromptResponse>| {
+        let kind_desc = match &req.kind {
+            AuthPromptKind::Password { .. } => "password required",
+            AuthPromptKind::KeyboardInteractive { .. } => "2FA / keyboard-interactive required",
+            AuthPromptKind::RequestPassphrase { .. } => "SSH key passphrase required",
+            AuthPromptKind::Fingerprint { .. } => "new host key verification required",
+            AuthPromptKind::FingerprintChanged { .. } => {
+                "host key changed; manual verification required"
+            }
+            AuthPromptKind::Identity { .. } => "SSH username/identity selection required",
+            AuthPromptKind::ChooseKey { .. } => "SSH key selection required",
+            AuthPromptKind::AuthInteractive { .. } => "interactive SSH authentication required",
+        };
+        Err(FlipError::SshAuthFailed {
+            stage: "recovery_non_interactive".into(),
+            message: format!("{RECOVERY_NEEDS_MANUAL_AUTH}: {kind_desc}"),
+        })
+    })
+}
+
 #[derive(Clone)]
 pub struct ResolvedConnectTarget {
     pub host_id: Option<String>,
