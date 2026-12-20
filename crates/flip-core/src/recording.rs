@@ -2299,6 +2299,7 @@ mod tests {
             duration_ms: 15,
             shell: Some("zsh".into()),
             secret_filtered: false,
+            ..Default::default()
         };
         rec.record_command_marker(&blk).unwrap();
         rec.record_output(b"Linux prod 6.8\r\n", true).unwrap();
@@ -2475,6 +2476,7 @@ mod tests {
             duration_ms: 12,
             shell: Some("bash".into()),
             secret_filtered: false,
+            ..Default::default()
         };
         let secret_blk = CommandBlock {
             id: new_uuid_v7(),
@@ -2490,6 +2492,7 @@ mod tests {
             duration_ms: 4,
             shell: Some("bash".into()),
             secret_filtered: true,
+            ..Default::default()
         };
         ssh_rec.record_command_marker(&ok_blk).unwrap();
         ssh_rec.record_command_marker(&secret_blk).unwrap();
@@ -2592,6 +2595,7 @@ mod tests {
             duration_ms: 15,
             shell: Some("bash".into()),
             secret_filtered: false,
+            ..Default::default()
         })
         .unwrap();
         let m1 = r1.finish(Some(0)).unwrap();

@@ -780,6 +780,23 @@ export interface CommandBlock {
   durationMs: number;
   shell: string | null;
   secretFiltered: boolean;
+  hasCapturedOutput?: boolean;
+  outputTruncated?: boolean;
+  outputBytes?: number;
+  altScreen?: boolean;
+  lensKind?: ClusterLensKind | null;
+  lensRowCount?: number | null;
+  lensAnomalyCount?: number | null;
+}
+
+export interface CommandBlockDetail {
+  block: CommandBlock;
+  capturedOutput?: string | null;
+  outputEvicted: boolean;
+  outputTruncated: boolean;
+  altScreen: boolean;
+  parseStatus: ClusterParseStatus;
+  structured?: StructuredTable | null;
 }
 
 export type ShellEvent =

@@ -35,6 +35,7 @@ import type {
   PreparedPatchPreview,
   RollbackBatchSummary,
   CommandBlock,
+  CommandBlockDetail,
   CommandHistoryRecord,
   ConfirmCloseRequest,
   ConnectionLogEntry,
@@ -502,6 +503,17 @@ export function onAuthPromptRequested(
 
 export function getCommandBlocks(sessionId: string): Promise<CommandBlock[]> {
   return invoke<CommandBlock[]>('get_command_blocks', { sessionId });
+}
+
+export function getCommandBlockDetail(
+  sessionId: string,
+  blockId: string,
+): Promise<CommandBlockDetail> {
+  return invoke<CommandBlockDetail>('get_command_block_detail', { sessionId, blockId });
+}
+
+export function exportCommandBlockCsv(sessionId: string, blockId: string): Promise<string> {
+  return invoke<string>('export_command_block_csv', { sessionId, blockId });
 }
 
 export function searchCommandHistory(

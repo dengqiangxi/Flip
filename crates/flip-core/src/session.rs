@@ -19,8 +19,9 @@ use crate::recording::{
     SessionLogRecord, SessionRecorder, delete_session_log, enforce_recording_retention,
 };
 use crate::serial::{SerialConnectRequest, open_serial_port};
+use crate::cluster::structured::export_single_table_csv;
 use crate::shell_integration::osc::{
-    CommandBlock, CoreOscTracker, ShellEvent, ShellIntegrationStatus,
+    CommandBlock, CommandBlockDetail, CoreOscTracker, ShellEvent, ShellIntegrationStatus,
 };
 use crate::shell_integration::scripts::{
     LocalIntegrationAssets, ensure_local_integration_assets, remote_bootstrap_oneliner,
@@ -779,7 +780,7 @@ impl SessionManager {
             {
                 let _ = delete_session_log(&store, &data_dir, &meta.id);
             }
-            rt.osc_tracker.lock().unwrap().blocks.clear();
+            rt.osc_tracker.lock().unwrap().clear_blocks();
             rt.logs.lock().unwrap().clear();
         }
         Ok(rt.info.lock().unwrap().clone())
@@ -882,6 +883,33 @@ impl SessionManager {
     pub fn get_command_blocks(&self, session_id: &str) -> FlipResult<Vec<CommandBlock>> {
         let rt = self.get_runtime(session_id)?;
         Ok(rt.osc_tracker.lock().unwrap().blocks.clone())
+    }
+
+    pub fn get_command_block_detail(
+        &self,
+        session_id: &str,
+        block_id: &str,
+    ) -> FlipResult<CommandBlockDetail> {
+        let rt = self.get_runtime(session_id)?;
+        rt.osc_tracker
+            .lock()
+            .unwrap()
+            .get_block_detail(block_id)
+            .ok_or_else(|| FlipError::NotFound(format!("command block {block_id}")))
+    }
+
+    pub fn export_command_block_csv(
+        &self,
+        session_id: &str,
+        block_id: &str,
+    ) -> FlipResult<String> {
+        let detail = self.get_command_block_detail(session_id, block_id)?;
+        let Some(ref table) = detail.structured else {
+            return Err(FlipError::InvalidArgument(
+                "command block has no structured lens table to export".into(),
+            ));
+        };
+        Ok(export_single_table_csv(table))
     }
 
     pub fn get_ssh_handle(&self, session_id: &str) -> Option<Arc<client::Handle<FlipSshHandler>>> {
@@ -3345,7 +3373,7 @@ impl SessionManager {
         finalize_session_recorder(&rt, fallback_store.as_ref(), data_dir.as_ref(), None);
 
         if rt.info.lock().unwrap().private_mode {
-            rt.osc_tracker.lock().unwrap().blocks.clear();
+            rt.osc_tracker.lock().unwrap().clear_blocks();
             rt.logs.lock().unwrap().clear();
         }
 

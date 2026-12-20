@@ -244,6 +244,7 @@ fn parse_df_output(stdout: &str) -> ParsedHostResult {
         .position(|l| l.starts_with("Filesystem") && l.contains("Mounted"))?;
     let header = raw_lines[header_idx];
     let has_type_col = header.contains("Type");
+    let has_inode_cols = header.contains("iused") || header.contains("%iused");
     let is_kib_blocks = header.contains("1024-blocks") || header.contains("1K-blocks");
 
     // Rejoin POSIX wrapped lines where a long filesystem name sits alone on a line.
@@ -293,7 +294,24 @@ fn parse_df_output(stdout: &str) -> ParsedHostResult {
 
         let fs = tokens[0];
         let fs_type = if has_type_col { tokens[1] } else { fs };
-        let mount = tokens[pidx + 1..].join(" ");
+        // macOS `df -h` includes `iused ifree %iused` between `Capacity` (%) and `Mounted on`.
+        let mount_start = if has_inode_cols {
+            let inode_pct_idx = tokens
+                .iter()
+                .enumerate()
+                .skip(pidx + 1)
+                .find(|(_, t)| {
+                    t.ends_with('%') && t[..t.len().saturating_sub(1)].parse::<u8>().is_ok()
+                })
+                .map(|(idx, _)| idx);
+            match inode_pct_idx {
+                Some(ip) if ip == pidx + 3 && ip + 1 < tokens.len() => ip + 1,
+                _ => pidx + 1,
+            }
+        } else {
+            pidx + 1
+        };
+        let mount = tokens[mount_start..].join(" ");
         if is_pseudo_df_fs(fs, &mount) || is_pseudo_df_fs(fs_type, &mount) {
             continue;
         }
@@ -1393,6 +1411,98 @@ pub fn parse_cluster_results_structured(
     (ClusterParseStatus::NotApplicable, None)
 }
 
+/// Parse structured output for a single interactive terminal command block (v0.4.x Command Lenses).
+///
+/// # Security & Completeness Invariants
+/// - **Display-only**: NEVER used to classify command safety or exempt approvals.
+/// - **Completeness guard**: Truncated or non-zero-exit commands strictly return `SkippedIncomplete`
+///   so partial/failed output never misleads operators as a complete structured table.
+/// - Input `redacted_output` MUST already be ANSI-stripped and redacted via `crate::redact`.
+pub fn parse_single_command_lens(
+    command: &str,
+    redacted_output: &str,
+    exit_code: Option<i32>,
+    truncated: bool,
+) -> (ClusterParseStatus, Option<StructuredTable>) {
+    if truncated || exit_code != Some(0) {
+        return (ClusterParseStatus::SkippedIncomplete, None);
+    }
+
+    let trimmed = redacted_output.trim();
+    if trimmed.is_empty() {
+        return (ClusterParseStatus::NotApplicable, None);
+    }
+
+    let detected_lens = detect_display_lens(command);
+    let target_lens = detected_lens.unwrap_or(ClusterLensKind::JsonDocument);
+    if let Some((columns, parsed_rows)) = parse_single_host_for_lens(target_lens, redacted_output)
+        && !columns.is_empty()
+    {
+        let expected_cols = columns.len();
+        let rows: Vec<StructuredRow> = parsed_rows
+            .into_iter()
+            .map(|(severity, anomaly_reason, mut cells)| {
+                cells.resize(expected_cols, String::new());
+                StructuredRow {
+                    host_label: String::new(),
+                    target_key: String::new(),
+                    environment: HostEnvironment::Unknown,
+                    severity,
+                    anomaly_reason,
+                    cells,
+                }
+            })
+            .collect();
+        let anomaly_row_count = rows
+            .iter()
+            .filter(|r| matches!(r.severity, StructuredRowSeverity::Warn | StructuredRowSeverity::Danger))
+            .count();
+        let table = StructuredTable {
+            lens: target_lens,
+            title: target_lens.title().into(),
+            columns,
+            rows,
+            parsed_host_count: 1,
+            fallback_host_count: 0,
+            skipped_incomplete_hosts: Vec::new(),
+            anomaly_row_count,
+        };
+        return (ClusterParseStatus::Parsed, Some(table));
+    }
+
+    (ClusterParseStatus::FallbackRaw, None)
+}
+
+/// Export a single-pane `StructuredTable` to RFC 4180 CSV with strict spreadsheet formula-injection
+/// sanitization (`=`, `+`, `-`, `@`, `\t`, `\r`) on every cell.
+pub fn export_single_table_csv(table: &StructuredTable) -> String {
+    let mut lines: Vec<String> = Vec::with_capacity(table.rows.len() + 1);
+    let mut header: Vec<String> = vec![
+        sanitize_csv_cell("Severity"),
+        sanitize_csv_cell("Anomaly"),
+    ];
+    for col in &table.columns {
+        header.push(sanitize_csv_cell(&col.label));
+    }
+    lines.push(header.join(","));
+
+    for row in &table.rows {
+        let sev = serde_json::to_string(&row.severity)
+            .unwrap_or_default()
+            .trim_matches('"')
+            .to_string();
+        let mut vals = vec![
+            sanitize_csv_cell(&sev),
+            sanitize_csv_cell(row.anomaly_reason.as_deref().unwrap_or("")),
+        ];
+        for cell in &row.cells {
+            vals.push(sanitize_csv_cell(cell));
+        }
+        lines.push(vals.join(","));
+    }
+    lines.join("\n")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClusterCsvExportMode {
@@ -1696,5 +1806,46 @@ app       9999  0.0  0.0      0     0 ?        Z    10:05   0:00 [defunct] <defu
         let (fst, ftbl) = parse_cluster_results_structured("free -w", &mut fres);
         assert_eq!(fst, ClusterParseStatus::Parsed);
         assert_eq!(ftbl.unwrap().rows[0].cells[4], "11500");
+    }
+
+    #[test]
+    fn single_pane_lens_handles_macos_df_json_truncation_nonzero_and_formula_csv() {
+        // 1. macOS `df -h` with `iused ifree %iused` columns + mount point with space
+        let mac_df = concat!(
+            "Filesystem        Size    Used   Avail Capacity iused ifree %iused  Mounted on\n",
+            "/dev/disk3s1s1   460Gi    11Gi    89Gi    12%    425k  936M    0%   /\n",
+            "/dev/disk3s5     460Gi   380Gi    20Gi    95%    1.2M  200M    1%   /Volumes/My Disk\n",
+            "devfs            205Ki   205Ki     0Bi   100%     710     0  100%   /dev\n",
+        );
+        let (st, tbl) = parse_single_command_lens("df -h", mac_df, Some(0), false);
+        assert_eq!(st, ClusterParseStatus::Parsed);
+        let tbl = tbl.unwrap();
+        assert_eq!(tbl.lens, ClusterLensKind::DiskUsage);
+        assert_eq!(tbl.rows.len(), 2, "devfs must be filtered");
+        assert_eq!(tbl.rows[0].cells[0], "/");
+        assert_eq!(tbl.rows[0].cells[5], "12%");
+        assert_eq!(tbl.rows[1].cells[0], "/Volumes/My Disk");
+        assert_eq!(tbl.rows[1].cells[5], "95%");
+        assert_eq!(tbl.rows[1].severity, StructuredRowSeverity::Danger);
+        assert_eq!(tbl.anomaly_row_count, 1);
+
+        // 2. Truncated or non-zero exit strictly returns SkippedIncomplete
+        let (st_trunc, tbl_trunc) = parse_single_command_lens("df -h", mac_df, Some(0), true);
+        assert_eq!(st_trunc, ClusterParseStatus::SkippedIncomplete);
+        assert!(tbl_trunc.is_none());
+
+        let (st_err, tbl_err) = parse_single_command_lens("df -h", mac_df, Some(1), false);
+        assert_eq!(st_err, ClusterParseStatus::SkippedIncomplete);
+        assert!(tbl_err.is_none());
+
+        // 3. Auto JSON lens + CSV formula neutralization
+        let json_out = "[{\"service\":\"=cmd|' /C calc'!A0\",\"status\":\"ok\",\"port\":8080}]";
+        let (jst, jtbl) = parse_single_command_lens("curl -s http://localhost/health | jq .", json_out, Some(0), false);
+        assert_eq!(jst, ClusterParseStatus::Parsed);
+        let jtbl = jtbl.unwrap();
+        assert_eq!(jtbl.lens, ClusterLensKind::JsonDocument);
+        let csv = export_single_table_csv(&jtbl);
+        assert!(csv.contains("'=cmd|' /C calc'!A0"));
+        assert!(!csv.starts_with("Host,"), "single-pane CSV omits Host column");
     }
 }

@@ -82,7 +82,7 @@ use flip_core::sftp::{
     SftpEntry, SftpManager, SftpSafeWriteOptions, SftpSessionInfo, SftpTransferProgress,
     SftpWriteCaller, TransferDirection, WriteRemoteTextResult,
 };
-use flip_core::shell_integration::osc::CommandBlock;
+use flip_core::shell_integration::osc::{CommandBlock, CommandBlockDetail};
 use flip_core::ssh::config_import::{
     SshConfigImportPreview, SshConfigImportResult, SshImportDuplicateStrategy,
     apply_ssh_config_import_with_options, preview_ssh_config_with_store,
@@ -911,6 +911,30 @@ pub fn get_command_blocks(
     state
         .sessions
         .get_command_blocks(&session_id)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn get_command_block_detail(
+    session_id: String,
+    block_id: String,
+    state: State<'_, AppState>,
+) -> Result<CommandBlockDetail, FlipErrorPayload> {
+    state
+        .sessions
+        .get_command_block_detail(&session_id, &block_id)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn export_command_block_csv(
+    session_id: String,
+    block_id: String,
+    state: State<'_, AppState>,
+) -> Result<String, FlipErrorPayload> {
+    state
+        .sessions
+        .export_command_block_csv(&session_id, &block_id)
         .map_err(map_err)
 }
 

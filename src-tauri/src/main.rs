@@ -833,6 +833,8 @@ fn main() {
             commands::close_session,
             commands::list_sessions,
             commands::get_command_blocks,
+            commands::get_command_block_detail,
+            commands::export_command_block_csv,
             commands::search_command_history,
             commands::delete_command_history_entry,
             commands::sftp_open,

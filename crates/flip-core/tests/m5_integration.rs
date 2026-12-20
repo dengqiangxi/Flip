@@ -277,6 +277,7 @@ fn m5_full_bundle_roundtrip_secrets_logs_history_remap_and_candidate_known_hosts
             duration_ms: 42,
             shell: Some("bash".into()),
             secret_filtered: false,
+            ..Default::default()
         })
         .unwrap();
     src_store
@@ -294,6 +295,7 @@ fn m5_full_bundle_roundtrip_secrets_logs_history_remap_and_candidate_known_hosts
             duration_ms: 5,
             shell: Some("bash".into()),
             secret_filtered: false,
+            ..Default::default()
         })
         .unwrap();
 

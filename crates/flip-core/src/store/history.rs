@@ -404,6 +404,7 @@ mod tests {
             duration_ms: 42,
             shell: Some("zsh".into()),
             secret_filtered: false,
+            ..Default::default()
         };
         assert!(store.record_command_block(&ok_blk).unwrap().is_some());
 
@@ -421,6 +422,7 @@ mod tests {
             duration_ms: 15,
             shell: Some("zsh".into()),
             secret_filtered: false,
+            ..Default::default()
         };
         assert!(store.record_command_block(&sec_blk).unwrap().is_none());
 
@@ -458,6 +460,7 @@ mod tests {
             duration_ms: 12,
             shell: Some("bash".into()),
             secret_filtered: false,
+            ..Default::default()
         };
         assert!(
             store

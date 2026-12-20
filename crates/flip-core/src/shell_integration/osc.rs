@@ -1,8 +1,13 @@
+use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
 use data_encoding::BASE64;
 use serde::{Deserialize, Serialize};
 
+use crate::cluster::ClusterParseStatus;
+use crate::cluster::command::ClusterLensKind;
+use crate::cluster::exec::finalize_stream_with_redaction;
+use crate::cluster::structured::{StructuredTable, parse_single_command_lens};
 use crate::store::{new_uuid_v7, now_iso_utc};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +44,71 @@ pub struct CommandBlock {
     pub duration_ms: u64,
     pub shell: Option<String>,
     pub secret_filtered: bool,
+    #[serde(default)]
+    pub has_captured_output: bool,
+    #[serde(default)]
+    pub output_truncated: bool,
+    #[serde(default)]
+    pub output_bytes: usize,
+    #[serde(default)]
+    pub alt_screen: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lens_kind: Option<ClusterLensKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lens_row_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lens_anomaly_count: Option<usize>,
+}
+
+impl Default for CommandBlock {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            block_seq: 0,
+            session_id: String::new(),
+            host_id: None,
+            command: String::new(),
+            command_source: CommandSource::Osc1337,
+            cwd: String::new(),
+            exit_code: None,
+            started_at: String::new(),
+            ended_at: None,
+            duration_ms: 0,
+            shell: None,
+            secret_filtered: false,
+            has_captured_output: false,
+            output_truncated: false,
+            output_bytes: 0,
+            alt_screen: false,
+            lens_kind: None,
+            lens_row_count: None,
+            lens_anomaly_count: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandBlockDetail {
+    pub block: CommandBlock,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_output: Option<String>,
+    pub output_evicted: bool,
+    pub output_truncated: bool,
+    pub alt_screen: bool,
+    pub parse_status: ClusterParseStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured: Option<StructuredTable>,
+}
+
+#[derive(Debug, Clone)]
+struct CapturedBlockOutput {
+    redacted_text: String,
+    truncated: bool,
+    alt_screen: bool,
+    parse_status: ClusterParseStatus,
+    structured: Option<StructuredTable>,
+    estimated_bytes: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,15 +133,24 @@ pub enum ShellEvent {
 enum ParseState {
     Normal,
     Esc,
+    Csi { private_q: bool, params: Vec<u8> },
     Osc { buf: Vec<u8> },
     OscEsc { buf: Vec<u8> },
 }
 
 const MAX_OSC_LEN: usize = 16 * 1024;
 const MAX_RETAINED_BLOCKS: usize = 500;
+/// Maximum redacted UTF-8 bytes retained per command block output (256 KiB, head-preserving).
+pub const MAX_BLOCK_CAPTURE_BYTES: usize = 256 * 1024;
+/// Extra lookahead bytes captured before redaction so secrets straddling the truncation boundary
+/// are completely redacted before final head truncation.
+const BLOCK_CAPTURE_REDACT_SLACK: usize = 4 * 1024;
+/// Maximum total captured output + structured table memory retained per live session (4 MiB).
+pub const MAX_SESSION_CAPTURED_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Lightweight core-side OSC 133/7/1337 + 4545 bypass parser (verified E5.1–E5.7).
-/// Authoritative owner of per-session `CommandBlock` list, monotonic `block_seq`,
+/// Authoritative owner of per-session `CommandBlock` list, exact OSC-bounded command output
+/// capture (redacted + head-preserving + single-pane Command Lenses), monotonic `block_seq`,
 /// cwd tracking (preserving cwd on normal non-zero exit and reverting only on failed `cd`),
 /// and secret redaction.
 pub struct CoreOscTracker {
@@ -86,6 +165,13 @@ pub struct CoreOscTracker {
     cmd_started_at: Option<Instant>,
     next_block_seq: u64,
     active_block_idx: Option<usize>,
+    active_capture_buf: Vec<u8>,
+    active_capture_overflow: bool,
+    active_capture_alt_screen: bool,
+    block_outputs: HashMap<String, CapturedBlockOutput>,
+    output_fifo: VecDeque<String>,
+    total_output_bytes: usize,
+    max_session_output_bytes: usize,
     prompt_ready: bool,
     dirty_prompt_input: bool,
     pub status: ShellIntegrationStatus,
@@ -105,9 +191,111 @@ impl CoreOscTracker {
             cmd_started_at: None,
             next_block_seq: 1,
             active_block_idx: None,
+            active_capture_buf: Vec::new(),
+            active_capture_overflow: false,
+            active_capture_alt_screen: false,
+            block_outputs: HashMap::new(),
+            output_fifo: VecDeque::new(),
+            total_output_bytes: 0,
+            max_session_output_bytes: MAX_SESSION_CAPTURED_OUTPUT_BYTES,
             prompt_ready: false,
             dirty_prompt_input: false,
             status: initial_status,
+        }
+    }
+
+    /// Clear all retained blocks and captured outputs (e.g., when entering private mode or closing
+    /// a private session).
+    pub fn clear_blocks(&mut self) {
+        self.blocks.clear();
+        self.active_block_idx = None;
+        self.active_capture_buf.clear();
+        self.active_capture_overflow = false;
+        self.active_capture_alt_screen = false;
+        self.block_outputs.clear();
+        self.output_fifo.clear();
+        self.total_output_bytes = 0;
+    }
+
+    /// Retrieve exact OSC-captured redacted output and structured Command Lens table for a block.
+    pub fn get_block_detail(&self, block_id: &str) -> Option<CommandBlockDetail> {
+        let block = self.blocks.iter().find(|b| b.id == block_id)?.clone();
+        if let Some(cap) = self.block_outputs.get(block_id) {
+            return Some(CommandBlockDetail {
+                captured_output: if cap.alt_screen {
+                    None
+                } else {
+                    Some(cap.redacted_text.clone())
+                },
+                output_evicted: false,
+                output_truncated: cap.truncated,
+                alt_screen: cap.alt_screen,
+                parse_status: cap.parse_status,
+                structured: cap.structured.clone(),
+                block,
+            });
+        }
+        let evicted = block.has_captured_output && !block.alt_screen;
+        let parse_status = if block.alt_screen || !block.has_captured_output {
+            ClusterParseStatus::NotApplicable
+        } else {
+            ClusterParseStatus::SkippedIncomplete
+        };
+        Some(CommandBlockDetail {
+            captured_output: None,
+            output_evicted: evicted,
+            output_truncated: block.output_truncated,
+            alt_screen: block.alt_screen,
+            parse_status,
+            structured: None,
+            block,
+        })
+    }
+
+    fn push_capture_byte(&mut self, b: u8) {
+        if self.active_block_idx.is_none() || self.active_capture_alt_screen {
+            return;
+        }
+        let limit = MAX_BLOCK_CAPTURE_BYTES + BLOCK_CAPTURE_REDACT_SLACK;
+        if self.active_capture_buf.len() < limit {
+            self.active_capture_buf.push(b);
+        } else {
+            self.active_capture_overflow = true;
+        }
+    }
+
+    fn is_alt_screen_csi(private_q: bool, params: &[u8], final_byte: u8) -> bool {
+        if !private_q || final_byte != b'h' {
+            return false;
+        }
+        let Ok(s) = std::str::from_utf8(params) else {
+            return false;
+        };
+        s.split(';').any(|tok| matches!(tok, "47" | "1047" | "1049"))
+    }
+
+    fn evict_block_output(&mut self, block_id: &str) {
+        if let Some(removed) = self.block_outputs.remove(block_id) {
+            self.total_output_bytes = self.total_output_bytes.saturating_sub(removed.estimated_bytes);
+        }
+    }
+
+    fn store_block_output(&mut self, block_id: String, cap: CapturedBlockOutput) {
+        self.evict_block_output(&block_id);
+        let est = cap.estimated_bytes;
+        self.block_outputs.insert(block_id.clone(), cap);
+        self.output_fifo.push_back(block_id.clone());
+        self.total_output_bytes = self.total_output_bytes.saturating_add(est);
+
+        while self.total_output_bytes > self.max_session_output_bytes && self.block_outputs.len() > 1 {
+            let Some(oldest) = self.output_fifo.pop_front() else {
+                break;
+            };
+            if oldest == block_id {
+                self.output_fifo.push_back(oldest);
+                break;
+            }
+            self.evict_block_output(&oldest);
         }
     }
 
@@ -141,6 +329,7 @@ impl CoreOscTracker {
                     if b == 0x1b {
                         ParseState::Esc
                     } else {
+                        self.push_capture_byte(b);
                         ParseState::Normal
                     }
                 }
@@ -149,10 +338,50 @@ impl CoreOscTracker {
                         ParseState::Osc {
                             buf: Vec::with_capacity(128),
                         }
+                    } else if b == b'[' {
+                        self.push_capture_byte(0x1b);
+                        self.push_capture_byte(b'[');
+                        ParseState::Csi {
+                            private_q: false,
+                            params: Vec::with_capacity(16),
+                        }
                     } else if b == 0x1b {
+                        self.push_capture_byte(0x1b);
                         ParseState::Esc
                     } else {
+                        self.push_capture_byte(0x1b);
+                        self.push_capture_byte(b);
                         ParseState::Normal
+                    }
+                }
+                ParseState::Csi {
+                    mut private_q,
+                    mut params,
+                } => {
+                    if b == 0x1b {
+                        ParseState::Esc
+                    } else {
+                        self.push_capture_byte(b);
+                        if (0x40..=0x7e).contains(&b) {
+                            if self.active_block_idx.is_some()
+                                && Self::is_alt_screen_csi(private_q, &params, b)
+                            {
+                                self.active_capture_alt_screen = true;
+                                self.active_capture_buf.clear();
+                                self.active_capture_overflow = false;
+                            }
+                            ParseState::Normal
+                        } else if b == b'?' && !private_q && params.is_empty() {
+                            private_q = true;
+                            ParseState::Csi { private_q, params }
+                        } else if (b.is_ascii_digit() || b == b';') && params.len() < 64 {
+                            params.push(b);
+                            ParseState::Csi { private_q, params }
+                        } else if (0x20..=0x3f).contains(&b) {
+                            ParseState::Csi { private_q, params }
+                        } else {
+                            ParseState::Normal
+                        }
                     }
                 }
                 ParseState::Osc { mut buf } => {
@@ -312,6 +541,9 @@ impl CoreOscTracker {
         self.mark_active(emitted);
         self.prompt_ready = false;
         self.dirty_prompt_input = false;
+        self.active_capture_buf.clear();
+        self.active_capture_overflow = false;
+        self.active_capture_alt_screen = false;
         self.cmd_started_at = Some(Instant::now());
         let raw_cmd = self.pending_command.take();
         let (cmd_text, src) = match raw_cmd {
@@ -337,10 +569,12 @@ impl CoreOscTracker {
             duration_ms: 0,
             shell: self.current_shell.clone(),
             secret_filtered: filtered,
+            ..Default::default()
         };
         self.next_block_seq += 1;
         if self.blocks.len() >= MAX_RETAINED_BLOCKS {
-            self.blocks.remove(0);
+            let evicted = self.blocks.remove(0);
+            self.evict_block_output(&evicted.id);
         }
         self.blocks.push(blk.clone());
         self.active_block_idx = Some(self.blocks.len() - 1);
@@ -356,13 +590,79 @@ impl CoreOscTracker {
             .take()
             .map(|t| t.elapsed().as_millis() as u64)
             .unwrap_or(0);
+        let raw_buf = std::mem::take(&mut self.active_capture_buf);
+        let raw_overflow = std::mem::replace(&mut self.active_capture_overflow, false);
+        let alt_screen = std::mem::replace(&mut self.active_capture_alt_screen, false);
+
         if let Some(idx) = self.active_block_idx.take()
             && let Some(blk) = self.blocks.get_mut(idx)
         {
             blk.exit_code = Some(code);
             blk.duration_ms = dur;
             blk.ended_at = Some(now_iso_utc());
+            blk.alt_screen = alt_screen;
+
+            let (cap_to_store, block_id) = if alt_screen {
+                blk.has_captured_output = false;
+                blk.output_truncated = false;
+                blk.output_bytes = 0;
+                blk.lens_kind = None;
+                blk.lens_row_count = None;
+                blk.lens_anomaly_count = None;
+                (
+                    CapturedBlockOutput {
+                        redacted_text: String::new(),
+                        truncated: false,
+                        alt_screen: true,
+                        parse_status: ClusterParseStatus::NotApplicable,
+                        structured: None,
+                        estimated_bytes: 64,
+                    },
+                    blk.id.clone(),
+                )
+            } else {
+                let (_raw_prefix, redacted_display, truncated) = finalize_stream_with_redaction(
+                    &raw_buf,
+                    raw_overflow,
+                    MAX_BLOCK_CAPTURE_BYTES,
+                    true,
+                );
+                let (parse_status, structured) = parse_single_command_lens(
+                    &blk.command,
+                    &redacted_display,
+                    Some(code),
+                    truncated,
+                );
+                blk.has_captured_output = !redacted_display.is_empty();
+                blk.output_truncated = truncated;
+                blk.output_bytes = redacted_display.len();
+                if let Some(ref tbl) = structured {
+                    blk.lens_kind = Some(tbl.lens);
+                    blk.lens_row_count = Some(tbl.rows.len());
+                    blk.lens_anomaly_count = Some(tbl.anomaly_row_count);
+                } else {
+                    blk.lens_kind = None;
+                    blk.lens_row_count = None;
+                    blk.lens_anomaly_count = None;
+                }
+                let est = redacted_display.len()
+                    + structured.as_ref().map_or(0, StructuredTable::estimated_bytes)
+                    + 128;
+                (
+                    CapturedBlockOutput {
+                        redacted_text: redacted_display,
+                        truncated,
+                        alt_screen: false,
+                        parse_status,
+                        structured,
+                        estimated_bytes: est,
+                    },
+                    blk.id.clone(),
+                )
+            };
+
             let finished = blk.clone();
+            self.store_block_output(block_id, cap_to_store);
 
             // §6.5: revert cwd ONLY on failed `cd`/`pushd`/`popd` commands
             if code != 0 && is_cd_command(&finished.command) && !self.last_valid_cwd.is_empty() {
@@ -494,5 +794,126 @@ mod tests {
         // Next prompt arrives (OSC 133;A) -> idle again!
         t.feed(b"\x1b]133;A\x07$ ");
         assert!(t.is_at_idle_prompt());
+    }
+
+    #[test]
+    fn osc_exact_capture_parses_single_pane_lenses_strips_ansi_redacts_and_handles_alt_screen() {
+        let mut t = CoreOscTracker::new("sess-lens".into(), None, ShellIntegrationStatus::Active);
+
+        // 1. Exact OSC-bounded `df -h` with ANSI color codes & chunk splits
+        let df_cmd = BASE64.encode(b"df -h");
+        let df_stream = format!(
+            "\x1b]133;A\x07$ df -h\r\n\
+             \x1b]1337;SetUserVar=flip_command={df_cmd}\x07\
+             \x1b]133;C\x07\
+             \x1b[1mFilesystem     Size  Used Avail Use% Mounted on\x1b[0m\r\n\
+             /dev/sda1      100G   92G    8G  \x1b[31m92%\x1b[0m /\r\n\
+             /dev/sdb1      200G   40G  160G  20% /data\r\n\
+             \x1b]133;D;0\x07\
+             \x1b]133;A\x07$ "
+        );
+        for chunk in df_stream.as_bytes().chunks(5) {
+            t.feed(chunk);
+        }
+        assert_eq!(t.blocks.len(), 1);
+        let blk_df = &t.blocks[0];
+        assert!(blk_df.has_captured_output);
+        assert!(!blk_df.output_truncated);
+        assert!(!blk_df.alt_screen);
+        assert_eq!(blk_df.lens_kind, Some(ClusterLensKind::DiskUsage));
+        assert_eq!(blk_df.lens_row_count, Some(2));
+        assert_eq!(blk_df.lens_anomaly_count, Some(1));
+
+        let detail_df = t.get_block_detail(&blk_df.id).expect("detail present");
+        assert!(!detail_df.output_evicted);
+        assert_eq!(detail_df.parse_status, ClusterParseStatus::Parsed);
+        let raw_df = detail_df.captured_output.as_deref().unwrap();
+        assert!(!raw_df.contains("\x1b["), "ANSI must be stripped");
+        assert!(!raw_df.contains("$ df -h"), "prompt before OSC 133;C must not bleed");
+        assert_eq!(detail_df.structured.as_ref().unwrap().rows.len(), 2);
+
+        // 2. Alternate-screen TUI (`vim`) aborts capture cleanly without lens
+        let vim_cmd = BASE64.encode(b"vim /etc/hosts");
+        let vim_stream = format!(
+            "\x1b]1337;SetUserVar=flip_command={vim_cmd}\x07\
+             \x1b]133;C\x07\
+             \x1b[?1049hFULLSCREEN VIM CONTENT\x1b[?1049l\
+             \x1b]133;D;0\x07"
+        );
+        for chunk in vim_stream.as_bytes().chunks(3) {
+            t.feed(chunk);
+        }
+        let blk_vim = &t.blocks[1];
+        assert!(blk_vim.alt_screen);
+        assert!(!blk_vim.has_captured_output);
+        assert_eq!(blk_vim.lens_kind, None);
+        let detail_vim = t.get_block_detail(&blk_vim.id).unwrap();
+        assert!(detail_vim.alt_screen);
+        assert!(detail_vim.captured_output.is_none());
+
+        // 3. Non-zero exit captures redacted error output but NEVER parses structured table
+        let err_cmd = BASE64.encode(b"df -h /nonexistent");
+        let err_stream = format!(
+            "\x1b]1337;SetUserVar=flip_command={err_cmd}\x07\
+             \x1b]133;C\x07\
+             df: /nonexistent: Permission denied (token=ghp_1234567890abcdefghijklmnopqrstuvwx)\r\n\
+             \x1b]133;D;1\x07"
+        );
+        t.feed(err_stream.as_bytes());
+        let blk_err = &t.blocks[2];
+        assert!(blk_err.has_captured_output);
+        assert_eq!(blk_err.lens_kind, None);
+        let detail_err = t.get_block_detail(&blk_err.id).unwrap();
+        assert_eq!(detail_err.parse_status, ClusterParseStatus::SkippedIncomplete);
+        assert!(detail_err.structured.is_none());
+        let err_txt = detail_err.captured_output.as_deref().unwrap();
+        assert!(!err_txt.contains("ghp_1234567890"), "captured output must be redacted");
+        assert!(err_txt.contains("REDACTED"));
+    }
+
+    #[test]
+    fn osc_capture_enforces_boundary_redaction_truncation_and_fifo_eviction() {
+        let mut t = CoreOscTracker::new("sess-cap".into(), None, ShellIntegrationStatus::Active);
+        t.max_session_output_bytes = 2048;
+
+        // 1. Secret straddling MAX_BLOCK_CAPTURE_BYTES must be redacted before truncation,
+        //    and truncated output must never parse a partial structured table.
+        let json_cmd = BASE64.encode(b"cat big.json");
+        let pad = format!("{} ", "a".repeat(MAX_BLOCK_CAPTURE_BYTES - 17));
+        let big_stream = format!(
+            "\x1b]1337;SetUserVar=flip_command={json_cmd}\x07\
+             \x1b]133;C\x07{pad}ghp_1234567890abcdefghijklmnopqrstuvwxyz123456\x1b]133;D;0\x07"
+        );
+        t.feed(big_stream.as_bytes());
+        let blk0 = &t.blocks[0];
+        assert!(blk0.output_truncated);
+        assert_eq!(blk0.lens_kind, None);
+        let d0 = t.get_block_detail(&blk0.id).unwrap();
+        assert!(d0.output_truncated);
+        assert_eq!(d0.parse_status, ClusterParseStatus::SkippedIncomplete);
+        assert!(!d0.captured_output.as_deref().unwrap().contains("ghp_1234567890"));
+
+        // 2. Subsequent outputs trigger FIFO eviction of oldest block output while keeping metadata
+        let echo_cmd = BASE64.encode(b"echo small");
+        let small_payload = "x".repeat(1500);
+        for _ in 0..3 {
+            let s = format!(
+                "\x1b]1337;SetUserVar=flip_command={echo_cmd}\x07\
+                 \x1b]133;C\x07{small_payload}\r\n\x1b]133;D;0\x07"
+            );
+            t.feed(s.as_bytes());
+        }
+        let d0_after = t.get_block_detail(&t.blocks[0].id).unwrap();
+        assert!(d0_after.output_evicted, "oldest output must be evicted under budget");
+        assert!(d0_after.captured_output.is_none());
+        let d_last = t.get_block_detail(&t.blocks.last().unwrap().id).unwrap();
+        assert!(!d_last.output_evicted);
+        assert_eq!(d_last.captured_output.as_deref(), Some(small_payload.as_str()));
+
+        // 3. clear_blocks resets everything cleanly
+        t.clear_blocks();
+        assert!(t.blocks.is_empty());
+        assert_eq!(t.total_output_bytes, 0);
+        assert!(t.block_outputs.is_empty());
     }
 }

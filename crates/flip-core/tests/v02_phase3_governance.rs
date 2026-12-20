@@ -1390,6 +1390,7 @@ async fn t4_mcp_full_entry_prod_policies_history_isolation_and_toctou() {
             duration_ms: 10,
             shell: Some("bash".into()),
             secret_filtered: false,
+            ..Default::default()
         };
         store
             .record_command_block_with_env(&blk, env_snap)

@@ -2,8 +2,11 @@ import { describe, expect, it } from 'vitest';
 import {
   boundBlockOutputForAi,
   buildFailedBlockExplainContext,
+  buildSinglePaneLensCsvFallback,
   computeLineDiff,
   formatFoldedBlockPreview,
+  getLensDisplayTitle,
+  getLensShortLabel,
 } from './commandBlocks';
 
 describe('V3-T3: Failed command block context, folding preview & 2-block LCS diff', () => {
@@ -72,5 +75,36 @@ describe('V3-T3: Failed command block context, folding preview & 2-block LCS dif
     expect(same.added).toBe(0);
     expect(same.removed).toBe(0);
     expect(same.unchanged).toBe(2);
+  });
+
+  it('formats single-pane Command Lens labels and exports formula-safe CSV without Host column', () => {
+    expect(getLensShortLabel('disk_usage')).toBe('df');
+    expect(getLensShortLabel('kubectl_pods')).toBe('k8s pods');
+    expect(getLensDisplayTitle('json_document')).toBe('JSON Data');
+
+    const csv = buildSinglePaneLensCsvFallback({
+      lens: 'disk_usage',
+      title: 'Disk Usage (df)',
+      columns: [
+        { key: 'mount', label: 'Mount', align: 'left', numeric: false },
+        { key: 'usePct', label: 'Use %', align: 'right', numeric: true },
+      ],
+      rows: [
+        {
+          hostLabel: '',
+          targetKey: '',
+          environment: 'unknown',
+          severity: 'danger',
+          anomalyReason: '=HYPERLINK("http://evil")',
+          cells: ['/data', '96%'],
+        },
+      ],
+      parsedHostCount: 1,
+      fallbackHostCount: 0,
+      skippedIncompleteHosts: [],
+      anomalyRowCount: 1,
+    });
+    expect(csv.startsWith('Severity,Anomaly,Mount,Use %')).toBe(true);
+    expect(csv).toContain("'=HYPERLINK(");
   });
 });

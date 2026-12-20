@@ -3705,6 +3705,12 @@ export const App: React.FC = () => {
         run: () => setActiveSection('hosts'),
       },
       {
+        id: 'open-cluster',
+        label: t('palette.openCluster'),
+        keywords: 'cluster workbench batch health patch diff multi-host 集群 批量 体检 配置 工作台',
+        run: () => setActiveSection('cluster'),
+      },
+      {
         id: 'open-sftp',
         label: t('palette.openSftp'),
         keywords: 'sftp files upload download dual pane',

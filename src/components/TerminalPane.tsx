@@ -23,6 +23,7 @@ import {
   Search,
   Shield,
   Sparkles,
+  Table2,
   Unlock,
   Upload,
   X,
@@ -36,6 +37,7 @@ import '@xterm/xterm/css/xterm.css';
 import type {
   AppSettings,
   CommandBlock,
+  CommandBlockDetail,
   CommandHistoryRecord,
   ConnectionLogEntry,
   EnvTag,
@@ -54,6 +56,7 @@ import {
   clipboardWriteText,
   dispatchAutomatedInput,
   exportTextFile,
+  getCommandBlockDetail,
   getCommandBlocks,
   getSessionHostStats,
   getSessionTempUnlock,
@@ -83,8 +86,11 @@ import {
   buildFailedBlockExplainContext,
   computeLineDiff,
   formatFoldedBlockPreview,
+  getLensDisplayTitle,
+  getLensShortLabel,
 } from '../lib/commandBlocks';
 import { AutocompletePopup } from './AutocompletePopup';
+import { CommandLensCard } from './CommandLensCard';
 import { InlineSftpDrawer } from './InlineSftpDrawer';
 
 export interface TerminalPaneHandle {
@@ -541,14 +547,23 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       ? commandBlocks
       : (hydratedBlocks ?? commandBlocks);
 
-  // v0.3 M3: Failed command block floating action bar, drawer filter/fold/diff, and Save-as-Snippet guard
+  // v0.3 M3 + v0.4.x: Failed command bar, Command Lens card, drawer filter/fold/diff, Save-as-Snippet guard
   const [dismissedFailedBlockId, setDismissedFailedBlockId] = useState<string | null>(null);
-  const [drawerFilterMode, setDrawerFilterMode] = useState<'all' | 'failed'>('all');
+  const [dismissedLensBlockId, setDismissedLensBlockId] = useState<string | null>(null);
+  const [drawerFilterMode, setDrawerFilterMode] = useState<'all' | 'lens' | 'failed'>('all');
   const [drawerSearch, setDrawerSearch] = useState('');
   const [previewedBlockIds, setPreviewedBlockIds] = useState<Record<string, boolean>>({});
   const [expandedFullBlockIds, setExpandedFullBlockIds] = useState<Record<string, boolean>>({});
   const [compareMode, setCompareMode] = useState(false);
   const [compareBlockIds, setCompareBlockIds] = useState<string[]>([]);
+  const [lensCardBlockId, setLensCardBlockId] = useState<string | null>(null);
+  const [lensCardDetail, setLensCardDetail] = useState<CommandBlockDetail | null>(null);
+  const [lensCardLoading, setLensCardLoading] = useState(false);
+  const lensReqSeqRef = useRef(0);
+  const blockDetailCacheRef = useRef<Map<string, CommandBlockDetail>>(new Map());
+  const [resolvedBlockOutputs, setResolvedBlockOutputs] = useState<
+    Record<string, { text: string; evicted: boolean; exact: boolean; truncated: boolean }>
+  >({});
   const [saveSnippetDraft, setSaveSnippetDraft] = useState<{
     label: string;
     script: string;
@@ -556,6 +571,25 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     checking: boolean;
     saving: boolean;
   } | null>(null);
+
+  useEffect(() => {
+    lensReqSeqRef.current += 1;
+    blockDetailCacheRef.current.clear();
+    setResolvedBlockOutputs({});
+    setLensCardBlockId(null);
+    setLensCardDetail(null);
+    setLensCardLoading(false);
+    setDismissedLensBlockId(null);
+  }, [sessionId]);
+
+  useEffect(() => {
+    if (timelineOpen || logsOpen || inlineSftpOpen) {
+      lensReqSeqRef.current += 1;
+      setLensCardBlockId(null);
+      setLensCardDetail(null);
+      setLensCardLoading(false);
+    }
+  }, [timelineOpen, logsOpen, inlineSftpOpen]);
 
   const latestCompletedFailedBlock = useMemo(() => {
     if (sessionInfo?.privateMode || effectiveBlocks.length === 0) return null;
@@ -573,9 +607,31 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     return latest;
   }, [effectiveBlocks, sessionInfo?.privateMode, dismissedFailedBlockId]);
 
+  const latestCompletedLensBlock = useMemo(() => {
+    if (effectiveBlocks.length === 0) return null;
+    const latest = effectiveBlocks[effectiveBlocks.length - 1];
+    if (
+      !latest ||
+      latest.exitCode !== 0 ||
+      latest.secretFiltered ||
+      latest.outputTruncated ||
+      latest.altScreen ||
+      !latest.lensKind ||
+      dismissedLensBlockId === latest.id
+    ) {
+      return null;
+    }
+    return latest;
+  }, [effectiveBlocks, dismissedLensBlockId]);
+
   const failedBlocksCount = useMemo(
     () =>
       effectiveBlocks.filter((b) => b.exitCode !== null && b.exitCode !== 0).length,
+    [effectiveBlocks],
+  );
+
+  const lensBlocksCount = useMemo(
+    () => effectiveBlocks.filter((b) => Boolean(b.lensKind)).length,
     [effectiveBlocks],
   );
 
@@ -585,10 +641,14 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       if (drawerFilterMode === 'failed' && (blk.exitCode === null || blk.exitCode === 0)) {
         return false;
       }
+      if (drawerFilterMode === 'lens' && !blk.lensKind) {
+        return false;
+      }
       if (!q) return true;
       return (
         blk.command.toLowerCase().includes(q) ||
-        (blk.cwd?.toLowerCase().includes(q) ?? false)
+        (blk.cwd?.toLowerCase().includes(q) ?? false) ||
+        (blk.lensKind ? getLensDisplayTitle(blk.lensKind).toLowerCase().includes(q) : false)
       );
     });
   }, [effectiveBlocks, drawerFilterMode, drawerSearch]);
@@ -1480,6 +1540,75 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     return lines.join('\n').trim();
   };
 
+  const fetchBlockDetail = useCallback(
+    async (blockId: string): Promise<CommandBlockDetail | null> => {
+      const cached = blockDetailCacheRef.current.get(blockId);
+      if (cached) return cached;
+      try {
+        const detail = await getCommandBlockDetail(sessionId, blockId);
+        if (detail.block.exitCode !== null) {
+          blockDetailCacheRef.current.set(blockId, detail);
+        }
+        return detail;
+      } catch {
+        return null;
+      }
+    },
+    [sessionId],
+  );
+
+  const resolveBlockOutputAsync = useCallback(
+    async (
+      blockId: string,
+    ): Promise<{ text: string; evicted: boolean; exact: boolean; truncated: boolean }> => {
+      const detail = await fetchBlockDetail(blockId);
+      if (
+        detail &&
+        !detail.outputEvicted &&
+        !detail.altScreen &&
+        detail.capturedOutput !== undefined &&
+        detail.capturedOutput !== null
+      ) {
+        const res = {
+          text: detail.capturedOutput,
+          evicted: false,
+          exact: true,
+          truncated: detail.outputTruncated,
+        };
+        setResolvedBlockOutputs((prev) => ({ ...prev, [blockId]: res }));
+        return res;
+      }
+      const sb = extractBlockOutputWithMeta(blockId);
+      const res = { text: sb.text, evicted: sb.evicted, exact: false, truncated: false };
+      setResolvedBlockOutputs((prev) => ({ ...prev, [blockId]: res }));
+      return res;
+    },
+    [fetchBlockDetail],
+  );
+
+  const openLensCard = useCallback(
+    (blockId: string) => {
+      const reqSeq = ++lensReqSeqRef.current;
+      setTimelineOpen(false);
+      setLogsOpen(false);
+      setInlineSftpOpen(false);
+      setLensCardBlockId(blockId);
+      const cached = blockDetailCacheRef.current.get(blockId) ?? null;
+      setLensCardDetail(cached);
+      if (cached) {
+        setLensCardLoading(false);
+        return;
+      }
+      setLensCardLoading(true);
+      void fetchBlockDetail(blockId).then((detail) => {
+        if (lensReqSeqRef.current !== reqSeq) return;
+        setLensCardDetail(detail);
+        setLensCardLoading(false);
+      });
+    },
+    [fetchBlockDetail],
+  );
+
   const handleOpenSaveBlockAsSnippet = async (blk: CommandBlock) => {
     const cmd = blk.command.trim();
     if (!cmd) return;
@@ -1546,28 +1675,41 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     }
   };
 
-  // Close M3 Diff / Save-as-Snippet modals cleanly on Escape
+  // Close M3 Diff / Save-as-Snippet / Command Lens overlays cleanly on Escape
   useEffect(() => {
-    if (!saveSnippetDraft && compareBlockIds.length !== 2) return;
+    if (!saveSnippetDraft && compareBlockIds.length !== 2 && !lensCardBlockId) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
         if (saveSnippetDraft) setSaveSnippetDraft(null);
-        else setCompareBlockIds([]);
+        else if (compareBlockIds.length === 2) setCompareBlockIds([]);
+        else if (lensCardBlockId) {
+          setLensCardBlockId(null);
+          setLensCardDetail(null);
+        }
       }
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [saveSnippetDraft, compareBlockIds.length]);
+  }, [saveSnippetDraft, compareBlockIds.length, lensCardBlockId]);
+
+  useEffect(() => {
+    if (compareBlockIds.length !== 2) return;
+    for (const id of compareBlockIds) {
+      if (!resolvedBlockOutputs[id]) {
+        void resolveBlockOutputAsync(id);
+      }
+    }
+  }, [compareBlockIds, resolvedBlockOutputs, resolveBlockOutputAsync]);
 
   const comparePair = useMemo(() => {
     if (compareBlockIds.length !== 2) return null;
     const blkA = effectiveBlocks.find((b) => b.id === compareBlockIds[0]);
     const blkB = effectiveBlocks.find((b) => b.id === compareBlockIds[1]);
     if (!blkA || !blkB) return null;
-    const outA = extractBlockOutputWithMeta(blkA.id);
-    const outB = extractBlockOutputWithMeta(blkB.id);
+    const outA = resolvedBlockOutputs[blkA.id] ?? extractBlockOutputWithMeta(blkA.id);
+    const outB = resolvedBlockOutputs[blkB.id] ?? extractBlockOutputWithMeta(blkB.id);
     return {
       blkA,
       blkB,
@@ -1576,7 +1718,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       diff: computeLineDiff(outA.text, outB.text),
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [compareBlockIds, effectiveBlocks]);
+  }, [compareBlockIds, effectiveBlocks, resolvedBlockOutputs]);
 
   const copyLogsAndError = () => {
     const lines = connectionLogs.map(
@@ -2116,6 +2258,14 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               </button>
               <button
                 type="button"
+                className={drawerFilterMode === 'lens' ? 'btn-primary btn-xs' : 'btn-ghost btn-xs'}
+                onClick={() => setDrawerFilterMode('lens')}
+              >
+                <Table2 size={11} />
+                {t('block.filterLens')} ({lensBlocksCount})
+              </button>
+              <button
+                type="button"
                 className={drawerFilterMode === 'failed' ? 'btn-primary btn-xs' : 'btn-ghost btn-xs'}
                 onClick={() => setDrawerFilterMode('failed')}
               >
@@ -2174,7 +2324,10 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                 const isPreviewOpen = Boolean(previewedBlockIds[blk.id]);
                 const isExpandedFull = Boolean(expandedFullBlockIds[blk.id]);
                 const compareIdx = compareBlockIds.indexOf(blk.id);
-                const outputMeta = isPreviewOpen ? extractBlockOutputWithMeta(blk.id) : null;
+                const resolvedMeta = resolvedBlockOutputs[blk.id];
+                const outputMeta = isPreviewOpen
+                  ? (resolvedMeta ?? { ...extractBlockOutputWithMeta(blk.id), exact: false, truncated: Boolean(blk.outputTruncated) })
+                  : null;
                 const foldedPreview =
                   outputMeta && !outputMeta.evicted
                     ? formatFoldedBlockPreview(outputMeta.text)
@@ -2222,6 +2375,19 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                       <code className="timeline-cmd" title={blk.command || ''}>
                         {blk.command || '(empty)'}
                       </code>
+                      {blk.lensKind && (
+                        <span
+                          className={`lens-pill ${(blk.lensAnomalyCount ?? 0) > 0 ? 'has-anomaly' : ''}`}
+                          title={getLensDisplayTitle(blk.lensKind)}
+                        >
+                          <Table2 size={10} />
+                          {getLensShortLabel(blk.lensKind)}
+                          {blk.lensRowCount !== null && blk.lensRowCount !== undefined
+                            ? ` · ${blk.lensRowCount}`
+                            : ''}
+                          {(blk.lensAnomalyCount ?? 0) > 0 ? ` · ${blk.lensAnomalyCount}!` : ''}
+                        </span>
+                      )}
                       <span className="muted-text timeline-dur tabular-nums">
                         {blk.durationMs >= 1000
                           ? `${(blk.durationMs / 1000).toFixed(1)}s`
@@ -2234,15 +2400,29 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                       </span>
                       {!blk.secretFiltered && blk.command && (
                         <div className="timeline-actions" onClick={(e) => e.stopPropagation()}>
+                          {blk.lensKind && (
+                            <button
+                              type="button"
+                              className="btn-primary btn-xs"
+                              onClick={() => openLensCard(blk.id)}
+                            >
+                              <Table2 size={11} />
+                              {t('block.lensInspect')}
+                            </button>
+                          )}
                           <button
                             type="button"
                             className="btn-ghost btn-xs"
-                            onClick={() =>
+                            onClick={() => {
+                              const nextOpen = !previewedBlockIds[blk.id];
                               setPreviewedBlockIds((prev) => ({
                                 ...prev,
-                                [blk.id]: !prev[blk.id],
-                              }))
-                            }
+                                [blk.id]: nextOpen,
+                              }));
+                              if (nextOpen && !resolvedBlockOutputs[blk.id]) {
+                                void resolveBlockOutputAsync(blk.id);
+                              }
+                            }}
                           >
                             {isPreviewOpen ? t('block.hideOutput') : t('block.previewOutput')}
                           </button>
@@ -2252,8 +2432,10 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                               className="btn-ghost btn-xs"
                               onClick={() => {
                                 onFocusPane(paneId);
-                                const out = extractBlockOutput(blk.id);
-                                onExplainError(buildFailedBlockExplainContext(blk, out));
+                                void resolveBlockOutputAsync(blk.id).then((res) => {
+                                  const out = !res.evicted ? res.text : extractBlockOutput(blk.id);
+                                  onExplainError(buildFailedBlockExplainContext(blk, out));
+                                });
                               }}
                             >
                               <Sparkles size={11} />
@@ -2282,9 +2464,11 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                             type="button"
                             className="btn-ghost btn-xs"
                             onClick={() => {
-                              const out = extractBlockOutput(blk.id);
-                              void clipboardWriteText(out || blk.command);
-                              onNotify?.(t('block.copyOutput'), 'ok');
+                              void resolveBlockOutputAsync(blk.id).then((res) => {
+                                const out = !res.evicted ? res.text : extractBlockOutput(blk.id);
+                                void clipboardWriteText(out || blk.command);
+                                onNotify?.(t('block.copyOutput'), 'ok');
+                              });
                             }}
                           >
                             {t('block.copyOutput')}
@@ -2294,11 +2478,13 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                             className="btn-ghost btn-xs"
                             title={t('block.exportOutput')}
                             onClick={() => {
-                              const out = extractBlockOutput(blk.id) || blk.command;
-                              const dest = `~/Downloads/flip-block-${blk.id.slice(0, 8)}.txt`;
-                              void exportTextFile(dest, `# ${blk.command}\n\n${out}\n`)
-                                .then((n) => onNotify?.(`Saved ${dest} (${n} B)`, 'ok'))
-                                .catch((e) => onNotify?.(String(e), 'danger'));
+                              void resolveBlockOutputAsync(blk.id).then((res) => {
+                                const out = (!res.evicted ? res.text : extractBlockOutput(blk.id)) || blk.command;
+                                const dest = `~/Downloads/flip-block-${blk.id.slice(0, 8)}.txt`;
+                                void exportTextFile(dest, `# ${blk.command}\n\n${out}\n`)
+                                  .then((n) => onNotify?.(`Saved ${dest} (${n} B)`, 'ok'))
+                                  .catch((e) => onNotify?.(String(e), 'danger'));
+                              });
                             }}
                           >
                             <Download size={11} />
@@ -2346,6 +2532,18 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                           </div>
                         ) : (
                           <>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 4 }}>
+                              <span className="mini-tag">
+                                {outputMeta?.exact
+                                  ? t('block.lensExactCapture')
+                                  : t('block.lensScrollbackFallback')}
+                              </span>
+                              {outputMeta?.truncated && (
+                                <span className="cluster-badge tone-warn" style={{ fontSize: 10 }}>
+                                  Truncated (256 KiB)
+                                </span>
+                              )}
+                            </div>
                             <pre
                               className="mono-xs"
                               style={{
@@ -2390,7 +2588,81 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         </div>
       )}
 
-      {latestCompletedFailedBlock && !timelineOpen && !logsOpen && !inlineSftpOpen && (
+      {lensCardBlockId && (
+        <CommandLensCard
+          sessionId={sessionId}
+          detail={lensCardDetail}
+          loading={lensCardLoading}
+          fallbackRawText={extractBlockOutputWithMeta(lensCardBlockId).text}
+          t={t}
+          onNotify={onNotify}
+          onClose={() => {
+            setLensCardBlockId(null);
+            setLensCardDetail(null);
+          }}
+        />
+      )}
+
+      {latestCompletedLensBlock &&
+        !latestCompletedFailedBlock &&
+        !timelineOpen &&
+        !logsOpen &&
+        !inlineSftpOpen &&
+        !lensCardBlockId && (
+          <div
+            onMouseDown={(e) => e.stopPropagation()}
+            style={{
+              position: 'absolute',
+              right: 12,
+              bottom: showStatusBar ? 34 : 10,
+              zIndex: 18,
+              display: 'flex',
+              alignItems: 'center',
+              gap: 6,
+              padding: '5px 8px',
+              borderRadius: 8,
+              background: 'var(--ui-surface)',
+              border: `1px solid ${(latestCompletedLensBlock.lensAnomalyCount ?? 0) > 0 ? 'color-mix(in srgb, var(--ui-warn) 55%, var(--ui-border))' : 'color-mix(in srgb, var(--ui-accent) 45%, var(--ui-border))'}`,
+              boxShadow: '0 6px 18px rgba(0,0,0,0.28)',
+              maxWidth: 'min(92%, 620px)',
+              fontSize: 11.5,
+            }}
+          >
+            <Table2 size={13} style={{ color: 'var(--ui-accent)', flexShrink: 0 }} />
+            <strong style={{ whiteSpace: 'nowrap' }}>
+              {getLensDisplayTitle(latestCompletedLensBlock.lensKind!)}
+            </strong>
+            {latestCompletedLensBlock.lensRowCount !== null &&
+              latestCompletedLensBlock.lensRowCount !== undefined && (
+                <span className="mini-tag" style={{ whiteSpace: 'nowrap' }}>
+                  {latestCompletedLensBlock.lensRowCount} {t('block.lensRows')}
+                </span>
+              )}
+            {(latestCompletedLensBlock.lensAnomalyCount ?? 0) > 0 && (
+              <span className="cluster-badge tone-warn" style={{ whiteSpace: 'nowrap' }}>
+                <AlertTriangle size={11} />
+                {latestCompletedLensBlock.lensAnomalyCount} {t('block.lensAnomalies')}
+              </span>
+            )}
+            <button
+              type="button"
+              className="btn-primary btn-xs"
+              onClick={() => openLensCard(latestCompletedLensBlock.id)}
+            >
+              {t('block.lensInspect')}
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              style={{ width: 20, height: 20 }}
+              onClick={() => setDismissedLensBlockId(latestCompletedLensBlock.id)}
+            >
+              <X size={11} />
+            </button>
+          </div>
+        )}
+
+      {latestCompletedFailedBlock && !timelineOpen && !logsOpen && !inlineSftpOpen && !lensCardBlockId && (
         <div
           onMouseDown={(e) => e.stopPropagation()}
           style={{
@@ -2424,8 +2696,12 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               className="btn-primary btn-xs"
               onClick={() => {
                 onFocusPane(paneId);
-                const out = extractBlockOutput(latestCompletedFailedBlock.id);
-                onExplainError(buildFailedBlockExplainContext(latestCompletedFailedBlock, out));
+                void resolveBlockOutputAsync(latestCompletedFailedBlock.id).then((res) => {
+                  const out = !res.evicted
+                    ? res.text
+                    : extractBlockOutput(latestCompletedFailedBlock.id);
+                  onExplainError(buildFailedBlockExplainContext(latestCompletedFailedBlock, out));
+                });
               }}
             >
               <Sparkles size={11} />
@@ -2436,10 +2712,14 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
             type="button"
             className="btn-secondary btn-xs"
             onClick={() => {
-              const out = extractBlockOutput(latestCompletedFailedBlock.id);
-              const payload = `# ${latestCompletedFailedBlock.command} (exit ${latestCompletedFailedBlock.exitCode})\n${out}`;
-              void clipboardWriteText(payload);
-              onNotify?.(t('block.copyError'), 'ok');
+              void resolveBlockOutputAsync(latestCompletedFailedBlock.id).then((res) => {
+                const out = !res.evicted
+                  ? res.text
+                  : extractBlockOutput(latestCompletedFailedBlock.id);
+                const payload = `# ${latestCompletedFailedBlock.command} (exit ${latestCompletedFailedBlock.exitCode})\n${out}`;
+                void clipboardWriteText(payload);
+                onNotify?.(t('block.copyError'), 'ok');
+              });
             }}
           >
             <Copy size={11} />

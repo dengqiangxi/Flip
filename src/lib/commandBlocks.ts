@@ -1,4 +1,5 @@
-import type { CommandBlock } from '../types';
+import type { ClusterLensKind, CommandBlock, StructuredTable } from '../types';
+import { sanitizeCsvCellClient } from './clusterHelpers';
 
 export const DEFAULT_AI_ERROR_MAX_BYTES = 16 * 1024;
 export const DEFAULT_AI_ERROR_HEAD_BYTES = 4 * 1024;
@@ -200,4 +201,69 @@ export function computeLineDiff(
   }
 
   return { lines, added, removed, unchanged, truncated };
+}
+
+export function getLensShortLabel(lens: ClusterLensKind): string {
+  switch (lens) {
+    case 'disk_usage':
+      return 'df';
+    case 'docker_ps':
+      return 'docker';
+    case 'kubectl_pods':
+      return 'k8s pods';
+    case 'kubectl_resources':
+      return 'k8s';
+    case 'systemctl_services':
+      return 'systemd';
+    case 'listening_ports':
+      return 'ss';
+    case 'memory_usage':
+      return 'free';
+    case 'process_list':
+      return 'ps';
+    case 'json_document':
+      return 'JSON';
+  }
+}
+
+export function getLensDisplayTitle(lens: ClusterLensKind): string {
+  switch (lens) {
+    case 'disk_usage':
+      return 'Disk Usage (df)';
+    case 'docker_ps':
+      return 'Containers (docker ps)';
+    case 'kubectl_pods':
+      return 'Kubernetes Pods';
+    case 'kubectl_resources':
+      return 'Kubernetes Resources';
+    case 'systemctl_services':
+      return 'Systemd Services';
+    case 'listening_ports':
+      return 'Listening Ports (ss)';
+    case 'memory_usage':
+      return 'Memory Usage (free)';
+    case 'process_list':
+      return 'Process List (ps)';
+    case 'json_document':
+      return 'JSON Data';
+  }
+}
+
+export function buildSinglePaneLensCsvFallback(table: StructuredTable): string {
+  const header = [
+    sanitizeCsvCellClient('Severity'),
+    sanitizeCsvCellClient('Anomaly'),
+    ...table.columns.map((c) => sanitizeCsvCellClient(c.label)),
+  ];
+  const lines = [header.join(',')];
+  for (const row of table.rows) {
+    lines.push(
+      [
+        sanitizeCsvCellClient(row.severity),
+        sanitizeCsvCellClient(row.anomalyReason ?? ''),
+        ...row.cells.map((c) => sanitizeCsvCellClient(c)),
+      ].join(','),
+    );
+  }
+  return lines.join('\n');
 }
