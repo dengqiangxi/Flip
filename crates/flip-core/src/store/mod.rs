@@ -1,5 +1,6 @@
 pub mod entities;
 pub mod history;
+pub mod knowledge;
 pub mod settings;
 
 use std::sync::{Arc, Mutex};

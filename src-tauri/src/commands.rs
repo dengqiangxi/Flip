@@ -112,6 +112,9 @@ use flip_core::store::entities::{
     TempProtectionUnlockStatus,
 };
 use flip_core::store::history::CommandHistoryRecord;
+use flip_core::store::knowledge::{
+    OpsKnowledgeInput, OpsKnowledgeRecord, OpsKnowledgeScopeType, ResolvedHostOpsKnowledge,
+};
 use flip_core::store::settings::{AppSettings, ThemeDefinition, parse_external_theme_json};
 use flip_core::store::{McpServerRecord, Store, WorkspaceRecord, new_uuid_v7};
 use flip_core::sync::{
@@ -4162,6 +4165,48 @@ pub async fn cluster_takeover_mcp_rollback_cmd(
 #[tauri::command]
 pub fn cluster_list_mcp_pending_verifies_cmd(state: State<'_, AppState>) -> Vec<PendingVerifyRecord> {
     state.cluster.patches().list_mcp_pending_verifies()
+}
+
+#[tauri::command]
+pub fn get_ops_knowledge_cmd(
+    scope_type: String,
+    scope_id: String,
+    state: State<'_, AppState>,
+) -> Result<Option<OpsKnowledgeRecord>, FlipErrorPayload> {
+    let st = OpsKnowledgeScopeType::parse(&scope_type).map_err(map_err)?;
+    state.store.get_ops_knowledge(st, &scope_id).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn save_ops_knowledge_cmd(
+    input: OpsKnowledgeInput,
+    state: State<'_, AppState>,
+) -> Result<OpsKnowledgeRecord, FlipErrorPayload> {
+    state.store.save_ops_knowledge(&input).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn delete_ops_knowledge_cmd(
+    scope_type: String,
+    scope_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), FlipErrorPayload> {
+    let st = OpsKnowledgeScopeType::parse(&scope_type).map_err(map_err)?;
+    state
+        .store
+        .delete_ops_knowledge(st, &scope_id)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn resolve_host_ops_knowledge_cmd(
+    host_id: String,
+    state: State<'_, AppState>,
+) -> Result<ResolvedHostOpsKnowledge, FlipErrorPayload> {
+    state
+        .store
+        .resolve_host_ops_knowledge(&host_id)
+        .map_err(map_err)
 }
 
 #[tauri::command]

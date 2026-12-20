@@ -89,6 +89,9 @@ import type {
   MergedHostConfig,
   MoshAvailability,
   MoshConnectRequest,
+  OpsKnowledgeInput,
+  OpsKnowledgeRecord,
+  OpsKnowledgeScopeType,
   PendingApprovalSnapshot,
   PortForwardRuleRecord,
   PortForwardState,
@@ -96,6 +99,7 @@ import type {
   PuttyImportResult,
   RecordingGroupRecord,
   RecordingIndexResult,
+  ResolvedHostOpsKnowledge,
   RuntimeDiffRecord,
   RecordingPlaybackSlice,
   RecoveryProgressEvent,
@@ -1706,4 +1710,28 @@ export function clusterListMcpPendingVerifies(): Promise<PendingVerifyRecord[]> 
 
 export function clusterVerifyMcpUnknownPatch(verifyId: string): Promise<PendingVerifyRecord> {
   return invoke<PendingVerifyRecord>('cluster_verify_mcp_unknown_patch_cmd', { verifyId });
+}
+
+// ---- v0.5 M3 Structured Ops Knowledge ----
+
+export function getOpsKnowledge(
+  scopeType: OpsKnowledgeScopeType,
+  scopeId: string,
+): Promise<OpsKnowledgeRecord | null> {
+  return invoke<OpsKnowledgeRecord | null>('get_ops_knowledge_cmd', { scopeType, scopeId });
+}
+
+export function saveOpsKnowledge(input: OpsKnowledgeInput): Promise<OpsKnowledgeRecord> {
+  return invoke<OpsKnowledgeRecord>('save_ops_knowledge_cmd', { input });
+}
+
+export function deleteOpsKnowledge(
+  scopeType: OpsKnowledgeScopeType,
+  scopeId: string,
+): Promise<void> {
+  return invoke<void>('delete_ops_knowledge_cmd', { scopeType, scopeId });
+}
+
+export function resolveHostOpsKnowledge(hostId: string): Promise<ResolvedHostOpsKnowledge> {
+  return invoke<ResolvedHostOpsKnowledge>('resolve_host_ops_knowledge_cmd', { hostId });
 }

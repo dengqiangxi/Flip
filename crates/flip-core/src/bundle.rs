@@ -30,6 +30,10 @@ use crate::store::entities::{
     SshKeyRecord, compute_pubkey_fingerprint,
 };
 use crate::store::history::CommandHistoryRecord;
+use crate::store::knowledge::{
+    OpsKnowledgeInput, OpsKnowledgeRecord, OpsKnowledgeScopeType,
+    validate_and_normalize_ops_knowledge,
+};
 use crate::store::settings::{AppSettings, ThemeDefinition, validate_theme_colors};
 use crate::store::{
     McpServerRecord, Store, TagRecord, WorkspaceRecord, new_uuid_v7, now_iso_utc,
@@ -235,6 +239,8 @@ pub struct BundleDataSnapshot {
     pub workspaces: Vec<WorkspaceRecord>,
     #[serde(default)]
     pub mcp_servers: Vec<McpServerRecord>,
+    #[serde(default)]
+    pub ops_knowledge: Vec<OpsKnowledgeRecord>,
 }
 
 /// Sensitive secret payload encrypted inside `secrets.enc` ONLY when `--with-secrets` or encrypted logs are exported.
@@ -622,6 +628,7 @@ fn collect_sanitized_snapshot(store: &Store) -> FlipResult<BundleDataSnapshot> {
     let settings = Some(store.get_settings()?);
     let workspaces = store.list_workspaces()?;
     let mcp_servers = store.list_mcp_servers()?;
+    let ops_knowledge = store.list_all_ops_knowledge()?;
 
     Ok(BundleDataSnapshot {
         groups,
@@ -639,6 +646,7 @@ fn collect_sanitized_snapshot(store: &Store) -> FlipResult<BundleDataSnapshot> {
         settings,
         workspaces,
         mcp_servers,
+        ops_knowledge,
     })
 }
 
@@ -804,6 +812,7 @@ pub fn export_bundle(
     }
     add_json(&mut files, "data/workspaces.json", &snapshot.workspaces)?;
     add_json(&mut files, "data/mcp_servers.json", &snapshot.mcp_servers)?;
+    add_json(&mut files, "data/ops_knowledge.json", &snapshot.ops_knowledge)?;
 
     if opts.include_history {
         let history = store.list_all_command_history(50_000)?;
@@ -1182,6 +1191,7 @@ fn read_and_verify_bundle(bundle_path: &Path, passphrase: Option<&str>) -> FlipR
     }
     load_opt_json!("data/workspaces.json", "workspaces", data.workspaces);
     load_opt_json!("data/mcp_servers.json", "mcp_servers", data.mcp_servers);
+    load_opt_json!("data/ops_knowledge.json", "ops_knowledge", data.ops_knowledge);
 
     let history = if let Some(raw) = entries.get("history/command_history.json") {
         present_types.insert("command_history".into());
@@ -3074,14 +3084,24 @@ fn import_bundle_internal(
             tx.execute("DELETE FROM host_chains WHERE id = ?1", params![id])
                 .map_err(|e| FlipError::Storage(e.to_string()))?;
         }
-        // Also clear host_chain_hops referencing hosts about to be deleted
+        // Also clear host_chain_hops and ops_knowledge referencing hosts about to be deleted
         for id in &plan.del_hosts {
+            tx.execute(
+                "DELETE FROM ops_knowledge WHERE scope_type = 'host' AND scope_id = ?1",
+                params![id],
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
             tx.execute("DELETE FROM host_chain_hops WHERE host_id = ?1", params![id])
                 .map_err(|e| FlipError::Storage(e.to_string()))?;
             tx.execute("DELETE FROM hosts WHERE id = ?1", params![id])
                 .map_err(|e| FlipError::Storage(e.to_string()))?;
         }
         for id in &plan.del_groups {
+            tx.execute(
+                "DELETE FROM ops_knowledge WHERE scope_type = 'group' AND scope_id = ?1",
+                params![id],
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
             tx.execute("DELETE FROM groups WHERE id = ?1", params![id])
                 .map_err(|e| FlipError::Storage(e.to_string()))?;
         }
@@ -3754,6 +3774,82 @@ fn import_bundle_internal(
                 params![pw.target_id, pw.item.name, pw.item.layout_json, now],
             )
             .map_err(|e| FlipError::Storage(e.to_string()))?;
+        }
+
+        // 14b. Structured Host/Group Ops Knowledge (v0.5 M3 / P2-6):
+        // Remap `scope_id` using UUIDv7 target mappings from imported groups & hosts, and enforce
+        // secret scan + 32 KiB / 50-item limits before persisting!
+        if !plan.parsed.data.ops_knowledge.is_empty() {
+            let group_id_map: HashMap<&str, &str> = plan
+                .groups
+                .iter()
+                .map(|pg| (pg.old_id.as_str(), pg.target_id.as_str()))
+                .collect();
+            let host_id_map: HashMap<&str, &str> = plan
+                .hosts
+                .iter()
+                .map(|ph| (ph.old_id.as_str(), ph.target_id.as_str()))
+                .collect();
+
+            for rec in &plan.parsed.data.ops_knowledge {
+                let mapped_scope_id = match rec.scope_type {
+                    OpsKnowledgeScopeType::Group => group_id_map.get(rec.scope_id.as_str()).copied(),
+                    OpsKnowledgeScopeType::Host => host_id_map.get(rec.scope_id.as_str()).copied(),
+                };
+                let Some(target_scope_id) = mapped_scope_id else {
+                    continue;
+                };
+                let input = OpsKnowledgeInput {
+                    scope_type: rec.scope_type,
+                    scope_id: target_scope_id.to_string(),
+                    role_summary: rec.role_summary.clone(),
+                    services: rec.services.clone(),
+                    log_paths: rec.log_paths.clone(),
+                    runbooks: rec.runbooks.clone(),
+                    guardrails_text: rec.guardrails_text.clone(),
+                };
+                let validated = validate_and_normalize_ops_knowledge(&input)?;
+                let services_json = serde_json::to_string(&validated.services)
+                    .map_err(|e| FlipError::Storage(e.to_string()))?;
+                let log_paths_json = serde_json::to_string(&validated.log_paths)
+                    .map_err(|e| FlipError::Storage(e.to_string()))?;
+                let runbooks_json = serde_json::to_string(&validated.runbooks)
+                    .map_err(|e| FlipError::Storage(e.to_string()))?;
+                let row_id = new_uuid_v7();
+                let sql = if strategy == ImportStrategy::Skip {
+                    "INSERT OR IGNORE INTO ops_knowledge (
+                        id, scope_type, scope_id, role_summary, services_json,
+                        log_paths_json, runbooks_json, guardrails_text, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
+                } else {
+                    "INSERT INTO ops_knowledge (
+                        id, scope_type, scope_id, role_summary, services_json,
+                        log_paths_json, runbooks_json, guardrails_text, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                     ON CONFLICT(scope_type, scope_id) DO UPDATE SET
+                        role_summary = excluded.role_summary,
+                        services_json = excluded.services_json,
+                        log_paths_json = excluded.log_paths_json,
+                        runbooks_json = excluded.runbooks_json,
+                        guardrails_text = excluded.guardrails_text,
+                        updated_at = excluded.updated_at"
+                };
+                tx.execute(
+                    sql,
+                    params![
+                        row_id,
+                        validated.scope_type.as_str(),
+                        validated.scope_id,
+                        validated.role_summary,
+                        services_json,
+                        log_paths_json,
+                        runbooks_json,
+                        validated.guardrails_text,
+                        now,
+                    ],
+                )
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            }
         }
 
         // 15. Settings

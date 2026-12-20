@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  BookOpen,
   Box,
   CheckSquare,
   Copy,
@@ -20,6 +21,7 @@ import {
   X,
 } from 'lucide-react';
 import { inferHostEnv } from './Sidebar';
+import { OpsKnowledgeModal } from './OpsKnowledgeModal';
 import type {
   ContainerDiscoveryResult,
   ContainerTarget,
@@ -176,6 +178,11 @@ export const HostsView: React.FC<HostsViewProps> = ({
 
   // Host modal state
   const [hostModalOpen, setHostModalOpen] = useState(false);
+  const [knowledgeTarget, setKnowledgeTarget] = useState<{
+    scopeType: 'host' | 'group';
+    scopeId: string;
+    label: string;
+  } | null>(null);
   const [editingHostId, setEditingHostId] = useState<string | null>(null);
   const [mergedPreview, setMergedPreview] = useState<MergedHostConfig | null>(null);
   const [hLabel, setHLabel] = useState('');
@@ -1770,6 +1777,15 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 <div className="tree-row-actions">
                   <button
                     className="icon-btn"
+                    title={t('knowledge.btn')}
+                    onClick={() =>
+                      setKnowledgeTarget({ scopeType: 'group', scopeId: g.id, label: g.label })
+                    }
+                  >
+                    <BookOpen size={11} />
+                  </button>
+                  <button
+                    className="icon-btn"
                     title={t('hosts.editGroup')}
                     onClick={() => openEditGroupModal(g)}
                   >
@@ -1816,17 +1832,34 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 <span>{t('hosts.selectMode')}</span>
               </button>
               {selectedGroupObj && (
-                <button
-                  type="button"
-                  className="btn-secondary btn-xs"
-                  style={{ height: 34, whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: 5 }}
-                  onClick={() => openEditGroupModal(selectedGroupObj)}
-                >
-                  <Edit3 size={12} />
-                  <span>
-                    {t('hosts.editGroup')}: {selectedGroupObj.label}
-                  </span>
-                </button>
+                <>
+                  <button
+                    type="button"
+                    className="btn-secondary btn-xs"
+                    style={{ height: 34, whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                    onClick={() =>
+                      setKnowledgeTarget({
+                        scopeType: 'group',
+                        scopeId: selectedGroupObj.id,
+                        label: selectedGroupObj.label,
+                      })
+                    }
+                  >
+                    <BookOpen size={12} />
+                    <span>{t('knowledge.btn')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-secondary btn-xs"
+                    style={{ height: 34, whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                    onClick={() => openEditGroupModal(selectedGroupObj)}
+                  >
+                    <Edit3 size={12} />
+                    <span>
+                      {t('hosts.editGroup')}: {selectedGroupObj.label}
+                    </span>
+                  </button>
+                </>
               )}
             </div>
             {allTags.length > 0 && (
@@ -2400,6 +2433,20 @@ export const HostsView: React.FC<HostsViewProps> = ({
               </div>
 
               <div className="inspector-secondary-actions">
+                <button
+                  type="button"
+                  className="btn-secondary btn-xs"
+                  onClick={() =>
+                    setKnowledgeTarget({
+                      scopeType: 'host',
+                      scopeId: selectedHost.id,
+                      label: selectedHost.label,
+                    })
+                  }
+                >
+                  <BookOpen size={12} style={{ verticalAlign: -2, marginRight: 4 }} />
+                  {t('knowledge.btn')}
+                </button>
                 <button
                   type="button"
                   className="btn-secondary btn-xs"
@@ -3983,6 +4030,11 @@ export const HostsView: React.FC<HostsViewProps> = ({
           </button>
         </div>
       )}
+      <OpsKnowledgeModal
+        target={knowledgeTarget}
+        t={t}
+        onClose={() => setKnowledgeTarget(null)}
+      />
     </div>
   );
 };

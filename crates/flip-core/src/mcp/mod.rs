@@ -22,6 +22,7 @@ use crate::store::{new_uuid_v7, now_iso_utc};
 
 pub const ALL_MCP_SCOPES: &[&str] = &[
     "hosts:read",
+    "knowledge:read",
     "sessions:read",
     "history:read",
     "logs:read",

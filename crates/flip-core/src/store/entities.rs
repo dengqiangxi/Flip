@@ -977,8 +977,18 @@ impl Store {
     }
 
     pub fn delete_group(&self, group_id: &str) -> FlipResult<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM groups WHERE id = ?1", params![group_id])
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction()
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM ops_knowledge WHERE scope_type = 'group' AND scope_id = ?1",
+            params![group_id],
+        )
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+        tx.execute("DELETE FROM groups WHERE id = ?1", params![group_id])
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        tx.commit()
             .map_err(|e| FlipError::Storage(e.to_string()))?;
         Ok(())
     }
@@ -1371,26 +1381,37 @@ impl Store {
     }
 
     pub fn delete_host(&self, host_id: &str) -> FlipResult<()> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn
-            .prepare(
-                "SELECT hc.label FROM host_chains hc
-                 INNER JOIN host_chain_hops hch ON hch.chain_id = hc.id
-                 WHERE hch.host_id = ?1",
-            )
-            .map_err(|e| FlipError::Storage(e.to_string()))?;
-        let chains: Vec<String> = stmt
-            .query_map(params![host_id], |r| r.get(0))
-            .map_err(|e| FlipError::Storage(e.to_string()))?
-            .filter_map(Result::ok)
-            .collect();
+        let mut conn = self.conn.lock().unwrap();
+        let chains: Vec<String> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT hc.label FROM host_chains hc
+                     INNER JOIN host_chain_hops hch ON hch.chain_id = hc.id
+                     WHERE hch.host_id = ?1",
+                )
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            stmt.query_map(params![host_id], |r| r.get(0))
+                .map_err(|e| FlipError::Storage(e.to_string()))?
+                .filter_map(Result::ok)
+                .collect()
+        };
         if !chains.is_empty() {
             return Err(FlipError::Constraint(format!(
                 "cannot delete host while referenced by jump chain(s): {}",
                 chains.join(", ")
             )));
         }
-        conn.execute("DELETE FROM hosts WHERE id = ?1", params![host_id])
+        let tx = conn
+            .transaction()
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM ops_knowledge WHERE scope_type = 'host' AND scope_id = ?1",
+            params![host_id],
+        )
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+        tx.execute("DELETE FROM hosts WHERE id = ?1", params![host_id])
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        tx.commit()
             .map_err(|e| FlipError::Storage(e.to_string()))?;
         Ok(())
     }

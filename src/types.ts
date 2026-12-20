@@ -1395,6 +1395,7 @@ export interface SnippetExpandPreview {
 
 export const ALL_MCP_SCOPES = [
   'hosts:read',
+  'knowledge:read',
   'sessions:read',
   'history:read',
   'logs:read',
@@ -2755,4 +2756,89 @@ export interface ClusterTakeoverMcpRollbackCmdInput {
   hostIds?: string[] | null;
   confirmedProtectedHostIds?: string[] | null;
   acceptNewHostKeys?: boolean;
+}
+
+// =========================================================================
+// v0.5 M3 Structured Host/Group Ops Knowledge
+// =========================================================================
+
+export type OpsKnowledgeScopeType = 'host' | 'group';
+
+export type OpsKnowledgeSource =
+  | { kind: 'host' }
+  | { kind: 'group'; groupId: string; groupPath: string };
+
+export interface OpsServiceEntry {
+  name: string;
+  kind: string;
+  port?: number | null;
+  notes?: string | null;
+}
+
+export interface OpsLogPathEntry {
+  path: string;
+  description?: string | null;
+}
+
+export interface OpsRunbookEntry {
+  title: string;
+  command: string;
+  description?: string | null;
+  readonlyHint: boolean;
+}
+
+export interface OpsKnowledgeRecord {
+  id: string;
+  scopeType: OpsKnowledgeScopeType;
+  scopeId: string;
+  roleSummary: string;
+  services: OpsServiceEntry[];
+  logPaths: OpsLogPathEntry[];
+  runbooks: OpsRunbookEntry[];
+  guardrailsText: string;
+  updatedAt: string;
+}
+
+export interface OpsKnowledgeInput {
+  scopeType: OpsKnowledgeScopeType;
+  scopeId: string;
+  roleSummary: string;
+  services: OpsServiceEntry[];
+  logPaths: OpsLogPathEntry[];
+  runbooks: OpsRunbookEntry[];
+  guardrailsText: string;
+}
+
+export interface ResolvedOpsTextLayer {
+  source: OpsKnowledgeSource;
+  text: string;
+}
+
+export interface ResolvedOpsServiceEntry extends OpsServiceEntry {
+  source: OpsKnowledgeSource;
+}
+
+export interface ResolvedOpsLogPathEntry extends OpsLogPathEntry {
+  source: OpsKnowledgeSource;
+}
+
+export interface ResolvedOpsRunbookEntry extends OpsRunbookEntry {
+  source: OpsKnowledgeSource;
+}
+
+export interface ResolvedHostOpsKnowledge {
+  hostId: string;
+  hostLabel: string;
+  groupPath?: string | null;
+  roleSummary: string;
+  roleSummarySource?: OpsKnowledgeSource | null;
+  ancestorRoleSummaries: ResolvedOpsTextLayer[];
+  guardrailsText: string;
+  guardrailsSource?: OpsKnowledgeSource | null;
+  ancestorGuardrails: ResolvedOpsTextLayer[];
+  services: ResolvedOpsServiceEntry[];
+  logPaths: ResolvedOpsLogPathEntry[];
+  runbooks: ResolvedOpsRunbookEntry[];
+  hasOwnKnowledge: boolean;
+  updatedAt?: string | null;
 }

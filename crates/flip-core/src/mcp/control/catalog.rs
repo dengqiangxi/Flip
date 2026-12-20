@@ -50,6 +50,21 @@ impl McpRuntime {
                 }),
             },
             McpToolSpec {
+                name: "get_host_knowledge".into(),
+                description: "Get structured, group-inherited operational knowledge (role summary, services, log paths, runbooks, guardrails) for a host. Requires dedicated 'knowledge:read' scope and obeys all host/group/PROD visibility policies; outputs are defensively redacted.".into(),
+                scope: "knowledge:read".into(),
+                read_only: true,
+                destructive: false,
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "hostId": { "type": "string" },
+                        "label": { "type": "string" },
+                        "group": { "type": "string", "description": "Optional group name/path to disambiguate duplicate host labels across groups" }
+                    }
+                }),
+            },
+            McpToolSpec {
                 name: "list_snippets".into(),
                 description: "List saved reusable command snippets with optional query/tag filter.".into(),
                 scope: "hosts:read".into(),
@@ -596,6 +611,12 @@ impl McpRuntime {
                 uri: "flip://history/all".into(),
                 name: "Recent Command History".into(),
                 description: "Recent FTS5 command history (secret commands excluded). Use flip://history/{hostId} for a specific host.".into(),
+                mime_type: "application/json".into(),
+            },
+            McpResourceSpec {
+                uri: "flip://knowledge/{hostId}".into(),
+                name: "Structured Host Ops Knowledge".into(),
+                description: "Group-inherited structured operational knowledge (services, log paths, runbooks, guardrails) for a saved host. Requires dedicated 'knowledge:read' scope.".into(),
                 mime_type: "application/json".into(),
             },
         ]

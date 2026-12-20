@@ -100,6 +100,7 @@ pub fn classify_mcp_tool(tool: &str) -> McpToolAccessClass {
         | "list_session_logs"
         | "search_command_history" => McpToolAccessClass::ListFiltered,
         "get_host"
+        | "get_host_knowledge"
         | "read_terminal_output"
         | "get_host_stats"
         | "get_group_stats"
@@ -858,7 +859,7 @@ pub fn resolve_mcp_targets(
             });
             out.total_matched = 1;
         }
-        "get_host" | "connect_host" => {
+        "get_host" | "get_host_knowledge" | "connect_host" => {
             let host_id = args.get("hostId").and_then(|v| v.as_str());
             let label = args.get("label").and_then(|v| v.as_str());
             let group = args.get("group").and_then(|v| v.as_str());

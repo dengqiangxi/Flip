@@ -1039,6 +1039,8 @@ impl McpRuntime {
             "sftp:read"
         } else if uri.starts_with("flip://history/") {
             "history:read"
+        } else if uri.starts_with("flip://knowledge/") {
+            "knowledge:read"
         } else {
             return McpControlRpcResponse::err(
                 "NOT_FOUND",
@@ -1162,6 +1164,41 @@ impl McpRuntime {
                     serde_json::json!({ "rules": summarize_pf_rules_for_mcp(filtered, &states) })
                 })
                 .map_err(|e| ("TOOL_ERROR", e.to_string()))
+        } else if let Some(host_id_raw) = uri.strip_prefix("flip://knowledge/") {
+            let hid = host_id_raw.trim();
+            if hid.is_empty() {
+                Err(("INVALID_ARGUMENT", "missing hostId in flip://knowledge/{hostId}".into()))
+            } else {
+                match ctx.hosts_by_id.get(hid) {
+                    Some(host) => {
+                        if let HostTargetAccess::Denied { code, reason } =
+                            evaluate_host_target_access(&client, host, &ctx)
+                        {
+                            let _ = self.store.append_rich_mcp_audit_log(McpAuditInsert {
+                                actor_kind: "mcp".into(),
+                                client_id,
+                                client_name: Some(client_name),
+                                tool: tool_label,
+                                params_summary: safe_params,
+                                result_status: format!("denied:{code}"),
+                                execution_outcome: Some("denied".into()),
+                                duration_ms: Some(started_at.elapsed().as_millis() as u64),
+                                error_code: Some(code.to_string()),
+                                ..Default::default()
+                            });
+                            return McpControlRpcResponse::err(code, reason);
+                        }
+                        self.store
+                            .resolve_host_ops_knowledge(hid)
+                            .map(|mut resolved_k| {
+                                crate::store::knowledge::redact_resolved_host_knowledge(&mut resolved_k);
+                                serde_json::to_value(resolved_k).unwrap_or_default()
+                            })
+                            .map_err(|e| ("TOOL_ERROR", e.to_string()))
+                    }
+                    None => Err(("NOT_FOUND", format!("saved host not found: {hid}"))),
+                }
+            }
         } else {
             let host_key = uri.strip_prefix("flip://history/").unwrap_or("all");
             let host_filter = if host_key == "all" || host_key.is_empty() {

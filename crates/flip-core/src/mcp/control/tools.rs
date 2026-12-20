@@ -160,6 +160,21 @@ impl McpRuntime {
                     McpControlRpcResponse::err("NOT_FOUND", "saved host not found")
                 }
             }
+            "get_host_knowledge" => {
+                if let Some(h) = resolved.host_records.first() {
+                    match self.store.resolve_host_ops_knowledge(&h.id) {
+                        Ok(mut k) => {
+                            crate::store::knowledge::redact_resolved_host_knowledge(&mut k);
+                            McpControlRpcResponse::success(
+                                serde_json::to_value(k).unwrap_or_default(),
+                            )
+                        }
+                        Err(e) => McpControlRpcResponse::err("STORAGE_ERROR", e.to_string()),
+                    }
+                } else {
+                    McpControlRpcResponse::err("NOT_FOUND", "saved host not found")
+                }
+            }
             "list_snippets" => {
                 let query = args
                     .get("query")
