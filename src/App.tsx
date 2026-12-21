@@ -335,6 +335,8 @@ export const App: React.FC = () => {
   const [searchOpen, setSearchOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const settingsMountedRef = useRef(false);
+  if (settingsOpen) settingsMountedRef.current = true;
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('appearance');
   const [pasteRequest, setPasteRequest] = useState<PasteConfirmation | null>(null);
   const [bootError, setBootError] = useState<string | null>(null);
@@ -1009,6 +1011,7 @@ export const App: React.FC = () => {
                   negotiatedKex: ev.negotiatedKex ?? cur.negotiatedKex,
                   reconnectAttempt: ev.reconnectAttempt,
                   tmuxBinding: ev.tmuxBinding ?? cur.tmuxBinding,
+                  sshConnEpoch: ev.sshConnEpoch ?? cur.sshConnEpoch,
                   recordingLogId:
                     ev.state === 'exited' || ev.state === 'failed' || ev.state === 'closed'
                       ? null
@@ -5369,36 +5372,38 @@ export const App: React.FC = () => {
           <div className="viewport-frame">
           <Suspense fallback={<div className="page-shell" />}>
           {activeSection === 'hosts' && (
-            <HostsView
-              hosts={hosts}
-              groups={groups}
-              identities={identities}
-              sshKeys={sshKeys}
-              snippets={snippets}
-              hostChains={hostChains}
-              lastQuickConnect={lastQuickConnect}
-              t={t}
-              onRefresh={refreshEntities}
-              onConnectHost={(h) => void handleConnectHostEntry(h)}
-              onConnectMoshHost={(h) => void openMoshTab(h)}
-              onConnectContainer={(ct) => void openContainerTab(ct)}
-              onConnectSerial={(req) => void openSerialTab(req)}
-              onOpenSftpHost={(h) => {
-                setPendingSftpOpen({ hostId: h.id });
-                setActiveSection('sftp');
-              }}
-              onOpenTmuxHost={(h) => {
-                setTmuxModalTarget({
-                  hostId: h.id,
-                  hostLabel: h.label,
-                });
-              }}
-              onQuickConnect={(raw) => {
-                setLastQuickConnect(raw);
-                void openSshTab({ quickConnect: raw });
-              }}
-              onDismissQuickBanner={() => setLastQuickConnect(null)}
-            />
+            <div className="anim-view-fade" style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}>
+              <HostsView
+                hosts={hosts}
+                groups={groups}
+                identities={identities}
+                sshKeys={sshKeys}
+                snippets={snippets}
+                hostChains={hostChains}
+                lastQuickConnect={lastQuickConnect}
+                t={t}
+                onRefresh={refreshEntities}
+                onConnectHost={(h) => void handleConnectHostEntry(h)}
+                onConnectMoshHost={(h) => void openMoshTab(h)}
+                onConnectContainer={(ct) => void openContainerTab(ct)}
+                onConnectSerial={(req) => void openSerialTab(req)}
+                onOpenSftpHost={(h) => {
+                  setPendingSftpOpen({ hostId: h.id });
+                  setActiveSection('sftp');
+                }}
+                onOpenTmuxHost={(h) => {
+                  setTmuxModalTarget({
+                    hostId: h.id,
+                    hostLabel: h.label,
+                  });
+                }}
+                onQuickConnect={(raw) => {
+                  setLastQuickConnect(raw);
+                  void openSshTab({ quickConnect: raw });
+                }}
+                onDismissQuickBanner={() => setLastQuickConnect(null)}
+              />
+            </div>
           )}
 
           {(clusterMounted || activeSection === 'cluster') && (
@@ -5421,6 +5426,7 @@ export const App: React.FC = () => {
 
           {(aiOpsMounted || activeSection === 'aiOps') && (
             <div
+              className={activeSection === 'aiOps' ? 'anim-view-fade' : undefined}
               style={{
                 display: activeSection === 'aiOps' ? 'flex' : 'none',
                 flexDirection: 'column',
@@ -5446,68 +5452,80 @@ export const App: React.FC = () => {
           )}
 
           {activeSection === 'sftp' && (
-            <SftpView
-              hosts={hosts}
-              sessions={sessions}
-              activeSessionId={activeSessionId}
-              transfers={sftpTransfers}
-              settings={settings}
-              pendingOpenRequest={pendingSftpOpen}
-              t={t}
-              onConsumePendingOpen={() => setPendingSftpOpen(null)}
-            />
+            <div className="anim-view-fade" style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}>
+              <SftpView
+                hosts={hosts}
+                sessions={sessions}
+                activeSessionId={activeSessionId}
+                transfers={sftpTransfers}
+                settings={settings}
+                pendingOpenRequest={pendingSftpOpen}
+                t={t}
+                onConsumePendingOpen={() => setPendingSftpOpen(null)}
+              />
+            </div>
           )}
 
           {activeSection === 'portForwarding' && (
-            <PortForwardView
-              hosts={hosts}
-              pfStates={pfStates}
-              t={t}
-              onStatesLoaded={(list) =>
-                setPfStates((prev) => {
-                  const next = { ...prev };
-                  for (const item of list) next[item.ruleId] = item;
-                  return next;
-                })
-              }
-            />
+            <div className="anim-view-fade" style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}>
+              <PortForwardView
+                hosts={hosts}
+                pfStates={pfStates}
+                t={t}
+                onStatesLoaded={(list) =>
+                  setPfStates((prev) => {
+                    const next = { ...prev };
+                    for (const item of list) next[item.ruleId] = item;
+                    return next;
+                  })
+                }
+              />
+            </div>
           )}
 
           {activeSection === 'keychain' && (
-            <KeychainView
-              sshKeys={sshKeys}
-              identities={identities}
-              t={t}
-              onRefresh={refreshEntities}
-            />
+            <div className="anim-view-fade" style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}>
+              <KeychainView
+                sshKeys={sshKeys}
+                identities={identities}
+                t={t}
+                onRefresh={refreshEntities}
+              />
+            </div>
           )}
 
           {activeSection === 'knownHosts' && (
-            <KnownHostsView
-              records={knownHosts}
-              t={t}
-              onRefresh={refreshEntities}
-            />
+            <div className="anim-view-fade" style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}>
+              <KnownHostsView
+                records={knownHosts}
+                t={t}
+                onRefresh={refreshEntities}
+              />
+            </div>
           )}
 
           {activeSection === 'snippets' && (
-            <SnippetsView
-              snippets={snippets}
-              hasActiveTerminal={Boolean(activeSessionId)}
-              activeContext={activeSnippetContext}
-              t={t}
-              onRefresh={refreshEntities}
-              onSendSnippet={handleSendSnippet}
-              onRunSnippetRecord={handleTriggerSnippet}
-            />
+            <div className="anim-view-fade" style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}>
+              <SnippetsView
+                snippets={snippets}
+                hasActiveTerminal={Boolean(activeSessionId)}
+                activeContext={activeSnippetContext}
+                t={t}
+                onRefresh={refreshEntities}
+                onSendSnippet={handleSendSnippet}
+                onRunSnippetRecord={handleTriggerSnippet}
+              />
+            </div>
           )}
 
           {activeSection === 'logs' && (
-            <SessionLogsView
-              dataDir={bootstrap.dataDir}
-              theme={activeTheme}
-              t={t}
-            />
+            <div className="anim-view-fade" style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}>
+              <SessionLogsView
+                dataDir={bootstrap.dataDir}
+                theme={activeTheme}
+                t={t}
+              />
+            </div>
           )}
           </Suspense>
 
@@ -5852,7 +5870,7 @@ export const App: React.FC = () => {
         />
       )}
 
-      {settingsOpen && (
+      {(settingsOpen || settingsMountedRef.current) && (
         <Suspense fallback={null}>
           <SettingsModal
             open={settingsOpen}

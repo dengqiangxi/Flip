@@ -7,6 +7,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use portable_pty::{ChildKiller, MasterPty, PtySize};
 use russh::{ChannelMsg, client};
+use russh_sftp::client::RawSftpSession;
+use russh_sftp::client::error::Error as SftpClientError;
+use russh_sftp::protocol::{FileAttributes, OpenFlags, SftpHandle, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
@@ -139,7 +142,58 @@ pub struct SessionInfo {
     pub program_status_updated_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tmux_binding: Option<crate::tmux::TmuxSessionBinding>,
+    #[serde(default)]
+    pub ssh_conn_epoch: u64,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PathCompletionEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub is_executable: bool,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PathCompletionResult {
+    pub resolved_dir: String,
+    pub entries: Vec<PathCompletionEntry>,
+    pub truncated: bool,
+    pub fallback_to_shell: bool,
+    pub ssh_conn_epoch: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPathStat {
+    pub exists: bool,
+    pub resolved_path: String,
+    pub is_dir: bool,
+    pub is_file: bool,
+    pub is_symlink: bool,
+    pub is_executable: bool,
+    pub size: u64,
+    pub permissions: u32,
+    pub mtime: Option<i64>,
+    pub ssh_conn_epoch: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionTextPreview {
+    pub path: String,
+    pub resolved_path: String,
+    pub content: String,
+    pub original_size: u64,
+    pub size_bytes: usize,
+    pub permissions: u32,
+    pub mtime: Option<u64>,
+    pub lossy_utf8: bool,
+    pub read_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,6 +251,8 @@ pub struct SessionEvent {
     pub reconnect_attempt: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tmux_binding: Option<crate::tmux::TmuxSessionBinding>,
+    #[serde(default)]
+    pub ssh_conn_epoch: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -220,6 +276,58 @@ pub struct AttachHandle {
     pub attach_token: u64,
 }
 
+/// Read-only auxiliary SFTP channel bound strictly to a single `(session_id, ssh_conn_epoch)` (v0.6.1 P1-02 / P1-04 / P2-01).
+struct EphemeralAuxSftp {
+    epoch: u64,
+    raw: Arc<RawSftpSession>,
+    home_dir: Option<String>,
+}
+
+impl EphemeralAuxSftp {
+    fn close(&self) {
+        let _ = self.raw.close_session();
+    }
+}
+
+/// RAII guard ensuring an open `RawSftpSession` directory/file handle is ALWAYS closed,
+/// including when a `tokio::time::timeout` cancels the enclosing future mid-flight (v0.6.1 P2-01).
+struct RawHandleGuard {
+    raw: Arc<RawSftpSession>,
+    handle: Option<SftpHandle>,
+}
+
+impl RawHandleGuard {
+    fn new(raw: Arc<RawSftpSession>, handle: SftpHandle) -> Self {
+        Self {
+            raw,
+            handle: Some(handle),
+        }
+    }
+
+    fn handle(&self) -> SftpHandle {
+        self.handle.clone().unwrap_or_default()
+    }
+
+    async fn close_now(mut self) {
+        if let Some(h) = self.handle.take() {
+            let _ = tokio::time::timeout(Duration::from_millis(500), self.raw.close(h)).await;
+        }
+    }
+}
+
+impl Drop for RawHandleGuard {
+    fn drop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            let raw = Arc::clone(&self.raw);
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    let _ = tokio::time::timeout(Duration::from_millis(800), raw.close(h)).await;
+                });
+            }
+        }
+    }
+}
+
 enum SessionTransport {
     Local {
         master: Mutex<Box<dyn MasterPty + Send>>,
@@ -234,6 +342,10 @@ enum SessionTransport {
         cancel: Mutex<Arc<Notify>>,
         detach_request: Arc<Notify>,
         generation: Arc<AtomicU64>,
+        ssh_conn_epoch: Arc<AtomicU64>,
+        aux_sftp: Arc<tokio::sync::Mutex<Option<EphemeralAuxSftp>>>,
+        aux_sftp_raw_slot: Arc<Mutex<Option<(u64, Arc<RawSftpSession>)>>>,
+        aux_sftp_unsupported_epoch: Arc<AtomicU64>,
         request: Mutex<SshConnectRequest>,
         ssh_handle: Mutex<Option<Arc<client::Handle<FlipSshHandler>>>>,
         connected_identity_hash: Mutex<Option<String>>,
@@ -1162,6 +1274,908 @@ impl SessionManager {
         }
     }
 
+    /// Return the independent SSH connection epoch for an SSH session (v0.6.1 P1-02).
+    /// Increments on every new SSH handle binding AND on every disconnect/invalidation,
+    /// including automatic reconnects that reuse the same worker `generation`.
+    pub fn get_ssh_conn_epoch(&self, session_id: &str) -> Option<u64> {
+        let rt = self.get_runtime(session_id).ok()?;
+        match &rt.transport {
+            SessionTransport::Ssh { ssh_conn_epoch, .. } => {
+                Some(ssh_conn_epoch.load(Ordering::Acquire))
+            }
+            SessionTransport::Local { .. } | SessionTransport::Serial { .. } => None,
+        }
+    }
+
+    /// Return the live SSH handle together with its current `ssh_conn_epoch` and optional `host_id`.
+    /// Rejects non-running sessions or closed handles so callers (such as borrowed ephemeral PF)
+    /// bind strictly to a single active connection epoch (v0.6.1 P1-05).
+    pub fn get_ssh_handle_with_epoch(
+        &self,
+        session_id: &str,
+    ) -> Option<(Arc<client::Handle<FlipSshHandler>>, u64, Option<String>)> {
+        let rt = self.get_runtime(session_id).ok()?;
+        let (running, host_id) = {
+            let info = rt.info.lock().unwrap();
+            (info.state == SessionState::Running, info.host_id.clone())
+        };
+        if !running {
+            return None;
+        }
+        match &rt.transport {
+            SessionTransport::Ssh {
+                ssh_handle,
+                ssh_conn_epoch,
+                ..
+            } => {
+                let epoch = ssh_conn_epoch.load(Ordering::Acquire);
+                let handle = ssh_handle.lock().unwrap().clone()?;
+                if handle.is_closed() || ssh_conn_epoch.load(Ordering::Acquire) != epoch {
+                    return None;
+                }
+                Some((handle, epoch, host_id))
+            }
+            SessionTransport::Local { .. } | SessionTransport::Serial { .. } => None,
+        }
+    }
+
+    /// Clear cached "aux SFTP unsupported" flag for `session_id` (e.g. after InlineSftpDrawer
+    /// releases a `MaxSessions=2` channel slot).
+    pub fn clear_aux_sftp_unsupported(&self, session_id: &str) {
+        if let Ok(rt) = self.get_runtime(session_id)
+            && let SessionTransport::Ssh {
+                aux_sftp_unsupported_epoch,
+                ..
+            } = &rt.transport
+        {
+            aux_sftp_unsupported_epoch.store(0, Ordering::Release);
+        }
+    }
+
+    /// Release the read-only auxiliary SFTP channel for `session_id` so interactive SFTP drawers
+    /// or editors can claim the 2nd SSH channel under `MaxSessions=2` without triggering an
+    /// independent SSH connection (v0.6.1 P1-04).
+    pub async fn release_aux_sftp(&self, session_id: &str) -> FlipResult<()> {
+        let rt = self.get_runtime(session_id)?;
+        let SessionTransport::Ssh {
+            aux_sftp,
+            aux_sftp_raw_slot,
+            aux_sftp_unsupported_epoch,
+            ..
+        } = &rt.transport
+        else {
+            return Ok(());
+        };
+        if let Some((_, raw)) = aux_sftp_raw_slot.lock().unwrap().take() {
+            let _ = raw.close_session();
+        }
+        let old = aux_sftp.lock().await.take();
+        if let Some(aux) = old {
+            aux.close();
+        }
+        aux_sftp_unsupported_epoch.store(0, Ordering::Release);
+        // Yield briefly so the SSH channel close packet flushes before a subsequent SFTP open.
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        Ok(())
+    }
+
+    /// Lazily obtain (or initialize single-flight) the read-only `RawSftpSession` for an SSH session.
+    /// Returns `Ok(Some((raw, home_dir, epoch)))` on success, or `Ok(None)` when the session should
+    /// fall back gracefully to native shell completion.
+    async fn get_or_init_aux_sftp(
+        &self,
+        rt: &Arc<SessionRuntime>,
+        init_timeout: Duration,
+    ) -> FlipResult<Option<(Arc<RawSftpSession>, Option<String>, u64)>> {
+        let (running, is_tmux) = {
+            let info = rt.info.lock().unwrap();
+            (
+                info.state == SessionState::Running,
+                info.tmux_binding.is_some(),
+            )
+        };
+        if !running || is_tmux {
+            return Ok(None);
+        }
+        let SessionTransport::Ssh {
+            ssh_handle,
+            ssh_conn_epoch,
+            aux_sftp,
+            aux_sftp_raw_slot,
+            aux_sftp_unsupported_epoch,
+            ..
+        } = &rt.transport
+        else {
+            return Ok(None);
+        };
+
+        let epoch = ssh_conn_epoch.load(Ordering::Acquire);
+        if epoch == 0 {
+            return Ok(None);
+        }
+        if aux_sftp_unsupported_epoch.load(Ordering::Acquire) == epoch {
+            return Ok(None);
+        }
+
+        let handle = match ssh_handle.lock().unwrap().clone() {
+            Some(h) if !h.is_closed() => h,
+            _ => return Ok(None),
+        };
+        if ssh_conn_epoch.load(Ordering::Acquire) != epoch {
+            return Ok(None);
+        }
+
+        // Single-flight acquire/init guarded by `aux_sftp` tokio Mutex, bounded by `init_timeout`.
+        let Ok(mut guard) = tokio::time::timeout(init_timeout, aux_sftp.lock()).await else {
+            return Ok(None);
+        };
+
+        // Re-check epoch after acquiring lock
+        if ssh_conn_epoch.load(Ordering::Acquire) != epoch {
+            if let Some(old) = guard.take() {
+                old.close();
+            }
+            return Ok(None);
+        }
+        if aux_sftp_unsupported_epoch.load(Ordering::Acquire) == epoch {
+            return Ok(None);
+        }
+
+        if let Some(existing) = guard.as_ref() {
+            if existing.epoch == epoch {
+                return Ok(Some((
+                    Arc::clone(&existing.raw),
+                    existing.home_dir.clone(),
+                    epoch,
+                )));
+            }
+            if let Some(stale) = guard.take() {
+                stale.close();
+            }
+        }
+
+        let open_res = tokio::time::timeout(init_timeout, async {
+            let ch = handle.channel_open_session().await.map_err(|e| {
+                FlipError::SshProtocol {
+                    stage: "aux_sftp".into(),
+                    message: format!("channel_open_session failed: {e}"),
+                }
+            })?;
+            ch.request_subsystem(true, "sftp").await.map_err(|e| {
+                FlipError::SshProtocol {
+                    stage: "aux_sftp".into(),
+                    message: format!("request_subsystem(sftp) failed: {e}"),
+                }
+            })?;
+            let raw = Arc::new(RawSftpSession::new(ch.into_stream()));
+            raw.set_timeout(3);
+            raw.init().await.map_err(|e| FlipError::SshProtocol {
+                stage: "aux_sftp".into(),
+                message: format!("SFTP init failed: {e}"),
+            })?;
+            let home_dir = match tokio::time::timeout(
+                Duration::from_millis(120),
+                raw.realpath("."),
+            )
+            .await
+            {
+                Ok(Ok(name)) => name
+                    .files
+                    .first()
+                    .map(|f| f.filename.clone()),
+                _ => None,
+            };
+            Ok::<_, FlipError>((raw, home_dir))
+        })
+        .await;
+
+        match open_res {
+            Ok(Ok((raw, home_dir))) => {
+                // Re-verify epoch didn't rotate while initializing; discard immediately if stale.
+                if ssh_conn_epoch.load(Ordering::Acquire) != epoch {
+                    let _ = raw.close_session();
+                    return Ok(None);
+                }
+                *aux_sftp_raw_slot.lock().unwrap() = Some((epoch, Arc::clone(&raw)));
+                *guard = Some(EphemeralAuxSftp {
+                    epoch,
+                    raw: Arc::clone(&raw),
+                    home_dir: home_dir.clone(),
+                });
+                Ok(Some((raw, home_dir, epoch)))
+            }
+            Ok(Err(_)) => {
+                // Record unsupported for this connection epoch only on explicit SSH refusal
+                // (e.g. MaxSessions=1 or disabled sftp subsystem); reset automatically on reconnect.
+                if ssh_conn_epoch.load(Ordering::Acquire) == epoch {
+                    aux_sftp_unsupported_epoch.store(epoch, Ordering::Release);
+                }
+                Ok(None)
+            }
+            Err(_) => {
+                // Transient init timeout: fall back cleanly without permanently poisoning this epoch.
+                Ok(None)
+            }
+        }
+    }
+
+    async fn drop_aux_sftp_if_epoch(&self, rt: &Arc<SessionRuntime>, epoch: u64) {
+        if let SessionTransport::Ssh {
+            aux_sftp,
+            aux_sftp_raw_slot,
+            ..
+        } = &rt.transport
+        {
+            {
+                let mut raw_slot = aux_sftp_raw_slot.lock().unwrap();
+                if raw_slot.as_ref().is_some_and(|(ep, _)| *ep == epoch) {
+                    if let Some((_, raw)) = raw_slot.take() {
+                        let _ = raw.close_session();
+                    }
+                }
+            }
+            if let Ok(mut guard) = aux_sftp.try_lock()
+                && guard.as_ref().is_some_and(|a| a.epoch == epoch)
+                && let Some(old) = guard.take()
+            {
+                old.close();
+            }
+        }
+    }
+
+    /// Bounded directory listing for Tab path completion (v0.6.1 M1 / P2-01).
+    /// - Local sessions: `spawn_blocking` `std::fs::read_dir`, stopping at `max_scan`.
+    /// - SSH sessions: `RawSftpSession` `opendir` + batched `readdir` + RAII `RawHandleGuard`
+    ///   ensuring the remote dir handle is always closed even on timeout cancellation.
+    pub async fn complete_session_path(
+        &self,
+        session_id: &str,
+        dir_path: &str,
+        dirs_only: bool,
+        max_scan: usize,
+        timeout_ms: u64,
+    ) -> FlipResult<PathCompletionResult> {
+        let rt = self.get_runtime(session_id)?;
+        let limit = max_scan.clamp(1, 2048);
+        let budget = Duration::from_millis(timeout_ms.clamp(50, 5000));
+        let (kind, cwd, running, is_tmux) = {
+            let info = rt.info.lock().unwrap();
+            (
+                info.kind,
+                info.cwd.clone(),
+                info.state == SessionState::Running,
+                info.tmux_binding.is_some(),
+            )
+        };
+        if !running || is_tmux {
+            return Ok(PathCompletionResult {
+                resolved_dir: dir_path.to_string(),
+                entries: Vec::new(),
+                truncated: false,
+                fallback_to_shell: true,
+                ssh_conn_epoch: self.get_ssh_conn_epoch(session_id).unwrap_or(0),
+            });
+        }
+
+        match kind {
+            SessionKind::Local => {
+                let target = expand_local_path(dir_path, cwd.as_deref());
+                let resolved_dir = target.to_string_lossy().into_owned();
+                let scan_res = tokio::time::timeout(
+                    budget,
+                    tokio::task::spawn_blocking(move || -> std::io::Result<(Vec<PathCompletionEntry>, bool)> {
+                        let rd = std::fs::read_dir(&target)?;
+                        let mut entries = Vec::new();
+                        let mut scanned_raw = 0usize;
+                        let mut truncated = false;
+                        for item in rd {
+                            let Ok(ent) = item else { continue };
+                            let name = ent.file_name().to_string_lossy().into_owned();
+                            if name == "." || name == ".." {
+                                continue;
+                            }
+                            if scanned_raw >= limit {
+                                truncated = true;
+                                break;
+                            }
+                            scanned_raw += 1;
+                            let path = ent.path();
+                            let lmeta = std::fs::symlink_metadata(&path).ok();
+                            let is_symlink = lmeta
+                                .as_ref()
+                                .is_some_and(|m| m.file_type().is_symlink());
+                            let fmeta = if is_symlink {
+                                std::fs::metadata(&path).ok().or(lmeta)
+                            } else {
+                                lmeta
+                            };
+                            let is_dir = fmeta.as_ref().is_some_and(|m| m.is_dir());
+                            let size = fmeta.as_ref().map(|m| m.len()).unwrap_or(0);
+                            let is_executable = !is_dir
+                                && fmeta.as_ref().is_some_and(local_meta_is_executable);
+                            if dirs_only && !is_dir {
+                                continue;
+                            }
+                            entries.push(PathCompletionEntry {
+                                name,
+                                is_dir,
+                                is_symlink,
+                                is_executable,
+                                size,
+                            });
+                        }
+                        Ok((entries, truncated))
+                    }),
+                )
+                .await;
+
+                match scan_res {
+                    Ok(Ok(Ok((entries, truncated)))) => Ok(PathCompletionResult {
+                        resolved_dir,
+                        entries,
+                        truncated,
+                        fallback_to_shell: false,
+                        ssh_conn_epoch: 0,
+                    }),
+                    _ => Ok(PathCompletionResult {
+                        resolved_dir,
+                        entries: Vec::new(),
+                        truncated: false,
+                        fallback_to_shell: true,
+                        ssh_conn_epoch: 0,
+                    }),
+                }
+            }
+            SessionKind::Ssh => {
+                let init_timeout = budget.max(Duration::from_millis(450));
+                let Some((raw, home_dir, epoch)) = self.get_or_init_aux_sftp(&rt, init_timeout).await?
+                else {
+                    return Ok(PathCompletionResult {
+                        resolved_dir: dir_path.to_string(),
+                        entries: Vec::new(),
+                        truncated: false,
+                        fallback_to_shell: true,
+                        ssh_conn_epoch: self.get_ssh_conn_epoch(session_id).unwrap_or(0),
+                    });
+                };
+
+                let remote_dir = expand_remote_path(dir_path, cwd.as_deref(), home_dir.as_deref());
+                let scan_res = tokio::time::timeout(budget, async {
+                    let dir_handle = raw.opendir(remote_dir.as_str()).await?;
+                    let guard = RawHandleGuard::new(Arc::clone(&raw), dir_handle.handle);
+                    let mut entries: Vec<PathCompletionEntry> = Vec::new();
+                    let mut scanned_raw = 0usize;
+                    let mut truncated = false;
+                    let mut symlink_indices: Vec<usize> = Vec::new();
+
+                    'scan: loop {
+                        match raw.readdir(guard.handle()).await {
+                            Ok(name_pkt) => {
+                                if name_pkt.files.is_empty() {
+                                    break;
+                                }
+                                for f in name_pkt.files {
+                                    let fname = f.filename.clone();
+                                    if fname == "." || fname == ".." {
+                                        continue;
+                                    }
+                                    if scanned_raw >= limit {
+                                        truncated = true;
+                                        break 'scan;
+                                    }
+                                    scanned_raw += 1;
+                                    let is_symlink = f.attrs.is_symlink();
+                                    let is_dir = f.attrs.is_dir();
+                                    let perms = f.attrs.permissions.unwrap_or(0);
+                                    let is_executable = !is_dir && (perms & 0o111 != 0);
+                                    let size = f.attrs.size.unwrap_or(0);
+                                    if is_symlink && symlink_indices.len() < 16 {
+                                        symlink_indices.push(entries.len());
+                                        entries.push(PathCompletionEntry {
+                                            name: fname,
+                                            is_dir,
+                                            is_symlink: true,
+                                            is_executable,
+                                            size,
+                                        });
+                                    } else if !dirs_only || is_dir {
+                                        entries.push(PathCompletionEntry {
+                                            name: fname,
+                                            is_dir,
+                                            is_symlink,
+                                            is_executable,
+                                            size,
+                                        });
+                                    }
+                                }
+                            }
+                            Err(SftpClientError::Status(s))
+                                if s.status_code == StatusCode::Eof =>
+                            {
+                                break;
+                            }
+                            Err(e) => {
+                                guard.close_now().await;
+                                return Err(e);
+                            }
+                        }
+                    }
+
+                    guard.close_now().await;
+
+                    // Resolve up to 16 symlinks to learn whether they point to directories
+                    if !symlink_indices.is_empty() {
+                        for idx in symlink_indices {
+                            let child_path = join_remote_path(&remote_dir, &entries[idx].name);
+                            if let Ok(attrs) = raw.stat(child_path.as_str()).await {
+                                entries[idx].is_dir = attrs.attrs.is_dir();
+                                if !entries[idx].is_dir {
+                                    let p = attrs.attrs.permissions.unwrap_or(0);
+                                    entries[idx].is_executable = p & 0o111 != 0;
+                                }
+                            }
+                        }
+                        if dirs_only {
+                            entries.retain(|e| e.is_dir);
+                        }
+                    }
+
+                    Ok::<_, SftpClientError>((entries, truncated))
+                })
+                .await;
+
+                // Ensure epoch did not rotate while scanning
+                if self.get_ssh_conn_epoch(session_id) != Some(epoch) {
+                    return Ok(PathCompletionResult {
+                        resolved_dir: remote_dir,
+                        entries: Vec::new(),
+                        truncated: false,
+                        fallback_to_shell: true,
+                        ssh_conn_epoch: self.get_ssh_conn_epoch(session_id).unwrap_or(0),
+                    });
+                }
+
+                match scan_res {
+                    Ok(Ok((entries, truncated))) => Ok(PathCompletionResult {
+                        resolved_dir: remote_dir,
+                        entries,
+                        truncated,
+                        fallback_to_shell: false,
+                        ssh_conn_epoch: epoch,
+                    }),
+                    Ok(Err(SftpClientError::Status(s)))
+                        if matches!(
+                            s.status_code,
+                            StatusCode::NoSuchFile | StatusCode::PermissionDenied
+                        ) =>
+                    {
+                        Ok(PathCompletionResult {
+                            resolved_dir: remote_dir,
+                            entries: Vec::new(),
+                            truncated: false,
+                            fallback_to_shell: true,
+                            ssh_conn_epoch: epoch,
+                        })
+                    }
+                    Ok(Err(SftpClientError::UnexpectedBehavior(_)))
+                    | Ok(Err(SftpClientError::IO(_))) => {
+                        self.drop_aux_sftp_if_epoch(&rt, epoch).await;
+                        Ok(PathCompletionResult {
+                            resolved_dir: remote_dir,
+                            entries: Vec::new(),
+                            truncated: false,
+                            fallback_to_shell: true,
+                            ssh_conn_epoch: epoch,
+                        })
+                    }
+                    _ => Ok(PathCompletionResult {
+                        resolved_dir: remote_dir,
+                        entries: Vec::new(),
+                        truncated: false,
+                        fallback_to_shell: true,
+                        ssh_conn_epoch: epoch,
+                    }),
+                }
+            }
+            _ => Ok(PathCompletionResult {
+                resolved_dir: dir_path.to_string(),
+                entries: Vec::new(),
+                truncated: false,
+                fallback_to_shell: true,
+                ssh_conn_epoch: 0,
+            }),
+        }
+    }
+
+    /// Stat a path within a session (local filesystem or SSH `EphemeralAuxSftp`) (v0.6.1 M2).
+    pub async fn stat_session_path(
+        &self,
+        session_id: &str,
+        target_path: &str,
+    ) -> FlipResult<SessionPathStat> {
+        let rt = self.get_runtime(session_id)?;
+        let (kind, cwd) = {
+            let info = rt.info.lock().unwrap();
+            (info.kind, info.cwd.clone())
+        };
+        match kind {
+            SessionKind::Local => {
+                let target = expand_local_path(target_path, cwd.as_deref());
+                let fallback_resolved = target.to_string_lossy().into_owned();
+                let stat = tokio::task::spawn_blocking(move || -> SessionPathStat {
+                    let lmeta = match std::fs::symlink_metadata(&target) {
+                        Ok(m) => m,
+                        Err(_) => {
+                            return SessionPathStat {
+                                exists: false,
+                                resolved_path: fallback_resolved,
+                                is_dir: false,
+                                is_file: false,
+                                is_symlink: false,
+                                is_executable: false,
+                                size: 0,
+                                permissions: 0,
+                                mtime: None,
+                                ssh_conn_epoch: 0,
+                            };
+                        }
+                    };
+                    let is_symlink = lmeta.file_type().is_symlink();
+                    let fmeta = if is_symlink {
+                        std::fs::metadata(&target).ok().unwrap_or(lmeta)
+                    } else {
+                        lmeta
+                    };
+                    let resolved_path = std::fs::canonicalize(&target)
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or(fallback_resolved);
+                    let is_dir = fmeta.is_dir();
+                    let is_file = fmeta.is_file();
+                    let size = fmeta.len();
+                    let permissions = local_meta_mode(&fmeta);
+                    let is_executable = !is_dir && local_meta_is_executable(&fmeta);
+                    let mtime = fmeta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs() as i64);
+                    SessionPathStat {
+                        exists: true,
+                        resolved_path,
+                        is_dir,
+                        is_file,
+                        is_symlink,
+                        is_executable,
+                        size,
+                        permissions,
+                        mtime,
+                        ssh_conn_epoch: 0,
+                    }
+                })
+                .await
+                .map_err(|e| FlipError::InvalidArgument(format!("stat task failed: {e}")))?;
+                Ok(stat)
+            }
+            SessionKind::Ssh => {
+                let Some((raw, home_dir, epoch)) = self
+                    .get_or_init_aux_sftp(&rt, Duration::from_millis(800))
+                    .await?
+                else {
+                    return Err(FlipError::SshProtocol {
+                        stage: "aux_sftp".into(),
+                        message: "Auxiliary SFTP channel unavailable for this session".into(),
+                    });
+                };
+                let remote_path =
+                    expand_remote_path(target_path, cwd.as_deref(), home_dir.as_deref());
+                let op = tokio::time::timeout(Duration::from_millis(1200), async {
+                    let lstat = match raw.lstat(remote_path.as_str()).await {
+                        Ok(a) => a,
+                        Err(SftpClientError::Status(s))
+                            if s.status_code == StatusCode::NoSuchFile =>
+                        {
+                            return Ok::<_, SftpClientError>(SessionPathStat {
+                                exists: false,
+                                resolved_path: remote_path.clone(),
+                                is_dir: false,
+                                is_file: false,
+                                is_symlink: false,
+                                is_executable: false,
+                                size: 0,
+                                permissions: 0,
+                                mtime: None,
+                                ssh_conn_epoch: epoch,
+                            });
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    let is_symlink = lstat.attrs.is_symlink();
+                    let attrs = if is_symlink {
+                        raw.stat(remote_path.as_str())
+                            .await
+                            .map(|a| a.attrs)
+                            .unwrap_or(lstat.attrs)
+                    } else {
+                        lstat.attrs
+                    };
+                    let resolved_path = raw
+                        .realpath(remote_path.as_str())
+                        .await
+                        .ok()
+                        .and_then(|n| {
+                            n.files
+                                .first()
+                                .map(|f| f.filename.clone())
+                        })
+                        .unwrap_or_else(|| remote_path.clone());
+                    let is_dir = attrs.is_dir();
+                    let is_file = attrs.is_regular() || (!is_dir && !attrs.is_fifo());
+                    let perms = attrs.permissions.unwrap_or(0);
+                    let is_executable = !is_dir && (perms & 0o111 != 0);
+                    Ok(SessionPathStat {
+                        exists: true,
+                        resolved_path,
+                        is_dir,
+                        is_file,
+                        is_symlink,
+                        is_executable,
+                        size: attrs.size.unwrap_or(0),
+                        permissions: perms,
+                        mtime: attrs.mtime.map(|m| m as i64),
+                        ssh_conn_epoch: epoch,
+                    })
+                })
+                .await;
+
+                match op {
+                    Ok(Ok(st)) => Ok(st),
+                    Ok(Err(e)) => {
+                        if matches!(
+                            e,
+                            SftpClientError::UnexpectedBehavior(_) | SftpClientError::IO(_)
+                        ) {
+                            self.drop_aux_sftp_if_epoch(&rt, epoch).await;
+                        }
+                        Err(FlipError::SshProtocol {
+                            stage: "aux_sftp".into(),
+                            message: format!("stat failed: {e}"),
+                        })
+                    }
+                    Err(_) => Err(FlipError::SshProtocol {
+                        stage: "aux_sftp".into(),
+                        message: "stat timed out".into(),
+                    }),
+                }
+            }
+            _ => Err(FlipError::InvalidArgument(
+                "stat_session_path is only supported for local and SSH sessions".into(),
+            )),
+        }
+    }
+
+    /// Read a bounded UTF-8 text preview over the session's existing `EphemeralAuxSftp`
+    /// (zero extra SSH channels under `MaxSessions=2`, strictly read-only) or local filesystem (v0.6.1 P1-04).
+    pub async fn read_session_text_preview(
+        &self,
+        session_id: &str,
+        target_path: &str,
+        max_bytes: usize,
+    ) -> FlipResult<SessionTextPreview> {
+        let limit = max_bytes.clamp(1024, 2 * 1024 * 1024);
+        let rt = self.get_runtime(session_id)?;
+        let (kind, cwd) = {
+            let info = rt.info.lock().unwrap();
+            (info.kind, info.cwd.clone())
+        };
+        match kind {
+            SessionKind::Local => {
+                let target = expand_local_path(target_path, cwd.as_deref());
+                let raw_str = target.to_string_lossy().into_owned();
+                tokio::task::spawn_blocking(move || read_local_text_preview_file(&raw_str, limit))
+                    .await
+                    .map_err(|e| FlipError::InvalidArgument(format!("preview task failed: {e}")))?
+            }
+            SessionKind::Ssh => {
+                let Some((raw, home_dir, epoch)) = self
+                    .get_or_init_aux_sftp(&rt, Duration::from_millis(1200))
+                    .await?
+                else {
+                    return Err(FlipError::SshProtocol {
+                        stage: "aux_sftp".into(),
+                        message: "Auxiliary SFTP channel unavailable for read-only preview".into(),
+                    });
+                };
+                let remote_path =
+                    expand_remote_path(target_path, cwd.as_deref(), home_dir.as_deref());
+                let res = tokio::time::timeout(Duration::from_secs(8), async {
+                    let resolved_path = raw
+                        .realpath(remote_path.as_str())
+                        .await
+                        .ok()
+                        .and_then(|n| {
+                            n.files
+                                .first()
+                                .map(|f| f.filename.clone())
+                        })
+                        .unwrap_or_else(|| remote_path.clone());
+                    let meta = raw
+                        .stat(resolved_path.as_str())
+                        .await
+                        .map_err(|e| FlipError::SshProtocol {
+                            stage: "aux_sftp".into(),
+                            message: format!("stat failed: {e}"),
+                        })?
+                        .attrs;
+                    if meta.is_dir() {
+                        return Err(FlipError::InvalidArgument(
+                            "Target path is a directory, not a text file".into(),
+                        ));
+                    }
+                    let size = meta.size.unwrap_or(0);
+                    if size > limit as u64 {
+                        return Err(FlipError::InvalidArgument(format!(
+                            "File is too large for built-in preview ({:.2} MiB > {:.1} MiB limit).",
+                            size as f64 / (1024.0 * 1024.0),
+                            limit as f64 / (1024.0 * 1024.0)
+                        )));
+                    }
+
+                    let opened = raw
+                        .open(
+                            resolved_path.as_str(),
+                            OpenFlags::READ,
+                            FileAttributes::empty(),
+                        )
+                        .await
+                        .map_err(|e| FlipError::SshProtocol {
+                            stage: "aux_sftp".into(),
+                            message: format!("open failed: {e}"),
+                        })?;
+                    let guard = RawHandleGuard::new(Arc::clone(&raw), opened.handle);
+
+                    let mut bytes = Vec::with_capacity((size as usize).min(limit));
+                    let mut offset = 0u64;
+                    let chunk_size: u32 = 64 * 1024;
+                    loop {
+                        let remaining = (limit + 1).saturating_sub(bytes.len());
+                        if remaining == 0 {
+                            break;
+                        }
+                        let to_read = (remaining as u32).min(chunk_size);
+                        match raw.read(guard.handle(), offset, to_read).await {
+                            Ok(pkt) => {
+                                if pkt.data.is_empty() {
+                                    break;
+                                }
+                                offset += pkt.data.len() as u64;
+                                bytes.extend_from_slice(&pkt.data);
+                            }
+                            Err(SftpClientError::Status(s))
+                                if s.status_code == StatusCode::Eof =>
+                            {
+                                break;
+                            }
+                            Err(e) => {
+                                guard.close_now().await;
+                                return Err(FlipError::SshProtocol {
+                                    stage: "aux_sftp".into(),
+                                    message: format!("read failed: {e}"),
+                                });
+                            }
+                        }
+                    }
+                    guard.close_now().await;
+
+                    if bytes.len() > limit {
+                        return Err(FlipError::InvalidArgument(
+                            "File exceeded built-in preview byte limit".into(),
+                        ));
+                    }
+                    if bytes.contains(&0) {
+                        return Err(FlipError::InvalidArgument(
+                            "Binary file detected (contains NUL bytes); download or open externally instead.".into(),
+                        ));
+                    }
+                    let size_bytes = bytes.len();
+                    let (content, lossy_utf8) = match String::from_utf8(bytes) {
+                        Ok(s) => (s, false),
+                        Err(e) => (
+                            String::from_utf8_lossy(e.as_bytes()).into_owned(),
+                            true,
+                        ),
+                    };
+                    Ok(SessionTextPreview {
+                        path: target_path.to_string(),
+                        resolved_path,
+                        content,
+                        original_size: size,
+                        size_bytes,
+                        permissions: meta.permissions.unwrap_or(0o644),
+                        mtime: meta.mtime.map(|m| m as u64),
+                        lossy_utf8,
+                        read_only: true,
+                    })
+                })
+                .await;
+
+                match res {
+                    Ok(Ok(preview)) => Ok(preview),
+                    Ok(Err(e)) => Err(e),
+                    Err(_) => {
+                        self.drop_aux_sftp_if_epoch(&rt, epoch).await;
+                        Err(FlipError::SshProtocol {
+                            stage: "aux_sftp".into(),
+                            message: "Read-only preview timed out".into(),
+                        })
+                    }
+                }
+            }
+            _ => Err(FlipError::InvalidArgument(
+                "read_session_text_preview is only supported for local and SSH sessions".into(),
+            )),
+        }
+    }
+
+    /// Safely send `cd -- '<escaped>'\n` to a terminal session (v0.6.1 P1-03).
+    /// Enforces:
+    /// 1. No empty path, no NUL / CR / LF / ESC / C0 / C1 control characters;
+    /// 2. `AutomatedGui` host-protection & tmux check (`StrictReadonly`, un-unlocked `Guarded`, tmux);
+    /// 3. Session must be `Running`, not in alternate screen, and strictly at an idle shell prompt
+    ///    (`ShellIntegrationStatus::Active`, fresh prompt, no running command, no uncommitted input).
+    pub fn send_terminal_cd(&self, session_id: &str, target_dir: &str) -> FlipResult<()> {
+        if target_dir.is_empty() {
+            return Err(FlipError::InvalidArgument(
+                "target directory cannot be empty".into(),
+            ));
+        }
+        if target_dir
+            .chars()
+            .any(|c| c == '\0' || c == '\r' || c == '\n' || c == '\x1b' || c.is_control())
+        {
+            return Err(FlipError::InvalidArgument(
+                "target directory contains forbidden control characters".into(),
+            ));
+        }
+
+        // Enforce host protection (StrictReadonly & un-unlocked Guarded) + tmux guard
+        self.check_input_protection(session_id, SessionInputActor::AutomatedGui)?;
+
+        let rt = self.get_runtime(session_id)?;
+        let (state, is_tmux) = {
+            let info = rt.info.lock().unwrap();
+            (info.state, info.tmux_binding.is_some())
+        };
+        if state != SessionState::Running {
+            return Err(FlipError::InvalidArgument(
+                "cannot cd: terminal session is not running".into(),
+            ));
+        }
+        if is_tmux {
+            return Err(FlipError::PolicyDenied {
+                code: "TMUX_SESSION_AUTOMATED_INPUT_DENIED".into(),
+                stage: "tmux".into(),
+                message: "cannot cd automatically inside a tmux-attached session".into(),
+            });
+        }
+        if rt.buffer.is_in_alt_screen() {
+            return Err(FlipError::PolicyDenied {
+                code: "TERMINAL_CD_NOT_IDLE".into(),
+                stage: "terminal".into(),
+                message: "cannot cd while an alternate-screen application is active".into(),
+            });
+        }
+        if !rt.osc_tracker.lock().unwrap().is_at_idle_prompt() {
+            return Err(FlipError::PolicyDenied {
+                code: "TERMINAL_CD_NOT_IDLE".into(),
+                stage: "terminal".into(),
+                message: "cannot cd unless the shell is idle at an empty prompt with active shell integration".into(),
+            });
+        }
+
+        let cmd = format!("cd -- {}\n", posix_single_quote(target_dir));
+        self.send_input_with_actor(session_id, cmd.into_bytes(), SessionInputActor::AutomatedGui)
+    }
+
     /// Strict idle-prompt check for `Auto` mode PTY fallback (v0.4.0 P1-2):
     /// requires a live, non-private session that is NOT in alternate screen (`vim`/`top`),
     /// has active Shell Integration, has observed a fresh prompt (`OSC 133;A`), has no active
@@ -1357,7 +2371,9 @@ impl SessionManager {
                     cg.teardown_now();
                 }
                 *connected_identity_hash.lock().unwrap() = None;
-                ssh_handle.lock().unwrap().take()
+                let h = ssh_handle.lock().unwrap().take();
+                invalidate_ssh_conn_epoch_and_aux_sftp(&rt);
+                h
             }
             _ => {
                 return Err(FlipError::InvalidArgument(
@@ -1511,6 +2527,7 @@ impl SessionManager {
             program_status_message: None,
             program_status_updated_at_ms: None,
             tmux_binding: None,
+            ssh_conn_epoch: 0,
             created_at: now_iso_utc(),
         };
 
@@ -1813,6 +2830,7 @@ impl SessionManager {
             program_status_message: None,
             program_status_updated_at_ms: None,
             tmux_binding: None,
+            ssh_conn_epoch: 0,
             created_at: now_iso_utc(),
         };
 
@@ -2003,6 +3021,7 @@ impl SessionManager {
             program_status_message: None,
             program_status_updated_at_ms: None,
             tmux_binding: None,
+            ssh_conn_epoch: 0,
             created_at: now_iso_utc(),
         };
 
@@ -2222,6 +3241,7 @@ impl SessionManager {
             program_status_message: None,
             program_status_updated_at_ms: None,
             tmux_binding: initial_tmux_binding,
+            ssh_conn_epoch: 0,
             created_at: now_iso_utc(),
         };
 
@@ -2231,6 +3251,7 @@ impl SessionManager {
         let cancel = Arc::new(Notify::new());
         let detach_request = Arc::new(Notify::new());
         let generation = Arc::new(AtomicU64::new(1));
+        let ssh_conn_epoch = Arc::new(AtomicU64::new(0));
         let mut osc_tracker = CoreOscTracker::new(
             session_id.clone(),
             resolved.host_id.clone(),
@@ -2247,6 +3268,10 @@ impl SessionManager {
                 cancel: Mutex::new(Arc::clone(&cancel)),
                 detach_request,
                 generation: Arc::clone(&generation),
+                ssh_conn_epoch,
+                aux_sftp: Arc::new(tokio::sync::Mutex::new(None)),
+                aux_sftp_raw_slot: Arc::new(Mutex::new(None)),
+                aux_sftp_unsupported_epoch: Arc::new(AtomicU64::new(0)),
                 request: Mutex::new(req),
                 ssh_handle: Mutex::new(None),
                 connected_identity_hash: Mutex::new(None),
@@ -2335,6 +3360,7 @@ impl SessionManager {
                     if let Some(cg) = chain_guard.lock().unwrap().take() {
                         cg.teardown_now();
                     }
+                    invalidate_ssh_conn_epoch_and_aux_sftp(&rt);
                     let (new_resize_tx, new_resize_rx) = mpsc::unbounded_channel::<(u16, u16)>();
                     *resize_tx.lock().unwrap() = new_resize_tx;
                     let (cols, rows, is_private) = {
@@ -2564,6 +3590,7 @@ impl SessionManager {
                                 *connected_identity_hash.lock().unwrap() =
                                     connected.target.connection_identity_hash.clone();
                                 *chain_guard.lock().unwrap() = connected.chain_guard.clone();
+                                bind_new_ssh_conn_epoch(&rt);
                                 // Freeze verified tmux identity onto `request` for future reconnects,
                                 // switch intent to AutoReconnect, and disable `create_if_missing` (CR P1-05).
                                 if let Some(ref binding) = connected.tmux_binding
@@ -2827,6 +3854,7 @@ impl SessionManager {
                                             if let Some(cg) = chain_guard.lock().unwrap().take() {
                                                 cg.teardown_now();
                                             }
+                                            invalidate_ssh_conn_epoch_and_aux_sftp(&rt);
                                         }
                                         let _ = tokio::time::timeout(Duration::from_millis(500), channel.close()).await;
                                         let _ = tokio::time::timeout(
@@ -3326,6 +4354,7 @@ impl SessionManager {
                                 if let Some(cg) = chain_guard.lock().unwrap().take() {
                                     cg.teardown_now();
                                 }
+                                invalidate_ssh_conn_epoch_and_aux_sftp(&rt);
                             }
 
                             // Pre-disconnect remote tmux liveness check (v0.6.0 Rev.2 P1-3):
@@ -4524,6 +5553,7 @@ impl SessionManager {
             rt.logs.lock().unwrap().clear();
         }
 
+        invalidate_ssh_conn_epoch_and_aux_sftp(&rt);
         emit_state_event(
             &self.events_tx,
             &rt,
@@ -5026,6 +6056,311 @@ fn resolve_session_env_snapshot(
     env.as_str().to_string()
 }
 
+fn bind_new_ssh_conn_epoch(rt: &SessionRuntime) -> u64 {
+    rotate_ssh_conn_epoch_and_clear_aux_sftp(rt)
+}
+
+fn invalidate_ssh_conn_epoch_and_aux_sftp(rt: &SessionRuntime) -> u64 {
+    rotate_ssh_conn_epoch_and_clear_aux_sftp(rt)
+}
+
+fn rotate_ssh_conn_epoch_and_clear_aux_sftp(rt: &SessionRuntime) -> u64 {
+    let SessionTransport::Ssh {
+        ssh_conn_epoch,
+        aux_sftp,
+        aux_sftp_raw_slot,
+        aux_sftp_unsupported_epoch,
+        ..
+    } = &rt.transport
+    else {
+        return 0;
+    };
+    let next_epoch = ssh_conn_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+    rt.info.lock().unwrap().ssh_conn_epoch = next_epoch;
+    aux_sftp_unsupported_epoch.store(0, Ordering::Release);
+    if let Some((_, raw)) = aux_sftp_raw_slot.lock().unwrap().take() {
+        let _ = raw.close_session();
+    }
+    if let Ok(mut guard) = aux_sftp.try_lock() {
+        if let Some(old) = guard.take() {
+            old.close();
+        }
+    } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let slot = Arc::clone(aux_sftp);
+        handle.spawn(async move {
+            let mut guard = slot.lock().await;
+            if guard.as_ref().is_some_and(|a| a.epoch < next_epoch)
+                && let Some(old) = guard.take()
+            {
+                old.close();
+            }
+        });
+    }
+    next_epoch
+}
+
+fn expand_local_path(raw: &str, cwd: Option<&str>) -> PathBuf {
+    if raw.is_empty() {
+        return cwd
+            .filter(|c| !c.is_empty())
+            .map(PathBuf::from)
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("/"));
+    }
+    if raw == "~" {
+        return dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("/"))
+            .join(rest);
+    }
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else if let Some(base) = cwd.filter(|c| !c.is_empty()) {
+        Path::new(base).join(p)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+fn join_remote_path(base: &str, child: &str) -> String {
+    if base.is_empty() || base == "." {
+        child.to_string()
+    } else if base == "/" {
+        format!("/{child}")
+    } else {
+        format!("{}/{}", base.trim_end_matches('/'), child)
+    }
+}
+
+fn expand_remote_path(raw: &str, cwd: Option<&str>, home_dir: Option<&str>) -> String {
+    if raw.is_empty() {
+        return cwd
+            .filter(|c| !c.is_empty())
+            .or(home_dir)
+            .unwrap_or(".")
+            .to_string();
+    }
+    if raw == "~" {
+        return home_dir.unwrap_or(".").to_string();
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        if let Some(home) = home_dir.filter(|h| !h.is_empty()) {
+            return join_remote_path(home, rest);
+        }
+        return if rest.is_empty() {
+            ".".to_string()
+        } else {
+            rest.to_string()
+        };
+    }
+    if raw.starts_with('/') {
+        return raw.to_string();
+    }
+    if let Some(base) = cwd.filter(|c| !c.is_empty()) {
+        join_remote_path(base, raw)
+    } else {
+        raw.to_string()
+    }
+}
+
+fn local_meta_mode(meta: &std::fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        0o644
+    }
+}
+
+fn local_meta_is_executable(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+pub fn posix_single_quote(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('\'');
+    for ch in raw.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Read a local UTF-8 text file for strictly read-only preview (v0.6.1 M2).
+/// Enforces canonicalization, regular-file check, byte size limit (default 2 MiB), and NUL binary rejection.
+pub fn read_local_text_preview_file(
+    raw_path: &str,
+    max_bytes: usize,
+) -> FlipResult<SessionTextPreview> {
+    let limit = max_bytes.clamp(1024, 2 * 1024 * 1024);
+    let expanded = expand_local_path(raw_path, None);
+    let resolved = std::fs::canonicalize(&expanded).map_err(|e| {
+        FlipError::Io(std::io::Error::new(
+            e.kind(),
+            format!("cannot resolve local file '{}': {e}", expanded.display()),
+        ))
+    })?;
+    let meta = std::fs::metadata(&resolved)?;
+    if !meta.is_file() {
+        return Err(FlipError::InvalidArgument(
+            "Target local path is not a regular file".into(),
+        ));
+    }
+    let size = meta.len();
+    if size > limit as u64 {
+        return Err(FlipError::InvalidArgument(format!(
+            "Local file is too large for built-in preview ({:.2} MiB > {:.1} MiB limit).",
+            size as f64 / (1024.0 * 1024.0),
+            limit as f64 / (1024.0 * 1024.0)
+        )));
+    }
+    let f = std::fs::File::open(&resolved)?;
+    let mut bytes = Vec::with_capacity((size as usize).min(limit));
+    f.take((limit + 1) as u64).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(FlipError::InvalidArgument(
+            "Local file exceeded built-in preview byte limit".into(),
+        ));
+    }
+    if bytes.contains(&0) {
+        return Err(FlipError::InvalidArgument(
+            "Binary file detected (contains NUL bytes); built-in preview only supports text files."
+                .into(),
+        ));
+    }
+    let size_bytes = bytes.len();
+    let (content, lossy_utf8) = match String::from_utf8(bytes) {
+        Ok(s) => (s, false),
+        Err(e) => (String::from_utf8_lossy(e.as_bytes()).into_owned(), true),
+    };
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
+    Ok(SessionTextPreview {
+        path: raw_path.to_string(),
+        resolved_path: resolved.to_string_lossy().into_owned(),
+        content,
+        original_size: size,
+        size_bytes,
+        permissions: local_meta_mode(&meta),
+        mtime,
+        lossy_utf8,
+        read_only: true,
+    })
+}
+
+const DANGEROUS_LOCAL_OPEN_EXTENSIONS: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "ksh",
+    "csh",
+    "fish",
+    "command",
+    "tool",
+    "app",
+    "pkg",
+    "mpkg",
+    "dmg",
+    "workflow",
+    "scpt",
+    "applescript",
+    "action",
+    "terminal",
+    "exe",
+    "bat",
+    "cmd",
+    "com",
+    "msi",
+    "ps1",
+    "vbs",
+    "jar",
+    "run",
+    "bin",
+    "desktop",
+    "inetloc",
+    "webloc",
+];
+
+/// Validate a local file before opening with the OS default application (v0.6.1 M2).
+/// Canonicalizes symlinks first, then blocks directories/bundles, Unix executable bits (`mode & 0o111`),
+/// and dangerous script/installer/app extensions so clicking a symlink or log line can never execute code.
+pub fn validate_local_file_open_safe(raw_path: &str) -> FlipResult<PathBuf> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err(FlipError::InvalidArgument("local path cannot be empty".into()));
+    }
+    let expanded = expand_local_path(trimmed, None);
+    let resolved = std::fs::canonicalize(&expanded).map_err(|e| {
+        FlipError::Io(std::io::Error::new(
+            e.kind(),
+            format!("cannot resolve local file '{}': {e}", expanded.display()),
+        ))
+    })?;
+    let meta = std::fs::metadata(&resolved)?;
+    if !meta.is_file() {
+        return Err(FlipError::PolicyDenied {
+            code: "LOCAL_OPEN_UNSAFE_TARGET".into(),
+            stage: "local_open".into(),
+            message: format!(
+                "Refused to open '{}' with default app: resolved target is not a regular file (use Reveal in Finder instead).",
+                resolved.display()
+            ),
+        });
+    }
+    if local_meta_is_executable(&meta) {
+        return Err(FlipError::PolicyDenied {
+            code: "LOCAL_OPEN_EXECUTABLE_BLOCKED".into(),
+            stage: "local_open".into(),
+            message: format!(
+                "Refused to open executable file '{}' with system default application.",
+                resolved.display()
+            ),
+        });
+    }
+    // Check both resolved filename and any bundle ancestor (e.g., inside `.app` / `.workflow`)
+    for comp in resolved.components() {
+        let name = comp.as_os_str().to_string_lossy();
+        if let Some((_, ext)) = name.rsplit_once('.') {
+            let lower = ext.to_ascii_lowercase();
+            if DANGEROUS_LOCAL_OPEN_EXTENSIONS.contains(&lower.as_str()) {
+                return Err(FlipError::PolicyDenied {
+                    code: "LOCAL_OPEN_EXECUTABLE_BLOCKED".into(),
+                    stage: "local_open".into(),
+                    message: format!(
+                        "Refused to open potentially executable/script file '{}' (.{}).",
+                        resolved.display(),
+                        lower
+                    ),
+                });
+            }
+        }
+    }
+    Ok(resolved)
+}
+
 fn emit_state_event(
     tx: &broadcast::Sender<SessionEvent>,
     rt: &SessionRuntime,
@@ -5035,7 +6370,7 @@ fn emit_state_event(
     error: Option<String>,
     error_payload: Option<FlipErrorPayload>,
 ) {
-    let (session_id, host_id, negotiated_kex, reconnect_attempt, tmux_binding) = {
+    let (session_id, host_id, negotiated_kex, reconnect_attempt, tmux_binding, ssh_conn_epoch) = {
         let mut info = rt.info.lock().unwrap();
         info.state = state;
         if connection_stage.is_some() {
@@ -5056,6 +6391,7 @@ fn emit_state_event(
             info.negotiated_kex.clone(),
             info.reconnect_attempt,
             info.tmux_binding.clone(),
+            info.ssh_conn_epoch,
         )
     };
     let event_seq = rt.buffer.next_event_seq();
@@ -5071,6 +6407,7 @@ fn emit_state_event(
         negotiated_kex,
         reconnect_attempt,
         tmux_binding,
+        ssh_conn_epoch,
     });
     rt.status_notify.notify_waiters();
 }

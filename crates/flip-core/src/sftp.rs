@@ -881,16 +881,65 @@ impl SftpManager {
         reuse_handle: Option<Arc<client::Handle<FlipSshHandler>>>,
         request_prompt: PromptRequester,
     ) -> FlipResult<SftpSessionInfo> {
+        self.open_sftp_session_with_options(
+            store,
+            req,
+            reuse_handle,
+            None,
+            true,
+            request_prompt,
+        )
+        .await
+    }
+
+    /// Open an SFTP session with explicit control over independent SSH fallback and identity verification (v0.6.1 P1-04).
+    /// - When `allow_independent_fallback` is `false`, a channel reuse rejection (e.g. `MaxSessions=1`)
+    ///   returns `FlipError::PolicyDenied { code: "SFTP_REUSE_FALLBACK_REQUIRED" }` instead of silently
+    ///   opening a brand-new SSH connection.
+    /// - When falling back to a dedicated SSH connection with `expected_identity_hash = Some(h)`,
+    ///   verifies that `target.connection_identity_hash` matches the frozen terminal identity before connecting.
+    pub async fn open_sftp_session_with_options(
+        &self,
+        store: Arc<Store>,
+        req: SshConnectRequest,
+        reuse_handle: Option<Arc<client::Handle<FlipSshHandler>>>,
+        expected_identity_hash: Option<String>,
+        allow_independent_fallback: bool,
+        request_prompt: PromptRequester,
+    ) -> FlipResult<SftpSessionInfo> {
         let target = resolve_connect_target(&store, &req)?;
         let mut used_fallback = false;
         let mut fallback_reason: Option<String> = None;
         let mut dedicated_handle: Option<Arc<client::Handle<FlipSshHandler>>> = None;
         let mut chain_guard: Option<Arc<JumpChainGuard>> = None;
 
+        let verify_identity_before_dedicated = || -> FlipResult<()> {
+            if let Some(ref expected) = expected_identity_hash
+                && target.connection_identity_hash.as_deref() != Some(expected.as_str())
+            {
+                return Err(FlipError::PolicyDenied {
+                    code: "SFTP_IDENTITY_MISMATCH".into(),
+                    stage: "sftp".into(),
+                    message: "Host connection identity changed since the terminal connected; refusing to open an independent SFTP connection.".into(),
+                });
+            }
+            Ok(())
+        };
+
         let sftp_session = if let Some(existing) = reuse_handle {
             match open_sftp_channel_on(&existing).await {
                 Ok(s) => s,
                 Err(reuse_err) => {
+                    if !allow_independent_fallback {
+                        return Err(FlipError::PolicyDenied {
+                            code: "SFTP_REUSE_FALLBACK_REQUIRED".into(),
+                            stage: "sftp".into(),
+                            message: format!(
+                                "Channel reuse failed ({reuse_err}); opening an independent SSH connection requires explicit confirmation."
+                            ),
+                        });
+                    }
+                    verify_identity_before_dedicated()?;
                     used_fallback = true;
                     fallback_reason = Some(format!(
                         "Channel reuse failed ({reuse_err}); automatically opened independent SSH connection"
@@ -904,6 +953,14 @@ impl SftpManager {
                 }
             }
         } else {
+            if !allow_independent_fallback {
+                return Err(FlipError::PolicyDenied {
+                    code: "SFTP_REUSE_FALLBACK_REQUIRED".into(),
+                    stage: "sftp".into(),
+                    message: "No live SSH handle available to reuse; opening an independent SSH connection requires explicit confirmation.".into(),
+                });
+            }
+            verify_identity_before_dedicated()?;
             let (fresh, cg) = open_dedicated_ssh(&store, target.clone(), request_prompt).await?;
             let s = open_sftp_channel_on(&fresh).await?;
             dedicated_handle = Some(fresh);

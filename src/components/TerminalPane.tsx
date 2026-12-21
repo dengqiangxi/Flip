@@ -3,6 +3,7 @@ import {
   Activity,
   AlertTriangle,
   ArrowDown,
+  ArrowRightLeft,
   BookmarkPlus,
   Check,
   Columns2,
@@ -10,6 +11,7 @@ import {
   Cpu,
   Download,
   Eraser,
+  ExternalLink,
   EyeOff,
   FolderOpen,
   GitCompare,
@@ -44,9 +46,12 @@ import type {
   CommandHistoryRecord,
   ConnectionLogEntry,
   EnvTag,
+  EphemeralForwardInfo,
   FaultHandoffBundle,
+  FlipErrorPayload,
   HostProtectionMode,
   PasteConfirmation,
+  PathCompletionEntry,
   RemoteHostStats,
   SessionInfo,
   SplitDropPlacement,
@@ -61,6 +66,7 @@ import {
   buildFaultHandoff,
   clipboardReadText,
   clipboardWriteText,
+  completeSessionPath,
   dispatchAutomatedInput,
   exportTextFile,
   getCommandBlockDetail,
@@ -68,15 +74,27 @@ import {
   getSessionHostStats,
   getSessionTempUnlock,
   grantSessionTempUnlock,
+  listSessionEphemeralForwards,
+  onEphemeralPfChanged,
   openExternalUrl,
+  openLocalFileSafe,
   redactCheckText,
+  releaseAuxSftp,
   resizeSession,
+  revealInFinder,
   revokeSessionTempUnlock,
   saveSnippet,
   searchCommandHistory,
+  sendTerminalCd,
   sendTerminalInput,
   sessionAttach,
   sessionDetach,
+  sftpClose,
+  sftpDownloadPath,
+  sftpOpen,
+  startEphemeralLocalForward,
+  statSessionPath,
+  stopEphemeralLocalForward,
   tmuxDetachSession,
 } from '../lib/ipc';
 import {
@@ -84,6 +102,24 @@ import {
   extractTypedCommandFromLine,
   type AutocompleteItem,
 } from '../lib/autocomplete';
+import {
+  computePathInsertDelta,
+  decidePathTabOutcome,
+  filterPathPopupEntries,
+  isPathTabSnapshotStillValid,
+  parsePathTabContext,
+  type PathTabSnapshot,
+} from '../lib/pathCompletion';
+import {
+  classifyHttpUrl,
+  extractLogicalLineWithCoords,
+  logicalSpanToBufferRange,
+  parseLogicalLineLinks,
+  resolveClickedPath,
+  rewriteUrlForLocalForward,
+  type ParsedTerminalLink,
+} from '../lib/terminalLinks';
+import { useAnimatedPresence, useRetainedValue } from '../lib/useAnimatedPresence';
 import {
   applyAnsiHighlight,
   compileHighlightRules,
@@ -100,6 +136,14 @@ import {
 import { AutocompletePopup } from './AutocompletePopup';
 import { CommandLensCard } from './CommandLensCard';
 import { InlineSftpDrawer } from './InlineSftpDrawer';
+import { PathCompletionPopup } from './PathCompletionPopup';
+import { SftpEditorModal } from './SftpEditorModal';
+import {
+  TerminalLinkHoverCapsule,
+  TerminalLinkPopover,
+  type TerminalLinkHoverState,
+  type TerminalLinkPopoverData,
+} from './TerminalLinkPopover';
 import { TmuxDrawer } from './TmuxDrawer';
 
 export interface TerminalPaneHandle {
@@ -177,7 +221,6 @@ interface TerminalPaneProps {
 }
 
 const ACK_BATCH_BYTES = 64 * 1024;
-const URL_REGEX = /https?:\/\/[^\s<>"'`)\]]+/g;
 
 function formatCompactPath(raw: string, maxLen = 36): string {
   if (!raw || raw.length <= maxLen) return raw;
@@ -556,11 +599,674 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     settings.terminal.autocompleteEnabled,
   ]);
 
+  const sessionInfoRef = useRef<SessionInfo | undefined>(sessionInfo);
+  sessionInfoRef.current = sessionInfo;
+
+  // Input / echo-flush sequencing for async Tab path completion (v0.6.1 P1-01)
+  const userInputSeqRef = useRef(0);
+  const echoFlushedInputSeqRef = useRef(0);
+  const echoFlushWaitersRef = useRef<Array<() => void>>([]);
+  const pathTabReqSeqRef = useRef(0);
+  const pathDirCacheRef = useRef<
+    Map<string, { entries: PathCompletionEntry[]; truncated: boolean; expiresAt: number }>
+  >(new Map());
+
+  interface PathAcState {
+    snapshot: PathTabSnapshot;
+    baseEntries: PathCompletionEntry[];
+    filterInput: string;
+    selectedIndex: number;
+    truncated: boolean;
+    left: number;
+    top: number;
+    placeAbove: boolean;
+  }
+
+  const [pathAcState, setPathAcState] = useState<PathAcState | null>(null);
+  const pathAcStateRef = useRef<PathAcState | null>(null);
+  pathAcStateRef.current = pathAcState;
+
+  const dismissPathAc = useCallback(() => {
+    if (pathAcStateRef.current !== null) {
+      pathAcStateRef.current = null;
+      setPathAcState(null);
+    }
+  }, []);
+
+  const invalidatePathTab = useCallback(() => {
+    pathTabReqSeqRef.current += 1;
+    dismissPathAc();
+  }, [dismissPathAc]);
+
+  const readLivePathTabState = useCallback(
+    (reqSeq: number): {
+      absLine: number;
+      cursorX: number;
+      lineBeforeCursor: string;
+      lineAfterCursor: string;
+      sshConnEpoch: number;
+      isFocused: boolean;
+      isNormalBuffer: boolean;
+      isBroadcastTarget: boolean;
+      reqSeq: number;
+      sessionId: string;
+      userInputSeq: number;
+    } | null => {
+      const term = termRef.current;
+      if (!term) return null;
+      const buf = term.buffer.active;
+      const absLine = buf.baseY + buf.cursorY;
+      const lineObj = buf.getLine(absLine);
+      if (!lineObj) return null;
+      const fullLine = lineObj.translateToString(false);
+      const lineBeforeCursor = fullLine.slice(0, buf.cursorX);
+      const lineAfterCursor = fullLine.slice(buf.cursorX);
+      return {
+        reqSeq,
+        sessionId,
+        sshConnEpoch: sessionInfoRef.current?.sshConnEpoch ?? 0,
+        userInputSeq: userInputSeqRef.current,
+        absLine,
+        cursorX: buf.cursorX,
+        lineBeforeCursor,
+        lineAfterCursor,
+        isBroadcastTarget: isBroadcastTargetRef.current,
+        isFocused: isPaneFocusedRef.current && isTabActiveRef.current,
+        isNormalBuffer: buf.type === 'normal',
+      };
+    },
+    [sessionId],
+  );
+
+  const computeCursorPopupPosition = useCallback((popupMaxW: number, popupEstH: number) => {
+    const term = termRef.current;
+    const hostEl = containerRef.current;
+    if (!term || !hostEl) return { left: 12, top: 32, placeAbove: false };
+    const buf = term.buffer.active;
+    const hostRect = hostEl.getBoundingClientRect();
+    const offsetLeft = hostEl.offsetLeft;
+    const offsetTop = hostEl.offsetTop;
+    const pad = settingsRef.current.terminal.paddingPx ?? 12;
+    const innerW = Math.max(1, hostRect.width - pad * 2);
+    const innerH = Math.max(1, hostRect.height - pad * 2);
+    const cellW = innerW / Math.max(1, term.cols);
+    const cellH = innerH / Math.max(1, term.rows);
+    const popupW = Math.min(popupMaxW, Math.max(240, hostRect.width - 24));
+    const rawLeft = offsetLeft + pad + buf.cursorX * cellW;
+    const left = Math.max(
+      offsetLeft + 8,
+      Math.min(rawLeft, offsetLeft + hostRect.width - popupW - 8),
+    );
+    const cursorBottomY = pad + (buf.cursorY + 1) * cellH + 4;
+    const placeAbove = cursorBottomY + popupEstH > hostRect.height && buf.cursorY > 5;
+    const top =
+      offsetTop + (placeAbove ? Math.max(8, pad + buf.cursorY * cellH - 6) : cursorBottomY);
+    return { left, top, placeAbove };
+  }, []);
+
+  const sendSingleTargetTerminalDelta = useCallback(
+    (delta: string) => {
+      if (!delta) return;
+      userInputSeqRef.current += 1;
+      void sendTerminalInput(sessionId, delta).catch((err) => {
+        const code = (err as { code?: string })?.code;
+        if (code === 'HOST_STRICT_READONLY_DENIED' || code === 'HOST_PROTECTED_DENIED') {
+          onNotifyRef.current?.(
+            code === 'HOST_STRICT_READONLY_DENIED'
+              ? tRef.current('protect.blockedStrict')
+              : tRef.current('protect.blockedGuarded'),
+            'warn',
+          );
+        }
+      });
+    },
+    [sessionId],
+  );
+
+  const acceptPathCompletion = useCallback(
+    (entry: PathCompletionEntry) => {
+      const active = pathAcStateRef.current;
+      if (!active) return;
+      const { snapshot } = active;
+      const live = readLivePathTabState(pathTabReqSeqRef.current);
+      dismissPathAc();
+      if (!live || !isPathTabSnapshotStillValid(snapshot, live)) {
+        return;
+      }
+      const delta = computePathInsertDelta(entry, snapshot.rawBasePrefix);
+      if (delta === null) {
+        return;
+      }
+      pathTabReqSeqRef.current += 1;
+      sendSingleTargetTerminalDelta(delta);
+      termRef.current?.focus();
+    },
+    [dismissPathAc, readLivePathTabState, sendSingleTargetTerminalDelta],
+  );
+
+  const triggerPathTabCompletion = useCallback(
+    (needsEchoWait: boolean) => {
+      const reqSeq = ++pathTabReqSeqRef.current;
+      const waitStartInputSeq = userInputSeqRef.current;
+      const startEpoch = sessionInfoRef.current?.sshConnEpoch ?? 0;
+
+      const isStillCurrent = (): boolean => {
+        if (pathTabReqSeqRef.current !== reqSeq) return false;
+        if (userInputSeqRef.current !== waitStartInputSeq) return false;
+        if ((sessionInfoRef.current?.sshConnEpoch ?? 0) !== startEpoch) return false;
+        if (sessionInfoRef.current?.state !== 'running') return false;
+        if (sessionInfoRef.current?.tmuxBinding) return false;
+        if (isBroadcastTargetRef.current) return false;
+        if (!isPaneFocusedRef.current || !isTabActiveRef.current) return false;
+        const term = termRef.current;
+        if (!term || term.buffer.active.type !== 'normal' || isCommandExecutingRef.current) {
+          return false;
+        }
+        return true;
+      };
+
+      const sendNativeTabIfStillCurrent = () => {
+        if (!isStillCurrent()) return;
+        pathTabReqSeqRef.current += 1;
+        sendSingleTargetTerminalDelta('\t');
+      };
+
+      const runAfterEcho = async () => {
+        if (needsEchoWait && echoFlushedInputSeqRef.current < waitStartInputSeq) {
+          const flushed = await new Promise<boolean>((resolve) => {
+            let done = false;
+            const finish = (ok: boolean) => {
+              if (done) return;
+              done = true;
+              window.clearTimeout(timer);
+              resolve(ok);
+            };
+            const waiter = () => {
+              if (!isStillCurrent()) {
+                finish(false);
+                return;
+              }
+              if (echoFlushedInputSeqRef.current >= waitStartInputSeq) {
+                finish(true);
+              }
+            };
+            echoFlushWaitersRef.current.push(waiter);
+            const timer = window.setTimeout(() => {
+              echoFlushWaitersRef.current = echoFlushWaitersRef.current.filter((w) => w !== waiter);
+              finish(echoFlushedInputSeqRef.current >= waitStartInputSeq);
+            }, 75);
+          });
+          if (!isStillCurrent()) return;
+          if (!flushed) {
+            // Echo still unconfirmed after 75ms -> transparently pass native \t
+            sendNativeTabIfStillCurrent();
+            return;
+          }
+        }
+
+        if (!isStillCurrent()) return;
+        const liveBefore = readLivePathTabState(reqSeq);
+        if (!liveBefore) return;
+        const anchor =
+          oscPromptAnchorRef.current && oscPromptAnchorRef.current.absLine === liveBefore.absLine
+            ? oscPromptAnchorRef.current.col
+            : null;
+        const parsed = parsePathTabContext({
+          lineBeforeCursor: liveBefore.lineBeforeCursor,
+          lineAfterCursor: liveBefore.lineAfterCursor,
+          oscPromptCol: anchor,
+          cwd: cwdRef.current,
+        });
+        if (!parsed) {
+          sendNativeTabIfStillCurrent();
+          return;
+        }
+
+        const snapshot: PathTabSnapshot = {
+          reqSeq,
+          sessionId,
+          sshConnEpoch: liveBefore.sshConnEpoch,
+          userInputSeq: liveBefore.userInputSeq,
+          absLine: liveBefore.absLine,
+          cursorX: liveBefore.cursorX,
+          lineBeforeCursor: liveBefore.lineBeforeCursor,
+          rawToken: parsed.rawToken,
+          rawBasePrefix: parsed.rawBasePrefix,
+          cwd: cwdRef.current ?? '',
+        };
+
+        const cacheKey = `${sessionId}:${snapshot.sshConnEpoch}:${parsed.queryDir}`;
+        const now = Date.now();
+        const cached = pathDirCacheRef.current.get(cacheKey);
+
+        let entries: PathCompletionEntry[];
+        let truncated: boolean;
+
+        if (cached && cached.expiresAt > now) {
+          entries = cached.entries;
+          truncated = cached.truncated;
+        } else {
+          let res;
+          try {
+            res = await completeSessionPath(sessionId, parsed.queryDir, {
+              dirsOnly: false,
+              maxScan: 512,
+              timeoutMs: 250,
+            });
+          } catch {
+            sendNativeTabIfStillCurrent();
+            return;
+          }
+          if (!isStillCurrent()) return;
+          if (res.sshConnEpoch !== snapshot.sshConnEpoch) return;
+          if (res.fallbackToShell) {
+            sendNativeTabIfStillCurrent();
+            return;
+          }
+          entries = res.entries;
+          truncated = res.truncated;
+          if (!res.truncated) {
+            pathDirCacheRef.current.set(cacheKey, {
+              entries: res.entries,
+              truncated: false,
+              expiresAt: Date.now() + 5000,
+            });
+          }
+        }
+
+        // Second-stage verification before touching PTY or rendering popup (P1-01)
+        const liveAfter = readLivePathTabState(pathTabReqSeqRef.current);
+        if (!liveAfter || !isPathTabSnapshotStillValid(snapshot, liveAfter)) {
+          return;
+        }
+
+        const decision = decidePathTabOutcome({
+          entries,
+          rawBasePrefix: parsed.rawBasePrefix,
+          dirsOnly: parsed.dirsOnly,
+          truncated,
+        });
+
+        if (decision.kind === 'fallback') {
+          sendNativeTabIfStillCurrent();
+          return;
+        }
+
+        if (decision.kind === 'direct') {
+          pathTabReqSeqRef.current += 1;
+          sendSingleTargetTerminalDelta(decision.insertDelta);
+          return;
+        }
+
+        const pos = computeCursorPopupPosition(400, 260);
+        const nextState: PathAcState = {
+          snapshot,
+          baseEntries: decision.entries,
+          filterInput: '',
+          selectedIndex: 0,
+          truncated: decision.truncated,
+          left: pos.left,
+          top: pos.top,
+          placeAbove: pos.placeAbove,
+        };
+        pathAcStateRef.current = nextState;
+        setPathAcState(nextState);
+      };
+
+      void runAfterEcho();
+    },
+    [
+      computeCursorPopupPosition,
+      readLivePathTabState,
+      sendSingleTargetTerminalDelta,
+      sessionId,
+    ],
+  );
+
+  // Invalidate pending Tab completion and clear cache on session/epoch/state/broadcast changes
+  useEffect(() => {
+    invalidatePathTab();
+    pathDirCacheRef.current.clear();
+  }, [sessionId, sessionInfo?.sshConnEpoch, invalidatePathTab]);
+
+  useEffect(() => {
+    if (sessionInfo?.state !== 'running' || isBroadcastTarget || sessionInfo?.tmuxBinding) {
+      invalidatePathTab();
+    }
+  }, [sessionInfo?.state, isBroadcastTarget, sessionInfo?.tmuxBinding, invalidatePathTab]);
+
   useEffect(() => {
     if (!isPaneFocused || !isTabActive) {
       dismissAutocomplete();
+      invalidatePathTab();
+      if (sessionInfoRef.current?.privateMode) {
+        pathDirCacheRef.current.clear();
+      }
     }
-  }, [isPaneFocused, isTabActive, dismissAutocomplete]);
+  }, [isPaneFocused, isTabActive, dismissAutocomplete, invalidatePathTab]);
+
+  const pathAcOpen = Boolean(pathAcState && isPaneFocused && isTabActive);
+  const pathAcPresence = useAnimatedPresence(pathAcOpen, {
+    exitMs: 130,
+    reduceMotion: settings.appearance.reduceMotion,
+  });
+  const retainedPathAc = useRetainedValue(pathAcState, pathAcPresence.mounted);
+
+  const acOpen = Boolean(acState && acState.items.length > 0 && isPaneFocused && isTabActive);
+  const acPresence = useAnimatedPresence(acOpen, {
+    exitMs: 130,
+    reduceMotion: settings.appearance.reduceMotion,
+  });
+  const retainedAc = useRetainedValue(acState, acPresence.mounted);
+
+  const invalidatePathTabRef = useRef(invalidatePathTab);
+  invalidatePathTabRef.current = invalidatePathTab;
+  const acceptPathCompletionRef = useRef(acceptPathCompletion);
+  acceptPathCompletionRef.current = acceptPathCompletion;
+  const triggerPathTabCompletionRef = useRef(triggerPathTabCompletion);
+  triggerPathTabCompletionRef.current = triggerPathTabCompletion;
+
+  // M2: Unified Cmd+Hover capsule, Cmd+Click action popover, read-only preview, and InlineSftp target
+  const [linkHover, setLinkHover] = useState<TerminalLinkHoverState | null>(null);
+  const [linkPopover, setLinkPopover] = useState<TerminalLinkPopoverData | null>(null);
+  const linkStatSeqRef = useRef(0);
+  const [linkPreviewModal, setLinkPreviewModal] = useState<{
+    mode: 'session-preview' | 'local-preview';
+    path: string;
+    line?: number;
+    col?: number;
+  } | null>(null);
+  const [inlineSftpNav, setInlineSftpNav] = useState<{
+    navSeq: number;
+    targetPath: string | null;
+    highlightFileName: string | null;
+    initialEditPath: string | null;
+    initialEditLine: number | null;
+  }>({
+    navSeq: 0,
+    targetPath: null,
+    highlightFileName: null,
+    initialEditPath: null,
+    initialEditLine: null,
+  });
+
+  // M2 P2-03: Persistent session-scoped ephemeral loopback forwards in status bar
+  const [ephemeralForwards, setEphemeralForwards] = useState<EphemeralForwardInfo[]>([]);
+  const [ephemeralPfOpen, setEphemeralPfOpen] = useState(false);
+  const ephemeralOriginalUrlRef = useRef<Map<string, string>>(new Map());
+
+  const refreshEphemeralForwards = useCallback(() => {
+    if (sessionInfoRef.current?.kind !== 'ssh') {
+      setEphemeralForwards([]);
+      return;
+    }
+    void listSessionEphemeralForwards(sessionId)
+      .then((list) => {
+        setEphemeralForwards(list);
+        if (list.length === 0) setEphemeralPfOpen(false);
+      })
+      .catch(() => {});
+  }, [sessionId]);
+
+  useEffect(() => {
+    refreshEphemeralForwards();
+  }, [sessionId, sessionInfo?.state, sessionInfo?.sshConnEpoch, refreshEphemeralForwards]);
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    void onEphemeralPfChanged((sid) => {
+      if (sid === sessionId) {
+        refreshEphemeralForwards();
+      }
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      unlisten?.();
+    };
+  }, [sessionId, refreshEphemeralForwards]);
+
+  const computeMousePopoverCoords = useCallback(
+    (ev: MouseEvent, estW: number, estH: number) => {
+      const hostEl = containerRef.current;
+      const paneEl = hostEl?.closest('.terminal-pane') as HTMLElement | null;
+      const rect = (paneEl ?? hostEl)?.getBoundingClientRect();
+      if (!rect) return { left: 16, top: 36, placeAbove: false };
+      const relX = ev.clientX - rect.left;
+      const relY = ev.clientY - rect.top;
+      const left = Math.max(8, Math.min(relX - 16, rect.width - estW - 8));
+      const placeAbove = relY + estH + 14 > rect.height && relY > estH * 0.6;
+      const top = placeAbove ? Math.max(8, relY - 10) : Math.min(rect.height - 28, relY + 14);
+      return { left, top, placeAbove };
+    },
+    [],
+  );
+
+  const showLinkHover = useCallback(
+    (ev: MouseEvent, link: Omit<ParsedTerminalLink, 'startIndex' | 'endIndex'>) => {
+      const pos = computeMousePopoverCoords(ev, 280, 36);
+      setLinkHover({
+        link,
+        left: pos.left,
+        top: Math.max(8, pos.top - (pos.placeAbove ? 26 : 0)),
+        isSsh: sessionInfoRef.current?.kind === 'ssh',
+      });
+    },
+    [computeMousePopoverCoords],
+  );
+
+  const hideLinkHover = useCallback(() => {
+    setLinkHover(null);
+  }, []);
+
+  const openLinkPopover = useCallback(
+    (ev: MouseEvent, link: Omit<ParsedTerminalLink, 'startIndex' | 'endIndex'>) => {
+      setLinkHover(null);
+      const pos = computeMousePopoverCoords(ev, 280, 230);
+      const curCwd = cwdRef.current;
+      const { resolvedPath, isRelative } =
+        link.kind === 'path'
+          ? resolveClickedPath(link.target, curCwd)
+          : { resolvedPath: link.target, isRelative: false };
+
+      const reqSeq = ++linkStatSeqRef.current;
+      setLinkPopover({
+        link,
+        resolvedPath,
+        isRelative,
+        cwd: curCwd,
+        left: pos.left,
+        top: pos.top,
+        placeAbove: pos.placeAbove,
+        statLoading: link.kind === 'path',
+        stat: null,
+        statError: null,
+      });
+
+      if (link.kind === 'path') {
+        void statSessionPath(sessionId, resolvedPath)
+          .then((st) => {
+            if (linkStatSeqRef.current !== reqSeq) return;
+            setLinkPopover((prev) =>
+              prev ? { ...prev, statLoading: false, stat: st, statError: null } : null,
+            );
+          })
+          .catch((err) => {
+            if (linkStatSeqRef.current !== reqSeq) return;
+            setLinkPopover((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    statLoading: false,
+                    stat: null,
+                    statError: (err as FlipErrorPayload)?.detail || String(err),
+                  }
+                : null,
+            );
+          });
+      }
+    },
+    [computeMousePopoverCoords, sessionId],
+  );
+
+  const showLinkHoverRef = useRef(showLinkHover);
+  showLinkHoverRef.current = showLinkHover;
+  const hideLinkHoverRef = useRef(hideLinkHover);
+  hideLinkHoverRef.current = hideLinkHover;
+  const openLinkPopoverRef = useRef(openLinkPopover);
+  openLinkPopoverRef.current = openLinkPopover;
+
+  const canSafeCdNow = useCallback((): boolean => {
+    const info = sessionInfoRef.current;
+    const term = termRef.current;
+    if (!info || !term) return false;
+    if (info.state !== 'running' || info.tmuxBinding) return false;
+    if (info.shellIntegrationStatus !== 'active') return false;
+    if (isCommandExecutingRef.current || term.buffer.active.type !== 'normal') return false;
+    if (echoFlushedInputSeqRef.current < userInputSeqRef.current) return false;
+    if (protectionMode === 'strict_readonly') return false;
+    if (protectionMode === 'guarded' && !tempUnlock) return false;
+    const buf = term.buffer.active;
+    const absLine = buf.baseY + buf.cursorY;
+    const lineObj = buf.getLine(absLine);
+    if (!lineObj) return false;
+    const fullLine = lineObj.translateToString(false);
+    const anchor =
+      oscPromptAnchorRef.current && oscPromptAnchorRef.current.absLine === absLine
+        ? oscPromptAnchorRef.current.col
+        : null;
+    const typed = extractTypedCommandFromLine(fullLine.slice(0, buf.cursorX), anchor);
+    return typed !== null && typed.trim().length === 0 && fullLine.slice(buf.cursorX).trim().length === 0;
+  }, [protectionMode, tempUnlock]);
+
+  const handleLinkForwardAndOpen = useCallback(
+    (originalUrl: string, remoteHost: string, remotePort: number) => {
+      void startEphemeralLocalForward(sessionId, remoteHost, remotePort)
+        .then((info) => {
+          ephemeralOriginalUrlRef.current.set(info.ruleId, originalUrl);
+          const localUrl = rewriteUrlForLocalForward(originalUrl, info.localPort);
+          refreshEphemeralForwards();
+          void openExternalUrl(localUrl);
+          onNotifyRef.current?.(`${tRef.current('link.forwardedOpened')}: ${localUrl}`, 'ok');
+        })
+        .catch((err) => {
+          onNotifyRef.current?.((err as FlipErrorPayload)?.detail || String(err), 'danger');
+        });
+    },
+    [sessionId, refreshEphemeralForwards],
+  );
+
+  const handleLinkDownloadRemote = useCallback(
+    (resolvedPath: string) => {
+      const hostId = sessionInfoRef.current?.hostId;
+      if (!hostId) return;
+      const clean = resolvedPath.replace(/\/+$/, '');
+      const idx = clean.lastIndexOf('/');
+      const parentDir = idx <= 0 ? '/' : clean.slice(0, idx);
+      const fileName = idx <= 0 ? clean.replace(/^\//, '') : clean.slice(idx + 1);
+
+      void (async () => {
+        await releaseAuxSftp(sessionId).catch(() => {});
+        let sftpId: string | null = null;
+        try {
+          const info = await sftpOpen({ hostId }, sessionId, false);
+          sftpId = info.sftpId;
+          const summary = await sftpDownloadPath(sftpId, resolvedPath, '~/Downloads', 'rename');
+          if (summary.outcome === 'failed') {
+            onNotifyRef.current?.(
+              summary.failures?.[0]?.error || `Download failed: ${fileName}`,
+              'danger',
+            );
+          } else {
+            onNotifyRef.current?.(`Downloaded ${fileName} -> ~/Downloads`, 'ok');
+          }
+        } catch (err) {
+          const payload = err as FlipErrorPayload;
+          if (payload?.code === 'SFTP_REUSE_FALLBACK_REQUIRED') {
+            // Surface explicit fallback confirmation inside InlineSftpDrawer (P1-04)
+            setTimelineOpen(false);
+            setLogsOpen(false);
+            setTmuxDrawerOpen(false);
+            setInlineSftpNav((prev) => ({
+              navSeq: prev.navSeq + 1,
+              targetPath: parentDir,
+              highlightFileName: fileName,
+              initialEditPath: null,
+              initialEditLine: null,
+            }));
+            setInlineSftpOpen(true);
+          } else {
+            onNotifyRef.current?.(payload?.detail || String(err), 'danger');
+          }
+        } finally {
+          if (sftpId) {
+            await sftpClose(sftpId).catch(() => {});
+            void releaseAuxSftp(sessionId).catch(() => {});
+          }
+        }
+      })();
+    },
+    [sessionId],
+  );
+
+  const linkHoverPresence = useAnimatedPresence(Boolean(linkHover && !linkPopover), {
+    exitMs: 110,
+    reduceMotion: settings.appearance.reduceMotion,
+  });
+  const retainedLinkHover = useRetainedValue(linkHover, linkHoverPresence.mounted);
+
+  const linkPopoverPresence = useAnimatedPresence(Boolean(linkPopover), {
+    exitMs: 130,
+    reduceMotion: settings.appearance.reduceMotion,
+  });
+  const retainedLinkPopover = useRetainedValue(linkPopover, linkPopoverPresence.mounted);
+
+  const ephemeralPfPresence = useAnimatedPresence(
+    Boolean(ephemeralPfOpen && ephemeralForwards.length > 0),
+    {
+      exitMs: 130,
+      reduceMotion: settings.appearance.reduceMotion,
+    },
+  );
+
+  // Dismiss ephemeral PF popover on Escape or outside click (bound strictly to logical open state)
+  useEffect(() => {
+    if (!ephemeralPfOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setEphemeralPfOpen(false);
+      }
+    };
+    const onMouseDown = () => {
+      setEphemeralPfOpen(false);
+    };
+    window.addEventListener('keydown', onKey, true);
+    window.addEventListener('mousedown', onMouseDown);
+    return () => {
+      window.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('mousedown', onMouseDown);
+    };
+  }, [ephemeralPfOpen]);
+
+  const inlineSftpPresence = useAnimatedPresence(
+    Boolean(inlineSftpOpen && sessionInfo?.kind === 'ssh' && sessionInfo?.hostId),
+    { exitMs: 160, reduceMotion: settings.appearance.reduceMotion },
+  );
+  const tmuxDrawerPresence = useAnimatedPresence(
+    Boolean(tmuxDrawerOpen && (sessionInfo?.hostId || pendingTmuxRestore?.hostId)),
+    { exitMs: 160, reduceMotion: settings.appearance.reduceMotion },
+  );
+  const timelinePresence = useAnimatedPresence(timelineOpen, {
+    exitMs: 160,
+    reduceMotion: settings.appearance.reduceMotion,
+  });
+  const logsDrawerPresence = useAnimatedPresence(
+    Boolean(sessionInfo?.kind === 'ssh' && logsOpen),
+    { exitMs: 160, reduceMotion: settings.appearance.reduceMotion },
+  );
 
   const highlightRulesRef = useRef(
     compileHighlightRules(settings.highlight, sessionInfo?.hostId),
@@ -706,6 +1412,11 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     y: number;
     hasSelection: boolean;
   } | null>(null);
+  const termCtxMenuPresence = useAnimatedPresence(Boolean(termCtxMenu), {
+    exitMs: 110,
+    reduceMotion: settings.appearance.reduceMotion,
+  });
+  const retainedTermCtxMenu = useRetainedValue(termCtxMenu, termCtxMenuPresence.mounted);
   const [connectElapsedSec, setConnectElapsedSec] = useState(0);
   const [tabDropPlacement, setTabDropPlacement] = useState<SplitDropPlacement | null>(null);
 
@@ -820,6 +1531,24 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       allowProposedApi: true,
       overviewRuler: { width: 8 },
       theme: buildXtermTheme(theme),
+      linkHandler: {
+        allowNonHttpProtocols: false,
+        activate(ev, uri) {
+          if (!(ev.metaKey || ev.ctrlKey)) return;
+          const classified = classifyHttpUrl(uri, { isOsc8: true });
+          if (!classified) return;
+          openLinkPopoverRef.current(ev, classified);
+        },
+        hover(ev, uri) {
+          if (!(ev.metaKey || ev.ctrlKey)) return;
+          const classified = classifyHttpUrl(uri, { isOsc8: true });
+          if (!classified) return;
+          showLinkHoverRef.current(ev, classified);
+        },
+        leave() {
+          hideLinkHoverRef.current();
+        },
+      },
     });
 
     const fitAddon = new FitAddon();
@@ -905,38 +1634,49 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       } else if (code === 'C') {
         isCommandExecutingRef.current = true;
         dismissAutocomplete();
+        invalidatePathTabRef.current();
       } else if (code === 'A' || code === 'D') {
         isCommandExecutingRef.current = false;
         oscPromptAnchorRef.current = null;
         dismissAutocomplete();
+        invalidatePathTabRef.current();
       }
       return false;
     });
 
     const linkDisposable = term.registerLinkProvider({
       provideLinks(bufferLineNumber, callback) {
-        const line = term.buffer.active.getLine(bufferLineNumber - 1);
-        if (!line) {
+        const snap = extractLogicalLineWithCoords(term.buffer.active, bufferLineNumber);
+        if (!snap || !snap.text) {
           callback(undefined);
           return;
         }
-        const text = line.translateToString(true);
+        const parsedLinks = parseLogicalLineLinks(snap.text);
+        if (parsedLinks.length === 0) {
+          callback(undefined);
+          return;
+        }
         const links: ILink[] = [];
-        URL_REGEX.lastIndex = 0;
-        let match: RegExpExecArray | null;
-        while ((match = URL_REGEX.exec(text)) !== null) {
-          const url = match[0];
-          const startX = match.index + 1;
-          const endX = match.index + url.length;
+        for (const item of parsedLinks) {
+          const range = logicalSpanToBufferRange(snap.coords, item.startIndex, item.endIndex);
+          if (!range) continue;
+          if (range.start.y > bufferLineNumber || range.end.y < bufferLineNumber) {
+            continue;
+          }
           links.push({
-            range: {
-              start: { x: startX, y: bufferLineNumber },
-              end: { x: endX, y: bufferLineNumber },
-            },
-            text: url,
-            activate(ev, linkText) {
+            range,
+            text: item.rawText,
+            hover(ev) {
               if (ev.metaKey || ev.ctrlKey) {
-                void openExternalUrl(linkText);
+                showLinkHoverRef.current(ev, item);
+              }
+            },
+            leave() {
+              hideLinkHoverRef.current();
+            },
+            activate(ev) {
+              if (ev.metaKey || ev.ctrlKey) {
+                openLinkPopoverRef.current(ev, item);
               }
             },
           });
@@ -946,9 +1686,103 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     });
 
     term.attachCustomKeyEventHandler((ev: KeyboardEvent) => {
+      // Path Tab Completion Popup keyboard handling (bound strictly to logical `pathAcStateRef.current`)
+      const activePathAc = pathAcStateRef.current;
+      if (activePathAc) {
+        if (ev.isComposing || ev.keyCode === 229) {
+          invalidatePathTabRef.current();
+          return true;
+        }
+        if (ev.type === 'keypress') {
+          return false;
+        }
+        if (ev.type === 'keydown') {
+          const filtered = filterPathPopupEntries(
+            activePathAc.baseEntries,
+            activePathAc.snapshot.rawBasePrefix,
+            activePathAc.filterInput,
+          );
+          if (
+            ev.key === 'ArrowDown' ||
+            (ev.key === 'Tab' && !ev.shiftKey && !ev.metaKey && !ev.ctrlKey && !ev.altKey) ||
+            (ev.ctrlKey && !ev.metaKey && !ev.altKey && ev.key.toLowerCase() === 'n')
+          ) {
+            ev.preventDefault();
+            if (filtered.length > 0) {
+              const nextIdx = (activePathAc.selectedIndex + 1) % filtered.length;
+              const next = { ...activePathAc, selectedIndex: nextIdx };
+              pathAcStateRef.current = next;
+              setPathAcState(next);
+            }
+            return false;
+          }
+          if (
+            ev.key === 'ArrowUp' ||
+            (ev.key === 'Tab' && ev.shiftKey && !ev.metaKey && !ev.ctrlKey && !ev.altKey) ||
+            (ev.ctrlKey && !ev.metaKey && !ev.altKey && ev.key.toLowerCase() === 'p')
+          ) {
+            ev.preventDefault();
+            if (filtered.length > 0) {
+              const nextIdx = (activePathAc.selectedIndex - 1 + filtered.length) % filtered.length;
+              const next = { ...activePathAc, selectedIndex: nextIdx };
+              pathAcStateRef.current = next;
+              setPathAcState(next);
+            }
+            return false;
+          }
+          if (ev.key === 'Enter') {
+            ev.preventDefault();
+            const picked = filtered[activePathAc.selectedIndex] ?? filtered[0];
+            if (picked) {
+              acceptPathCompletionRef.current(picked);
+            } else {
+              invalidatePathTabRef.current();
+            }
+            return false;
+          }
+          if (ev.key === 'Escape') {
+            ev.preventDefault();
+            invalidatePathTabRef.current();
+            return false;
+          }
+          if (ev.key === 'Backspace' && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+            if (activePathAc.filterInput.length === 0) {
+              invalidatePathTabRef.current();
+              return true;
+            }
+            ev.preventDefault();
+            const nextFilter = activePathAc.filterInput.slice(0, -1);
+            const next = { ...activePathAc, filterInput: nextFilter, selectedIndex: 0 };
+            pathAcStateRef.current = next;
+            setPathAcState(next);
+            return false;
+          }
+          if (
+            !ev.ctrlKey &&
+            !ev.metaKey &&
+            !ev.altKey &&
+            ev.key.length === 1
+          ) {
+            ev.preventDefault();
+            const nextFilter = activePathAc.filterInput + ev.key;
+            const next = { ...activePathAc, filterInput: nextFilter, selectedIndex: 0 };
+            pathAcStateRef.current = next;
+            setPathAcState(next);
+            return false;
+          }
+          // Ignore pure modifier keys while popup stays open
+          if (ev.key === 'Shift' || ev.key === 'Control' || ev.key === 'Alt' || ev.key === 'Meta') {
+            return true;
+          }
+          // Any other navigation/control key dismisses the popup and passes through
+          invalidatePathTabRef.current();
+        }
+      }
+
       // Manual Ctrl+Space trigger for Command Autocomplete
       if (ev.type === 'keydown' && ev.ctrlKey && !ev.metaKey && !ev.altKey && ev.code === 'Space') {
         ev.preventDefault();
+        invalidatePathTabRef.current();
         acSuppressedRef.current = false;
         scheduleAutocompleteRefresh(true, 0);
         return false;
@@ -990,6 +1824,70 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           dismissAutocomplete();
           return true;
         }
+      }
+
+      // Plain Tab path completion pre-gates (v0.6.1 M1 / D1 / P1-01 / P2-02)
+      if (
+        ev.type === 'keydown' &&
+        ev.key === 'Tab' &&
+        !ev.shiftKey &&
+        !ev.metaKey &&
+        !ev.ctrlKey &&
+        !ev.altKey &&
+        !ev.isComposing &&
+        ev.keyCode !== 229
+      ) {
+        const sInfo = sessionInfoRef.current;
+        const canTryPathTab =
+          settingsRef.current.terminal.autocompleteEnabled !== false &&
+          !acStateRef.current &&
+          !isBroadcastTargetRef.current &&
+          term.buffer.active.type === 'normal' &&
+          !isCommandExecutingRef.current &&
+          !sInfo?.tmuxBinding &&
+          sInfo?.state === 'running' &&
+          (sInfo.kind === 'local' || sInfo.kind === 'ssh');
+
+        if (canTryPathTab) {
+          if (echoFlushedInputSeqRef.current < userInputSeqRef.current) {
+            ev.preventDefault();
+            triggerPathTabCompletionRef.current(true);
+            return false;
+          }
+          const buf = term.buffer.active;
+          const absLine = buf.baseY + buf.cursorY;
+          const lineObj = buf.getLine(absLine);
+          if (lineObj) {
+            const fullLine = lineObj.translateToString(false);
+            const anchor =
+              oscPromptAnchorRef.current && oscPromptAnchorRef.current.absLine === absLine
+                ? oscPromptAnchorRef.current.col
+                : null;
+            const parsed = parsePathTabContext({
+              lineBeforeCursor: fullLine.slice(0, buf.cursorX),
+              lineAfterCursor: fullLine.slice(buf.cursorX),
+              oscPromptCol: anchor,
+              cwd: cwdRef.current,
+            });
+            if (parsed) {
+              ev.preventDefault();
+              triggerPathTabCompletionRef.current(false);
+              return false;
+            }
+          }
+        }
+        return true;
+      }
+
+      // Any other non-modifier keydown invalidates any in-flight async Tab path completion (P1-01)
+      if (
+        ev.type === 'keydown' &&
+        ev.key !== 'Shift' &&
+        ev.key !== 'Control' &&
+        ev.key !== 'Alt' &&
+        ev.key !== 'Meta'
+      ) {
+        invalidatePathTabRef.current();
       }
 
       // Let App-level Ctrl+Shift+ArrowDown (Park Pane) handle the event without sending `\x1b[1;6B` to the PTY.
@@ -1053,6 +1951,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     });
 
     const dataDisposable = term.onData((data) => {
+      userInputSeqRef.current += 1;
+      invalidatePathTabRef.current();
       if (isBroadcastTargetRef.current && onBroadcastInputRef.current) {
         onBroadcastInputRef.current(data);
       } else {
@@ -1092,6 +1992,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     });
 
     const binaryDisposable = term.onBinary((data) => {
+      userInputSeqRef.current += 1;
+      invalidatePathTabRef.current();
       const bytes = new Uint8Array(data.length);
       for (let i = 0; i < data.length; i += 1) {
         bytes[i] = data.charCodeAt(i) & 0xff;
@@ -1200,8 +2102,16 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         writePayload = chunk;
       }
 
+      const seenInputSeq = userInputSeqRef.current;
       term.write(writePayload, () => {
         if (disposed) return;
+        if (seenInputSeq > echoFlushedInputSeqRef.current) {
+          echoFlushedInputSeqRef.current = seenInputSeq;
+        }
+        if (echoFlushWaitersRef.current.length > 0) {
+          const waiters = echoFlushWaitersRef.current.splice(0);
+          for (const fn of waiters) fn();
+        }
         if (scrolledUpRef.current) {
           setHasNewOutput(true);
         }
@@ -2276,17 +3186,23 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         </button>
       )}
 
-      {termCtxMenu && (
+      {termCtxMenuPresence.mounted && retainedTermCtxMenu && (
         <div
-          className="ui-ctx-menu"
-          style={{ left: termCtxMenu.x, top: termCtxMenu.y, minWidth: 204 }}
+          className={`ui-ctx-menu anim-popover is-${termCtxMenuPresence.phase}`}
+          aria-hidden={termCtxMenuPresence.phase === 'exiting' ? 'true' : undefined}
+          style={{
+            left: retainedTermCtxMenu.x,
+            top: retainedTermCtxMenu.y,
+            minWidth: 204,
+            pointerEvents: termCtxMenuPresence.phase === 'exiting' ? 'none' : undefined,
+          }}
           onMouseDown={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
         >
           <button
             type="button"
             className="ui-ctx-item"
-            disabled={!termCtxMenu.hasSelection}
+            disabled={!retainedTermCtxMenu.hasSelection || termCtxMenuPresence.phase === 'exiting'}
             onClick={() => {
               const sel = termRef.current?.getSelection() ?? '';
               if (sel) {
@@ -2301,7 +3217,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
             <span className="ctx-item-label"><Copy size={12} /> {t('pane.ctxCopy')}</span>
             <kbd className="ctx-kbd">⌘C</kbd>
           </button>
-          {termCtxMenu.hasSelection && (
+          {retainedTermCtxMenu.hasSelection && (
             <>
               <button
                 type="button"
@@ -2528,13 +3444,14 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         </div>
       )}
 
-      {acState && acState.items.length > 0 && isPaneFocused && isTabActive && (
+      {acPresence.mounted && retainedAc && retainedAc.items.length > 0 && (
         <AutocompletePopup
-          items={acState.items}
-          selectedIndex={acState.selectedIndex}
-          left={acState.left}
-          top={acState.top}
-          placeAbove={acState.placeAbove}
+          items={retainedAc.items}
+          selectedIndex={retainedAc.selectedIndex}
+          left={retainedAc.left}
+          top={retainedAc.top}
+          placeAbove={retainedAc.placeAbove}
+          phase={acPresence.phase}
           t={t}
           onSelect={acceptAutocomplete}
           onHover={(idx) =>
@@ -2547,6 +3464,42 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           }
         />
       )}
+
+      {pathAcPresence.mounted && retainedPathAc && (() => {
+        const filteredEntries = filterPathPopupEntries(
+          retainedPathAc.baseEntries,
+          retainedPathAc.snapshot.rawBasePrefix,
+          retainedPathAc.filterInput,
+        );
+        return (
+          <PathCompletionPopup
+            entries={filteredEntries}
+            totalMatchedCount={retainedPathAc.baseEntries.length}
+            selectedIndex={Math.min(
+              retainedPathAc.selectedIndex,
+              Math.max(0, filteredEntries.length - 1),
+            )}
+            rawToken={retainedPathAc.snapshot.rawToken}
+            rawBasePrefix={retainedPathAc.snapshot.rawBasePrefix}
+            filterInput={retainedPathAc.filterInput}
+            truncated={retainedPathAc.truncated}
+            left={retainedPathAc.left}
+            top={retainedPathAc.top}
+            placeAbove={retainedPathAc.placeAbove}
+            phase={pathAcPresence.phase}
+            t={t}
+            onSelect={acceptPathCompletion}
+            onHover={(idx) =>
+              setPathAcState((prev) => {
+                if (!prev) return null;
+                const next = { ...prev, selectedIndex: idx };
+                pathAcStateRef.current = next;
+                return next;
+              })
+            }
+          />
+        );
+      })()}
 
       {isDragOver && !draggingTabId && (
         <div className="pane-drop-overlay">
@@ -2606,22 +3559,139 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         </div>
       )}
 
-      {inlineSftpOpen && isSsh && sessionInfo?.hostId && (
+      {linkHoverPresence.mounted && retainedLinkHover && (
+        <TerminalLinkHoverCapsule
+          hover={retainedLinkHover}
+          phase={linkHoverPresence.phase}
+          t={t}
+        />
+      )}
+
+      {linkPopoverPresence.mounted && retainedLinkPopover && (
+        <TerminalLinkPopover
+          open={Boolean(linkPopover)}
+          phase={linkPopoverPresence.phase}
+          data={retainedLinkPopover}
+          isSsh={isSsh}
+          privateMode={Boolean(sessionInfo?.privateMode)}
+          protectionMode={protectionMode}
+          canCd={canSafeCdNow()}
+          t={t}
+          onClose={() => setLinkPopover(null)}
+          onOpenBrowser={(url) => {
+            void openExternalUrl(url).catch((err) => {
+              onNotifyRef.current?.((err as FlipErrorPayload)?.detail || String(err), 'danger');
+            });
+          }}
+          onForwardAndOpen={handleLinkForwardAndOpen}
+          onCopyText={(text) => {
+            void clipboardWriteText(text);
+            onNotifyRef.current?.(t('link.copied'), 'ok');
+          }}
+          onPreviewReadOnly={(resolvedPath, line, col) => {
+            setLinkPreviewModal({
+              mode: isSsh ? 'session-preview' : 'local-preview',
+              path: resolvedPath,
+              line,
+              col,
+            });
+          }}
+          onPreviewAndEdit={(resolvedPath, line) => {
+            const clean = resolvedPath.replace(/\/+$/, '');
+            const idx = clean.lastIndexOf('/');
+            const parentDir = idx <= 0 ? '/' : clean.slice(0, idx);
+            const fileName = idx <= 0 ? clean.replace(/^\//, '') : clean.slice(idx + 1);
+            setTimelineOpen(false);
+            setLogsOpen(false);
+            setTmuxDrawerOpen(false);
+            setInlineSftpNav((prev) => ({
+              navSeq: prev.navSeq + 1,
+              targetPath: parentDir,
+              highlightFileName: fileName,
+              initialEditPath: resolvedPath,
+              initialEditLine: line ?? null,
+            }));
+            setInlineSftpOpen(true);
+          }}
+          onLocateInSftp={(targetDir, highlightFileName) => {
+            setTimelineOpen(false);
+            setLogsOpen(false);
+            setTmuxDrawerOpen(false);
+            setInlineSftpNav((prev) => ({
+              navSeq: prev.navSeq + 1,
+              targetPath: targetDir,
+              highlightFileName: highlightFileName ?? null,
+              initialEditPath: null,
+              initialEditLine: null,
+            }));
+            setInlineSftpOpen(true);
+          }}
+          onDownloadRemote={handleLinkDownloadRemote}
+          onCdDirectory={(resolvedPath) => {
+            void sendTerminalCd(sessionId, resolvedPath).catch((err) => {
+              onNotifyRef.current?.((err as FlipErrorPayload)?.detail || String(err), 'warn');
+            });
+            termRef.current?.focus();
+          }}
+          onRevealLocal={(resolvedPath) => {
+            void revealInFinder(resolvedPath).catch((err) => {
+              onNotifyRef.current?.((err as FlipErrorPayload)?.detail || String(err), 'danger');
+            });
+          }}
+          onOpenLocalSafe={(resolvedPath) => {
+            void openLocalFileSafe(resolvedPath).catch((err) => {
+              onNotifyRef.current?.((err as FlipErrorPayload)?.detail || String(err), 'warn');
+            });
+          }}
+        />
+      )}
+
+      {linkPreviewModal && (
+        <SftpEditorModal
+          mode={linkPreviewModal.mode}
+          sessionId={sessionId}
+          remotePath={linkPreviewModal.path}
+          readOnly={true}
+          initialLine={linkPreviewModal.line ?? null}
+          initialCol={linkPreviewModal.col ?? null}
+          protectionMode={protectionMode}
+          t={t}
+          onClose={() => setLinkPreviewModal(null)}
+        />
+      )}
+
+      {inlineSftpPresence.mounted && isSsh && sessionInfo?.hostId && (
         <InlineSftpDrawer
           hostId={sessionInfo.hostId}
           sessionId={sessionId}
           remoteCwd={sessionInfo.cwd}
+          targetPath={inlineSftpNav.targetPath}
+          highlightFileName={inlineSftpNav.highlightFileName}
+          initialEditPath={inlineSftpNav.initialEditPath}
+          initialEditLine={inlineSftpNav.initialEditLine}
+          navSeq={inlineSftpNav.navSeq}
+          protectionMode={protectionMode}
+          phase={inlineSftpPresence.phase}
           t={t}
           onPopOutFull={() => {
             setInlineSftpOpen(false);
             onOpenSftp?.(sessionInfo.hostId!, sessionId, sessionInfo.cwd);
           }}
           onNotify={onNotify}
-          onClose={() => setInlineSftpOpen(false)}
+          onClose={() => {
+            setInlineSftpOpen(false);
+            setInlineSftpNav((prev) => ({
+              navSeq: prev.navSeq,
+              targetPath: null,
+              highlightFileName: null,
+              initialEditPath: null,
+              initialEditLine: null,
+            }));
+          }}
         />
       )}
 
-      {tmuxDrawerOpen && (sessionInfo?.hostId || pendingTmuxRestore?.hostId) && (
+      {tmuxDrawerPresence.mounted && (sessionInfo?.hostId || pendingTmuxRestore?.hostId) && (
         <TmuxDrawer
           mode="drawer"
           hostId={(sessionInfo?.hostId ?? pendingTmuxRestore?.hostId)!}
@@ -2629,6 +3699,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           sourceSessionId={isSsh && sessionInfo?.hostId && sessionInfo.state === 'running' ? sessionId : null}
           sourcePrivateMode={Boolean(sessionInfo?.privateMode)}
           socketName={sessionInfo?.tmuxBinding?.socketName ?? pendingTmuxRestore?.socketName ?? null}
+          phase={tmuxDrawerPresence.phase}
           t={t}
           isZh={settings.appearance.language !== 'en'}
           onAttachSession={(hid, attach, opts) => {
@@ -2644,8 +3715,13 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         />
       )}
 
-      {timelineOpen && (
-        <div className="pane-blocks-drawer" onMouseDown={(e) => e.stopPropagation()}>
+      {timelinePresence.mounted && (
+        <div
+          className={`pane-blocks-drawer anim-drawer is-${timelinePresence.phase}`}
+          aria-hidden={timelinePresence.phase === 'exiting' ? 'true' : undefined}
+          style={{ pointerEvents: timelinePresence.phase === 'exiting' ? 'none' : undefined }}
+          onMouseDown={(e) => e.stopPropagation()}
+        >
           <div className="conn-log-header" style={{ gap: 6, flexWrap: 'wrap' }}>
             <strong>
               {t('pane.timeline')} — {sessionInfo?.title} ({effectiveBlocks.length})
@@ -3354,8 +4430,13 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         </div>
       )}
 
-      {isSsh && logsOpen && (
-        <div className="pane-blocks-drawer" onMouseDown={(e) => e.stopPropagation()}>
+      {logsDrawerPresence.mounted && isSsh && (
+        <div
+          className={`pane-blocks-drawer anim-drawer is-${logsDrawerPresence.phase}`}
+          aria-hidden={logsDrawerPresence.phase === 'exiting' ? 'true' : undefined}
+          style={{ pointerEvents: logsDrawerPresence.phase === 'exiting' ? 'none' : undefined }}
+          onMouseDown={(e) => e.stopPropagation()}
+        >
           <div className="conn-log-header">
             <strong>
               {t('pane.logs')} — {sessionInfo?.title}
@@ -3554,6 +4635,107 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                 <ScrollText size={11} />
                 <span>{t('pane.logs')}</span>
               </button>
+            )}
+            {isSsh && ephemeralForwards.length > 0 && (
+              <div
+                className="ephemeral-pf-anchor"
+                onMouseDown={(e) => e.stopPropagation()}
+              >
+                <button
+                  type="button"
+                  className={`statusbar-btn ephemeral-pf-capsule ${ephemeralPfOpen ? 'is-active' : ''}`}
+                  title={t('pf.ephemeralTitle')}
+                  onClick={() => setEphemeralPfOpen((v) => !v)}
+                >
+                  <ArrowRightLeft size={11} />
+                  <span>
+                    {ephemeralForwards.length === 1
+                      ? `:${ephemeralForwards[0].localPort}→:${ephemeralForwards[0].remotePort}`
+                      : `${ephemeralForwards.length} ${t('pf.ephemeralMultiSuffix')}`}
+                  </span>
+                </button>
+                {ephemeralPfPresence.mounted && (
+                  <div
+                    className={`ephemeral-pf-popover anim-popover is-above is-${ephemeralPfPresence.phase}`}
+                    aria-hidden={ephemeralPfPresence.phase === 'exiting' ? 'true' : undefined}
+                    style={{
+                      pointerEvents: ephemeralPfPresence.phase === 'exiting' ? 'none' : undefined,
+                    }}
+                    onMouseDown={(e) => e.stopPropagation()}
+                  >
+                    <div className="ephemeral-pf-popover-hdr">
+                      <strong>{t('pf.ephemeralTitle')}</strong>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        style={{ width: 20, height: 20 }}
+                        onClick={() => setEphemeralPfOpen(false)}
+                      >
+                        <X size={12} />
+                      </button>
+                    </div>
+                    <div className="ephemeral-pf-list">
+                      {ephemeralForwards.map((fw) => {
+                        const savedOrig = ephemeralOriginalUrlRef.current.get(fw.ruleId);
+                        const localUrl = savedOrig
+                          ? rewriteUrlForLocalForward(savedOrig, fw.localPort)
+                          : `http://127.0.0.1:${fw.localPort}`;
+                        return (
+                          <div key={fw.ruleId} className="ephemeral-pf-row">
+                            <div className="ephemeral-pf-info">
+                              <code className="mono-xs">
+                                127.0.0.1:{fw.localPort} → {fw.remoteHost}:{fw.remotePort}
+                              </code>
+                            </div>
+                            <div className="ephemeral-pf-actions">
+                              <button
+                                type="button"
+                                className="btn-ghost btn-xs"
+                                title={t('pf.ephemeralOpen')}
+                                onClick={() => void openExternalUrl(localUrl)}
+                              >
+                                <ExternalLink size={11} />
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-ghost btn-xs"
+                                title={t('pf.ephemeralCopy')}
+                                onClick={() => {
+                                  void clipboardWriteText(localUrl);
+                                  onNotifyRef.current?.(t('link.copied'), 'ok');
+                                }}
+                              >
+                                <Copy size={11} />
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-ghost btn-xs text-danger"
+                                title={t('pf.ephemeralStop')}
+                                onClick={() => {
+                                  void stopEphemeralLocalForward(fw.ruleId)
+                                    .then(() => {
+                                      ephemeralOriginalUrlRef.current.delete(fw.ruleId);
+                                      refreshEphemeralForwards();
+                                      onNotifyRef.current?.(t('pf.ephemeralStopped'), 'info');
+                                    })
+                                    .catch((err) => {
+                                      onNotifyRef.current?.(
+                                        (err as FlipErrorPayload)?.detail || String(err),
+                                        'danger',
+                                      );
+                                    });
+                                }}
+                              >
+                                <X size={11} />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
             )}
           </div>
 

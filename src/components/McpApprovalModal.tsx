@@ -14,6 +14,7 @@ import {
   computeApprovalRemainingMs,
   computeApprovalRemainingSecs,
 } from '../lib/mcpApproval';
+import { useAnimatedPresence, useRetainedValue } from '../lib/useAnimatedPresence';
 
 interface McpApprovalModalProps {
   request: McpApprovalRequest | null;
@@ -45,6 +46,10 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
   const [rememberPrefix, setRememberPrefix] = useState(false);
   const [remainingSecs, setRemainingSecs] = useState<number>(60);
   const [submitting, setSubmitting] = useState(false);
+
+  const presence = useAnimatedPresence(Boolean(request), { exitMs: 140 });
+  const activeReq = useRetainedValue(request, presence.mounted);
+  const isExiting = !request || presence.phase === 'exiting';
 
   useEffect(() => {
     if (!request) return;
@@ -84,6 +89,7 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
     };
   }, [request, onDismissExpired]);
 
+  // Global keyboard shortcut bound strictly to logical `request` (NEVER `mounted`, per M3)
   useEffect(() => {
     if (!request) return;
     const onKey = (e: KeyboardEvent) => {
@@ -108,12 +114,13 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
     return () => window.removeEventListener('keydown', onKey, true);
   }, [request, submitting, onRespond, onDismissExpired]);
 
-  if (!request) return null;
+  if (!presence.mounted || !activeReq) return null;
 
   const isExpired = remainingSecs <= 0;
+  const actionsDisabled = submitting || isExiting;
 
   const handleDeny = () => {
-    if (submitting) return;
+    if (actionsDisabled || !request) return;
     if (isExpired) {
       onDismissExpired(request.requestId);
       return;
@@ -126,16 +133,17 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
     });
   };
 
-  if (request.detail.kind === 'clientAuthorize') {
-    const d = request.detail;
+  if (activeReq.detail.kind === 'clientAuthorize') {
+    const d = activeReq.detail;
     const toggleScope = (sc: string) => {
+      if (isExiting) return;
       setSelectedScopes((prev) =>
         prev.includes(sc) ? prev.filter((x) => x !== sc) : [...prev, sc],
       );
     };
 
     const handleApprove = () => {
-      if (submitting || isExpired) return;
+      if (actionsDisabled || isExpired || !request) return;
       setSubmitting(true);
       void onRespond(request.requestId, {
         approved: true,
@@ -156,8 +164,16 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
     };
 
     return (
-      <div className="modal-backdrop">
-        <div className="modal-card" onMouseDown={(e) => e.stopPropagation()}>
+      <div
+        className={`modal-backdrop anim-modal-backdrop is-${presence.phase}`}
+        aria-hidden={isExiting ? 'true' : undefined}
+        style={{ pointerEvents: isExiting ? 'none' : undefined }}
+      >
+        <div
+          className={`modal-card anim-modal-card is-${presence.phase}`}
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <div key={activeReq.requestId} className="anim-content-swap">
           <div className="modal-header">
             <h3>
               {t('mcp.approveClientTitle')}{' '}
@@ -371,8 +387,10 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
               <button
                 type="button"
                 className="btn-secondary"
-                disabled={submitting}
-                onClick={() => onMinimizeToQueue(request.requestId)}
+                disabled={actionsDisabled}
+                onClick={() => {
+                  if (!actionsDisabled && request) onMinimizeToQueue(request.requestId);
+                }}
                 style={{ marginRight: 'auto' }}
               >
                 {t('mcp.minimizeToQueue')}
@@ -381,7 +399,7 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
             <button
               type="button"
               className="btn-secondary"
-              disabled={submitting}
+              disabled={actionsDisabled}
               onClick={handleDeny}
             >
               {t('mcp.deny')}
@@ -389,11 +407,12 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
             <button
               type="button"
               className="btn-primary"
-              disabled={submitting || isExpired || selectedScopes.length === 0}
+              disabled={actionsDisabled || isExpired || selectedScopes.length === 0}
               onClick={handleApprove}
             >
               {t('mcp.approveClientBtn')}
             </button>
+          </div>
           </div>
         </div>
       </div>
@@ -401,7 +420,7 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
   }
 
   // ToolConfirm card
-  const d = request.detail;
+  const d = activeReq.detail;
   const isProdTarget = Boolean(d.isProdTarget);
   const canTrustClient = !d.dangerous && !isProdTarget && d.allowTrustClient !== false;
   const canRememberPrefix =
@@ -409,7 +428,7 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
   const allowPrefixChecked = canRememberPrefix && rememberPrefix;
 
   const handleConfirmTool = (trustClientForRun = false) => {
-    if (submitting || isExpired) return;
+    if (actionsDisabled || isExpired || !request) return;
     setSubmitting(true);
     void onRespond(request.requestId, {
       approved: true,
@@ -420,8 +439,16 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
   };
 
   return (
-    <div className="modal-backdrop">
-      <div className="modal-card" onMouseDown={(e) => e.stopPropagation()}>
+    <div
+      className={`modal-backdrop anim-modal-backdrop is-${presence.phase}`}
+      aria-hidden={isExiting ? 'true' : undefined}
+      style={{ pointerEvents: isExiting ? 'none' : undefined }}
+    >
+      <div
+        className={`modal-card anim-modal-card is-${presence.phase}`}
+        onMouseDown={(e) => e.stopPropagation()}
+      >
+        <div key={activeReq.requestId} className="anim-content-swap">
         <div className="modal-header">
           <h3>
             {t('mcp.approveToolTitle')}{' '}
@@ -516,6 +543,7 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
               <input
                 type="checkbox"
                 checked={rememberPrefix}
+                disabled={actionsDisabled}
                 onChange={(e) => setRememberPrefix(e.target.checked)}
               />
               <span>
@@ -530,8 +558,10 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
             <button
               type="button"
               className="btn-secondary"
-              disabled={submitting}
-              onClick={() => onMinimizeToQueue(request.requestId)}
+              disabled={actionsDisabled}
+              onClick={() => {
+                if (!actionsDisabled && request) onMinimizeToQueue(request.requestId);
+              }}
               style={{ marginRight: 'auto' }}
             >
               {t('mcp.minimizeToQueue')}
@@ -540,7 +570,7 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
           <button
             type="button"
             className="btn-secondary"
-            disabled={submitting}
+            disabled={actionsDisabled}
             onClick={handleDeny}
           >
             {t('mcp.deny')}
@@ -549,7 +579,7 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
             <button
               type="button"
               className="btn-secondary"
-              disabled={submitting || isExpired}
+              disabled={actionsDisabled || isExpired}
               onClick={() => handleConfirmTool(true)}
             >
               {t('mcp.trustClientForRun')}
@@ -560,11 +590,12 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
             className={
               isProdTarget || d.dangerous || d.hasMetacharacters ? 'btn-danger' : 'btn-primary'
             }
-            disabled={submitting || isExpired}
+            disabled={actionsDisabled || isExpired}
             onClick={() => handleConfirmTool(false)}
           >
             {allowPrefixChecked ? t('mcp.allowWithPrefix') : t('mcp.allowOnce')}
           </button>
+        </div>
         </div>
       </div>
     </div>

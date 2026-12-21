@@ -90,6 +90,7 @@ import {
 import { DEFAULT_MCP_SETTINGS, McpSettingsPanel } from './McpSettingsPanel';
 import { AiSettingsPanel } from './AiSettingsPanel';
 import { CustomLensesSettingsPanel } from './CustomLensesSettingsPanel';
+import { useAnimatedPresence } from '../lib/useAnimatedPresence';
 
 export type SettingsTab =
   | 'terminal'
@@ -346,7 +347,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     [draft.shortcuts],
   );
 
-  if (!open) return null;
+  const presence = useAnimatedPresence(open, { exitMs: 150 });
+  const isExiting = !open || presence.phase === 'exiting';
+
+  if (!presence.mounted) return null;
 
   const commit = async (next: AppSettings) => {
     setDraft(next);
@@ -500,11 +504,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     : navTabs;
 
   return (
-    <div className="modal-backdrop" onMouseDown={onClose}>
-      <div className="modal-card modal-settings-2col" onMouseDown={(e) => e.stopPropagation()}>
+    <div
+      className={`modal-backdrop anim-modal-backdrop is-${presence.phase}`}
+      aria-hidden={isExiting ? 'true' : undefined}
+      style={{ pointerEvents: isExiting ? 'none' : undefined }}
+      onMouseDown={() => {
+        if (!isExiting) onClose();
+      }}
+    >
+      <div
+        className={`modal-card modal-settings-2col anim-modal-card is-${presence.phase}`}
+        onMouseDown={(e) => e.stopPropagation()}
+      >
         <div className="modal-header">
           <h3>{t('settings.title')}</h3>
-          <button type="button" className="icon-btn" onClick={onClose}>
+          <button
+            type="button"
+            className="icon-btn"
+            disabled={isExiting}
+            onClick={() => {
+              if (!isExiting) onClose();
+            }}
+          >
             <X size={15} />
           </button>
         </div>

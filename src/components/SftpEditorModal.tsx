@@ -1,12 +1,30 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, Check, RefreshCw, Save, WrapText, X } from 'lucide-react';
-import type { FlipErrorPayload, RemoteTextFile } from '../types';
+import { AlertTriangle, Check, Lock, RefreshCw, Save, Shield, Unlock, WrapText, X } from 'lucide-react';
+import type {
+  FlipErrorPayload,
+  HostProtectionMode,
+  RemoteTextFile,
+  TempProtectionUnlockStatus,
+} from '../types';
 import type { I18nKey } from '../lib/i18n';
-import { sftpReadText, sftpWriteText } from '../lib/ipc';
+import {
+  getSftpTempUnlock,
+  grantSftpTempUnlock,
+  readLocalTextPreview,
+  readSessionTextPreview,
+  sftpReadText,
+  sftpWriteText,
+} from '../lib/ipc';
 
 interface SftpEditorModalProps {
-  sftpId: string;
+  mode?: 'sftp' | 'session-preview' | 'local-preview';
+  sftpId?: string;
+  sessionId?: string;
   remotePath: string;
+  readOnly?: boolean;
+  initialLine?: number | null;
+  initialCol?: number | null;
+  protectionMode?: HostProtectionMode;
   t: (key: I18nKey) => string;
   onSaved?: (remotePath: string, newSize: number) => void;
   onClose: () => void;
@@ -35,13 +53,36 @@ function detectLanguageBadge(path: string): string {
   return 'TEXT';
 }
 
+function findLineOffsets(text: string, lineOneBased: number): { start: number; end: number } {
+  const target = Math.max(1, Math.floor(lineOneBased));
+  let line = 1;
+  let start = 0;
+  for (let i = 0; i < text.length && line < target; i += 1) {
+    if (text.charCodeAt(i) === 10) {
+      line += 1;
+      start = i + 1;
+    }
+  }
+  let end = text.indexOf('\n', start);
+  if (end === -1) end = text.length;
+  return { start, end };
+}
+
 export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
+  mode = 'sftp',
   sftpId,
+  sessionId,
   remotePath,
+  readOnly = false,
+  initialLine = null,
+  initialCol = null,
+  protectionMode,
   t,
   onSaved,
   onClose,
 }) => {
+  const effectiveReadOnly =
+    readOnly || mode !== 'sftp' || protectionMode === 'strict_readonly';
   const [file, setFile] = useState<RemoteTextFile | null>(null);
   const [draft, setDraft] = useState('');
   const [savedContent, setSavedContent] = useState('');
@@ -61,11 +102,30 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
   } | null>(null);
   const [wordWrap, setWordWrap] = useState(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const [sftpUnlock, setSftpUnlock] = useState<TempProtectionUnlockStatus | null>(null);
+  const [unlocking, setUnlocking] = useState(false);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const gutterRef = useRef<HTMLDivElement | null>(null);
 
-  const isDirty = draft !== savedContent;
+  // Independently inspect SFTP temporary unlock status keyed strictly by `sftpId` (v0.6.1 P1-04)
+  useEffect(() => {
+    if (mode !== 'sftp' || effectiveReadOnly || protectionMode !== 'guarded' || !sftpId) {
+      setSftpUnlock(null);
+      return;
+    }
+    let alive = true;
+    void getSftpTempUnlock(sftpId)
+      .then((st) => {
+        if (alive) setSftpUnlock(st);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [mode, effectiveReadOnly, protectionMode, sftpId]);
+
+  const isDirty = !effectiveReadOnly && draft !== savedContent;
   const lineCount = useMemo(() => {
     if (!draft) return 1;
     let count = 1;
@@ -75,13 +135,35 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
     return count;
   }, [draft]);
 
+  const highlightedLine = useMemo(() => {
+    if (!initialLine || initialLine < 1) return null;
+    return Math.min(initialLine, lineCount);
+  }, [initialLine, lineCount]);
+
   const lineNumbersText = useMemo(() => {
     const nums = new Array<string>(lineCount);
     for (let i = 0; i < lineCount; i += 1) {
-      nums[i] = String(i + 1);
+      const ln = i + 1;
+      nums[i] = highlightedLine === ln ? `▸${ln}` : String(ln);
     }
     return nums.join('\n');
-  }, [lineCount]);
+  }, [lineCount, highlightedLine]);
+
+  const jumpToLine = useCallback((content: string, lineNum: number, colNum?: number | null) => {
+    const el = textareaRef.current;
+    if (!el) return;
+    const { start, end } = findLineOffsets(content, lineNum);
+    const computed = window.getComputedStyle(el);
+    const lh = Number.parseFloat(computed.lineHeight) || 20;
+    const targetTop = Math.max(0, (lineNum - 1) * lh - el.clientHeight * 0.35);
+    el.focus();
+    const selStart = colNum && colNum > 1 ? Math.min(end, start + colNum - 1) : start;
+    el.setSelectionRange(selStart, end);
+    el.scrollTop = targetTop;
+    if (gutterRef.current) {
+      gutterRef.current.scrollTop = targetTop;
+    }
+  }, []);
 
   const loadFile = useCallback(async () => {
     setLoading(true);
@@ -91,20 +173,59 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
     setLastBackupPath(null);
     setConfirmDiscard(false);
     try {
-      const res = await sftpReadText(sftpId, remotePath);
+      let res: RemoteTextFile;
+      if (mode === 'local-preview') {
+        const preview = await readLocalTextPreview(remotePath);
+        res = {
+          sftpId: '',
+          remotePath: preview.path,
+          resolvedPath: preview.resolvedPath,
+          content: preview.content,
+          originalMtime: preview.mtime,
+          originalSize: preview.originalSize,
+          originalSha256: null,
+          permissions: preview.permissions,
+          sizeBytes: preview.sizeBytes,
+          lossyUtf8: preview.lossyUtf8,
+        };
+      } else if (mode === 'session-preview') {
+        if (!sessionId) throw new Error('Missing sessionId for read-only preview');
+        const preview = await readSessionTextPreview(sessionId, remotePath);
+        res = {
+          sftpId: '',
+          remotePath: preview.path,
+          resolvedPath: preview.resolvedPath,
+          content: preview.content,
+          originalMtime: preview.mtime,
+          originalSize: preview.originalSize,
+          originalSha256: null,
+          permissions: preview.permissions,
+          sizeBytes: preview.sizeBytes,
+          lossyUtf8: preview.lossyUtf8,
+        };
+      } else {
+        if (!sftpId) throw new Error('Missing sftpId for SFTP editor');
+        res = await sftpReadText(sftpId, remotePath);
+      }
       setFile(res);
       setDraft(res.content);
       setSavedContent(res.content);
       setMtime(res.originalMtime);
       setOrigSize(res.originalSize);
       setOrigSha256(res.originalSha256 ?? null);
-      requestAnimationFrame(() => textareaRef.current?.focus());
+      requestAnimationFrame(() => {
+        if (initialLine && initialLine >= 1) {
+          jumpToLine(res.content, initialLine, initialCol);
+        } else {
+          textareaRef.current?.focus();
+        }
+      });
     } catch (err) {
       setError((err as FlipErrorPayload)?.detail || String(err));
     } finally {
       setLoading(false);
     }
-  }, [sftpId, remotePath]);
+  }, [mode, sftpId, sessionId, remotePath, initialLine, initialCol, jumpToLine]);
 
   useEffect(() => {
     void loadFile();
@@ -115,6 +236,7 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
       forceOverwrite = false,
       overrideOpts?: { allowNonAtomicFallback?: boolean; allowOwnershipChange?: boolean },
     ) => {
+      if (effectiveReadOnly || mode !== 'sftp' || !sftpId) return;
       if (saving || loading || !file) return;
       if (!isDirty && !forceOverwrite && !overrideOpts) return;
       setSaving(true);
@@ -167,6 +289,14 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
             detail: payload.detail || String(err),
           });
         } else {
+          if (
+            (code === 'HOST_PROTECTED_DENIED' || code === 'HOST_STRICT_READONLY_DENIED') &&
+            sftpId
+          ) {
+            void getSftpTempUnlock(sftpId)
+              .then((st) => setSftpUnlock(st))
+              .catch(() => {});
+          }
           setError(payload?.detail || String(err));
         }
       } finally {
@@ -174,6 +304,8 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
       }
     },
     [
+      effectiveReadOnly,
+      mode,
       saving,
       loading,
       file,
@@ -200,7 +332,9 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
         e.preventDefault();
-        void handleSave(false);
+        if (!effectiveReadOnly) {
+          void handleSave(false);
+        }
       } else if (e.key === 'Escape') {
         e.preventDefault();
         if (confirmDiscard) {
@@ -212,9 +346,10 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleSave, attemptClose, confirmDiscard]);
+  }, [handleSave, attemptClose, confirmDiscard, effectiveReadOnly]);
 
   const handleKeyDownInEditor = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (effectiveReadOnly) return;
     if (e.key === 'Tab') {
       e.preventDefault();
       const el = e.currentTarget;
@@ -232,6 +367,12 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
   const fileName = remotePath.split('/').pop() || remotePath;
   const langBadge = detectLanguageBadge(remotePath);
   const byteSize = useMemo(() => new TextEncoder().encode(draft).length, [draft]);
+  const needsGuardedSftpUnlock =
+    mode === 'sftp' &&
+    !effectiveReadOnly &&
+    protectionMode === 'guarded' &&
+    Boolean(sftpId) &&
+    !sftpUnlock;
 
   return (
     <div className="modal-backdrop" onMouseDown={attemptClose}>
@@ -243,6 +384,20 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
             <strong className="truncate">{fileName}</strong>
             <span className="mini-tag">{langBadge}</span>
+            {mode === 'local-preview' && (
+              <span className="mini-tag">{t('sftp.editorLocalBadge')}</span>
+            )}
+            {effectiveReadOnly && (
+              <span className="pill-badge" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <Lock size={10} />
+                {t('sftp.editorReadOnlyBadge')}
+              </span>
+            )}
+            {highlightedLine && (
+              <span className="mini-tag">
+                {t('sftp.editorJumpLine')} {highlightedLine}
+              </span>
+            )}
             {isDirty && (
               <span className="pill-badge" style={{ color: 'var(--ui-warn)' }}>
                 ● {t('sftp.editorUnsaved')}
@@ -273,16 +428,18 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
             >
               <RefreshCw size={12} />
             </button>
-            <button
-              type="button"
-              className="btn-primary btn-xs"
-              disabled={loading || saving || !file || !isDirty}
-              onClick={() => void handleSave(false)}
-              style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
-            >
-              <Save size={12} />
-              <span>{saving ? 'Saving…' : t('sftp.editorSave')}</span>
-            </button>
+            {!effectiveReadOnly && (
+              <button
+                type="button"
+                className="btn-primary btn-xs"
+                disabled={loading || saving || !file || !isDirty}
+                onClick={() => void handleSave(false)}
+                style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+              >
+                <Save size={12} />
+                <span>{saving ? 'Saving…' : t('sftp.editorSave')}</span>
+              </button>
+            )}
             <button type="button" className="icon-btn" onClick={attemptClose}>
               <X size={14} />
             </button>
@@ -301,6 +458,44 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
             {file ? ` · ${(file.permissions & 0o7777).toString(8).padStart(4, '0')}` : ''}
           </span>
         </div>
+
+        {needsGuardedSftpUnlock && sftpId && (
+          <div
+            className="warn-box"
+            style={{
+              margin: '8px 14px 0',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              fontSize: 12,
+            }}
+          >
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <Shield size={13} />
+              {t('sftp.unlockNeededEdit')}
+            </span>
+            <button
+              type="button"
+              className="btn-secondary btn-xs"
+              disabled={unlocking}
+              onClick={() => {
+                setUnlocking(true);
+                void grantSftpTempUnlock(sftpId, 900)
+                  .then((st) => {
+                    setSftpUnlock(st);
+                    setError(null);
+                  })
+                  .catch((err) => setError((err as FlipErrorPayload)?.detail || String(err)))
+                  .finally(() => setUnlocking(false));
+              }}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 }}
+            >
+              <Unlock size={11} />
+              <span>{t('sftp.unlockForEdit')}</span>
+            </button>
+          </div>
+        )}
 
         {lastBackupPath && (
           <div className="info-card mono-xs" style={{ margin: '8px 14px 0', padding: '6px 10px' }}>
@@ -448,12 +643,14 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
               )}
               <textarea
                 ref={textareaRef}
-                className={`sftp-editor-textarea ${wordWrap ? 'is-wrapped' : ''}`}
+                className={`sftp-editor-textarea ${wordWrap ? 'is-wrapped' : ''} ${effectiveReadOnly ? 'is-readonly' : ''}`}
+                readOnly={effectiveReadOnly}
                 spellCheck={false}
                 autoCorrect="off"
                 autoCapitalize="off"
                 value={draft}
                 onChange={(e) => {
+                  if (effectiveReadOnly) return;
                   setDraft(e.target.value);
                   if (riskPrompt) setRiskPrompt(null);
                 }}

@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import type {
   FlipErrorPayload,
+  HostProtectionMode,
   RemoteEditHandle,
   SftpConflictEntry,
   SftpConflictPolicy,
@@ -22,10 +23,12 @@ import type {
   SftpSessionInfo,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import type { AnimationPhase } from '../lib/useAnimatedPresence';
 import {
   onSftpEditSync,
   onSftpReconnected,
   pickLocalPath,
+  releaseAuxSftp,
   sftpCheckConflicts,
   sftpClose,
   sftpDelete,
@@ -45,6 +48,13 @@ interface InlineSftpDrawerProps {
   hostId: string;
   sessionId: string;
   remoteCwd?: string | null;
+  targetPath?: string | null;
+  highlightFileName?: string | null;
+  initialEditPath?: string | null;
+  initialEditLine?: number | null;
+  navSeq?: number;
+  protectionMode?: HostProtectionMode;
+  phase?: AnimationPhase;
   t: (key: I18nKey) => string;
   onPopOutFull: () => void;
   onNotify?: (text: string, tone?: 'ok' | 'info' | 'warn' | 'danger') => void;
@@ -74,17 +84,26 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
   hostId,
   sessionId,
   remoteCwd,
+  targetPath,
+  highlightFileName,
+  initialEditPath,
+  initialEditLine,
+  navSeq = 0,
+  protectionMode,
+  phase = 'open',
   t,
   onPopOutFull,
   onNotify,
   onClose,
 }) => {
   const [sftpSession, setSftpSession] = useState<SftpSessionInfo | null>(null);
-  const [cwd, setCwd] = useState<string>(remoteCwd || '.');
-  const [pathInput, setPathInput] = useState<string>(remoteCwd || '.');
+  const [cwd, setCwd] = useState<string>(targetPath || remoteCwd || '.');
+  const [pathInput, setPathInput] = useState<string>(targetPath || remoteCwd || '.');
   const [entries, setEntries] = useState<SftpEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [needsIndependentConfirm, setNeedsIndependentConfirm] = useState(false);
+  const [highlightedName, setHighlightedName] = useState<string | null>(highlightFileName ?? null);
   const [uploadPath, setUploadPath] = useState('');
   const [mkdirName, setMkdirName] = useState('');
   const [showUploadRow, setShowUploadRow] = useState(false);
@@ -100,11 +119,14 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
   const [activeEdit, setActiveEdit] = useState<RemoteEditHandle | null>(null);
   const [editConflict, setEditConflict] = useState(false);
   const [editBusy, setEditBusy] = useState(false);
-  const [inlineEditorPath, setInlineEditorPath] = useState<string | null>(null);
+  const [inlineEditorPath, setInlineEditorPath] = useState<string | null>(initialEditPath ?? null);
+  const [inlineEditorLine, setInlineEditorLine] = useState<number | null>(initialEditLine ?? null);
   const activeEditRef = useRef(activeEdit);
   activeEditRef.current = activeEdit;
   const cwdRef = useRef(cwd);
   cwdRef.current = cwd;
+  const openedIdRef = useRef<string | null>(null);
+  const listContainerRef = useRef<HTMLDivElement | null>(null);
 
   const loadDir = useCallback(async (sftpId: string, dir: string) => {
     setLoading(true);
@@ -123,37 +145,80 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
     }
   }, []);
 
-  useEffect(() => {
-    let cancelled = false;
-    let openedId: string | null = null;
-    setLoading(true);
-    setError(null);
-    void sftpOpen({ hostId }, sessionId)
-      .then(async (info) => {
-        if (cancelled) {
-          void sftpClose(info.sftpId);
+  const connectDrawerSftp = useCallback(
+    async (allowIndependentFallback: boolean, isCancelled?: () => boolean) => {
+      setLoading(true);
+      setError(null);
+      setNeedsIndependentConfirm(false);
+      // v0.6.1 P1-04: Always release the read-only Aux SFTP channel before claiming the 2nd SSH channel
+      await releaseAuxSftp(sessionId).catch(() => {});
+      if (isCancelled?.()) return;
+      try {
+        const info = await sftpOpen({ hostId }, sessionId, allowIndependentFallback);
+        if (isCancelled?.()) {
+          void sftpClose(info.sftpId).finally(() => {
+            void releaseAuxSftp(sessionId).catch(() => {});
+          });
           return;
         }
-        openedId = info.sftpId;
+        openedIdRef.current = info.sftpId;
         setSftpSession(info);
-        await loadDir(info.sftpId, remoteCwd || info.cwd || '.');
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          setError((err as FlipErrorPayload)?.detail || String(err));
-          setLoading(false);
+        await loadDir(info.sftpId, targetPath || remoteCwd || info.cwd || '.');
+      } catch (err) {
+        if (isCancelled?.()) return;
+        const payload = err as FlipErrorPayload;
+        if (payload?.code === 'SFTP_REUSE_FALLBACK_REQUIRED') {
+          setNeedsIndependentConfirm(true);
+        } else {
+          setError(payload?.detail || String(err));
         }
-      });
+        setLoading(false);
+      }
+    },
+    [hostId, sessionId, targetPath, remoteCwd, loadDir],
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    void connectDrawerSftp(false, () => cancelled);
     return () => {
       cancelled = true;
-      if (openedId) void sftpClose(openedId);
+      if (openedIdRef.current) {
+        const idToClose = openedIdRef.current;
+        openedIdRef.current = null;
+        void sftpClose(idToClose).finally(() => {
+          // Clear any cached MaxSessions=2 aux-SFTP refusal now that the 2nd channel slot is free
+          void releaseAuxSftp(sessionId).catch(() => {});
+        });
+      }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hostId, sessionId]);
 
-  // Follow terminal OSC 7 CWD changes smoothly
+  // Navigate to explicit targetPath / highlightFileName / initialEditPath when triggered from TerminalLinkPopover
   useEffect(() => {
-    if (sftpSession && remoteCwd && remoteCwd !== cwd) {
+    if (targetPath && sftpSession && targetPath !== cwdRef.current) {
+      void loadDir(sftpSession.sftpId, targetPath);
+    }
+    if (highlightFileName) {
+      setHighlightedName(highlightFileName);
+    }
+    if (initialEditPath) {
+      setInlineEditorPath(initialEditPath);
+      setInlineEditorLine(initialEditLine ?? null);
+    }
+  }, [navSeq, targetPath, highlightFileName, initialEditPath, initialEditLine, sftpSession, loadDir]);
+
+  // Auto-scroll highlighted target row into view
+  useEffect(() => {
+    if (!highlightedName || loading) return;
+    const el = listContainerRef.current?.querySelector('.inline-sftp-row.is-highlighted') as HTMLElement | null;
+    el?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  }, [highlightedName, entries, loading]);
+
+  // Follow terminal OSC 7 CWD changes smoothly (unless explicitly navigated via targetPath)
+  useEffect(() => {
+    if (sftpSession && remoteCwd && !targetPath && remoteCwd !== cwd) {
       void loadDir(sftpSession.sftpId, remoteCwd);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -403,9 +468,12 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
     }
   };
 
+  const isExiting = phase === 'exiting';
   return (
     <div
-      className="pane-blocks-drawer inline-sftp-drawer"
+      className={`pane-blocks-drawer inline-sftp-drawer anim-drawer is-${phase}`}
+      aria-hidden={isExiting ? 'true' : undefined}
+      style={{ pointerEvents: isExiting ? 'none' : undefined }}
       onMouseDown={(e) => e.stopPropagation()}
     >
       <div className="conn-log-header">
@@ -637,13 +705,40 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
         </div>
       )}
 
+      {needsIndependentConfirm && (
+        <div
+          className="warn-box"
+          style={{
+            margin: 8,
+            fontSize: 11.5,
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 8,
+          }}
+        >
+          <span>{t('link.maxSessionsFallbackTitle')}</span>
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+            <button type="button" className="btn-ghost btn-xs" onClick={onClose}>
+              {t('auth.cancel')}
+            </button>
+            <button
+              type="button"
+              className="btn-primary btn-xs"
+              onClick={() => void connectDrawerSftp(true)}
+            >
+              {t('link.maxSessionsFallbackConfirm')}
+            </button>
+          </div>
+        </div>
+      )}
+
       {error && (
         <div className="err-box" style={{ margin: 8, fontSize: 11 }}>
           {error}
         </div>
       )}
 
-      <div className="conn-log-list" style={{ padding: 0 }}>
+      <div className="conn-log-list" ref={listContainerRef} style={{ padding: 0 }}>
         {loading ? (
           <div className="muted-text" style={{ padding: 12, fontSize: 12 }}>
             Loading…
@@ -656,11 +751,12 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
           entries.map((entry) => (
             <div
               key={entry.path}
-              className="sftp-row inline-sftp-row"
+              className={`sftp-row inline-sftp-row ${highlightedName === entry.name ? 'is-highlighted' : ''}`}
               onDoubleClick={() => {
                 if (entry.isDir && sftpSession) {
                   void loadDir(sftpSession.sftpId, entry.path);
                 } else if (sftpSession) {
+                  setInlineEditorLine(null);
                   setInlineEditorPath(entry.path);
                 }
               }}
@@ -690,7 +786,10 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
                       type="button"
                       className="btn-ghost btn-xs"
                       title={t('sftp.inlineEdit')}
-                      onClick={() => setInlineEditorPath(entry.path)}
+                      onClick={() => {
+                        setInlineEditorLine(null);
+                        setInlineEditorPath(entry.path);
+                      }}
                     >
                       <FileText size={11} />
                     </button>
@@ -752,12 +851,17 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
         <SftpEditorModal
           sftpId={sftpSession.sftpId}
           remotePath={inlineEditorPath}
+          initialLine={inlineEditorLine}
+          protectionMode={protectionMode}
           t={t}
           onSaved={() => {
             onNotify?.(`${t('sftp.editorSaved')}: ${inlineEditorPath.split('/').pop()}`, 'ok');
             void loadDir(sftpSession.sftpId, cwd);
           }}
-          onClose={() => setInlineEditorPath(null)}
+          onClose={() => {
+            setInlineEditorPath(null);
+            setInlineEditorLine(null);
+          }}
         />
       )}
     </div>

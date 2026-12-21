@@ -16,6 +16,7 @@ import {
 import type { CommandHistoryRecord, EnvTag, LiveBlockSearchHit } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import { parsePaletteQuery } from '../lib/paletteSearch';
+import { useAnimatedPresence } from '../lib/useAnimatedPresence';
 
 export type PaletteCategory =
   | 'quick'
@@ -417,10 +418,13 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     activeRowRef.current?.scrollIntoView({ block: 'nearest' });
   }, [selectedIdx]);
 
-  if (!open) return null;
+  const presence = useAnimatedPresence(open, { exitMs: 140 });
+  const isExiting = !open || presence.phase === 'exiting';
+
+  if (!presence.mounted) return null;
 
   const execute = (cmd: PaletteCommand | undefined, shiftKey = false) => {
-    if (!cmd) return;
+    if (!cmd || isExiting) return;
     onClose();
     if (cmd.historyRecord && onSelectHistory) {
       onSelectHistory(cmd.historyRecord, shiftKey);
@@ -439,6 +443,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   ];
 
   const applyPrefixChip = (prefix: '/' | '@' | '!' | '?' | '#' | '>') => {
+    if (isExiting) return;
     if (parsed.prefix === prefix) {
       setQuery(parsed.term);
     } else {
@@ -449,20 +454,33 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   };
 
   return (
-    <div className="modal-backdrop palette-backdrop" onMouseDown={onClose}>
-      <div className="palette-card" onMouseDown={(e) => e.stopPropagation()}>
+    <div
+      className={`modal-backdrop palette-backdrop anim-modal-backdrop is-${presence.phase}`}
+      aria-hidden={isExiting ? 'true' : undefined}
+      style={{ pointerEvents: isExiting ? 'none' : undefined }}
+      onMouseDown={() => {
+        if (!isExiting) onClose();
+      }}
+    >
+      <div
+        className={`palette-card anim-modal-card is-${presence.phase}`}
+        onMouseDown={(e) => e.stopPropagation()}
+      >
         <div className="palette-input-row">
           <Search size={15} strokeWidth={1.7} />
           <input
             ref={inputRef}
             className="palette-input"
             value={query}
+            disabled={isExiting}
             placeholder={t('palette.unifiedPlaceholder')}
             onChange={(e) => {
+              if (isExiting) return;
               setQuery(e.target.value);
               setSelectedIdx(0);
             }}
             onKeyDown={(e) => {
+              if (isExiting) return;
               const len = groupedAndFlat.flat.length;
               if (e.key === 'Escape') {
                 e.preventDefault();

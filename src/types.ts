@@ -270,7 +270,61 @@ export interface SessionInfo {
   programStatusMessage?: string | null;
   programStatusUpdatedAtMs?: number | null;
   tmuxBinding?: TmuxSessionBinding | null;
+  sshConnEpoch?: number;
   createdAt: string;
+}
+
+export interface PathCompletionEntry {
+  name: string;
+  isDir: boolean;
+  isSymlink: boolean;
+  isExecutable: boolean;
+  size: number;
+}
+
+export interface PathCompletionResult {
+  resolvedDir: string;
+  entries: PathCompletionEntry[];
+  truncated: boolean;
+  fallbackToShell: boolean;
+  sshConnEpoch: number;
+}
+
+export interface SessionPathStat {
+  exists: boolean;
+  resolvedPath: string;
+  isDir: boolean;
+  isFile: boolean;
+  isSymlink: boolean;
+  isExecutable: boolean;
+  size: number;
+  permissions: number;
+  mtime: number | null;
+  sshConnEpoch: number;
+}
+
+export interface SessionTextPreview {
+  path: string;
+  resolvedPath: string;
+  content: string;
+  originalSize: number;
+  sizeBytes: number;
+  permissions: number;
+  mtime: number | null;
+  lossyUtf8: boolean;
+  readOnly: boolean;
+}
+
+export interface EphemeralForwardInfo {
+  ruleId: string;
+  sessionId: string;
+  sshConnEpoch: number;
+  hostId: string | null;
+  localPort: number;
+  remoteHost: string;
+  remotePort: number;
+  activeConnections: number;
+  createdAtMs: number;
 }
 
 export type AutomatedInputOrigin =
@@ -314,6 +368,7 @@ export interface SessionEvent {
   negotiatedKex: string | null;
   reconnectAttempt: number;
   tmuxBinding?: TmuxSessionBinding | null;
+  sshConnEpoch?: number;
 }
 
 export interface ConnectionLogEntry {

@@ -127,11 +127,15 @@ import type {
   SaveRemoteEditResult,
   SerialConnectRequest,
   SerialPortInfo,
+  EphemeralForwardInfo,
+  PathCompletionResult,
   SessionEvent,
   SessionInfo,
   SessionLogEvent,
   SessionLogRecord,
+  SessionPathStat,
   SessionShellEvent,
+  SessionTextPreview,
   SftpBatchTransferResult,
   SftpConflictCheckItem,
   SftpConflictEntry,
@@ -399,6 +403,64 @@ export function sendTerminalInput(
   });
 }
 
+export function completeSessionPath(
+  sessionId: string,
+  dirPath: string,
+  opts?: { dirsOnly?: boolean; maxScan?: number; timeoutMs?: number },
+): Promise<PathCompletionResult> {
+  return invoke<PathCompletionResult>('complete_session_path', {
+    sessionId,
+    dirPath,
+    dirsOnly: opts?.dirsOnly ?? false,
+    maxScan: opts?.maxScan ?? 512,
+    timeoutMs: opts?.timeoutMs ?? 250,
+  });
+}
+
+export function statSessionPath(
+  sessionId: string,
+  targetPath: string,
+): Promise<SessionPathStat> {
+  return invoke<SessionPathStat>('stat_session_path', {
+    sessionId,
+    targetPath,
+  });
+}
+
+export function readSessionTextPreview(
+  sessionId: string,
+  targetPath: string,
+  maxBytes?: number,
+): Promise<SessionTextPreview> {
+  return invoke<SessionTextPreview>('read_session_text_preview', {
+    sessionId,
+    targetPath,
+    maxBytes: maxBytes ?? null,
+  });
+}
+
+export function releaseAuxSftp(sessionId: string): Promise<void> {
+  return invoke<void>('release_aux_sftp', { sessionId });
+}
+
+export function sendTerminalCd(sessionId: string, targetDir: string): Promise<void> {
+  return invoke<void>('send_terminal_cd', { sessionId, targetDir });
+}
+
+export function readLocalTextPreview(
+  path: string,
+  maxBytes?: number,
+): Promise<SessionTextPreview> {
+  return invoke<SessionTextPreview>('read_local_text_preview', {
+    path,
+    maxBytes: maxBytes ?? null,
+  });
+}
+
+export function openLocalFileSafe(path: string): Promise<void> {
+  return invoke<void>('open_local_file_safe', { path });
+}
+
 export function dispatchAutomatedInput(
   sessionIds: string[],
   input: string | Uint8Array,
@@ -609,10 +671,13 @@ export function redactCheckText(text: string): Promise<RedactionResult> {
 export function sftpOpen(
   request: SshConnectRequest,
   reuseSessionId?: string | null,
+  allowIndependentFallback?: boolean,
 ): Promise<SftpSessionInfo> {
   return invoke<SftpSessionInfo>('sftp_open', {
     request,
     reuseSessionId: reuseSessionId ?? null,
+    allowIndependentFallback:
+      allowIndependentFallback === undefined ? null : allowIndependentFallback,
   });
 }
 
@@ -844,6 +909,36 @@ export function startPfRule(
 
 export function stopPfRule(ruleId: string): Promise<PortForwardState | null> {
   return invoke<PortForwardState | null>('stop_pf_rule', { ruleId });
+}
+
+export function startEphemeralLocalForward(
+  sessionId: string,
+  remoteHost: string,
+  remotePort: number,
+): Promise<EphemeralForwardInfo> {
+  return invoke<EphemeralForwardInfo>('start_ephemeral_local_forward', {
+    sessionId,
+    remoteHost,
+    remotePort,
+  });
+}
+
+export function stopEphemeralLocalForward(ruleId: string): Promise<boolean> {
+  return invoke<boolean>('stop_ephemeral_local_forward', { ruleId });
+}
+
+export function listSessionEphemeralForwards(
+  sessionId: string,
+): Promise<EphemeralForwardInfo[]> {
+  return invoke<EphemeralForwardInfo[]>('list_session_ephemeral_forwards', {
+    sessionId,
+  });
+}
+
+export function onEphemeralPfChanged(
+  handler: (sessionId: string) => void,
+): Promise<UnlistenFn> {
+  return listen<string>('ephemeral_pf_changed', (ev) => handler(ev.payload));
 }
 
 export function onShellEvent(

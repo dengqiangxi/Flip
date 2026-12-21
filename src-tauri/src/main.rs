@@ -509,23 +509,65 @@ fn main() {
             // Sync optional menu-bar tray icon on startup (no-op unless keep_alive_in_tray is enabled)
             tray::sync_tray(app.handle());
 
-            // 1. Forward session state transitions (+ stop or suspend PF rules when host SSH disconnects)
+            // 1. Forward session state transitions (+ single-session ephemeral PF reaper + host persistent PF stop/suspend)
             let handle_ev = app.handle().clone();
             let sessions_ev = Arc::clone(&sessions);
             let pf_ev = Arc::clone(&pf);
             let mut rx_ev = sessions.subscribe_events();
             tauri::async_runtime::spawn(async move {
+                let mut last_seen_epochs: std::collections::HashMap<String, u64> =
+                    std::collections::HashMap::new();
                 while let Ok(ev) = rx_ev.recv().await {
+                    let ev_sid = ev.session_id.clone();
+                    let ev_state = ev.state;
+                    let ev_epoch = ev.ssh_conn_epoch;
                     let disconnected_info = if matches!(
-                        ev.state,
+                        ev_state,
                         SessionState::Exited | SessionState::Failed | SessionState::Closed
                     ) {
-                        ev.host_id.clone().map(|hid| (hid, ev.state))
+                        ev.host_id.clone().map(|hid| (hid, ev_state))
                     } else {
                         None
                     };
                     let _ = handle_ev.emit("session_state_changed", ev);
                     tray::refresh_tray_if_enabled(&handle_ev);
+
+                    // v0.6.1 P1-05: Immediately reclaim ONLY this session's ephemeral forwards on
+                    // disconnect/exit/close OR ssh_conn_epoch rotation without touching sibling sessions.
+                    if matches!(
+                        ev_state,
+                        SessionState::Exited | SessionState::Failed | SessionState::Closed
+                    ) {
+                        let stopped = pf_ev
+                            .stop_ephemeral_rules_for_session(
+                                &ev_sid,
+                                "Terminal SSH session disconnected or closed",
+                            )
+                            .await;
+                        if !stopped.is_empty() {
+                            let _ = handle_ev.emit("ephemeral_pf_changed", &ev_sid);
+                        }
+                        if ev_state == SessionState::Closed {
+                            last_seen_epochs.remove(&ev_sid);
+                        } else if ev_epoch > 0 {
+                            last_seen_epochs.insert(ev_sid.clone(), ev_epoch);
+                        }
+                    } else if ev_epoch > 0 {
+                        let prev = last_seen_epochs.insert(ev_sid.clone(), ev_epoch);
+                        if prev.is_some_and(|p| p != ev_epoch) {
+                            let stopped = pf_ev
+                                .stop_ephemeral_rules_for_session_stale_epochs(
+                                    &ev_sid,
+                                    ev_epoch,
+                                    "Terminal SSH connection epoch rotated",
+                                )
+                                .await;
+                            if !stopped.is_empty() {
+                                let _ = handle_ev.emit("ephemeral_pf_changed", &ev_sid);
+                            }
+                        }
+                    }
+
                     if let Some((hid, st)) = disconnected_info
                         && !sessions_ev.has_running_ssh_for_host(&hid)
                     {
@@ -878,6 +920,13 @@ fn main() {
             commands::tmux_detach_client_cmd,
             commands::tmux_kill_session_cmd,
             commands::tmux_detach_session_cmd,
+            commands::complete_session_path,
+            commands::stat_session_path,
+            commands::read_session_text_preview,
+            commands::release_aux_sftp,
+            commands::send_terminal_cd,
+            commands::read_local_text_preview,
+            commands::open_local_file_safe,
             commands::search_command_history,
             commands::delete_command_history_entry,
             commands::sftp_open,
@@ -906,6 +955,9 @@ fn main() {
             commands::list_pf_states,
             commands::start_pf_rule,
             commands::stop_pf_rule,
+            commands::start_ephemeral_local_forward,
+            commands::stop_ephemeral_local_forward,
+            commands::list_session_ephemeral_forwards,
             commands::start_session_recording,
             commands::stop_session_recording,
             commands::list_session_logs_cmd,

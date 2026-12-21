@@ -65,7 +65,7 @@ use flip_core::mcp::store::{
 };
 use flip_core::mosh::{MoshAvailability, MoshConnectRequest, check_mosh_availability};
 use flip_core::paths::{AdvisoryLock, FlipPaths};
-use flip_core::pf::{PortForwardManager, PortForwardState};
+use flip_core::pf::{EphemeralForwardInfo, PortForwardManager, PortForwardState};
 use flip_core::pty::buffer::AttachSnapshotMeta;
 use flip_core::pty::{LocalPtyOptions, detect_default_shell, list_available_shells};
 use flip_core::recording::{
@@ -79,8 +79,9 @@ use flip_core::redact::{RedactionResult, redact_text};
 use flip_core::serial::{SerialConnectRequest, SerialPortInfo, list_serial_ports};
 use flip_core::session::{
     AutomatedInputDispatchResult, AutomatedInputOrigin, LiveBlockSearchHit, LiveBlockSearchQuery,
-    LiveWindowLayoutSaveResult, LiveWindowLayoutSnapshot, MAX_FRAME_BYTES, SessionInfo,
-    SessionManager,
+    LiveWindowLayoutSaveResult, LiveWindowLayoutSnapshot, MAX_FRAME_BYTES, PathCompletionResult,
+    SessionInfo, SessionManager, SessionPathStat, SessionTextPreview, read_local_text_preview_file,
+    validate_local_file_open_safe,
 };
 use flip_core::sftp::{
     DEFAULT_EDITOR_MAX_BYTES, RemoteEditHandle, RemoteTextFile, SaveRemoteEditResult,
@@ -809,6 +810,117 @@ pub fn send_terminal_input(
 }
 
 #[tauri::command]
+pub async fn complete_session_path(
+    session_id: String,
+    dir_path: String,
+    dirs_only: Option<bool>,
+    max_scan: Option<usize>,
+    timeout_ms: Option<u64>,
+    state: State<'_, AppState>,
+) -> Result<PathCompletionResult, FlipErrorPayload> {
+    state
+        .sessions
+        .complete_session_path(
+            &session_id,
+            &dir_path,
+            dirs_only.unwrap_or(false),
+            max_scan.unwrap_or(512),
+            timeout_ms.unwrap_or(250),
+        )
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn stat_session_path(
+    session_id: String,
+    target_path: String,
+    state: State<'_, AppState>,
+) -> Result<SessionPathStat, FlipErrorPayload> {
+    state
+        .sessions
+        .stat_session_path(&session_id, &target_path)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn read_session_text_preview(
+    session_id: String,
+    target_path: String,
+    max_bytes: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<SessionTextPreview, FlipErrorPayload> {
+    state
+        .sessions
+        .read_session_text_preview(
+            &session_id,
+            &target_path,
+            max_bytes.unwrap_or(DEFAULT_EDITOR_MAX_BYTES),
+        )
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn release_aux_sftp(
+    session_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), FlipErrorPayload> {
+    state
+        .sessions
+        .release_aux_sftp(&session_id)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn send_terminal_cd(
+    session_id: String,
+    target_dir: String,
+    state: State<'_, AppState>,
+) -> Result<(), FlipErrorPayload> {
+    state
+        .sessions
+        .send_terminal_cd(&session_id, &target_dir)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn read_local_text_preview(
+    path: String,
+    max_bytes: Option<usize>,
+) -> Result<SessionTextPreview, FlipErrorPayload> {
+    let limit = max_bytes.unwrap_or(DEFAULT_EDITOR_MAX_BYTES);
+    tokio::task::spawn_blocking(move || read_local_text_preview_file(&path, limit))
+        .await
+        .map_err(|e| FlipError::InvalidArgument(format!("local preview task failed: {e}")).to_payload())?
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn open_local_file_safe(path: String) -> Result<(), FlipErrorPayload> {
+    let resolved = validate_local_file_open_safe(&path).map_err(map_err)?;
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("/usr/bin/open")
+            .arg("--")
+            .arg(&resolved)
+            .spawn()
+            .map_err(|e| FlipError::Io(e).to_payload())?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = Command::new("xdg-open").arg(&resolved).spawn();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = resolved;
+    }
+    Ok(())
+}
+
+#[tauri::command]
 pub fn dispatch_automated_input(
     session_ids: Vec<String>,
     data: Vec<u8>,
@@ -1050,11 +1162,15 @@ pub fn redact_check_text(text: String) -> RedactionResult {
 pub async fn sftp_open(
     mut request: SshConnectRequest,
     reuse_session_id: Option<String>,
+    allow_independent_fallback: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<SftpSessionInfo, FlipErrorPayload> {
     let reuse_handle = reuse_session_id
         .as_deref()
         .and_then(|sid| state.sessions.get_ssh_handle(sid));
+    let expected_identity_hash = reuse_session_id
+        .as_deref()
+        .and_then(|sid| state.sessions.get_ssh_connected_identity_hash(sid));
     if let Some(sid) = reuse_session_id.as_deref()
         && state
             .sessions
@@ -1068,7 +1184,14 @@ pub async fn sftp_open(
     let prompt_req = state.sessions.make_prompt_requester(prompt_owner);
     state
         .sftp
-        .open_sftp_session(Arc::clone(&state.store), request, reuse_handle, prompt_req)
+        .open_sftp_session_with_options(
+            Arc::clone(&state.store),
+            request,
+            reuse_handle,
+            expected_identity_hash,
+            allow_independent_fallback.unwrap_or(true),
+            prompt_req,
+        )
         .await
         .map_err(map_err)
 }
@@ -1502,6 +1625,64 @@ pub async fn stop_pf_rule(
     state: State<'_, AppState>,
 ) -> Result<Option<PortForwardState>, FlipErrorPayload> {
     state.pf.stop_rule(&rule_id, None).await.map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn start_ephemeral_local_forward(
+    session_id: String,
+    remote_host: String,
+    remote_port: u16,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<EphemeralForwardInfo, FlipErrorPayload> {
+    let Some((handle, epoch, host_id)) = state.sessions.get_ssh_handle_with_epoch(&session_id)
+    else {
+        return Err(FlipError::SshProtocol {
+            stage: "port_forward".into(),
+            message: "Terminal SSH session does not have an active connected transport".into(),
+        }
+        .to_payload());
+    };
+    let info = state
+        .pf
+        .start_ephemeral_local_forward(
+            session_id.clone(),
+            epoch,
+            host_id,
+            handle,
+            &remote_host,
+            remote_port,
+        )
+        .await
+        .map_err(map_err)?;
+    let _ = app.emit("ephemeral_pf_changed", &session_id);
+    Ok(info)
+}
+
+#[tauri::command]
+pub async fn stop_ephemeral_local_forward(
+    rule_id: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<bool, FlipErrorPayload> {
+    let stopped_sid = state
+        .pf
+        .stop_ephemeral_local_forward(&rule_id)
+        .await
+        .map_err(map_err)?;
+    if let Some(sid) = stopped_sid {
+        let _ = app.emit("ephemeral_pf_changed", &sid);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[tauri::command]
+pub fn list_session_ephemeral_forwards(
+    session_id: String,
+    state: State<'_, AppState>,
+) -> Vec<EphemeralForwardInfo> {
+    state.pf.list_ephemeral_forwards_for_session(&session_id)
 }
 
 // =========================================================================

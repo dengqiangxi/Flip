@@ -46,6 +46,7 @@ import {
   validateClientTmuxStartDir,
   validateClientTmuxWindowName,
 } from '../lib/tmuxHelpers';
+import type { AnimationPhase } from '../lib/useAnimatedPresence';
 
 export interface TmuxDrawerProps {
   mode: 'drawer' | 'modal';
@@ -55,6 +56,7 @@ export interface TmuxDrawerProps {
   sourcePrivateMode?: boolean;
   initialOpenCreate?: boolean;
   socketName?: string | null;
+  phase?: AnimationPhase;
   t: (key: I18nKey) => string;
   isZh: boolean;
   onAttachSession: (
@@ -86,6 +88,7 @@ export const TmuxDrawer: React.FC<TmuxDrawerProps> = ({
   sourcePrivateMode = false,
   initialOpenCreate = false,
   socketName,
+  phase = 'open',
   t,
   isZh,
   onAttachSession,
@@ -1020,14 +1023,17 @@ export const TmuxDrawer: React.FC<TmuxDrawerProps> = ({
     );
   }
 
+  const isExiting = phase === 'exiting';
   return (
     <div
-      className="inline-sftp-drawer"
+      className={`pane-blocks-drawer inline-sftp-drawer anim-drawer is-${phase}`}
+      aria-hidden={isExiting ? 'true' : undefined}
       style={{
         width: 390,
         maxWidth: '50%',
         display: 'flex',
         flexDirection: 'column',
+        pointerEvents: isExiting ? 'none' : undefined,
       }}
     >
       {body}

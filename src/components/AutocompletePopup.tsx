@@ -8,6 +8,7 @@ interface AutocompletePopupProps {
   left: number;
   top: number;
   placeAbove: boolean;
+  phase?: 'entering' | 'open' | 'exiting' | 'closed';
   t: (key: I18nKey) => string;
   onSelect: (item: AutocompleteItem) => void;
   onHover: (idx: number) => void;
@@ -27,11 +28,13 @@ export const AutocompletePopup: React.FC<AutocompletePopupProps> = ({
   left,
   top,
   placeAbove,
+  phase = 'open',
   t,
   onSelect,
   onHover,
 }) => {
   const listRef = useRef<HTMLDivElement | null>(null);
+  const isExiting = phase === 'exiting';
 
   useEffect(() => {
     const active = listRef.current?.querySelector('.ac-item.is-active') as HTMLElement | null;
@@ -42,10 +45,12 @@ export const AutocompletePopup: React.FC<AutocompletePopupProps> = ({
 
   return (
     <div
-      className={`ac-popup ${placeAbove ? 'is-above' : ''}`}
+      className={`ac-popup ${placeAbove ? 'is-above' : ''} anim-popover is-${phase}`}
+      aria-hidden={isExiting ? 'true' : undefined}
       style={{
         left,
         top,
+        pointerEvents: isExiting ? 'none' : undefined,
       }}
       onMouseDown={(e) => {
         e.preventDefault();
@@ -57,9 +62,14 @@ export const AutocompletePopup: React.FC<AutocompletePopupProps> = ({
           <button
             key={item.id}
             type="button"
+            disabled={isExiting}
             className={`ac-item ${idx === selectedIndex ? 'is-active' : ''}`}
-            onMouseEnter={() => onHover(idx)}
-            onClick={() => onSelect(item)}
+            onMouseEnter={() => {
+              if (!isExiting) onHover(idx);
+            }}
+            onClick={() => {
+              if (!isExiting) onSelect(item);
+            }}
           >
             <span className={`ac-kind ac-kind-${item.kind}`}>{KIND_LABEL[item.kind]}</span>
             <code className="ac-label truncate">{item.label}</code>

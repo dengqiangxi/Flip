@@ -12,6 +12,11 @@
   --ui-font-size: 13px;
   --term-padding: 12px;
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --dur-micro: 110ms;
+  --dur-fast: 150ms;
+  --dur-normal: 190ms;
 
   --ui-border: rgba(255, 255, 255, 0.072);
   --ui-border-strong: rgba(255, 255, 255, 0.14);
@@ -3424,3 +3429,209 @@ textarea:focus-visible {
   gap: 3px;
   font-size: 10px;
 }
+
+/* ============================================================================
+   v0.6.1 M3: Lightweight GPU-Composited Micro-Animations
+   Strict budget: transform & opacity only, <= 190ms, zero WebGL interference.
+   ============================================================================ */
+
+/* ---- Popovers & Menus (Autocomplete, Path Completion, Link Popover, CtxMenu, Ephemeral PF) ---- */
+.anim-popover {
+  animation: none !important;
+  transition:
+    opacity var(--dur-micro) var(--ease-spring),
+    transform var(--dur-micro) var(--ease-spring);
+  will-change: transform, opacity;
+}
+
+.anim-popover.is-entering {
+  opacity: 0;
+  transform: translate3d(0, -4px, 0) scale(0.985);
+}
+
+.anim-popover.is-open {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+}
+
+.anim-popover.is-exiting {
+  opacity: 0;
+  transform: translate3d(0, -3px, 0) scale(0.985);
+  transition:
+    opacity var(--dur-micro) var(--ease-exit),
+    transform var(--dur-micro) var(--ease-exit);
+  pointer-events: none !important;
+}
+
+/* Preserve translateY(-100%) baseline for above-cursor / above-statusbar popovers */
+.anim-popover.is-above.is-entering {
+  opacity: 0;
+  transform: translate3d(0, calc(-100% + 4px), 0) scale(0.985);
+}
+
+.anim-popover.is-above.is-open {
+  opacity: 1;
+  transform: translate3d(0, -100%, 0) scale(1);
+}
+
+.anim-popover.is-above.is-exiting {
+  opacity: 0;
+  transform: translate3d(0, calc(-100% + 3px), 0) scale(0.985);
+  pointer-events: none !important;
+}
+
+/* ---- Right Slide-In Drawers (InlineSftpDrawer, TmuxDrawer, Timeline, Logs) ---- */
+.anim-drawer {
+  animation: none !important;
+  transition:
+    transform var(--dur-normal) var(--ease-spring),
+    opacity var(--dur-fast) var(--ease-spring);
+  will-change: transform, opacity;
+}
+
+.anim-drawer.is-entering {
+  opacity: 0;
+  transform: translate3d(20px, 0, 0);
+}
+
+.anim-drawer.is-open {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+}
+
+.anim-drawer.is-exiting {
+  opacity: 0;
+  transform: translate3d(16px, 0, 0);
+  transition:
+    transform var(--dur-fast) var(--ease-exit),
+    opacity var(--dur-micro) var(--ease-exit);
+  pointer-events: none !important;
+}
+
+/* ---- Modals & Command Palette (Backdrop + Card + Queue Content Swap) ---- */
+.anim-modal-backdrop {
+  transition: opacity var(--dur-fast) var(--ease-spring);
+  will-change: opacity;
+}
+
+.anim-modal-backdrop.is-entering {
+  opacity: 0;
+}
+
+.anim-modal-backdrop.is-open {
+  opacity: 1;
+}
+
+.anim-modal-backdrop.is-exiting {
+  opacity: 0;
+  transition: opacity var(--dur-micro) var(--ease-exit);
+  pointer-events: none !important;
+}
+
+.anim-modal-card {
+  animation: none !important;
+  transition:
+    opacity var(--dur-fast) var(--ease-spring),
+    transform var(--dur-fast) var(--ease-spring);
+  will-change: transform, opacity;
+}
+
+.anim-modal-card.is-entering {
+  opacity: 0;
+  transform: translate3d(0, 6px, 0) scale(0.975);
+}
+
+.anim-modal-card.is-open {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+}
+
+.anim-modal-card.is-exiting {
+  opacity: 0;
+  transform: translate3d(0, 4px, 0) scale(0.985);
+  transition:
+    opacity var(--dur-micro) var(--ease-exit),
+    transform var(--dur-micro) var(--ease-exit);
+  pointer-events: none !important;
+}
+
+/* Flicker-free inner content swap when McpApprovalModal transitions between queued requests */
+.anim-content-swap {
+  animation: flipContentSwap var(--dur-fast) var(--ease-spring);
+}
+
+@keyframes flipContentSwap {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+/* ---- Toast Stack Bidirectional Enter / Exit ---- */
+.ui-toast.anim-toast {
+  animation: flipToastEnter var(--dur-fast) var(--ease-spring);
+  transition:
+    opacity var(--dur-fast) var(--ease-exit),
+    transform var(--dur-fast) var(--ease-exit);
+  will-change: transform, opacity;
+}
+
+.ui-toast.anim-toast.is-exiting {
+  opacity: 0;
+  transform: translate3d(16px, 0, 0) scale(0.98);
+}
+
+@keyframes flipToastEnter {
+  from {
+    opacity: 0;
+    transform: translate3d(14px, 0, 0) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+/* ---- Non-Terminal View Subtle Fade (never unmounts or fades active WebGL terminal) ---- */
+.anim-view-fade {
+  animation: flipViewFade 120ms var(--ease-spring);
+}
+
+@keyframes flipViewFade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* ---- Tactile Micro-Interactions & Locate-in-SFTP Row Highlight ---- */
+.btn-secondary:not(:disabled):active,
+.btn-ghost:not(:disabled):active,
+.btn-danger:not(:disabled):active,
+.icon-btn:not(:disabled):active,
+.statusbar-btn:not(:disabled):active,
+.term-link-action-btn:not(:disabled):active {
+  transform: scale(0.98);
+}
+
+.inline-sftp-row.is-highlighted {
+  background: color-mix(in srgb, var(--ui-accent) 22%, transparent);
+  box-shadow: inset 2px 0 0 var(--ui-accent);
+  animation: flipSftpRowPulse 1.4s var(--ease-spring);
+}
+
+@keyframes flipSftpRowPulse {
+  0% {
+    background: color-mix(in srgb, var(--ui-accent) 34%, transparent);
+  }
+  100% {
+    background: color-mix(in srgb, var(--ui-accent) 18%, transparent);
+  }
+}
+
