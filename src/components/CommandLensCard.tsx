@@ -120,87 +120,116 @@ export const CommandLensCard: React.FC<CommandLensCardProps> = ({
 
   return (
     <div className="pane-blocks-drawer pane-lens-drawer" onMouseDown={(e) => e.stopPropagation()}>
-      <div className="conn-log-header" style={{ gap: 8, flexWrap: 'wrap' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: 1 }}>
+      <div
+        className="conn-log-header"
+        style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
           <Table2 size={14} style={{ color: 'var(--ui-accent)', flexShrink: 0 }} />
-          <strong style={{ whiteSpace: 'nowrap' }}>{lensTitle}</strong>
+          <strong style={{ whiteSpace: 'nowrap', flexShrink: 0 }}>{lensTitle}</strong>
           {blk && (
             <>
               <span
                 className={`exit-pill ${blk.exitCode === null ? 'exit-running' : blk.exitCode === 0 ? 'exit-ok' : 'exit-err'}`}
+                style={{ flexShrink: 0 }}
               >
                 {blk.exitCode === null ? '…' : blk.exitCode}
               </span>
-              <code className="mono-xs truncate" style={{ maxWidth: 260 }} title={blk.command}>
+              <code
+                className="mono-xs truncate"
+                style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}
+                title={blk.command}
+              >
                 {blk.command}
               </code>
-              <span className="muted-text tabular-nums" style={{ fontSize: 11, whiteSpace: 'nowrap' }}>
+              <span
+                className="muted-text tabular-nums"
+                style={{ fontSize: 11, whiteSpace: 'nowrap', flexShrink: 0 }}
+              >
                 {blk.durationMs >= 1000
                   ? `${(blk.durationMs / 1000).toFixed(1)}s`
                   : `${blk.durationMs}ms`}
               </span>
             </>
           )}
-          {detail && !detail.outputEvicted && !detail.altScreen && (
-            <span className="mini-tag" style={{ whiteSpace: 'nowrap' }}>
-              {t('block.lensExactCapture')}
-            </span>
-          )}
-          {table && (
-            <span className="mini-tag" style={{ whiteSpace: 'nowrap' }}>
-              {table.rows.length} {t('block.lensRows')}
-            </span>
-          )}
-          {table && table.anomalyRowCount > 0 && (
-            <span className="cluster-badge tone-danger" style={{ whiteSpace: 'nowrap' }}>
-              <AlertTriangle size={11} />
-              {table.anomalyRowCount} {t('block.lensAnomalies')}
-            </span>
-          )}
-        </div>
-
-        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-          {blk && onFaultHandoff && (
-            <button
-              type="button"
-              className="btn-secondary btn-xs"
-              onClick={() => onFaultHandoff(blk.id)}
-            >
-              <Sparkles size={11} />
-              {t('ai.handoffBtn')}
-            </button>
-          )}
-          {blk && onCopyFaultContext && (
-            <button
-              type="button"
-              className="btn-ghost btn-xs"
-              title={t('ai.copyFaultContext')}
-              onClick={() => onCopyFaultContext(blk.id)}
-            >
-              <Copy size={11} />
-              {t('ai.copyFaultContext')}
-            </button>
-          )}
           <button
             type="button"
-            className={viewMode === 'table' ? 'btn-primary btn-xs' : 'btn-ghost btn-xs'}
-            disabled={!table}
-            onClick={() => setViewMode('table')}
+            className="btn-ghost btn-xs"
+            style={{ marginLeft: 'auto', flexShrink: 0 }}
+            onClick={onClose}
           >
-            <Table2 size={11} />
-            {t('block.lensTabTable')}
-          </button>
-          <button
-            type="button"
-            className={viewMode === 'raw' ? 'btn-primary btn-xs' : 'btn-ghost btn-xs'}
-            onClick={() => setViewMode('raw')}
-          >
-            <FileCode2 size={11} />
-            {t('block.lensTabRaw')}
-          </button>
-          <button type="button" className="btn-ghost btn-xs" onClick={onClose}>
             <X size={13} />
           </button>
+        </div>
+
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: 6,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 5 }}>
+            {detail && !detail.outputEvicted && !detail.altScreen && (
+              <span className="mini-tag" style={{ whiteSpace: 'nowrap' }}>
+                {t('block.lensExactCapture')}
+              </span>
+            )}
+            {table && (
+              <span className="mini-tag" style={{ whiteSpace: 'nowrap' }}>
+                {table.rows.length} {t('block.lensRows')}
+              </span>
+            )}
+            {table && table.anomalyRowCount > 0 && (
+              <span className="cluster-badge tone-danger" style={{ whiteSpace: 'nowrap' }}>
+                <AlertTriangle size={11} />
+                {table.anomalyRowCount} {t('block.lensAnomalies')}
+              </span>
+            )}
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 4 }}>
+            {blk && onFaultHandoff && (
+              <button
+                type="button"
+                className="btn-secondary btn-xs"
+                onClick={() => onFaultHandoff(blk.id)}
+              >
+                <Sparkles size={11} />
+                {t('ai.handoffBtn')}
+              </button>
+            )}
+            {blk && onCopyFaultContext && (
+              <button
+                type="button"
+                className="btn-ghost btn-xs"
+                title={t('ai.copyFaultContext')}
+                onClick={() => onCopyFaultContext(blk.id)}
+              >
+                <Copy size={11} />
+                {t('ai.copyFaultContext')}
+              </button>
+            )}
+            <button
+              type="button"
+              className={viewMode === 'table' ? 'btn-primary btn-xs' : 'btn-ghost btn-xs'}
+              disabled={!table}
+              onClick={() => setViewMode('table')}
+            >
+              <Table2 size={11} />
+              {t('block.lensTabTable')}
+            </button>
+            <button
+              type="button"
+              className={viewMode === 'raw' ? 'btn-primary btn-xs' : 'btn-ghost btn-xs'}
+              onClick={() => setViewMode('raw')}
+            >
+              <FileCode2 size={11} />
+              {t('block.lensTabRaw')}
+            </button>
+          </div>
         </div>
       </div>
 

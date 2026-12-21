@@ -4048,9 +4048,10 @@ export const App: React.FC = () => {
         e.shiftKey &&
         !e.ctrlKey &&
         !e.altKey &&
-        e.key.toLowerCase() === 'u'
+        (e.code === 'KeyU' || e.key.toLowerCase() === 'u')
       ) {
         e.preventDefault();
+        e.stopPropagation();
         handlePeekNextWaiting();
         return;
       }
@@ -4067,12 +4068,31 @@ export const App: React.FC = () => {
         return;
       }
       const target = e.target as HTMLElement | null;
+      const isXtermTextarea = Boolean(target?.classList?.contains('xterm-helper-textarea'));
       const isTextInput =
         target &&
         (target.tagName === 'INPUT' ||
           target.tagName === 'TEXTAREA' ||
           target.tagName === 'SELECT' ||
           target.isContentEditable);
+      // Park active pane (`Ctrl+Shift+ArrowDown`) must work when focus is inside xterm's helper textarea,
+      // while still avoiding regular form text inputs.
+      if (
+        !paletteOpen &&
+        !historyOpen &&
+        activeSectionRef.current === 'terminals' &&
+        (!isTextInput || isXtermTextarea) &&
+        e.ctrlKey &&
+        e.shiftKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        e.key === 'ArrowDown'
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        handleParkPane();
+        return;
+      }
       // Non-Cmd shortcuts (e.g. Ctrl+R / Alt+B) must not hijack text input fields
       if (isTextInput && !e.metaKey) return;
 
@@ -4243,18 +4263,6 @@ export const App: React.FC = () => {
       } else if (
         !paletteOpen &&
         !historyOpen &&
-        activeSectionRef.current === 'terminals' &&
-        e.ctrlKey &&
-        e.shiftKey &&
-        !e.metaKey &&
-        !e.altKey &&
-        e.key === 'ArrowDown'
-      ) {
-        e.preventDefault();
-        handleParkPane();
-      } else if (
-        !paletteOpen &&
-        !historyOpen &&
         e.metaKey &&
         e.altKey &&
         !e.shiftKey &&
@@ -4262,6 +4270,7 @@ export const App: React.FC = () => {
         (e.code === 'KeyL' || e.key.toLowerCase() === 'l')
       ) {
         e.preventDefault();
+        e.stopPropagation();
         void handleSelectionFaultHandoff();
       } else if (
         !paletteOpen &&
@@ -4270,9 +4279,10 @@ export const App: React.FC = () => {
         e.metaKey &&
         !e.shiftKey &&
         !e.altKey &&
-        e.key.toLowerCase() === 'p'
+        (e.code === 'KeyP' || e.key.toLowerCase() === 'p')
       ) {
         e.preventDefault();
+        e.stopPropagation();
         handleTogglePipActive();
       } else if (e.metaKey && !e.shiftKey && !e.altKey && e.key >= '1' && e.key <= '9') {
         const idx = Number(e.key) - 1;

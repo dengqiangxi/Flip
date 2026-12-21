@@ -964,6 +964,18 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         }
       }
 
+      // Let App-level Ctrl+Shift+ArrowDown (Park Pane) handle the event without sending `\x1b[1;6B` to the PTY.
+      if (
+        ev.type === 'keydown' &&
+        ev.ctrlKey &&
+        ev.shiftKey &&
+        !ev.metaKey &&
+        !ev.altKey &&
+        ev.key === 'ArrowDown'
+      ) {
+        return false;
+      }
+
       const isMod = ev.metaKey;
       if (isMod && ev.type === 'keydown') {
         const lower = ev.key.toLowerCase();
@@ -983,6 +995,9 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           ev.key === '-' ||
           ev.key === '_' ||
           ev.key === '0' ||
+          (ev.ctrlKey && !ev.shiftKey && !ev.altKey && (ev.code === 'KeyP' || lower === 'p')) ||
+          (ev.shiftKey && !ev.ctrlKey && !ev.altKey && (ev.code === 'KeyU' || lower === 'u')) ||
+          (ev.altKey && !ev.ctrlKey && !ev.shiftKey && (ev.code === 'KeyL' || lower === 'l')) ||
           (ev.altKey && ev.key.startsWith('Arrow')) ||
           (ev.shiftKey && ev.key === 'Enter') ||
           (ev.key >= '1' && ev.key <= '9')
