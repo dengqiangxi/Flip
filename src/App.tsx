@@ -285,6 +285,23 @@ export const App: React.FC = () => {
 
   // Interactive prompt queue (HostKey / Passphrase / Password / KbdInt / AuthMethod)
   const [promptQueue, setPromptQueue] = useState<AuthPromptRequest[]>([]);
+  // Buffer prompts that arrive from fast localhost/LAN SSH connections before `invoke(connectSshSession)`
+  // resolves and registers the session in `sessionsRef.current` (prevents silently dropping ChooseKey/HostKey).
+  const pendingEarlyPromptsRef = useRef<Map<string, { reqs: AuthPromptRequest[]; at: number }>>(
+    new Map(),
+  );
+  const flushEarlyPromptsForSession = useCallback((sessionId: string) => {
+    const entry = pendingEarlyPromptsRef.current.get(sessionId);
+    if (!entry) return;
+    pendingEarlyPromptsRef.current.delete(sessionId);
+    if (entry.reqs.length > 0) {
+      setPromptQueue((prev) => {
+        const existing = new Set(prev.map((p) => p.requestId));
+        const toAdd = entry.reqs.filter((r) => !existing.has(r.requestId));
+        return toAdd.length > 0 ? [...prev, ...toAdd] : prev;
+      });
+    }
+  }, []);
   // M6 / v0.5 interactive MCP authorization & write-operation confirmation queue (authoritative snapshotVersion)
   const [mcpApprovalQueue, setMcpApprovalQueue] = useState<McpApprovalRequest[]>([]);
   const approvalSnapshotVersionRef = useRef<number>(0);
@@ -494,7 +511,8 @@ export const App: React.FC = () => {
       const info = await connectSshSession(request);
       sessionsRef.current = { ...sessionsRef.current, [info.sessionId]: info };
       setSessions((prev) => ({ ...prev, [info.sessionId]: info }));
-      setConnectionLogs((prev) => ({ ...prev, [info.sessionId]: [] }));
+      setConnectionLogs((prev) => ({ ...prev, [info.sessionId]: prev[info.sessionId] ?? [] }));
+      flushEarlyPromptsForSession(info.sessionId);
       const matchedHost = request.hostId ? hosts.find((h) => h.id === request.hostId) : undefined;
       const pane: PaneNode = {
         kind: 'pane',
@@ -602,7 +620,8 @@ export const App: React.FC = () => {
         });
         sessionsRef.current = { ...sessionsRef.current, [info.sessionId]: info };
         setSessions((prev) => ({ ...prev, [info.sessionId]: info }));
-        setConnectionLogs((prev) => ({ ...prev, [info.sessionId]: [] }));
+        setConnectionLogs((prev) => ({ ...prev, [info.sessionId]: prev[info.sessionId] ?? [] }));
+        flushEarlyPromptsForSession(info.sessionId);
         const clearPending = (node: SplitNode): SplitNode => {
           if (node.kind === 'pane') {
             if (node.id !== paneId) return node;
@@ -790,8 +809,10 @@ export const App: React.FC = () => {
                 cols: target.cols,
                 rows: target.rows,
               });
+          sessionsRef.current = { ...sessionsRef.current, [info.sessionId]: info };
           setSessions((prev) => ({ ...prev, [info.sessionId]: info }));
-          setConnectionLogs((prev) => ({ ...prev, [info.sessionId]: [] }));
+          setConnectionLogs((prev) => ({ ...prev, [info.sessionId]: prev[info.sessionId] ?? [] }));
+          flushEarlyPromptsForSession(info.sessionId);
           return {
             kind: 'pane',
             id: nextUiId('pane'),
@@ -809,8 +830,10 @@ export const App: React.FC = () => {
             cols: target.cols,
             rows: target.rows,
           });
+          sessionsRef.current = { ...sessionsRef.current, [info.sessionId]: info };
           setSessions((prev) => ({ ...prev, [info.sessionId]: info }));
-          setConnectionLogs((prev) => ({ ...prev, [info.sessionId]: [] }));
+          setConnectionLogs((prev) => ({ ...prev, [info.sessionId]: prev[info.sessionId] ?? [] }));
+          flushEarlyPromptsForSession(info.sessionId);
           return {
             kind: 'pane',
             id: nextUiId('pane'),
@@ -1055,8 +1078,25 @@ export const App: React.FC = () => {
               (!req.sessionId ||
                 req.sessionId.startsWith('sftp-') ||
                 req.sessionId.startsWith('pf-'));
-            if (!ownedHere && !isMainNonTerminal) return;
-            setPromptQueue((prev) => [...prev, req]);
+            if (!ownedHere && !isMainNonTerminal) {
+              if (req.sessionId) {
+                const now = Date.now();
+                for (const [k, v] of pendingEarlyPromptsRef.current) {
+                  if (now - v.at > 15_000) pendingEarlyPromptsRef.current.delete(k);
+                }
+                const cur = pendingEarlyPromptsRef.current.get(req.sessionId);
+                if (cur) {
+                  cur.reqs.push(req);
+                  cur.at = now;
+                } else {
+                  pendingEarlyPromptsRef.current.set(req.sessionId, { reqs: [req], at: now });
+                }
+              }
+              return;
+            }
+            setPromptQueue((prev) =>
+              prev.some((p) => p.requestId === req.requestId) ? prev : [...prev, req],
+            );
           }),
           onShellEvent((ev) => {
             const { sessionId, event } = ev;
