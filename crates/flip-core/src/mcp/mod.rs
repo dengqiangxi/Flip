@@ -964,13 +964,133 @@ pub fn validate_loopback_http_headers(
     Ok(())
 }
 
+/// Strip zsh's `PROMPT_SP` partial-line end-of-line marker that zsh prints immediately before
+/// `precmd` hooks (and therefore inside `OSC 133;C ... OSC 133;D` block capture).
+///
+/// Zsh emits: `<SGR bold+reverse><% or #><SGR off><COLUMNS-1 spaces>\r<space(s)>\r`
+/// (optionally followed by SGR/EL/ED CSI resets). Stripping it prior to ANSI/CR processing
+/// preserves commands that did not emit a trailing newline (e.g. `printf "abc"`) without
+/// letting the `\r \r` erase column 0 or leave a stray `%` line that breaks strict Lenses.
+fn strip_zsh_prompt_sp_tail(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    let mut end = bytes.len();
+
+    // Helper: if `bytes[..pos]` ends with a single CSI sequence `ESC [ <params> <final>`,
+    // return `(esc_start, params_slice, final_byte)`.
+    fn pop_trailing_csi(buf: &[u8], pos: usize) -> Option<(usize, &[u8], u8)> {
+        if pos < 3 {
+            return None;
+        }
+        let final_b = buf[pos - 1];
+        if !(0x40..=0x7e).contains(&final_b) {
+            return None;
+        }
+        let mut p = pos - 1;
+        while p > 0 && (0x20..=0x3f).contains(&buf[p - 1]) {
+            p -= 1;
+        }
+        if p >= 2 && buf[p - 2] == 0x1b && buf[p - 1] == b'[' {
+            Some((p - 2, &buf[p..pos - 1], final_b))
+        } else {
+            None
+        }
+    }
+
+    // 1. Skip optional trailing SGR/EL/ED resets after the final `\r`.
+    while let Some((esc_start, _params, final_b)) = pop_trailing_csi(bytes, end) {
+        if matches!(final_b, b'm' | b'K' | b'J') {
+            end = esc_start;
+        } else {
+            break;
+        }
+    }
+
+    // 2. Expect `...\r<1+ spaces>\r` at the end.
+    if end == 0 || bytes[end - 1] != b'\r' {
+        return raw;
+    }
+    let mut pos = end - 1;
+    let sp2_end = pos;
+    while pos > 0 && bytes[pos - 1] == b' ' {
+        pos -= 1;
+    }
+    if pos == sp2_end || pos == 0 || bytes[pos - 1] != b'\r' {
+        return raw;
+    }
+    pos -= 1;
+
+    // 3. Expect `<1+ spaces>` padding emitted to push cursor to end of row.
+    let sp1_end = pos;
+    while pos > 0 && bytes[pos - 1] == b' ' {
+        pos -= 1;
+    }
+    if pos == sp1_end {
+        return raw;
+    }
+
+    // 4. Expect 1+ SGR sequences resetting inverse/bold after `%` or `#`.
+    let mut saw_post_sgr = false;
+    while let Some((esc_start, _params, final_b)) = pop_trailing_csi(bytes, pos) {
+        if final_b == b'm' {
+            saw_post_sgr = true;
+            pos = esc_start;
+        } else {
+            break;
+        }
+    }
+    if !saw_post_sgr || pos == 0 || !matches!(bytes[pos - 1], b'%' | b'#') {
+        return raw;
+    }
+    pos -= 1;
+
+    // 5. Expect 1+ SGR sequences before `%`/`#`, at least one enabling reverse/standout (`7`).
+    let mut saw_reverse_sgr = false;
+    while let Some((esc_start, params, final_b)) = pop_trailing_csi(bytes, pos) {
+        if final_b == b'm' {
+            if params.split(|&c| c == b';').any(|tok| tok == b"7") {
+                saw_reverse_sgr = true;
+            }
+            pos = esc_start;
+        } else {
+            break;
+        }
+    }
+    if !saw_reverse_sgr {
+        return raw;
+    }
+
+    &raw[..pos]
+}
+
 /// Strip ANSI CSI, OSC (7/133/1337/title), DCS/APC/PM/SOS, and 2-byte ESC sequences
-/// from terminal PTY output so AI MCP callers receive clean, readable text.
+/// from terminal PTY output so AI MCP callers and Command Lenses receive clean, readable text.
+/// Also handles zsh `PROMPT_SP` trailing markers, bare `\r` carriage-return line overwrites,
+/// CSI `K` (Erase in Line), and `\x08` backspace redraws.
 pub fn strip_ansi_and_osc(raw: &str) -> String {
+    let raw = strip_zsh_prompt_sp_tail(raw);
     let bytes = raw.as_bytes();
     let n = bytes.len();
-    let mut out = Vec::<u8>::with_capacity(n);
+    let mut out = String::with_capacity(n);
+    let mut line: Vec<char> = Vec::new();
+    let mut col: usize = 0;
+    let mut line_had_cr = false;
     let mut i = 0;
+
+    let flush_line = |out: &mut String, line: &mut Vec<char>, col: &mut usize, had_cr: &mut bool, push_nl: bool| {
+        if *had_cr {
+            while line.last() == Some(&' ') {
+                line.pop();
+            }
+        }
+        for ch in line.drain(..) {
+            out.push(ch);
+        }
+        if push_nl {
+            out.push('\n');
+        }
+        *col = 0;
+        *had_cr = false;
+    };
 
     while i < n {
         let b = bytes[i];
@@ -981,11 +1101,23 @@ pub fn strip_ansi_and_osc(raw: &str) -> String {
             match bytes[i + 1] {
                 // CSI: ESC [ params intermediates final(0x40..=0x7E)
                 b'[' => {
+                    let param_start = i + 2;
                     i += 2;
                     while i < n && !(0x40..=0x7e).contains(&bytes[i]) {
                         i += 1;
                     }
                     if i < n {
+                        let final_b = bytes[i];
+                        let params = &bytes[param_start..i];
+                        // Handle Erase in Line (`ESC[K`, `ESC[0K`, `ESC[2K`) used with `\r` redraws.
+                        if final_b == b'K' {
+                            if params.is_empty() || params == b"0" {
+                                line.truncate(col);
+                            } else if params == b"2" {
+                                line.clear();
+                                col = 0;
+                            }
+                        }
                         i += 1;
                     }
                 }
@@ -1015,42 +1147,57 @@ pub fn strip_ansi_and_osc(raw: &str) -> String {
             }
             continue;
         }
-        // Handle Backspace (0x08): erase previous UTF-8 character on the current line
+        // Handle Backspace (0x08): step back one character on the current line
         // so PTY/Readline right-margin redraws (e.g. `M\bM`) do not duplicate glyphs.
         if b == 0x08 {
-            if out.last().is_some_and(|&prev| prev != b'\n') {
-                while let Some(&last) = out.last() {
-                    if last == b'\n' {
-                        break;
-                    }
-                    out.pop();
-                    if (last & 0b1100_0000) != 0b1000_0000 {
-                        break;
-                    }
+            if col > 0 {
+                if col == line.len() {
+                    line.pop();
                 }
+                col -= 1;
             }
             i += 1;
             continue;
         }
-        // Normalize CRLF -> LF and drop bare CR / NUL / BEL / other C0 controls (keep LF & TAB)
+        // Normalize CRLF -> LF; treat bare CR as carriage return to column 0 on current line.
         if b == b'\r' {
             if i + 1 < n && bytes[i + 1] == b'\n' {
-                out.push(b'\n');
+                flush_line(&mut out, &mut line, &mut col, &mut line_had_cr, true);
                 i += 2;
             } else {
+                col = 0;
+                line_had_cr = true;
                 i += 1;
             }
             continue;
         }
-        if b < 0x20 && b != b'\n' && b != b'\t' {
+        if b == b'\n' {
+            flush_line(&mut out, &mut line, &mut col, &mut line_had_cr, true);
             i += 1;
             continue;
         }
-        out.push(b);
-        i += 1;
+        if b < 0x20 && b != b'\t' {
+            i += 1;
+            continue;
+        }
+        if let Some(ch) = raw[i..].chars().next() {
+            if col < line.len() {
+                line[col] = ch;
+            } else {
+                line.push(ch);
+            }
+            col += 1;
+            i += ch.len_utf8();
+        } else {
+            i += 1;
+        }
     }
 
-    String::from_utf8_lossy(&out).into_owned()
+    if !line.is_empty() {
+        flush_line(&mut out, &mut line, &mut col, &mut line_had_cr, false);
+    }
+
+    out
 }
 
 /// Clean `run_command` PTY output: slice strictly after `start_marker` (if captured) so
@@ -1542,6 +1689,39 @@ mod tests {
         assert_eq!(
             clean_run_command_output(timed_out_raw, Some(start_marker), end_marker, true),
             ""
+        );
+    }
+
+    #[test]
+    fn strip_ansi_removes_zsh_prompt_sp_and_handles_cr_progress_overwrites() {
+        // Real macOS zsh PROMPT_SP sequence emitted before precmd/OSC 133;D
+        let zsh_git_log = "\x1b[33m50eeaf7\x1b[m fix CR findings\r\n\
+            \x1b[33m5751536\x1b[m update docs\r\n\
+            \x1b[1m\x1b[7m%\x1b[27m\x1b[1m\x1b[0m                                        \r \r";
+        assert_eq!(
+            strip_ansi_and_osc(zsh_git_log),
+            "50eeaf7 fix CR findings\n5751536 update docs\n"
+        );
+
+        // Command without trailing newline must preserve column 0 when PROMPT_SP is stripped
+        let no_nl = "abc\x1b[1m\x1b[7m%\x1b[27m\x1b[1m\x1b[0m                    \r \r";
+        assert_eq!(strip_ansi_and_osc(no_nl), "abc");
+
+        // Root shell uses `#` in PROMPT_SP
+        let root_sp = "ok\r\n\x1b[1m\x1b[7m#\x1b[27m\x1b[1m\x1b[0m                    \r \r\x1b[K";
+        assert_eq!(strip_ansi_and_osc(root_sp), "ok\n");
+
+        // Custom PROMPT_EOL_MARK after CRLF is cleared cleanly by CR + space overwrite
+        let custom_mark = "ok\r\n\x1b[31m⏎\x1b[0m                    \r \r";
+        assert_eq!(strip_ansi_and_osc(custom_mark), "ok\n");
+
+        // Genuine trailing `%` output is preserved verbatim
+        assert_eq!(strip_ansi_and_osc("CPU usage: 95%\r\n"), "CPU usage: 95%\n");
+
+        // Bare `\r` progress overwrite + CSI `K` erase-to-EOL
+        assert_eq!(
+            strip_ansi_and_osc("Downloading 10%\rDownloading 100%...\rDone!\x1b[K\r\n"),
+            "Done!\n"
         );
     }
 

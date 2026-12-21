@@ -326,3 +326,29 @@ fn custom_lenses_support_all_three_parsers_override_precedence_and_reject_bad_re
         "oversized regex exceeding 256 KiB NFA limit must be rejected"
     );
 }
+
+#[test]
+fn zsh_prompt_sp_does_not_break_single_pane_git_log_lens() {
+    use flip_core::shell_integration::osc::{CoreOscTracker, ShellIntegrationStatus};
+
+    let mut tracker = CoreOscTracker::new(
+        "sess-zsh-git".into(),
+        None,
+        ShellIntegrationStatus::Injecting,
+    );
+    let b64_cmd = "Z2l0IGxvZyAtLW9uZWxpbmUgLW4gMg=="; // `git log --oneline -n 2`
+    let stream = format!(
+        "\x1b]133;A\x07$ \x1b]133;B\x07\
+         \x1b]1337;SetUserVar=flip_command={b64_cmd}\x07\
+         \x1b]133;C\x07\
+         \x1b[33m50eeaf7\x1b[m\x1b[33m (\x1b[m\x1b[1;36mHEAD\x1b[m\x1b[33m -> \x1b[m\x1b[1;32mmain\x1b[m\x1b[33m)\x1b[m fix CR findings\r\n\
+         \x1b[33m5751536\x1b[m docs update\r\n\
+         \x1b[1m\x1b[7m%\x1b[27m\x1b[1m\x1b[0m                                                  \r \r\
+         \x1b]133;D;0\x07"
+    );
+    tracker.feed(stream.as_bytes());
+    let blk = tracker.blocks.last().expect("block recorded");
+    assert_eq!(blk.command, "git log --oneline -n 2");
+    assert_eq!(blk.lens_kind, Some(ClusterLensKind::GitLog));
+    assert_eq!(blk.lens_row_count, Some(2));
+}

@@ -64,6 +64,7 @@ if [[ -z "${_FLIP_INTEGRATION_LOADED:-}" ]]; then
   autoload -Uz add-zsh-hook
   add-zsh-hook preexec _flip_preexec
   add-zsh-hook precmd _flip_precmd
+  precmd_functions=(_flip_precmd ${precmd_functions:#_flip_precmd})
   PS1=$'%{\e]133;B\a%}'"${PS1}"
 fi
 "#;
