@@ -7,6 +7,18 @@ use crate::store::{Store, new_uuid_v7, now_iso_utc};
 
 pub const MAX_HISTORY_COMMAND_LEN: usize = 4095;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryScope<'a> {
+    /// All history across local terminals, saved hosts, and batch commands.
+    All,
+    /// Strictly commands recorded for a single saved host (`host_id = ?`).
+    Host(&'a str),
+    /// Strictly local terminal commands (excludes remote hosts, ad-hoc SSH, and batch history).
+    LocalOnly,
+    /// Strictly commands recorded within a single session (`session_id = ?`, for ad-hoc SSH/serial).
+    Session(&'a str),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CommandHistoryRecord {
@@ -223,97 +235,179 @@ impl Store {
         host_id: Option<&str>,
         limit: usize,
     ) -> FlipResult<Vec<CommandHistoryRecord>> {
+        let scope = match host_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(hid) => HistoryScope::Host(hid),
+            None => HistoryScope::All,
+        };
+        self.search_command_history_scoped(query, scope, limit)
+    }
+
+    pub fn search_command_history_scoped(
+        &self,
+        query: Option<&str>,
+        scope: HistoryScope<'_>,
+        limit: usize,
+    ) -> FlipResult<Vec<CommandHistoryRecord>> {
         let cap = limit.clamp(1, 200) as i64;
         let q = query.map(str::trim).filter(|s| !s.is_empty());
         let fts_expr = q.map(sanitize_fts_query).filter(|s| !s.is_empty());
         let conn = self.conn.lock().unwrap();
 
+        let mapper = |r: &rusqlite::Row<'_>| -> rusqlite::Result<CommandHistoryRecord> {
+            Ok(CommandHistoryRecord {
+                id: r.get(0)?,
+                command: r.get(1)?,
+                host_id: r.get(2)?,
+                cwd: r.get(3)?,
+                exit_code: r.get(4)?,
+                duration_ms: r.get(5)?,
+                started_at: r.get(6)?,
+                source: r.get(7)?,
+                session_id: r.get(8)?,
+                shell: r.get(9)?,
+                environment: r.get(10)?,
+            })
+        };
+
         let mut out = Vec::new();
         if let Some(expr) = fts_expr {
-            let mut stmt = if host_id.is_some() {
-                conn.prepare(
-                    "SELECT h.id, h.command, h.host_id, h.cwd, h.exit_code, h.duration_ms, h.started_at, h.source, h.session_id, h.shell, h.environment
-                     FROM command_history h
-                     INNER JOIN command_history_fts f ON f.rowid = h.rowid
-                     WHERE f.command MATCH ?1 AND h.host_id = ?2
-                     ORDER BY h.rowid DESC LIMIT ?3",
-                )
-            } else {
-                conn.prepare(
-                    "SELECT h.id, h.command, h.host_id, h.cwd, h.exit_code, h.duration_ms, h.started_at, h.source, h.session_id, h.shell, h.environment
-                     FROM command_history h
-                     INNER JOIN command_history_fts f ON f.rowid = h.rowid
-                     WHERE f.command MATCH ?1
-                     ORDER BY h.rowid DESC LIMIT ?2",
-                )
-            }
-            .map_err(|e| FlipError::Storage(e.to_string()))?;
-
-            let mapper = |r: &rusqlite::Row<'_>| -> rusqlite::Result<CommandHistoryRecord> {
-                Ok(CommandHistoryRecord {
-                    id: r.get(0)?,
-                    command: r.get(1)?,
-                    host_id: r.get(2)?,
-                    cwd: r.get(3)?,
-                    exit_code: r.get(4)?,
-                    duration_ms: r.get(5)?,
-                    started_at: r.get(6)?,
-                    source: r.get(7)?,
-                    session_id: r.get(8)?,
-                    shell: r.get(9)?,
-                    environment: r.get(10)?,
-                })
-            };
-
-            let rows = if let Some(hid) = host_id {
-                stmt.query_map(params![expr, hid, cap], mapper)
-            } else {
-                stmt.query_map(params![expr, cap], mapper)
-            }
-            .map_err(|e| FlipError::Storage(e.to_string()))?;
-
-            for r in rows {
-                out.push(r.map_err(|e| FlipError::Storage(e.to_string()))?);
+            match scope {
+                HistoryScope::Host(hid) => {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT h.id, h.command, h.host_id, h.cwd, h.exit_code, h.duration_ms, h.started_at, h.source, h.session_id, h.shell, h.environment
+                             FROM command_history h
+                             INNER JOIN command_history_fts f ON f.rowid = h.rowid
+                             WHERE f.command MATCH ?1 AND h.host_id = ?2
+                             ORDER BY h.rowid DESC LIMIT ?3",
+                        )
+                        .map_err(|e| FlipError::Storage(e.to_string()))?;
+                    let rows = stmt
+                        .query_map(params![expr, hid, cap], mapper)
+                        .map_err(|e| FlipError::Storage(e.to_string()))?;
+                    for r in rows {
+                        out.push(r.map_err(|e| FlipError::Storage(e.to_string()))?);
+                    }
+                }
+                HistoryScope::LocalOnly => {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT h.id, h.command, h.host_id, h.cwd, h.exit_code, h.duration_ms, h.started_at, h.source, h.session_id, h.shell, h.environment
+                             FROM command_history h
+                             INNER JOIN command_history_fts f ON f.rowid = h.rowid
+                             WHERE f.command MATCH ?1
+                               AND h.host_id IS NULL
+                               AND h.source != 'batch'
+                               AND (h.environment = 'local' OR h.environment IS NULL)
+                             ORDER BY h.rowid DESC LIMIT ?2",
+                        )
+                        .map_err(|e| FlipError::Storage(e.to_string()))?;
+                    let rows = stmt
+                        .query_map(params![expr, cap], mapper)
+                        .map_err(|e| FlipError::Storage(e.to_string()))?;
+                    for r in rows {
+                        out.push(r.map_err(|e| FlipError::Storage(e.to_string()))?);
+                    }
+                }
+                HistoryScope::Session(sid) => {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT h.id, h.command, h.host_id, h.cwd, h.exit_code, h.duration_ms, h.started_at, h.source, h.session_id, h.shell, h.environment
+                             FROM command_history h
+                             INNER JOIN command_history_fts f ON f.rowid = h.rowid
+                             WHERE f.command MATCH ?1 AND h.session_id = ?2 AND h.source != 'batch'
+                             ORDER BY h.rowid DESC LIMIT ?3",
+                        )
+                        .map_err(|e| FlipError::Storage(e.to_string()))?;
+                    let rows = stmt
+                        .query_map(params![expr, sid, cap], mapper)
+                        .map_err(|e| FlipError::Storage(e.to_string()))?;
+                    for r in rows {
+                        out.push(r.map_err(|e| FlipError::Storage(e.to_string()))?);
+                    }
+                }
+                HistoryScope::All => {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT h.id, h.command, h.host_id, h.cwd, h.exit_code, h.duration_ms, h.started_at, h.source, h.session_id, h.shell, h.environment
+                             FROM command_history h
+                             INNER JOIN command_history_fts f ON f.rowid = h.rowid
+                             WHERE f.command MATCH ?1
+                             ORDER BY h.rowid DESC LIMIT ?2",
+                        )
+                        .map_err(|e| FlipError::Storage(e.to_string()))?;
+                    let rows = stmt
+                        .query_map(params![expr, cap], mapper)
+                        .map_err(|e| FlipError::Storage(e.to_string()))?;
+                    for r in rows {
+                        out.push(r.map_err(|e| FlipError::Storage(e.to_string()))?);
+                    }
+                }
             }
         } else {
-            let mut stmt = if host_id.is_some() {
-                conn.prepare(
-                    "SELECT id, command, host_id, cwd, exit_code, duration_ms, started_at, source, session_id, shell, environment
-                     FROM command_history WHERE host_id = ?1 ORDER BY rowid DESC LIMIT ?2",
-                )
-            } else {
-                conn.prepare(
-                    "SELECT id, command, host_id, cwd, exit_code, duration_ms, started_at, source, session_id, shell, environment
-                     FROM command_history ORDER BY rowid DESC LIMIT ?1",
-                )
-            }
-            .map_err(|e| FlipError::Storage(e.to_string()))?;
-
-            let mapper = |r: &rusqlite::Row<'_>| -> rusqlite::Result<CommandHistoryRecord> {
-                Ok(CommandHistoryRecord {
-                    id: r.get(0)?,
-                    command: r.get(1)?,
-                    host_id: r.get(2)?,
-                    cwd: r.get(3)?,
-                    exit_code: r.get(4)?,
-                    duration_ms: r.get(5)?,
-                    started_at: r.get(6)?,
-                    source: r.get(7)?,
-                    session_id: r.get(8)?,
-                    shell: r.get(9)?,
-                    environment: r.get(10)?,
-                })
-            };
-
-            let rows = if let Some(hid) = host_id {
-                stmt.query_map(params![hid, cap], mapper)
-            } else {
-                stmt.query_map(params![cap], mapper)
-            }
-            .map_err(|e| FlipError::Storage(e.to_string()))?;
-
-            for r in rows {
-                out.push(r.map_err(|e| FlipError::Storage(e.to_string()))?);
+            match scope {
+                HistoryScope::Host(hid) => {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT id, command, host_id, cwd, exit_code, duration_ms, started_at, source, session_id, shell, environment
+                             FROM command_history WHERE host_id = ?1 ORDER BY rowid DESC LIMIT ?2",
+                        )
+                        .map_err(|e| FlipError::Storage(e.to_string()))?;
+                    let rows = stmt
+                        .query_map(params![hid, cap], mapper)
+                        .map_err(|e| FlipError::Storage(e.to_string()))?;
+                    for r in rows {
+                        out.push(r.map_err(|e| FlipError::Storage(e.to_string()))?);
+                    }
+                }
+                HistoryScope::LocalOnly => {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT id, command, host_id, cwd, exit_code, duration_ms, started_at, source, session_id, shell, environment
+                             FROM command_history
+                             WHERE host_id IS NULL
+                               AND source != 'batch'
+                               AND (environment = 'local' OR environment IS NULL)
+                             ORDER BY rowid DESC LIMIT ?1",
+                        )
+                        .map_err(|e| FlipError::Storage(e.to_string()))?;
+                    let rows = stmt
+                        .query_map(params![cap], mapper)
+                        .map_err(|e| FlipError::Storage(e.to_string()))?;
+                    for r in rows {
+                        out.push(r.map_err(|e| FlipError::Storage(e.to_string()))?);
+                    }
+                }
+                HistoryScope::Session(sid) => {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT id, command, host_id, cwd, exit_code, duration_ms, started_at, source, session_id, shell, environment
+                             FROM command_history
+                             WHERE session_id = ?1 AND source != 'batch'
+                             ORDER BY rowid DESC LIMIT ?2",
+                        )
+                        .map_err(|e| FlipError::Storage(e.to_string()))?;
+                    let rows = stmt
+                        .query_map(params![sid, cap], mapper)
+                        .map_err(|e| FlipError::Storage(e.to_string()))?;
+                    for r in rows {
+                        out.push(r.map_err(|e| FlipError::Storage(e.to_string()))?);
+                    }
+                }
+                HistoryScope::All => {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT id, command, host_id, cwd, exit_code, duration_ms, started_at, source, session_id, shell, environment
+                             FROM command_history ORDER BY rowid DESC LIMIT ?1",
+                        )
+                        .map_err(|e| FlipError::Storage(e.to_string()))?;
+                    let rows = stmt
+                        .query_map(params![cap], mapper)
+                        .map_err(|e| FlipError::Storage(e.to_string()))?;
+                    for r in rows {
+                        out.push(r.map_err(|e| FlipError::Storage(e.to_string()))?);
+                    }
+                }
             }
         }
 
@@ -509,6 +603,100 @@ mod tests {
         assert_eq!(deleted_all, 1);
         assert!(store.search_command_history(None, None, 10).unwrap().is_empty());
         assert!(store.search_command_history(Some("nginx"), None, 10).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scoped_history_search_isolates_host_local_and_adhoc_session() {
+        let dir = std::env::temp_dir().join(format!("flip-hist-scope-{}", new_uuid_v7()));
+        let store = Store::open(
+            &FlipPaths::from_data_dir(dir.clone()),
+            Arc::new(InMemoryKeychain::default()),
+        )
+        .unwrap();
+
+        let make_blk = |sid: &str, hid: Option<&str>, cmd: &str, cwd: &str| CommandBlock {
+            id: new_uuid_v7(),
+            block_seq: 1,
+            session_id: sid.into(),
+            host_id: hid.map(str::to_string),
+            command: cmd.into(),
+            command_source: CommandSource::Osc1337,
+            cwd: cwd.into(),
+            exit_code: Some(0),
+            started_at: now_iso_utc(),
+            ended_at: Some(now_iso_utc()),
+            duration_ms: 10,
+            shell: Some("bash".into()),
+            secret_filtered: false,
+            ..Default::default()
+        };
+
+        store
+            .record_command_block_with_env(
+                &make_blk("s-es1", Some("host-es-1"), "cat setup-es.sh", "/root"),
+                Some("prod"),
+            )
+            .unwrap();
+        store
+            .record_command_block_with_env(
+                &make_blk("s-es2", Some("host-es-2"), "cat /data/project/tools-web/start.sh", "/root"),
+                Some("prod"),
+            )
+            .unwrap();
+        store
+            .record_command_block_with_env(
+                &make_blk("s-local", None, "cat /tmp/flip_v052_demo.md", "/Users/dev"),
+                Some("local"),
+            )
+            .unwrap();
+        store
+            .record_command_block_with_env(
+                &make_blk("s-adhoc", None, "cat /etc/redhat-release", "/root"),
+                Some("unknown"),
+            )
+            .unwrap();
+        store.record_batch_command("cat /etc/os-release", Some("prod")).unwrap();
+
+        // Host scope: strictly host-es-1 only
+        let h1 = store
+            .search_command_history_scoped(None, HistoryScope::Host("host-es-1"), 50)
+            .unwrap();
+        assert_eq!(h1.len(), 1);
+        assert_eq!(h1[0].command, "cat setup-es.sh");
+
+        let h1_fts = store
+            .search_command_history_scoped(Some("cat"), HistoryScope::Host("host-es-1"), 50)
+            .unwrap();
+        assert_eq!(h1_fts.len(), 1);
+        assert_eq!(h1_fts[0].command, "cat setup-es.sh");
+
+        // Local scope: strictly local terminal only (excludes remote hosts, ad-hoc SSH, and batch)
+        let loc = store
+            .search_command_history_scoped(None, HistoryScope::LocalOnly, 50)
+            .unwrap();
+        assert_eq!(loc.len(), 1);
+        assert_eq!(loc[0].command, "cat /tmp/flip_v052_demo.md");
+
+        let loc_fts = store
+            .search_command_history_scoped(Some("cat"), HistoryScope::LocalOnly, 50)
+            .unwrap();
+        assert_eq!(loc_fts.len(), 1);
+        assert_eq!(loc_fts[0].command, "cat /tmp/flip_v052_demo.md");
+
+        // Ad-hoc SSH session scope: strictly s-adhoc only
+        let adhoc = store
+            .search_command_history_scoped(None, HistoryScope::Session("s-adhoc"), 50)
+            .unwrap();
+        assert_eq!(adhoc.len(), 1);
+        assert_eq!(adhoc[0].command, "cat /etc/redhat-release");
+
+        // All scope: returns all 5 rows
+        let all = store
+            .search_command_history_scoped(None, HistoryScope::All, 50)
+            .unwrap();
+        assert_eq!(all.len(), 5);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

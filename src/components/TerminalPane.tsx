@@ -320,6 +320,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   isTabActiveRef.current = isTabActive;
   const hostIdRef = useRef<string | null>(sessionInfo?.hostId ?? null);
   hostIdRef.current = sessionInfo?.hostId ?? null;
+  const cwdRef = useRef<string | null>(sessionInfo?.cwd ?? null);
+  cwdRef.current = sessionInfo?.cwd ?? null;
   const lastProtectionToastAtRef = useRef<number>(0);
   const openLensCardRef = useRef<(blockId: string) => void>(() => {});
 
@@ -476,7 +478,9 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         dismissAutocomplete();
         return;
       }
-      const items = computeAutocompleteItems(typed, historyCacheRef.current, manual, 8);
+      const items = computeAutocompleteItems(typed, historyCacheRef.current, manual, 8, {
+        currentCwd: cwdRef.current,
+      });
       if (items.length === 0) {
         dismissAutocomplete();
         return;
@@ -524,35 +528,33 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     [evaluateAutocompleteNow],
   );
 
-  // Keep a lightweight per-pane history cache fresh for zero-latency autocomplete ranking
+  // Keep a strictly host/session-scoped history cache so autocomplete never suggests
+  // paths or commands from unrelated servers or local macOS inside a remote host.
   useEffect(() => {
-    if (settings.terminal.autocompleteEnabled === false) return;
+    historyCacheRef.current = [];
+    if (settings.terminal.autocompleteEnabled === false || !sessionInfo) return;
     let cancelled = false;
-    void searchCommandHistory('', sessionInfo?.hostId ?? null, 160)
-      .then((hostHist) => {
+    const req = sessionInfo.hostId
+      ? searchCommandHistory('', sessionInfo.hostId, 160)
+      : sessionInfo.kind === 'local'
+        ? searchCommandHistory('', null, 160, { localOnly: true })
+        : searchCommandHistory('', null, 160, { sessionId: sessionInfo.sessionId });
+    void req
+      .then((scopedHist) => {
         if (cancelled) return;
-        if (hostHist.length >= 40 || !sessionInfo?.hostId) {
-          historyCacheRef.current = hostHist;
-          return;
-        }
-        return searchCommandHistory('', null, 160).then((allHist) => {
-          if (cancelled) return;
-          const merged = [...hostHist];
-          const seen = new Set(hostHist.map((x) => x.command));
-          for (const rec of allHist) {
-            if (!seen.has(rec.command)) {
-              seen.add(rec.command);
-              merged.push(rec);
-            }
-          }
-          historyCacheRef.current = merged;
-        });
+        historyCacheRef.current = scopedHist;
       })
       .catch(() => {});
     return () => {
       cancelled = true;
     };
-  }, [sessionInfo?.hostId, commandBlocks.length, settings.terminal.autocompleteEnabled]);
+  }, [
+    sessionInfo?.sessionId,
+    sessionInfo?.hostId,
+    sessionInfo?.kind,
+    commandBlocks.length,
+    settings.terminal.autocompleteEnabled,
+  ]);
 
   useEffect(() => {
     if (!isPaneFocused || !isTabActive) {

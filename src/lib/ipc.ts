@@ -579,10 +579,13 @@ export function searchCommandHistory(
   query: string,
   hostId?: string | null,
   limit = 100,
+  options?: { localOnly?: boolean; sessionId?: string | null },
 ): Promise<CommandHistoryRecord[]> {
   return invoke<CommandHistoryRecord[]>('search_command_history', {
     query,
     hostId: hostId ?? null,
+    localOnly: options?.localOnly ?? false,
+    sessionId: options?.sessionId ?? null,
     limit,
   });
 }

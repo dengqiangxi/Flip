@@ -564,22 +564,60 @@ function tokenizeLine(input: string): {
   return { tokens, trailingSpace, currentToken };
 }
 
+export interface AutocompleteOptions {
+  currentCwd?: string | null;
+}
+
+function rankHistoryCandidates(
+  history: CommandHistoryRecord[],
+  currentCwd: string | null | undefined,
+  includeFailed: boolean,
+): CommandHistoryRecord[] {
+  const deduped: Array<{ rec: CommandHistoryRecord; tier: number; order: number }> = [];
+  const seen = new Set<string>();
+  const normCwd = currentCwd?.trim() || null;
+
+  for (let idx = 0; idx < history.length; idx += 1) {
+    const rec = history[idx];
+    const cmd = rec.command.trim();
+    if (!cmd || seen.has(cmd)) continue;
+    seen.add(cmd);
+    const failed = rec.exitCode !== null && rec.exitCode !== 0;
+    if (failed && !includeFailed) continue;
+    const sameCwd = Boolean(normCwd && rec.cwd && rec.cwd.trim() === normCwd);
+    const tier =
+      rec.exitCode === 0
+        ? sameCwd
+          ? 0
+          : 1
+        : rec.exitCode === null
+          ? sameCwd
+            ? 2
+            : 3
+          : 4;
+    deduped.push({ rec, tier, order: idx });
+  }
+
+  deduped.sort((a, b) => a.tier - b.tier || a.order - b.order);
+  return deduped.map((entry) => entry.rec);
+}
+
 export function computeAutocompleteItems(
   rawTyped: string,
   history: CommandHistoryRecord[],
   manualTrigger = false,
   maxItems = 8,
+  options?: AutocompleteOptions,
 ): AutocompleteItem[] {
+  const rankedHistory = rankHistoryCandidates(history, options?.currentCwd, manualTrigger);
   const typed = rawTyped.replace(/^\s+/, '');
   if (!typed) {
     if (!manualTrigger) return [];
-    // Manual Ctrl+Space on empty line shows recent unique history commands
-    const seen = new Set<string>();
+    // Manual Ctrl+Space on empty line shows recent unique history commands for this host
     const out: AutocompleteItem[] = [];
-    for (const h of history) {
+    for (const h of rankedHistory) {
       const cmd = h.command.trim();
-      if (!cmd || seen.has(cmd)) continue;
-      seen.add(cmd);
+      if (!cmd) continue;
       out.push({
         id: `hist:${cmd}`,
         label: cmd,
@@ -610,16 +648,14 @@ export function computeAutocompleteItems(
     results.push(item);
   };
 
-  // 1. Exact prefix matches from FTS5 Command History (high utility for repeating long commands)
+  // 1. Exact prefix matches from host-scoped Command History (same-cwd & exit 0 prioritized; failed skipped on auto-popup)
   if (typed.length >= 2) {
     const lowerTyped = typed.toLowerCase();
-    const seenHist = new Set<string>();
     let histAdded = 0;
-    for (const h of history) {
+    for (const h of rankedHistory) {
       const cmd = h.command.trim();
-      if (!cmd || cmd.length <= typed.length || seenHist.has(cmd)) continue;
+      if (!cmd || cmd.length <= typed.length) continue;
       if (cmd.toLowerCase().startsWith(lowerTyped)) {
-        seenHist.add(cmd);
         const delta = cmd.slice(typed.length);
         if (delta) {
           pushItem({

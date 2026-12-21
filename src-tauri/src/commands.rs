@@ -976,15 +976,29 @@ pub fn search_live_command_blocks(
 pub fn search_command_history(
     query: String,
     host_id: Option<String>,
+    local_only: Option<bool>,
+    session_id: Option<String>,
     limit: Option<usize>,
     state: State<'_, AppState>,
 ) -> Result<Vec<CommandHistoryRecord>, FlipErrorPayload> {
+    use flip_core::store::history::HistoryScope;
     let q = query.trim();
+    let host_trim = host_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let sess_trim = session_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let scope = if let Some(hid) = host_trim {
+        HistoryScope::Host(hid)
+    } else if local_only == Some(true) {
+        HistoryScope::LocalOnly
+    } else if let Some(sid) = sess_trim {
+        HistoryScope::Session(sid)
+    } else {
+        HistoryScope::All
+    };
     state
         .store
-        .search_command_history(
+        .search_command_history_scoped(
             if q.is_empty() { None } else { Some(q) },
-            host_id.as_deref(),
+            scope,
             limit.unwrap_or(100),
         )
         .map_err(map_err)
