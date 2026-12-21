@@ -98,6 +98,11 @@ Built on the same Rust cluster engine shared by GUI and MCP, Flip lets a single 
   - **Standard OSC 9 / 99 / 777 & OSC 7501**: Parses terminal notifications and program states (`working`/`waiting`/`done`/`failed`/`idle`) in Rust with secret redaction, 2s per-session rate limiting, private-session body masking, and a Settings toggle.
   - Non-zero exit codes surface an inline floating action bar (`AI Explain Error` routed through the redaction gate with bounded 16 KiB output, `Copy Error`, and secret-checked `Save as Snippet`).
   - Command Block drawer supports All / Structured / Failed filtering, keyword search, exact-OSC output previews, one-click Lens cards, and a 2-block LCS unified Diff viewer.
+- **Tab Path Completion, Host-Isolated Autocomplete & `⌘+Click` Smart Links**:
+  - **Inline `Tab` Path Completion Popup**: Context-aware file/directory completion for both local shells and remote SSH sessions (reusing each session's auxiliary SFTP channel with zero extra SSH channels), with keyboard/mouse navigation, smart POSIX quoting, and command history autocomplete strictly isolated by host/local/session (ranking `exit 0` same-`cwd` commands first).
+  - **`⌘+Click` Smart Links & Ephemeral Loopback Forwarding**: Wrapped-line, CJK/Emoji-accurate URL, loopback URL, file path (`:line:col`, Unicode, Retina `@2x`), and OSC 8 link detection with floating `⌘+Hover` pills and contextual action popovers (read-only text preview, SFTP locate/edit/download with private-mode confirmation, idle-guarded safe `cd`, and executable-blocked local open). Clicking a remote `localhost` / `127.0.0.1` / `0.0.0.0` / `[::1]` URL in SSH output starts a one-click session-scoped ephemeral loopback tunnel and opens the rewritten local URL in your browser without interrupting the terminal.
+  - **Built-in Image & PDF Preview (`⌘+Click`, up to 50 MiB)**: Clicking any local or remote SSH image (`PNG`, `JPEG`, `GIF`, `WebP`, `SVG`, `BMP`, `ICO`, `TIFF`, `AVIF`, `HEIC`/`HEIF`) or `PDF` document (≤ 50 MiB) opens a built-in lightbox directly—served zero-copy via a window-isolated, RAM-only `flip-preview://` protocol with HTTP `Range` support, magic-byte header validation, strict SVG CSP sandboxing, origin-isolated native macOS PDFKit rendering, zoom/pan/rotate/checkerboard/SVG-source controls, and automatic memory release on close.
+  - **GPU Micro-Animations & Connection Polish**: Presence-animated popovers, drawers, and modals honoring `prefers-reduced-motion`, buffered early SSH auth prompts and connection logs, and suppressed remote shell bootstrap echo.
 - **Host Asset Management & Deduplicated Imports**:
   - Favorites pinning, structured metadata (`notes`, `owner`, `purpose`), batch tag & governance editing, `~/.ssh/config` duplicate preview (`skip` / `merge` / `overwrite` preserving governance & non-SSH-config fields), and conflict precheck in both Dual-Pane SFTP and Inline SFTP Drawer.
 - **Multi-Window, Reload-Safe Split Layouts & Optional Menu-Bar Keep-Alive**:
@@ -107,7 +112,7 @@ Built on the same Rust cluster engine shared by GUI and MCP, Flip lets a single 
 ### 5. Rust Protocol Core & High-Throughput Terminal
 - **Modern SSH (`russh`)**: Password, public key (Ed25519 / ECDSA / RSA / legacy PKCS#1 / PKCS#8 / SEC1 / PuTTY PPK), keyboard-interactive (OTP/2FA), OpenSSH user certificates, `ssh-agent` (`IdentitiesOnly` + optional Agent Forwarding), 1Password & Secretive (Touch ID) agent auto-discovery, FIDO2 `sk-*` prompts, and **post-quantum key exchange (`mlkem768x25519-sha256`)** out of the box.
 - **Layered `known_hosts` Verification**: Built on `ssh-key` with `@revoked` hard-deny, `@cert-authority`, hashed hostnames, and logical destination host verification across up to 8-hop jump chains, SOCKS4/SOCKS5/HTTP CONNECT proxies, and OpenSSH `ProxyCommand` (`%h` / `%p` / `%r`).
-- **Lossless Backpressure & Shell Integration**: Binary Tauri 2 `ipc::Channel` streaming with ack-driven flow control, WebGL `xterm.js 6.0` (automatic DOM fallback), and OSC 133 / 7 / 1337 / 4545 shell integration (remote `exec` probe with **0-byte** fallback on bastion menus).
+- **Lossless Backpressure, Binary-Safe PTY & Shell Integration**: Binary Tauri 2 `ipc::Channel` streaming with ack-driven flow control, UTF-8 boundary-safe & panic-isolated OSC/ANSI sanitization (immune to raw binary terminal dumps such as `cat image.png`), WebGL `xterm.js 6.0` (automatic DOM fallback), and OSC 133 / 7 / 1337 / 4545 shell integration (remote `exec` probe with **0-byte** fallback on bastion menus).
 - **Beyond SSH**: Local Docker & Kubernetes Pod discovery and one-click `exec`, **Tailscale peer auto-discovery**, **pure-Rust `trzsz` in-terminal file transfer**, Local/Remote/Dynamic SOCKS5 port forwarding, Mosh UDP roaming, POSIX Serial console, and opt-in zero-agent remote host telemetry.
 - **Encrypted Split-Screen Recording & Offline Replay**: Default-OFF, encrypted `FLIPCAST1` recordings (XChaCha20-Poly1305 + HKDF seek sidecar), synchronized multi-pane playback theater, `asciicast v3` (`.cast`), and standalone offline HTML export.
 - **Precision Appearance System**: 4 composable UI styles (`Obsidian`, `Quartz`, `Tactile Braun`, `Zen Void`), built-in dark/light themes, custom JSON theme import/export, and bilingual UI (`zh-CN` / `en`).
@@ -124,19 +129,20 @@ Built on the same Rust cluster engine shared by GUI and MCP, Flip lets a single 
 ```text
 ┌──────────────────────────────────────────────────────────────────────┐
 │  Desktop UI (Tauri 2 WebView · React 19 · TypeScript · xterm.js 6.0) │
-│  Terminals · Cluster Workbench · AI Ops Center · ⌘K · SFTP · Tray    │
+│  Terminals · Cluster · AI Ops · ⌘K/⇧⌘F · Media Preview · SFTP · Tray │
 └───────────────────────────────▲──────────────────────────────────────┘
-                                │ Tauri IPC Commands + Raw Binary Channel
+                                │ Tauri IPC + Raw Binary Channel + flip-preview://
 ┌───────────────────────────────┴──────────────────────────────────────┐
 │  flip-core (Single-Process Rust Engine · Tokio)                      │
-│  ├─ SessionManager & SessionBuffer (ack backpressure, atomic attach) │
-│  ├─ ClusterEngine (Exec/PTY Runner, Lenses, Health, Patch/Rollback)  │
+│  ├─ SessionManager & Buffer (ack backpressure, aux SFTP & media)     │
+│  ├─ ClusterEngine (Exec/PTY Runner, 17 Lenses + Templates, Rollback) │
+│  ├─ RemoteTmuxManager (zero-pollution discovery, PTY+exec, identity) │
 │  ├─ RecoveryOrchestrator (macOS wake, zombie probe, 3-stage serial)  │
 │  ├─ SSH (russh + PQC + Jump Chains + Proxy) & Atomic/Resumable SFTP  │
 │  ├─ Environment Governance, Protection Modes & Redaction Engine      │
 │  ├─ Local PTY (portable-pty) · Mosh · Serial · Docker/K8s Discovery  │
-│  ├─ PortForwardManager (local / remote / built-in SOCKS5 server)     │
-│  ├─ ShellIntegration (OSC 133/7/1337/4545) & FTS5 Command History    │
+│  ├─ PortForwardManager (local / remote / ephemeral / SOCKS5 server)  │
+│  ├─ ShellIntegration (OSC 133/7/1337/4545) & FTS5 / Live Search      │
 │  ├─ Recorder / Split-Group Player (FLIPCAST1 / asciicast v3 / HTML)  │
 │  ├─ Vault (Keychain KEK + SQLite DEK + XChaCha20-Poly1305 AAD)       │
 │  ├─ Config Bundles (.flip) · iCloud E2EE Sync · Ed25519 Updater      │
@@ -240,12 +246,15 @@ All bindings are customizable with conflict detection in **Settings → Shortcut
 
 | Action | macOS Default |
 | :--- | :--- |
-| Unified Command Palette (`@` `/` `!` `#` `>`) | `⌘K` |
+| Unified Command Palette (`/` `@` `!` `?` `#` `>`) | `⌘K` |
+| Cross-Session Live Block Search (incl. Parked / PiP) | `⇧⌘F` |
 | AI Terminal Assistant (BYO-Key, Redaction Gate) | `⌘I` |
 | Handoff Selection / Last Block to AI | `⌥⌘L` |
 | Park Active Pane (Keep Running) | `⌃⇧↓` |
 | Toggle Picture-in-Picture Floating Terminal | `⌃⌘P` |
 | Peek Next Waiting (Approvals / Auth / Panes) | `⇧⌘U` |
+| Open Link / Preview Image & PDF (≤ 50 MiB) / Forward Loopback | `⌘+Click` |
+| Inline Path Completion Popup (Local & SSH) | `Tab` |
 | New Tab / New Window | `⌘T` / `⌘⇧N` |
 | Close Pane / Tab | `⌘W` |
 | Split Right (Vertical) | `⌘D` |
@@ -269,7 +278,8 @@ All bindings are customizable with conflict detection in **Settings → Shortcut
 - [x] **v0.5.1 Parked Panes, PiP, Wave-2 Ops Lenses & Event-Driven MCP Wait**: Standard OSC 9/99/777 notifications & OSC 7501 program status (redacted, rate-limited, private-masked), attention-sorted Parked Panes (`⌃⇧↓`), draggable interactive Picture-in-Picture overlay (`⌃⌘P`), `⇧⌘U` Peek Next Waiting, 7 Wave-2 built-in ops Command Lenses + 3 cluster presets + linear-time ReDoS-safe declarative custom lenses with live tester, `⌥⌘L` terminal selection fault context handoff, and event-driven MCP `wait_for_session` (35 Tools)
 - [x] **v0.5.2 Rich Output Cards, Cross-Session Live Block Search & Ops Lens Templates**: Pure-React Unified/Split Diff viewer (`git diff` Lens #17), XSS-safe Markdown & offline strict Mermaid renderer, cross-session live command block search (`⌘K ?` / `⇧⌘F`) across tabs/splits/Parked Panes/PiP, and 8 built-in ops custom lens templates with live preview
 - [x] **v0.6.0 Remote `tmux` Session Management**: Zero-daemon remote `tmux` discovery, creation, safe `request_pty + exec` attach, read-only observer (`-r -E`), graceful detach with pre-disconnect liveness verification, dual-layer SSH + `tmux` server/session identity-verified reconnect, workspace confirmation restore, inheritable host config, and unified anti-injection & privacy guards
-- [ ] **v0.6.1+ `tmux` MCP Governance, OSC Compatibility & Cross-Platform**: Controlled MCP `tmux_*` tools with explicit forced-approval guards (`v0.6.1`), real-`tmux` multi-pane OSC verification (`v0.6.2`), `tmux -CC` native tab/pane mapping (`v0.7.0`), cross-platform E2EE sync (Git / WebDAV / S3), native FIDO2/SK direct signing, GSSAPI/Kerberos, and Linux / Windows ports
+- [x] **v0.6.1 Terminal UX Polish, Smart Links & Built-in Media Preview**: Inline `Tab` path completion popup (Local + SSH aux-SFTP reuse), strictly host/local/session-isolated autocomplete ranking, `⌘+Click` wrapped/OSC 8 link actions, one-click SSH ephemeral loopback port forwarding, built-in ≤ 50 MiB Image & PDF lightbox preview over zero-copy window-isolated `flip-preview://` (magic-byte validation, HTTP `Range`, SVG CSP sandbox, native PDFKit), GPU micro-animations, early SSH auth-prompt/log buffering, and binary PTY output crash hardening
+- [ ] **v0.6.2+ `tmux` MCP Governance, OSC Compatibility & Cross-Platform**: Controlled MCP `tmux_*` tools with explicit forced-approval guards, real-`tmux` multi-pane OSC verification, `tmux -CC` native tab/pane mapping, cross-platform E2EE sync (Git / WebDAV / S3), native FIDO2/SK direct signing, GSSAPI/Kerberos, and Linux / Windows ports
 
 ---
 
