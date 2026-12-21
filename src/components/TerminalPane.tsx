@@ -108,6 +108,7 @@ export interface TerminalPaneHandle {
   getTotalReceivedBytes: () => number;
   getRecentText: () => string;
   getSelectedText: () => string;
+  getSelectionWithRange: () => { text: string; startLine?: number; endLine?: number };
   subscribeRawChunk: (cb: (text: string) => void) => () => void;
 }
 
@@ -1229,6 +1230,15 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       getTotalReceivedBytes: () => receivedBytesRef.current,
       getRecentText: () => recentTextRef.current,
       getSelectedText: () => term.getSelection(),
+      getSelectionWithRange: () => {
+        const text = term.getSelection();
+        const pos = term.getSelectionPosition();
+        return {
+          text,
+          startLine: pos ? pos.start.y + 1 : undefined,
+          endLine: pos ? pos.end.y + 1 : undefined,
+        };
+      },
       subscribeRawChunk: (cb: (text: string) => void) => {
         chunkListenersRef.current.add(cb);
         return () => {
@@ -2120,6 +2130,67 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
             <span className="ctx-item-label"><Copy size={12} /> {t('pane.ctxCopy')}</span>
             <kbd className="ctx-kbd">⌘C</kbd>
           </button>
+          {termCtxMenu.hasSelection && (
+            <>
+              <button
+                type="button"
+                className="ui-ctx-item"
+                onClick={() => {
+                  const sel = termRef.current?.getSelection() ?? '';
+                  const pos = termRef.current?.getSelectionPosition();
+                  setTermCtxMenu(null);
+                  if (!sel.trim()) return;
+                  void buildFaultHandoff({
+                    kind: 'terminal_selection',
+                    sessionId,
+                    selection: sel,
+                    startLine: pos ? pos.start.y + 1 : null,
+                    endLine: pos ? pos.end.y + 1 : null,
+                  })
+                    .then((bundle) => {
+                      onFaultHandoff?.(bundle);
+                    })
+                    .catch((err) => {
+                      onNotify?.((err as { detail?: string })?.detail || String(err), 'danger');
+                    });
+                }}
+              >
+                <span className="ctx-item-label">
+                  <Sparkles size={12} /> {t('pane.ctxAiTroubleshootSelection')}
+                </span>
+                <kbd className="ctx-kbd">⌥⌘L</kbd>
+              </button>
+              <button
+                type="button"
+                className="ui-ctx-item"
+                onClick={() => {
+                  const sel = termRef.current?.getSelection() ?? '';
+                  const pos = termRef.current?.getSelectionPosition();
+                  setTermCtxMenu(null);
+                  if (!sel.trim()) return;
+                  void buildFaultHandoff({
+                    kind: 'terminal_selection',
+                    sessionId,
+                    selection: sel,
+                    startLine: pos ? pos.start.y + 1 : null,
+                    endLine: pos ? pos.end.y + 1 : null,
+                  })
+                    .then((bundle) => {
+                      void clipboardWriteText(bundle.markdown);
+                      onNotify?.(t('handoff.selectionCopied'), 'ok');
+                    })
+                    .catch((err) => {
+                      onNotify?.((err as { detail?: string })?.detail || String(err), 'danger');
+                    });
+                  termRef.current?.focus();
+                }}
+              >
+                <span className="ctx-item-label">
+                  <Copy size={12} /> {t('pane.ctxCopyRedactedContext')}
+                </span>
+              </button>
+            </>
+          )}
           <button
             type="button"
             className="ui-ctx-item"

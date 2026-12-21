@@ -1618,6 +1618,15 @@ pub enum FaultHandoffSource {
         #[serde(default, rename = "hostTargetKeys")]
         host_target_keys: Vec<String>,
     },
+    TerminalSelection {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        selection: String,
+        #[serde(default, rename = "startLine")]
+        start_line: Option<usize>,
+        #[serde(default, rename = "endLine")]
+        end_line: Option<usize>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1877,6 +1886,96 @@ pub fn build_fault_handoff_bundle(
                 output_truncated: detail.output_truncated || local_trunc,
                 output_evicted: detail.output_evicted,
                 alt_screen: detail.alt_screen,
+                private_session: info.private_mode,
+                included_ops_knowledge,
+                redaction_hits: collect_hits(hit_counts),
+                byte_len,
+            })
+        }
+        FaultHandoffSource::TerminalSelection {
+            session_id,
+            selection,
+            start_line,
+            end_line,
+        } => {
+            if selection.trim().is_empty() {
+                return Err(FlipError::InvalidArgument(
+                    "terminal selection cannot be empty".into(),
+                ));
+            }
+            let info = sessions.get_session(&session_id)?;
+            let env = info
+                .host_id
+                .as_deref()
+                .and_then(|hid| store.resolve_host_governance(hid).ok())
+                .map(|g| g.environment.as_str().to_string());
+
+            let cwd_red = redact_text(info.cwd.as_deref().unwrap_or(""), &[]);
+            merge_redaction_hits(&mut hit_counts, &cwd_red.hits);
+
+            let mut knowledge_section = String::new();
+            let mut included_ops_knowledge = false;
+            if let Some(ref hid) = info.host_id
+                && let Ok(mut k) = store.resolve_host_ops_knowledge(hid)
+            {
+                redact_resolved_host_knowledge(&mut k);
+                let brief = format_ops_knowledge_brief(&k);
+                if !brief.is_empty() {
+                    included_ops_knowledge = true;
+                    let (bounded_brief, _) = truncate_preserving_redaction(&brief, 4096);
+                    knowledge_section = format!("## Host Ops Knowledge\n{bounded_brief}\n\n");
+                }
+            }
+
+            let line_range_note = match (start_line, end_line) {
+                (Some(s), Some(e)) => format!("L{s}–L{e}"),
+                (Some(s), None) => format!("L{s}+"),
+                _ => "selection".into(),
+            };
+
+            let header = format!(
+                "# Fault Context (Terminal Selection)\n\
+                 - Host: {} (env: {})\n\
+                 - CWD: `{}`\n\
+                 - Range: {}\n\
+                 - Capture Flags: exactOsc=false, private={}\n\n\
+                 {knowledge_section}",
+                info.title,
+                env.as_deref().unwrap_or("local/unknown"),
+                if cwd_red.redacted_text.is_empty() {
+                    "(unknown)"
+                } else {
+                    cwd_red.redacted_text.as_str()
+                },
+                line_range_note,
+                info.private_mode,
+            );
+            let inner_budget = MAX_FAULT_HANDOFF_BYTES
+                .saturating_sub(header.len())
+                .saturating_sub(80);
+            let (wrapped_sel, local_trunc) =
+                wrap_untrusted_terminal_output(&selection, inner_budget, &mut hit_counts);
+
+            let context_text = format!("{header}{wrapped_sel}");
+            let markdown = context_text.clone();
+            let byte_len = context_text.len();
+            let suggested_question = format!(
+                "Analyze this terminal selection from `{}` ({line_range_note}), identify the root cause, and suggest safe read-only verification steps.",
+                info.title.chars().take(60).collect::<String>()
+            );
+
+            Ok(FaultHandoffBundle {
+                source_kind: "terminal_selection".into(),
+                title: format!("{} · {}", info.title, line_range_note),
+                suggested_question,
+                context_text,
+                markdown,
+                host_label: Some(info.title),
+                environment: env,
+                exact_osc: false,
+                output_truncated: local_trunc,
+                output_evicted: false,
+                alt_screen: false,
                 private_session: info.private_mode,
                 included_ops_knowledge,
                 redaction_hits: collect_hits(hit_counts),

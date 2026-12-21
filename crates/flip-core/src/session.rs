@@ -78,6 +78,34 @@ pub enum SessionState {
     Closed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitForSessionCondition {
+    Prompt,
+    Idle,
+    Exit,
+    StatusChange,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WaitForSessionOutcome {
+    pub session_id: String,
+    pub satisfied: bool,
+    pub timed_out: bool,
+    pub reason: String,
+    pub session_state: SessionState,
+    pub shell_integration_active: bool,
+    pub at_idle_prompt: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_status: Option<ProgramStatusKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_status_message: Option<String>,
+    pub elapsed_ms: u64,
+    pub tail_output: String,
+    pub tail_truncated: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionInfo {
@@ -2868,6 +2896,184 @@ impl SessionManager {
             }
         }
         Ok((text, truncated))
+    }
+
+    /// Event-driven read-only wait for a terminal session condition (`prompt`, `idle`, `exit`,
+    /// or `status_change`) without polling or injecting characters (v0.5.1 M3).
+    pub async fn wait_for_session(
+        &self,
+        session_id: &str,
+        condition: WaitForSessionCondition,
+        idle_ms: u64,
+        deadline: Instant,
+        max_tail_bytes: usize,
+    ) -> FlipResult<WaitForSessionOutcome> {
+        let rt = self.get_runtime(session_id)?;
+        let started = Instant::now();
+        let idle_dur = Duration::from_millis(idle_ms.clamp(100, 60_000));
+        let tail_cap = max_tail_bytes.clamp(256, 65_536);
+
+        let (initial_finished_seq, initial_prog_status, initial_prog_updated_at) = {
+            let tracker = rt.osc_tracker.lock().unwrap();
+            let (st, _, ts) = tracker.program_status();
+            (tracker.last_finished_block_seq(), st, ts)
+        };
+
+        let status_notify = Arc::clone(&rt.status_notify);
+        let output_notify = rt.buffer.output_notify();
+        let shutdown = Arc::clone(&rt.shutdown);
+
+        let mut satisfied = false;
+        let mut timed_out = false;
+        let reason: String;
+
+        loop {
+            // Register notification listeners BEFORE inspecting state to avoid missed wakeups.
+            let status_fut = status_notify.notified();
+            let output_fut = output_notify.notified();
+            let shutdown_fut = shutdown.notified();
+            tokio::pin!(status_fut, output_fut, shutdown_fut);
+            status_fut.as_mut().enable();
+            output_fut.as_mut().enable();
+            shutdown_fut.as_mut().enable();
+
+            let state = rt.info.lock().unwrap().state;
+            let ended = matches!(
+                state,
+                SessionState::Exited | SessionState::Failed | SessionState::Closed
+            );
+
+            if ended {
+                satisfied = condition == WaitForSessionCondition::Exit;
+                reason = "session_ended".into();
+                break;
+            }
+
+            let mut wake_at = deadline;
+            match condition {
+                WaitForSessionCondition::Prompt => {
+                    let tracker = rt.osc_tracker.lock().unwrap();
+                    if tracker.is_at_idle_prompt() {
+                        satisfied = true;
+                        reason = "at_idle_prompt".into();
+                        break;
+                    }
+                    if !matches!(
+                        tracker.status,
+                        ShellIntegrationStatus::Active | ShellIntegrationStatus::Injecting
+                    ) {
+                        satisfied = false;
+                        reason = "shell_integration_inactive".into();
+                        break;
+                    }
+                }
+                WaitForSessionCondition::Idle => {
+                    let last_out = rt.buffer.last_output_at();
+                    let target_idle_at = last_out + idle_dur;
+                    if Instant::now() >= target_idle_at {
+                        satisfied = true;
+                        reason = "output_idle".into();
+                        break;
+                    }
+                    if target_idle_at < wake_at {
+                        wake_at = target_idle_at;
+                    }
+                }
+                WaitForSessionCondition::Exit => {
+                    let tracker = rt.osc_tracker.lock().unwrap();
+                    if tracker.last_finished_block_seq() > initial_finished_seq {
+                        satisfied = true;
+                        reason = "command_finished".into();
+                        break;
+                    }
+                }
+                WaitForSessionCondition::StatusChange => {
+                    let tracker = rt.osc_tracker.lock().unwrap();
+                    if tracker.last_finished_block_seq() > initial_finished_seq {
+                        satisfied = true;
+                        reason = "command_finished".into();
+                        break;
+                    }
+                    let (cur_st, _, cur_ts) = tracker.program_status();
+                    if (cur_st, cur_ts) != (initial_prog_status, initial_prog_updated_at)
+                        && matches!(
+                            cur_st,
+                            Some(
+                                ProgramStatusKind::Waiting
+                                    | ProgramStatusKind::Done
+                                    | ProgramStatusKind::Failed
+                            )
+                        )
+                    {
+                        satisfied = true;
+                        reason = "program_status_changed".into();
+                        break;
+                    }
+                }
+            }
+
+            if Instant::now() >= deadline {
+                timed_out = true;
+                reason = "timeout".into();
+                break;
+            }
+
+            tokio::select! {
+                _ = &mut status_fut => {}
+                _ = &mut output_fut => {}
+                _ = &mut shutdown_fut => {
+                    satisfied = condition == WaitForSessionCondition::Exit;
+                    reason = "session_ended".into();
+                    break;
+                }
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(wake_at)) => {}
+            }
+        }
+
+        let (session_state, is_private) = {
+            let info = rt.info.lock().unwrap();
+            (info.state, info.private_mode)
+        };
+        let (shell_integration_active, at_idle_prompt, program_status, program_status_message) = {
+            let tracker = rt.osc_tracker.lock().unwrap();
+            let (st, msg, _) = tracker.program_status();
+            (
+                tracker.is_active(),
+                tracker.is_at_idle_prompt(),
+                st,
+                if is_private { None } else { msg },
+            )
+        };
+
+        // Read bounded tail with slack, strip ANSI/OSC, redact BEFORE tail truncation
+        let (raw_bytes, _total, buf_trunc) = rt.buffer.peek_recent_bytes(tail_cap + 4096);
+        let raw_text = String::from_utf8_lossy(&raw_bytes);
+        let stripped = crate::mcp::strip_ansi_and_osc(&raw_text);
+        let redacted = crate::redact::redact_text(&stripped, &[]).redacted_text;
+        let (tail_output, local_trunc) = if redacted.len() > tail_cap {
+            let mut start = redacted.len() - tail_cap;
+            while start < redacted.len() && !redacted.is_char_boundary(start) {
+                start += 1;
+            }
+            (redacted[start..].to_string(), true)
+        } else {
+            (redacted, false)
+        };
+
+        Ok(WaitForSessionOutcome {
+            session_id: session_id.to_string(),
+            satisfied,
+            timed_out,
+            reason,
+            session_state,
+            shell_integration_active,
+            at_idle_prompt,
+            program_status,
+            program_status_message,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            tail_output,
+            tail_truncated: buf_trunc || local_trunc,
+        })
     }
 
     pub fn attach_session(&self, session_id: &str) -> FlipResult<AttachHandle> {

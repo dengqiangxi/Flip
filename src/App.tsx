@@ -54,6 +54,7 @@ import {
   selectNextWaitingTarget,
 } from './lib/parkedPanes';
 import {
+  buildFaultHandoff,
   cancelTrzsz,
   checkCursorOutsideWindow,
   checkForUpdates,
@@ -3627,6 +3628,49 @@ export const App: React.FC = () => {
     setAiModalOpen(true);
   }, []);
 
+  const handleSelectionFaultHandoff = useCallback(async () => {
+    const sid =
+      activeSectionRef.current === 'terminals'
+        ? activeSessionId
+        : (pipPaneRef.current?.sessionId ?? activeSessionId);
+    if (!sid) {
+      pushToast(t('handoff.noSelectionOrBlock'), 'info');
+      return;
+    }
+    const sel = paneHandlesRef.current.get(sid)?.getSelectionWithRange();
+    if (sel && sel.text.trim().length > 0) {
+      try {
+        const bundle = await buildFaultHandoff({
+          kind: 'terminal_selection',
+          sessionId: sid,
+          selection: sel.text,
+          startLine: sel.startLine ?? null,
+          endLine: sel.endLine ?? null,
+        });
+        handleOpenFaultHandoff(bundle);
+      } catch (err) {
+        pushToast((err as { detail?: string })?.detail || String(err), 'danger');
+      }
+      return;
+    }
+    const blks = commandBlocks[sid] ?? [];
+    const lastBlk = blks.length > 0 ? blks[blks.length - 1] : null;
+    if (lastBlk) {
+      try {
+        const bundle = await buildFaultHandoff({
+          kind: 'single_pane_block',
+          sessionId: sid,
+          blockId: lastBlk.id,
+        });
+        handleOpenFaultHandoff(bundle);
+      } catch (err) {
+        pushToast((err as { detail?: string })?.detail || String(err), 'danger');
+      }
+      return;
+    }
+    pushToast(t('handoff.noSelectionOrBlock'), 'info');
+  }, [activeSessionId, commandBlocks, handleOpenFaultHandoff, pushToast, t]);
+
   const handleConsumeInitialHandoff = useCallback(() => {
     setAiInitialHandoff(null);
   }, []);
@@ -4156,6 +4200,17 @@ export const App: React.FC = () => {
       } else if (
         !paletteOpen &&
         !historyOpen &&
+        e.metaKey &&
+        e.altKey &&
+        !e.shiftKey &&
+        !e.ctrlKey &&
+        (e.code === 'KeyL' || e.key.toLowerCase() === 'l')
+      ) {
+        e.preventDefault();
+        void handleSelectionFaultHandoff();
+      } else if (
+        !paletteOpen &&
+        !historyOpen &&
         e.ctrlKey &&
         e.metaKey &&
         !e.shiftKey &&
@@ -4206,6 +4261,7 @@ export const App: React.FC = () => {
     handleParkPane,
     handleTogglePipActive,
     handlePeekNextWaiting,
+    handleSelectionFaultHandoff,
   ]);
 
   const paletteCommands = useMemo<PaletteCommand[]>(() => {
@@ -4379,6 +4435,13 @@ export const App: React.FC = () => {
         shortcut: '⇧⌘U',
         keywords: 'peek next waiting attention approval 跳至最久等待 审批',
         run: () => handlePeekNextWaiting(),
+      },
+      {
+        id: 'selection-fault-handoff',
+        label: t('palette.selectionHandoff'),
+        shortcut: '⌥⌘L',
+        keywords: 'ai troubleshoot handoff selection context ops knowledge 选区 排障 交接',
+        run: () => void handleSelectionFaultHandoff(),
       },
       {
         id: 'toggle-parked-dock',
@@ -4703,6 +4766,7 @@ export const App: React.FC = () => {
     handleParkPane,
     handleTogglePipActive,
     handlePeekNextWaiting,
+    handleSelectionFaultHandoff,
   ]);
 
   const registerHandle = useCallback(

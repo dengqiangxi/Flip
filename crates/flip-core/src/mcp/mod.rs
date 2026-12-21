@@ -665,8 +665,16 @@ pub fn summarize_tool_params_allowlist(tool: &str, args: &serde_json::Value) -> 
             copy_str(&mut out, "cwd", 256);
             copy_bool(&mut out, "bringToFront");
         }
-        "close_session" | "focus_session" | "resize_session" | "read_terminal_output" => {
+        "close_session"
+        | "focus_session"
+        | "resize_session"
+        | "read_terminal_output"
+        | "wait_for_session" => {
             copy_str(&mut out, "sessionId", 128);
+            copy_str(&mut out, "until", 32);
+            copy_u64(&mut out, "idleMs");
+            copy_u64(&mut out, "timeoutSecs");
+            copy_u64(&mut out, "maxTailBytes");
             copy_u64(&mut out, "cols");
             copy_u64(&mut out, "rows");
             copy_u64(&mut out, "lines");

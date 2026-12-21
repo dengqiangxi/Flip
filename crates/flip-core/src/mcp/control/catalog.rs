@@ -112,6 +112,28 @@ impl McpRuntime {
                 }),
             },
             McpToolSpec {
+                name: "wait_for_session".into(),
+                description: "Event-driven read-only wait for a terminal session until an idle prompt, output quiet period, command/session exit, or OSC 7501 program status change. Never injects input; returns redacted bounded tail output.".into(),
+                scope: "sessions:read".into(),
+                read_only: true,
+                destructive: false,
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "required": ["sessionId"],
+                    "properties": {
+                        "sessionId": { "type": "string" },
+                        "until": {
+                            "type": "string",
+                            "enum": ["prompt", "idle", "exit", "status_change"],
+                            "description": "Wait condition: 'prompt' (idle shell prompt via OSC 133), 'idle' (output quiet for idleMs), 'exit' (command finish or session exit), or 'status_change' (OSC 7501 waiting/done/failed or command finish). Default 'idle'."
+                        },
+                        "idleMs": { "type": "integer", "minimum": 1000, "maximum": 60000, "description": "Quiet duration in ms for until='idle' (default 2000)" },
+                        "timeoutSecs": { "type": "integer", "minimum": 1, "maximum": 300, "description": "Maximum wait duration in seconds (default 30, max 300, bounded by RPC budget)" },
+                        "maxTailBytes": { "type": "integer", "minimum": 256, "maximum": 65536, "description": "Maximum redacted tail bytes returned (default 8192)" }
+                    }
+                }),
+            },
+            McpToolSpec {
                 name: "get_host_stats".into(),
                 description: "Collect live CPU, memory, root disk usage, load average, and uptime from an active SSH terminal session.".into(),
                 scope: "sessions:read".into(),

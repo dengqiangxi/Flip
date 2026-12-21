@@ -1147,6 +1147,11 @@ const zhCN = {
   'lenses.empty': '暂无自定义 Lens 规则。点击「新建自定义规则」为内部 CLI 工具配置结构化表格。',
   'lenses.sampleCmd': '样例命令',
   'lenses.sampleOut': '样例输出',
+  'pane.ctxAiTroubleshootSelection': 'AI 排障（附带主机与运维知识）',
+  'pane.ctxCopyRedactedContext': '复制脱敏上下文 (Markdown)',
+  'handoff.selectionCopied': '已复制脱敏排障上下文 (Markdown)',
+  'handoff.noSelectionOrBlock': '请先选中终端文本或执行命令后再使用 ⌥⌘L 交接',
+  'palette.selectionHandoff': '选区 / 最近命令 AI 排障交接',
 } as const;
 
 export type I18nKey = keyof typeof zhCN;
@@ -2298,6 +2303,11 @@ const en: Record<I18nKey, string> = {
   'lenses.empty': 'No custom lens rules yet. Add a rule for internal CLI tools using regex, delimited tables, or JSON paths.',
   'lenses.sampleCmd': 'Sample Command',
   'lenses.sampleOut': 'Sample Output',
+  'pane.ctxAiTroubleshootSelection': 'AI Troubleshoot (with Ops Knowledge)',
+  'pane.ctxCopyRedactedContext': 'Copy Redacted Context (Markdown)',
+  'handoff.selectionCopied': 'Copied redacted fault context (Markdown)',
+  'handoff.noSelectionOrBlock': 'Select terminal text or run a command before using ⌥⌘L handoff',
+  'palette.selectionHandoff': 'Handoff Selection / Last Block to AI',
 };
 
 const dict: Record<Locale, Record<I18nKey, string>> = {

@@ -1,9 +1,10 @@
 use std::collections::VecDeque;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 /// Default per-session ring buffer capacity (2 MiB, §6.2).
 pub const DEFAULT_RING_CAPACITY: usize = 2 * 1024 * 1024;
@@ -46,6 +47,7 @@ struct BufferInner {
     alt_screen_truncated: bool,
     scan_tail: Vec<u8>,
     attached_tx: Option<mpsc::UnboundedSender<OutputChunk>>,
+    last_output_at: Instant,
 }
 
 /// Thread-safe terminal session ring buffer guaranteeing atomic `attach()` snapshots
@@ -53,6 +55,7 @@ struct BufferInner {
 pub struct SessionBuffer {
     inner: Mutex<BufferInner>,
     event_seq: AtomicU64,
+    output_notify: Arc<Notify>,
 }
 
 impl SessionBuffer {
@@ -73,9 +76,19 @@ impl SessionBuffer {
                 alt_screen_truncated: false,
                 scan_tail: Vec::with_capacity(32),
                 attached_tx: None,
+                last_output_at: Instant::now(),
             }),
             event_seq: AtomicU64::new(0),
+            output_notify: Arc::new(Notify::new()),
         }
+    }
+
+    pub fn last_output_at(&self) -> Instant {
+        self.inner.lock().unwrap().last_output_at
+    }
+
+    pub fn output_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.output_notify)
     }
 
     pub fn next_event_seq(&self) -> u64 {
@@ -112,6 +125,7 @@ impl SessionBuffer {
         inner.output_seq += 1;
         let seq = inner.output_seq;
         inner.total_bytes_written += data.len() as u64;
+        inner.last_output_at = Instant::now();
 
         // Append into chunked ring, preserving only up to `cap_bytes`.
         if data.len() >= inner.cap_bytes {
@@ -178,6 +192,9 @@ impl SessionBuffer {
         } else {
             false
         };
+
+        drop(inner);
+        self.output_notify.notify_waiters();
 
         (seq, delivered)
     }

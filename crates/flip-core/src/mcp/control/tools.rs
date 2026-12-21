@@ -29,7 +29,7 @@ use crate::mcp::{
 };
 use crate::pty::LocalPtyOptions;
 use crate::recording::{list_session_logs, read_session_log_events};
-use crate::session::{SessionInputActor, SessionState};
+use crate::session::{SessionInputActor, SessionState, WaitForSessionCondition};
 use crate::sftp::{
     MAX_SAFE_INTEGRITY_BYTES, SftpConflictPolicy, SftpSafeWriteOptions, SftpWriteCaller,
 };
@@ -286,6 +286,63 @@ impl McpRuntime {
                             "ansiStripped": strip_ansi
                         }))
                     }
+                    Err(e) => McpControlRpcResponse::err("SESSION_ERROR", e.to_string()),
+                }
+            }
+            "wait_for_session" => {
+                let Some(sid) = args.get("sessionId").and_then(|v| v.as_str()) else {
+                    return McpControlRpcResponse::err("INVALID_ARGUMENT", "missing sessionId");
+                };
+                let condition = match args
+                    .get("until")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("idle")
+                {
+                    "prompt" => WaitForSessionCondition::Prompt,
+                    "idle" => WaitForSessionCondition::Idle,
+                    "exit" => WaitForSessionCondition::Exit,
+                    "status_change" => WaitForSessionCondition::StatusChange,
+                    other => {
+                        return McpControlRpcResponse::err(
+                            "INVALID_ARGUMENT",
+                            format!(
+                                "invalid wait_for_session 'until' value '{other}'; expected prompt|idle|exit|status_change"
+                            ),
+                        );
+                    }
+                };
+                let idle_ms = args
+                    .get("idleMs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(2000)
+                    .clamp(1_000, 60_000);
+                let timeout_secs = args
+                    .get("timeoutSecs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(30)
+                    .clamp(1, 300);
+                let max_tail_bytes = args
+                    .get("maxTailBytes")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| (v as usize).min(settings.max_output_bytes))
+                    .unwrap_or(8192)
+                    .clamp(256, 65_536);
+
+                // Release global exec concurrency permit while waiting so long read-only waits
+                // never starve other MCP calls.
+                drop(call_ctx.exec_permit.take());
+
+                let req_deadline = Instant::now() + Duration::from_secs(timeout_secs);
+                let effective_deadline = req_deadline.min(rpc_deadline);
+
+                match self
+                    .sessions
+                    .wait_for_session(sid, condition, idle_ms, effective_deadline, max_tail_bytes)
+                    .await
+                {
+                    Ok(outcome) => McpControlRpcResponse::success(
+                        serde_json::to_value(outcome).unwrap_or_default(),
+                    ),
                     Err(e) => McpControlRpcResponse::err("SESSION_ERROR", e.to_string()),
                 }
             }

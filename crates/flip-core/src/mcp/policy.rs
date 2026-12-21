@@ -102,6 +102,7 @@ pub fn classify_mcp_tool(tool: &str) -> McpToolAccessClass {
         "get_host"
         | "get_host_knowledge"
         | "read_terminal_output"
+        | "wait_for_session"
         | "get_host_stats"
         | "get_group_stats"
         | "focus_session"
@@ -905,6 +906,7 @@ pub fn resolve_mcp_targets(
             out.total_matched = 1;
         }
         "read_terminal_output"
+        | "wait_for_session"
         | "get_host_stats"
         | "focus_session"
         | "close_session"

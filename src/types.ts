@@ -2074,10 +2074,17 @@ export type FaultHandoffSource =
       kind: 'cluster_task';
       taskId: string;
       hostTargetKeys?: string[];
+    }
+  | {
+      kind: 'terminal_selection';
+      sessionId: string;
+      selection: string;
+      startLine?: number | null;
+      endLine?: number | null;
     };
 
 export interface FaultHandoffBundle {
-  sourceKind: 'single_pane_block' | 'cluster_task' | string;
+  sourceKind: 'single_pane_block' | 'cluster_task' | 'terminal_selection' | string;
   title: string;
   suggestedQuestion: string;
   contextText: string;
