@@ -231,6 +231,8 @@ export function getLensShortLabel(lens: ClusterLensKind): string {
       return 'git status';
     case 'git_log':
       return 'git log';
+    case 'git_diff':
+      return 'git diff';
     case 'terraform_plan':
       return 'terraform';
     case 'helm_releases':
@@ -270,6 +272,8 @@ export function getLensDisplayTitle(lens: ClusterLensKind): string {
       return 'Git Status';
     case 'git_log':
       return 'Git Log';
+    case 'git_diff':
+      return 'Git Diff';
     case 'terraform_plan':
       return 'Terraform Plan';
     case 'helm_releases':

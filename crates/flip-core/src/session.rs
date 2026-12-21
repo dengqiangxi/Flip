@@ -282,6 +282,47 @@ struct SessionRuntime {
     trzsz_hub: Arc<TrzszHub>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveBlockSearchQuery {
+    #[serde(default)]
+    pub query: String,
+    #[serde(default)]
+    pub only_failed: bool,
+    #[serde(default)]
+    pub only_anomalies: bool,
+    #[serde(default)]
+    pub lens_filter: Option<crate::cluster::command::ClusterLensKind>,
+    #[serde(default)]
+    pub include_private: bool,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveBlockSearchHit {
+    pub session_id: String,
+    pub session_title: String,
+    pub host_id: Option<String>,
+    pub private_session: bool,
+    pub block_id: String,
+    pub block_seq: u64,
+    pub command: String,
+    pub cwd: String,
+    pub exit_code: Option<i32>,
+    pub duration_ms: u64,
+    pub started_at: String,
+    pub ended_at: Option<String>,
+    pub lens_kind: Option<crate::cluster::command::ClusterLensKind>,
+    pub lens_row_count: Option<usize>,
+    pub lens_anomaly_count: Option<usize>,
+    pub output_evicted: bool,
+    pub output_truncated: bool,
+    pub match_source: String,
+    pub snippet: String,
+}
+
 const MAX_LIVE_LAYOUT_JSON_BYTES: usize = 512 * 1024;
 
 fn is_false(v: &bool) -> bool {
@@ -973,6 +1014,85 @@ impl SessionManager {
             ));
         };
         Ok(export_single_table_csv(table))
+    }
+
+    /// Read-only in-memory search across all live sessions (tabs, splits, Parked Panes, PiP).
+    ///
+    /// Security & privacy invariants (v0.5.2 M2):
+    /// - Private sessions are excluded unless `req.include_private == true`.
+    /// - Even when `include_private == true`, private sessions belonging to a different window
+    ///   than `caller_window` are strictly isolated.
+    /// - All searched texts & snippets are already redacted in `CoreOscTracker`.
+    pub fn search_live_command_blocks(
+        &self,
+        req: &LiveBlockSearchQuery,
+        caller_window: Option<&str>,
+    ) -> Vec<LiveBlockSearchHit> {
+        let q_lower = req.query.trim().to_lowercase();
+        let limit = req.limit.unwrap_or(50).clamp(1, 100);
+        let runtimes: Vec<Arc<SessionRuntime>> = self
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+
+        let mut all_hits: Vec<LiveBlockSearchHit> = Vec::new();
+
+        for rt in runtimes {
+            let info = rt.info.lock().unwrap().clone();
+            if info.private_mode {
+                if !req.include_private {
+                    continue;
+                }
+                if let Some(win) = caller_window {
+                    let owner = rt.owner_window.lock().unwrap().clone();
+                    if owner.as_deref() != Some(win) {
+                        continue;
+                    }
+                }
+            }
+
+            let matches = rt.osc_tracker.lock().unwrap().search_blocks(
+                &q_lower,
+                req.only_failed,
+                req.only_anomalies,
+                req.lens_filter,
+            );
+
+            for m in matches {
+                all_hits.push(LiveBlockSearchHit {
+                    session_id: info.session_id.clone(),
+                    session_title: info.title.clone(),
+                    host_id: info.host_id.clone(),
+                    private_session: info.private_mode,
+                    block_id: m.block.id,
+                    block_seq: m.block.block_seq,
+                    command: m.block.command,
+                    cwd: m.block.cwd,
+                    exit_code: m.block.exit_code,
+                    duration_ms: m.block.duration_ms,
+                    started_at: m.block.started_at,
+                    ended_at: m.block.ended_at,
+                    lens_kind: m.block.lens_kind,
+                    lens_row_count: m.block.lens_row_count,
+                    lens_anomaly_count: m.block.lens_anomaly_count,
+                    output_evicted: m.output_evicted,
+                    output_truncated: m.output_truncated,
+                    match_source: m.match_source,
+                    snippet: m.snippet,
+                });
+            }
+        }
+
+        all_hits.sort_by(|a, b| {
+            let ta = a.ended_at.as_deref().unwrap_or(&a.started_at);
+            let tb = b.ended_at.as_deref().unwrap_or(&b.started_at);
+            tb.cmp(ta).then_with(|| b.block_seq.cmp(&a.block_seq))
+        });
+        all_hits.truncate(limit);
+        all_hits
     }
 
     pub fn get_ssh_handle(&self, session_id: &str) -> Option<Arc<client::Handle<FlipSshHandler>>> {

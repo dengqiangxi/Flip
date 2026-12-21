@@ -2302,6 +2302,7 @@ export type ClusterLensKind =
   | 'open_files'
   | 'git_status'
   | 'git_log'
+  | 'git_diff'
   | 'terraform_plan'
   | 'helm_releases'
   | 'network_diag'
@@ -2347,6 +2348,47 @@ export interface CustomLensTestResult {
   parseStatus: ClusterParseStatus;
   table?: StructuredTable | null;
   message?: string | null;
+}
+
+export interface CustomLensTemplate {
+  id: string;
+  category: string;
+  descriptionZh: string;
+  descriptionEn: string;
+  sampleCommand: string;
+  sampleOutput: string;
+  rule: CustomLensRule;
+}
+
+export interface LiveBlockSearchQuery {
+  query?: string;
+  onlyFailed?: boolean;
+  onlyAnomalies?: boolean;
+  lensFilter?: ClusterLensKind | null;
+  includePrivate?: boolean;
+  limit?: number;
+}
+
+export interface LiveBlockSearchHit {
+  sessionId: string;
+  sessionTitle: string;
+  hostId?: string | null;
+  privateSession: boolean;
+  blockId: string;
+  blockSeq: number;
+  command: string;
+  cwd: string;
+  exitCode?: number | null;
+  durationMs: number;
+  startedAt: string;
+  endedAt?: string | null;
+  lensKind?: ClusterLensKind | null;
+  lensRowCount?: number | null;
+  lensAnomalyCount?: number | null;
+  outputEvicted: boolean;
+  outputTruncated: boolean;
+  matchSource: 'command' | 'output' | 'lens' | string;
+  snippet: string;
 }
 
 export type StructuredRowSeverity = 'normal' | 'warn' | 'danger' | 'muted';

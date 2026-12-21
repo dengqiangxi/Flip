@@ -2147,6 +2147,173 @@ fn parse_network_diag_output(stdout: &str) -> ParsedHostResult {
     None
 }
 
+fn parse_git_diff_output(stdout: &str) -> ParsedHostResult {
+    let lines: Vec<&str> = stdout.lines().map(|l| l.trim_end_matches('\r')).collect();
+    if lines.is_empty() {
+        return None;
+    }
+
+    let has_git_hdr = lines.iter().any(|l| l.starts_with("diff --git "));
+    let has_unified_hunk = lines.iter().any(|l| l.starts_with("@@ -"))
+        && lines.iter().any(|l| l.starts_with("--- "))
+        && lines.iter().any(|l| l.starts_with("+++ "));
+    if !has_git_hdr && !has_unified_hunk {
+        return None;
+    }
+
+    let columns = vec![
+        col("file", "File", false),
+        col("status", "Status", false),
+        col("added", "+Added", true),
+        col("removed", "-Removed", true),
+        col("hunks", "Hunks", true),
+    ];
+
+    struct FileAcc {
+        path: String,
+        status: String,
+        added: usize,
+        removed: usize,
+        hunks: usize,
+        in_hunk: bool,
+    }
+
+    let clean_diff_path = |raw: &str| -> String {
+        let first = raw.split('\t').next().unwrap_or(raw).trim();
+        first
+            .strip_prefix("a/")
+            .or_else(|| first.strip_prefix("b/"))
+            .unwrap_or(first)
+            .to_string()
+    };
+
+    let mut files: Vec<FileAcc> = Vec::new();
+    let mut cur: Option<FileAcc> = None;
+
+    let flush_cur = |cur: &mut Option<FileAcc>, files: &mut Vec<FileAcc>| {
+        if let Some(f) = cur.take() {
+            if !f.path.is_empty() && files.len() < MAX_ROWS_PER_HOST {
+                files.push(f);
+            }
+        }
+    };
+
+    for &line in &lines {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            flush_cur(&mut cur, &mut files);
+            let mut parts = rest.split_whitespace();
+            let a_part = parts.next().unwrap_or("");
+            let b_part = parts.next().unwrap_or(a_part);
+            cur = Some(FileAcc {
+                path: clean_diff_path(b_part),
+                status: "modified".into(),
+                added: 0,
+                removed: 0,
+                hunks: 0,
+                in_hunk: false,
+            });
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("--- ") {
+            if cur.is_none() || cur.as_ref().is_some_and(|c| c.in_hunk) {
+                flush_cur(&mut cur, &mut files);
+                let p = clean_diff_path(rest);
+                cur = Some(FileAcc {
+                    path: if p == "/dev/null" { String::new() } else { p },
+                    status: if rest.trim() == "/dev/null" {
+                        "added".into()
+                    } else {
+                        "modified".into()
+                    },
+                    added: 0,
+                    removed: 0,
+                    hunks: 0,
+                    in_hunk: false,
+                });
+            } else if rest.trim() == "/dev/null" {
+                if let Some(ref mut c) = cur {
+                    c.status = "added".into();
+                }
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            if let Some(ref mut c) = cur {
+                if rest.trim() == "/dev/null" {
+                    c.status = "deleted".into();
+                } else {
+                    let p = clean_diff_path(rest);
+                    if !p.is_empty() {
+                        c.path = p;
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(ref mut c) = cur {
+            if line.starts_with("new file mode ") {
+                c.status = "added".into();
+            } else if line.starts_with("deleted file mode ") {
+                c.status = "deleted".into();
+            } else if line.starts_with("rename to ") {
+                c.status = "renamed".into();
+                let target = line.trim_start_matches("rename to ").trim();
+                if !target.is_empty() {
+                    c.path = target.to_string();
+                }
+            } else if line.starts_with("Binary files ") || line == "GIT binary patch" {
+                c.status = "binary".into();
+            } else if line.starts_with("@@ ") {
+                c.hunks += 1;
+                c.in_hunk = true;
+            } else if c.in_hunk {
+                if line.starts_with('+') && !line.starts_with("+++") {
+                    c.added += 1;
+                } else if line.starts_with('-') && !line.starts_with("---") {
+                    c.removed += 1;
+                }
+            }
+        }
+    }
+    flush_cur(&mut cur, &mut files);
+
+    if files.is_empty() {
+        return None;
+    }
+
+    let rows = files
+        .into_iter()
+        .map(|f| {
+            let (sev, reason) = if f.status == "deleted" {
+                (
+                    StructuredRowSeverity::Warn,
+                    Some(format!("deleted file ({} lines removed)", f.removed)),
+                )
+            } else if f.removed >= 100 {
+                (
+                    StructuredRowSeverity::Warn,
+                    Some(format!("large deletion (-{} lines)", f.removed)),
+                )
+            } else {
+                (StructuredRowSeverity::Normal, None)
+            };
+            (
+                sev,
+                reason,
+                vec![
+                    safe_cell(&f.path),
+                    f.status,
+                    f.added.to_string(),
+                    f.removed.to_string(),
+                    f.hunks.to_string(),
+                ],
+            )
+        })
+        .collect();
+
+    Some((columns, rows))
+}
+
 fn parse_single_host_for_lens(lens: ClusterLensKind, stdout: &str) -> ParsedHostResult {
     match lens {
         ClusterLensKind::DiskUsage => parse_df_output(stdout),
@@ -2162,6 +2329,7 @@ fn parse_single_host_for_lens(lens: ClusterLensKind, stdout: &str) -> ParsedHost
         ClusterLensKind::OpenFiles => parse_lsof_output(stdout),
         ClusterLensKind::GitStatus => parse_git_status_output(stdout),
         ClusterLensKind::GitLog => parse_git_log_output(stdout),
+        ClusterLensKind::GitDiff => parse_git_diff_output(stdout),
         ClusterLensKind::TerraformPlan => parse_terraform_plan_output(stdout),
         ClusterLensKind::HelmReleases => parse_helm_list_output(stdout),
         ClusterLensKind::NetworkDiag => parse_network_diag_output(stdout),
@@ -2377,11 +2545,25 @@ pub fn parse_single_command_lens_with_custom(
             parse_single_host_with_custom_rule(rule, redacted_output),
         )
     } else {
-        (
-            ClusterLensKind::JsonDocument,
-            ClusterLensKind::JsonDocument.title().to_string(),
-            parse_single_host_for_lens(ClusterLensKind::JsonDocument, redacted_output),
-        )
+        if let Some(json_parsed) = parse_single_host_for_lens(ClusterLensKind::JsonDocument, redacted_output) {
+            (
+                ClusterLensKind::JsonDocument,
+                ClusterLensKind::JsonDocument.title().to_string(),
+                Some(json_parsed),
+            )
+        } else if let Some(diff_parsed) = parse_git_diff_output(redacted_output) {
+            (
+                ClusterLensKind::GitDiff,
+                ClusterLensKind::GitDiff.title().to_string(),
+                Some(diff_parsed),
+            )
+        } else {
+            (
+                ClusterLensKind::JsonDocument,
+                ClusterLensKind::JsonDocument.title().to_string(),
+                None,
+            )
+        }
     };
 
     if let Some((columns, parsed_rows)) = parsed_opt

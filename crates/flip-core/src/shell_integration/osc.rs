@@ -10,6 +10,7 @@ use crate::cluster::command::ClusterLensKind;
 use crate::cluster::custom_lens::CustomLensRule;
 use crate::cluster::exec::finalize_stream_with_redaction;
 use crate::cluster::structured::{StructuredTable, parse_single_command_lens_with_custom};
+use crate::redact::truncate_preserving_redaction;
 use crate::store::{new_uuid_v7, now_iso_utc};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,6 +235,48 @@ pub struct CoreOscTracker {
     custom_lenses: Option<Arc<Mutex<Vec<CustomLensRule>>>>,
 }
 
+#[derive(Debug, Clone)]
+pub struct OscBlockSearchMatch {
+    pub block: CommandBlock,
+    pub output_evicted: bool,
+    pub output_truncated: bool,
+    pub match_source: String,
+    pub snippet: String,
+}
+
+fn build_safe_output_snippet(text: &str, query_lower: &str, max_bytes: usize) -> Option<String> {
+    let lines: Vec<&str> = text.lines().map(|l| l.trim_end_matches('\r')).collect();
+    if query_lower.is_empty() {
+        let joined = lines
+            .iter()
+            .copied()
+            .filter(|l| !l.trim().is_empty())
+            .take(2)
+            .collect::<Vec<_>>()
+            .join("\n");
+        if joined.is_empty() {
+            return None;
+        }
+        let (cut, was_cut) = truncate_preserving_redaction(&joined, max_bytes);
+        return Some(if was_cut { format!("{cut}…") } else { cut });
+    }
+    for (idx, line) in lines.iter().enumerate() {
+        if line.to_lowercase().contains(query_lower) {
+            let mut window = (*line).trim().to_string();
+            if window.len() < max_bytes / 2
+                && let Some(next_line) = lines.get(idx + 1)
+                && !next_line.trim().is_empty()
+            {
+                window.push('\n');
+                window.push_str(next_line.trim());
+            }
+            let (cut, was_cut) = truncate_preserving_redaction(&window, max_bytes);
+            return Some(if was_cut { format!("{cut}…") } else { cut });
+        }
+    }
+    None
+}
+
 impl CoreOscTracker {
     pub fn new(session_id: String, host_id: Option<String>, initial_status: ShellIntegrationStatus) -> Self {
         Self {
@@ -359,6 +402,113 @@ impl CoreOscTracker {
             structured: None,
             block,
         })
+    }
+
+    /// Read-only in-memory search over this session's command blocks, redacted outputs, and
+    /// structured Command Lens rows (v0.5.2 M2). Never touches raw unredacted secrets.
+    pub fn search_blocks(
+        &self,
+        query_lower: &str,
+        only_failed: bool,
+        only_anomalies: bool,
+        lens_filter: Option<ClusterLensKind>,
+    ) -> Vec<OscBlockSearchMatch> {
+        const MAX_SNIPPET_BYTES: usize = 240;
+        let mut hits = Vec::new();
+
+        for blk in self.blocks.iter().rev() {
+            if only_failed && !blk.exit_code.is_some_and(|c| c != 0) {
+                continue;
+            }
+            if only_anomalies && blk.lens_anomaly_count.unwrap_or(0) == 0 {
+                continue;
+            }
+            if let Some(want_lens) = lens_filter
+                && blk.lens_kind != Some(want_lens)
+            {
+                continue;
+            }
+
+            let cap = self.block_outputs.get(&blk.id);
+            let output_evicted = blk.has_captured_output && !blk.alt_screen && cap.is_none();
+            let output_truncated = cap.map_or(blk.output_truncated, |c| c.truncated);
+
+            if query_lower.is_empty() {
+                let snippet = cap
+                    .filter(|c| !c.alt_screen)
+                    .and_then(|c| build_safe_output_snippet(&c.redacted_text, "", MAX_SNIPPET_BYTES))
+                    .unwrap_or_default();
+                hits.push(OscBlockSearchMatch {
+                    block: blk.clone(),
+                    output_evicted,
+                    output_truncated,
+                    match_source: "command".into(),
+                    snippet,
+                });
+                continue;
+            }
+
+            let cmd_matched = blk.command.to_lowercase().contains(query_lower)
+                || blk.cwd.to_lowercase().contains(query_lower);
+
+            let lens_snippet = cap
+                .and_then(|c| c.structured.as_ref())
+                .and_then(|tbl| {
+                    for row in &tbl.rows {
+                        let cell_hit = row.cells.iter().any(|c| c.to_lowercase().contains(query_lower));
+                        let reason_hit = row
+                            .anomaly_reason
+                            .as_deref()
+                            .is_some_and(|r| r.to_lowercase().contains(query_lower));
+                        if cell_hit || reason_hit {
+                            let joined = if let Some(ref reason) = row.anomaly_reason {
+                                format!("{} · {}", row.cells.join(" | "), reason)
+                            } else {
+                                row.cells.join(" | ")
+                            };
+                            let (cut, was_cut) = truncate_preserving_redaction(&joined, MAX_SNIPPET_BYTES);
+                            return Some(if was_cut { format!("{cut}…") } else { cut });
+                        }
+                    }
+                    None
+                });
+
+            let output_snippet = cap
+                .filter(|c| !c.alt_screen)
+                .and_then(|c| build_safe_output_snippet(&c.redacted_text, query_lower, MAX_SNIPPET_BYTES));
+
+            if let Some(snip) = lens_snippet {
+                hits.push(OscBlockSearchMatch {
+                    block: blk.clone(),
+                    output_evicted,
+                    output_truncated,
+                    match_source: "lens".into(),
+                    snippet: snip,
+                });
+            } else if let Some(snip) = output_snippet {
+                hits.push(OscBlockSearchMatch {
+                    block: blk.clone(),
+                    output_evicted,
+                    output_truncated,
+                    match_source: "output".into(),
+                    snippet: snip,
+                });
+            } else if cmd_matched {
+                let preview = cap
+                    .filter(|c| !c.alt_screen)
+                    .and_then(|c| build_safe_output_snippet(&c.redacted_text, "", MAX_SNIPPET_BYTES))
+                    .unwrap_or_default();
+                hits.push(OscBlockSearchMatch {
+                    block: blk.clone(),
+                    output_evicted,
+                    output_truncated,
+                    match_source: "command".into(),
+                    snippet: preview,
+                });
+            }
+        }
+
+        hits
     }
 
     fn push_capture_byte(&mut self, b: u8) {

@@ -109,6 +109,7 @@ export interface TerminalPaneHandle {
   getRecentText: () => string;
   getSelectedText: () => string;
   getSelectionWithRange: () => { text: string; startLine?: number; endLine?: number };
+  openBlockCard: (blockId: string) => void;
   subscribeRawChunk: (cb: (text: string) => void) => () => void;
 }
 
@@ -297,6 +298,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   const hostIdRef = useRef<string | null>(sessionInfo?.hostId ?? null);
   hostIdRef.current = sessionInfo?.hostId ?? null;
   const lastProtectionToastAtRef = useRef<number>(0);
+  const openLensCardRef = useRef<(blockId: string) => void>(() => {});
 
   // Human-GUI-only temporary protection unlock state (v0.2 M2)
   const [tempUnlock, setTempUnlock] = useState<TempProtectionUnlockStatus | null>(null);
@@ -997,6 +999,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           ev.key === '0' ||
           (ev.ctrlKey && !ev.shiftKey && !ev.altKey && (ev.code === 'KeyP' || lower === 'p')) ||
           (ev.shiftKey && !ev.ctrlKey && !ev.altKey && (ev.code === 'KeyU' || lower === 'u')) ||
+          (ev.shiftKey && !ev.ctrlKey && !ev.altKey && (ev.code === 'KeyF' || lower === 'f')) ||
           (ev.altKey && !ev.ctrlKey && !ev.shiftKey && (ev.code === 'KeyL' || lower === 'l')) ||
           (ev.altKey && ev.key.startsWith('Arrow')) ||
           (ev.shiftKey && ev.key === 'Enter') ||
@@ -1253,6 +1256,9 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           startLine: pos ? pos.start.y + 1 : undefined,
           endLine: pos ? pos.end.y + 1 : undefined,
         };
+      },
+      openBlockCard: (blockId: string) => {
+        openLensCardRef.current(blockId);
       },
       subscribeRawChunk: (cb: (text: string) => void) => {
         chunkListenersRef.current.add(cb);
@@ -1645,6 +1651,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     },
     [fetchBlockDetail],
   );
+  openLensCardRef.current = openLensCard;
 
   const handleBlockFaultHandoff = useCallback(
     async (blockId: string, fallbackBlock?: CommandBlock) => {
@@ -2594,7 +2601,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                       </span>
                       {!blk.secretFiltered && blk.command && (
                         <div className="timeline-actions" onClick={(e) => e.stopPropagation()}>
-                          {blk.lensKind && (
+                          {blk.lensKind ? (
                             <button
                               type="button"
                               className="btn-primary btn-xs"
@@ -2603,7 +2610,16 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                               <Table2 size={11} />
                               {t('block.lensInspect')}
                             </button>
-                          )}
+                          ) : blk.hasCapturedOutput && blk.exitCode !== null ? (
+                            <button
+                              type="button"
+                              className="btn-ghost btn-xs"
+                              onClick={() => openLensCard(blk.id)}
+                            >
+                              <Table2 size={11} />
+                              {t('block.richInspect')}
+                            </button>
+                          ) : null}
                           <button
                             type="button"
                             className="btn-ghost btn-xs"

@@ -37,6 +37,7 @@ import {
   mcpCallExternalTool,
   mcpListExternalTools,
 } from '../lib/ipc';
+import { SafeMarkdownView } from './SafeMarkdownView';
 
 interface AiAssistantModalProps {
   open: boolean;
@@ -732,9 +733,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                       )}
 
                       {genResp.explanation && (
-                        <div style={{ fontSize: 12.5, lineHeight: 1.55, whiteSpace: 'pre-wrap' }}>
-                          {genResp.explanation}
-                        </div>
+                        <SafeMarkdownView markdown={genResp.explanation} t={t} />
                       )}
 
                       {/* Human-confirmed External MCP Tool Calls */}
@@ -1037,9 +1036,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
 
                   {explainResp && (
                     <div className="settings-subcard" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                      <div style={{ fontSize: 12.5, lineHeight: 1.6, whiteSpace: 'pre-wrap' }}>
-                        {explainResp.explanation}
-                      </div>
+                      <SafeMarkdownView markdown={explainResp.explanation} t={t} />
 
                       {explainResp.suggestedCommand && (
                         <>

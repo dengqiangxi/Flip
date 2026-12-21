@@ -1,18 +1,26 @@
 import { sanitizeAiCommandForInsert } from './aiHelpers';
 
-export type PaletteFilterMode = 'all' | 'pane' | 'host' | 'history' | 'snippet' | 'action';
+export type PaletteFilterMode =
+  | 'all'
+  | 'pane'
+  | 'host'
+  | 'history'
+  | 'live_block'
+  | 'snippet'
+  | 'action';
 
 export interface ParsedPaletteQuery {
   mode: PaletteFilterMode;
-  prefix: '' | '/' | '@' | '!' | '#' | '>';
+  prefix: '' | '/' | '@' | '!' | '?' | '#' | '>';
   term: string;
 }
 
 /**
- * Parse unified ⌘K prefix syntax (v0.3 M2):
+ * Parse unified ⌘K prefix syntax (v0.3 M2 + v0.5.2 M2):
  * - `/` active panes/tabs in current window
  * - `@` hosts (favorites & recent first, matching owner/purpose/notes)
  * - `!` FTS5 command history
+ * - `?` cross-session live command blocks & outputs (tabs, splits, Parked Panes, PiP)
  * - `#` snippets & workspace presets
  * - `>` actions & appearance themes
  */
@@ -30,6 +38,9 @@ export function parsePaletteQuery(raw: string): ParsedPaletteQuery {
   }
   if (head === '!') {
     return { mode: 'history', prefix: '!', term: trimmedStart.slice(1).trim() };
+  }
+  if (head === '?') {
+    return { mode: 'live_block', prefix: '?', term: trimmedStart.slice(1).trim() };
   }
   if (head === '#') {
     return { mode: 'snippet', prefix: '#', term: trimmedStart.slice(1).trim() };

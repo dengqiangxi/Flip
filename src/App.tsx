@@ -18,6 +18,7 @@ import type {
   HostRecord,
   IdentityRecord,
   KnownHostRecord,
+  LiveBlockSearchHit,
   McpApprovalDecision,
   McpApprovalRequest,
   NavSection,
@@ -122,6 +123,7 @@ import {
   saveWorkspace,
   saveWorkspacePreset,
   searchCommandHistory,
+  searchLiveCommandBlocks,
   sendTerminalInput,
   setSessionPrivateMode,
   sftpClose,
@@ -185,6 +187,7 @@ import { McpApprovalModal } from './components/McpApprovalModal';
 import { ApprovalDrawer } from './components/ApprovalDrawer';
 import { ParkedPanesDock } from './components/ParkedPanesDock';
 import { PipTerminalOverlay } from './components/PipTerminalOverlay';
+import { LiveBlockSearchModal } from './components/LiveBlockSearchModal';
 import type { TerminalPaneHandle } from './components/TerminalPane';
 
 // Code-split non-boot views & heavy modals so cold launch only parses the terminal shell
@@ -286,6 +289,8 @@ export const App: React.FC = () => {
 
   // M3 state: Shell Integration blocks, SFTP transfers, PF runtime states, History modal
   const [commandBlocks, setCommandBlocks] = useState<Record<string, CommandBlock[]>>({});
+  const [liveBlockSearchOpen, setLiveBlockSearchOpen] = useState(false);
+  const pendingBlockCardRef = useRef<{ sessionId: string; blockId: string } | null>(null);
   const [sftpTransfers, setSftpTransfers] = useState<Record<string, SftpTransferProgress>>({});
   const [pfStates, setPfStates] = useState<Record<string, PortForwardState>>({});
   const [pendingSftpOpen, setPendingSftpOpen] = useState<{
@@ -3943,6 +3948,58 @@ export const App: React.FC = () => {
     }
   }, [handleFloatPaneAsPip, handleRestorePipToTab]);
 
+  const handleJumpToLiveBlock = useCallback(
+    (hit: LiveBlockSearchHit) => {
+      const sid = hit.sessionId;
+      let located = false;
+
+      // 1. Tab / split pane in current window
+      for (const tb of tabsRef.current) {
+        const match = collectPanes(tb.root).find((p) => p.sessionId === sid);
+        if (match) {
+          setActiveSection('terminals');
+          setActiveTabId(tb.id);
+          setTabs((prev) =>
+            prev.map((x) => (x.id === tb.id ? { ...x, activePaneId: match.id } : x)),
+          );
+          setZoomedPaneByTab((prev) =>
+            prev[tb.id] && prev[tb.id] !== match.id ? { ...prev, [tb.id]: null } : prev,
+          );
+          located = true;
+          break;
+        }
+      }
+
+      // 2. Parked Pane -> restore into a new tab without closing session
+      if (!located && parkedPanesRef.current.some((p) => p.sessionId === sid)) {
+        handleRestoreParkedPane(sid);
+        located = true;
+      }
+
+      // 3. Picture-in-Picture floating pane
+      if (!located && pipPaneRef.current?.sessionId === sid) {
+        located = true;
+      }
+
+      if (!located) {
+        pushToast(t('liveSearch.empty'), 'warn');
+        return;
+      }
+
+      const handle = paneHandlesRef.current.get(sid);
+      if (handle) {
+        requestAnimationFrame(() => {
+          handle.focus();
+          handle.openBlockCard(hit.blockId);
+        });
+      } else {
+        // Pane is mounting (e.g. restored from Parked Panes) -> flush on handle registration
+        pendingBlockCardRef.current = { sessionId: sid, blockId: hit.blockId };
+      }
+    },
+    [handleRestoreParkedPane, pushToast, t],
+  );
+
   const handleCloseParkedOrPipSession = useCallback((sessionId: string) => {
     setParkedPanes((prev) => prev.filter((p) => p.sessionId !== sessionId));
     setPipPane((cur) => (cur?.sessionId === sessionId ? null : cur));
@@ -4230,6 +4287,18 @@ export const App: React.FC = () => {
         !paletteOpen &&
         !historyOpen &&
         e.metaKey &&
+        e.shiftKey &&
+        !e.altKey &&
+        !e.ctrlKey &&
+        (e.code === 'KeyF' || e.key.toLowerCase() === 'f')
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        setLiveBlockSearchOpen((v) => !v);
+      } else if (
+        !paletteOpen &&
+        !historyOpen &&
+        e.metaKey &&
         e.altKey &&
         !e.shiftKey &&
         (e.key === 'ArrowLeft' ||
@@ -4260,6 +4329,18 @@ export const App: React.FC = () => {
           e.preventDefault();
           handleFocusAdjacentPane(e.key === '[' ? 'prev' : 'next');
         }
+      } else if (
+        !paletteOpen &&
+        !historyOpen &&
+        e.metaKey &&
+        e.shiftKey &&
+        !e.altKey &&
+        !e.ctrlKey &&
+        (e.code === 'KeyF' || e.key.toLowerCase() === 'f')
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        setLiveBlockSearchOpen((v) => !v);
       } else if (
         !paletteOpen &&
         !historyOpen &&
@@ -4507,6 +4588,13 @@ export const App: React.FC = () => {
         shortcut: '⌥⌘L',
         keywords: 'ai troubleshoot handoff selection context ops knowledge 选区 排障 交接',
         run: () => void handleSelectionFaultHandoff(),
+      },
+      {
+        id: 'live-block-search',
+        label: t('palette.liveBlockSearchAction'),
+        shortcut: '⇧⌘F',
+        keywords: 'search live blocks output lens failed anomaly 跨会话 搜索 命令块 输出',
+        run: () => setLiveBlockSearchOpen(true),
       },
       {
         id: 'toggle-parked-dock',
@@ -4838,6 +4926,14 @@ export const App: React.FC = () => {
     (sessionId: string, handle: TerminalPaneHandle | null) => {
       if (handle) {
         paneHandlesRef.current.set(sessionId, handle);
+        const pending = pendingBlockCardRef.current;
+        if (pending && pending.sessionId === sessionId) {
+          pendingBlockCardRef.current = null;
+          requestAnimationFrame(() => {
+            handle.focus();
+            handle.openBlockCard(pending.blockId);
+          });
+        }
       } else {
         paneHandlesRef.current.delete(sessionId);
       }
@@ -5364,6 +5460,10 @@ export const App: React.FC = () => {
           void openSshTab({ quickConnect: raw });
         }}
         onSearchHistory={(q) => searchCommandHistory(q, null, 15)}
+        onSearchLiveBlocks={(q) =>
+          searchLiveCommandBlocks({ query: q, includePrivate: false, limit: 20 })
+        }
+        onSelectLiveBlock={(hit) => handleJumpToLiveBlock(hit)}
         onSelectHistory={(rec, copyOnly) => {
           const activeSess = activeSessionId ? sessions[activeSessionId] : undefined;
           const activeHost = activeSess?.hostId
@@ -5418,6 +5518,15 @@ export const App: React.FC = () => {
           }
         }}
         onClose={() => setPaletteOpen(false)}
+      />
+
+      <LiveBlockSearchModal
+        open={liveBlockSearchOpen}
+        parkedSessionIds={new Set(parkedPanes.map((p) => p.sessionId))}
+        pipSessionId={pipPane?.sessionId ?? null}
+        t={t}
+        onJumpToHit={handleJumpToLiveBlock}
+        onClose={() => setLiveBlockSearchOpen(false)}
       />
 
       {settingsOpen && (

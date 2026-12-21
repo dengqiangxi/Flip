@@ -13,13 +13,14 @@ import {
   Terminal,
   Zap,
 } from 'lucide-react';
-import type { CommandHistoryRecord, EnvTag } from '../types';
+import type { CommandHistoryRecord, EnvTag, LiveBlockSearchHit } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import { parsePaletteQuery } from '../lib/paletteSearch';
 
 export type PaletteCategory =
   | 'quick'
   | 'pane'
+  | 'live_block'
   | 'host'
   | 'history'
   | 'snippet'
@@ -50,12 +51,15 @@ interface CommandPaletteProps {
   onQuickConnect?: (raw: string) => void;
   onSearchHistory?: (query: string) => Promise<CommandHistoryRecord[]>;
   onSelectHistory?: (rec: CommandHistoryRecord, copyOnly: boolean) => void;
+  onSearchLiveBlocks?: (query: string) => Promise<LiveBlockSearchHit[]>;
+  onSelectLiveBlock?: (hit: LiveBlockSearchHit) => void;
   onClose: () => void;
 }
 
 const CATEGORY_ORDER: PaletteCategory[] = [
   'quick',
   'pane',
+  'live_block',
   'host',
   'history',
   'snippet',
@@ -70,6 +74,8 @@ function categoryTitle(cat: PaletteCategory, t: (key: I18nKey) => string): strin
       return t('palette.groupQuick');
     case 'pane':
       return t('palette.groupPanes');
+    case 'live_block':
+      return t('palette.groupLiveBlocks');
     case 'host':
       return t('palette.groupHosts');
     case 'history':
@@ -107,6 +113,8 @@ function categoryIcon(cat: PaletteCategory, cmd: PaletteCommand): React.ReactNod
   switch (cat) {
     case 'quick':
       return <Zap size={13} strokeWidth={1.8} style={{ color: 'var(--ui-accent)' }} />;
+    case 'live_block':
+      return <Search size={13} strokeWidth={1.7} style={{ color: 'var(--ui-accent)' }} />;
     case 'history':
       return <History size={13} strokeWidth={1.7} />;
     case 'snippet':
@@ -146,15 +154,20 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onQuickConnect,
   onSearchHistory,
   onSelectHistory,
+  onSearchLiveBlocks,
+  onSelectLiveBlock,
   onClose,
 }) => {
   const [query, setQuery] = useState('');
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [historyHits, setHistoryHits] = useState<CommandHistoryRecord[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
+  const [liveBlockHits, setLiveBlockHits] = useState<LiveBlockSearchHit[]>([]);
+  const [liveBlockLoading, setLiveBlockLoading] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const activeRowRef = useRef<HTMLButtonElement | null>(null);
   const historySeqRef = useRef(0);
+  const liveBlockSeqRef = useRef(0);
 
   const parsed = useMemo(() => parsePaletteQuery(query), [query]);
 
@@ -197,6 +210,34 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     };
   }, [open, onSearchHistory, parsed.mode, parsed.term]);
 
+  // Debounced cross-session live command block search (`?` prefix, private sessions excluded)
+  useEffect(() => {
+    if (!open || !onSearchLiveBlocks || parsed.mode !== 'live_block') {
+      setLiveBlockHits([]);
+      setLiveBlockLoading(false);
+      return;
+    }
+    const reqSeq = ++liveBlockSeqRef.current;
+    setLiveBlockLoading(true);
+    const timer = window.setTimeout(() => {
+      void onSearchLiveBlocks(parsed.term)
+        .then((rows) => {
+          if (liveBlockSeqRef.current !== reqSeq) return;
+          setLiveBlockHits(rows);
+        })
+        .catch(() => {
+          if (liveBlockSeqRef.current !== reqSeq) return;
+          setLiveBlockHits([]);
+        })
+        .finally(() => {
+          if (liveBlockSeqRef.current === reqSeq) {
+            setLiveBlockLoading(false);
+          }
+        });
+    }, 90);
+    return () => window.clearTimeout(timer);
+  }, [open, onSearchLiveBlocks, parsed.mode, parsed.term]);
+
   const groupedAndFlat = useMemo(() => {
     const { mode, term } = parsed;
     const ql = term.toLowerCase();
@@ -210,6 +251,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           return cat === 'host';
         case 'history':
           return cat === 'history';
+        case 'live_block':
+          return cat === 'live_block';
         case 'snippet':
           return cat === 'snippet' || cat === 'preset';
         case 'action':
@@ -233,7 +276,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       ]);
     }
 
-    if (mode !== 'history') {
+    if (mode !== 'history' && mode !== 'live_block') {
       for (const cmd of commands) {
         const cat: PaletteCategory =
           cmd.category ??
@@ -297,6 +340,31 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       buckets.set('history', hItems);
     }
 
+    if (mode === 'live_block' && liveBlockHits.length > 0) {
+      const lbItems: PaletteCommand[] = liveBlockHits.slice(0, 18).map((hit) => {
+        const subParts: string[] = [hit.sessionTitle];
+        if (hit.snippet) {
+          subParts.push(hit.snippet.replace(/\n/g, ' ⏎ ').slice(0, 110));
+        } else if (hit.cwd) {
+          subParts.push(hit.cwd);
+        }
+        if (hit.outputEvicted) subParts.push(t('liveSearch.evictedBadge'));
+        return {
+          id: `liveblk-${hit.sessionId}-${hit.blockId}`,
+          label: hit.command,
+          subtitle: subParts.join(' · '),
+          shortcut: '↵',
+          category: 'live_block',
+          badge:
+            hit.exitCode !== null && hit.exitCode !== undefined
+              ? `exit ${hit.exitCode}`
+              : undefined,
+          run: () => onSelectLiveBlock?.(hit),
+        };
+      });
+      buckets.set('live_block', lbItems);
+    }
+
     const sections: Array<{
       category: PaletteCategory;
       items: Array<PaletteCommand & { flatIndex: number }>;
@@ -327,13 +395,14 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       sections.push({ category: cat, items: indexed });
     }
     return { sections, flat };
-  }, [commands, hostLabelsById, parsed, historyHits, onQuickConnect, onSelectHistory, t]);
+  }, [commands, hostLabelsById, parsed, historyHits, liveBlockHits, onQuickConnect, onSelectHistory, onSelectLiveBlock, t]);
 
   useEffect(() => {
     if (open) {
       setQuery('');
       setSelectedIdx(0);
       setHistoryHits([]);
+      setLiveBlockHits([]);
       requestAnimationFrame(() => inputRef.current?.focus());
     }
   }, [open]);
@@ -360,15 +429,16 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     cmd.run();
   };
 
-  const prefixChips: Array<{ prefix: '/' | '@' | '!' | '#' | '>'; label: string }> = [
+  const prefixChips: Array<{ prefix: '/' | '@' | '!' | '?' | '#' | '>'; label: string }> = [
     { prefix: '/', label: t('palette.prefixPanes') },
     { prefix: '@', label: t('palette.prefixHosts') },
     { prefix: '!', label: t('palette.prefixHistory') },
+    { prefix: '?', label: t('liveSearch.matchOutput') },
     { prefix: '#', label: t('palette.prefixSnippets') },
     { prefix: '>', label: t('palette.prefixActions') },
   ];
 
-  const applyPrefixChip = (prefix: '/' | '@' | '!' | '#' | '>') => {
+  const applyPrefixChip = (prefix: '/' | '@' | '!' | '?' | '#' | '>') => {
     if (parsed.prefix === prefix) {
       setQuery(parsed.term);
     } else {
@@ -439,7 +509,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
               </button>
             );
           })}
-          {historyLoading && (
+          {(historyLoading || liveBlockLoading) && (
             <span className="muted-text mono-xs" style={{ marginLeft: 'auto', fontSize: 10.5 }}>
               {t('palette.searchingHistory')}
             </span>

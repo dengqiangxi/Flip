@@ -42,7 +42,10 @@ import type {
   ConnectionLogEntry,
   ContainerDiscoveryResult,
   CustomLensRule,
+  CustomLensTemplate,
   CustomLensTestResult,
+  LiveBlockSearchHit,
+  LiveBlockSearchQuery,
   ExternalMcpToolCallResult,
   ExternalMcpToolListResult,
   TailscaleDiscoveryResult,
@@ -526,6 +529,12 @@ export function getCommandBlockDetail(
 
 export function exportCommandBlockCsv(sessionId: string, blockId: string): Promise<string> {
   return invoke<string>('export_command_block_csv', { sessionId, blockId });
+}
+
+export function searchLiveCommandBlocks(
+  query: LiveBlockSearchQuery,
+): Promise<LiveBlockSearchHit[]> {
+  return invoke<LiveBlockSearchHit[]>('search_live_command_blocks', { query });
 }
 
 export function searchCommandHistory(
@@ -1758,4 +1767,8 @@ export function testCustomLens(
     sampleCommand,
     sampleOutput,
   });
+}
+
+export function listCustomLensTemplates(): Promise<CustomLensTemplate[]> {
+  return invoke<CustomLensTemplate[]>('list_custom_lens_templates_cmd');
 }

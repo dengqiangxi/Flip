@@ -1,15 +1,16 @@
-import React, { useState } from 'react';
-import { Play, Plus, Trash2 } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { BookOpen, Check, Download, Play, Plus, RotateCcw, Trash2 } from 'lucide-react';
 import type {
   CustomLensAnomalyRule,
   CustomLensColumn,
   CustomLensDelimiter,
   CustomLensParserKind,
   CustomLensRule,
+  CustomLensTemplate,
   CustomLensTestResult,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
-import { testCustomLens } from '../lib/ipc';
+import { listCustomLensTemplates, testCustomLens } from '../lib/ipc';
 import { Switch } from './ui/Controls';
 
 interface CustomLensesSettingsPanelProps {
@@ -52,7 +53,99 @@ export const CustomLensesSettingsPanel: React.FC<CustomLensesSettingsPanelProps>
   const [sampleOut, setSampleOut] = useState('api 12 OK\nworker 0 FAILED');
   const [testResult, setTestResult] = useState<CustomLensTestResult | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
+  const [okMsg, setOkMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [templates, setTemplates] = useState<CustomLensTemplate[]>([]);
+  const [templatesOpen, setTemplatesOpen] = useState(true);
+
+  useEffect(() => {
+    let cancelled = false;
+    void listCustomLensTemplates()
+      .then((list) => {
+        if (!cancelled) setTemplates(list);
+      })
+      .catch(() => {
+        if (!cancelled) setTemplates([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const isZh = t('lenses.addRule').includes('新建');
+  const existingIds = new Set(rules.map((r) => r.id));
+
+  const handleImportTemplate = async (tpl: CustomLensTemplate, overwrite = false) => {
+    setErrMsg(null);
+    setOkMsg(null);
+    const exists = existingIds.has(tpl.rule.id);
+    if (exists && !overwrite) {
+      setOkMsg(t('lenses.templatesSkippedToast'));
+      return;
+    }
+    if (!exists && rules.length >= 32) {
+      setErrMsg(t('lenses.templatesCapExceeded'));
+      return;
+    }
+    setBusy(true);
+    try {
+      const cloned = JSON.parse(JSON.stringify(tpl.rule)) as CustomLensRule;
+      const next = exists
+        ? rules.map((r) => (r.id === cloned.id ? cloned : r))
+        : [...rules, cloned];
+      await onSaveRules(next);
+      setOkMsg(`${t('lenses.templatesAddedToast')}: ${cloned.name}`);
+    } catch (err) {
+      setErrMsg((err as { detail?: string })?.detail || String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleImportAllTemplates = async () => {
+    setErrMsg(null);
+    setOkMsg(null);
+    const toAdd = templates
+      .filter((tpl) => !existingIds.has(tpl.rule.id))
+      .map((tpl) => JSON.parse(JSON.stringify(tpl.rule)) as CustomLensRule);
+    if (toAdd.length === 0) {
+      setOkMsg(t('lenses.templatesSkippedToast'));
+      return;
+    }
+    if (rules.length + toAdd.length > 32) {
+      setErrMsg(t('lenses.templatesCapExceeded'));
+      return;
+    }
+    setBusy(true);
+    try {
+      await onSaveRules([...rules, ...toAdd]);
+      setOkMsg(`${t('lenses.templatesAddedToast')} (${toAdd.length})`);
+    } catch (err) {
+      setErrMsg((err as { detail?: string })?.detail || String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handlePreviewTemplate = async (tpl: CustomLensTemplate) => {
+    const cloned = JSON.parse(JSON.stringify(tpl.rule)) as CustomLensRule;
+    setEditing(cloned);
+    setIsNew(!existingIds.has(cloned.id));
+    setSampleCmd(tpl.sampleCommand);
+    setSampleOut(tpl.sampleOutput);
+    setErrMsg(null);
+    setOkMsg(null);
+    setTestResult(null);
+    setBusy(true);
+    try {
+      const res = await testCustomLens(cloned, tpl.sampleCommand, tpl.sampleOutput);
+      setTestResult(res);
+    } catch (err) {
+      setErrMsg((err as { detail?: string })?.detail || String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const startCreate = () => {
     setEditing(makeEmptyRule());
@@ -137,14 +230,23 @@ export const CustomLensesSettingsPanel: React.FC<CustomLensesSettingsPanelProps>
       <div className="info-card">
         <div className="page-header-row" style={{ marginBottom: 6 }}>
           <strong>{t('lenses.title')}</strong>
-          <button
-            type="button"
-            className="btn-primary btn-xs"
-            disabled={rules.length >= 32}
-            onClick={startCreate}
-          >
-            <Plus size={12} /> {t('lenses.addRule')}
-          </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <button
+              type="button"
+              className="btn-secondary btn-xs"
+              onClick={() => setTemplatesOpen((v) => !v)}
+            >
+              <BookOpen size={12} /> {t('lenses.templatesToggle')} ({templates.length})
+            </button>
+            <button
+              type="button"
+              className="btn-primary btn-xs"
+              disabled={rules.length >= 32}
+              onClick={startCreate}
+            >
+              <Plus size={12} /> {t('lenses.addRule')}
+            </button>
+          </div>
         </div>
         <p className="muted-text" style={{ margin: '0 0 6px', fontSize: 12 }}>
           {t('lenses.desc')}
@@ -154,7 +256,91 @@ export const CustomLensesSettingsPanel: React.FC<CustomLensesSettingsPanelProps>
         </div>
       </div>
 
+      {okMsg && <div className="ok-box">{okMsg}</div>}
       {errMsg && <div className="err-box">{errMsg}</div>}
+
+      {templatesOpen && templates.length > 0 && (
+        <div className="info-card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div className="page-header-row">
+            <strong style={{ fontSize: 12.5 }}>{t('lenses.templatesTitle')}</strong>
+            <button
+              type="button"
+              className="btn-secondary btn-xs"
+              disabled={busy || templates.every((tpl) => existingIds.has(tpl.rule.id))}
+              onClick={() => void handleImportAllTemplates()}
+            >
+              <Download size={11} /> {t('lenses.templatesImportAll')}
+            </button>
+          </div>
+          <p className="muted-text" style={{ margin: 0, fontSize: 11.5 }}>
+            {t('lenses.templatesDesc')}
+          </p>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            {templates.map((tpl) => {
+              const imported = existingIds.has(tpl.rule.id);
+              return (
+                <div
+                  key={tpl.id}
+                  className="info-kv"
+                  style={{
+                    padding: '7px 9px',
+                    borderRadius: 6,
+                    background: 'var(--ui-bg)',
+                    border: '1px solid var(--ui-border)',
+                    alignItems: 'flex-start',
+                    gap: 10,
+                  }}
+                >
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <strong style={{ fontSize: 12 }}>{tpl.rule.name}</strong>
+                      <span className="mini-tag">{tpl.category}</span>
+                      <code className="mono-xs muted-text">{tpl.sampleCommand}</code>
+                      {imported && (
+                        <span className="mini-tag" style={{ color: 'var(--ui-ok, #16a34a)' }}>
+                          <Check size={10} /> {t('lenses.templatesImported')}
+                        </span>
+                      )}
+                    </div>
+                    <div className="muted-text" style={{ fontSize: 11.5, marginTop: 3 }}>
+                      {isZh ? tpl.descriptionZh : tpl.descriptionEn}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+                    <button
+                      type="button"
+                      className="btn-ghost btn-xs"
+                      disabled={busy}
+                      onClick={() => void handlePreviewTemplate(tpl)}
+                    >
+                      <Play size={11} /> {t('lenses.templatesPreview')}
+                    </button>
+                    {imported ? (
+                      <button
+                        type="button"
+                        className="btn-ghost btn-xs"
+                        disabled={busy}
+                        onClick={() => void handleImportTemplate(tpl, true)}
+                      >
+                        <RotateCcw size={11} /> {t('lenses.templatesReset')}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn-primary btn-xs"
+                        disabled={busy || rules.length >= 32}
+                        onClick={() => void handleImportTemplate(tpl, false)}
+                      >
+                        <Download size={11} /> {t('lenses.templatesImportOne')}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       <div className="info-card" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
         {rules.length === 0 ? (

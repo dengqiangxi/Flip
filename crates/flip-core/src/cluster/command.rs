@@ -25,6 +25,7 @@ pub enum ClusterLensKind {
     OpenFiles,
     GitStatus,
     GitLog,
+    GitDiff,
     TerraformPlan,
     HelmReleases,
     NetworkDiag,
@@ -47,6 +48,7 @@ impl ClusterLensKind {
             ClusterLensKind::OpenFiles => "Open Files / Sockets (lsof)",
             ClusterLensKind::GitStatus => "Git Status",
             ClusterLensKind::GitLog => "Git Log",
+            ClusterLensKind::GitDiff => "Git Diff",
             ClusterLensKind::TerraformPlan => "Terraform Plan",
             ClusterLensKind::HelmReleases => "Helm Releases",
             ClusterLensKind::NetworkDiag => "Network Diagnostics (ping / dig)",
@@ -468,9 +470,11 @@ pub fn detect_display_lens(raw: &str) -> Option<ClusterLensKind> {
             match cmd.args.get(i).map(String::as_str) {
                 Some("status") => Some(ClusterLensKind::GitStatus),
                 Some("log") => Some(ClusterLensKind::GitLog),
+                Some("diff" | "show") => Some(ClusterLensKind::GitDiff),
                 _ => None,
             }
         }
+        "diff" => Some(ClusterLensKind::GitDiff),
         "terraform" | "tofu" => {
             let mut i = 0;
             while i < cmd.args.len() {

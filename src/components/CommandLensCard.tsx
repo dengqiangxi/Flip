@@ -4,6 +4,9 @@ import {
   Copy,
   Download,
   FileCode2,
+  FileDiff,
+  FileText,
+  GitFork,
   Search,
   Sparkles,
   Table2,
@@ -13,7 +16,11 @@ import type { CommandBlockDetail } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import { filterAndSortStructuredRows } from '../lib/clusterHelpers';
 import { buildSinglePaneLensCsvFallback, getLensDisplayTitle } from '../lib/commandBlocks';
+import { detectRichOutputFormat } from '../lib/richOutput';
 import { clipboardWriteText, exportCommandBlockCsv, exportTextFile } from '../lib/ipc';
+import { RichDiffViewer } from './RichDiffViewer';
+import { SafeMarkdownView } from './SafeMarkdownView';
+import { MermaidDiagram } from './MermaidDiagram';
 
 interface CommandLensCardProps {
   sessionId: string;
@@ -38,22 +45,55 @@ export const CommandLensCard: React.FC<CommandLensCardProps> = ({
   onCopyFaultContext,
   onClose,
 }) => {
-  const hasStructured = Boolean(detail?.structured);
-  const [viewMode, setViewMode] = useState<'table' | 'raw'>(hasStructured ? 'table' : 'raw');
+  const table = detail?.structured ?? null;
+
+  const rawText = useMemo(() => {
+    if (detail?.capturedOutput !== undefined && detail?.capturedOutput !== null) {
+      return detail.capturedOutput;
+    }
+    return fallbackRawText ?? '';
+  }, [detail?.capturedOutput, fallbackRawText]);
+
+  const richDetect = useMemo(
+    () => detectRichOutputFormat(detail?.block.command ?? '', rawText),
+    [detail?.block.command, rawText],
+  );
+  const canDiff = richDetect.hasDiff || table?.lens === 'git_diff';
+  const canMarkdown = richDetect.hasMarkdown;
+  const canMermaid = richDetect.standaloneMermaid;
+
+  type CardViewMode = 'table' | 'diff' | 'markdown' | 'mermaid' | 'raw';
+  const computeDefaultMode = (): CardViewMode => {
+    if (canDiff) return 'diff';
+    if (table) return 'table';
+    if (canMermaid) return 'mermaid';
+    if (canMarkdown) return 'markdown';
+    return 'raw';
+  };
+
+  const [viewMode, setViewMode] = useState<CardViewMode>(computeDefaultMode);
   const [search, setSearch] = useState('');
   const [anomaliesOnly, setAnomaliesOnly] = useState(false);
   const [sortColIdx, setSortColIdx] = useState<number | null>(null);
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
 
   useEffect(() => {
-    setViewMode(detail?.structured ? 'table' : 'raw');
+    setViewMode(
+      canDiff
+        ? 'diff'
+        : table
+          ? 'table'
+          : canMermaid
+            ? 'mermaid'
+            : canMarkdown
+              ? 'markdown'
+              : 'raw',
+    );
     setSearch('');
     setAnomaliesOnly(false);
     setSortColIdx(null);
     setSortDir('asc');
-  }, [detail?.block.id, detail?.structured]);
-
-  const table = detail?.structured ?? null;
+  }, [detail?.block.id, table, canDiff, canMarkdown, canMermaid]);
 
   const filteredRows = useMemo(() => {
     if (!table) return [];
@@ -67,13 +107,6 @@ export const CommandLensCard: React.FC<CommandLensCardProps> = ({
       numeric,
     );
   }, [table, search, anomaliesOnly, sortColIdx, sortDir]);
-
-  const rawText = useMemo(() => {
-    if (detail?.capturedOutput !== undefined && detail?.capturedOutput !== null) {
-      return detail.capturedOutput;
-    }
-    return fallbackRawText ?? '';
-  }, [detail?.capturedOutput, fallbackRawText]);
 
   const handleSort = (idx: number) => {
     if (sortColIdx === idx) {
@@ -212,15 +245,46 @@ export const CommandLensCard: React.FC<CommandLensCardProps> = ({
                 {t('ai.copyFaultContext')}
               </button>
             )}
-            <button
-              type="button"
-              className={viewMode === 'table' ? 'btn-primary btn-xs' : 'btn-ghost btn-xs'}
-              disabled={!table}
-              onClick={() => setViewMode('table')}
-            >
-              <Table2 size={11} />
-              {t('block.lensTabTable')}
-            </button>
+            {canDiff && (
+              <button
+                type="button"
+                className={viewMode === 'diff' ? 'btn-primary btn-xs' : 'btn-ghost btn-xs'}
+                onClick={() => setViewMode('diff')}
+              >
+                <FileDiff size={11} />
+                {t('rich.tabDiff')}
+              </button>
+            )}
+            {canMermaid && (
+              <button
+                type="button"
+                className={viewMode === 'mermaid' ? 'btn-primary btn-xs' : 'btn-ghost btn-xs'}
+                onClick={() => setViewMode('mermaid')}
+              >
+                <GitFork size={11} />
+                {t('rich.tabMermaid')}
+              </button>
+            )}
+            {canMarkdown && (
+              <button
+                type="button"
+                className={viewMode === 'markdown' ? 'btn-primary btn-xs' : 'btn-ghost btn-xs'}
+                onClick={() => setViewMode('markdown')}
+              >
+                <FileText size={11} />
+                {t('rich.tabMarkdown')}
+              </button>
+            )}
+            {table && (
+              <button
+                type="button"
+                className={viewMode === 'table' ? 'btn-primary btn-xs' : 'btn-ghost btn-xs'}
+                onClick={() => setViewMode('table')}
+              >
+                <Table2 size={11} />
+                {t('block.lensTabTable')}
+              </button>
+            )}
             <button
               type="button"
               className={viewMode === 'raw' ? 'btn-primary btn-xs' : 'btn-ghost btn-xs'}
@@ -310,7 +374,17 @@ export const CommandLensCard: React.FC<CommandLensCardProps> = ({
           </div>
 
           <div className="pane-lens-body">
-            {viewMode === 'table' && table ? (
+            {viewMode === 'diff' && canDiff ? (
+              <RichDiffViewer diffText={rawText} t={t} />
+            ) : viewMode === 'mermaid' && canMermaid ? (
+              <div style={{ padding: 10 }}>
+                <MermaidDiagram code={rawText} t={t} onNotify={onNotify} />
+              </div>
+            ) : viewMode === 'markdown' && canMarkdown ? (
+              <div style={{ padding: '10px 12px' }}>
+                <SafeMarkdownView markdown={rawText} t={t} onNotify={onNotify} />
+              </div>
+            ) : viewMode === 'table' && table ? (
               filteredRows.length === 0 ? (
                 <div className="muted-text" style={{ padding: 12, fontSize: 12 }}>
                   {t('block.lensNoRows')}

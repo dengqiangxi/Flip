@@ -30,6 +30,7 @@ import {
   mcpListAuditLogs,
 } from '../lib/ipc';
 import { computeApprovalRemainingSecs } from '../lib/mcpApproval';
+import { RichDiffViewer } from './RichDiffViewer';
 
 interface AiOpsCenterViewProps {
   isActive?: boolean;
@@ -703,22 +704,7 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
             </div>
             <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               <div className="muted-text" style={{ fontSize: 11.5 }}>{t('aiOps.diffMemoryNotice')}</div>
-              <div className="mcp-diff-preview mono-sm" style={{ maxHeight: 420, overflow: 'auto' }}>
-                {activeDiff.diffText.split('\n').map((line, idx) => {
-                  const cls = line.startsWith('+')
-                    ? 'is-add'
-                    : line.startsWith('-')
-                      ? 'is-del'
-                      : line.startsWith('@@') || line.startsWith('===')
-                        ? 'is-hunk'
-                        : '';
-                  return (
-                    <div key={idx} className={`mcp-diff-line ${cls}`}>
-                      {line || ' '}
-                    </div>
-                  );
-                })}
-              </div>
+              <RichDiffViewer diffText={activeDiff.diffText} t={t} maxHeight={460} />
             </div>
           </div>
         </div>

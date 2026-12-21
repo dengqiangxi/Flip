@@ -19,6 +19,11 @@ describe('V3-T2: Unified CommandPalette prefix parsing & safe history insert', (
       prefix: '!',
       term: 'systemctl status',
     });
+    expect(parsePaletteQuery('?OOMKilled')).toEqual({
+      mode: 'live_block',
+      prefix: '?',
+      term: 'OOMKilled',
+    });
     expect(parsePaletteQuery('#deploy')).toEqual({
       mode: 'snippet',
       prefix: '#',

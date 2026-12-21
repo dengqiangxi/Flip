@@ -78,8 +78,9 @@ use flip_core::recovery::{RecoveryOrchestrator, RecoveryProgressEvent, RecoveryT
 use flip_core::redact::{RedactionResult, redact_text};
 use flip_core::serial::{SerialConnectRequest, SerialPortInfo, list_serial_ports};
 use flip_core::session::{
-    AutomatedInputDispatchResult, AutomatedInputOrigin, LiveWindowLayoutSaveResult,
-    LiveWindowLayoutSnapshot, MAX_FRAME_BYTES, SessionInfo, SessionManager,
+    AutomatedInputDispatchResult, AutomatedInputOrigin, LiveBlockSearchHit, LiveBlockSearchQuery,
+    LiveWindowLayoutSaveResult, LiveWindowLayoutSnapshot, MAX_FRAME_BYTES, SessionInfo,
+    SessionManager,
 };
 use flip_core::sftp::{
     DEFAULT_EDITOR_MAX_BYTES, RemoteEditHandle, RemoteTextFile, SaveRemoteEditResult,
@@ -958,6 +959,17 @@ pub fn export_command_block_csv(
         .sessions
         .export_command_block_csv(&session_id, &block_id)
         .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn search_live_command_blocks(
+    query: LiveBlockSearchQuery,
+    window: tauri::Window,
+    state: State<'_, AppState>,
+) -> Vec<LiveBlockSearchHit> {
+    state
+        .sessions
+        .search_live_command_blocks(&query, Some(window.label()))
 }
 
 #[tauri::command]
@@ -4281,6 +4293,11 @@ pub fn test_custom_lens_cmd(
 ) -> Result<flip_core::cluster::custom_lens::CustomLensTestResult, FlipErrorPayload> {
     flip_core::cluster::custom_lens::test_custom_lens_rule(&rule, &sample_command, &sample_output)
         .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn list_custom_lens_templates_cmd() -> Vec<flip_core::cluster::custom_lens::CustomLensTemplate> {
+    flip_core::cluster::custom_lens::builtin_custom_lens_templates()
 }
 
 #[cfg(test)]
