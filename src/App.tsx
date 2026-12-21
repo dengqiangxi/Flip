@@ -38,6 +38,8 @@ import type {
   SshKeyRecord,
   TabState,
   ThemeDefinition,
+  TmuxAttachConfig,
+  TmuxWorkspaceRestoreRef,
   TrzszProgressEvent,
   VaultStatus,
   WorkspacePresetRecord,
@@ -116,6 +118,7 @@ import {
   reconnectSshSession,
   recoverHostInteractive,
   resizeSession,
+  resolveHostConfig,
   respondAuthPrompt,
   respondTrzsz,
   saveLiveWindowLayout,
@@ -133,6 +136,7 @@ import {
   startPfRule,
   startSessionRecording,
   stopSessionRecording,
+  tmuxDetachSession,
   triggerNetworkRecovery,
   upsertRecordingGroup,
 } from './lib/ipc';
@@ -188,6 +192,7 @@ import { ApprovalDrawer } from './components/ApprovalDrawer';
 import { ParkedPanesDock } from './components/ParkedPanesDock';
 import { PipTerminalOverlay } from './components/PipTerminalOverlay';
 import { LiveBlockSearchModal } from './components/LiveBlockSearchModal';
+import { TmuxDrawer } from './components/TmuxDrawer';
 import type { TerminalPaneHandle } from './components/TerminalPane';
 
 // Code-split non-boot views & heavy modals so cold launch only parses the terminal shell
@@ -290,6 +295,13 @@ export const App: React.FC = () => {
   // M3 state: Shell Integration blocks, SFTP transfers, PF runtime states, History modal
   const [commandBlocks, setCommandBlocks] = useState<Record<string, CommandBlock[]>>({});
   const [liveBlockSearchOpen, setLiveBlockSearchOpen] = useState(false);
+  const [tmuxModalTarget, setTmuxModalTarget] = useState<{
+    hostId: string;
+    hostLabel?: string;
+    sourceSessionId?: string | null;
+    sourcePrivateMode?: boolean;
+    initialOpenCreate?: boolean;
+  } | null>(null);
   const pendingBlockCardRef = useRef<{ sessionId: string; blockId: string } | null>(null);
   const [sftpTransfers, setSftpTransfers] = useState<Record<string, SftpTransferProgress>>({});
   const [pfStates, setPfStates] = useState<Record<string, PortForwardState>>({});
@@ -492,7 +504,9 @@ export const App: React.FC = () => {
       };
       const tab: TabState = {
         id: nextUiId('tab'),
-        title: info.title,
+        title: request.tmuxAttach
+          ? `${info.title} · tmux:${request.tmuxAttach.sessionName}`
+          : info.title,
         root: pane,
         activePaneId: pane.id,
         envTag: matchedHost
@@ -504,6 +518,136 @@ export const App: React.FC = () => {
       setActiveSection('terminals');
     },
     [hosts],
+  );
+
+  const handleAttachTmuxSession = useCallback(
+    async (
+      hostId: string,
+      attach: TmuxAttachConfig,
+      opts?: { privateMode?: boolean },
+    ) => {
+      try {
+        const target = estimateViewportGrid();
+        await openSshTab({
+          hostId,
+          cols: target.cols,
+          rows: target.rows,
+          enableShellIntegration: false,
+          privateMode: Boolean(opts?.privateMode),
+          tmuxAttach: attach,
+        });
+      } catch (err) {
+        pushToast(
+          (err as { detail?: string })?.detail || String(err),
+          'danger',
+        );
+      }
+    },
+    [estimateViewportGrid, openSshTab, pushToast],
+  );
+
+  const handleConnectHostEntry = useCallback(
+    async (host: HostRecord) => {
+      let effectiveTmux = host.sshConfig.tmux ?? null;
+      try {
+        const merged = await resolveHostConfig(host.id);
+        effectiveTmux = merged.tmux ?? effectiveTmux;
+      } catch {
+        // Fallback to direct host config if resolve fails
+      }
+      const mode = effectiveTmux?.autoAttachMode ?? 'off';
+      if (
+        mode === 'attach_or_create' &&
+        host.effectiveProtectionMode !== 'strict_readonly' &&
+        effectiveTmux?.defaultSessionName?.trim()
+      ) {
+        await handleAttachTmuxSession(host.id, {
+          sessionName: effectiveTmux.defaultSessionName.trim(),
+          socketName: effectiveTmux.socketName ?? null,
+          readOnly: false,
+          createIfMissing: true,
+        });
+        return;
+      }
+      await openSshTab({ hostId: host.id });
+      if (mode === 'prompt') {
+        setTmuxModalTarget({
+          hostId: host.id,
+          hostLabel: host.label,
+        });
+      }
+    },
+    [handleAttachTmuxSession, openSshTab],
+  );
+
+  const handleConfirmPendingTmuxRestore = useCallback(
+    async (paneId: string, ref: TmuxWorkspaceRestoreRef) => {
+      const target = estimateViewportGrid();
+      try {
+        const info = await connectSshSession({
+          hostId: ref.hostId,
+          cols: target.cols,
+          rows: target.rows,
+          enableShellIntegration: false,
+          tmuxAttach: {
+            sessionName: ref.sessionName,
+            sessionId: ref.sessionId ?? null,
+            socketName: ref.socketName ?? null,
+            readOnly: Boolean(ref.readOnly),
+            createIfMissing: false,
+            expectedIdentity: ref.expectedIdentity ?? null,
+          },
+        });
+        sessionsRef.current = { ...sessionsRef.current, [info.sessionId]: info };
+        setSessions((prev) => ({ ...prev, [info.sessionId]: info }));
+        setConnectionLogs((prev) => ({ ...prev, [info.sessionId]: [] }));
+        const clearPending = (node: SplitNode): SplitNode => {
+          if (node.kind === 'pane') {
+            if (node.id !== paneId) return node;
+            return {
+              kind: 'pane',
+              id: node.id,
+              sessionId: info.sessionId,
+              title: info.title,
+              pendingTmuxRestore: null,
+            };
+          }
+          return {
+            ...node,
+            first: clearPending(node.first),
+            second: clearPending(node.second),
+          };
+        };
+        let oldSessionId: string | null = null;
+        for (const tb of tabsRef.current) {
+          const hit = findPane(tb.root, paneId);
+          if (hit) {
+            oldSessionId = hit.sessionId;
+            break;
+          }
+        }
+        setTabs((prev) =>
+          prev.map((tb) => {
+            if (!findPane(tb.root, paneId)) return tb;
+            return {
+              ...tb,
+              title: `${info.title} · tmux:${ref.sessionName}`,
+              root: clearPending(tb.root),
+            };
+          }),
+        );
+        if (oldSessionId) {
+          void closeSession(oldSessionId).catch(() => {});
+        }
+      } catch (err) {
+        pushToast((err as { detail?: string })?.detail || String(err), 'warn');
+        setTmuxModalTarget({
+          hostId: ref.hostId,
+          hostLabel: ref.hostLabel ?? undefined,
+        });
+      }
+    },
+    [estimateViewportGrid, pushToast],
   );
 
   const openMoshTab = useCallback(
@@ -619,6 +763,16 @@ export const App: React.FC = () => {
         };
       }
       const target = estimateViewportGrid();
+      if (node.hostId && node.tmuxRestore) {
+        // v0.6.0 Rev.2 P1-1: never blindly auto-attach on Flip restart; restore as a calm
+        // pending confirmation pane so user verifies SSH + tmux identity before reattaching.
+        const { pane } = await spawnLocalPane();
+        return {
+          ...pane,
+          title: `${node.tmuxRestore.hostLabel ?? 'SSH'} · tmux:${node.tmuxRestore.sessionName}`,
+          pendingTmuxRestore: node.tmuxRestore,
+        };
+      }
       if (node.hostId) {
         try {
           const info = node.useMosh
@@ -827,6 +981,7 @@ export const App: React.FC = () => {
                   errorPayload: ev.errorPayload ?? cur.errorPayload,
                   negotiatedKex: ev.negotiatedKex ?? cur.negotiatedKex,
                   reconnectAttempt: ev.reconnectAttempt,
+                  tmuxBinding: ev.tmuxBinding ?? cur.tmuxBinding,
                   recordingLogId:
                     ev.state === 'exited' || ev.state === 'failed' || ev.state === 'closed'
                       ? null
@@ -4597,6 +4752,58 @@ export const App: React.FC = () => {
         run: () => setLiveBlockSearchOpen(true),
       },
       {
+        id: 'tmux-manage-current',
+        label: t('tmux.cmdManage'),
+        keywords: 'tmux session attach discover remote 远端 会话 管理 接管',
+        run: () => {
+          const activeSess = activeSessionId ? sessions[activeSessionId] : undefined;
+          if (!activeSess?.hostId) {
+            pushToast(t('tmux.noActiveSshTitle'), 'info');
+            return;
+          }
+          setTmuxModalTarget({
+            hostId: activeSess.hostId,
+            hostLabel: activeSess.title,
+            sourceSessionId: activeSess.sessionId,
+            sourcePrivateMode: Boolean(activeSess.privateMode),
+          });
+        },
+      },
+      {
+        id: 'tmux-new-current',
+        label: t('tmux.cmdNew'),
+        keywords: 'tmux new create session remote 新建 远端 会话',
+        run: () => {
+          const activeSess = activeSessionId ? sessions[activeSessionId] : undefined;
+          if (!activeSess?.hostId) {
+            pushToast(t('tmux.noActiveSshTitle'), 'info');
+            return;
+          }
+          setTmuxModalTarget({
+            hostId: activeSess.hostId,
+            hostLabel: activeSess.title,
+            sourceSessionId: activeSess.sessionId,
+            sourcePrivateMode: Boolean(activeSess.privateMode),
+            initialOpenCreate: true,
+          });
+        },
+      },
+      {
+        id: 'tmux-detach-current',
+        label: t('tmux.cmdDetach'),
+        keywords: 'tmux detach disconnect 分离 断开 后台保活',
+        run: () => {
+          const activeSess = activeSessionId ? sessions[activeSessionId] : undefined;
+          if (!activeSess?.tmuxBinding) {
+            pushToast(t('tmux.noServerTitle'), 'info');
+            return;
+          }
+          void tmuxDetachSession(activeSess.sessionId).catch((err) => {
+            pushToast((err as { detail?: string })?.detail || String(err), 'danger');
+          });
+        },
+      },
+      {
         id: 'toggle-parked-dock',
         label: `${t('park.title')} (${parkedPanes.length})`,
         keywords: 'parked panes dock drawer 停机坪 面板',
@@ -4994,7 +5201,7 @@ export const App: React.FC = () => {
         onToggleCollapsed={handleToggleSidebar}
         onNewLocalTerminal={() => void handleNewTab()}
         onOpenPalette={() => setPaletteOpen(true)}
-        onQuickConnectHost={(h) => void openSshTab({ hostId: h.id })}
+        onQuickConnectHost={(h) => void handleConnectHostEntry(h)}
         onOpenSettings={(tab = 'appearance') => {
           setSettingsTab(tab);
           setSettingsOpen(true);
@@ -5118,13 +5325,19 @@ export const App: React.FC = () => {
               lastQuickConnect={lastQuickConnect}
               t={t}
               onRefresh={refreshEntities}
-              onConnectHost={(h) => void openSshTab({ hostId: h.id })}
+              onConnectHost={(h) => void handleConnectHostEntry(h)}
               onConnectMoshHost={(h) => void openMoshTab(h)}
               onConnectContainer={(ct) => void openContainerTab(ct)}
               onConnectSerial={(req) => void openSerialTab(req)}
               onOpenSftpHost={(h) => {
                 setPendingSftpOpen({ hostId: h.id });
                 setActiveSection('sftp');
+              }}
+              onOpenTmuxHost={(h) => {
+                setTmuxModalTarget({
+                  hostId: h.id,
+                  hostLabel: h.label,
+                });
               }}
               onQuickConnect={(raw) => {
                 setLastQuickConnect(raw);
@@ -5357,6 +5570,28 @@ export const App: React.FC = () => {
                     });
                     setActiveSection('sftp');
                   }}
+                  onConfirmPendingTmuxRestore={(paneId, ref) =>
+                    void handleConfirmPendingTmuxRestore(paneId, ref)
+                  }
+                  onOpenTmuxAttach={(hid, attach, opts) =>
+                    void handleAttachTmuxSession(hid, attach, opts)
+                  }
+                  onFocusExistingSession={(sid) => {
+                    for (const tb of tabsRef.current) {
+                      const match = collectPanes(tb.root).find((p) => p.sessionId === sid);
+                      if (match) {
+                        setActiveSection('terminals');
+                        setActiveTabId(tb.id);
+                        setTabs((prev) =>
+                          prev.map((x) => (x.id === tb.id ? { ...x, activePaneId: match.id } : x)),
+                        );
+                        return;
+                      }
+                    }
+                    if (parkedPanesRef.current.some((p) => p.sessionId === sid)) {
+                      handleRestoreParkedPane(sid);
+                    }
+                  }}
                   onToggleRecording={(sid) => void handleToggleRecording(sid)}
                   onTogglePrivateMode={(sid) => void handleTogglePrivateMode(sid)}
                   onSplitRight={() => void handleSplitActivePane('horizontal', tab.id)}
@@ -5528,6 +5763,40 @@ export const App: React.FC = () => {
         onJumpToHit={handleJumpToLiveBlock}
         onClose={() => setLiveBlockSearchOpen(false)}
       />
+
+      {tmuxModalTarget && (
+        <TmuxDrawer
+          mode="modal"
+          hostId={tmuxModalTarget.hostId}
+          hostLabel={tmuxModalTarget.hostLabel}
+          sourceSessionId={tmuxModalTarget.sourceSessionId ?? null}
+          sourcePrivateMode={Boolean(tmuxModalTarget.sourcePrivateMode)}
+          initialOpenCreate={Boolean(tmuxModalTarget.initialOpenCreate)}
+          t={t}
+          isZh={settings.appearance.language !== 'en'}
+          onAttachSession={(hid, attach, opts) =>
+            void handleAttachTmuxSession(hid, attach, opts)
+          }
+          onFocusExistingSession={(sid) => {
+            for (const tb of tabsRef.current) {
+              const match = collectPanes(tb.root).find((p) => p.sessionId === sid);
+              if (match) {
+                setActiveSection('terminals');
+                setActiveTabId(tb.id);
+                setTabs((prev) =>
+                  prev.map((x) => (x.id === tb.id ? { ...x, activePaneId: match.id } : x)),
+                );
+                return;
+              }
+            }
+            if (parkedPanesRef.current.some((p) => p.sessionId === sid)) {
+              handleRestoreParkedPane(sid);
+            }
+          }}
+          onNotify={pushToast}
+          onClose={() => setTmuxModalTarget(null)}
+        />
+      )}
 
       {settingsOpen && (
         <Suspense fallback={null}>

@@ -269,6 +269,7 @@ export interface SessionInfo {
   programStatus?: ProgramStatusKind | null;
   programStatusMessage?: string | null;
   programStatusUpdatedAtMs?: number | null;
+  tmuxBinding?: TmuxSessionBinding | null;
   createdAt: string;
 }
 
@@ -312,6 +313,7 @@ export interface SessionEvent {
   errorPayload: FlipErrorPayload | null;
   negotiatedKex: string | null;
   reconnectAttempt: number;
+  tmuxBinding?: TmuxSessionBinding | null;
 }
 
 export interface ConnectionLogEntry {
@@ -371,6 +373,216 @@ export interface MoshConfig {
   predictMode?: 'adaptive' | 'always' | 'never' | null;
 }
 
+export type TmuxAutoAttachMode = 'off' | 'prompt' | 'attach_or_create';
+
+export interface TmuxHostConfig {
+  binaryPath?: string | null;
+  socketName?: string | null;
+  autoAttachMode?: TmuxAutoAttachMode;
+  defaultSessionName?: string | null;
+}
+
+export type TmuxIdentityStrength = 'strong' | 'weak_legacy_tmux';
+
+export interface TmuxSessionIdentity {
+  connectionIdentityHash: string;
+  socketName?: string | null;
+  serverPid?: number | null;
+  serverStartTime?: number | null;
+  sessionId: string;
+  sessionCreated?: number | null;
+  sessionName: string;
+  identityStrength: TmuxIdentityStrength;
+}
+
+export type TmuxPostExitState = 'active' | 'detached_alive' | 'session_ended' | 'unknown';
+
+export interface TmuxAttachConfig {
+  sessionName: string;
+  sessionId?: string | null;
+  windowId?: string | null;
+  socketName?: string | null;
+  binaryPath?: string | null;
+  readOnly?: boolean;
+  createIfMissing?: boolean;
+  expectedIdentity?: TmuxSessionIdentity | null;
+  tmuxVersion?: [number, number] | null;
+}
+
+export interface TmuxSessionBinding {
+  sessionName: string;
+  sessionId?: string | null;
+  socketName?: string | null;
+  readOnly: boolean;
+  identity?: TmuxSessionIdentity | null;
+  postExitState: TmuxPostExitState;
+  postExitDetail?: string | null;
+  tmuxVersion?: string | null;
+}
+
+export interface TmuxCapabilities {
+  supportsStartDir: boolean;
+  supportsStrongIdentity: boolean;
+  supportsAttachNoEnv: boolean;
+  supportsExactNamePrefix: boolean;
+  supportsPassthrough: boolean;
+}
+
+export interface TmuxPaneInfo {
+  id: string;
+  index: number;
+  active: boolean;
+  currentCommand: string;
+  currentPath: string;
+  title: string;
+  pid?: number | null;
+  width: number;
+  height: number;
+  dead: boolean;
+}
+
+export interface TmuxWindowInfo {
+  id: string;
+  index: number;
+  name: string;
+  active: boolean;
+  panesCount: number;
+  layout?: string | null;
+  panes: TmuxPaneInfo[];
+}
+
+export interface TmuxClientInfo {
+  tty: string;
+  sessionName: string;
+  sessionId?: string | null;
+  width: number;
+  height: number;
+  readOnly: boolean;
+  activityEpochSecs?: number | null;
+}
+
+export interface TmuxSessionInfo {
+  id: string;
+  name: string;
+  windowsCount: number;
+  attachedClients: number;
+  createdEpochSecs?: number | null;
+  activityEpochSecs?: number | null;
+  groupName?: string | null;
+  identity: TmuxSessionIdentity;
+  windows: TmuxWindowInfo[];
+  clients: TmuxClientInfo[];
+  flipAttachedSessionIds: string[];
+}
+
+export interface TmuxHostInventory {
+  hostId: string;
+  hostLabel: string;
+  environment: string;
+  protectionMode: HostProtectionMode;
+  installed: boolean;
+  serverRunning: boolean;
+  versionRaw?: string | null;
+  versionMajorMinor?: [number, number] | null;
+  capabilities: TmuxCapabilities;
+  socketName?: string | null;
+  serverPid?: number | null;
+  serverStartTime?: number | null;
+  connectionIdentityHash: string;
+  sessions: TmuxSessionInfo[];
+  totalClients: number;
+  truncated: boolean;
+  incomplete: boolean;
+  warning?: string | null;
+  collectedAt: string;
+  transportSource: 'reused_session' | 'on_demand_ssh';
+}
+
+export type TmuxOpStatus = 'succeeded' | 'failed' | 'outcome_unknown';
+
+export interface TmuxOpResult {
+  status: TmuxOpStatus;
+  outcomeUnknown: boolean;
+  createdIdentity?: TmuxSessionIdentity | null;
+  message?: string | null;
+  errorCode?: string | null;
+}
+
+export interface TmuxDiscoverRequest {
+  hostId: string;
+  sourceSessionId?: string | null;
+  socketName?: string | null;
+  onDemandConnect?: boolean;
+  acceptNewHostKeys?: boolean;
+}
+
+export interface TmuxCreateSessionRequest {
+  hostId: string;
+  sourceSessionId?: string | null;
+  name: string;
+  windowName?: string | null;
+  startDir?: string | null;
+  socketName?: string | null;
+  onDemandConnect?: boolean;
+  acceptNewHostKeys?: boolean;
+}
+
+export interface TmuxRenameSessionRequest {
+  hostId: string;
+  sourceSessionId?: string | null;
+  expectedIdentity: TmuxSessionIdentity;
+  newName: string;
+  onDemandConnect?: boolean;
+  acceptNewHostKeys?: boolean;
+}
+
+export interface TmuxCreateWindowRequest {
+  hostId: string;
+  sourceSessionId?: string | null;
+  expectedIdentity: TmuxSessionIdentity;
+  windowName?: string | null;
+  startDir?: string | null;
+  onDemandConnect?: boolean;
+  acceptNewHostKeys?: boolean;
+}
+
+export interface TmuxDetachClientRequest {
+  hostId: string;
+  sourceSessionId?: string | null;
+  clientTty: string;
+  socketName?: string | null;
+  onDemandConnect?: boolean;
+  acceptNewHostKeys?: boolean;
+}
+
+export interface TmuxKillSessionRequest {
+  hostId: string;
+  sourceSessionId?: string | null;
+  expectedIdentity: TmuxSessionIdentity;
+  confirmSessionName: string;
+  onDemandConnect?: boolean;
+  acceptNewHostKeys?: boolean;
+}
+
+export interface TmuxKillWindowRequest {
+  hostId: string;
+  sourceSessionId?: string | null;
+  expectedIdentity: TmuxSessionIdentity;
+  windowId: string;
+  onDemandConnect?: boolean;
+  acceptNewHostKeys?: boolean;
+}
+
+export interface TmuxWorkspaceRestoreRef {
+  hostId: string;
+  hostLabel?: string | null;
+  sessionName: string;
+  sessionId?: string | null;
+  socketName?: string | null;
+  readOnly?: boolean;
+  expectedIdentity?: TmuxSessionIdentity | null;
+}
+
 export interface SshConfigData {
   username?: string | null;
   identityId?: string | null;
@@ -390,6 +602,7 @@ export interface SshConfigData {
   startupSnippetId?: string | null;
   identityAgent?: string | null;
   mosh?: MoshConfig | null;
+  tmux?: TmuxHostConfig | null;
 }
 
 export type HostEnvironment = 'dev' | 'staging' | 'unknown' | 'prod';
@@ -519,6 +732,7 @@ export interface MergedHostConfig {
   startupSnippetId: string | null;
   identityAgent?: string | null;
   mosh?: MoshConfig | null;
+  tmux?: TmuxHostConfig | null;
   environment?: HostEnvironment;
   protectionMode?: HostProtectionMode;
   fieldSources: Record<string, string>;
@@ -772,6 +986,7 @@ export interface SshConnectRequest {
   autoReconnect?: boolean | null;
   enableShellIntegration?: boolean;
   privateMode?: boolean;
+  tmuxAttach?: TmuxAttachConfig | null;
   cols?: number;
   rows?: number;
 }
@@ -1196,6 +1411,7 @@ export interface PaneNode {
   id: string;
   sessionId: string;
   title: string;
+  pendingTmuxRestore?: TmuxWorkspaceRestoreRef | null;
 }
 
 export interface SplitBranchNode {

@@ -10,6 +10,7 @@ import {
   FolderInput,
   FolderOpen,
   GitBranch,
+  Layers,
   RefreshCw,
   Search,
   Server,
@@ -51,7 +52,13 @@ import type {
   TailscaleDiscoveryResult,
   TermiusImportPreview,
   TermiusImportResult,
+  TmuxAutoAttachMode,
 } from '../types';
+import {
+  validateClientTmuxBinaryPath,
+  validateClientTmuxSessionName,
+  validateClientTmuxSocketName,
+} from '../lib/tmuxHelpers';
 import type { I18nKey } from '../lib/i18n';
 import {
   applyGroupDefaultsToMembers,
@@ -116,6 +123,7 @@ interface HostsViewProps {
   onConnectContainer?: (target: ContainerTarget) => void;
   onConnectSerial?: (req: SerialConnectRequest) => void;
   onOpenSftpHost: (host: HostRecord) => void;
+  onOpenTmuxHost?: (host: HostRecord) => void;
   onQuickConnect: (raw: string) => void;
   onDismissQuickBanner: () => void;
 }
@@ -135,6 +143,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
   onConnectContainer,
   onConnectSerial,
   onOpenSftpHost,
+  onOpenTmuxHost,
   onQuickConnect,
   onDismissQuickBanner,
 }) => {
@@ -206,6 +215,10 @@ export const HostsView: React.FC<HostsViewProps> = ({
   const [hMoshPredict, setHMoshPredict] = useState<'adaptive' | 'always' | 'never'>('adaptive');
   const [hMoshPortRange, setHMoshPortRange] = useState('');
   const [hMoshServerBin, setHMoshServerBin] = useState('');
+  const [hTmuxAutoAttach, setHTmuxAutoAttach] = useState<TmuxAutoAttachMode>('off');
+  const [hTmuxDefaultSession, setHTmuxDefaultSession] = useState('');
+  const [hTmuxSocketName, setHTmuxSocketName] = useState('');
+  const [hTmuxBinaryPath, setHTmuxBinaryPath] = useState('');
   const [hIdentitiesOnly, setHIdentitiesOnly] = useState(true);
   const [hAgentForwarding, setHAgentForwarding] = useState(false);
   const [hStrictKh, setHStrictKh] = useState(true);
@@ -275,6 +288,10 @@ export const HostsView: React.FC<HostsViewProps> = ({
   const [gProxyCommand, setGProxyCommand] = useState('');
   const [gCharset, setGCharset] = useState('');
   const [gEnvVarsText, setGEnvVarsText] = useState('');
+  const [gTmuxAutoAttach, setGTmuxAutoAttach] = useState<TmuxAutoAttachMode>('off');
+  const [gTmuxDefaultSession, setGTmuxDefaultSession] = useState('');
+  const [gTmuxSocketName, setGTmuxSocketName] = useState('');
+  const [gTmuxBinaryPath, setGTmuxBinaryPath] = useState('');
   const [gApplyToMembers, setGApplyToMembers] = useState(false);
 
   // Quick-pick encrypted key passphrase inline state (used inside Group/Host modals)
@@ -446,6 +463,10 @@ export const HostsView: React.FC<HostsViewProps> = ({
     setHMoshPredict('adaptive');
     setHMoshPortRange('');
     setHMoshServerBin('');
+    setHTmuxAutoAttach('off');
+    setHTmuxDefaultSession('');
+    setHTmuxSocketName('');
+    setHTmuxBinaryPath('');
     setHIdentitiesOnly(true);
     setHAgentForwarding(false);
     setHStrictKh(true);
@@ -493,6 +514,10 @@ export const HostsView: React.FC<HostsViewProps> = ({
     setHMoshPredict(host.sshConfig.mosh?.predictMode ?? 'adaptive');
     setHMoshPortRange(host.sshConfig.mosh?.portRange ?? '');
     setHMoshServerBin(host.sshConfig.mosh?.serverBinary ?? '');
+    setHTmuxAutoAttach(host.sshConfig.tmux?.autoAttachMode ?? 'off');
+    setHTmuxDefaultSession(host.sshConfig.tmux?.defaultSessionName ?? '');
+    setHTmuxSocketName(host.sshConfig.tmux?.socketName ?? '');
+    setHTmuxBinaryPath(host.sshConfig.tmux?.binaryPath ?? '');
     setHIdentitiesOnly(host.sshConfig.identitiesOnly ?? true);
     setHAgentForwarding(host.sshConfig.agentForwarding ?? false);
     setHStrictKh(host.sshConfig.strictHostKeyChecking ?? true);
@@ -525,6 +550,23 @@ export const HostsView: React.FC<HostsViewProps> = ({
   const handleSaveHost = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
+    if (hTmuxDefaultSession.trim() && validateClientTmuxSessionName(hTmuxDefaultSession)) {
+      setErrorMsg(t('tmux.invalidName'));
+      return;
+    }
+    if (hTmuxSocketName.trim() && validateClientTmuxSocketName(hTmuxSocketName)) {
+      setErrorMsg(t('tmux.invalidSocket'));
+      return;
+    }
+    if (hTmuxBinaryPath.trim() && validateClientTmuxBinaryPath(hTmuxBinaryPath)) {
+      setErrorMsg(t('tmux.invalidBinary'));
+      return;
+    }
+    const hasTmuxCfg =
+      hTmuxAutoAttach !== 'off' ||
+      Boolean(hTmuxDefaultSession.trim()) ||
+      Boolean(hTmuxSocketName.trim()) ||
+      Boolean(hTmuxBinaryPath.trim());
     const input: HostInput = {
       id: editingHostId,
       label: hLabel.trim(),
@@ -558,6 +600,14 @@ export const HostsView: React.FC<HostsViewProps> = ({
               predictMode: hMoshPredict,
               portRange: hMoshPortRange.trim() || null,
               serverBinary: hMoshServerBin.trim() || null,
+            }
+          : null,
+        tmux: hasTmuxCfg
+          ? {
+              autoAttachMode: hTmuxAutoAttach,
+              defaultSessionName: hTmuxDefaultSession.trim() || null,
+              socketName: hTmuxSocketName.trim() || null,
+              binaryPath: hTmuxBinaryPath.trim() || null,
             }
           : null,
         proxy: hProxyType
@@ -608,6 +658,10 @@ export const HostsView: React.FC<HostsViewProps> = ({
     setGProxyCommand('');
     setGCharset('');
     setGEnvVarsText('');
+    setGTmuxAutoAttach('off');
+    setGTmuxDefaultSession('');
+    setGTmuxSocketName('');
+    setGTmuxBinaryPath('');
     setGApplyToMembers(false);
     setGroupModalOpen(true);
   };
@@ -635,6 +689,10 @@ export const HostsView: React.FC<HostsViewProps> = ({
     setGProxyCommand(g.sshConfig.proxyCommand ?? '');
     setGCharset(g.sshConfig.charset ?? '');
     setGEnvVarsText(formatEnvLines(g.sshConfig.envVariables));
+    setGTmuxAutoAttach(g.sshConfig.tmux?.autoAttachMode ?? 'off');
+    setGTmuxDefaultSession(g.sshConfig.tmux?.defaultSessionName ?? '');
+    setGTmuxSocketName(g.sshConfig.tmux?.socketName ?? '');
+    setGTmuxBinaryPath(g.sshConfig.tmux?.binaryPath ?? '');
     setGApplyToMembers(false);
     setGroupModalOpen(true);
   };
@@ -699,6 +757,23 @@ export const HostsView: React.FC<HostsViewProps> = ({
   const handleSaveGroup = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
+    if (gTmuxDefaultSession.trim() && validateClientTmuxSessionName(gTmuxDefaultSession)) {
+      setErrorMsg(t('tmux.invalidName'));
+      return;
+    }
+    if (gTmuxSocketName.trim() && validateClientTmuxSocketName(gTmuxSocketName)) {
+      setErrorMsg(t('tmux.invalidSocket'));
+      return;
+    }
+    if (gTmuxBinaryPath.trim() && validateClientTmuxBinaryPath(gTmuxBinaryPath)) {
+      setErrorMsg(t('tmux.invalidBinary'));
+      return;
+    }
+    const hasGTmux =
+      gTmuxAutoAttach !== 'off' ||
+      Boolean(gTmuxDefaultSession.trim()) ||
+      Boolean(gTmuxSocketName.trim()) ||
+      Boolean(gTmuxBinaryPath.trim());
     const input: GroupInput = {
       id: editingGroupId,
       label: gLabel.trim(),
@@ -714,6 +789,14 @@ export const HostsView: React.FC<HostsViewProps> = ({
         proxyCommand: gProxyCommand.trim() || null,
         charset: gCharset.trim() || null,
         envVariables: parseEnvLines(gEnvVarsText),
+        tmux: hasGTmux
+          ? {
+              autoAttachMode: gTmuxAutoAttach,
+              defaultSessionName: gTmuxDefaultSession.trim() || null,
+              socketName: gTmuxSocketName.trim() || null,
+              binaryPath: gTmuxBinaryPath.trim() || null,
+            }
+          : null,
       },
       password: gPassword ? gPassword : null,
       clearPassword: gClearPassword,
@@ -2164,6 +2247,19 @@ export const HostsView: React.FC<HostsViewProps> = ({
                       >
                         {t('hosts.openSftp')}
                       </button>
+                      {onOpenTmuxHost && (
+                        <button
+                          type="button"
+                          className="btn-secondary btn-xs"
+                          title={t('tmux.drawerTooltip')}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onOpenTmuxHost(h);
+                          }}
+                        >
+                          tmux
+                        </button>
+                      )}
                     </div>
                   </div>
                 );
@@ -2220,6 +2316,18 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   <FolderOpen size={13} />
                   <span>SFTP</span>
                 </button>
+                {onOpenTmuxHost && (
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                    title={t('tmux.drawerTooltip')}
+                    onClick={() => onOpenTmuxHost(selectedHost)}
+                  >
+                    <Layers size={13} />
+                    <span>tmux</span>
+                  </button>
+                )}
               </div>
 
               {(() => {
@@ -2391,6 +2499,24 @@ export const HostsView: React.FC<HostsViewProps> = ({
                         </code>
                       </div>
                     )}
+                    {inspectorConfig.tmux &&
+                      (inspectorConfig.tmux.autoAttachMode !== 'off' ||
+                        inspectorConfig.tmux.defaultSessionName ||
+                        inspectorConfig.tmux.socketName ||
+                        inspectorConfig.tmux.binaryPath) && (
+                        <div className="info-kv">
+                          <span className="muted-text">tmux</span>
+                          <code>
+                            {inspectorConfig.tmux.autoAttachMode ?? 'off'}
+                            {inspectorConfig.tmux.defaultSessionName
+                              ? ` · ${inspectorConfig.tmux.defaultSessionName}`
+                              : ''}
+                            {inspectorConfig.tmux.socketName
+                              ? ` (-L ${inspectorConfig.tmux.socketName})`
+                              : ''}
+                          </code>
+                        </div>
+                      )}
                     {inspectorConfig.proxyCommand && (
                       <div className="info-kv">
                         <span className="muted-text">ProxyCommand</span>
@@ -3000,6 +3126,49 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   )}
                 </div>
 
+                <div className="info-card form-grid">
+                  <strong style={{ fontSize: 12 }}>{t('tmux.hostConfigTitle')}</strong>
+                  <div className="form-split-2">
+                    <label className="form-row">
+                      <span>{t('tmux.autoAttachMode')}</span>
+                      <select
+                        value={hTmuxAutoAttach}
+                        onChange={(e) => setHTmuxAutoAttach(e.target.value as TmuxAutoAttachMode)}
+                      >
+                        <option value="off">{t('tmux.autoAttachOff')}</option>
+                        <option value="prompt">{t('tmux.autoAttachPrompt')}</option>
+                        <option value="attach_or_create">{t('tmux.autoAttachOrCreate')}</option>
+                      </select>
+                    </label>
+                    <label className="form-row">
+                      <span>{t('tmux.defaultSessionName')}</span>
+                      <input
+                        value={hTmuxDefaultSession}
+                        placeholder="ops"
+                        onChange={(e) => setHTmuxDefaultSession(e.target.value)}
+                      />
+                    </label>
+                  </div>
+                  <div className="form-split-2">
+                    <label className="form-row">
+                      <span>{t('tmux.socketName')}</span>
+                      <input
+                        value={hTmuxSocketName}
+                        placeholder="default"
+                        onChange={(e) => setHTmuxSocketName(e.target.value)}
+                      />
+                    </label>
+                    <label className="form-row">
+                      <span>{t('tmux.binaryPath')}</span>
+                      <input
+                        value={hTmuxBinaryPath}
+                        placeholder="/opt/homebrew/bin/tmux"
+                        onChange={(e) => setHTmuxBinaryPath(e.target.value)}
+                      />
+                    </label>
+                  </div>
+                </div>
+
                 <div className="checkbox-group">
                   <label className="checkbox-row">
                     <input
@@ -3310,6 +3479,49 @@ export const HostsView: React.FC<HostsViewProps> = ({
                     onChange={(e) => setGEnvVarsText(e.target.value)}
                   />
                 </label>
+
+                <div className="info-card form-grid">
+                  <strong style={{ fontSize: 12 }}>{t('tmux.hostConfigTitle')}</strong>
+                  <div className="form-split-2">
+                    <label className="form-row">
+                      <span>{t('tmux.autoAttachMode')}</span>
+                      <select
+                        value={gTmuxAutoAttach}
+                        onChange={(e) => setGTmuxAutoAttach(e.target.value as TmuxAutoAttachMode)}
+                      >
+                        <option value="off">{t('tmux.autoAttachOff')}</option>
+                        <option value="prompt">{t('tmux.autoAttachPrompt')}</option>
+                        <option value="attach_or_create">{t('tmux.autoAttachOrCreate')}</option>
+                      </select>
+                    </label>
+                    <label className="form-row">
+                      <span>{t('tmux.defaultSessionName')}</span>
+                      <input
+                        value={gTmuxDefaultSession}
+                        placeholder="ops"
+                        onChange={(e) => setGTmuxDefaultSession(e.target.value)}
+                      />
+                    </label>
+                  </div>
+                  <div className="form-split-2">
+                    <label className="form-row">
+                      <span>{t('tmux.socketName')}</span>
+                      <input
+                        value={gTmuxSocketName}
+                        placeholder="default"
+                        onChange={(e) => setGTmuxSocketName(e.target.value)}
+                      />
+                    </label>
+                    <label className="form-row">
+                      <span>{t('tmux.binaryPath')}</span>
+                      <input
+                        value={gTmuxBinaryPath}
+                        placeholder="/opt/homebrew/bin/tmux"
+                        onChange={(e) => setGTmuxBinaryPath(e.target.value)}
+                      />
+                    </label>
+                  </div>
+                </div>
 
                 {editingGroupId && (
                   <label className="checkbox-row info-card" style={{ padding: '8px 10px' }}>
@@ -3962,6 +4174,20 @@ export const HostsView: React.FC<HostsViewProps> = ({
             <FolderOpen size={13} />
             <span>{t('hosts.openSftp')}</span>
           </button>
+          {onOpenTmuxHost && (
+            <button
+              type="button"
+              className="context-menu-item"
+              onClick={() => {
+                const target = contextMenu.host;
+                setContextMenu(null);
+                onOpenTmuxHost(target);
+              }}
+            >
+              <Layers size={13} />
+              <span>{t('tmux.title')}</span>
+            </button>
+          )}
           <div className="context-menu-sep" />
           <button
             type="button"

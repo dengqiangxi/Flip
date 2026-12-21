@@ -165,6 +165,10 @@ pub struct SshConnectRequest {
     /// Ephemeral private session: suppresses command history, FTS5, auto-recording, workspace persistence, and host `last_used_at` updates.
     #[serde(default)]
     pub private_mode: bool,
+    /// Optional remote `tmux` attachment config (v0.6.0). When set, opens PTY + `exec tmux ...`,
+    /// skips Shell Integration & startup snippets, and enables identity-verified auto-reattach.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmux_attach: Option<crate::tmux::TmuxAttachConfig>,
 }
 
 fn default_shell_int() -> bool {
@@ -205,6 +209,7 @@ impl Default for SshConnectRequest {
             agent_sock_override: None,
             enable_shell_integration: true,
             private_mode: false,
+            tmux_attach: None,
         }
     }
 }

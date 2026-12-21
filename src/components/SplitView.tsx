@@ -13,6 +13,8 @@ import type {
   SplitDropPlacement,
   SplitNode,
   ThemeDefinition,
+  TmuxAttachConfig,
+  TmuxWorkspaceRestoreRef,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import { collectPanes } from '../state/workspace';
@@ -50,6 +52,13 @@ interface SplitViewProps {
   onReconnectSsh: (sessionId: string) => void;
   onClosePane: (paneId: string) => void;
   onOpenSftp?: (hostId: string, sessionId: string, cwd?: string | null) => void;
+  onConfirmPendingTmuxRestore?: (paneId: string, ref: TmuxWorkspaceRestoreRef) => void;
+  onOpenTmuxAttach?: (
+    hostId: string,
+    attach: TmuxAttachConfig,
+    opts?: { privateMode?: boolean },
+  ) => void;
+  onFocusExistingSession?: (sessionId: string) => void;
   onToggleRecording?: (sessionId: string) => void;
   onTogglePrivateMode?: (sessionId: string) => void;
   onSplitRight?: () => void;
@@ -103,6 +112,9 @@ export const SplitView: React.FC<SplitViewProps> = ({
   onReconnectSsh,
   onClosePane,
   onOpenSftp,
+  onConfirmPendingTmuxRestore,
+  onOpenTmuxAttach,
+  onFocusExistingSession,
   onToggleRecording,
   onTogglePrivateMode,
   onSplitRight,
@@ -174,6 +186,10 @@ export const SplitView: React.FC<SplitViewProps> = ({
         onReconnectSsh={onReconnectSsh}
         onClosePane={onClosePane}
         onOpenSftp={onOpenSftp}
+        pendingTmuxRestore={node.pendingTmuxRestore ?? null}
+        onConfirmPendingTmuxRestore={onConfirmPendingTmuxRestore}
+        onOpenTmuxAttach={onOpenTmuxAttach}
+        onFocusExistingSession={onFocusExistingSession}
         onToggleRecording={onToggleRecording}
         onTogglePrivateMode={onTogglePrivateMode}
         onSplitRight={onSplitRight}
@@ -269,6 +285,9 @@ export const SplitView: React.FC<SplitViewProps> = ({
           onReconnectSsh={onReconnectSsh}
           onClosePane={onClosePane}
           onOpenSftp={onOpenSftp}
+          onConfirmPendingTmuxRestore={onConfirmPendingTmuxRestore}
+          onOpenTmuxAttach={onOpenTmuxAttach}
+          onFocusExistingSession={onFocusExistingSession}
           onToggleRecording={onToggleRecording}
           onTogglePrivateMode={onTogglePrivateMode}
           onSplitRight={onSplitRight}
@@ -337,6 +356,9 @@ export const SplitView: React.FC<SplitViewProps> = ({
           onReconnectSsh={onReconnectSsh}
           onClosePane={onClosePane}
           onOpenSftp={onOpenSftp}
+          onConfirmPendingTmuxRestore={onConfirmPendingTmuxRestore}
+          onOpenTmuxAttach={onOpenTmuxAttach}
+          onFocusExistingSession={onFocusExistingSession}
           onToggleRecording={onToggleRecording}
           onTogglePrivateMode={onTogglePrivateMode}
           onSplitRight={onSplitRight}

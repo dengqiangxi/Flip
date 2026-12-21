@@ -153,6 +153,8 @@ pub struct ResolvedConnectTarget {
     pub system_known_hosts_path: Option<PathBuf>,
     pub agent_sock_path: Option<PathBuf>,
     pub private_mode: bool,
+    pub tmux_attach: Option<crate::tmux::TmuxAttachConfig>,
+    pub host_tmux_config: Option<crate::store::entities::TmuxHostConfig>,
 }
 
 /// Active jump-host hop runtime kept alive for the lifetime of the final-hop SSH connection.
@@ -274,6 +276,8 @@ pub struct ConnectedSshShell {
     pub negotiated_kex: Option<String>,
     pub negotiated_cipher: Option<String>,
     pub negotiated_host_key: Option<String>,
+    pub tmux_binding: Option<crate::tmux::TmuxSessionBinding>,
+    pub early_output: Vec<u8>,
 }
 
 /// Resolve an `SshConnectRequest` (saved `host_id` OR Quick Connect) into full runtime parameters.
@@ -392,6 +396,8 @@ pub fn resolve_connect_target(
             system_known_hosts_path: system_kh,
             agent_sock_path: host_agent_sock,
             private_mode: req.private_mode,
+            tmux_attach: req.tmux_attach.clone(),
+            host_tmux_config: merged.tmux,
         });
     }
 
@@ -466,6 +472,8 @@ pub fn resolve_connect_target(
         system_known_hosts_path: system_kh,
         agent_sock_path: agent_sock,
         private_mode: req.private_mode,
+        tmux_attach: req.tmux_attach.clone(),
+        host_tmux_config: None,
     })
 }
 
@@ -1280,17 +1288,461 @@ async fn probe_remote_shell(
     }
 }
 
-/// Complete §6.3 + §6.5 SSH connection, authentication, exec-probe-first, and interactive shell open.
+/// Consume one `want_reply = true` SSH channel request reply (`Success` / `Failure`) strictly
+/// before sending any subsequent request on the same channel (v0.6.0 Rev.2 P1-3).
+/// Buffers any early stdout/stderr bytes so no remote diagnostic output is lost.
+async fn wait_channel_request_reply(
+    channel: &mut Channel<Msg>,
+    stage: &str,
+    timeout: Duration,
+    early_output: &mut Vec<u8>,
+) -> FlipResult<bool> {
+    const MAX_EARLY_OUTPUT: usize = 16 * 1024;
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remain.is_zero() {
+            return Err(FlipError::SshNetwork {
+                stage: stage.to_string(),
+                message: format!("timed out waiting for SSH channel reply ({stage})"),
+            });
+        }
+        match tokio::time::timeout(remain, channel.wait()).await {
+            Ok(Some(ChannelMsg::Success)) => return Ok(true),
+            Ok(Some(ChannelMsg::Failure)) => return Ok(false),
+            Ok(Some(ChannelMsg::Data { data })) | Ok(Some(ChannelMsg::ExtendedData { data, .. })) => {
+                let space = MAX_EARLY_OUTPUT.saturating_sub(early_output.len());
+                if space > 0 {
+                    let take = space.min(data.len());
+                    early_output.extend_from_slice(&data[..take]);
+                }
+            }
+            Ok(Some(ChannelMsg::ExitStatus { exit_status })) => {
+                let diag = String::from_utf8_lossy(early_output).trim().to_string();
+                return Err(FlipError::SshProtocol {
+                    stage: stage.to_string(),
+                    message: if diag.is_empty() {
+                        format!("remote channel exited early with code {exit_status} during {stage}")
+                    } else {
+                        format!("remote channel exited with code {exit_status}: {diag}")
+                    },
+                });
+            }
+            Ok(Some(ChannelMsg::Eof | ChannelMsg::Close)) => {
+                let diag = String::from_utf8_lossy(early_output).trim().to_string();
+                return Err(FlipError::SshProtocol {
+                    stage: stage.to_string(),
+                    message: if diag.is_empty() {
+                        format!("SSH channel closed before {stage} reply")
+                    } else {
+                        format!("SSH channel closed before {stage} reply: {diag}")
+                    },
+                });
+            }
+            Ok(None) => {
+                let diag = String::from_utf8_lossy(early_output).trim().to_string();
+                return Err(FlipError::SshNetwork {
+                    stage: stage.to_string(),
+                    message: if diag.is_empty() {
+                        format!("SSH transport dropped before {stage} reply")
+                    } else {
+                        format!("SSH transport dropped before {stage} reply: {diag}")
+                    },
+                });
+            }
+            Ok(Some(_)) => {}
+            Err(_) => {
+                return Err(FlipError::SshNetwork {
+                    stage: stage.to_string(),
+                    message: format!("timed out waiting for SSH channel reply ({stage})"),
+                });
+            }
+        }
+    }
+}
+
+/// Complete §6.3 + §6.5 SSH connection, authentication, exec-probe-first, and interactive shell
+/// (or v0.6.0 identity-verified `tmux` PTY+exec) open.
 pub async fn open_ssh_shell_connection(
     ctx: Arc<SshConnectContext>,
     target: ResolvedConnectTarget,
     cols: u16,
     rows: u16,
 ) -> FlipResult<ConnectedSshShell> {
+    // Enforce D1=B BEFORE dialing if attaching to a saved `StrictReadonly` host.
+    if target.tmux_attach.is_some()
+        && let Some(ref hid) = target.host_id
+    {
+        crate::tmux::ensure_host_allows_tmux_attach(&ctx.store, hid)?;
+    }
+
+    // Verify SSH connection identity BEFORE dialing if reconnecting a frozen tmux session (P1-1).
+    let live_conn_hash: Option<String> = if target.tmux_attach.is_some() {
+        if let Some(ref hid) = target.host_id {
+            let snap = crate::cluster::ConnectionIdentitySnapshot::for_host(&ctx.store, hid)?;
+            if let Some(ref exp) = target
+                .tmux_attach
+                .as_ref()
+                .and_then(|t| t.expected_identity.as_ref())
+                && exp.connection_identity_hash != snap.identity_hash
+            {
+                return Err(FlipError::PolicyDenied {
+                    code: "TMUX_CONNECTION_IDENTITY_DRIFT".into(),
+                    stage: "tmux_reconnect".into(),
+                    message: "Host SSH connection identity changed since this tmux tab was opened. Refresh and re-select the remote tmux session manually.".into(),
+                });
+            }
+            Some(snap.identity_hash)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let auth = open_ssh_authenticated_handle(Arc::clone(&ctx), target).await?;
     let handle = Arc::new(auth.handle);
     let target = auth.target;
     let username = auth.username;
+
+    if let Some(mut tmux_cfg) = target.tmux_attach.clone() {
+        ctx.stage(ConnectionStage::OpeningShell);
+
+        // Enforce host-configured binary_path ONLY (never unvalidated external override, P1-4).
+        let effective_bin = target
+            .host_tmux_config
+            .as_ref()
+            .and_then(|c| c.binary_path.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(crate::tmux::validate_tmux_binary_path)
+            .transpose()?;
+        let effective_sock = tmux_cfg
+            .socket_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                target
+                    .host_tmux_config
+                    .as_ref()
+                    .and_then(|c| c.socket_name.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(crate::tmux::validate_tmux_socket_name)
+            .transpose()?;
+
+        tmux_cfg.binary_path = effective_bin.clone();
+        tmux_cfg.socket_name = effective_sock.clone();
+
+        let conn_hash = live_conn_hash.clone().unwrap_or_default();
+        let mut resolved_identity: Option<crate::tmux::TmuxSessionIdentity> = None;
+        let mut resolved_version_raw: Option<String> = None;
+
+        // Pre-attach identity probe BEFORE opening PTY (supports MaxSessions=1, P1-1).
+        if let Some(ref exp) = tmux_cfg.expected_identity {
+            if exp.identity_strength != crate::tmux::TmuxIdentityStrength::Strong {
+                let _ = handle
+                    .disconnect(russh::Disconnect::ByApplication, "legacy tmux manual reattach required", "en")
+                    .await;
+                return Err(FlipError::PolicyDenied {
+                    code: "TMUX_LEGACY_MANUAL_REATTACH_REQUIRED".into(),
+                    stage: "tmux_reconnect".into(),
+                    message: "Legacy remote tmux (< 2.1) lacks server PID/start_time identity; automatic reattach is disabled to prevent attaching to the wrong session. Please pick the session manually from the tmux drawer.".into(),
+                });
+            }
+            ctx.log(
+                ConnectionStage::OpeningShell,
+                "info",
+                format!("Verifying remote tmux session identity '{}' ({})…", exp.session_name, exp.session_id),
+            );
+            match crate::tmux::probe_tmux_identity_on_handle(
+                &handle,
+                effective_bin.as_deref(),
+                effective_sock.as_deref(),
+                &exp.session_id,
+                &conn_hash,
+                crate::tmux::DEFAULT_TMUX_IDENTITY_PROBE_TIMEOUT,
+            )
+            .await
+            {
+                crate::tmux::TmuxIdentityProbeResult::Found {
+                    identity: live,
+                    version,
+                    version_raw,
+                    ..
+                } => {
+                    if !exp.matches_live(&live) {
+                        let _ = handle
+                            .disconnect(russh::Disconnect::ByApplication, "tmux identity mismatch", "en")
+                            .await;
+                        return Err(FlipError::PolicyDenied {
+                            code: "TMUX_SESSION_IDENTITY_MISMATCH".into(),
+                            stage: "tmux_reconnect".into(),
+                            message: format!(
+                                "Remote tmux session '{}' ({}) no longer matches original server/session identity (server restarted or session recreated). Re-select from the tmux drawer.",
+                                exp.session_name, exp.session_id
+                            ),
+                        });
+                    }
+                    if live.session_name != exp.session_name {
+                        ctx.log(
+                            ConnectionStage::OpeningShell,
+                            "info",
+                            format!(
+                                "Verified same tmux session {} (renamed '{}' -> '{}')",
+                                live.session_id, exp.session_name, live.session_name
+                            ),
+                        );
+                    }
+                    tmux_cfg.session_id = Some(live.session_id.clone());
+                    tmux_cfg.session_name = live.session_name.clone();
+                    tmux_cfg.tmux_version = version;
+                    tmux_cfg.create_if_missing = false;
+                    resolved_identity = Some(live);
+                    resolved_version_raw = version_raw;
+                }
+                crate::tmux::TmuxIdentityProbeResult::NotFound => {
+                    let _ = handle
+                        .disconnect(russh::Disconnect::ByApplication, "tmux session gone", "en")
+                        .await;
+                    return Err(FlipError::NotFound(format!(
+                        "TMUX_SESSION_GONE: Remote tmux session '{}' ({}) no longer exists.",
+                        exp.session_name, exp.session_id
+                    )));
+                }
+                crate::tmux::TmuxIdentityProbeResult::NotInstalled => {
+                    let _ = handle
+                        .disconnect(russh::Disconnect::ByApplication, "tmux not installed", "en")
+                        .await;
+                    return Err(FlipError::NotFound(
+                        "TMUX_NOT_INSTALLED: tmux is not installed on the remote host.".into(),
+                    ));
+                }
+                crate::tmux::TmuxIdentityProbeResult::Unknown(reason) => {
+                    let _ = handle
+                        .disconnect(russh::Disconnect::ByApplication, "tmux verify failed", "en")
+                        .await;
+                    return Err(FlipError::SshProtocol {
+                        stage: "tmux_verify".into(),
+                        message: format!("Could not verify remote tmux session identity: {reason}"),
+                    });
+                }
+            }
+        } else {
+            // Initial attach without a frozen identity yet: probe target to freeze identity & version.
+            let probe = if let Some(ref sid) = tmux_cfg.session_id {
+                crate::tmux::probe_tmux_identity_on_handle(
+                    &handle,
+                    effective_bin.as_deref(),
+                    effective_sock.as_deref(),
+                    sid,
+                    &conn_hash,
+                    crate::tmux::DEFAULT_TMUX_IDENTITY_PROBE_TIMEOUT,
+                )
+                .await
+            } else {
+                crate::tmux::probe_tmux_by_name_on_handle(
+                    &handle,
+                    effective_bin.as_deref(),
+                    effective_sock.as_deref(),
+                    &tmux_cfg.session_name,
+                    &conn_hash,
+                    crate::tmux::DEFAULT_TMUX_IDENTITY_PROBE_TIMEOUT,
+                )
+                .await
+            };
+            match probe {
+                crate::tmux::TmuxIdentityProbeResult::Found {
+                    identity: live,
+                    version,
+                    version_raw,
+                    ..
+                } => {
+                    tmux_cfg.session_id = Some(live.session_id.clone());
+                    tmux_cfg.session_name = live.session_name.clone();
+                    tmux_cfg.tmux_version = version;
+                    resolved_identity = Some(live);
+                    resolved_version_raw = version_raw;
+                }
+                crate::tmux::TmuxIdentityProbeResult::NotInstalled => {
+                    let _ = handle
+                        .disconnect(russh::Disconnect::ByApplication, "tmux not installed", "en")
+                        .await;
+                    return Err(FlipError::NotFound(
+                        "TMUX_NOT_INSTALLED: tmux is not installed on the remote host.".into(),
+                    ));
+                }
+                crate::tmux::TmuxIdentityProbeResult::NotFound if !tmux_cfg.create_if_missing => {
+                    let _ = handle
+                        .disconnect(russh::Disconnect::ByApplication, "tmux session not found", "en")
+                        .await;
+                    return Err(FlipError::NotFound(format!(
+                        "TMUX_SESSION_GONE: Remote tmux session '{}' was not found.",
+                        tmux_cfg.session_name
+                    )));
+                }
+                _ => {
+                    // For `create_if_missing = true` on missing session, proceed to `new-session -A`.
+                }
+            }
+        }
+
+        let attach_cmd = crate::tmux::build_attach_exec_command(&tmux_cfg)?;
+        ctx.log(
+            ConnectionStage::OpeningShell,
+            "info",
+            format!(
+                "Opening PTY + exec for remote tmux session '{}' ({cols}x{rows}, read_only={})…",
+                tmux_cfg.session_name, tmux_cfg.read_only
+            ),
+        );
+
+        let mut channel = handle
+            .channel_open_session()
+            .await
+            .map_err(|e| FlipError::SshProtocol {
+                stage: "opening_shell".into(),
+                message: format!("channel_open_session failed: {e}"),
+            })?;
+        let mut early_output: Vec<u8> = Vec::new();
+
+        // 1. request_pty(true) + explicitly consume reply before sending next request (P1-3)
+        channel
+            .request_pty(true, "xterm-256color", cols as u32, rows as u32, 0, 0, &[])
+            .await
+            .map_err(|e| FlipError::SshProtocol {
+                stage: "tmux_pty".into(),
+                message: format!("request_pty failed: {e}"),
+            })?;
+        if !wait_channel_request_reply(
+            &mut channel,
+            "tmux_pty",
+            Duration::from_secs(5),
+            &mut early_output,
+        )
+        .await?
+        {
+            return Err(FlipError::SshProtocol {
+                stage: "tmux_pty".into(),
+                message: "TMUX_PTY_REJECTED: SSH server declined PTY allocation for tmux attach."
+                    .into(),
+            });
+        }
+
+        // 2. agent_forward(true) + explicitly consume reply so it NEVER leaks into exec reply (P1-3)
+        if target.agent_forwarding {
+            ctx.log(
+                ConnectionStage::OpeningShell,
+                "warn",
+                "Requesting SSH agent forwarding (enabled explicitly on host)",
+            );
+            match channel.agent_forward(true).await {
+                Ok(()) => {
+                    match wait_channel_request_reply(
+                        &mut channel,
+                        "agent_forward",
+                        Duration::from_secs(5),
+                        &mut early_output,
+                    )
+                    .await
+                    {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            ctx.log(
+                                ConnectionStage::OpeningShell,
+                                "warn",
+                                "Agent forwarding request declined by server; continuing tmux attach",
+                            );
+                        }
+                        Err(e) => {
+                            ctx.log(
+                                ConnectionStage::OpeningShell,
+                                "warn",
+                                format!("Agent forwarding reply error ({e}); continuing"),
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    ctx.log(
+                        ConnectionStage::OpeningShell,
+                        "warn",
+                        format!("Agent forwarding request failed: {e}"),
+                    );
+                }
+            }
+        }
+
+        // 3. set_env(false, ...) has want_reply = false
+        for (k, v) in &target.env_variables {
+            let _ = channel.set_env(false, k, v).await;
+        }
+
+        // 4. exec(true, attach_cmd) + explicitly consume reply (zero bastion PTY fallback!)
+        channel
+            .exec(true, attach_cmd)
+            .await
+            .map_err(|e| FlipError::SshProtocol {
+                stage: "tmux_exec".into(),
+                message: format!("channel.exec failed: {e}"),
+            })?;
+        if !wait_channel_request_reply(
+            &mut channel,
+            "tmux_exec",
+            Duration::from_secs(5),
+            &mut early_output,
+        )
+        .await?
+        {
+            return Err(FlipError::PolicyDenied {
+                code: "TMUX_EXEC_REJECTED_BY_SERVER".into(),
+                stage: "opening_shell".into(),
+                message: "Remote SSH server rejected the exec channel (for example a menu-based bastion host). Flip will NOT blindly inject tmux commands into an interactive PTY.".into(),
+            });
+        }
+
+        if !target.private_mode
+            && let Some(ref hid) = target.host_id
+        {
+            let _ = ctx.store.touch_host_last_used(hid);
+        }
+
+        let binding = crate::tmux::TmuxSessionBinding {
+            session_name: tmux_cfg.session_name.clone(),
+            session_id: tmux_cfg.session_id.clone(),
+            socket_name: effective_sock,
+            read_only: tmux_cfg.read_only,
+            identity: resolved_identity,
+            post_exit_state: crate::tmux::TmuxPostExitState::Active,
+            post_exit_detail: None,
+            tmux_version: resolved_version_raw,
+        };
+
+        ctx.stage(ConnectionStage::Connected);
+        ctx.log(
+            ConnectionStage::Connected,
+            "info",
+            format!(
+                "Attached to remote tmux session '{}' on {}@{}:{}",
+                binding.session_name, username, target.address, target.port
+            ),
+        );
+
+        return Ok(ConnectedSshShell {
+            handle,
+            channel,
+            target,
+            chain_guard: auth.chain_guard,
+            probed_remote_shell: None,
+            negotiated_kex: auth.negotiated_kex,
+            negotiated_cipher: auth.negotiated_cipher,
+            negotiated_host_key: auth.negotiated_host_key,
+            tmux_binding: Some(binding),
+            early_output,
+        });
+    }
 
     // 4a. Exec-probe-first BEFORE opening interactive shell (supports MaxSessions=1, §6.5)
     ctx.stage(ConnectionStage::OpeningShell);
@@ -1372,6 +1824,8 @@ pub async fn open_ssh_shell_connection(
         negotiated_kex: auth.negotiated_kex,
         negotiated_cipher: auth.negotiated_cipher,
         negotiated_host_key: auth.negotiated_host_key,
+        tmux_binding: None,
+        early_output: Vec::new(),
     })
 }
 

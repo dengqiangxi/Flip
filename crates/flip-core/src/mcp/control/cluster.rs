@@ -36,6 +36,7 @@ impl McpRuntime {
                     s.host_id.as_deref() == Some(target.id.as_str())
                         && matches!(s.state, SessionState::Running)
                         && !s.private_mode
+                        && s.tmux_binding.is_none()
                 })
             {
                 opened.push((target, ex.clone(), true));

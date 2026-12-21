@@ -46,6 +46,15 @@ import type {
   CustomLensTestResult,
   LiveBlockSearchHit,
   LiveBlockSearchQuery,
+  TmuxCreateSessionRequest,
+  TmuxCreateWindowRequest,
+  TmuxDetachClientRequest,
+  TmuxDiscoverRequest,
+  TmuxHostInventory,
+  TmuxKillSessionRequest,
+  TmuxKillWindowRequest,
+  TmuxOpResult,
+  TmuxRenameSessionRequest,
   ExternalMcpToolCallResult,
   ExternalMcpToolListResult,
   TailscaleDiscoveryResult,
@@ -535,6 +544,40 @@ export function searchLiveCommandBlocks(
   query: LiveBlockSearchQuery,
 ): Promise<LiveBlockSearchHit[]> {
   return invoke<LiveBlockSearchHit[]>('search_live_command_blocks', { query });
+}
+
+// ---- v0.6.0 Remote tmux Session Management ----
+
+export function tmuxDiscover(req: TmuxDiscoverRequest): Promise<TmuxHostInventory> {
+  return invoke<TmuxHostInventory>('tmux_discover_cmd', { req });
+}
+
+export function tmuxCreateSession(req: TmuxCreateSessionRequest): Promise<TmuxOpResult> {
+  return invoke<TmuxOpResult>('tmux_create_session_cmd', { req });
+}
+
+export function tmuxRenameSession(req: TmuxRenameSessionRequest): Promise<TmuxOpResult> {
+  return invoke<TmuxOpResult>('tmux_rename_session_cmd', { req });
+}
+
+export function tmuxCreateWindow(req: TmuxCreateWindowRequest): Promise<TmuxOpResult> {
+  return invoke<TmuxOpResult>('tmux_create_window_cmd', { req });
+}
+
+export function tmuxDetachClient(req: TmuxDetachClientRequest): Promise<TmuxOpResult> {
+  return invoke<TmuxOpResult>('tmux_detach_client_cmd', { req });
+}
+
+export function tmuxKillSession(req: TmuxKillSessionRequest): Promise<TmuxOpResult> {
+  return invoke<TmuxOpResult>('tmux_kill_session_cmd', { req });
+}
+
+export function tmuxKillWindow(req: TmuxKillWindowRequest): Promise<TmuxOpResult> {
+  return invoke<TmuxOpResult>('tmux_kill_window_cmd', { req });
+}
+
+export function tmuxDetachSession(sessionId: string): Promise<void> {
+  return invoke<void>('tmux_detach_session_cmd', { sessionId });
 }
 
 export function searchCommandHistory(

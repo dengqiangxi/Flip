@@ -242,6 +242,7 @@ async fn connect_mock_ssh(
                 rows: 24,
                 system_known_hosts_override: None,
                 agent_sock_override: None,
+                tmux_attach: None,
             },
         )
         .expect("create_ssh_session");

@@ -9,6 +9,8 @@ import type {
   SplitNode,
   SplitRecordingLayoutNode,
   TabState,
+  TmuxSessionBinding,
+  TmuxWorkspaceRestoreRef,
 } from '../types';
 
 let idCounter = 1;
@@ -277,6 +279,7 @@ export interface PersistableSession {
   title?: string;
   cwd?: string | null;
   privateMode?: boolean;
+  tmuxBinding?: TmuxSessionBinding | null;
 }
 
 export interface PersistedLayoutNode {
@@ -285,6 +288,7 @@ export interface PersistedLayoutNode {
   useMosh?: boolean;
   quickConnect?: string | null;
   cwd?: string | null;
+  tmuxRestore?: TmuxWorkspaceRestoreRef | null;
   direction?: SplitDirection;
   ratio?: number;
   first?: PersistedLayoutNode;
@@ -339,6 +343,23 @@ function stripNode(
       return null;
     }
     if (sess && sess.hostId && (sess.kind === 'ssh' || sess.kind === 'mosh')) {
+      const tb = sess.kind === 'ssh' ? sess.tmuxBinding : null;
+      if (tb) {
+        return {
+          kind: 'pane',
+          hostId: sess.hostId,
+          useMosh: false,
+          tmuxRestore: {
+            hostId: sess.hostId,
+            hostLabel: sess.title ?? null,
+            sessionName: tb.sessionName,
+            sessionId: tb.sessionId ?? null,
+            socketName: tb.socketName ?? null,
+            readOnly: Boolean(tb.readOnly),
+            expectedIdentity: tb.identity ?? null,
+          },
+        };
+      }
       return { kind: 'pane', hostId: sess.hostId, useMosh: sess.kind === 'mosh' };
     }
     if (sess && sess.kind === 'ssh' && !sess.hostId) {

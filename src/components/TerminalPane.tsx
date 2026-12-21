@@ -26,6 +26,7 @@ import {
   Shield,
   Sparkles,
   Table2,
+  Unlink,
   Unlock,
   Upload,
   X,
@@ -51,6 +52,8 @@ import type {
   SplitDropPlacement,
   TempProtectionUnlockStatus,
   ThemeDefinition,
+  TmuxAttachConfig,
+  TmuxWorkspaceRestoreRef,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import {
@@ -74,6 +77,7 @@ import {
   sendTerminalInput,
   sessionAttach,
   sessionDetach,
+  tmuxDetachSession,
 } from '../lib/ipc';
 import {
   computeAutocompleteItems,
@@ -96,6 +100,7 @@ import {
 import { AutocompletePopup } from './AutocompletePopup';
 import { CommandLensCard } from './CommandLensCard';
 import { InlineSftpDrawer } from './InlineSftpDrawer';
+import { TmuxDrawer } from './TmuxDrawer';
 
 export interface TerminalPaneHandle {
   focus: () => void;
@@ -146,6 +151,14 @@ interface TerminalPaneProps {
   onReconnectSsh: (sessionId: string) => void;
   onClosePane: (paneId: string) => void;
   onOpenSftp?: (hostId: string, sessionId: string, cwd?: string | null) => void;
+  pendingTmuxRestore?: TmuxWorkspaceRestoreRef | null;
+  onConfirmPendingTmuxRestore?: (paneId: string, ref: TmuxWorkspaceRestoreRef) => void;
+  onOpenTmuxAttach?: (
+    hostId: string,
+    attach: TmuxAttachConfig,
+    opts?: { privateMode?: boolean },
+  ) => void;
+  onFocusExistingSession?: (sessionId: string) => void;
   onToggleRecording?: (sessionId: string) => void;
   onTogglePrivateMode?: (sessionId: string) => void;
   onSplitRight?: () => void;
@@ -233,6 +246,10 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   onReconnectSsh,
   onClosePane,
   onOpenSftp,
+  pendingTmuxRestore,
+  onConfirmPendingTmuxRestore,
+  onOpenTmuxAttach,
+  onFocusExistingSession,
   onToggleRecording,
   onTogglePrivateMode,
   onSplitRight,
@@ -279,7 +296,12 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   const [logsOpen, setLogsOpen] = useState(false);
   const [timelineOpen, setTimelineOpen] = useState(false);
   const [inlineSftpOpen, setInlineSftpOpen] = useState(false);
+  const [tmuxDrawerOpen, setTmuxDrawerOpen] = useState(false);
   const [statsEnabled, setStatsEnabled] = useState(false);
+
+  useEffect(() => {
+    setTmuxDrawerOpen(false);
+  }, [sessionId]);
   const [hostStats, setHostStats] = useState<RemoteHostStats | null>(null);
   const [hydratedBlocks, setHydratedBlocks] = useState<CommandBlock[] | null>(null);
   const [termDims, setTermDims] = useState<{ cols: number; rows: number }>(() => ({
@@ -1859,6 +1881,12 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               </span>
             )}
             <span className="pane-micro-title">{sessionInfo?.title ?? 'terminal'}</span>
+            {sessionInfo?.tmuxBinding && (
+              <span className="mini-tag" style={{ fontSize: 10 }}>
+                tmux · {sessionInfo.tmuxBinding.sessionName}
+                {sessionInfo.tmuxBinding.readOnly ? ` (${t('tmux.readOnlyBadge')})` : ''}
+              </span>
+            )}
             {isBroadcastTarget && (
               <span className="broadcast-pill">
                 <Radio size={10} />
@@ -1944,6 +1972,46 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           >
             {t('pane.close')}
           </button>
+        </div>
+      )}
+
+      {pendingTmuxRestore && onConfirmPendingTmuxRestore && (
+        <div
+          className="pane-banner"
+          style={{
+            background: 'var(--ui-surface)',
+            borderBottom: '1px solid var(--ui-border)',
+            justifyContent: 'space-between',
+            gap: 8,
+            flexWrap: 'wrap',
+          }}
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+            <strong style={{ fontSize: 12 }}>
+              {t('tmux.pendingRestoreTitle')}: {pendingTmuxRestore.sessionName}
+              {pendingTmuxRestore.hostLabel ? ` @ ${pendingTmuxRestore.hostLabel}` : ''}
+            </strong>
+            <span className="muted-text" style={{ fontSize: 11 }}>
+              {t('tmux.pendingRestoreDesc')}
+            </span>
+          </div>
+          <div style={{ display: 'flex', gap: 6 }}>
+            <button
+              type="button"
+              className="btn-primary btn-xs"
+              onClick={() => onConfirmPendingTmuxRestore(paneId, pendingTmuxRestore)}
+            >
+              {t('tmux.reattach')}
+            </button>
+            <button
+              type="button"
+              className="btn-secondary btn-xs"
+              onClick={() => setTmuxDrawerOpen(true)}
+            >
+              {t('tmux.manageTmux')}
+            </button>
+          </div>
         </div>
       )}
 
@@ -2347,6 +2415,35 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               <span className="ctx-item-label"><FolderOpen size={12} /> {t('pane.ctxOpenSftp')}</span>
             </button>
           )}
+          {isSsh && sessionInfo?.hostId && (
+            <button
+              type="button"
+              className="ui-ctx-item"
+              onClick={() => {
+                setTermCtxMenu(null);
+                setInlineSftpOpen(false);
+                setTimelineOpen(false);
+                setLogsOpen(false);
+                setTmuxDrawerOpen(true);
+              }}
+            >
+              <span className="ctx-item-label"><Layers size={12} /> {t('tmux.title')}</span>
+            </button>
+          )}
+          {sessionInfo?.tmuxBinding && !isEnded && (
+            <button
+              type="button"
+              className="ui-ctx-item"
+              onClick={() => {
+                setTermCtxMenu(null);
+                void tmuxDetachSession(sessionId).catch((err) => {
+                  onNotify?.(String((err as { detail?: string })?.detail || err), 'danger');
+                });
+              }}
+            >
+              <span className="ctx-item-label"><Unlink size={12} /> {t('tmux.detach')}</span>
+            </button>
+          )}
         </div>
       )}
 
@@ -2440,6 +2537,29 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           }}
           onNotify={onNotify}
           onClose={() => setInlineSftpOpen(false)}
+        />
+      )}
+
+      {tmuxDrawerOpen && (sessionInfo?.hostId || pendingTmuxRestore?.hostId) && (
+        <TmuxDrawer
+          mode="drawer"
+          hostId={(sessionInfo?.hostId ?? pendingTmuxRestore?.hostId)!}
+          hostLabel={sessionInfo?.title ?? pendingTmuxRestore?.hostLabel ?? undefined}
+          sourceSessionId={isSsh && sessionInfo?.hostId ? sessionId : null}
+          sourcePrivateMode={Boolean(sessionInfo?.privateMode)}
+          socketName={sessionInfo?.tmuxBinding?.socketName ?? pendingTmuxRestore?.socketName ?? null}
+          t={t}
+          isZh={settings.appearance.language !== 'en'}
+          onAttachSession={(hid, attach, opts) => {
+            setTmuxDrawerOpen(false);
+            onOpenTmuxAttach?.(hid, attach, opts);
+          }}
+          onFocusExistingSession={(sid) => {
+            setTmuxDrawerOpen(false);
+            onFocusExistingSession?.(sid);
+          }}
+          onNotify={onNotify}
+          onClose={() => setTmuxDrawerOpen(false)}
         />
       )}
 
@@ -3188,7 +3308,13 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           <span className="pane-ended-text">
             {sessionState === 'failed'
               ? `[${sessionInfo?.errorPayload?.code ?? 'FAILED'} · ${sessionInfo?.errorPayload?.stage ?? ''}] ${sessionInfo?.error ?? t('pane.failed')}`
-              : `${t('pane.exited')} (code ${sessionInfo?.exitCode ?? 0})`}
+              : sessionInfo?.tmuxBinding
+                ? sessionInfo.tmuxBinding.postExitState === 'detached_alive'
+                  ? `${t('tmux.detachedAliveBanner')} (${sessionInfo.tmuxBinding.sessionName})`
+                  : sessionInfo.tmuxBinding.postExitState === 'session_ended'
+                    ? `${t('tmux.sessionEndedBanner')} (${sessionInfo.tmuxBinding.sessionName})`
+                    : `${t('tmux.postExitUnknownBanner')} (${sessionInfo.tmuxBinding.sessionName})`
+                : `${t('pane.exited')} (code ${sessionInfo?.exitCode ?? 0})`}
           </span>
           <div className="pane-ended-actions">
             {isSsh && (
@@ -3199,13 +3325,25 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                 <button type="button" className="btn-ghost btn-xs" onClick={copyLogsAndError}>
                   {t('pane.copyDetails')}
                 </button>
-                <button
-                  type="button"
-                  className="btn-primary btn-xs"
-                  onClick={() => onReconnectSsh(sessionId)}
-                >
-                  {t('pane.reconnect')}
-                </button>
+                {sessionInfo?.tmuxBinding && sessionInfo.hostId && (
+                  <button
+                    type="button"
+                    className="btn-secondary btn-xs"
+                    onClick={() => setTmuxDrawerOpen(true)}
+                  >
+                    {t('tmux.manageTmux')}
+                  </button>
+                )}
+                {(!sessionInfo?.tmuxBinding ||
+                  sessionInfo.tmuxBinding.postExitState !== 'session_ended') && (
+                  <button
+                    type="button"
+                    className="btn-primary btn-xs"
+                    onClick={() => onReconnectSsh(sessionId)}
+                  >
+                    {sessionInfo?.tmuxBinding ? t('tmux.reattach') : t('pane.reconnect')}
+                  </button>
+                )}
               </>
             )}
             {!isSsh && (
@@ -3395,11 +3533,47 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                 onClick={() => {
                   setTimelineOpen(false);
                   setLogsOpen(false);
+                  setTmuxDrawerOpen(false);
                   setInlineSftpOpen((v) => !v);
                 }}
               >
                 <FolderOpen size={11} />
                 <span>SFTP</span>
+              </button>
+            )}
+            {isSsh && sessionInfo?.hostId && (
+              <button
+                type="button"
+                className={`statusbar-btn ${tmuxDrawerOpen || sessionInfo.tmuxBinding ? 'is-active' : ''}`}
+                title={t('tmux.drawerTooltip')}
+                onClick={() => {
+                  setTimelineOpen(false);
+                  setLogsOpen(false);
+                  setInlineSftpOpen(false);
+                  setTmuxDrawerOpen((v) => !v);
+                }}
+              >
+                <Layers size={11} />
+                <span>
+                  {sessionInfo.tmuxBinding
+                    ? `tmux: ${sessionInfo.tmuxBinding.sessionName}${sessionInfo.tmuxBinding.readOnly ? ' (RO)' : ''}`
+                    : 'tmux'}
+                </span>
+              </button>
+            )}
+            {sessionInfo?.tmuxBinding && !isEnded && (
+              <button
+                type="button"
+                className="statusbar-btn"
+                title={t('tmux.detachTooltip')}
+                onClick={() => {
+                  void tmuxDetachSession(sessionId).catch((err) => {
+                    onNotify?.(String((err as { detail?: string })?.detail || err), 'danger');
+                  });
+                }}
+              >
+                <Unlink size={11} />
+                <span>{t('tmux.detach')}</span>
               </button>
             )}
             {isProtectedHost && !isEnded && (

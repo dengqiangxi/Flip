@@ -269,6 +269,28 @@ pub struct MoshConfig {
     pub predict_mode: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TmuxAutoAttachMode {
+    #[default]
+    Off,
+    Prompt,
+    AttachOrCreate,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TmuxHostConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket_name: Option<String>,
+    #[serde(default)]
+    pub auto_attach_mode: TmuxAutoAttachMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_session_name: Option<String>,
+}
+
 /// Non-sensitive SSH config stored in `hosts.ssh_config_json` / `groups.ssh_config_json` (§7.5).
 /// Proxy password is NEVER placed here — it lives in `proxy_password_enc`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -313,6 +335,9 @@ pub struct SshConfigData {
     /// Optional Mosh UDP roaming shell configuration.
     #[serde(default)]
     pub mosh: Option<MoshConfig>,
+    /// Optional remote `tmux` session preference (v0.6.0).
+    #[serde(default)]
+    pub tmux: Option<TmuxHostConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -470,6 +495,8 @@ pub struct MergedHostConfig {
     pub startup_snippet_id: Option<String>,
     pub identity_agent: Option<String>,
     pub mosh: Option<MoshConfig>,
+    #[serde(default)]
+    pub tmux: Option<TmuxHostConfig>,
     #[serde(default)]
     pub environment: HostEnvironment,
     #[serde(default)]
@@ -839,6 +866,9 @@ impl Store {
         if label.is_empty() {
             return Err(FlipError::InvalidArgument("group label cannot be empty".into()));
         }
+        if let Some(ref tmux_cfg) = input.ssh_config.tmux {
+            crate::tmux::validate_tmux_host_config(tmux_cfg)?;
+        }
         let id = input.id.clone().unwrap_or_else(new_uuid_v7);
         let parent_id = input
             .parent_group_id
@@ -1176,6 +1206,9 @@ impl Store {
                 "host label and address cannot be empty".into(),
             ));
         }
+        if let Some(ref tmux_cfg) = input.ssh_config.tmux {
+            crate::tmux::validate_tmux_host_config(tmux_cfg)?;
+        }
         let port = if input.port == 0 { 22 } else { input.port };
         let id = input.id.clone().unwrap_or_else(new_uuid_v7);
         let group_id = input
@@ -1484,6 +1517,7 @@ impl Store {
         let startup_snippet_id = merge_opt!(startup_snippet_id, "startupSnippetId");
         let identity_agent = merge_opt!(identity_agent, "identityAgent");
         let mosh = merge_opt!(mosh, "mosh");
+        let tmux = merge_opt!(tmux, "tmux");
 
         // Resolve direct login password inheritance: Host -> Host Identity -> Group -> Group Identity -> Ancestors
         let identities_by_id: BTreeMap<String, IdentityRecord> = self
@@ -1615,6 +1649,7 @@ impl Store {
             startup_snippet_id,
             identity_agent,
             mosh,
+            tmux,
             environment: governance.environment,
             protection_mode: governance.protection_mode,
             field_sources: sources,

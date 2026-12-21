@@ -473,7 +473,7 @@ pub fn is_session_visible_to_client(
     info: &SessionInfo,
     ctx: &McpVisibilityContext,
 ) -> bool {
-    if client.policy_corrupted {
+    if client.policy_corrupted || info.private_mode {
         return false;
     }
     if info.kind == SessionKind::Local && info.host_id.is_none() {

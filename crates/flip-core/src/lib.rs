@@ -22,5 +22,6 @@ pub mod shell_integration;
 pub mod ssh;
 pub mod store;
 pub mod sync;
+pub mod tmux;
 pub mod trzsz;
 pub mod updater;

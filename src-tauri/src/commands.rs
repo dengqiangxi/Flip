@@ -4300,6 +4300,127 @@ pub fn list_custom_lens_templates_cmd() -> Vec<flip_core::cluster::custom_lens::
     flip_core::cluster::custom_lens::builtin_custom_lens_templates()
 }
 
+// ---- v0.6.0 Remote tmux Session Management ----
+
+fn enforce_tmux_source_session_window(
+    sessions: &SessionManager,
+    window: &tauri::WebviewWindow,
+    source_session_id: Option<&str>,
+) -> Result<(), FlipErrorPayload> {
+    let Some(sid) = source_session_id else {
+        return Ok(());
+    };
+    if let Ok(info) = sessions.get_session(sid)
+        && info.private_mode
+        && let Some(ref owner) = info.owner_window
+        && owner != window.label()
+    {
+        return Err(map_err(FlipError::PolicyDenied {
+            code: "CROSS_WINDOW_PRIVATE_DENIED".into(),
+            stage: "tmux".into(),
+            message: "Cannot reuse a private terminal session owned by another window.".into(),
+        }));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn tmux_discover_cmd(
+    req: flip_core::tmux::TmuxDiscoverRequest,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<flip_core::tmux::TmuxHostInventory, FlipErrorPayload> {
+    enforce_tmux_source_session_window(&state.sessions, &window, req.source_session_id.as_deref())?;
+    flip_core::tmux::discover_host_tmux(Arc::clone(&state.store), Arc::clone(&state.sessions), req)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn tmux_create_session_cmd(
+    req: flip_core::tmux::TmuxCreateSessionRequest,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<flip_core::tmux::TmuxOpResult, FlipErrorPayload> {
+    enforce_tmux_source_session_window(&state.sessions, &window, req.source_session_id.as_deref())?;
+    flip_core::tmux::create_tmux_session(Arc::clone(&state.store), Arc::clone(&state.sessions), req)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn tmux_rename_session_cmd(
+    req: flip_core::tmux::TmuxRenameSessionRequest,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<flip_core::tmux::TmuxOpResult, FlipErrorPayload> {
+    enforce_tmux_source_session_window(&state.sessions, &window, req.source_session_id.as_deref())?;
+    flip_core::tmux::rename_tmux_session(Arc::clone(&state.store), Arc::clone(&state.sessions), req)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn tmux_create_window_cmd(
+    req: flip_core::tmux::TmuxCreateWindowRequest,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<flip_core::tmux::TmuxOpResult, FlipErrorPayload> {
+    enforce_tmux_source_session_window(&state.sessions, &window, req.source_session_id.as_deref())?;
+    flip_core::tmux::create_tmux_window(Arc::clone(&state.store), Arc::clone(&state.sessions), req)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn tmux_detach_client_cmd(
+    req: flip_core::tmux::TmuxDetachClientRequest,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<flip_core::tmux::TmuxOpResult, FlipErrorPayload> {
+    enforce_tmux_source_session_window(&state.sessions, &window, req.source_session_id.as_deref())?;
+    flip_core::tmux::detach_tmux_client(Arc::clone(&state.store), Arc::clone(&state.sessions), req)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn tmux_kill_session_cmd(
+    req: flip_core::tmux::TmuxKillSessionRequest,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<flip_core::tmux::TmuxOpResult, FlipErrorPayload> {
+    enforce_tmux_source_session_window(&state.sessions, &window, req.source_session_id.as_deref())?;
+    flip_core::tmux::kill_tmux_session(Arc::clone(&state.store), Arc::clone(&state.sessions), req)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn tmux_kill_window_cmd(
+    req: flip_core::tmux::TmuxKillWindowRequest,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<flip_core::tmux::TmuxOpResult, FlipErrorPayload> {
+    enforce_tmux_source_session_window(&state.sessions, &window, req.source_session_id.as_deref())?;
+    flip_core::tmux::kill_tmux_window(Arc::clone(&state.store), Arc::clone(&state.sessions), req)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn tmux_detach_session_cmd(
+    session_id: String,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), FlipErrorPayload> {
+    enforce_tmux_source_session_window(&state.sessions, &window, Some(&session_id))?;
+    state
+        .sessions
+        .detach_tmux_session(&session_id)
+        .map_err(map_err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::is_cursor_outside_rect;

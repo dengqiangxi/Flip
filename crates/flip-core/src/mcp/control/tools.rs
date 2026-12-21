@@ -832,6 +832,8 @@ impl McpRuntime {
                     && let Some(existing) = self.sessions.list_sessions().into_iter().find(|s| {
                         s.host_id.as_deref() == Some(target.id.as_str())
                             && matches!(s.state, SessionState::Running)
+                            && !s.private_mode
+                            && s.tmux_binding.is_none()
                     })
                 {
                     let _ = self.mcp_focus_tx.send(McpFocusSessionEvent {
@@ -1603,11 +1605,12 @@ impl McpRuntime {
                         } else {
                             let active = self.sessions.list_sessions();
                             for h in hosts {
-                                // Never implicitly reuse private-mode sessions (v0.4.0 P1-3)
+                                // Never implicitly reuse private-mode or tmux-attached sessions (v0.4.0 P1-3 / v0.6.0 P1-2)
                                 if let Some(sess) = active.iter().find(|s| {
                                     s.host_id.as_deref() == Some(h.id.as_str())
                                         && matches!(s.state, SessionState::Running)
                                         && !s.private_mode
+                                        && s.tmux_binding.is_none()
                                 }) {
                                     ready_sids.push(sess.session_id.clone());
                                 } else {

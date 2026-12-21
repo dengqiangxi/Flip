@@ -341,6 +341,14 @@ export const TabBar: React.FC<TabBarProps> = ({
                 {envTag === 'prod' && (
                   <span className="tab-prod-badge">{t('tab.prodBadge')}</span>
                 )}
+                {info?.tmuxBinding && (
+                  <span
+                    className="tab-mcp-badge"
+                    title={`tmux: ${info.tmuxBinding.sessionName}${info.tmuxBinding.readOnly ? ' (RO -r)' : ''}`}
+                  >
+                    tmux{info.tmuxBinding.readOnly ? ' RO' : ''}
+                  </span>
+                )}
                 {editingTabId === tab.id ? (
                   <input
                     ref={renameInputRef}

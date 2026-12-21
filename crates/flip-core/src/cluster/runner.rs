@@ -790,15 +790,24 @@ impl ClusterManager {
         // InteractivePty mode or local terminal target -> direct PTY Marker execution
         if req.exec_mode == ClusterExecMode::InteractivePty || target.is_local_session {
             let sid = if let Some(ref explicit_sid) = target.session_id {
+                if let Ok(info) = sessions.get_session(explicit_sid)
+                    && info.tmux_binding.is_some()
+                {
+                    return make_non_exec_result(
+                        &target,
+                        ClusterHostStatus::BlockedByPolicy,
+                        "TMUX_SESSION_AUTOMATED_INPUT_DENIED: cannot execute InteractivePty marker commands inside a tmux-attached session".into(),
+                    );
+                }
                 explicit_sid.clone()
             } else if let Some(ref hid) = target.host_id {
-                match sessions.get_non_private_ssh_handle_for_host(hid) {
+                match sessions.get_non_private_plain_pty_session_for_host(hid) {
                     Some((sid, _, _)) => sid,
                     None => {
                         return make_non_exec_result(
                             &target,
                             ClusterHostStatus::ConnectFailed,
-                            "host has no active non-private SSH session for PTY execution".into(),
+                            "host has no active non-private, non-tmux plain SSH session for PTY execution".into(),
                         );
                     }
                 }
