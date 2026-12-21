@@ -82,7 +82,7 @@ cargo test --workspace
 2. **Cross-platform E2EE sync backends**: Git / WebDAV / S3-compatible sync reusing `.flip` encrypted bundles.
 3. **Frontend test coverage**: Vitest unit tests for workspace split-tree layout, shortcuts, and PROD broadcast guards.
 4. **Module decomposition**: Splitting large files (`src/App.tsx`, `src/components/HostsView.tsx`, `src/components/SettingsModal.tsx`) cleanly without behavior regressions.
-5. **Power-user protocols**: Controlled MCP `tmux_*` governance (`v0.6.1`), `tmux -CC` native pane mapping (`v0.7.0`), Zmodem in-terminal transfer, native FIDO2/SK direct signing, and GSSAPI/Kerberos.
+5. **Power-user protocols**: Controlled MCP `tmux_*` governance (`v0.6.2+`), `tmux -CC` native pane mapping (`v0.7.0`), Zmodem in-terminal transfer, native FIDO2/SK direct signing, and GSSAPI/Kerberos.
 
 ## License
 

@@ -1339,7 +1339,7 @@ dependencies = [
 
 [[package]]
 name = "flip"
-version = "0.5.0"
+version = "0.6.1"
 dependencies = [
  "block2",
  "flip-core",
@@ -1357,7 +1357,7 @@ dependencies = [
 
 [[package]]
 name = "flip-core"
-version = "0.5.0"
+version = "0.6.1"
 dependencies = [
  "argon2",
  "bytes",
