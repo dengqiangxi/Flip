@@ -2760,7 +2760,7 @@ impl SessionManager {
                             }
 
                             let connected_at = tokio::time::Instant::now();
-                            let max_bootstrap_wait = connected_at + Duration::from_millis(1200);
+                            let max_bootstrap_wait = connected_at + Duration::from_millis(5000);
                             let mut bootstrap_inject_at: Option<tokio::time::Instant> =
                                 pending_bootstrap.as_ref().map(|_| max_bootstrap_wait);
                             let mut bootstrap_verify_deadline: Option<tokio::time::Instant> = None;
@@ -2773,10 +2773,13 @@ impl SessionManager {
                                     None
                                 };
                             let mut init_probe_buf: Vec<u8> = Vec::with_capacity(4096);
+                            let mut init_probe_tail: Vec<u8> = Vec::with_capacity(32);
                             let mut saw_bracketed_paste = false;
                             let mut suppress_bootstrap_echo = false;
                             let mut suppress_bootstrap_deadline: Option<tokio::time::Instant> = None;
                             let mut suppress_bootstrap_buf: Vec<u8> = Vec::new();
+                            let mut suppress_bootstrap_tail: Vec<u8> = Vec::with_capacity(32);
+                            let mut suppress_bootstrap_overflowed = false;
 
                             let detach_request = match &rt.transport {
                                 SessionTransport::Ssh { detach_request, .. } => {
@@ -2852,39 +2855,85 @@ impl SessionManager {
                                         if bootstrap_inject_at.is_some_and(|t| now >= t) {
                                             bootstrap_inject_at = None;
                                             if let Some((sh, payload)) = pending_bootstrap.take() {
-                                                bootstrap_shell_name = Some(sh.clone());
-                                                suppress_bootstrap_echo = true;
-                                                suppress_bootstrap_buf.clear();
-                                                suppress_bootstrap_deadline = Some(
-                                                    tokio::time::Instant::now()
-                                                        + Duration::from_millis(1200),
-                                                );
-                                                if saw_bracketed_paste {
-                                                    let mut wrapped = Vec::with_capacity(payload.len() + 12);
-                                                    wrapped.extend_from_slice(b"\x1b[200~");
-                                                    wrapped.extend_from_slice(payload.as_bytes());
-                                                    wrapped.extend_from_slice(b"\x1b[201~");
-                                                    let _ = channel.data(&wrapped[..]).await;
-                                                    tokio::time::sleep(Duration::from_millis(50)).await;
-                                                    let _ = channel.data(&b"\r"[..]).await;
+                                                let already_active =
+                                                    rt.osc_tracker.lock().unwrap().is_active();
+                                                if already_active {
+                                                    if pending_startup_snippet.is_some() {
+                                                        startup_snippet_at = Some(
+                                                            tokio::time::Instant::now()
+                                                                + Duration::from_millis(120),
+                                                        );
+                                                    }
+                                                } else if !saw_bracketed_paste
+                                                    && !remote_bootstrap_prompt_ready(&init_probe_buf)
+                                                {
+                                                    rt.osc_tracker.lock().unwrap().status =
+                                                        ShellIntegrationStatus::Unsupported;
+                                                    rt.info.lock().unwrap().shell_integration_status =
+                                                        ShellIntegrationStatus::Unsupported;
+                                                    emit_shell_event(
+                                                        &shell_events_tx,
+                                                        &rt,
+                                                        ShellEvent::IntegrationStatus {
+                                                            status: ShellIntegrationStatus::Unsupported,
+                                                            shell: Some(sh.clone()),
+                                                            hint: Some(
+                                                                "Remote shell prompt did not settle within 5s; skipped shell integration injection to avoid echoing bootstrap into startup output."
+                                                                    .into(),
+                                                            ),
+                                                        },
+                                                    );
+                                                    emit_log(ConnectionLogEntry {
+                                                        ts: now_iso_utc(),
+                                                        stage: ConnectionStage::Connected,
+                                                        level: "info".into(),
+                                                        message: format!(
+                                                            "Skipped remote shell integration injection ({sh}): prompt not ready within 5s"
+                                                        ),
+                                                    });
                                                 } else {
-                                                    let line = format!("{payload}\n");
-                                                    let _ = channel.data(line.as_bytes()).await;
-                                                }
-                                                emit_log(ConnectionLogEntry {
-                                                    ts: now_iso_utc(),
-                                                    stage: ConnectionStage::Connected,
-                                                    level: "info".into(),
-                                                    message: format!(
-                                                        "Injected remote shell integration ({sh}, {}B, bracketed_paste={saw_bracketed_paste})",
-                                                        payload.len()
-                                                    ),
-                                                });
-                                                bootstrap_verify_deadline =
-                                                    Some(tokio::time::Instant::now() + Duration::from_secs(3));
-                                                if pending_startup_snippet.is_some() {
-                                                    startup_snippet_at =
-                                                        Some(tokio::time::Instant::now() + Duration::from_millis(450));
+                                                    bootstrap_shell_name = Some(sh.clone());
+                                                    suppress_bootstrap_echo = true;
+                                                    suppress_bootstrap_buf.clear();
+                                                    suppress_bootstrap_tail.clear();
+                                                    suppress_bootstrap_overflowed = false;
+                                                    suppress_bootstrap_deadline = Some(
+                                                        tokio::time::Instant::now()
+                                                            + Duration::from_millis(2500),
+                                                    );
+                                                    if saw_bracketed_paste {
+                                                        let mut wrapped =
+                                                            Vec::with_capacity(payload.len() + 12);
+                                                        wrapped.extend_from_slice(b"\x1b[200~");
+                                                        wrapped.extend_from_slice(payload.as_bytes());
+                                                        wrapped.extend_from_slice(b"\x1b[201~");
+                                                        let _ = channel.data(&wrapped[..]).await;
+                                                        tokio::time::sleep(Duration::from_millis(50))
+                                                            .await;
+                                                        let _ = channel.data(&b"\r"[..]).await;
+                                                    } else {
+                                                        let line = format!("{payload}\n");
+                                                        let _ = channel.data(line.as_bytes()).await;
+                                                    }
+                                                    emit_log(ConnectionLogEntry {
+                                                        ts: now_iso_utc(),
+                                                        stage: ConnectionStage::Connected,
+                                                        level: "info".into(),
+                                                        message: format!(
+                                                            "Injected remote shell integration ({sh}, {}B, bracketed_paste={saw_bracketed_paste})",
+                                                            payload.len()
+                                                        ),
+                                                    });
+                                                    bootstrap_verify_deadline = Some(
+                                                        tokio::time::Instant::now()
+                                                            + Duration::from_secs(4),
+                                                    );
+                                                    if pending_startup_snippet.is_some() {
+                                                        startup_snippet_at = Some(
+                                                            tokio::time::Instant::now()
+                                                                + Duration::from_millis(450),
+                                                        );
+                                                    }
                                                 }
                                             }
                                         }
@@ -2892,12 +2941,23 @@ impl SessionManager {
                                             suppress_bootstrap_deadline = None;
                                             if suppress_bootstrap_echo {
                                                 suppress_bootstrap_echo = false;
-                                                let buffered = std::mem::take(&mut suppress_bootstrap_buf);
-                                                let looks_like_bootstrap_echo = buffered
-                                                    .windows(16)
-                                                    .any(|w| w == b"eval \"$(printf %" || w == b"printf %s 'aWYg");
-                                                if !buffered.is_empty() && !looks_like_bootstrap_echo {
-                                                    push_batched_output(&rt, &shell_events_tx, &buffered);
+                                                let buffered =
+                                                    std::mem::take(&mut suppress_bootstrap_buf);
+                                                suppress_bootstrap_tail.clear();
+                                                let overflowed = suppress_bootstrap_overflowed;
+                                                suppress_bootstrap_overflowed = false;
+                                                if !buffered.is_empty() {
+                                                    ingest_osc_only(&rt, &shell_events_tx, &buffered);
+                                                }
+                                                if !buffered.is_empty()
+                                                    && !overflowed
+                                                    && !looks_like_bootstrap_echo(&buffered)
+                                                {
+                                                    push_batched_output(
+                                                        &rt,
+                                                        &shell_events_tx,
+                                                        &buffered,
+                                                    );
                                                 }
                                             }
                                         }
@@ -2953,6 +3013,31 @@ impl SessionManager {
                                         }
                                     }
                                     Some(in_bytes) = input_rx.recv() => {
+                                        if !in_bytes.is_empty() && pending_bootstrap.is_some() {
+                                            // User started typing before bootstrap injected: abort injection so
+                                            // we never splice `eval ...` into the user's command line.
+                                            let cancelled_shell =
+                                                pending_bootstrap.take().map(|(sh, _)| sh);
+                                            bootstrap_inject_at = None;
+                                            if !rt.osc_tracker.lock().unwrap().is_active() {
+                                                rt.osc_tracker.lock().unwrap().status =
+                                                    ShellIntegrationStatus::Unsupported;
+                                                rt.info.lock().unwrap().shell_integration_status =
+                                                    ShellIntegrationStatus::Unsupported;
+                                                emit_shell_event(
+                                                    &shell_events_tx,
+                                                    &rt,
+                                                    ShellEvent::IntegrationStatus {
+                                                        status: ShellIntegrationStatus::Unsupported,
+                                                        shell: cancelled_shell,
+                                                        hint: Some(
+                                                            "Skipped remote shell integration injection because user input started before prompt settled."
+                                                                .into(),
+                                                        ),
+                                                    },
+                                                );
+                                            }
+                                        }
                                         let len = in_bytes.len();
                                         let mut offset = 0;
                                         let mut write_err = false;
@@ -2982,17 +3067,51 @@ impl SessionManager {
                                                 }
                                                 let bytes = data.as_ref();
                                                 if pending_bootstrap.is_some() {
-                                                    if init_probe_buf.len() < 16 * 1024 {
-                                                        let take = (16 * 1024 - init_probe_buf.len()).min(bytes.len());
-                                                        init_probe_buf.extend_from_slice(&bytes[..take]);
-                                                        if init_probe_buf.windows(8).any(|w| w == b"\x1b[?2004h") {
-                                                            saw_bracketed_paste = true;
-                                                        }
+                                                    let mut scan = Vec::with_capacity(
+                                                        init_probe_tail.len() + bytes.len(),
+                                                    );
+                                                    scan.extend_from_slice(&init_probe_tail);
+                                                    scan.extend_from_slice(bytes);
+                                                    if scan.windows(8).any(|w| w == b"\x1b[?2004h") {
+                                                        saw_bracketed_paste = true;
                                                     }
-                                                    let idle_target = (tokio::time::Instant::now()
-                                                        + Duration::from_millis(220))
-                                                        .min(max_bootstrap_wait);
-                                                    bootstrap_inject_at = Some(idle_target);
+                                                    init_probe_tail.clear();
+                                                    let tail_keep = scan.len().min(16);
+                                                    init_probe_tail.extend_from_slice(
+                                                        &scan[scan.len() - tail_keep..],
+                                                    );
+                                                    const MAX_INIT_PROBE: usize = 32 * 1024;
+                                                    if init_probe_buf.len() < MAX_INIT_PROBE {
+                                                        let take = (MAX_INIT_PROBE
+                                                            - init_probe_buf.len())
+                                                            .min(bytes.len());
+                                                        init_probe_buf
+                                                            .extend_from_slice(&bytes[..take]);
+                                                    } else if bytes.len() <= MAX_INIT_PROBE {
+                                                        let drop_n = bytes.len();
+                                                        init_probe_buf.drain(..drop_n);
+                                                        init_probe_buf.extend_from_slice(bytes);
+                                                    } else {
+                                                        init_probe_buf.clear();
+                                                        init_probe_buf.extend_from_slice(
+                                                            &bytes[bytes.len() - MAX_INIT_PROBE..],
+                                                        );
+                                                    }
+                                                    if saw_bracketed_paste
+                                                        || remote_bootstrap_prompt_ready(
+                                                            &init_probe_buf,
+                                                        )
+                                                    {
+                                                        let settle_ms = if saw_bracketed_paste {
+                                                            120
+                                                        } else {
+                                                            220
+                                                        };
+                                                        let idle_target = (tokio::time::Instant::now()
+                                                            + Duration::from_millis(settle_ms))
+                                                            .min(max_bootstrap_wait);
+                                                        bootstrap_inject_at = Some(idle_target);
+                                                    }
                                                 } else if pending_startup_snippet.is_some()
                                                     && startup_snippet_at.is_some()
                                                     && bootstrap_verify_deadline.is_none()
@@ -3004,34 +3123,117 @@ impl SessionManager {
                                                 }
 
                                                 if suppress_bootstrap_echo {
-                                                    if suppress_bootstrap_buf.len() < 32 * 1024 {
-                                                        let take = (32 * 1024 - suppress_bootstrap_buf.len()).min(bytes.len());
-                                                        suppress_bootstrap_buf.extend_from_slice(&bytes[..take]);
-                                                    }
-                                                    let sentinel = b"\x1b]133;A\x07";
-                                                    if let Some(pos) = suppress_bootstrap_buf
-                                                        .windows(sentinel.len())
-                                                        .position(|w| w == sentinel)
+                                                    const MAX_SUPPRESS_BUF: usize = 128 * 1024;
+                                                    let sentinel_after = if !suppress_bootstrap_overflowed
+                                                        && suppress_bootstrap_buf.len() + bytes.len()
+                                                            <= MAX_SUPPRESS_BUF
                                                     {
-                                                        let end_pos = pos + sentinel.len();
+                                                        suppress_bootstrap_buf
+                                                            .extend_from_slice(bytes);
+                                                        find_bootstrap_osc_sentinel(
+                                                            &suppress_bootstrap_buf,
+                                                        )
+                                                        .map(|end_pos| {
+                                                            let prefix = suppress_bootstrap_buf
+                                                                [..end_pos]
+                                                                .to_vec();
+                                                            let rest = suppress_bootstrap_buf
+                                                                [end_pos..]
+                                                                .to_vec();
+                                                            (prefix, rest)
+                                                        })
+                                                    } else {
+                                                        if !suppress_bootstrap_overflowed {
+                                                            let room = MAX_SUPPRESS_BUF
+                                                                .saturating_sub(
+                                                                    suppress_bootstrap_buf.len(),
+                                                                );
+                                                            if room > 0 {
+                                                                suppress_bootstrap_buf
+                                                                    .extend_from_slice(
+                                                                        &bytes[..room.min(bytes.len())],
+                                                                    );
+                                                            }
+                                                            suppress_bootstrap_overflowed = true;
+                                                        }
+                                                        let mut window = Vec::with_capacity(
+                                                            suppress_bootstrap_tail.len()
+                                                                + bytes.len(),
+                                                        );
+                                                        window.extend_from_slice(
+                                                            &suppress_bootstrap_tail,
+                                                        );
+                                                        window.extend_from_slice(bytes);
+                                                        let found =
+                                                            find_bootstrap_osc_sentinel(&window).map(
+                                                                |end_pos| {
+                                                                    let mut prefix =
+                                                                        std::mem::take(
+                                                                            &mut suppress_bootstrap_buf,
+                                                                        );
+                                                                    prefix.extend_from_slice(
+                                                                        &window[..end_pos],
+                                                                    );
+                                                                    let rest =
+                                                                        window[end_pos..].to_vec();
+                                                                    (prefix, rest)
+                                                                },
+                                                            );
+                                                        suppress_bootstrap_tail.clear();
+                                                        let keep = window.len().min(16);
+                                                        suppress_bootstrap_tail.extend_from_slice(
+                                                            &window[window.len() - keep..],
+                                                        );
+                                                        found
+                                                    };
+
+                                                    if let Some((prefix, rest)) = sentinel_after {
                                                         ingest_osc_only(
                                                             &rt,
                                                             &shell_events_tx,
-                                                            &suppress_bootstrap_buf[..end_pos],
+                                                            &prefix,
                                                         );
-                                                        let mut clean = Vec::with_capacity(
-                                                            5 + (suppress_bootstrap_buf.len() - end_pos),
-                                                        );
+                                                        let mut clean =
+                                                            Vec::with_capacity(5 + rest.len());
                                                         // Overwrite the initial pre-bootstrap prompt cleanly in place
                                                         clean.extend_from_slice(b"\r\x1b[2K");
-                                                        clean.extend_from_slice(&suppress_bootstrap_buf[end_pos..]);
+                                                        clean.extend_from_slice(&rest);
                                                         suppress_bootstrap_echo = false;
                                                         suppress_bootstrap_deadline = None;
                                                         suppress_bootstrap_buf.clear();
-                                                        push_batched_output(&rt, &shell_events_tx, &clean);
+                                                        suppress_bootstrap_tail.clear();
+                                                        suppress_bootstrap_overflowed = false;
+                                                        push_batched_output(
+                                                            &rt,
+                                                            &shell_events_tx,
+                                                            &clean,
+                                                        );
+                                                    } else if !suppress_bootstrap_overflowed {
+                                                        suppress_bootstrap_tail.clear();
+                                                        let keep = suppress_bootstrap_buf
+                                                            .len()
+                                                            .min(16);
+                                                        suppress_bootstrap_tail.extend_from_slice(
+                                                            &suppress_bootstrap_buf
+                                                                [suppress_bootstrap_buf.len()
+                                                                    - keep..],
+                                                        );
                                                     }
                                                 } else {
                                                     push_batched_output(&rt, &shell_events_tx, bytes);
+                                                    if pending_bootstrap.is_some()
+                                                        && rt.osc_tracker.lock().unwrap().is_active()
+                                                    {
+                                                        // Remote shell already has OSC 133 active natively; skip injection.
+                                                        pending_bootstrap = None;
+                                                        bootstrap_inject_at = None;
+                                                        if pending_startup_snippet.is_some() {
+                                                            startup_snippet_at = Some(
+                                                                tokio::time::Instant::now()
+                                                                    + Duration::from_millis(120),
+                                                            );
+                                                        }
+                                                    }
                                                 }
 
                                                 if bootstrap_verify_deadline.is_some()
@@ -5054,4 +5256,123 @@ mod tests {
 
         mgr.close_session(&s2.session_id).unwrap();
     }
+
+    #[test]
+    fn remote_bootstrap_prompt_ready_waits_past_last_login_and_prompt_sp() {
+        // Pure Last login + MOTD lines ending with CRLF must NOT trigger premature injection
+        // while `.zshrc` / oh-my-zsh is still loading.
+        assert!(!remote_bootstrap_prompt_ready(
+            b"Last login: Mon Dec 21 16:25:48 2026\r\n"
+        ));
+        assert!(!remote_bootstrap_prompt_ready(
+            b"Welcome to Ubuntu 24.04 LTS\r\nLast login: Mon Dec 21 16:25:48 2026 from 127.0.0.1\r\n"
+        ));
+        // zsh PROMPT_SP redraw (`%   \r \r`) leaves nothing after the final CR.
+        assert!(!remote_bootstrap_prompt_ready(
+            b"Last login: Mon Dec 21 16:25:48 2026\r\n%                                      \r \r"
+        ));
+        // Bracketed paste mode enable (`\x1b[?2004h`) is an immediate, authoritative prompt signal.
+        assert!(remote_bootstrap_prompt_ready(
+            b"Last login: Mon Dec 21 16:25:48 2026\r\n\r\x1b[01;32m\xe2\x9e\x9c  \x1b[36m~\x1b[00m \x1b[?2004h"
+        ));
+        // Classic bash/zsh/fish prompts without bracketed paste sit on an unterminated line.
+        assert!(remote_bootstrap_prompt_ready(
+            b"Last login: Mon Dec 21 16:25:48 2026\r\nroot@prod-01:~# "
+        ));
+        assert!(remote_bootstrap_prompt_ready(b"user@host:~$ "));
+        assert!(remote_bootstrap_prompt_ready(b"bash-3.2$ "));
+    }
+
+    #[test]
+    fn looks_like_bootstrap_echo_detects_ansi_syntax_highlighted_zsh_echo() {
+        // zsh-syntax-highlighting wraps every token in SGR color codes so raw substring matching fails.
+        let highlighted = concat!(
+            "\x1b[32meval\x1b[39m \x1b[33m\"$(printf %s 'W1sgLXogJF9G",
+            "IF1dJiZ7IF9GPTE7'\x1b[39m|\x1b[32m(\x1b[39m\x1b[32mbase64\x1b[39m -d||",
+            "\x1b[32mbase64\x1b[39m -D)2>\x1b[4m/dev/null\x1b[24m\x1b[33m)\"\x1b[39m\r\n"
+        );
+        assert!(looks_like_bootstrap_echo(highlighted.as_bytes()));
+        assert!(looks_like_bootstrap_echo(
+            b" printf %s 'aWYgbm90IHNldCAtcSBfRg=='|base64 -d|source\r\n"
+        ));
+        assert!(!looks_like_bootstrap_echo(
+            b"Last login: Mon Dec 21 16:25:48 2026\r\nuser@host:~$ "
+        ));
+    }
+
+    #[test]
+    fn find_bootstrap_osc_sentinel_supports_bel_and_st() {
+        let bel = b"noisy echo\x1b]7;file://h/tmp\x07\x1b]133;A\x07prompt$ ";
+        let end = find_bootstrap_osc_sentinel(bel).expect("BEL sentinel");
+        assert_eq!(&bel[end..], b"prompt$ ");
+
+        let st = b"noisy echo\x1b]133;A\x1b\\prompt$ ";
+        let end_st = find_bootstrap_osc_sentinel(st).expect("ST sentinel");
+        assert_eq!(&st[end_st..], b"prompt$ ");
+
+        assert_eq!(find_bootstrap_osc_sentinel(b"no sentinel yet"), None);
+    }
+}
+
+/// Returns true once remote SSH output indicates the shell has finished startup banners (`Last login`,
+/// MOTD, zsh `PROMPT_SP`) and reached an interactive prompt ready to receive shell-integration bootstrap.
+fn remote_bootstrap_prompt_ready(buf: &[u8]) -> bool {
+    if buf.is_empty() {
+        return false;
+    }
+    if buf.windows(8).any(|w| w == b"\x1b[?2004h") {
+        return true;
+    }
+    let stripped = crate::mcp::strip_ansi_and_osc(&String::from_utf8_lossy(buf));
+    let tail = stripped.rsplit('\n').next().unwrap_or("");
+    let current_line = tail.rsplit('\r').next().unwrap_or("");
+    let trimmed = current_line.trim_end();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let ends_prompt_char = matches!(
+        trimmed.chars().last(),
+        Some('$' | '#' | '%' | '>' | '❯' | '➜' | 'λ' | '»')
+    );
+    ends_prompt_char || current_line.ends_with(' ')
+}
+
+/// Finds the byte offset immediately after the OSC 133;A prompt-start sentinel (BEL or ST terminated).
+fn find_bootstrap_osc_sentinel(buf: &[u8]) -> Option<usize> {
+    const BEL: &[u8] = b"\x1b]133;A\x07";
+    const ST: &[u8] = b"\x1b]133;A\x1b\\";
+    let bel_end = buf
+        .windows(BEL.len())
+        .position(|w| w == BEL)
+        .map(|pos| pos + BEL.len());
+    let st_end = buf
+        .windows(ST.len())
+        .position(|w| w == ST)
+        .map(|pos| pos + ST.len());
+    match (bel_end, st_end) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// Returns true when a timed-out suppression buffer looks like echoed shell-integration bootstrap
+/// (even if syntax highlighters such as `zsh-syntax-highlighting` wrapped tokens in ANSI SGR codes).
+fn looks_like_bootstrap_echo(buf: &[u8]) -> bool {
+    if buf.is_empty() {
+        return false;
+    }
+    let stripped = crate::mcp::strip_ansi_and_osc(&String::from_utf8_lossy(buf));
+    let has_eval_printf = stripped.contains("eval \"$(printf")
+        || stripped.contains("eval $(printf")
+        || (stripped.contains("printf %s '")
+            && (stripped.contains("base64 -d")
+                || stripped.contains("base64 -D")
+                || stripped.contains("|source")));
+    has_eval_printf
+        || stripped.contains("W1sgLXogJF9G")
+        || stripped.contains("WyAt")
+        || stripped.contains("aWYg")
+        || stripped.contains("SetUserVar=flip_shell")
 }

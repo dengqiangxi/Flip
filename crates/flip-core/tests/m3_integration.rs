@@ -1001,6 +1001,11 @@ async fn m3_remote_ssh_shell_integration_maxsessions1_startup_snippet_and_bastio
         "remote MaxSessions=1 shell integration or startup snippet failed; status={:?}, out={output_acc}",
         mgr.get_session(&ssh_info.session_id).unwrap().shell_integration_status
     );
+    let stripped_out = flip_core::mcp::strip_ansi_and_osc(&output_acc);
+    assert!(
+        !stripped_out.contains("eval \"$(printf") && !stripped_out.contains("W1sgLXogJF9G"),
+        "remote shell integration bootstrap eval leaked into terminal output: {stripped_out}"
+    );
 
     // Execute remote command and confirm CommandBlock + FTS5 history with host_id!
     mgr.send_input(

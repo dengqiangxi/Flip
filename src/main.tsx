@@ -1,8 +1,11 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App';
+import { installGlobalInputHygiene } from './lib/inputHygiene';
 import './styles/app.css';
 import './styles/design-2035.css';
+
+installGlobalInputHygiene();
 
 interface ErrorBoundaryState {
   error: Error | null;

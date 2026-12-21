@@ -473,12 +473,27 @@ fn main() {
                 });
             }
 
-            // Set macOS Dock & Cmd+Tab icon at runtime so even raw-binary launches show the Flip logo
+            // Set macOS Dock & Cmd+Tab icon at runtime so even raw-binary launches show the Flip logo,
+            // and disable native macOS WKWebView autocorrect / smart substitutions for Flip's app domain.
             #[cfg(target_os = "macos")]
             {
                 use objc2::{AnyThread, MainThreadMarker};
                 use objc2_app_kit::{NSApplication, NSImage};
-                use objc2_foundation::NSData;
+                use objc2_foundation::{NSData, NSString, NSUserDefaults};
+                let defaults = NSUserDefaults::standardUserDefaults();
+                for key in [
+                    "WebAutomaticSpellingCorrectionEnabled",
+                    "WebContinuousSpellCheckingEnabled",
+                    "WebGrammarCheckingEnabled",
+                    "NSAutomaticSpellingCorrectionEnabled",
+                    "NSAutomaticCapitalizationEnabled",
+                    "NSAutomaticTextReplacementEnabled",
+                    "NSAutomaticQuoteSubstitutionEnabled",
+                    "NSAutomaticDashSubstitutionEnabled",
+                    "NSAutomaticPeriodSubstitutionEnabled",
+                ] {
+                    defaults.setBool_forKey(false, &NSString::from_str(key));
+                }
                 if let Some(mtm) = MainThreadMarker::new() {
                     let icon_bytes: &[u8] = include_bytes!("../icons/128x128@2x.png");
                     let data = NSData::with_bytes(icon_bytes);
