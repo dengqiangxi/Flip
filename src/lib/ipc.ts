@@ -135,6 +135,7 @@ import type {
   SessionLogRecord,
   SessionPathStat,
   SessionShellEvent,
+  SessionMediaPreviewMeta,
   SessionTextPreview,
   SftpBatchTransferResult,
   SftpConflictCheckItem,
@@ -437,6 +438,22 @@ export function readSessionTextPreview(
     targetPath,
     maxBytes: maxBytes ?? null,
   });
+}
+
+export function prepareSessionMediaPreview(
+  sessionId: string,
+  targetPath: string,
+  maxBytes?: number,
+): Promise<SessionMediaPreviewMeta> {
+  return invoke<SessionMediaPreviewMeta>('prepare_session_media_preview', {
+    sessionId,
+    targetPath,
+    maxBytes: maxBytes ?? null,
+  });
+}
+
+export function releaseMediaPreview(token: string): Promise<void> {
+  return invoke<void>('release_media_preview', { token });
 }
 
 export function releaseAuxSftp(sessionId: string): Promise<void> {

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
+mod media_preview;
 mod tray;
 
 use std::collections::HashSet;
@@ -296,6 +297,8 @@ fn main() {
     let allow_exit = Arc::new(AtomicBool::new(false));
     let geo_save_seq = Arc::new(AtomicU64::new(0));
     let ai_gate = Arc::new(flip_core::ai::AiOutboundGate::new());
+    let media_previews = Arc::new(media_preview::MediaPreviewStore::new());
+    let media_previews_proto = Arc::clone(&media_previews);
     let state = AppState {
         boot_time,
         baseline_webkit_pids,
@@ -309,10 +312,18 @@ fn main() {
         mcp: Arc::clone(&mcp),
         cluster: Arc::clone(&cluster),
         ai_gate: Arc::clone(&ai_gate),
+        media_previews: Arc::clone(&media_previews),
         allow_exit: Arc::clone(&allow_exit),
     };
 
     let app = tauri::Builder::default()
+        .register_uri_scheme_protocol("flip-preview", move |ctx, request| {
+            media_preview::handle_media_preview_request(
+                &media_previews_proto,
+                &request,
+                Some(ctx.webview_label()),
+            )
+        })
         .manage(state)
         .menu(build_native_menu)
         .on_menu_event(|app, event| {
@@ -428,6 +439,7 @@ fn main() {
                 }
                 WindowEvent::Destroyed => {
                     let state = window.app_handle().state::<AppState>();
+                    state.media_previews.release_for_window(window.label());
                     state.sessions.mark_window_closed(window.label());
                     if window.label() != "main" {
                         let closed = state.sessions.close_sessions_for_window(window.label());
@@ -923,6 +935,8 @@ fn main() {
             commands::complete_session_path,
             commands::stat_session_path,
             commands::read_session_text_preview,
+            commands::prepare_session_media_preview,
+            commands::release_media_preview,
             commands::release_aux_sftp,
             commands::send_terminal_cd,
             commands::read_local_text_preview,
@@ -1138,6 +1152,7 @@ fn main() {
             }
             RunEvent::Exit => {
                 let state = app_handle.state::<AppState>();
+                state.media_previews.clear();
                 state.mcp.stop_control_server();
                 state.sessions.close_all();
                 state.sftp.close_all();

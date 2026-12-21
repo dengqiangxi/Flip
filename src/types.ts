@@ -315,6 +315,22 @@ export interface SessionTextPreview {
   readOnly: boolean;
 }
 
+export type MediaPreviewKind = 'image' | 'pdf';
+
+export interface SessionMediaPreviewMeta {
+  token: string;
+  url: string;
+  path: string;
+  resolvedPath: string;
+  fileName: string;
+  mediaKind: MediaPreviewKind;
+  mimeType: string;
+  originalSize: number;
+  sizeBytes: number;
+  permissions: number;
+  mtime: number | null;
+}
+
 export interface EphemeralForwardInfo {
   ruleId: string;
   sessionId: string;

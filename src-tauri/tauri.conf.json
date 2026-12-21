@@ -26,7 +26,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self' tauri: ipc: http://ipc.localhost; script-src 'self' tauri:; style-src 'self' tauri: 'unsafe-inline'; img-src 'self' tauri: data: blob:; font-src 'self' tauri: data:; connect-src 'self' tauri: ipc: http://ipc.localhost;"
+      "csp": "default-src 'self' tauri: ipc: http://ipc.localhost; script-src 'self' tauri:; style-src 'self' tauri: 'unsafe-inline'; img-src 'self' tauri: flip-preview: http://flip-preview.localhost data: blob:; frame-src 'self' tauri: flip-preview: http://flip-preview.localhost; object-src 'self' tauri: flip-preview: http://flip-preview.localhost; font-src 'self' tauri: data:; connect-src 'self' tauri: ipc: http://ipc.localhost;"
     }
   },
   "bundle": {

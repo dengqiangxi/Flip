@@ -79,9 +79,9 @@ use flip_core::redact::{RedactionResult, redact_text};
 use flip_core::serial::{SerialConnectRequest, SerialPortInfo, list_serial_ports};
 use flip_core::session::{
     AutomatedInputDispatchResult, AutomatedInputOrigin, LiveBlockSearchHit, LiveBlockSearchQuery,
-    LiveWindowLayoutSaveResult, LiveWindowLayoutSnapshot, MAX_FRAME_BYTES, PathCompletionResult,
-    SessionInfo, SessionManager, SessionPathStat, SessionTextPreview, read_local_text_preview_file,
-    validate_local_file_open_safe,
+    LiveWindowLayoutSaveResult, LiveWindowLayoutSnapshot, MAX_FRAME_BYTES, MAX_MEDIA_PREVIEW_BYTES,
+    MediaPreviewKind, PathCompletionResult, SessionInfo, SessionManager, SessionPathStat,
+    SessionTextPreview, read_local_text_preview_file, validate_local_file_open_safe,
 };
 use flip_core::sftp::{
     DEFAULT_EDITOR_MAX_BYTES, RemoteEditHandle, RemoteTextFile, SaveRemoteEditResult,
@@ -144,6 +144,7 @@ pub struct AppState {
     pub mcp: Arc<McpRuntime>,
     pub cluster: Arc<ClusterManager>,
     pub ai_gate: Arc<AiOutboundGate>,
+    pub media_previews: Arc<crate::media_preview::MediaPreviewStore>,
     pub allow_exit: Arc<AtomicBool>,
 }
 
@@ -860,6 +861,70 @@ pub async fn read_session_text_preview(
         )
         .await
         .map_err(map_err)
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionMediaPreviewMeta {
+    pub token: String,
+    pub url: String,
+    pub path: String,
+    pub resolved_path: String,
+    pub file_name: String,
+    pub media_kind: MediaPreviewKind,
+    pub mime_type: String,
+    pub original_size: u64,
+    pub size_bytes: usize,
+    pub permissions: u32,
+    pub mtime: Option<u64>,
+}
+
+#[tauri::command]
+pub async fn prepare_session_media_preview(
+    session_id: String,
+    target_path: String,
+    max_bytes: Option<usize>,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<SessionMediaPreviewMeta, FlipErrorPayload> {
+    let payload = state
+        .sessions
+        .read_session_media_preview(
+            &session_id,
+            &target_path,
+            max_bytes.unwrap_or(MAX_MEDIA_PREVIEW_BYTES),
+        )
+        .await
+        .map_err(map_err)?;
+    let (token, url) = state.media_previews.insert_owned(
+        window.label(),
+        &payload.file_name,
+        payload.media_kind,
+        payload.mime_type.clone(),
+        payload.bytes,
+    );
+    Ok(SessionMediaPreviewMeta {
+        token,
+        url,
+        path: payload.path,
+        resolved_path: payload.resolved_path,
+        file_name: payload.file_name,
+        media_kind: payload.media_kind,
+        mime_type: payload.mime_type,
+        original_size: payload.original_size,
+        size_bytes: payload.size_bytes,
+        permissions: payload.permissions,
+        mtime: payload.mtime,
+    })
+}
+
+#[tauri::command]
+pub fn release_media_preview(
+    token: String,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) {
+    state.media_previews.release_owned(&token, window.label());
 }
 
 #[tauri::command]

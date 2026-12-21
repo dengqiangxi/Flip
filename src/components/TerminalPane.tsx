@@ -50,6 +50,7 @@ import type {
   FaultHandoffBundle,
   FlipErrorPayload,
   HostProtectionMode,
+  MediaPreviewKind,
   PasteConfirmation,
   PathCompletionEntry,
   RemoteHostStats,
@@ -112,8 +113,10 @@ import {
 } from '../lib/pathCompletion';
 import {
   classifyHttpUrl,
+  classifyPreviewableMediaKind,
   extractLogicalLineWithCoords,
   logicalSpanToBufferRange,
+  MAX_MEDIA_PREVIEW_BYTES,
   parseLogicalLineLinks,
   resolveClickedPath,
   rewriteUrlForLocalForward,
@@ -136,6 +139,7 @@ import {
 import { AutocompletePopup } from './AutocompletePopup';
 import { CommandLensCard } from './CommandLensCard';
 import { InlineSftpDrawer } from './InlineSftpDrawer';
+import { MediaPreviewModal } from './MediaPreviewModal';
 import { PathCompletionPopup } from './PathCompletionPopup';
 import { SftpEditorModal } from './SftpEditorModal';
 import {
@@ -976,6 +980,11 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     line?: number;
     col?: number;
   } | null>(null);
+  const [mediaPreviewModal, setMediaPreviewModal] = useState<{
+    path: string;
+    kind: MediaPreviewKind;
+    expectedSizeBytes?: number | null;
+  } | null>(null);
   const [inlineSftpNav, setInlineSftpNav] = useState<{
     navSeq: number;
     targetPath: string | null;
@@ -1072,7 +1081,10 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           : { resolvedPath: link.target, isRelative: false };
 
       const reqSeq = ++linkStatSeqRef.current;
-      setLinkPopover({
+      const clickedMediaKind =
+        link.kind === 'path' ? classifyPreviewableMediaKind(link.target) : null;
+      const isLocalNow = sessionInfoRef.current?.kind !== 'ssh';
+      const basePopover: TerminalLinkPopoverData = {
         link,
         resolvedPath,
         isRelative,
@@ -1083,28 +1095,54 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         statLoading: link.kind === 'path',
         stat: null,
         statError: null,
-      });
+      };
+
+      // For local image/PDF links, wait for fast local stat before deciding between instant
+      // lightbox preview vs error/oversize popover so there is zero popover flash.
+      if (!(clickedMediaKind && isLocalNow)) {
+        setLinkPopover(basePopover);
+      }
 
       if (link.kind === 'path') {
         void statSessionPath(sessionId, resolvedPath)
           .then((st) => {
             if (linkStatSeqRef.current !== reqSeq) return;
-            setLinkPopover((prev) =>
-              prev ? { ...prev, statLoading: false, stat: st, statError: null } : null,
-            );
+            const effectivePath = st.exists ? st.resolvedPath || resolvedPath : resolvedPath;
+            const resolvedMediaKind =
+              clickedMediaKind ?? classifyPreviewableMediaKind(effectivePath);
+            if (
+              resolvedMediaKind &&
+              st.exists &&
+              !st.isDir &&
+              st.size > 0 &&
+              st.size <= MAX_MEDIA_PREVIEW_BYTES
+            ) {
+              const previewPath = classifyPreviewableMediaKind(effectivePath)
+                ? effectivePath
+                : resolvedPath;
+              setLinkPopover(null);
+              setMediaPreviewModal({
+                path: previewPath,
+                kind: resolvedMediaKind,
+                expectedSizeBytes: st.size,
+              });
+              return;
+            }
+            setLinkPopover({
+              ...basePopover,
+              statLoading: false,
+              stat: st,
+              statError: null,
+            });
           })
           .catch((err) => {
             if (linkStatSeqRef.current !== reqSeq) return;
-            setLinkPopover((prev) =>
-              prev
-                ? {
-                    ...prev,
-                    statLoading: false,
-                    stat: null,
-                    statError: (err as FlipErrorPayload)?.detail || String(err),
-                  }
-                : null,
-            );
+            setLinkPopover({
+              ...basePopover,
+              statLoading: false,
+              stat: null,
+              statError: (err as FlipErrorPayload)?.detail || String(err),
+            });
           });
       }
     },
@@ -3577,7 +3615,10 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           protectionMode={protectionMode}
           canCd={canSafeCdNow()}
           t={t}
-          onClose={() => setLinkPopover(null)}
+          onClose={() => {
+            linkStatSeqRef.current += 1;
+            setLinkPopover(null);
+          }}
           onOpenBrowser={(url) => {
             void openExternalUrl(url).catch((err) => {
               onNotifyRef.current?.((err as FlipErrorPayload)?.detail || String(err), 'danger');
@@ -3594,6 +3635,13 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               path: resolvedPath,
               line,
               col,
+            });
+          }}
+          onPreviewMedia={(resolvedPath, kind, sizeBytes) => {
+            setMediaPreviewModal({
+              path: resolvedPath,
+              kind,
+              expectedSizeBytes: sizeBytes ?? null,
             });
           }}
           onPreviewAndEdit={(resolvedPath, line) => {
@@ -3657,6 +3705,68 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           protectionMode={protectionMode}
           t={t}
           onClose={() => setLinkPreviewModal(null)}
+        />
+      )}
+
+      {mediaPreviewModal && (
+        <MediaPreviewModal
+          sessionId={sessionId}
+          path={mediaPreviewModal.path}
+          initialMediaKind={mediaPreviewModal.kind}
+          isSsh={isSsh}
+          privateMode={Boolean(sessionInfo?.privateMode)}
+          expectedSizeBytes={mediaPreviewModal.expectedSizeBytes ?? null}
+          t={t}
+          onClose={() => {
+            setMediaPreviewModal(null);
+            termRef.current?.focus();
+          }}
+          onCopyPath={(resolvedPath) => {
+            void clipboardWriteText(resolvedPath);
+            onNotifyRef.current?.(t('link.copied'), 'ok');
+          }}
+          onRevealLocal={
+            !isSsh
+              ? (resolvedPath) => {
+                  void revealInFinder(resolvedPath).catch((err) => {
+                    onNotifyRef.current?.((err as FlipErrorPayload)?.detail || String(err), 'danger');
+                  });
+                }
+              : undefined
+          }
+          onOpenLocalSafe={
+            !isSsh
+              ? (resolvedPath) => {
+                  void openLocalFileSafe(resolvedPath).catch((err) => {
+                    onNotifyRef.current?.((err as FlipErrorPayload)?.detail || String(err), 'warn');
+                  });
+                }
+              : undefined
+          }
+          onLocateInSftp={
+            isSsh
+              ? (targetDir, highlightFileName) => {
+                  setTimelineOpen(false);
+                  setLogsOpen(false);
+                  setTmuxDrawerOpen(false);
+                  setInlineSftpNav((prev) => ({
+                    navSeq: prev.navSeq + 1,
+                    targetPath: targetDir,
+                    highlightFileName: highlightFileName ?? null,
+                    initialEditPath: null,
+                    initialEditLine: null,
+                  }));
+                  setInlineSftpOpen(true);
+                }
+              : undefined
+          }
+          onDownloadRemote={isSsh ? handleLinkDownloadRemote : undefined}
+          onViewSvgSource={(resolvedPath) => {
+            setLinkPreviewModal({
+              mode: isSsh ? 'session-preview' : 'local-preview',
+              path: resolvedPath,
+            });
+          }}
         />
       )}
 

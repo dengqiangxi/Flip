@@ -2,8 +2,12 @@ import { describe, expect, it } from 'vitest';
 import type { IBuffer, IBufferCell, IBufferLine } from '@xterm/xterm';
 import {
   classifyHttpUrl,
+  classifyPreviewableMediaKind,
   extractLogicalLineWithCoords,
+  formatMediaByteSize,
+  isSvgMediaPath,
   logicalSpanToBufferRange,
+  MAX_MEDIA_PREVIEW_BYTES,
   parseLogicalLineLinks,
   resolveClickedPath,
   rewriteUrlForLocalForward,
@@ -168,5 +172,32 @@ describe('terminalLinks parser & URL rewriter (M2 / P2-03)', () => {
       resolvedPath: '~/app.log',
       isRelative: false,
     });
+  });
+
+  it('classifies previewable image and PDF paths and scans Unicode / Retina @2x filenames without matching emails', () => {
+    expect(MAX_MEDIA_PREVIEW_BYTES).toBe(50 * 1024 * 1024);
+    expect(classifyPreviewableMediaKind('128x128@2x.png')).toBe('image');
+    expect(classifyPreviewableMediaKind('/tmp/photo.HEIC')).toBe('image');
+    expect(classifyPreviewableMediaKind('./assets/icon.webp')).toBe('image');
+    expect(classifyPreviewableMediaKind('./logo.svg')).toBe('image');
+    expect(isSvgMediaPath('./logo.SVG')).toBe(true);
+    expect(classifyPreviewableMediaKind('~/docs/架构文档.pdf')).toBe('pdf');
+    expect(classifyPreviewableMediaKind('src/main.rs')).toBeNull();
+    expect(classifyPreviewableMediaKind('C:\\Users\\demo\\report.pdf')).toBe('pdf');
+    expect(isSvgMediaPath('C:\\assets\\logo.SVG')).toBe(true);
+    expect(formatMediaByteSize(512)).toBe('512 B');
+    expect(formatMediaByteSize(2048)).toBe('2.0 KB');
+    expect(formatMediaByteSize(50 * 1024 * 1024)).toBe('50.0 MB');
+
+    const line =
+      'contact alice@example.com or view 128x128@2x.png 架构图.png ./docs/报告.pdf ~/Desktop/shot.heic c++.cpp +ignored.png';
+    const links = parseLogicalLineLinks(line);
+    expect(links.map((l) => l.target)).toEqual([
+      '128x128@2x.png',
+      '架构图.png',
+      './docs/报告.pdf',
+      '~/Desktop/shot.heic',
+      'c++.cpp',
+    ]);
   });
 });

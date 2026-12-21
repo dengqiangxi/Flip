@@ -211,6 +211,12 @@ const KNOWN_FILE_EXTENSIONS = new Set([
   'webp',
   'svg',
   'ico',
+  'bmp',
+  'avif',
+  'heic',
+  'heif',
+  'tif',
+  'tiff',
   'wasm',
   'so',
   'dylib',
@@ -224,11 +230,51 @@ const KNOWN_FILE_EXTENSIONS = new Set([
   'bin',
 ]);
 
+export const MAX_MEDIA_PREVIEW_BYTES = 50 * 1024 * 1024;
+
+const PREVIEWABLE_IMAGE_EXTENSIONS = new Set([
+  'png',
+  'jpg',
+  'jpeg',
+  'gif',
+  'webp',
+  'bmp',
+  'ico',
+  'svg',
+  'avif',
+  'heic',
+  'heif',
+  'tif',
+  'tiff',
+]);
+
+export function classifyPreviewableMediaKind(path: string): 'image' | 'pdf' | null {
+  const clean = path.replace(/[\\/]+$/, '');
+  const base = clean.split(/[\\/]/).pop() ?? '';
+  const dot = base.lastIndexOf('.');
+  if (dot <= 0) return null;
+  const ext = base.slice(dot + 1).toLowerCase();
+  if (ext === 'pdf') return 'pdf';
+  if (PREVIEWABLE_IMAGE_EXTENSIONS.has(ext)) return 'image';
+  return null;
+}
+
+export function isSvgMediaPath(path: string): boolean {
+  return /\.svg$/i.test(path.replace(/[\\/]+$/, ''));
+}
+
+export function formatMediaByteSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(bytes >= 10 * 1024 * 1024 ? 1 : 2)} MB`;
+}
+
 const URL_SCAN_RE = /https?:\/\/[^\s<>"'`\u0000-\u001f]+/g;
 
-// Matches candidate paths with optional `:line` or `:line:col`
+// Matches candidate paths (ASCII, Unicode filenames, Retina `@2x` assets) with optional `:line` or `:line:col`
 const PATH_SCAN_RE =
-  /(?:^|[\s([{"'=,;])((?:~\/|\.\.\/|\.\/|\/|[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._@+\-~]+)+|[A-Za-z0-9._-]+\.[A-Za-z0-9]{1,12}|(?:Makefile|GNUmakefile|Dockerfile|Containerfile|Vagrantfile|Jenkinsfile|Procfile|Gemfile|Rakefile|Justfile|LICENSE|README|CHANGELOG))[^\s<>()[\]{}"'`,;]*)/g;
+  /(?:^|[\s([{"'=,;])((?:~\/|\.\.\/|\.\/|\/|[\p{L}\p{N}._-]+(?:\/[\p{L}\p{N}._@+\-~]+)+|[\p{L}\p{N}._-][\p{L}\p{N}._+-]*(?:@\d+x)?\.[A-Za-z0-9]{1,12}|(?:Makefile|GNUmakefile|Dockerfile|Containerfile|Vagrantfile|Jenkinsfile|Procfile|Gemfile|Rakefile|Justfile|LICENSE|README|CHANGELOG))[^\s<>()[\]{}"'`,;]*)/gu;
 
 /**
  * Trim unbalanced trailing punctuation from a scanned URL while keeping balanced parentheses

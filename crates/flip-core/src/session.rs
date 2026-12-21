@@ -196,6 +196,30 @@ pub struct SessionTextPreview {
     pub read_only: bool,
 }
 
+/// Hard upper bound for built-in image and PDF preview (50 MiB).
+pub const MAX_MEDIA_PREVIEW_BYTES: usize = 50 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaPreviewKind {
+    Image,
+    Pdf,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionMediaPreviewPayload {
+    pub path: String,
+    pub resolved_path: String,
+    pub file_name: String,
+    pub media_kind: MediaPreviewKind,
+    pub mime_type: String,
+    pub original_size: u64,
+    pub size_bytes: usize,
+    pub permissions: u32,
+    pub mtime: Option<u64>,
+    pub bytes: Vec<u8>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionInputActor {
     HumanGui,
@@ -2110,6 +2134,205 @@ impl SessionManager {
             }
             _ => Err(FlipError::InvalidArgument(
                 "read_session_text_preview is only supported for local and SSH sessions".into(),
+            )),
+        }
+    }
+
+    /// Read a bounded image or PDF binary preview (up to 50 MiB) over the local filesystem
+    /// or the session's existing `EphemeralAuxSftp` (zero extra SSH channels, strictly read-only).
+    pub async fn read_session_media_preview(
+        &self,
+        session_id: &str,
+        target_path: &str,
+        max_bytes: usize,
+    ) -> FlipResult<SessionMediaPreviewPayload> {
+        let limit = max_bytes.clamp(1024, MAX_MEDIA_PREVIEW_BYTES);
+        let rt = self.get_runtime(session_id)?;
+        let (kind, cwd) = {
+            let info = rt.info.lock().unwrap();
+            (info.kind, info.cwd.clone())
+        };
+        match kind {
+            SessionKind::Local => {
+                let target = expand_local_path(target_path, cwd.as_deref());
+                let raw_str = target.to_string_lossy().into_owned();
+                tokio::task::spawn_blocking(move || read_local_media_preview_file(&raw_str, limit))
+                    .await
+                    .map_err(|e| {
+                        FlipError::InvalidArgument(format!("media preview task failed: {e}"))
+                    })?
+            }
+            SessionKind::Ssh => {
+                let Some((raw, home_dir, epoch)) = self
+                    .get_or_init_aux_sftp(&rt, Duration::from_millis(1200))
+                    .await?
+                else {
+                    return Err(FlipError::SshProtocol {
+                        stage: "aux_sftp".into(),
+                        message: "Auxiliary SFTP channel unavailable for read-only media preview"
+                            .into(),
+                    });
+                };
+                let remote_path =
+                    expand_remote_path(target_path, cwd.as_deref(), home_dir.as_deref());
+                let res = tokio::time::timeout(Duration::from_secs(45), async {
+                    let resolved_path = raw
+                        .realpath(remote_path.as_str())
+                        .await
+                        .ok()
+                        .and_then(|n| n.files.first().map(|f| f.filename.clone()))
+                        .unwrap_or_else(|| remote_path.clone());
+                    let expected_kind = classify_media_extension(&resolved_path)
+                        .or_else(|| classify_media_extension(target_path))
+                        .ok_or_else(|| {
+                            FlipError::InvalidArgument(
+                                "Unsupported file type for media preview (only images and PDF are supported)."
+                                    .into(),
+                            )
+                        })?;
+                    let meta = raw
+                        .stat(resolved_path.as_str())
+                        .await
+                        .map_err(|e| FlipError::SshProtocol {
+                            stage: "aux_sftp".into(),
+                            message: format!("stat failed: {e}"),
+                        })?
+                        .attrs;
+                    if meta.is_dir() {
+                        return Err(FlipError::InvalidArgument(
+                            "Target path is a directory, not an image or PDF file".into(),
+                        ));
+                    }
+                    let has_file_type_bits =
+                        meta.permissions.is_some_and(|m| (m & 0o170000) != 0);
+                    if meta.is_fifo() || (has_file_type_bits && !meta.is_regular()) {
+                        return Err(FlipError::InvalidArgument(
+                            "Target remote path is not a regular file".into(),
+                        ));
+                    }
+                    if let Some(size) = meta.size {
+                        if size == 0 {
+                            return Err(FlipError::InvalidArgument(
+                                "File is empty and cannot be previewed as an image or PDF.".into(),
+                            ));
+                        }
+                        if size > limit as u64 {
+                            return Err(FlipError::InvalidArgument(format_media_limit_exceeded(
+                                size, limit,
+                            )));
+                        }
+                    }
+
+                    let opened = raw
+                        .open(
+                            resolved_path.as_str(),
+                            OpenFlags::READ,
+                            FileAttributes::empty(),
+                        )
+                        .await
+                        .map_err(|e| FlipError::SshProtocol {
+                            stage: "aux_sftp".into(),
+                            message: format!("open failed: {e}"),
+                        })?;
+                    let guard = RawHandleGuard::new(Arc::clone(&raw), opened.handle);
+
+                    let initial_cap = meta
+                        .size
+                        .map(|s| (s as usize).min(limit))
+                        .unwrap_or(64 * 1024);
+                    let mut bytes = Vec::with_capacity(initial_cap);
+                    let mut offset = 0u64;
+                    let chunk_size: u32 = 128 * 1024;
+                    loop {
+                        let remaining = (limit + 1).saturating_sub(bytes.len());
+                        if remaining == 0 {
+                            break;
+                        }
+                        let to_read = (remaining as u32).min(chunk_size);
+                        match raw.read(guard.handle(), offset, to_read).await {
+                            Ok(pkt) => {
+                                if pkt.data.is_empty() {
+                                    break;
+                                }
+                                offset += pkt.data.len() as u64;
+                                bytes.extend_from_slice(&pkt.data);
+                            }
+                            Err(SftpClientError::Status(s))
+                                if s.status_code == StatusCode::Eof =>
+                            {
+                                break;
+                            }
+                            Err(e) => {
+                                guard.close_now().await;
+                                return Err(FlipError::SshProtocol {
+                                    stage: "aux_sftp".into(),
+                                    message: format!("read failed: {e}"),
+                                });
+                            }
+                        }
+                    }
+                    guard.close_now().await;
+
+                    if bytes.is_empty() {
+                        return Err(FlipError::InvalidArgument(
+                            "File is empty and cannot be previewed as an image or PDF.".into(),
+                        ));
+                    }
+                    if bytes.len() > limit {
+                        return Err(FlipError::InvalidArgument(format_media_limit_only(limit)));
+                    }
+                    let (media_kind, mime_type) = detect_and_validate_media(
+                        &resolved_path,
+                        Some(target_path),
+                        &bytes,
+                        expected_kind,
+                    )?;
+                    let file_name = if classify_media_extension(&resolved_path).is_some() {
+                        Path::new(&resolved_path)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                    } else {
+                        Path::new(target_path)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                    }
+                    .or_else(|| {
+                        Path::new(&resolved_path)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                    })
+                    .unwrap_or("preview")
+                    .to_string();
+                    let size_bytes = bytes.len();
+                    Ok(SessionMediaPreviewPayload {
+                        path: target_path.to_string(),
+                        resolved_path,
+                        file_name,
+                        media_kind,
+                        mime_type: mime_type.to_string(),
+                        original_size: meta.size.unwrap_or(size_bytes as u64),
+                        size_bytes,
+                        permissions: meta.permissions.unwrap_or(0o644),
+                        mtime: meta.mtime.map(|m| m as u64),
+                        bytes,
+                    })
+                })
+                .await;
+
+                match res {
+                    Ok(Ok(preview)) => Ok(preview),
+                    Ok(Err(e)) => Err(e),
+                    Err(_) => {
+                        self.drop_aux_sftp_if_epoch(&rt, epoch).await;
+                        Err(FlipError::SshProtocol {
+                            stage: "aux_sftp".into(),
+                            message: "Read-only media preview timed out".into(),
+                        })
+                    }
+                }
+            }
+            _ => Err(FlipError::InvalidArgument(
+                "read_session_media_preview is only supported for local and SSH sessions".into(),
             )),
         }
     }
@@ -6280,6 +6503,245 @@ pub fn read_local_text_preview_file(
         mtime,
         lossy_utf8,
         read_only: true,
+    })
+}
+
+pub fn classify_media_extension(path: &str) -> Option<MediaPreviewKind> {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())?
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "svg" | "avif" | "heic"
+        | "heif" | "tif" | "tiff" => Some(MediaPreviewKind::Image),
+        "pdf" => Some(MediaPreviewKind::Pdf),
+        _ => None,
+    }
+}
+
+fn is_svg_extension(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("svg"))
+}
+
+fn sniff_media_magic(
+    path: &str,
+    fallback_path: Option<&str>,
+    bytes: &[u8],
+) -> Option<(MediaPreviewKind, &'static str)> {
+    if bytes.is_empty() {
+        return None;
+    }
+    // PNG: 89 50 4E 47 0D 0A 1A 0A
+    if bytes.len() >= 8 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some((MediaPreviewKind::Image, "image/png"));
+    }
+    // JPEG: FF D8 FF
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some((MediaPreviewKind::Image, "image/jpeg"));
+    }
+    // GIF: GIF87a / GIF89a
+    if bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        return Some((MediaPreviewKind::Image, "image/gif"));
+    }
+    // WebP: RIFF....WEBP
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some((MediaPreviewKind::Image, "image/webp"));
+    }
+    // BMP: BM
+    if bytes.len() >= 2 && &bytes[0..2] == b"BM" {
+        return Some((MediaPreviewKind::Image, "image/bmp"));
+    }
+    // ICO / CUR: 00 00 01 00 or 00 00 02 00
+    if bytes.len() >= 4
+        && bytes[0] == 0x00
+        && bytes[1] == 0x00
+        && (bytes[2] == 0x01 || bytes[2] == 0x02)
+        && bytes[3] == 0x00
+    {
+        return Some((MediaPreviewKind::Image, "image/x-icon"));
+    }
+    // TIFF: II*\0 or MM\0*
+    if bytes.len() >= 4
+        && ((&bytes[0..4] == b"II*\x00") || (&bytes[0..4] == b"MM\x00*"))
+    {
+        return Some((MediaPreviewKind::Image, "image/tiff"));
+    }
+    // ISO BMFF (AVIF / HEIC / HEIF): `....ftyp<brand>`
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        let major = &bytes[8..12];
+        if matches!(major, b"avif" | b"avis") {
+            return Some((MediaPreviewKind::Image, "image/avif"));
+        }
+        if matches!(
+            major,
+            b"heic" | b"heix" | b"hevc" | b"hevx" | b"heim" | b"heis" | b"hevm" | b"hevs"
+                | b"mif1" | b"msf1" | b"heif"
+        ) {
+            return Some((MediaPreviewKind::Image, "image/heic"));
+        }
+        // Check compatible brands inside the ftyp box header (first 64 bytes)
+        let box_end = bytes.len().min(64);
+        for chunk in bytes[12..box_end].chunks_exact(4) {
+            if matches!(chunk, b"avif" | b"avis") {
+                return Some((MediaPreviewKind::Image, "image/avif"));
+            }
+            if matches!(chunk, b"heic" | b"heix" | b"hevc" | b"hevx" | b"heif") {
+                return Some((MediaPreviewKind::Image, "image/heic"));
+            }
+        }
+    }
+    // PDF: `%PDF-` within the first 1024 bytes (PDF 1.7 spec §7.5.2)
+    let pdf_scan_end = bytes.len().min(1024);
+    if bytes[..pdf_scan_end].windows(5).any(|w| w == b"%PDF-") {
+        return Some((MediaPreviewKind::Pdf, "application/pdf"));
+    }
+    // SVG: only when filename explicitly has `.svg` extension, valid UTF-8 prefix, no NUL bytes, contains `<svg`
+    let has_svg_ext = is_svg_extension(path) || fallback_path.is_some_and(is_svg_extension);
+    if has_svg_ext && !bytes.contains(&0) {
+        let head_len = bytes.len().min(8192);
+        let head_str = String::from_utf8_lossy(&bytes[..head_len]);
+        let trimmed = head_str.trim_start_matches('\u{FEFF}').trim_start();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("<svg") {
+            return Some((MediaPreviewKind::Image, "image/svg+xml"));
+        }
+    }
+    None
+}
+
+fn detect_and_validate_media(
+    path: &str,
+    fallback_path: Option<&str>,
+    bytes: &[u8],
+    expected_kind: MediaPreviewKind,
+) -> FlipResult<(MediaPreviewKind, &'static str)> {
+    let Some((sniffed_kind, mime)) = sniff_media_magic(path, fallback_path, bytes) else {
+        let label = match expected_kind {
+            MediaPreviewKind::Image => "image",
+            MediaPreviewKind::Pdf => "PDF document",
+        };
+        return Err(FlipError::InvalidArgument(format!(
+            "File content is not a valid {label} (unrecognized header)."
+        )));
+    };
+    if sniffed_kind != expected_kind {
+        return Err(FlipError::InvalidArgument(
+            "File content does not match its extension type.".into(),
+        ));
+    }
+    Ok((sniffed_kind, mime))
+}
+
+fn format_media_limit_label(limit: usize) -> String {
+    if limit >= 1024 * 1024 {
+        format!("{:.0} MiB", limit as f64 / (1024.0 * 1024.0))
+    } else if limit >= 1024 {
+        format!("{:.0} KiB", limit as f64 / 1024.0)
+    } else {
+        format!("{limit} B")
+    }
+}
+
+fn format_media_limit_exceeded(size: u64, limit: usize) -> String {
+    let limit_label = format_media_limit_label(limit);
+    let size_label = if size >= 1024 * 1024 {
+        format!("{:.2} MiB", size as f64 / (1024.0 * 1024.0))
+    } else if size >= 1024 {
+        format!("{:.1} KiB", size as f64 / 1024.0)
+    } else {
+        format!("{size} B")
+    };
+    format!("File exceeds the {limit_label} preview limit ({size_label}).")
+}
+
+fn format_media_limit_only(limit: usize) -> String {
+    format!(
+        "File exceeded the {} preview limit.",
+        format_media_limit_label(limit)
+    )
+}
+
+/// Read a local image or PDF file for strictly read-only built-in preview (up to 50 MiB).
+/// Enforces canonicalization, regular-file check, hard 50 MiB cap, and magic-byte validation.
+pub fn read_local_media_preview_file(
+    raw_path: &str,
+    max_bytes: usize,
+) -> FlipResult<SessionMediaPreviewPayload> {
+    let limit = max_bytes.clamp(1024, MAX_MEDIA_PREVIEW_BYTES);
+    let expanded = expand_local_path(raw_path, None);
+    let resolved = std::fs::canonicalize(&expanded).map_err(|e| {
+        FlipError::Io(std::io::Error::new(
+            e.kind(),
+            format!("cannot resolve local file '{}': {e}", expanded.display()),
+        ))
+    })?;
+    let resolved_str = resolved.to_string_lossy().into_owned();
+    let expected_kind = classify_media_extension(&resolved_str)
+        .or_else(|| classify_media_extension(raw_path))
+        .ok_or_else(|| {
+            FlipError::InvalidArgument(
+                "Unsupported file type for media preview (only images and PDF are supported)."
+                    .into(),
+            )
+        })?;
+    let meta = std::fs::metadata(&resolved)?;
+    if !meta.is_file() {
+        return Err(FlipError::InvalidArgument(
+            "Target local path is not a regular file".into(),
+        ));
+    }
+    let size = meta.len();
+    if size == 0 {
+        return Err(FlipError::InvalidArgument(
+            "Local file is empty and cannot be previewed as an image or PDF.".into(),
+        ));
+    }
+    if size > limit as u64 {
+        return Err(FlipError::InvalidArgument(format_media_limit_exceeded(
+            size, limit,
+        )));
+    }
+    let f = std::fs::File::open(&resolved)?;
+    let mut bytes = Vec::with_capacity((size as usize).min(limit));
+    f.take((limit + 1) as u64).read_to_end(&mut bytes)?;
+    if bytes.is_empty() {
+        return Err(FlipError::InvalidArgument(
+            "Local file is empty and cannot be previewed as an image or PDF.".into(),
+        ));
+    }
+    if bytes.len() > limit {
+        return Err(FlipError::InvalidArgument(format_media_limit_only(limit)));
+    }
+    let (media_kind, mime_type) =
+        detect_and_validate_media(&resolved_str, Some(raw_path), &bytes, expected_kind)?;
+    let file_name = if classify_media_extension(&resolved_str).is_some() {
+        resolved.file_name().and_then(|s| s.to_str())
+    } else {
+        Path::new(raw_path).file_name().and_then(|s| s.to_str())
+    }
+    .or_else(|| resolved.file_name().and_then(|s| s.to_str()))
+    .unwrap_or("preview")
+    .to_string();
+    let size_bytes = bytes.len();
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
+    Ok(SessionMediaPreviewPayload {
+        path: raw_path.to_string(),
+        resolved_path: resolved_str,
+        file_name,
+        media_kind,
+        mime_type: mime_type.to_string(),
+        original_size: size,
+        size_bytes,
+        permissions: local_meta_mode(&meta),
+        mtime,
+        bytes,
     })
 }
 

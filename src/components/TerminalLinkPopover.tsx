@@ -7,15 +7,23 @@ import {
   ExternalLink,
   Eye,
   FilePenLine,
+  FileText,
   FolderOpen,
   FolderSearch,
   Globe,
+  Image as ImageIcon,
   Terminal,
   X,
 } from 'lucide-react';
-import type { HostProtectionMode, SessionPathStat } from '../types';
+import type { HostProtectionMode, MediaPreviewKind, SessionPathStat } from '../types';
 import type { I18nKey } from '../lib/i18n';
-import type { ParsedTerminalLink } from '../lib/terminalLinks';
+import {
+  classifyPreviewableMediaKind,
+  formatMediaByteSize,
+  isSvgMediaPath,
+  MAX_MEDIA_PREVIEW_BYTES,
+  type ParsedTerminalLink,
+} from '../lib/terminalLinks';
 import type { AnimationPhase } from '../lib/useAnimatedPresence';
 
 export interface TerminalLinkHoverState {
@@ -31,12 +39,17 @@ export const TerminalLinkHoverCapsule: React.FC<{
   t: (key: I18nKey) => string;
 }> = ({ hover, phase, t }) => {
   const { link, left, top, isSsh } = hover;
+  const mediaKind = link.kind === 'path' ? classifyPreviewableMediaKind(link.target) : null;
   const hint =
     link.kind === 'loopback_url' && isSsh
       ? t('link.hoverLoopback')
-      : link.kind === 'path'
-        ? t('link.hoverPath')
-        : t('link.hoverUrl');
+      : mediaKind === 'image'
+        ? t('link.hoverImage')
+        : mediaKind === 'pdf'
+          ? t('link.hoverPdf')
+          : link.kind === 'path'
+            ? t('link.hoverPath')
+            : t('link.hoverUrl');
 
   return (
     <div
@@ -46,6 +59,10 @@ export const TerminalLinkHoverCapsule: React.FC<{
     >
       {link.kind === 'loopback_url' && isSsh ? (
         <ArrowRightLeft size={11} className="term-link-pill-icon is-accent" />
+      ) : mediaKind === 'image' ? (
+        <ImageIcon size={11} className="term-link-pill-icon is-accent" />
+      ) : mediaKind === 'pdf' ? (
+        <FileText size={11} className="term-link-pill-icon is-accent" />
       ) : link.kind === 'path' ? (
         <FolderSearch size={11} className="term-link-pill-icon is-accent" />
       ) : (
@@ -84,6 +101,7 @@ interface TerminalLinkPopoverProps {
   onForwardAndOpen: (originalUrl: string, remoteHost: string, remotePort: number) => void;
   onCopyText: (text: string) => void;
   onPreviewReadOnly: (resolvedPath: string, line?: number, col?: number) => void;
+  onPreviewMedia: (resolvedPath: string, kind: MediaPreviewKind, sizeBytes?: number | null) => void;
   onPreviewAndEdit: (resolvedPath: string, line?: number, col?: number) => void;
   onLocateInSftp: (targetDir: string, highlightFileName?: string | null) => void;
   onDownloadRemote: (resolvedPath: string) => void;
@@ -119,6 +137,7 @@ export const TerminalLinkPopover: React.FC<TerminalLinkPopoverProps> = ({
   onForwardAndOpen,
   onCopyText,
   onPreviewReadOnly,
+  onPreviewMedia,
   onPreviewAndEdit,
   onLocateInSftp,
   onDownloadRemote,
@@ -165,6 +184,16 @@ export const TerminalLinkPopover: React.FC<TerminalLinkPopoverProps> = ({
   const isUrl = link.kind === 'url' || (link.kind === 'loopback_url' && !isSsh);
   const isSshLoopback = link.kind === 'loopback_url' && isSsh;
   const isPath = link.kind === 'path';
+  const mediaKind = isPath
+    ? classifyPreviewableMediaKind(effectivePath) ?? classifyPreviewableMediaKind(link.target)
+    : null;
+  const previewTargetPath =
+    mediaKind && !classifyPreviewableMediaKind(effectivePath) ? resolvedPath : effectivePath;
+  const isSvg =
+    mediaKind === 'image' && (isSvgMediaPath(effectivePath) || isSvgMediaPath(link.target));
+  const mediaTooLarge = Boolean(
+    mediaKind && stat?.exists && !stat.isDir && stat.size > MAX_MEDIA_PREVIEW_BYTES,
+  );
 
   return (
     <div
@@ -194,9 +223,12 @@ export const TerminalLinkPopover: React.FC<TerminalLinkPopoverProps> = ({
         </button>
       </div>
 
-      {isPath && effectivePath !== link.rawText && (
+      {isPath && (effectivePath !== link.rawText || (stat?.exists && !stat.isDir)) && (
         <div className="term-link-popover-sub mono-xs muted-text truncate" title={effectivePath}>
-          {effectivePath}
+          {effectivePath !== link.rawText ? effectivePath : ''}
+          {stat?.exists && !stat.isDir
+            ? `${effectivePath !== link.rawText ? ' · ' : ''}${formatMediaByteSize(stat.size)}`
+            : ''}
         </div>
       )}
 
@@ -301,21 +333,46 @@ export const TerminalLinkPopover: React.FC<TerminalLinkPopoverProps> = ({
         </div>
       )}
 
+      {isPath && !statLoading && mediaTooLarge && stat && (
+        <div className="term-link-status warn">
+          <AlertTriangle size={12} style={{ flexShrink: 0 }} />
+          <span>
+            {t('link.mediaTooLarge')} ({formatMediaByteSize(stat.size)})
+          </span>
+        </div>
+      )}
+
       {isPath && !statLoading && stat?.exists && isSsh && !stat.isDir && (
         <div className="term-link-actions">
-          <button
-            type="button"
-            className="term-link-action-btn is-primary"
-            disabled={isExiting}
-            onClick={() => {
-              onClose();
-              onPreviewReadOnly(effectivePath, link.line, link.col);
-            }}
-          >
-            <Eye size={13} />
-            <span>{t('link.previewReadOnly')}</span>
-          </button>
-          {!isStrictReadonly && (
+          {mediaKind ? (
+            <button
+              type="button"
+              className="term-link-action-btn is-primary"
+              disabled={isExiting || mediaTooLarge}
+              title={mediaTooLarge ? t('link.mediaTooLarge') : undefined}
+              onClick={() => {
+                onClose();
+                onPreviewMedia(previewTargetPath, mediaKind, stat.size);
+              }}
+            >
+              {mediaKind === 'pdf' ? <FileText size={13} /> : <ImageIcon size={13} />}
+              <span>{mediaKind === 'pdf' ? t('link.previewPdf') : t('link.previewImage')}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="term-link-action-btn is-primary"
+              disabled={isExiting}
+              onClick={() => {
+                onClose();
+                onPreviewReadOnly(effectivePath, link.line, link.col);
+              }}
+            >
+              <Eye size={13} />
+              <span>{t('link.previewReadOnly')}</span>
+            </button>
+          )}
+          {!isStrictReadonly && (!mediaKind || isSvg) && (
             <button
               type="button"
               className="term-link-action-btn"
@@ -423,18 +480,34 @@ export const TerminalLinkPopover: React.FC<TerminalLinkPopoverProps> = ({
 
       {isPath && !statLoading && stat?.exists && !isSsh && !stat.isDir && (
         <div className="term-link-actions">
-          <button
-            type="button"
-            className="term-link-action-btn is-primary"
-            disabled={isExiting}
-            onClick={() => {
-              onClose();
-              onPreviewReadOnly(effectivePath, link.line, link.col);
-            }}
-          >
-            <Eye size={13} />
-            <span>{t('link.previewReadOnly')}</span>
-          </button>
+          {mediaKind ? (
+            <button
+              type="button"
+              className="term-link-action-btn is-primary"
+              disabled={isExiting || mediaTooLarge}
+              title={mediaTooLarge ? t('link.mediaTooLarge') : undefined}
+              onClick={() => {
+                onClose();
+                onPreviewMedia(previewTargetPath, mediaKind, stat.size);
+              }}
+            >
+              {mediaKind === 'pdf' ? <FileText size={13} /> : <ImageIcon size={13} />}
+              <span>{mediaKind === 'pdf' ? t('link.previewPdf') : t('link.previewImage')}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="term-link-action-btn is-primary"
+              disabled={isExiting}
+              onClick={() => {
+                onClose();
+                onPreviewReadOnly(effectivePath, link.line, link.col);
+              }}
+            >
+              <Eye size={13} />
+              <span>{t('link.previewReadOnly')}</span>
+            </button>
+          )}
           <button
             type="button"
             className="term-link-action-btn"
