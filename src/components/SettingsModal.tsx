@@ -846,6 +846,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   />
                 </div>
                 <div className="info-kv">
+                  <span>{t('settings.oscNotifications')}</span>
+                  <Switch
+                    checked={draft.terminal.oscNotificationsEnabled !== false}
+                    onChange={(oscNotificationsEnabled) =>
+                      void commit({
+                        ...draft,
+                        terminal: { ...draft.terminal, oscNotificationsEnabled },
+                      })
+                    }
+                  />
+                </div>
+                <div className="info-kv">
                   <span>{t('settings.shellIntegration')}</span>
                   <Switch
                     checked={draft.terminal.shellIntegrationEnabled}

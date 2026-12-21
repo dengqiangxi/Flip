@@ -22,6 +22,7 @@ import type {
   McpApprovalRequest,
   NavSection,
   PaneNode,
+  ParkedPaneEntry,
   PasteConfirmation,
   PortForwardState,
   RecoveryProgressEvent,
@@ -48,6 +49,10 @@ import {
   removeMcpApprovalById,
   shouldSurfaceApprovalModal,
 } from './lib/mcpApproval';
+import {
+  derivePaneAttention,
+  selectNextWaitingTarget,
+} from './lib/parkedPanes';
 import {
   cancelTrzsz,
   checkCursorOutsideWindow,
@@ -177,6 +182,8 @@ import { PasteConfirmModal } from './components/PasteConfirmModal';
 import { AuthPromptModal } from './components/AuthPromptModal';
 import { McpApprovalModal } from './components/McpApprovalModal';
 import { ApprovalDrawer } from './components/ApprovalDrawer';
+import { ParkedPanesDock } from './components/ParkedPanesDock';
+import { PipTerminalOverlay } from './components/PipTerminalOverlay';
 import type { TerminalPaneHandle } from './components/TerminalPane';
 
 // Code-split non-boot views & heavy modals so cold launch only parses the terminal shell
@@ -318,6 +325,15 @@ export const App: React.FC = () => {
   const [confirmCloseReq, setConfirmCloseReq] = useState<ConfirmCloseRequest | null>(null);
   const [confirmCloseDontAsk, setConfirmCloseDontAsk] = useState(false);
   const [closedTabsCount, setClosedTabsCount] = useState(0);
+  const [parkedPanes, setParkedPanes] = useState<ParkedPaneEntry[]>([]);
+  const [parkedDockOpen, setParkedDockOpen] = useState(false);
+  const [pipPane, setPipPane] = useState<ParkedPaneEntry | null>(null);
+
+  const parkedPanesRef = useRef<ParkedPaneEntry[]>([]);
+  parkedPanesRef.current = parkedPanes;
+  const pipPaneRef = useRef<ParkedPaneEntry | null>(null);
+  pipPaneRef.current = pipPane;
+  const acknowledgedAttentionRef = useRef<Record<string, number>>({});
 
   const fontZoomTimerRef = useRef<number | null>(null);
   const lastMenuShortcutRef = useRef<{ key: string; at: number }>({ key: '', at: 0 });
@@ -812,6 +828,14 @@ export const App: React.FC = () => {
                 },
               };
             });
+            if (ev.state === 'closed') {
+              setParkedPanes((prev) =>
+                prev.some((p) => p.sessionId === ev.sessionId)
+                  ? prev.filter((p) => p.sessionId !== ev.sessionId)
+                  : prev,
+              );
+              setPipPane((cur) => (cur?.sessionId === ev.sessionId ? null : cur));
+            }
             if (ev.connectionStage === 'connected') {
               void refreshEntities();
               // P1-3: Auto-start any enabled Port Forward rules marked `autoStart` for this host
@@ -858,7 +882,9 @@ export const App: React.FC = () => {
               Boolean(sessionsRef.current[req.sessionId]) ||
               tabsRef.current.some((tb) =>
                 collectPanes(tb.root).some((p) => p.sessionId === req.sessionId),
-              );
+              ) ||
+              parkedPanesRef.current.some((p) => p.sessionId === req.sessionId) ||
+              pipPaneRef.current?.sessionId === req.sessionId;
             const isMainNonTerminal =
               !IS_SECONDARY_WINDOW &&
               (!req.sessionId ||
@@ -884,6 +910,69 @@ export const App: React.FC = () => {
                   [sessionId]: { ...cur, shellIntegrationStatus: event.status },
                 };
               });
+            } else if (event.kind === 'programStatus') {
+              setSessions((prev) => {
+                const cur = prev[sessionId];
+                if (!cur) return prev;
+                return {
+                  ...prev,
+                  [sessionId]: {
+                    ...cur,
+                    programStatus: event.status,
+                    programStatusMessage: cur.privateMode ? null : (event.message ?? null),
+                    programStatusUpdatedAtMs: event.updatedAtMs,
+                  },
+                };
+              });
+              if (event.status === 'waiting') {
+                const sess = sessionsRef.current[sessionId];
+                const isParked = parkedPanesRef.current.some((p) => p.sessionId === sessionId);
+                const owner = tabsRef.current.find((tb) =>
+                  collectPanes(tb.root).some((p) => p.sessionId === sessionId),
+                );
+                const isBg =
+                  isParked ||
+                  (owner &&
+                    (owner.id !== activeTabIdRef.current ||
+                      activeSectionRef.current !== 'terminals'));
+                if (isBg) {
+                  if (owner) {
+                    setTabs((prev) =>
+                      prev.map((tb) => (tb.id === owner.id ? { ...tb, bgAlert: 'bell' } : tb)),
+                    );
+                  }
+                  const label = sess?.title || owner?.customTitle || owner?.title || 'Terminal';
+                  const detail =
+                    !sess?.privateMode && event.message ? `: ${event.message}` : '';
+                  pushToast(`${label}${detail}`, 'warn');
+                }
+              }
+            } else if (event.kind === 'notification') {
+              if (settingsRef.current?.terminal.oscNotificationsEnabled !== false) {
+                const sess = sessionsRef.current[sessionId];
+                const owner = tabsRef.current.find((tb) =>
+                  collectPanes(tb.root).some((p) => p.sessionId === sessionId),
+                );
+                const isBg =
+                  owner &&
+                  (owner.id !== activeTabIdRef.current ||
+                    activeSectionRef.current !== 'terminals');
+                if (owner && isBg) {
+                  setTabs((prev) =>
+                    prev.map((tb) => (tb.id === owner.id ? { ...tb, bgAlert: 'bell' } : tb)),
+                  );
+                }
+                const prefix = event.privateMasked
+                  ? ''
+                  : `${sess?.title || owner?.customTitle || owner?.title || 'Terminal'} · `;
+                const text = event.title
+                  ? `${prefix}${event.title}: ${event.body}`
+                  : `${prefix}${event.body}`;
+                pushToast(
+                  text,
+                  event.urgency === 'critical' ? 'danger' : 'info',
+                );
+              }
             } else if (event.kind === 'commandStarted' || event.kind === 'commandFinished') {
               const blk = event.block;
               setCommandBlocks((prev) => {
@@ -3577,10 +3666,296 @@ export const App: React.FC = () => {
     [activeSessionId, pushToast, t],
   );
 
+  const detachPaneFromTabsWithoutClose = useCallback(
+    (targetPaneId?: string, targetTabId?: string): ParkedPaneEntry | null => {
+      const tid = targetTabId ?? activeTabIdRef.current;
+      const curTab = tabsRef.current.find((tb) => tb.id === tid);
+      if (!curTab) return null;
+      const pid = targetPaneId ?? curTab.activePaneId;
+      const pane = findPane(curTab.root, pid) ?? collectPanes(curTab.root)[0];
+      if (!pane) return null;
+
+      const sess = sessionsRef.current[pane.sessionId];
+      const paneHost = sess?.hostId ? hosts.find((h) => h.id === sess.hostId) : undefined;
+      const entry: ParkedPaneEntry = {
+        sessionId: pane.sessionId,
+        title: sess?.title || pane.title || curTab.customTitle || curTab.title,
+        envTag: paneHost
+          ? inferHostEnv(paneHost)
+          : sess?.kind === 'local'
+            ? 'local'
+            : (curTab.envTag ?? null),
+        parkedAtMs: Date.now(),
+        sourceTabTitle: curTab.customTitle || curTab.title,
+        privateMode: Boolean(sess?.privateMode),
+      };
+
+      const remaining = removePane(curTab.root, pane.id);
+      setZoomedPaneByTab((prev) => {
+        if (!prev[curTab.id]) return prev;
+        if (!remaining || prev[curTab.id] === pane.id || collectPanes(remaining).length <= 1) {
+          const copy = { ...prev };
+          delete copy[curTab.id];
+          return copy;
+        }
+        return prev;
+      });
+      if (!remaining) {
+        setBroadcastByTab((prev) => {
+          if (!(curTab.id in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[curTab.id];
+          return copy;
+        });
+        setTabs((prev) => {
+          const next = prev.filter((tb) => tb.id !== curTab.id);
+          if (activeTabIdRef.current === curTab.id) {
+            const idx = prev.findIndex((tb) => tb.id === curTab.id);
+            const fallback = next[Math.max(0, idx - 1)] ?? next[0];
+            setActiveTabId(fallback?.id ?? '');
+          }
+          return next;
+        });
+      } else {
+        const nextPanes = collectPanes(remaining);
+        const nextActivePaneId = nextPanes.some((p) => p.id === curTab.activePaneId)
+          ? curTab.activePaneId
+          : (nextPanes[0]?.id ?? '');
+        setTabs((prev) =>
+          prev.map((tb) =>
+            tb.id === curTab.id
+              ? { ...tb, root: remaining, activePaneId: nextActivePaneId }
+              : tb,
+          ),
+        );
+      }
+
+      return entry;
+    },
+    [hosts],
+  );
+
+  const restoreEntryIntoNewTab = useCallback((entry: ParkedPaneEntry) => {
+    const sess = sessionsRef.current[entry.sessionId];
+    const newPane: PaneNode = {
+      kind: 'pane',
+      id: nextUiId('pane'),
+      sessionId: entry.sessionId,
+      title: sess?.title || entry.title,
+    };
+    const newTab: TabState = {
+      id: nextUiId('tab'),
+      title: sess?.title || entry.title,
+      envTag: entry.envTag ?? null,
+      root: newPane,
+      activePaneId: newPane.id,
+    };
+    acknowledgedAttentionRef.current[entry.sessionId] = Date.now();
+    setTabs((prev) => [...prev, newTab]);
+    setActiveTabId(newTab.id);
+    setActiveSection('terminals');
+    requestAnimationFrame(() => {
+      paneHandlesRef.current.get(entry.sessionId)?.focus();
+    });
+  }, []);
+
+  const handleParkPane = useCallback(
+    (paneId?: string, tabId?: string) => {
+      const entry = detachPaneFromTabsWithoutClose(paneId, tabId);
+      if (!entry) return;
+      setPipPane((cur) => (cur?.sessionId === entry.sessionId ? null : cur));
+      setParkedPanes((prev) => [
+        entry,
+        ...prev.filter((p) => p.sessionId !== entry.sessionId),
+      ]);
+      pushToast(`${t('park.parkedToast')}: ${entry.title}`, 'info');
+    },
+    [detachPaneFromTabsWithoutClose, pushToast, t],
+  );
+
+  const handleRestoreParkedPane = useCallback(
+    (sessionId: string) => {
+      const found = parkedPanesRef.current.find((p) => p.sessionId === sessionId);
+      if (!found) return;
+      setParkedPanes((prev) => prev.filter((p) => p.sessionId !== sessionId));
+      restoreEntryIntoNewTab(found);
+    },
+    [restoreEntryIntoNewTab],
+  );
+
+  const handleFloatPaneAsPip = useCallback(
+    (target?: { sessionId?: string; paneId?: string; tabId?: string }) => {
+      let incoming: ParkedPaneEntry | null = null;
+      if (target?.sessionId) {
+        if (pipPaneRef.current?.sessionId === target.sessionId) return;
+        const fromParked = parkedPanesRef.current.find((p) => p.sessionId === target.sessionId);
+        if (fromParked) {
+          incoming = fromParked;
+          setParkedPanes((prev) => prev.filter((p) => p.sessionId !== target.sessionId));
+        }
+      } else {
+        incoming = detachPaneFromTabsWithoutClose(target?.paneId, target?.tabId);
+      }
+      if (!incoming) return;
+
+      const prevPip = pipPaneRef.current;
+      if (prevPip && prevPip.sessionId !== incoming.sessionId) {
+        setParkedPanes((prev) => [
+          { ...prevPip, parkedAtMs: Date.now() },
+          ...prev.filter(
+            (p) => p.sessionId !== prevPip.sessionId && p.sessionId !== incoming!.sessionId,
+          ),
+        ]);
+        pushToast(t('pip.swappedToast'), 'info');
+      }
+      setPipPane(incoming);
+    },
+    [detachPaneFromTabsWithoutClose, pushToast, t],
+  );
+
+  const handleParkPip = useCallback(() => {
+    const cur = pipPaneRef.current;
+    if (!cur) return;
+    setPipPane(null);
+    setParkedPanes((prev) => [
+      { ...cur, parkedAtMs: Date.now() },
+      ...prev.filter((p) => p.sessionId !== cur.sessionId),
+    ]);
+  }, []);
+
+  const handleRestorePipToTab = useCallback(() => {
+    const cur = pipPaneRef.current;
+    if (!cur) return;
+    setPipPane(null);
+    restoreEntryIntoNewTab(cur);
+  }, [restoreEntryIntoNewTab]);
+
+  const handleTogglePipActive = useCallback(() => {
+    if (activeSectionRef.current === 'terminals' && activeTabIdRef.current) {
+      const curTab = tabsRef.current.find((tb) => tb.id === activeTabIdRef.current);
+      if (curTab) {
+        handleFloatPaneAsPip({ paneId: curTab.activePaneId, tabId: curTab.id });
+        return;
+      }
+    }
+    if (pipPaneRef.current) {
+      handleRestorePipToTab();
+    } else if (parkedPanesRef.current.length > 0) {
+      handleFloatPaneAsPip({ sessionId: parkedPanesRef.current[0].sessionId });
+    }
+  }, [handleFloatPaneAsPip, handleRestorePipToTab]);
+
+  const handleCloseParkedOrPipSession = useCallback((sessionId: string) => {
+    setParkedPanes((prev) => prev.filter((p) => p.sessionId !== sessionId));
+    setPipPane((cur) => (cur?.sessionId === sessionId ? null : cur));
+    void closeSession(sessionId);
+  }, []);
+
+  const handlePeekNextWaiting = useCallback(() => {
+    const target = selectNextWaitingTarget({
+      mcpApprovals: mcpApprovalQueue,
+      authPrompts: promptQueue,
+      parkedPanes: parkedPanesRef.current,
+      tabs: tabsRef.current,
+      activeTabId: activeTabIdRef.current,
+      activeSection: activeSectionRef.current,
+      sessions: sessionsRef.current,
+      commandBlocks,
+      acknowledgedAtBySession: acknowledgedAttentionRef.current,
+    });
+    if (!target) {
+      pushToast(t('peek.noneWaiting'), 'info');
+      return;
+    }
+    if (target.kind === 'mcp_approval') {
+      handleInspectMcpApproval(target.requestId);
+      pushToast(t('peek.jumpedApproval'), 'warn');
+      return;
+    }
+    if (target.kind === 'auth_prompt') {
+      pushToast(t('peek.jumpedAuth'), 'warn');
+      return;
+    }
+    if (target.kind === 'parked_pane') {
+      acknowledgedAttentionRef.current[target.sessionId] = Date.now();
+      if (activeSectionRef.current === 'terminals') {
+        handleRestoreParkedPane(target.sessionId);
+      } else {
+        handleFloatPaneAsPip({ sessionId: target.sessionId });
+        setParkedDockOpen(true);
+      }
+      pushToast(t('peek.jumpedPane'), 'ok');
+      return;
+    }
+    if (target.kind === 'tab_pane') {
+      acknowledgedAttentionRef.current[target.sessionId] = Date.now();
+      setActiveSection('terminals');
+      setActiveTabId(target.tabId);
+      setTabs((prev) =>
+        prev.map((tb) =>
+          tb.id === target.tabId ? { ...tb, activePaneId: target.paneId, bgAlert: undefined } : tb,
+        ),
+      );
+      setZoomedPaneByTab((prev) => {
+        if (!prev[target.tabId] || prev[target.tabId] === target.paneId) return prev;
+        const copy = { ...prev };
+        delete copy[target.tabId];
+        return copy;
+      });
+      requestAnimationFrame(() => {
+        paneHandlesRef.current.get(target.sessionId)?.focus();
+      });
+      pushToast(t('peek.jumpedPane'), 'ok');
+    }
+  }, [
+    mcpApprovalQueue,
+    promptQueue,
+    commandBlocks,
+    handleInspectMcpApproval,
+    handleRestoreParkedPane,
+    handleFloatPaneAsPip,
+    pushToast,
+    t,
+  ]);
+
+  const parkedUrgentCount = useMemo(() => {
+    const authIds = new Set(promptQueue.map((p) => p.sessionId));
+    let count = 0;
+    for (const entry of parkedPanes) {
+      const att = derivePaneAttention({
+        session: sessions[entry.sessionId],
+        blocks: commandBlocks[entry.sessionId],
+        hasActiveAuthPrompt: authIds.has(entry.sessionId),
+        fallbackTimestampMs: entry.parkedAtMs,
+      });
+      if (att.bucket === 'needs_you' || att.bucket === 'failed') count += 1;
+    }
+    return count;
+  }, [parkedPanes, sessions, commandBlocks, promptQueue]);
+
   // Global keyboard shortcuts (driven dynamically by settings.shortcuts, §6.12)
   useEffect(() => {
     const sc = { ...DEFAULT_SHORTCUTS, ...(settings?.shortcuts ?? {}) };
     const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        !settingsOpen &&
+        !aiModalOpen &&
+        !pasteRequest &&
+        !paletteOpen &&
+        !historyOpen &&
+        !snippetToRun &&
+        !broadcastProdConfirmTabId &&
+        !savePresetOpen &&
+        e.metaKey &&
+        e.shiftKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        e.key.toLowerCase() === 'u'
+      ) {
+        e.preventDefault();
+        handlePeekNextWaiting();
+        return;
+      }
       if (
         settingsOpen ||
         aiModalOpen ||
@@ -3767,6 +4142,28 @@ export const App: React.FC = () => {
           e.preventDefault();
           handleFocusAdjacentPane(e.key === '[' ? 'prev' : 'next');
         }
+      } else if (
+        !paletteOpen &&
+        !historyOpen &&
+        e.ctrlKey &&
+        e.shiftKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        e.key === 'ArrowDown'
+      ) {
+        e.preventDefault();
+        handleParkPane();
+      } else if (
+        !paletteOpen &&
+        !historyOpen &&
+        e.ctrlKey &&
+        e.metaKey &&
+        !e.shiftKey &&
+        !e.altKey &&
+        e.key.toLowerCase() === 'p'
+      ) {
+        e.preventDefault();
+        handleTogglePipActive();
       } else if (e.metaKey && !e.shiftKey && !e.altKey && e.key >= '1' && e.key <= '9') {
         const idx = Number(e.key) - 1;
         if (idx < tabs.length) {
@@ -3806,6 +4203,9 @@ export const App: React.FC = () => {
     handleReopenClosedTab,
     handleZoomTerminalFont,
     handleFocusAdjacentPane,
+    handleParkPane,
+    handleTogglePipActive,
+    handlePeekNextWaiting,
   ]);
 
   const paletteCommands = useMemo<PaletteCommand[]>(() => {
@@ -3958,6 +4358,33 @@ export const App: React.FC = () => {
         shortcut: '⌘⇧↵',
         keywords: 'zoom maximize restore split pane focus',
         run: () => handleToggleZoomPane(),
+      },
+      {
+        id: 'park-active-pane',
+        label: t('park.parkPane'),
+        shortcut: '⌃⇧↓',
+        keywords: 'park pane background dock stash 停泊 停机坪 后台',
+        run: () => handleParkPane(),
+      },
+      {
+        id: 'toggle-pip-pane',
+        label: t('pip.toggle'),
+        shortcut: '⌃⌘P',
+        keywords: 'pip picture in picture float overlay 画中画 悬浮终端',
+        run: () => handleTogglePipActive(),
+      },
+      {
+        id: 'peek-next-waiting',
+        label: t('peek.action'),
+        shortcut: '⇧⌘U',
+        keywords: 'peek next waiting attention approval 跳至最久等待 审批',
+        run: () => handlePeekNextWaiting(),
+      },
+      {
+        id: 'toggle-parked-dock',
+        label: `${t('park.title')} (${parkedPanes.length})`,
+        keywords: 'parked panes dock drawer 停机坪 面板',
+        run: () => setParkedDockOpen((v) => !v),
       },
       {
         id: 'reload-webview',
@@ -4272,6 +4699,10 @@ export const App: React.FC = () => {
     handleReopenClosedTab,
     handleOpenAiAssistant,
     closedTabsCount,
+    parkedPanes.length,
+    handleParkPane,
+    handleTogglePipActive,
+    handlePeekNextWaiting,
   ]);
 
   const registerHandle = useCallback(
@@ -4394,6 +4825,12 @@ export const App: React.FC = () => {
           onOpenSftpForTab={handleOpenSftpForTab}
           onOpenAiAssistant={handleOpenAiAssistant}
           aiEnabled={Boolean(settings.ai?.enabled)}
+          parkedCount={parkedPanes.length}
+          parkedUrgentCount={parkedUrgentCount}
+          parkedDockOpen={parkedDockOpen}
+          onToggleParkedDock={() => setParkedDockOpen((v) => !v)}
+          hasPip={Boolean(pipPane)}
+          onTogglePipActive={handleTogglePipActive}
           onOpenPalette={() => setPaletteOpen(true)}
           onTabDragStart={(tid) => {
             tabDropHandledRef.current = false;
@@ -4699,6 +5136,8 @@ export const App: React.FC = () => {
                   onTogglePrivateMode={(sid) => void handleTogglePrivateMode(sid)}
                   onSplitRight={() => void handleSplitActivePane('horizontal', tab.id)}
                   onSplitDown={() => void handleSplitActivePane('vertical', tab.id)}
+                  onParkPane={(paneId) => handleParkPane(paneId, tab.id)}
+                  onFloatPipPane={(paneId) => handleFloatPaneAsPip({ paneId, tabId: tab.id })}
                   onOpenSearch={() => setSearchOpen(true)}
                   onBell={handlePaneBell}
                   onBackgroundOutput={handlePaneBackgroundOutput}
@@ -4736,6 +5175,51 @@ export const App: React.FC = () => {
             }}
           />
           </div>
+          <ParkedPanesDock
+            open={parkedDockOpen}
+            parkedPanes={parkedPanes}
+            sessions={sessions}
+            commandBlocks={commandBlocks}
+            authPrompts={promptQueue}
+            t={t}
+            onClose={() => setParkedDockOpen(false)}
+            onRestorePane={handleRestoreParkedPane}
+            onFloatPip={(sid) => handleFloatPaneAsPip({ sessionId: sid })}
+            onCloseSession={handleCloseParkedOrPipSession}
+            onPeekNextWaiting={handlePeekNextWaiting}
+          />
+          {pipPane && (
+            <PipTerminalOverlay
+              pipPane={pipPane}
+              sessionInfo={sessions[pipPane.sessionId]}
+              hosts={hosts}
+              connectionLogs={connectionLogs[pipPane.sessionId] ?? []}
+              commandBlocks={commandBlocks[pipPane.sessionId] ?? []}
+              settings={settings}
+              theme={activeTheme}
+              t={t}
+              onRestoreToTab={handleRestorePipToTab}
+              onPark={handleParkPip}
+              onCloseSession={() => handleCloseParkedOrPipSession(pipPane.sessionId)}
+              onRequestPasteConfirm={setPasteRequest}
+              onReconnectSsh={(sid) => void handleReconnectSsh(sid)}
+              onOpenSftp={(hostId, sessionId, cwd) => {
+                setPendingSftpOpen({
+                  hostId,
+                  reuseSessionId: sessionId,
+                  remotePath: cwd ?? undefined,
+                });
+                setActiveSection('sftp');
+              }}
+              onToggleRecording={(sid) => void handleToggleRecording(sid)}
+              onTogglePrivateMode={(sid) => void handleTogglePrivateMode(sid)}
+              onNotify={pushToast}
+              onExplainError={(ctx) => handleOpenAiAssistant(ctx)}
+              onFaultHandoff={handleOpenFaultHandoff}
+              onSnippetSaved={() => void refreshEntities()}
+              onRegisterHandle={registerHandle}
+            />
+          )}
         </div>
       </main>
 

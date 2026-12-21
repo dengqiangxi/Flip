@@ -19,6 +19,7 @@ export interface TerminalSettings {
   copyOnSelect?: boolean;
   confirmOnClose?: boolean;
   notifyBackgroundCommand?: boolean;
+  oscNotificationsEnabled?: boolean;
   keepAliveInTray?: boolean;
   closePrivateOnHide?: boolean;
 }
@@ -229,6 +230,19 @@ export interface FlipErrorPayload {
   detail: string;
 }
 
+export type ProgramStatusKind = 'idle' | 'working' | 'waiting' | 'done' | 'failed';
+
+export type TerminalNotificationUrgency = 'low' | 'normal' | 'critical';
+
+export interface ParkedPaneEntry {
+  sessionId: string;
+  title: string;
+  envTag?: EnvTag | null;
+  parkedAtMs: number;
+  sourceTabTitle?: string | null;
+  privateMode?: boolean;
+}
+
 export interface SessionInfo {
   sessionId: string;
   kind: SessionKind;
@@ -251,6 +265,9 @@ export interface SessionInfo {
   recordingLogId: string | null;
   ownerWindow?: string | null;
   privateMode?: boolean;
+  programStatus?: ProgramStatusKind | null;
+  programStatusMessage?: string | null;
+  programStatusUpdatedAtMs?: number | null;
   createdAt: string;
 }
 
@@ -812,7 +829,20 @@ export type ShellEvent =
     }
   | { kind: 'cwdChanged'; cwd: string }
   | { kind: 'commandStarted'; block: CommandBlock }
-  | { kind: 'commandFinished'; block: CommandBlock };
+  | { kind: 'commandFinished'; block: CommandBlock }
+  | {
+      kind: 'programStatus';
+      status: ProgramStatusKind;
+      message?: string | null;
+      updatedAtMs: number;
+    }
+  | {
+      kind: 'notification';
+      title?: string | null;
+      body: string;
+      urgency: TerminalNotificationUrgency;
+      privateMasked?: boolean;
+    };
 
 export interface SessionShellEvent {
   sessionId: string;

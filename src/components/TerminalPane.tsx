@@ -13,10 +13,12 @@ import {
   EyeOff,
   FolderOpen,
   GitCompare,
+  Inbox,
   Layers,
   Lock,
   Maximize2,
   Minimize2,
+  PictureInPicture2,
   Radio,
   Rows2,
   ScrollText,
@@ -119,6 +121,7 @@ interface TerminalPaneProps {
   isPaneFocused: boolean;
   isSplitPane?: boolean;
   isZoomed?: boolean;
+  isPip?: boolean;
   broadcastMode?: 'off' | 'all' | 'selected';
   isBroadcastTarget?: boolean;
   isDragOver?: boolean;
@@ -145,6 +148,8 @@ interface TerminalPaneProps {
   onTogglePrivateMode?: (sessionId: string) => void;
   onSplitRight?: () => void;
   onSplitDown?: () => void;
+  onParkPane?: () => void;
+  onFloatPipPane?: () => void;
   onOpenSearch?: () => void;
   onBell?: (sessionId: string) => void;
   onBackgroundOutput?: (sessionId: string) => void;
@@ -203,6 +208,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   isPaneFocused,
   isSplitPane = false,
   isZoomed = false,
+  isPip = false,
   broadcastMode = 'off',
   isBroadcastTarget = false,
   isDragOver = false,
@@ -229,6 +235,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   onTogglePrivateMode,
   onSplitRight,
   onSplitDown,
+  onParkPane,
+  onFloatPipPane,
   onOpenSearch,
   onBell,
   onBackgroundOutput,
@@ -1841,7 +1849,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                 <span>{isBroadcastTarget ? 'ON' : 'OFF'}</span>
               </button>
             )}
-            {onToggleZoom && (
+            {onToggleZoom && !isPip && (
               <button
                 type="button"
                 className="micro-action-btn micro-zoom-btn"
@@ -1853,6 +1861,32 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               >
                 {isZoomed ? <Minimize2 size={11} /> : <Maximize2 size={11} />}
                 <span className="micro-kbd-hint">{isZoomed ? t('pane.unzoom') : '⌘⇧↵'}</span>
+              </button>
+            )}
+            {onParkPane && !isPip && (
+              <button
+                type="button"
+                className="micro-action-btn"
+                title={`${t('park.parkPane')} (⌃⇧↓)`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onParkPane();
+                }}
+              >
+                <Inbox size={11} />
+              </button>
+            )}
+            {onFloatPipPane && !isPip && (
+              <button
+                type="button"
+                className="micro-action-btn"
+                title={`${t('park.floatPip')} (⌃⌘P)`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onFloatPipPane();
+                }}
+              >
+                <PictureInPicture2 size={11} />
               </button>
             )}
             <button
@@ -2163,6 +2197,32 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
             >
               <span className="ctx-item-label"><Rows2 size={12} /> {t('pane.ctxSplitDown')}</span>
               <kbd className="ctx-kbd">⌘⇧D</kbd>
+            </button>
+          )}
+          {onParkPane && !isPip && (
+            <button
+              type="button"
+              className="ui-ctx-item"
+              onClick={() => {
+                setTermCtxMenu(null);
+                onParkPane();
+              }}
+            >
+              <span className="ctx-item-label"><Inbox size={12} /> {t('park.parkPane')}</span>
+              <kbd className="ctx-kbd">⌃⇧↓</kbd>
+            </button>
+          )}
+          {onFloatPipPane && !isPip && (
+            <button
+              type="button"
+              className="ui-ctx-item"
+              onClick={() => {
+                setTermCtxMenu(null);
+                onFloatPipPane();
+              }}
+            >
+              <span className="ctx-item-label"><PictureInPicture2 size={12} /> {t('park.floatPip')}</span>
+              <kbd className="ctx-kbd">⌃⌘P</kbd>
             </button>
           )}
           {(sessionInfo?.cwd || (isSsh && sessionInfo?.hostId && onOpenSftp)) && (
@@ -3181,6 +3241,28 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               <span className="statusbar-meta" style={{ color: 'var(--ui-mcp)', opacity: 1 }} title={`MCP: ${mcpClientName}`}>
                 <Cpu size={11} style={{ verticalAlign: -2, marginRight: 3 }} />
                 MCP
+              </span>
+            )}
+            {sessionInfo?.programStatus && sessionInfo.programStatus !== 'idle' && (
+              <span
+                className="statusbar-meta"
+                style={{ display: 'inline-flex', alignItems: 'center', gap: 4, opacity: 1 }}
+                title={
+                  sessionInfo.privateMode
+                    ? sessionInfo.programStatus
+                    : sessionInfo.programStatusMessage || sessionInfo.programStatus
+                }
+              >
+                <span className={`program-status-dot is-ps-${sessionInfo.programStatus}`} />
+                <span>
+                  {sessionInfo.programStatus === 'waiting'
+                    ? t('park.bucketNeedsYou')
+                    : sessionInfo.programStatus === 'failed'
+                      ? t('park.bucketFailed')
+                      : sessionInfo.programStatus === 'done'
+                        ? t('park.bucketDone')
+                        : t('park.bucketWorking')}
+                </span>
               </span>
             )}
             <button

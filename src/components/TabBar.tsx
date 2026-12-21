@@ -2,10 +2,12 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Bell,
   Columns2,
+  Inbox,
   LayoutGrid,
   Maximize2,
   Minimize2,
   PanelLeft,
+  PictureInPicture2,
   Pin,
   Plus,
   Radio,
@@ -55,6 +57,12 @@ interface TabBarProps {
   onOpenSftpForTab?: (tabId: string) => void;
   onOpenAiAssistant?: () => void;
   aiEnabled?: boolean;
+  parkedCount?: number;
+  parkedUrgentCount?: number;
+  parkedDockOpen?: boolean;
+  onToggleParkedDock?: () => void;
+  hasPip?: boolean;
+  onTogglePipActive?: () => void;
   onOpenPalette: () => void;
   onTabDragStart?: (tabId: string) => void;
   onTabDragEnd?: (tabId: string, handledInternally: boolean) => void;
@@ -95,6 +103,12 @@ export const TabBar: React.FC<TabBarProps> = ({
   onOpenSftpForTab,
   onOpenAiAssistant,
   aiEnabled = false,
+  parkedCount = 0,
+  parkedUrgentCount = 0,
+  parkedDockOpen = false,
+  onToggleParkedDock,
+  hasPip = false,
+  onTogglePipActive,
   onOpenPalette,
   onTabDragStart,
   onTabDragEnd,
@@ -461,6 +475,27 @@ export const TabBar: React.FC<TabBarProps> = ({
             }}
           >
             <LayoutGrid size={14} strokeWidth={1.65} />
+          </button>
+        )}
+        {parkedCount > 0 && onToggleParkedDock && (
+          <button
+            type="button"
+            className={`tabbar-parked-pill ${parkedDockOpen ? 'is-active' : ''} ${parkedUrgentCount > 0 ? 'has-urgent' : ''}`}
+            title={`${t('park.title')} (⌃⇧↓ / ⇧⌘U)`}
+            onClick={onToggleParkedDock}
+          >
+            <Inbox size={12} strokeWidth={1.8} />
+            <span className="tabular-nums">{parkedCount}</span>
+          </button>
+        )}
+        {onTogglePipActive && (
+          <button
+            type="button"
+            className={`icon-btn ${hasPip ? 'is-active' : ''}`}
+            title={`${t('pip.toggle')} (⌃⌘P)`}
+            onClick={onTogglePipActive}
+          >
+            <PictureInPicture2 size={13} strokeWidth={1.7} />
           </button>
         )}
         {onOpenAiAssistant && (

@@ -34,6 +34,9 @@ pub struct TerminalSettings {
     /// Show subtle completion badge / toast when a long (>5s) command finishes in a background tab.
     #[serde(default = "default_true_term")]
     pub notify_background_command: bool,
+    /// Allow terminal OSC 9/99/777 notifications as in-app toasts and parked badges (redacted, rate-limited).
+    #[serde(default = "default_true_term")]
+    pub osc_notifications_enabled: bool,
     /// Optional v0.5.x menu-bar keep-alive: closing the main window hides it to the tray instead of exiting.
     /// Defaults to `false` to preserve standard close behavior.
     #[serde(default)]
@@ -74,6 +77,7 @@ impl Default for TerminalSettings {
             copy_on_select: false,
             confirm_on_close: true,
             notify_background_command: true,
+            osc_notifications_enabled: true,
             keep_alive_in_tray: false,
             close_private_on_hide: true,
         }

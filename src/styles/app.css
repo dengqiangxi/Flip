@@ -3498,3 +3498,275 @@ button:disabled {
   background: color-mix(in srgb, var(--ui-warn) 12%, transparent);
   border-color: color-mix(in srgb, var(--ui-warn) 38%, transparent);
 }
+
+/* v0.5.1 Parked Panes Dock, PiP Overlay & OSC Program Status */
+.program-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  display: inline-block;
+  flex-shrink: 0;
+}
+.program-status-dot.is-ps-waiting {
+  background: var(--ui-warn);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ui-warn) 30%, transparent);
+}
+.program-status-dot.is-ps-failed {
+  background: var(--ui-danger);
+}
+.program-status-dot.is-ps-done {
+  background: var(--ui-ok);
+}
+.program-status-dot.is-ps-working {
+  background: var(--ui-accent);
+}
+.program-status-dot.is-ps-idle {
+  background: var(--ui-text-muted);
+}
+
+.tabbar-parked-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--ui-border);
+  background: var(--ui-surface-alt);
+  color: var(--ui-text);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.tabbar-parked-pill:hover,
+.tabbar-parked-pill.is-active {
+  border-color: var(--ui-accent);
+  color: var(--ui-accent);
+}
+.tabbar-parked-pill.has-urgent {
+  border-color: color-mix(in srgb, var(--ui-warn) 65%, var(--ui-border));
+  background: color-mix(in srgb, var(--ui-warn) 14%, var(--ui-surface));
+  color: var(--ui-warn);
+}
+
+.parked-dock {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 316px;
+  z-index: 55;
+  display: flex;
+  flex-direction: column;
+  background: var(--ui-surface);
+  border-left: 1px solid var(--ui-border);
+  box-shadow: -8px 0 24px rgba(0, 0, 0, 0.28);
+}
+
+.parked-dock-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 10px 9px 12px;
+  border-bottom: 1px solid var(--ui-border);
+  font-size: 12px;
+}
+
+.parked-dock-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.parked-dock-count {
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  background: var(--ui-surface-alt);
+  color: var(--ui-text-muted);
+}
+
+.parked-dock-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.parked-dock-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.parked-dock-empty {
+  padding: 20px 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  text-align: center;
+}
+
+.parked-card {
+  border: 1px solid var(--ui-border);
+  border-radius: 8px;
+  padding: 8px 9px;
+  background: var(--ui-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.parked-card.is-bucket-needs_you {
+  border-color: color-mix(in srgb, var(--ui-warn) 55%, var(--ui-border));
+}
+.parked-card.is-bucket-failed {
+  border-color: color-mix(in srgb, var(--ui-danger) 55%, var(--ui-border));
+}
+.parked-card.is-bucket-done {
+  border-color: color-mix(in srgb, var(--ui-ok) 45%, var(--ui-border));
+}
+
+.parked-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.parked-card-title-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+}
+
+.parked-card-title {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.parked-card-summary {
+  font-size: 11px;
+  color: var(--ui-text-muted);
+}
+
+.parked-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.parked-private-badge {
+  display: inline-flex;
+  align-items: center;
+  color: var(--ui-text-muted);
+}
+
+.parked-bucket-pill {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.parked-bucket-pill.is-bucket-needs_you {
+  background: color-mix(in srgb, var(--ui-warn) 18%, transparent);
+  color: var(--ui-warn);
+}
+.parked-bucket-pill.is-bucket-failed {
+  background: color-mix(in srgb, var(--ui-danger) 18%, transparent);
+  color: var(--ui-danger);
+}
+.parked-bucket-pill.is-bucket-done {
+  background: color-mix(in srgb, var(--ui-ok) 18%, transparent);
+  color: var(--ui-ok);
+}
+.parked-bucket-pill.is-bucket-working {
+  background: color-mix(in srgb, var(--ui-accent) 18%, transparent);
+  color: var(--ui-accent);
+}
+.parked-bucket-pill.is-bucket-idle {
+  background: var(--ui-surface-alt);
+  color: var(--ui-text-muted);
+}
+
+.pip-overlay {
+  position: fixed;
+  z-index: 65;
+  display: flex;
+  flex-direction: column;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid var(--ui-border);
+  background: var(--ui-surface);
+  box-shadow: 0 16px 42px rgba(0, 0, 0, 0.45);
+}
+.pip-overlay.is-env-prod {
+  border-color: color-mix(in srgb, var(--ui-danger) 60%, var(--ui-border));
+}
+
+.pip-resize-handle {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 14px;
+  height: 14px;
+  cursor: nwse-resize;
+  z-index: 3;
+}
+
+.pip-header {
+  height: 36px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 8px 0 12px;
+  background: var(--ui-surface-alt);
+  border-bottom: 1px solid var(--ui-border);
+  cursor: grab;
+  user-select: none;
+}
+.pip-header:active {
+  cursor: grabbing;
+}
+
+.pip-header-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+  font-size: 11.5px;
+}
+
+.pip-title {
+  font-weight: 600;
+}
+
+.pip-status-msg {
+  font-size: 11px;
+  color: var(--ui-text-muted);
+  max-width: 180px;
+}
+
+.pip-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.pip-body {
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+}
+.pip-body .terminal-pane {
+  height: 100%;
+}

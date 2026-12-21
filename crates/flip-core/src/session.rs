@@ -21,7 +21,8 @@ use crate::recording::{
 use crate::serial::{SerialConnectRequest, open_serial_port};
 use crate::cluster::structured::export_single_table_csv;
 use crate::shell_integration::osc::{
-    CommandBlock, CommandBlockDetail, CoreOscTracker, ShellEvent, ShellIntegrationStatus,
+    CommandBlock, CommandBlockDetail, CoreOscTracker, ProgramStatusKind, ShellEvent,
+    ShellIntegrationStatus,
 };
 use crate::shell_integration::scripts::{
     LocalIntegrationAssets, ensure_local_integration_assets, remote_bootstrap_oneliner,
@@ -101,6 +102,12 @@ pub struct SessionInfo {
     pub owner_window: Option<String>,
     #[serde(default)]
     pub private_mode: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_status: Option<ProgramStatusKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_status_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_status_updated_at_ms: Option<u64>,
     pub created_at: String,
 }
 
@@ -237,6 +244,7 @@ struct SessionRuntime {
     shutdown: Arc<Notify>,
     logs: Mutex<VecDeque<ConnectionLogEntry>>,
     osc_tracker: Mutex<CoreOscTracker>,
+    status_notify: Arc<Notify>,
     recorder: Mutex<Option<SessionRecorder>>,
     store: Option<Arc<Store>>,
     metrics: Arc<SessionMetrics>,
@@ -769,7 +777,11 @@ impl SessionManager {
         {
             let mut info = rt.info.lock().unwrap();
             info.private_mode = enabled;
+            if enabled {
+                info.program_status_message = None;
+            }
         }
+        rt.osc_tracker.lock().unwrap().set_private_mode(enabled);
         // Keep SSH reconnect request in sync so subsequent auto/manual reconnects preserve private_mode
         if let SessionTransport::Ssh { request, .. } = &rt.transport {
             request.lock().unwrap().private_mode = enabled;
@@ -1177,6 +1189,9 @@ impl SessionManager {
             recording_log_id: None,
             owner_window: None,
             private_mode: opts.private_mode,
+            program_status: None,
+            program_status_message: None,
+            program_status_updated_at_ms: None,
             created_at: now_iso_utc(),
         };
 
@@ -1190,7 +1205,8 @@ impl SessionManager {
         let killer = spawned.child.clone_killer();
         let metrics = Arc::new(SessionMetrics::default());
         let store = self.store.lock().unwrap().clone();
-        let osc_tracker = CoreOscTracker::new(session_id.clone(), None, initial_si_status);
+        let mut osc_tracker = CoreOscTracker::new(session_id.clone(), None, initial_si_status);
+        osc_tracker.set_private_mode(opts.private_mode);
 
         let rt = Arc::new(SessionRuntime {
             info: Mutex::new(info.clone()),
@@ -1210,6 +1226,7 @@ impl SessionManager {
             shutdown: Arc::clone(&shutdown),
             logs: Mutex::new(VecDeque::new()),
             osc_tracker: Mutex::new(osc_tracker),
+            status_notify: Arc::new(Notify::new()),
             recorder: Mutex::new(None),
             store,
             metrics: Arc::clone(&metrics),
@@ -1472,6 +1489,9 @@ impl SessionManager {
             recording_log_id: None,
             owner_window: None,
             private_mode,
+            program_status: None,
+            program_status_message: None,
+            program_status_updated_at_ms: None,
             created_at: now_iso_utc(),
         };
 
@@ -1485,11 +1505,12 @@ impl SessionManager {
         let killer = spawned.child.clone_killer();
         let metrics = Arc::new(SessionMetrics::default());
         let store = self.store.lock().unwrap().clone();
-        let osc_tracker = CoreOscTracker::new(
+        let mut osc_tracker = CoreOscTracker::new(
             session_id.clone(),
             host_id,
             ShellIntegrationStatus::Unsupported,
         );
+        osc_tracker.set_private_mode(private_mode);
 
         let rt = Arc::new(SessionRuntime {
             info: Mutex::new(info.clone()),
@@ -1509,6 +1530,7 @@ impl SessionManager {
             shutdown,
             logs: Mutex::new(VecDeque::new()),
             osc_tracker: Mutex::new(osc_tracker),
+            status_notify: Arc::new(Notify::new()),
             recorder: Mutex::new(None),
             store,
             metrics: Arc::clone(&metrics),
@@ -1655,6 +1677,9 @@ impl SessionManager {
             recording_log_id: None,
             owner_window: None,
             private_mode: req.private_mode,
+            program_status: None,
+            program_status_message: None,
+            program_status_updated_at_ms: None,
             created_at: now_iso_utc(),
         };
 
@@ -1668,11 +1693,12 @@ impl SessionManager {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let metrics = Arc::new(SessionMetrics::default());
         let store = self.store.lock().unwrap().clone();
-        let osc_tracker = CoreOscTracker::new(
+        let mut osc_tracker = CoreOscTracker::new(
             session_id.clone(),
             None,
             ShellIntegrationStatus::Unsupported,
         );
+        osc_tracker.set_private_mode(req.private_mode);
 
         let rt = Arc::new(SessionRuntime {
             info: Mutex::new(info.clone()),
@@ -1690,6 +1716,7 @@ impl SessionManager {
             shutdown,
             logs: Mutex::new(VecDeque::new()),
             osc_tracker: Mutex::new(osc_tracker),
+            status_notify: Arc::new(Notify::new()),
             recorder: Mutex::new(None),
             store,
             metrics: Arc::clone(&metrics),
@@ -1849,6 +1876,9 @@ impl SessionManager {
             recording_log_id: None,
             owner_window: None,
             private_mode: req.private_mode,
+            program_status: None,
+            program_status_message: None,
+            program_status_updated_at_ms: None,
             created_at: now_iso_utc(),
         };
 
@@ -1857,11 +1887,12 @@ impl SessionManager {
         let (resize_tx, resize_rx) = mpsc::unbounded_channel::<(u16, u16)>();
         let cancel = Arc::new(Notify::new());
         let generation = Arc::new(AtomicU64::new(1));
-        let osc_tracker = CoreOscTracker::new(
+        let mut osc_tracker = CoreOscTracker::new(
             session_id.clone(),
             resolved.host_id.clone(),
             initial_si_status,
         );
+        osc_tracker.set_private_mode(req.private_mode);
 
         let rt = Arc::new(SessionRuntime {
             info: Mutex::new(info.clone()),
@@ -1884,6 +1915,7 @@ impl SessionManager {
             shutdown: Arc::new(Notify::new()),
             logs: Mutex::new(VecDeque::new()),
             osc_tracker: Mutex::new(osc_tracker),
+            status_notify: Arc::new(Notify::new()),
             recorder: Mutex::new(None),
             store: Some(Arc::clone(&store)),
             metrics: Arc::new(SessionMetrics::default()),
@@ -3523,15 +3555,27 @@ fn finalize_session_recorder(
     }
 }
 
+fn osc_notifications_allowed(rt: &SessionRuntime) -> bool {
+    rt.store
+        .as_ref()
+        .and_then(|s| s.get_settings().ok())
+        .map(|cfg| cfg.terminal.osc_notifications_enabled)
+        .unwrap_or(true)
+}
+
 fn ingest_osc_only(
     rt: &SessionRuntime,
     shell_events_tx: &broadcast::Sender<SessionShellEvent>,
     slice: &[u8],
 ) {
-    let (shell_events, _starts_block) = {
+    let (shell_events, _starts_block, idle_changed) = {
         let mut tracker = rt.osc_tracker.lock().unwrap();
-        tracker.feed(slice)
+        let was_idle = tracker.is_at_idle_prompt();
+        let (evs, starts) = tracker.feed(slice);
+        let now_idle = tracker.is_at_idle_prompt();
+        (evs, starts, was_idle != now_idle)
     };
+    let mut should_notify = idle_changed;
     for ev in shell_events {
         match &ev {
             ShellEvent::CwdChanged { cwd } => {
@@ -3539,6 +3583,7 @@ fn ingest_osc_only(
             }
             ShellEvent::IntegrationStatus { status, .. } => {
                 rt.info.lock().unwrap().shell_integration_status = *status;
+                should_notify = true;
             }
             ShellEvent::CommandFinished { block } => {
                 let (is_private, kind, host_id, title) = {
@@ -3556,10 +3601,36 @@ fn ingest_osc_only(
                     );
                     let _ = store.record_command_block_with_env(block, Some(env_snap.as_str()));
                 }
+                should_notify = true;
             }
-            ShellEvent::CommandStarted { .. } => {}
+            ShellEvent::CommandStarted { .. } => {
+                should_notify = true;
+            }
+            ShellEvent::ProgramStatus {
+                status,
+                message,
+                updated_at_ms,
+            } => {
+                let mut info = rt.info.lock().unwrap();
+                info.program_status = Some(*status);
+                info.program_status_message = if info.private_mode {
+                    None
+                } else {
+                    message.clone()
+                };
+                info.program_status_updated_at_ms = Some(*updated_at_ms);
+                should_notify = true;
+            }
+            ShellEvent::Notification { .. } => {
+                if !osc_notifications_allowed(rt) {
+                    continue;
+                }
+            }
         }
         emit_shell_event(shell_events_tx, rt, ev);
+    }
+    if should_notify {
+        rt.status_notify.notify_waiters();
     }
 }
 
@@ -3716,9 +3787,12 @@ fn push_batched_output(
     while offset < batch.len() {
         let end = (offset + MAX_FRAME_BYTES).min(batch.len());
         let slice = &batch[offset..end];
-        let (shell_events, starts_block) = {
+        let (shell_events, starts_block, idle_changed) = {
             let mut tracker = rt.osc_tracker.lock().unwrap();
-            tracker.feed(slice)
+            let was_idle = tracker.is_at_idle_prompt();
+            let (evs, starts) = tracker.feed(slice);
+            let now_idle = tracker.is_at_idle_prompt();
+            (evs, starts, was_idle != now_idle)
         };
         let (_seq, delivered) = rt.buffer.push_output(slice, starts_block);
         if delivered {
@@ -3733,6 +3807,7 @@ fn push_batched_output(
             let _ = rec.record_output(slice, is_ssh);
         }
 
+        let mut should_notify = idle_changed;
         for ev in shell_events {
             match &ev {
                 ShellEvent::CwdChanged { cwd } => {
@@ -3743,6 +3818,7 @@ fn push_batched_output(
                 }
                 ShellEvent::IntegrationStatus { status, .. } => {
                     rt.info.lock().unwrap().shell_integration_status = *status;
+                    should_notify = true;
                 }
                 ShellEvent::CommandFinished { block } => {
                     let (is_private, kind, host_id, title) = {
@@ -3763,10 +3839,36 @@ fn push_batched_output(
                     if let Some(ref mut rec) = *rt.recorder.lock().unwrap() {
                         let _ = rec.record_command_marker(block);
                     }
+                    should_notify = true;
                 }
-                ShellEvent::CommandStarted { .. } => {}
+                ShellEvent::CommandStarted { .. } => {
+                    should_notify = true;
+                }
+                ShellEvent::ProgramStatus {
+                    status,
+                    message,
+                    updated_at_ms,
+                } => {
+                    let mut info = rt.info.lock().unwrap();
+                    info.program_status = Some(*status);
+                    info.program_status_message = if info.private_mode {
+                        None
+                    } else {
+                        message.clone()
+                    };
+                    info.program_status_updated_at_ms = Some(*updated_at_ms);
+                    should_notify = true;
+                }
+                ShellEvent::Notification { .. } => {
+                    if !osc_notifications_allowed(rt) {
+                        continue;
+                    }
+                }
             }
             emit_shell_event(shell_events_tx, rt, ev);
+        }
+        if should_notify {
+            rt.status_notify.notify_waiters();
         }
 
         offset = end;
@@ -3850,6 +3952,7 @@ fn emit_state_event(
         negotiated_kex,
         reconnect_attempt,
     });
+    rt.status_notify.notify_waiters();
 }
 
 #[cfg(test)]

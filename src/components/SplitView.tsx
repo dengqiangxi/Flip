@@ -54,6 +54,8 @@ interface SplitViewProps {
   onTogglePrivateMode?: (sessionId: string) => void;
   onSplitRight?: () => void;
   onSplitDown?: () => void;
+  onParkPane?: (paneId: string) => void;
+  onFloatPipPane?: (paneId: string) => void;
   onOpenSearch?: () => void;
   onBell?: (sessionId: string) => void;
   onBackgroundOutput?: (sessionId: string) => void;
@@ -105,6 +107,8 @@ export const SplitView: React.FC<SplitViewProps> = ({
   onTogglePrivateMode,
   onSplitRight,
   onSplitDown,
+  onParkPane,
+  onFloatPipPane,
   onOpenSearch,
   onBell,
   onBackgroundOutput,
@@ -174,6 +178,8 @@ export const SplitView: React.FC<SplitViewProps> = ({
         onTogglePrivateMode={onTogglePrivateMode}
         onSplitRight={onSplitRight}
         onSplitDown={onSplitDown}
+        onParkPane={onParkPane ? () => onParkPane(node.id) : undefined}
+        onFloatPipPane={onFloatPipPane ? () => onFloatPipPane(node.id) : undefined}
         onOpenSearch={onOpenSearch}
         onBell={onBell}
         onBackgroundOutput={onBackgroundOutput}
@@ -267,6 +273,8 @@ export const SplitView: React.FC<SplitViewProps> = ({
           onTogglePrivateMode={onTogglePrivateMode}
           onSplitRight={onSplitRight}
           onSplitDown={onSplitDown}
+          onParkPane={onParkPane}
+          onFloatPipPane={onFloatPipPane}
           onOpenSearch={onOpenSearch}
           onBell={onBell}
           onBackgroundOutput={onBackgroundOutput}
@@ -333,6 +341,8 @@ export const SplitView: React.FC<SplitViewProps> = ({
           onTogglePrivateMode={onTogglePrivateMode}
           onSplitRight={onSplitRight}
           onSplitDown={onSplitDown}
+          onParkPane={onParkPane}
+          onFloatPipPane={onFloatPipPane}
           onOpenSearch={onOpenSearch}
           onBell={onBell}
           onBackgroundOutput={onBackgroundOutput}

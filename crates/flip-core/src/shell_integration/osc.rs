@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use data_encoding::BASE64;
+use data_encoding::{BASE64, BASE64_NOPAD};
 use serde::{Deserialize, Serialize};
 
 use crate::cluster::ClusterParseStatus;
@@ -111,6 +111,24 @@ struct CapturedBlockOutput {
     estimated_bytes: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProgramStatusKind {
+    Idle,
+    Working,
+    Waiting,
+    Done,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalNotificationUrgency {
+    Low,
+    Normal,
+    Critical,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum ShellEvent {
@@ -127,6 +145,20 @@ pub enum ShellEvent {
     },
     CommandFinished {
         block: CommandBlock,
+    },
+    ProgramStatus {
+        status: ProgramStatusKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        updated_at_ms: u64,
+    },
+    Notification {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        body: String,
+        urgency: TerminalNotificationUrgency,
+        #[serde(default)]
+        private_masked: bool,
     },
 }
 
@@ -147,15 +179,30 @@ pub const MAX_BLOCK_CAPTURE_BYTES: usize = 256 * 1024;
 const BLOCK_CAPTURE_REDACT_SLACK: usize = 4 * 1024;
 /// Maximum total captured output + structured table memory retained per live session (4 MiB).
 pub const MAX_SESSION_CAPTURED_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_OSC_NOTIFY_TITLE_BYTES: usize = 80;
+const MAX_OSC_NOTIFY_BODY_BYTES: usize = 240;
+const MAX_PROGRAM_STATUS_MSG_BYTES: usize = 120;
+const MAX_OSC99_PARTIAL_BYTES: usize = 4 * 1024;
+const OSC_NOTIFICATION_MIN_INTERVAL_MS: u64 = 2_000;
 
-/// Lightweight core-side OSC 133/7/1337 + 4545 bypass parser (verified E5.1–E5.7).
+#[derive(Debug, Default)]
+struct Osc99Pending {
+    id: String,
+    title: String,
+    body: String,
+    urgency: Option<TerminalNotificationUrgency>,
+    total_bytes: usize,
+}
+
+/// Lightweight core-side OSC 133/7/1337/4545 + 9/99/777/7501 parser (verified E5.1–E5.7 + v0.5.1).
 /// Authoritative owner of per-session `CommandBlock` list, exact OSC-bounded command output
 /// capture (redacted + head-preserving + single-pane Command Lenses), monotonic `block_seq`,
 /// cwd tracking (preserving cwd on normal non-zero exit and reverting only on failed `cd`),
-/// and secret redaction.
+/// program status/notifications (redacted, private-masked, rate-limited), and secret redaction.
 pub struct CoreOscTracker {
     session_id: String,
     host_id: Option<String>,
+    private_mode: bool,
     state: ParseState,
     pub blocks: Vec<CommandBlock>,
     pub current_cwd: String,
@@ -175,6 +222,12 @@ pub struct CoreOscTracker {
     prompt_ready: bool,
     dirty_prompt_input: bool,
     pub status: ShellIntegrationStatus,
+    program_status: Option<ProgramStatusKind>,
+    program_status_message: Option<String>,
+    program_status_updated_at_ms: Option<u64>,
+    last_notification_at: Option<Instant>,
+    dropped_notification_count: u64,
+    osc99_pending: Option<Osc99Pending>,
 }
 
 impl CoreOscTracker {
@@ -182,6 +235,7 @@ impl CoreOscTracker {
         Self {
             session_id,
             host_id,
+            private_mode: false,
             state: ParseState::Normal,
             blocks: Vec::new(),
             current_cwd: String::new(),
@@ -201,7 +255,46 @@ impl CoreOscTracker {
             prompt_ready: false,
             dirty_prompt_input: false,
             status: initial_status,
+            program_status: None,
+            program_status_message: None,
+            program_status_updated_at_ms: None,
+            last_notification_at: None,
+            dropped_notification_count: 0,
+            osc99_pending: None,
         }
+    }
+
+    pub fn set_private_mode(&mut self, enabled: bool) {
+        self.private_mode = enabled;
+        if enabled {
+            self.program_status_message = None;
+            self.osc99_pending = None;
+        }
+    }
+
+    pub fn program_status(&self) -> (Option<ProgramStatusKind>, Option<String>, Option<u64>) {
+        (
+            self.program_status,
+            self.program_status_message.clone(),
+            self.program_status_updated_at_ms,
+        )
+    }
+
+    pub fn dropped_notification_count(&self) -> u64 {
+        self.dropped_notification_count
+    }
+
+    pub fn has_active_command(&self) -> bool {
+        self.active_block_idx.is_some()
+    }
+
+    pub fn last_finished_block_seq(&self) -> u64 {
+        self.blocks
+            .iter()
+            .rev()
+            .find(|b| b.exit_code.is_some())
+            .map(|b| b.block_seq)
+            .unwrap_or(0)
     }
 
     /// Clear all retained blocks and captured outputs (e.g., when entering private mode or closing
@@ -215,6 +308,8 @@ impl CoreOscTracker {
         self.block_outputs.clear();
         self.output_fifo.clear();
         self.total_output_bytes = 0;
+        self.program_status_message = None;
+        self.osc99_pending = None;
     }
 
     /// Retrieve exact OSC-captured redacted output and structured Command Lens table for a block.
@@ -457,8 +552,233 @@ impl CoreOscTracker {
                 false
             }
             "4545" => self.handle_osc_4545(body, emitted),
+            "7501" => {
+                self.handle_osc_7501(body, emitted);
+                false
+            }
+            "9" => {
+                self.handle_osc_9(body, emitted);
+                false
+            }
+            "99" => {
+                self.handle_osc_99(body, emitted);
+                false
+            }
+            "777" => {
+                self.handle_osc_777(body, emitted);
+                false
+            }
             _ => false,
         }
+    }
+
+    fn set_program_status(
+        &mut self,
+        status: ProgramStatusKind,
+        message: Option<String>,
+        emitted: &mut Vec<ShellEvent>,
+    ) {
+        let now_ms = now_epoch_ms();
+        let safe_msg = if self.private_mode { None } else { message };
+        self.program_status = Some(status);
+        self.program_status_message = safe_msg.clone();
+        self.program_status_updated_at_ms = Some(now_ms);
+        emitted.push(ShellEvent::ProgramStatus {
+            status,
+            message: safe_msg,
+            updated_at_ms: now_ms,
+        });
+    }
+
+    fn handle_osc_7501(&mut self, body: &str, emitted: &mut Vec<ShellEvent>) {
+        let (raw_state, raw_msg) = body
+            .split_once(';')
+            .map(|(s, m)| (s, Some(m)))
+            .unwrap_or((body, None));
+        let status = match raw_state.trim().to_ascii_lowercase().as_str() {
+            "working" | "running" | "busy" | "active" => ProgramStatusKind::Working,
+            "waiting" | "needs_input" | "needs_you" | "input" | "attention" | "paused" => {
+                ProgramStatusKind::Waiting
+            }
+            "done" | "finished" | "complete" | "completed" | "success" | "ok" => {
+                ProgramStatusKind::Done
+            }
+            "failed" | "error" | "err" | "crashed" => ProgramStatusKind::Failed,
+            "idle" | "clear" | "ready" | "reset" | "" => ProgramStatusKind::Idle,
+            _ => return,
+        };
+        let msg = if self.private_mode {
+            None
+        } else {
+            raw_msg
+                .map(|m| sanitize_osc_text(m, MAX_PROGRAM_STATUS_MSG_BYTES))
+                .filter(|m| !m.is_empty())
+        };
+        self.set_program_status(status, msg, emitted);
+    }
+
+    fn handle_osc_9(&mut self, body: &str, emitted: &mut Vec<ShellEvent>) {
+        // Skip ConEmu/Windows Terminal progress sequences (`OSC 9;4;...`) and ConEmu CWD (`OSC 9;9;...`).
+        if body == "4" || body.starts_with("4;") || body.starts_with("9;") {
+            return;
+        }
+        self.emit_notification(None, body, TerminalNotificationUrgency::Normal, emitted);
+    }
+
+    fn handle_osc_777(&mut self, body: &str, emitted: &mut Vec<ShellEvent>) {
+        let Some((verb, rest)) = body.split_once(';') else {
+            return;
+        };
+        if !verb.eq_ignore_ascii_case("notify") {
+            return;
+        }
+        let (title, msg) = rest.split_once(';').unwrap_or((rest, ""));
+        self.emit_notification(Some(title), msg, TerminalNotificationUrgency::Normal, emitted);
+    }
+
+    fn handle_osc_99(&mut self, body: &str, emitted: &mut Vec<ShellEvent>) {
+        let Some((meta_str, payload_raw)) = body.split_once(';') else {
+            return;
+        };
+        let mut done = true;
+        let mut payload_type = "title";
+        let mut base64_encoded = false;
+        let mut id = "";
+        let mut urgency: Option<TerminalNotificationUrgency> = None;
+
+        for part in meta_str.split(':') {
+            if part.is_empty() {
+                continue;
+            }
+            if let Some((k, v)) = part.split_once('=') {
+                match k {
+                    "d" => done = v != "0",
+                    "p" => payload_type = v,
+                    "e" => base64_encoded = v == "1",
+                    "i" => id = v,
+                    "u" => {
+                        urgency = match v {
+                            "0" => Some(TerminalNotificationUrgency::Low),
+                            "1" => Some(TerminalNotificationUrgency::Normal),
+                            "2" => Some(TerminalNotificationUrgency::Critical),
+                            _ => urgency,
+                        };
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if payload_type == "close" {
+            if let Some(ref p) = self.osc99_pending
+                && (id.is_empty() || p.id == id)
+            {
+                self.osc99_pending = None;
+            }
+            return;
+        }
+        if payload_type != "title" && payload_type != "body" {
+            return;
+        }
+
+        let decoded = if base64_encoded {
+            let Some(s) = decode_base64_lenient(payload_raw) else {
+                return;
+            };
+            s
+        } else {
+            payload_raw.to_string()
+        };
+
+        let reset_pending = match &self.osc99_pending {
+            Some(p) => !id.is_empty() && !p.id.is_empty() && p.id != id,
+            None => true,
+        };
+        if reset_pending {
+            self.osc99_pending = Some(Osc99Pending {
+                id: id.chars().take(64).collect(),
+                ..Default::default()
+            });
+        }
+
+        if let Some(pending) = self.osc99_pending.as_mut() {
+            if pending.id.is_empty() && !id.is_empty() {
+                pending.id = id.chars().take(64).collect();
+            }
+            if let Some(u) = urgency {
+                pending.urgency = Some(u);
+            }
+            let remaining = MAX_OSC99_PARTIAL_BYTES.saturating_sub(pending.total_bytes);
+            if remaining > 0 && !decoded.is_empty() {
+                let slice = truncate_utf8(&decoded, remaining);
+                pending.total_bytes += slice.len();
+                if payload_type == "body" {
+                    pending.body.push_str(slice);
+                } else {
+                    pending.title.push_str(slice);
+                }
+            }
+        }
+
+        if done && let Some(finished) = self.osc99_pending.take() {
+            let urg = finished
+                .urgency
+                .unwrap_or(TerminalNotificationUrgency::Normal);
+            let title = if finished.title.is_empty() {
+                None
+            } else {
+                Some(finished.title.as_str())
+            };
+            self.emit_notification(title, &finished.body, urg, emitted);
+        }
+    }
+
+    fn emit_notification(
+        &mut self,
+        title: Option<&str>,
+        body: &str,
+        urgency: TerminalNotificationUrgency,
+        emitted: &mut Vec<ShellEvent>,
+    ) {
+        let has_raw = title.is_some_and(|t| !t.trim().is_empty()) || !body.trim().is_empty();
+        if !has_raw {
+            return;
+        }
+        if let Some(last) = self.last_notification_at
+            && last.elapsed().as_millis() < OSC_NOTIFICATION_MIN_INTERVAL_MS as u128
+        {
+            self.dropped_notification_count = self.dropped_notification_count.saturating_add(1);
+            return;
+        }
+        self.last_notification_at = Some(Instant::now());
+
+        if self.private_mode {
+            emitted.push(ShellEvent::Notification {
+                title: None,
+                body: "Private terminal notification".into(),
+                urgency,
+                private_masked: true,
+            });
+            return;
+        }
+
+        let mut clean_title = title
+            .map(|t| sanitize_osc_text(t, MAX_OSC_NOTIFY_TITLE_BYTES))
+            .filter(|t| !t.is_empty());
+        let mut clean_body = sanitize_osc_text(body, MAX_OSC_NOTIFY_BODY_BYTES);
+        if clean_body.is_empty() {
+            if let Some(t) = clean_title.take() {
+                clean_body = t;
+            } else {
+                return;
+            }
+        }
+        emitted.push(ShellEvent::Notification {
+            title: clean_title,
+            body: clean_body,
+            urgency,
+            private_masked: false,
+        });
     }
 
     fn handle_osc_133(&mut self, body: &str, emitted: &mut Vec<ShellEvent>) -> bool {
@@ -579,6 +899,7 @@ impl CoreOscTracker {
         self.blocks.push(blk.clone());
         self.active_block_idx = Some(self.blocks.len() - 1);
         emitted.push(ShellEvent::CommandStarted { block: blk });
+        self.set_program_status(ProgramStatusKind::Working, None, emitted);
         true
     }
 
@@ -674,8 +995,74 @@ impl CoreOscTracker {
                 }
             }
             emitted.push(ShellEvent::CommandFinished { block: finished });
+            if code != 0 {
+                if self.program_status != Some(ProgramStatusKind::Failed) {
+                    self.set_program_status(ProgramStatusKind::Failed, None, emitted);
+                }
+            } else if self.program_status != Some(ProgramStatusKind::Done) {
+                self.set_program_status(ProgramStatusKind::Done, None, emitted);
+            }
         }
     }
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn sanitize_osc_text(raw: &str, max_bytes: usize) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(max_bytes + 64));
+    let mut prev_space = false;
+    for ch in raw.chars() {
+        if matches!(ch, '\r' | '\n' | '\t') {
+            if !prev_space {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+        } else if ch.is_control() {
+            continue;
+        } else if ch.is_whitespace() {
+            if !prev_space {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+        } else {
+            cleaned.push(ch);
+            prev_space = false;
+        }
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let redacted = crate::redact::redact_text(trimmed, &[]).redacted_text;
+    truncate_utf8(redacted.trim(), max_bytes).trim().to_string()
+}
+
+fn decode_base64_lenient(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Some(String::new());
+    }
+    let bytes = BASE64
+        .decode(trimmed.as_bytes())
+        .or_else(|_| BASE64_NOPAD.decode(trimmed.trim_end_matches('=').as_bytes()))
+        .ok()?;
+    String::from_utf8(bytes).ok()
 }
 
 fn is_cd_command(cmd: &str) -> bool {
