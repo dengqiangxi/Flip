@@ -1766,7 +1766,7 @@ pub async fn import_bundle_cmd(
     let data_dir = state.paths.data_dir.clone();
     let path = expand_user_path(&bundle_path);
     let confirm = confirm_governance_downgrade.unwrap_or(false);
-    tauri::async_runtime::spawn_blocking(move || {
+    let res = tauri::async_runtime::spawn_blocking(move || {
         import_bundle_with_options(
             &store,
             &data_dir,
@@ -1778,7 +1778,9 @@ pub async fn import_bundle_cmd(
     })
     .await
     .map_err(|e| FlipError::Io(std::io::Error::other(e.to_string())).to_payload())?
-    .map_err(map_err)
+    .map_err(map_err)?;
+    state.sessions.refresh_custom_lenses();
+    Ok(res)
 }
 
 #[tauri::command]
@@ -2518,12 +2520,14 @@ pub async fn icloud_sync_pull_cmd(
 ) -> Result<IcloudSyncReport, FlipErrorPayload> {
     let store = Arc::clone(&state.store);
     let data_dir = state.paths.data_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let res = tauri::async_runtime::spawn_blocking(move || {
         icloud_sync_pull(&store, &data_dir, passphrase.as_deref())
     })
     .await
     .map_err(|e| FlipError::Storage(format!("sync pull task error: {e}")).to_payload())?
-    .map_err(map_err)
+    .map_err(map_err)?;
+    state.sessions.refresh_custom_lenses();
+    Ok(res)
 }
 
 #[tauri::command]
@@ -2533,12 +2537,14 @@ pub async fn icloud_sync_now_cmd(
 ) -> Result<IcloudSyncReport, FlipErrorPayload> {
     let store = Arc::clone(&state.store);
     let data_dir = state.paths.data_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let res = tauri::async_runtime::spawn_blocking(move || {
         icloud_sync_now(&store, &data_dir, passphrase.as_deref())
     })
     .await
     .map_err(|e| FlipError::Storage(format!("sync task error: {e}")).to_payload())?
-    .map_err(map_err)
+    .map_err(map_err)?;
+    state.sessions.refresh_custom_lenses();
+    Ok(res)
 }
 
 #[tauri::command]

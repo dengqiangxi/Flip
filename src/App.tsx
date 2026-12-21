@@ -1105,6 +1105,13 @@ export const App: React.FC = () => {
           onMcpSessionOpened((ev) => {
             if (IS_SECONDARY_WINDOW) return;
             setSessions((prev) => ({ ...prev, [ev.info.sessionId]: ev.info }));
+            // Preserve single-mount invariant: evacuate from Parked/PiP before mounting in tab
+            setParkedPanes((prev) =>
+              prev.some((p) => p.sessionId === ev.info.sessionId)
+                ? prev.filter((p) => p.sessionId !== ev.info.sessionId)
+                : prev,
+            );
+            setPipPane((cur) => (cur?.sessionId === ev.info.sessionId ? null : cur));
             setTabs((prev) => {
               const existingTab = prev.find((tb) =>
                 collectPanes(tb.root).some((p) => p.sessionId === ev.info.sessionId),
@@ -1174,6 +1181,38 @@ export const App: React.FC = () => {
             });
           }),
           onMcpFocusSession((ev) => {
+            // If session is currently parked, restore it cleanly to a tab instead of silently dropping focus
+            const parkedHit = parkedPanesRef.current.find((p) => p.sessionId === ev.sessionId);
+            if (parkedHit) {
+              setParkedPanes((prev) => prev.filter((p) => p.sessionId !== ev.sessionId));
+              const sess = sessionsRef.current[parkedHit.sessionId];
+              const newPane: PaneNode = {
+                kind: 'pane',
+                id: nextUiId('pane'),
+                sessionId: parkedHit.sessionId,
+                title: sess?.title || parkedHit.title,
+              };
+              const newTab: TabState = {
+                id: nextUiId('tab'),
+                title: sess?.title || parkedHit.title,
+                envTag: parkedHit.envTag ?? null,
+                root: newPane,
+                activePaneId: newPane.id,
+              };
+              setTabs((prev) => [...prev, newTab]);
+              setActiveTabId(newTab.id);
+              setActiveSection('terminals');
+              requestAnimationFrame(() => {
+                paneHandlesRef.current.get(ev.sessionId)?.focus();
+              });
+              return;
+            }
+            if (pipPaneRef.current?.sessionId === ev.sessionId) {
+              requestAnimationFrame(() => {
+                paneHandlesRef.current.get(ev.sessionId)?.focus();
+              });
+              return;
+            }
             setActiveSection('terminals');
             setTabs((prev) => {
               const targetTab = prev.find((tb) =>
@@ -1206,6 +1245,13 @@ export const App: React.FC = () => {
               return next;
             });
             const incomingIds = new Set(ev.sessions.map((s) => s.sessionId));
+            // Preserve single-mount invariant across Parked & PiP before opening MCP split tab
+            setParkedPanes((prev) =>
+              prev.some((p) => incomingIds.has(p.sessionId))
+                ? prev.filter((p) => !incomingIds.has(p.sessionId))
+                : prev,
+            );
+            setPipPane((cur) => (cur && incomingIds.has(cur.sessionId) ? null : cur));
             const shouldFocus = ev.focusTab !== false;
             const existingExactTab = tabsRef.current.find((tb) => {
               const ep = collectPanes(tb.root);
@@ -2384,6 +2430,14 @@ export const App: React.FC = () => {
         const updated = await setSessionPrivateMode(sessionId, enabled, deletePriorRecording);
         sessionsRef.current = { ...sessionsRef.current, [sessionId]: updated };
         setSessions((prev) => ({ ...prev, [sessionId]: updated }));
+        setParkedPanes((prev) =>
+          prev.some((p) => p.sessionId === sessionId)
+            ? prev.map((p) => (p.sessionId === sessionId ? { ...p, privateMode: enabled } : p))
+            : prev,
+        );
+        setPipPane((cur) =>
+          cur?.sessionId === sessionId ? { ...cur, privateMode: enabled } : cur,
+        );
         if (enabled) {
           setCommandBlocks((prev) => ({ ...prev, [sessionId]: [] }));
           setConnectionLogs((prev) => ({ ...prev, [sessionId]: [] }));
@@ -4189,6 +4243,7 @@ export const App: React.FC = () => {
       } else if (
         !paletteOpen &&
         !historyOpen &&
+        activeSectionRef.current === 'terminals' &&
         e.ctrlKey &&
         e.shiftKey &&
         !e.metaKey &&

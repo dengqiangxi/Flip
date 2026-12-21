@@ -2913,10 +2913,9 @@ impl SessionManager {
         let idle_dur = Duration::from_millis(idle_ms.clamp(100, 60_000));
         let tail_cap = max_tail_bytes.clamp(256, 65_536);
 
-        let (initial_finished_seq, initial_prog_status, initial_prog_updated_at) = {
+        let (initial_finished_seq, initial_prog_seq) = {
             let tracker = rt.osc_tracker.lock().unwrap();
-            let (st, _, ts) = tracker.program_status();
-            (tracker.last_finished_block_seq(), st, ts)
+            (tracker.last_finished_block_seq(), tracker.program_status_seq())
         };
 
         let status_notify = Arc::clone(&rt.status_notify);
@@ -2994,8 +2993,8 @@ impl SessionManager {
                         reason = "command_finished".into();
                         break;
                     }
-                    let (cur_st, _, cur_ts) = tracker.program_status();
-                    if (cur_st, cur_ts) != (initial_prog_status, initial_prog_updated_at)
+                    let (cur_st, _, _) = tracker.program_status();
+                    if tracker.program_status_seq() != initial_prog_seq
                         && matches!(
                             cur_st,
                             Some(
@@ -3054,6 +3053,13 @@ impl SessionManager {
             let mut start = redacted.len() - tail_cap;
             while start < redacted.len() && !redacted.is_char_boundary(start) {
                 start += 1;
+            }
+            // Avoid slicing mid-marker inside `[REDACTED:...]`
+            if let Some(open_b) = redacted[..start].rfind("[REDACTED:")
+                && redacted[open_b..start].find(']').is_none()
+                && let Some(close_rel) = redacted[start..].find(']')
+            {
+                start = start + close_rel + 1;
             }
             (redacted[start..].to_string(), true)
         } else {

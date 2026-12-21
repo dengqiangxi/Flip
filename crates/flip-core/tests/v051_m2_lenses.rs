@@ -263,7 +263,8 @@ fn custom_lenses_support_all_three_parsers_override_precedence_and_reject_bad_re
     assert_eq!(st_builtin, ClusterParseStatus::Parsed);
     assert_eq!(tbl_builtin.unwrap().lens, ClusterLensKind::DiskUsage);
 
-    // When override_builtin=true, custom lens takes precedence!
+    // When override_builtin=true, custom lens takes precedence on matching output,
+    // AND falls back cleanly to built-in df when output produces 0 custom rows!
     let mut json_rule_override = json_rule_no_override;
     json_rule_override.override_builtin = true;
     let json_sample = r#"{"items":[{"meta":{"name":"vol-1"},"status":"ok"}]}"#;
@@ -272,14 +273,38 @@ fn custom_lenses_support_all_three_parsers_override_precedence_and_reject_bad_re
         json_sample,
         Some(0),
         false,
-        &[json_rule_override],
+        std::slice::from_ref(&json_rule_override),
     );
     assert_eq!(st_over, ClusterParseStatus::Parsed);
     let t_over = tbl_over.unwrap();
     assert_eq!(t_over.lens, ClusterLensKind::Custom);
     assert_eq!(t_over.rows[0].cells, vec!["vol-1", "ok"]);
 
-    // 4. Reject invalid / oversized regex (compile-time NFA size cap)
+    let (st_fb, tbl_fb) = parse_single_command_lens_with_custom(
+        "df -Pk",
+        df_out,
+        Some(0),
+        false,
+        std::slice::from_ref(&json_rule_override),
+    );
+    assert_eq!(st_fb, ClusterParseStatus::Parsed);
+    assert_eq!(
+        tbl_fb.unwrap().lens,
+        ClusterLensKind::DiskUsage,
+        "override_builtin rule returning 0 rows must fall back gracefully to built-in lens"
+    );
+
+    // 4. Reject out-of-bounds anomaly column_index
+    let mut bad_col_rule = json_rule_override;
+    bad_col_rule.anomaly_rules.push(CustomLensAnomalyRule {
+        column_index: 99,
+        match_regex: "ERR".into(),
+        severity: CustomLensSeverity::Danger,
+        reason: "oob".into(),
+    });
+    assert!(validate_custom_lens_rules(&[bad_col_rule]).is_err());
+
+    // 5. Reject invalid / oversized regex (compile-time NFA size cap)
     let bad_regex_rule = CustomLensRule {
         id: "r-bad".into(),
         name: "Bad Regex".into(),

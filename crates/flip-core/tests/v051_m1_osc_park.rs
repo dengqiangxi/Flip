@@ -41,6 +41,11 @@ fn osc_7501_tracks_program_status_redacts_secrets_and_respects_private_mode() {
     assert!(msg.contains("REDACTED"));
     assert!(st_ev.2 > 0);
     assert_eq!(tracker.program_status().0, Some(ProgramStatusKind::Waiting));
+    let seq1 = tracker.program_status_seq();
+    assert!(seq1 >= 1);
+    // Repeated waiting event in same millisecond still advances monotonic sequence
+    tracker.feed(b"\x1b]7501;waiting;Second prompt\x07");
+    assert_eq!(tracker.program_status_seq(), seq1 + 1);
 
     // 2. Explicit `done` message survives immediate OSC 133;D;0
     let cmd_b64 = BASE64.encode(b"deploy.sh");

@@ -2221,14 +2221,27 @@ pub fn parse_cluster_results_structured_with_custom(
             any_non_empty_complete = true;
         }
 
+        let mut used_custom_for_host = false;
         let parsed = if let Some(rule) = active_custom {
-            parse_single_host_with_custom_rule(rule, &host.stdout)
+            if let Some(res) = parse_single_host_with_custom_rule(rule, &host.stdout) {
+                used_custom_for_host = true;
+                Some(res)
+            } else if override_custom.is_some()
+                && let Some(builtin_lens) = detected_lens
+            {
+                parse_single_host_for_lens(builtin_lens, &host.stdout)
+            } else {
+                None
+            }
         } else {
             let target_lens = active_lens.unwrap_or(ClusterLensKind::JsonDocument);
             parse_single_host_for_lens(target_lens, &host.stdout)
         };
 
         if let Some((host_cols, host_rows)) = parsed {
+            if !used_custom_for_host && override_custom.is_some() && detected_lens.is_some() {
+                active_lens = detected_lens;
+            }
             if active_lens.is_none() {
                 active_lens = Some(ClusterLensKind::JsonDocument);
             }
@@ -2268,7 +2281,9 @@ pub fn parse_cluster_results_structured_with_custom(
             .iter()
             .filter(|r| matches!(r.severity, StructuredRowSeverity::Warn | StructuredRowSeverity::Danger))
             .count();
-        let title = if let Some(rule) = active_custom {
+        let title = if lens == ClusterLensKind::Custom
+            && let Some(rule) = active_custom
+        {
             rule.name.clone()
         } else {
             lens.title().into()
@@ -2338,11 +2353,17 @@ pub fn parse_single_command_lens_with_custom(
     };
 
     let (target_lens, title, parsed_opt) = if let Some(rule) = override_custom {
-        (
-            ClusterLensKind::Custom,
-            rule.name.clone(),
-            parse_single_host_with_custom_rule(rule, redacted_output),
-        )
+        if let Some(parsed) = parse_single_host_with_custom_rule(rule, redacted_output) {
+            (ClusterLensKind::Custom, rule.name.clone(), Some(parsed))
+        } else if let Some(lens) = detected_lens {
+            (
+                lens,
+                lens.title().to_string(),
+                parse_single_host_for_lens(lens, redacted_output),
+            )
+        } else {
+            (ClusterLensKind::Custom, rule.name.clone(), None)
+        }
     } else if let Some(lens) = detected_lens {
         (
             lens,

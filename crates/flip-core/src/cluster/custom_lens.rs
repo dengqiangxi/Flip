@@ -231,6 +231,12 @@ pub fn validate_custom_lens_rule(rule: &CustomLensRule) -> FlipResult<()> {
     }
 
     for (idx, ar) in rule.anomaly_rules.iter().enumerate() {
+        if ar.column_index >= MAX_CUSTOM_LENS_COLUMNS {
+            return Err(FlipError::InvalidArgument(format!(
+                "Custom lens '{}' anomalyRules[{idx}].columnIndex ({}) must be < {}",
+                rule.name, ar.column_index, MAX_CUSTOM_LENS_COLUMNS
+            )));
+        }
         compile_bounded_regex(&ar.match_regex, &format!("anomalyRules[{idx}].matchRegex"))?;
     }
 

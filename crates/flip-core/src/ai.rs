@@ -606,14 +606,20 @@ async fn post_json_via_curl(
 
     // Deliberately omit `-L` / `--location` so HTTP 3xx redirects can NEVER forward
     // API key headers to an unintended host or downgrade HTTPS to plaintext HTTP.
-    let mut child = Command::new("/usr/bin/curl")
-        .arg("-sS")
+    let mut cmd = Command::new("/usr/bin/curl");
+    cmd.arg("-sS")
         .arg("--max-time")
         .arg("45")
         .arg("--connect-timeout")
         .arg("10")
         .arg("--proto")
-        .arg("=https,http")
+        .arg("=https,http");
+    // Never route loopback AI traffic (e.g. local Ollama or test mock servers) through
+    // ambient HTTP_PROXY/ALL_PROXY env vars, which can intercept or rewrite headers.
+    if is_strict_loopback_http_url(endpoint_url) {
+        cmd.arg("--noproxy").arg("*");
+    }
+    let mut child = cmd
         .arg("-K")
         .arg(&cfg_guard.path)
         .arg("-X")

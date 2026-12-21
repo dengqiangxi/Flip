@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowUpRight,
   ChevronDown,
@@ -74,6 +74,25 @@ export const PipTerminalOverlay: React.FC<PipTerminalOverlayProps> = ({
   const [collapsed, setCollapsed] = useState(false);
   const [size, setSize] = useState({ width: 540, height: 330 });
   const [offset, setOffset] = useState({ right: 18, bottom: 20 });
+
+  useEffect(() => {
+    const clampToViewport = () => {
+      const maxW = Math.max(360, Math.floor(window.innerWidth * 0.85));
+      const maxH = Math.max(210, Math.floor(window.innerHeight * 0.78));
+      setSize((s) => ({
+        width: Math.min(s.width, maxW),
+        height: Math.min(s.height, maxH),
+      }));
+      const maxRight = Math.max(8, window.innerWidth - 260);
+      const maxBottom = Math.max(8, window.innerHeight - 90);
+      setOffset((o) => ({
+        right: Math.max(8, Math.min(maxRight, o.right)),
+        bottom: Math.max(8, Math.min(maxBottom, o.bottom)),
+      }));
+    };
+    window.addEventListener('resize', clampToViewport);
+    return () => window.removeEventListener('resize', clampToViewport);
+  }, []);
   const dragRef = useRef<{
     startX: number;
     startY: number;

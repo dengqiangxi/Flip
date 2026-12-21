@@ -350,7 +350,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const commit = async (next: AppSettings) => {
     setDraft(next);
-    await onSaveSettings(next);
+    try {
+      await onSaveSettings(next);
+    } catch (err) {
+      setDraft(settings);
+      throw err;
+    }
   };
 
   const ensureSyncSettingsPersisted = async () => {

@@ -227,6 +227,7 @@ pub struct CoreOscTracker {
     program_status: Option<ProgramStatusKind>,
     program_status_message: Option<String>,
     program_status_updated_at_ms: Option<u64>,
+    program_status_seq: u64,
     last_notification_at: Option<Instant>,
     dropped_notification_count: u64,
     osc99_pending: Option<Osc99Pending>,
@@ -261,6 +262,7 @@ impl CoreOscTracker {
             program_status: None,
             program_status_message: None,
             program_status_updated_at_ms: None,
+            program_status_seq: 0,
             last_notification_at: None,
             dropped_notification_count: 0,
             osc99_pending: None,
@@ -286,6 +288,10 @@ impl CoreOscTracker {
             self.program_status_message.clone(),
             self.program_status_updated_at_ms,
         )
+    }
+
+    pub fn program_status_seq(&self) -> u64 {
+        self.program_status_seq
     }
 
     pub fn dropped_notification_count(&self) -> u64 {
@@ -591,6 +597,7 @@ impl CoreOscTracker {
         self.program_status = Some(status);
         self.program_status_message = safe_msg.clone();
         self.program_status_updated_at_ms = Some(now_ms);
+        self.program_status_seq = self.program_status_seq.saturating_add(1);
         emitted.push(ShellEvent::ProgramStatus {
             status,
             message: safe_msg,
