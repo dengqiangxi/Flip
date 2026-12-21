@@ -7,7 +7,7 @@
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MITNC--1.0-blue.svg" alt="License: MITNC-1.0" /></a>
     <img src="https://img.shields.io/badge/platform-macOS%2013%2B%20(arm64)-000000.svg" alt="Platform: macOS 13+ (arm64)" />
     <img src="https://img.shields.io/badge/core-Rust%202024%20%2B%20Tauri%202-orange.svg" alt="Rust + Tauri 2" />
-    <img src="https://img.shields.io/badge/MCP-34%20Tools%20%7C%207%20Resources%20%7C%205%20Prompts-10b981.svg" alt="MCP Native" />
+    <img src="https://img.shields.io/badge/MCP-35%20Tools%20%7C%207%20Resources%20%7C%205%20Prompts-10b981.svg" alt="MCP Native" />
   </p>
 
   <p>
@@ -33,8 +33,8 @@
 
 ### 1. 原生 MCP AI 运维中心与人工可视审批闭环
 不同于看不见过程、缺乏凭据隔离与审批机制的无头 `ssh-mcp` 工具，**Flip** 让每一次 AI 远程操作都**可见、可控、可审计、可随时接管**：
-- **内置 34 个 MCP Tools、7 个 Resources、5 个运维 Prompts**（基于官方 `rmcp` SDK，支持 `stdio` 与仅限本地回环的 HTTP 传输）：
-  - 单机、知识库与会话能力：`connect_host`、`open_local_terminal`、`run_command`、`send_input`、`read_terminal_output`、`get_host_stats`、`get_host_knowledge`（以及受独立 `knowledge:read` 权限保护的 `flip://knowledge/{hostId}` Resource）、`sftp_list/read/write/patch_file`、`start/stop_port_forward`、`search_command_history`、`read_session_log`。
+- **内置 35 个 MCP Tools、7 个 Resources、5 个运维 Prompts**（基于官方 `rmcp` SDK，支持 `stdio` 与仅限本地回环的 HTTP 传输）：
+  - 单机、知识库与会话能力：`connect_host`、`open_local_terminal`、`run_command`、`send_input`、`read_terminal_output`、`wait_for_session`（事件驱动只读等待 `prompt` / `idle` / `exit` / `status_change`，不占用全局执行并发槽且不注入字符，返回脱敏有界尾输出）、`get_host_stats`、`get_host_knowledge`（以及受独立 `knowledge:read` 权限保护的 `flip://knowledge/{hostId}` Resource）、`sftp_list/read/write/patch_file`、`start/stop_port_forward`、`search_command_history`、`read_session_log`。
   - 集群编排能力：`open_group_split`（按分组/标签过滤并自动分页多窗格分屏）、`broadcast_command`（并发 / 金丝雀 / 串行发布，支持可选 `execMode`：默认 `interactive_pty` 保持 Shell 状态兼容，另支持 `exec_only` / `auto`；头部保留截断、结构化 Lens 解析、四层结果完整性语义 `allComplete` / `allIdentical` / `consensus` / `truncatedHosts` / `unknownOutcomeHosts` 与 600s 统一 RPC 超时预算）、`get_group_stats`（多挂载点磁盘采样、无截断 `loadRatioPct`、可选 `sampleTrueCpu` 与默认关闭的 `onDemandConnect`，开启需 `sessions:write` 与 PROD 策略/审批）、`broadcast_sftp_patch`（统一经由 `ClusterPatchManager` 全节点预检、多差异变体 Diff 审批、隐藏 `.flip-bak.*` 备份、5 点完整性冲突检查、`verifyCommand` 失败与超时分离、安全回滚 `rollbackId` 与未知结果核查 `pendingVerifyIds`）。
 - **按主机/分组细粒度授权与纵深护栏**：
   - 默认关闭（需在 **设置 → MCP** 显式开启）。
@@ -54,7 +54,7 @@ GUI 与 MCP 共用同一套 Rust 集群引擎，在侧边栏独立 **集群** �
 - **双通道批量执行与内置结构化 Lens**：
   - **三通道执行**：`ExecOnly`（独立 SSH `exec`，零终端噪声）、`Auto`（优先 `exec`，仅在服务端明确执行前拒绝且目标满足“非隐私、Shell Integration 空闲提示符、非备用屏”时安全回退 PTY——保持堡垒机零盲注且绝不重跑结果未知命令）、`InteractivePty`（Marker 包装 PTY，保留目录/环境变量并支持本地终端）。
   - **可控发布策略**：支持 `Parallel` / `Canary` / `Serial` 与遇错即停（Fail-Fast），按窗口隔离推送实时进度、支持即时取消（严格区分 `CancelledBeforeStart` 与 `CancelledOutcomeUnknown`），并在逐台下发前复验连接身份快照与保护策略。
-  - **仅展示用结构化解析与三视图**：内置 8 个机器可读优先的运维预设（`df -Pk`、`docker ps`、`kubectl get pods`、`systemctl list-units`、`ss -tlnp`、`free -m`、`ps aux`、`uptime`）与自动 JSON/NDJSON 解析（仅用于展示，绝不绕过安全审批；失败或截断主机绝不污染结构化表格）。同一批结果支持在 **终端视图**、**聚合视图**（可搜索/排序结构化表格 + 脱敏前指纹聚类，严格区分 `Identical` / `MajorityWithOutliers` / `Split` / `Incomplete`）与 **异常视图**（故障/离群/分歧节点 + 任意两台主机交互式 LCS 逐行 Diff）间切换；提供防电子表格公式注入的 CSV 导出、JSON 复制以及按窗口隔离的有界内存历史（最近 20 次 / 16 MiB，隐私任务自动排除）。
+  - **仅展示用结构化解析与三视图**：内置 11 个机器可读优先的运维预设（`df -Pk`、`docker ps`、`kubectl get pods`、`systemctl list-units`、`ss -tlnp`、`free -m`、`ps aux`、`journalctl -o json`、`lsof -i -P -n`、`helm list -A -o json`、`uptime`）、16 类内置运维 Lens（新增 `journalctl`、`lsof`、`git status`、`git log`、`terraform`/`tofu plan`、`helm list`、`ping`/`dig`）以及最多 32 条线性时间防 ReDoS 自定义声明式 Lens（仅用于展示，绝不绕过安全审批；失败或截断主机绝不污染结构化表格）。同一批结果支持在 **终端视图**、**聚合视图**（可搜索/排序结构化表格 + 脱敏前指纹聚类，严格区分 `Identical` / `MajorityWithOutliers` / `Split` / `Incomplete`）与 **异常视图**（故障/离群/分歧节点 + 任意两台主机交互式 LCS 逐行 Diff）间切换；提供防电子表格公式注入的 CSV 导出、JSON 复制以及按窗口隔离的有界内存历史（最近 20 次 / 16 MiB，隐私任务自动排除）。
 - **统一批量配置修改与双生命周期回滚**：
   - **预检 → 发布**：短 TTL 单次消费的 `PreparedPatch`（5 分钟）先对最多 24 台主机完成全量预检与多变体 Diff 预览，并在写入任何远端字节前预先预留回滚内存容量。
   - **防误覆盖回滚与未知结果核查**：写入采用 `0600 + O_EXCL` 暂存 + `posix-rename` 原子替换 + 写后 SHA-256 校验，并支持可选 `verifyCommand`（严格区分非 0 退出与超时/未知）。成功写入后独立沉淀运行期 `RollbackRecord`（8 小时 / 96 MiB 上限）支持一键安全回滚，回滚前再次校验远端 SHA-256 防止覆盖第三方修改（`ROLLBACK_ABORTED_CONFLICT`）；rename 断网时落轻量 `PendingVerifyRecord` 供重新核查远端真实状态，杜绝盲目重试。
@@ -74,7 +74,7 @@ GUI 与 MCP 共用同一套 Rust 集群引擎，在侧边栏独立 **集群** �
   - Rust 侧统一脱敏引擎覆盖命令历史、批量命令历史、Snippet 参数、结构化运维知识以及外部 MCP 工具返回（在 128 KiB 截断前完成脱敏）。
   - 内置 BYO-Key AI 助手（`⌘I`）在后端强制执行 **出站脱敏预览 + 单次绑定确认门禁**（绑定 Provider、Endpoint、Model、规范化载荷 SHA-256 与请求指纹），覆盖按钮、快捷键与外部工具结果再次生成等全部路径，未确认直发一律被 Rust 内核拒绝。
   - **结构化主机/分组运维知识**：支持为分组与主机维护职责说明、操作护栏、服务清单、日志路径与常用 Runbooks，自动多级分组继承合并、保存前凭据扫描拦截、`.flip` 配置包导入导出 UUID 重映射，以及受独立 `knowledge:read` 权限管控的 MCP 查询。
-  - **三入口权威故障上下文交接**：在单窗格命令块、`CommandLensCard` 结构化卡片与集群工作台任务结果中一键触发 **AI 排障** 或 **复制脱敏上下文（Markdown）**——由 Rust 后端直接装配权威脱敏上下文，在截断前执行大小写不敏感的 `<untrusted_terminal_output>` 边界标签转义隔离，按窗口严格隔离并自动附带对应主机运维知识。
+  - **四入口权威故障上下文交接**：在 **终端选区（`⌥⌘L` 及右键菜单）**、单窗格命令块、`CommandLensCard` 结构化卡片与集群工作台任务结果中一键触发 **AI 排障** 或 **复制脱敏上下文（Markdown）**——由 Rust 后端直接装配权威脱敏上下文，在截断前执行大小写不敏感的 `<untrusted_terminal_output>`/`<untrusted_terminal_selection>` 边界标签转义隔离，按窗口严格隔离并自动附带对应主机运维知识。
   - **隐私模式会话**禁止自动与分屏录制、不记录普通/批量/集群任务历史、运行期 Diff 与 Snippet 参数、不生成续传断点与工作区恢复项，禁止混合隐私与普通会话批量执行，并可在隐藏到托盘时自动关闭。
 
 ### 4. 休眠无缝恢复与日常终端效率
@@ -85,7 +85,12 @@ GUI 与 MCP 共用同一套 Rust 集群引擎，在侧边栏独立 **集群** �
   - 单一入口聚合全部高频定位，支持前缀直达：`@` 活跃窗格（跨 Tab/分屏秒切并自动取消冲突 Zoom）、`/` 主机（按名称/地址/标签/备注/负责人/用途检索，收藏优先）、`!` 异步防抖 FTS5 命令历史（回车仅插入无换行文本供复核，`⇧↵` 复制）、`#` Snippet 与工作区预设、`>` 快捷动作（含直达集群工作台）与外观主题。
 - **单窗格 Command Lenses、精确 OSC 采集与命令块增强**：
   - 在 Rust 核心（`CoreOscTracker`）按 `OSC 133;C` → `OSC 133;D` 精确字节边界采集交互命令输出，自动剥离 ANSI/OSC 序列、跳过全屏备用屏 TUI（`vim`/`top`/`less`）、在 256 KiB 头部截断前完成边界脱敏，并按单会话 4 MiB FIFO 有界淘汰。
-  - 正常退出（`exit 0`）且命中内置 Lens（`df`、`docker ps`、`kubectl get`、`systemctl list-units`、`ss`、`free`、`ps` 或自动 JSON/NDJSON）的命令自动浮出轻量 **结构化卡片** 入口，一键展开可搜索、可排序、高亮异常的表格视图，支持防公式注入 CSV 复制与一键切回原始输出（截断或失败输出严禁生成不完整表格）。
+  - 正常退出（`exit 0`）且命中 16 类内置 Lens（`df`、`docker ps`、`kubectl get`、`systemctl list-units`、`ss`、`free`、`ps`、`journalctl`、`lsof`、`git status`、`git log`、`terraform`/`tofu plan`、`helm list`、`ping`/`dig`、自动 JSON/NDJSON）或声明式自定义 Lens 规则（**设置 → 命令解析 (Lenses)** 内置实时样例试跑器）的命令自动浮出轻量 **结构化卡片** 入口，一键展开可搜索、可排序、高亮异常的表格视图，支持防公式注入 CSV 复制与一键切回原始输出（截断或失败输出严禁生成不完整表格）。
+- **停机坪、悬浮画中画与标准 OSC 状态通知**：
+  - **窗格停机坪（`⌃⇧↓`）**：将活跃窗格移出分屏树进入停机坪而不断开底层 SSH/PTY 会话（2 MiB 回滚缓冲完整保留），按 `等待处理 > 异常失败 > 已完成 > 运行中 > 空闲` 与等待时长自动排序。
+  - **画中画悬浮终端（`⌃⌘P`）**：将任意窗格转为跨视图悬浮窗，在集群工作台、AI 运维中心、SFTP 与主机列表上方保持可拖拽、可缩放、可折叠与可交互，完整继承 `Guarded`/`StrictReadonly` 保护。
+  - **跳至最久等待项（`⇧⌘U`）**：单一快捷键聚合定位队首待审 MCP 请求、交互式认证提示或停机坪/后台标签中等待最久的窗格。
+  - **OSC 9 / 99 / 777 与 OSC 7501 状态协议**：在 Rust 内核解析终端通知与程序状态（`working`/`waiting`/`done`/`failed`/`idle`），强制脱敏、2 秒限频、隐私会话自动屏蔽正文，并可在设置页独立开关。
   - 命令非 0 退出时在窗格右下角弹出轻量操作条：一键 **`AI 解释错误`**（优先使用精确 OSC 脱敏输出，16 KiB 有界并走脱敏门禁）、**`复制报错`**、**`存为 Snippet`**（保存前自动扫描疑似凭据拦截）。
   - 命令块抽屉支持全部 / 结构化 / 仅失败筛选、关键词过滤、精确 OSC 折叠预览、历史命令结构化卡片回看以及任意两块输出的 LCS 统一 Diff 对比。
 - **主机资产管理与 SSH 导入去重**：
@@ -231,6 +236,10 @@ flip update verify --manifest latest.json --pubkey release.pub
 | :--- | :--- |
 | 统一搜索与命令面板（`@` `/` `!` `#` `>`） | `⌘K` |
 | 内置 AI 终端助手（BYO-Key，脱敏确认门禁） | `⌘I` |
+| 选区 / 最近命令 AI 排障上下文交接 | `⌥⌘L` |
+| 停泊当前窗格至停机坪（后台保活） | `⌃⇧↓` |
+| 切换画中画悬浮终端 | `⌃⌘P` |
+| 跳至最久等待项（审批 / 认证 / 窗格） | `⇧⌘U` |
 | 新建标签页 / 新建独立窗口 | `⌘T` / `⌘⇧N` |
 | 关闭窗格 / 标签页 | `⌘W` |
 | 向右分屏（垂直分割） | `⌘D` |
@@ -251,6 +260,7 @@ flip update verify --manifest latest.json --pubkey release.pub
 - [x] **v0.4 集群运维工作台**：统一 Rust 集群引擎、双通道 SSH `exec` / PTY 批量执行（并发 / 金丝雀 / 串行 / 遇错即停）、按需多挂载点集群即时体检与可选真实 CPU 采样、8 个内置机器可读预设与展示用结构化 Lens、终端 / 聚合 / 异常 + LCS Diff 三视图与防公式注入 CSV 导出、双生命周期批量配置修改与安全回滚（含 `PendingVerifyRecord`）以及同步 MCP 审批截止时间
 - [x] **v0.4.x 单窗格 Command Lenses**：基于精确 OSC 边界的单窗格命令输出采集（256 KiB 截断前边界脱敏 / 4 MiB FIFO / 跳过全屏备用屏）、支持原始输出切换与防公式注入 CSV 导出的结构化结果卡片，以及 `⌘K` 集群工作台直达入口
 - [x] **v0.5 AI 运维工作台与菜单栏保活**：按主机/分组细粒度 MCP 授权（Deny-Wins、只收紧不放宽、逐目标 TOCTOU 与执行中策略漂移复验）、AI 运维中心（混合非侵入审批队列、统一时间线、运行期脱敏 Diff 审计与人工接管 MCP 回滚）、分组继承结构化运维知识（`knowledge:read`）、后端强制 AI 出站确认门禁与三入口故障上下文交接，以及可选菜单栏常驻保活与隐藏自动清理隐私会话
+- [x] **v0.5.1 停机坪、画中画、第二批运维 Lenses 与事件驱动 MCP 等待**：标准 OSC 9/99/777 通知与 OSC 7501 程序状态（脱敏、2s 限频、隐私屏蔽）、按状态自动排序的窗格停机坪（`⌃⇧↓`）、跨视图交互画中画悬浮窗（`⌃⌘P`）、`⇧⌘U` 跳至最久等待项、7 类第二批运维 Command Lenses + 3 个集群预设 + 线性时间防 ReDoS 自定义规则与实时试跑器、`⌥⌘L` 选区权威排障上下文交接，以及事件驱动 MCP `wait_for_session`（35 Tools）
 - [ ] **v0.6+ 扩展生态与跨平台**：`tmux` 会话管理与 `tmux -CC` 原生标签/分屏映射、跨平台 E2EE 同步（Git / WebDAV / S3）、原生 FIDO2/SK 硬件直连签名、GSSAPI/Kerberos 与 Linux / Windows 适配
 
 ---
