@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::cluster::custom_lens::CustomLensRule;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalSettings {
@@ -701,6 +703,9 @@ pub struct AppSettings {
     pub updates: UpdateSettings,
     #[serde(default)]
     pub ai: AiSettings,
+    /// User-defined linear-time declarative Command Lenses (max 32 rules, <= 64 KiB).
+    #[serde(default)]
+    pub custom_lenses: Vec<CustomLensRule>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

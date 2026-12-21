@@ -19,6 +19,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::cluster::command::{ClusterLensKind, detect_display_lens};
+use crate::cluster::custom_lens::{
+    CustomLensRule, find_matching_custom_rule, parse_single_host_with_custom_rule,
+};
 use crate::cluster::{
     ClusterHostResult, ClusterHostStatus, ClusterParseStatus, ClusterTaskReport, sanitize_csv_cell,
 };
@@ -150,6 +153,27 @@ pub fn builtin_cluster_presets() -> Vec<BuiltInClusterPreset> {
             command: "ps aux".into(),
             description: "Running processes with CPU/MEM and zombie/high-CPU flags".into(),
             lens: Some(ClusterLensKind::ProcessList),
+        },
+        BuiltInClusterPreset {
+            id: "journalctl_errors".into(),
+            label: "Journalctl Errors".into(),
+            command: "journalctl -p err -n 50 --no-pager -o json".into(),
+            description: "Recent systemd journal errors in machine-readable JSON format".into(),
+            lens: Some(ClusterLensKind::JournalctlLogs),
+        },
+        BuiltInClusterPreset {
+            id: "open_files".into(),
+            label: "Open Sockets (lsof)".into(),
+            command: "lsof -i -P -n".into(),
+            description: "Open network files and sockets highlighting CLOSE_WAIT / SYN_RECV".into(),
+            lens: Some(ClusterLensKind::OpenFiles),
+        },
+        BuiltInClusterPreset {
+            id: "helm_releases".into(),
+            label: "Helm Releases".into(),
+            command: "helm list -A -o json".into(),
+            description: "Machine-readable Helm release list highlighting failed/pending charts".into(),
+            lens: Some(ClusterLensKind::HelmReleases),
         },
         BuiltInClusterPreset {
             id: "uptime".into(),
@@ -1299,6 +1323,830 @@ fn parse_json_auto_output(stdout: &str) -> ParsedHostResult {
     Some((columns, rows))
 }
 
+fn format_utc_epoch_secs(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    // Howard Hinnant civil_from_days algorithm (exact proleptic Gregorian UTC)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}:{sec:02}")
+}
+
+fn parse_journalctl_output(stdout: &str) -> ParsedHostResult {
+    let lines: Vec<&str> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+
+    let columns = vec![
+        col("time", "Time", false),
+        col("unit", "Unit", false),
+        col("level", "Level", false),
+        col("message", "Message", false),
+    ];
+
+    // 1. Machine-readable `-o json` NDJSON
+    if lines[0].starts_with('{') {
+        let mut rows = Vec::new();
+        for line in lines.iter().take(MAX_ROWS_PER_HOST) {
+            let Ok(v) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            let Some(obj) = v.as_object() else {
+                continue;
+            };
+            let msg = match obj.get("MESSAGE") {
+                Some(Value::String(s)) => s.clone(),
+                Some(Value::Array(arr)) => {
+                    let bytes: Vec<u8> = arr
+                        .iter()
+                        .filter_map(|b| b.as_u64().and_then(|n| u8::try_from(n).ok()))
+                        .collect();
+                    String::from_utf8_lossy(&bytes).to_string()
+                }
+                Some(other) => json_scalar_display(other),
+                None => continue,
+            };
+            let unit = obj
+                .get("_SYSTEMD_UNIT")
+                .or_else(|| obj.get("SYSLOG_IDENTIFIER"))
+                .or_else(|| obj.get("_COMM"))
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            let prio_num = obj
+                .get("PRIORITY")
+                .and_then(|p| p.as_str().and_then(|s| s.parse::<u8>().ok()).or_else(|| p.as_u64().map(|n| n as u8)))
+                .unwrap_or(6);
+            let (level_label, sev, reason) = match prio_num {
+                0 => ("EMERG", StructuredRowSeverity::Danger, Some(format!("{unit}: EMERG"))),
+                1 => ("ALERT", StructuredRowSeverity::Danger, Some(format!("{unit}: ALERT"))),
+                2 => ("CRIT", StructuredRowSeverity::Danger, Some(format!("{unit}: CRIT"))),
+                3 => ("ERR", StructuredRowSeverity::Danger, Some(format!("{unit}: ERR"))),
+                4 => ("WARNING", StructuredRowSeverity::Warn, Some(format!("{unit}: WARNING"))),
+                5 => ("NOTICE", StructuredRowSeverity::Normal, None),
+                6 => ("INFO", StructuredRowSeverity::Normal, None),
+                _ => ("DEBUG", StructuredRowSeverity::Muted, None),
+            };
+            let ts_raw = obj
+                .get("__REALTIME_TIMESTAMP")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<i64>().ok())
+                .map(|us| format_utc_epoch_secs(us / 1_000_000))
+                .unwrap_or_else(|| "-".into());
+            rows.push((
+                sev,
+                reason,
+                vec![safe_cell(&ts_raw), safe_cell(unit), level_label.into(), safe_cell(&msg)],
+            ));
+        }
+        if !rows.is_empty() {
+            return Some((columns, rows));
+        }
+    }
+
+    // 2. Fallback standard syslog lines: `Dec 20 12:34:56 host unit[pid]: message`
+    // or ISO timestamp: `2026-12-20T12:34:56+0000 host unit[pid]: message`
+    let mut rows = Vec::new();
+    for line in lines.iter().take(MAX_ROWS_PER_HOST) {
+        if line.starts_with("-- ") {
+            continue;
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.len() < 4 {
+            continue;
+        }
+        let (ts, rest_start_idx) = if tokens[0].contains('T') && tokens[0].len() >= 19 {
+            (tokens[0].to_string(), 2usize)
+        } else if tokens.len() >= 5 && tokens[2].contains(':') {
+            (format!("{} {} {}", tokens[0], tokens[1], tokens[2]), 4usize)
+        } else {
+            continue;
+        };
+        if rest_start_idx >= tokens.len() {
+            continue;
+        }
+        let remainder = tokens[rest_start_idx..].join(" ");
+        let (unit, msg) = match remainder.split_once(':') {
+            Some((u, m)) => (u.trim(), m.trim()),
+            None => continue,
+        };
+        let msg_upper = msg.to_ascii_uppercase();
+        let (level, sev, reason) = if msg_upper.contains("EMERG")
+            || msg_upper.contains("ALERT")
+            || msg_upper.contains("CRIT")
+            || msg_upper.contains("FATAL")
+            || msg_upper.contains("ERROR")
+            || msg_upper.contains("ERR:")
+            || msg_upper.contains("FAILED")
+        {
+            ("ERR", StructuredRowSeverity::Danger, Some(format!("{unit}: error log")))
+        } else if msg_upper.contains("WARN") {
+            ("WARNING", StructuredRowSeverity::Warn, Some(format!("{unit}: warning log")))
+        } else {
+            ("INFO", StructuredRowSeverity::Normal, None)
+        };
+        rows.push((
+            sev,
+            reason,
+            vec![safe_cell(&ts), safe_cell(unit), level.into(), safe_cell(msg)],
+        ));
+    }
+    if rows.is_empty() {
+        return None;
+    }
+    Some((columns, rows))
+}
+
+fn parse_lsof_output(stdout: &str) -> ParsedHostResult {
+    let lines: Vec<&str> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.len() < 2 {
+        return None;
+    }
+    let hdr: Vec<&str> = lines[0].split_whitespace().collect();
+    if hdr.len() < 8 || hdr[0] != "COMMAND" || hdr[1] != "PID" || hdr[2] != "USER" {
+        return None;
+    }
+    let has_device_size = hdr.len() >= 9 && hdr[5] == "DEVICE";
+    let prefix_cols = if has_device_size { 8 } else { 6 };
+
+    let columns = vec![
+        col("command", "Command", false),
+        col("pid", "PID", true),
+        col("user", "User", false),
+        col("fd", "FD", false),
+        col("type", "Type", false),
+        col("node", "Node", false),
+        col("name", "Name", false),
+    ];
+
+    let mut rows = Vec::new();
+    for line in lines.iter().skip(1).take(MAX_ROWS_PER_HOST) {
+        let mut segs: Vec<&str> = Vec::with_capacity(prefix_cols);
+        let mut rest = *line;
+        for _ in 0..prefix_cols {
+            rest = rest.trim_start();
+            if let Some(ws) = rest.find(char::is_whitespace) {
+                segs.push(&rest[..ws]);
+                rest = &rest[ws..];
+            } else {
+                break;
+            }
+        }
+        rest = rest.trim_start();
+        if segs.len() < prefix_cols || rest.is_empty() {
+            continue;
+        }
+        let node = if has_device_size { segs[7] } else { segs[5] };
+        let (sev, reason) = if rest.contains("CLOSE_WAIT") {
+            (
+                StructuredRowSeverity::Warn,
+                Some(format!("{} (PID {}) in CLOSE_WAIT", segs[0], segs[1])),
+            )
+        } else if rest.contains("SYN_RECV") {
+            (
+                StructuredRowSeverity::Warn,
+                Some(format!("{} (PID {}) in SYN_RECV", segs[0], segs[1])),
+            )
+        } else {
+            (StructuredRowSeverity::Normal, None)
+        };
+        rows.push((
+            sev,
+            reason,
+            vec![
+                safe_cell(segs[0]),
+                safe_cell(segs[1]),
+                safe_cell(segs[2]),
+                safe_cell(segs[3]),
+                safe_cell(segs[4]),
+                safe_cell(node),
+                safe_cell(rest),
+            ],
+        ));
+    }
+    if rows.is_empty() {
+        return None;
+    }
+    Some((columns, rows))
+}
+
+fn parse_git_status_output(stdout: &str) -> ParsedHostResult {
+    let raw_lines: Vec<&str> = stdout
+        .lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if raw_lines.is_empty() {
+        return None;
+    }
+
+    let columns = vec![
+        col("state", "State", false),
+        col("area", "Area", false),
+        col("path", "Path", false),
+    ];
+
+    // 1. Machine-readable `--porcelain` / `-s`
+    let mut porcelain_rows = Vec::new();
+    let mut looks_porcelain = true;
+    for line in raw_lines.iter().take(MAX_ROWS_PER_HOST) {
+        if let Some(branch) = line.strip_prefix("## ") {
+            porcelain_rows.push((
+                StructuredRowSeverity::Muted,
+                None,
+                vec!["branch".into(), "head".into(), safe_cell(branch)],
+            ));
+            continue;
+        }
+        let bytes = line.as_bytes();
+        if bytes.len() < 4 || bytes[2] != b' ' {
+            looks_porcelain = false;
+            break;
+        }
+        let xy = &line[..2];
+        let valid_xy = xy.bytes().all(|b| {
+            matches!(
+                b,
+                b' ' | b'M' | b'T' | b'A' | b'D' | b'R' | b'C' | b'U' | b'?' | b'!'
+            )
+        });
+        if !valid_xy {
+            looks_porcelain = false;
+            break;
+        }
+        let path = line[3..].trim();
+        let is_conflict = matches!(xy, "UU" | "AA" | "DD" | "AU" | "UA" | "DU" | "UD");
+        let (area, sev, reason) = if is_conflict {
+            (
+                "conflict",
+                StructuredRowSeverity::Danger,
+                Some(format!("Merge conflict ({xy}): {path}")),
+            )
+        } else if xy == "??" {
+            (
+                "untracked",
+                StructuredRowSeverity::Warn,
+                Some(format!("Untracked file: {path}")),
+            )
+        } else if xy.starts_with(' ') {
+            (
+                "unstaged",
+                StructuredRowSeverity::Warn,
+                Some(format!("Unstaged change ({xy}): {path}")),
+            )
+        } else if xy.ends_with(' ') {
+            (
+                "staged",
+                StructuredRowSeverity::Warn,
+                Some(format!("Staged change ({xy}): {path}")),
+            )
+        } else {
+            (
+                "staged+unstaged",
+                StructuredRowSeverity::Warn,
+                Some(format!("Modified in index & worktree ({xy}): {path}")),
+            )
+        };
+        porcelain_rows.push((sev, reason, vec![xy.trim().to_string(), area.into(), safe_cell(path)]));
+    }
+    if looks_porcelain && !porcelain_rows.is_empty() {
+        return Some((columns, porcelain_rows));
+    }
+
+    // 2. Fallback standard human `git status`
+    let mut section = "";
+    let mut rows = Vec::new();
+    for line in raw_lines.iter().take(MAX_ROWS_PER_HOST) {
+        let t = line.trim();
+        if t.starts_with("Changes to be committed:") {
+            section = "staged";
+            continue;
+        } else if t.starts_with("Changes not staged for commit:") {
+            section = "unstaged";
+            continue;
+        } else if t.starts_with("Unmerged paths:") {
+            section = "conflict";
+            continue;
+        } else if t.starts_with("Untracked files:") {
+            section = "untracked";
+            continue;
+        } else if t.starts_with('(') || t.starts_with("On branch ") || t.starts_with("Your branch ") || t.starts_with("no changes added") {
+            continue;
+        }
+        if section.is_empty() {
+            continue;
+        }
+        if section == "untracked" {
+            if !t.is_empty() && !t.starts_with("nothing to commit") {
+                rows.push((
+                    StructuredRowSeverity::Warn,
+                    Some(format!("Untracked file: {t}")),
+                    vec!["??".into(), "untracked".into(), safe_cell(t)],
+                ));
+            }
+            continue;
+        }
+        if let Some((state, path)) = t.split_once(':') {
+            let st = state.trim();
+            let p = path.trim();
+            if p.is_empty() {
+                continue;
+            }
+            let (sev, reason) = if section == "conflict" || st.starts_with("both ") {
+                (
+                    StructuredRowSeverity::Danger,
+                    Some(format!("Merge conflict ({st}): {p}")),
+                )
+            } else {
+                (
+                    StructuredRowSeverity::Warn,
+                    Some(format!("{section} {st}: {p}")),
+                )
+            };
+            rows.push((sev, reason, vec![safe_cell(st), section.into(), safe_cell(p)]));
+        }
+    }
+    if rows.is_empty() {
+        return None;
+    }
+    Some((columns, rows))
+}
+
+fn parse_git_log_output(stdout: &str) -> ParsedHostResult {
+    let lines: Vec<&str> = stdout
+        .lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .collect();
+    if lines.iter().all(|l| l.trim().is_empty()) {
+        return None;
+    }
+
+    // 1. Default multi-line `git log` blocks (`commit <hash>`)
+    if lines.iter().any(|l| l.starts_with("commit ")) {
+        let columns = vec![
+            col("hash", "Hash", false),
+            col("author", "Author", false),
+            col("date", "Date", false),
+            col("subject", "Subject", false),
+        ];
+        let mut rows = Vec::new();
+        let mut cur_hash: Option<String> = None;
+        let mut cur_author = String::new();
+        let mut cur_date = String::new();
+        let mut cur_subject = String::new();
+
+        let flush = |hash: &mut Option<String>,
+                     author: &mut String,
+                     date: &mut String,
+                     subject: &mut String,
+                     out: &mut Vec<(StructuredRowSeverity, Option<String>, Vec<String>)>| {
+            if let Some(h) = hash.take() {
+                let short_h: String = h.chars().take(10).collect();
+                out.push((
+                    StructuredRowSeverity::Normal,
+                    None,
+                    vec![
+                        safe_cell(&short_h),
+                        safe_cell(author),
+                        safe_cell(date),
+                        safe_cell(subject),
+                    ],
+                ));
+                author.clear();
+                date.clear();
+                subject.clear();
+            }
+        };
+
+        for &line in &lines {
+            if let Some(rest) = line.strip_prefix("commit ") {
+                let tok = rest.split_whitespace().next().unwrap_or("");
+                if tok.len() >= 7 && tok.chars().all(|c| c.is_ascii_hexdigit()) {
+                    if rows.len() >= MAX_ROWS_PER_HOST {
+                        break;
+                    }
+                    flush(&mut cur_hash, &mut cur_author, &mut cur_date, &mut cur_subject, &mut rows);
+                    cur_hash = Some(tok.to_string());
+                    continue;
+                }
+            }
+            if cur_hash.is_none() {
+                continue;
+            }
+            if let Some(a) = line.strip_prefix("Author:") {
+                cur_author = a.trim().to_string();
+            } else if let Some(d) = line.strip_prefix("Date:") {
+                cur_date = d.trim().to_string();
+            } else if cur_subject.is_empty() && !line.trim().is_empty() && !line.starts_with("Merge:") {
+                cur_subject = line.trim().to_string();
+            }
+        }
+        flush(&mut cur_hash, &mut cur_author, &mut cur_date, &mut cur_subject, &mut rows);
+        if !rows.is_empty() {
+            return Some((columns, rows));
+        }
+    }
+
+    // 2. `--oneline` (`<7..40 hex> <subject>`)
+    let columns = vec![col("hash", "Hash", false), col("subject", "Subject", false)];
+    let mut rows = Vec::new();
+    for line in lines
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .take(MAX_ROWS_PER_HOST)
+    {
+        let Some((h, subj)) = line.split_once(char::is_whitespace) else {
+            return None;
+        };
+        if !(7..=40).contains(&h.len()) || !h.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        rows.push((
+            StructuredRowSeverity::Normal,
+            None,
+            vec![safe_cell(h), safe_cell(subj)],
+        ));
+    }
+    if rows.is_empty() {
+        return None;
+    }
+    Some((columns, rows))
+}
+
+fn parse_terraform_plan_output(stdout: &str) -> ParsedHostResult {
+    let columns = vec![
+        col("action", "Action", false),
+        col("resource", "Resource", false),
+        col("detail", "Detail", false),
+    ];
+
+    let mut rows = Vec::new();
+    for line in stdout.lines() {
+        if rows.len() >= MAX_ROWS_PER_HOST {
+            break;
+        }
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("# ") {
+            let (action, sev, reason, addr) = if let Some(idx) = rest.find(" must be replaced") {
+                let a = rest[..idx].trim();
+                (
+                    "replace",
+                    StructuredRowSeverity::Danger,
+                    Some(format!("{a} must be replaced")),
+                    a,
+                )
+            } else if let Some(idx) = rest.find(" will be destroyed") {
+                let a = rest[..idx].trim();
+                (
+                    "destroy",
+                    StructuredRowSeverity::Danger,
+                    Some(format!("{a} will be destroyed")),
+                    a,
+                )
+            } else if let Some(idx) = rest.find(" will be updated in-place") {
+                let a = rest[..idx].trim();
+                (
+                    "update",
+                    StructuredRowSeverity::Warn,
+                    Some(format!("{a} will be updated in-place")),
+                    a,
+                )
+            } else if let Some(idx) = rest.find(" will be created") {
+                let a = rest[..idx].trim();
+                ("create", StructuredRowSeverity::Normal, None, a)
+            } else if let Some(idx) = rest.find(" will be read during apply") {
+                let a = rest[..idx].trim();
+                ("read", StructuredRowSeverity::Muted, None, a)
+            } else {
+                continue;
+            };
+            rows.push((
+                sev,
+                reason,
+                vec![action.into(), safe_cell(addr), safe_cell(rest)],
+            ));
+        } else if t.starts_with("Plan:") && t.contains("to add") && t.contains("to destroy") {
+            let has_destroy = !t.contains("0 to destroy");
+            let has_change = !t.contains("0 to change");
+            let (sev, reason) = if has_destroy {
+                (StructuredRowSeverity::Danger, Some(t.to_string()))
+            } else if has_change {
+                (StructuredRowSeverity::Warn, Some(t.to_string()))
+            } else {
+                (StructuredRowSeverity::Normal, None)
+            };
+            rows.push((
+                sev,
+                reason,
+                vec!["summary".into(), "Plan".into(), safe_cell(t)],
+            ));
+        }
+    }
+    if rows.is_empty() {
+        return None;
+    }
+    Some((columns, rows))
+}
+
+fn parse_helm_list_output(stdout: &str) -> ParsedHostResult {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let columns = vec![
+        col("name", "Name", false),
+        col("namespace", "Namespace", false),
+        col("revision", "Rev", true),
+        col("status", "Status", false),
+        col("chart", "Chart", false),
+        col("appVersion", "App Version", false),
+    ];
+
+    let classify_helm_status = |name: &str, status: &str| {
+        let lower = status.to_ascii_lowercase();
+        if lower == "failed" {
+            (
+                StructuredRowSeverity::Danger,
+                Some(format!("Helm release '{name}' failed")),
+            )
+        } else if lower.starts_with("pending") || lower == "uninstalling" {
+            (
+                StructuredRowSeverity::Warn,
+                Some(format!("Helm release '{name}' is {status}")),
+            )
+        } else {
+            (StructuredRowSeverity::Normal, None)
+        }
+    };
+
+    // 1. Machine-readable `helm list -o json`
+    if trimmed.starts_with('[')
+        && let Ok(Value::Array(items)) = serde_json::from_str::<Value>(trimmed)
+    {
+        let mut rows = Vec::new();
+        for item in items.iter().take(MAX_ROWS_PER_HOST) {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let Some(name) = obj.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let ns = obj.get("namespace").and_then(Value::as_str).unwrap_or("-");
+            let rev = obj
+                .get("revision")
+                .map(json_scalar_display)
+                .unwrap_or_else(|| "-".into());
+            let status = obj.get("status").and_then(Value::as_str).unwrap_or("-");
+            let chart = obj.get("chart").and_then(Value::as_str).unwrap_or("-");
+            let app_ver = obj.get("app_version").and_then(Value::as_str).unwrap_or("-");
+            let (sev, reason) = classify_helm_status(name, status);
+            rows.push((
+                sev,
+                reason,
+                vec![
+                    safe_cell(name),
+                    safe_cell(ns),
+                    safe_cell(&rev),
+                    safe_cell(status),
+                    safe_cell(chart),
+                    safe_cell(app_ver),
+                ],
+            ));
+        }
+        if !rows.is_empty() {
+            return Some((columns, rows));
+        }
+    }
+
+    // 2. Fallback table (`NAME\tNAMESPACE\tREVISION\tUPDATED\tSTATUS\tCHART\tAPP VERSION`)
+    let lines: Vec<&str> = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.len() < 2 || !lines[0].starts_with("NAME") || !lines[0].contains("STATUS") {
+        return None;
+    }
+    let mut rows = Vec::new();
+    for line in lines.iter().skip(1).take(MAX_ROWS_PER_HOST) {
+        let cols_tab: Vec<&str> = line.split('\t').map(str::trim).collect();
+        if cols_tab.len() >= 6 {
+            let name = cols_tab[0];
+            let ns = cols_tab[1];
+            let rev = cols_tab[2];
+            let status = cols_tab[4];
+            let chart = cols_tab[5];
+            let app_ver = cols_tab.get(6).copied().unwrap_or("-");
+            let (sev, reason) = classify_helm_status(name, status);
+            rows.push((
+                sev,
+                reason,
+                vec![
+                    safe_cell(name),
+                    safe_cell(ns),
+                    safe_cell(rev),
+                    safe_cell(status),
+                    safe_cell(chart),
+                    safe_cell(app_ver),
+                ],
+            ));
+        }
+    }
+    if rows.is_empty() {
+        return None;
+    }
+    Some((columns, rows))
+}
+
+fn parse_network_diag_output(stdout: &str) -> ParsedHostResult {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // 1. `ping` summary parser
+    if trimmed.contains("packet loss") || trimmed.starts_with("PING ") {
+        let mut target = String::new();
+        let mut tx = String::new();
+        let mut rx = String::new();
+        let mut loss_str = String::new();
+        let mut loss_pct: Option<f64> = None;
+        let mut rtt_min = "-".to_string();
+        let mut rtt_avg = "-".to_string();
+        let mut rtt_max = "-".to_string();
+
+        for line in trimmed.lines() {
+            let t = line.trim();
+            if target.is_empty() && t.starts_with("PING ") {
+                let parts: Vec<&str> = t.split_whitespace().collect();
+                if parts.len() >= 2 {
+                    target = parts[1].to_string();
+                }
+            }
+            if t.contains("packet loss") {
+                for seg in t.split(',') {
+                    let s = seg.trim();
+                    if s.contains("transmitted") {
+                        tx = s.split_whitespace().next().unwrap_or("").to_string();
+                    } else if s.contains("received") {
+                        rx = s.split_whitespace().next().unwrap_or("").to_string();
+                    } else if s.contains("packet loss") {
+                        let tok = s.split_whitespace().next().unwrap_or("");
+                        loss_str = tok.to_string();
+                        loss_pct = tok.trim_end_matches('%').parse::<f64>().ok();
+                    }
+                }
+            }
+            if (t.starts_with("rtt ") || t.starts_with("round-trip "))
+                && let Some((_, rhs)) = t.split_once('=')
+            {
+                let vals: Vec<&str> = rhs
+                    .trim()
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .split('/')
+                    .collect();
+                if vals.len() >= 3 {
+                    rtt_min = format!("{} ms", vals[0]);
+                    rtt_avg = format!("{} ms", vals[1]);
+                    rtt_max = format!("{} ms", vals[2]);
+                }
+            }
+        }
+        if !loss_str.is_empty() || !tx.is_empty() {
+            let avg_num = rtt_avg.trim_end_matches(" ms").parse::<f64>().ok();
+            let (sev, reason) = if loss_pct.is_some_and(|p| p > 0.0) || rx == "0" {
+                (
+                    StructuredRowSeverity::Danger,
+                    Some(format!("Packet loss {loss_str} to {target}")),
+                )
+            } else if avg_num.is_some_and(|ms| ms >= 200.0) {
+                (
+                    StructuredRowSeverity::Warn,
+                    Some(format!("High average RTT ({rtt_avg}) to {target}")),
+                )
+            } else {
+                (StructuredRowSeverity::Normal, None)
+            };
+            let columns = vec![
+                col("target", "Target", false),
+                col("txRx", "Tx / Rx", true),
+                col("loss", "Loss", true),
+                col("min", "Min RTT", true),
+                col("avg", "Avg RTT", true),
+                col("max", "Max RTT", true),
+            ];
+            return Some((
+                columns,
+                vec![(
+                    sev,
+                    reason,
+                    vec![
+                        safe_cell(if target.is_empty() { "-" } else { &target }),
+                        safe_cell(&format!("{tx}/{rx}")),
+                        safe_cell(&loss_str),
+                        safe_cell(&rtt_min),
+                        safe_cell(&rtt_avg),
+                        safe_cell(&rtt_max),
+                    ],
+                )],
+            ));
+        }
+    }
+
+    // 2. `dig` ANSWER SECTION + HEADER status parser
+    if trimmed.contains(";; ->>HEADER<<-") || trimmed.contains(";; ANSWER SECTION:") || trimmed.contains("timed out") {
+        let columns = vec![
+            col("name", "Name", false),
+            col("ttl", "TTL", true),
+            col("type", "Type", false),
+            col("value", "Value", false),
+        ];
+        let mut status = String::new();
+        let mut in_answer = false;
+        let mut rows = Vec::new();
+        for line in trimmed.lines() {
+            let t = line.trim();
+            if t.contains("status:")
+                && let Some((_, rest)) = t.split_once("status:")
+            {
+                status = rest
+                    .split(',')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+            }
+            if t == ";; ANSWER SECTION:" {
+                in_answer = true;
+                continue;
+            }
+            if in_answer {
+                if t.is_empty() || t.starts_with(";;") {
+                    in_answer = false;
+                    continue;
+                }
+                let parts: Vec<&str> = t.split_whitespace().collect();
+                if parts.len() >= 5 {
+                    let val = parts[4..].join(" ");
+                    rows.push((
+                        StructuredRowSeverity::Normal,
+                        None,
+                        vec![
+                            safe_cell(parts[0]),
+                            safe_cell(parts[1]),
+                            safe_cell(parts[3]),
+                            safe_cell(&val),
+                        ],
+                    ));
+                }
+            }
+        }
+        let status_upper = status.to_ascii_uppercase();
+        if matches!(status_upper.as_str(), "NXDOMAIN" | "SERVFAIL" | "REFUSED")
+            || trimmed.contains("connection timed out")
+        {
+            let err_label = if status_upper.is_empty() {
+                "TIMEOUT"
+            } else {
+                status_upper.as_str()
+            };
+            rows.push((
+                StructuredRowSeverity::Danger,
+                Some(format!("DNS query failed: {err_label}")),
+                vec!["DNS".into(), "-".into(), "STATUS".into(), err_label.into()],
+            ));
+        }
+        if !rows.is_empty() {
+            return Some((columns, rows));
+        }
+    }
+
+    None
+}
+
 fn parse_single_host_for_lens(lens: ClusterLensKind, stdout: &str) -> ParsedHostResult {
     match lens {
         ClusterLensKind::DiskUsage => parse_df_output(stdout),
@@ -1310,6 +2158,14 @@ fn parse_single_host_for_lens(lens: ClusterLensKind, stdout: &str) -> ParsedHost
         ClusterLensKind::MemoryUsage => parse_free_output(stdout),
         ClusterLensKind::ProcessList => parse_ps_output(stdout),
         ClusterLensKind::JsonDocument => parse_json_auto_output(stdout),
+        ClusterLensKind::JournalctlLogs => parse_journalctl_output(stdout),
+        ClusterLensKind::OpenFiles => parse_lsof_output(stdout),
+        ClusterLensKind::GitStatus => parse_git_status_output(stdout),
+        ClusterLensKind::GitLog => parse_git_log_output(stdout),
+        ClusterLensKind::TerraformPlan => parse_terraform_plan_output(stdout),
+        ClusterLensKind::HelmReleases => parse_helm_list_output(stdout),
+        ClusterLensKind::NetworkDiag => parse_network_diag_output(stdout),
+        ClusterLensKind::Custom => None,
     }
 }
 
@@ -1322,8 +2178,29 @@ pub fn parse_cluster_results_structured(
     command: &str,
     results: &mut [ClusterHostResult],
 ) -> (ClusterParseStatus, Option<StructuredTable>) {
+    parse_cluster_results_structured_with_custom(command, results, &[])
+}
+
+/// Multi-host structured parsing supporting declarative user custom lenses (v0.5.1 M2).
+/// Precedence: custom rule with `override_builtin=true` > built-in lens > custom rule (`override_builtin=false`) > auto JSON.
+pub fn parse_cluster_results_structured_with_custom(
+    command: &str,
+    results: &mut [ClusterHostResult],
+    custom_rules: &[CustomLensRule],
+) -> (ClusterParseStatus, Option<StructuredTable>) {
+    let override_custom = find_matching_custom_rule(command, custom_rules, true);
     let detected_lens = detect_display_lens(command);
-    let mut active_lens = detected_lens;
+    let fallback_custom = if override_custom.is_none() && detected_lens.is_none() {
+        find_matching_custom_rule(command, custom_rules, false)
+    } else {
+        None
+    };
+    let active_custom = override_custom.or(fallback_custom);
+    let mut active_lens = if active_custom.is_some() {
+        Some(ClusterLensKind::Custom)
+    } else {
+        detected_lens
+    };
 
     let mut columns: Option<Vec<StructuredColumn>> = None;
     let mut rows: Vec<StructuredRow> = Vec::new();
@@ -1344,8 +2221,12 @@ pub fn parse_cluster_results_structured(
             any_non_empty_complete = true;
         }
 
-        let target_lens = active_lens.unwrap_or(ClusterLensKind::JsonDocument);
-        let parsed = parse_single_host_for_lens(target_lens, &host.stdout);
+        let parsed = if let Some(rule) = active_custom {
+            parse_single_host_with_custom_rule(rule, &host.stdout)
+        } else {
+            let target_lens = active_lens.unwrap_or(ClusterLensKind::JsonDocument);
+            parse_single_host_for_lens(target_lens, &host.stdout)
+        };
 
         if let Some((host_cols, host_rows)) = parsed {
             if active_lens.is_none() {
@@ -1387,9 +2268,14 @@ pub fn parse_cluster_results_structured(
             .iter()
             .filter(|r| matches!(r.severity, StructuredRowSeverity::Warn | StructuredRowSeverity::Danger))
             .count();
+        let title = if let Some(rule) = active_custom {
+            rule.name.clone()
+        } else {
+            lens.title().into()
+        };
         let table = StructuredTable {
             lens,
-            title: lens.title().into(),
+            title,
             columns: cols,
             rows,
             parsed_host_count,
@@ -1404,7 +2290,7 @@ pub fn parse_cluster_results_structured(
         return (ClusterParseStatus::SkippedIncomplete, None);
     }
 
-    if detected_lens.is_some() || any_non_empty_complete || fallback_host_count > 0 {
+    if detected_lens.is_some() || active_custom.is_some() || any_non_empty_complete || fallback_host_count > 0 {
         return (ClusterParseStatus::FallbackRaw, None);
     }
 
@@ -1424,6 +2310,16 @@ pub fn parse_single_command_lens(
     exit_code: Option<i32>,
     truncated: bool,
 ) -> (ClusterParseStatus, Option<StructuredTable>) {
+    parse_single_command_lens_with_custom(command, redacted_output, exit_code, truncated, &[])
+}
+
+pub fn parse_single_command_lens_with_custom(
+    command: &str,
+    redacted_output: &str,
+    exit_code: Option<i32>,
+    truncated: bool,
+    custom_rules: &[CustomLensRule],
+) -> (ClusterParseStatus, Option<StructuredTable>) {
     if truncated || exit_code != Some(0) {
         return (ClusterParseStatus::SkippedIncomplete, None);
     }
@@ -1433,9 +2329,41 @@ pub fn parse_single_command_lens(
         return (ClusterParseStatus::NotApplicable, None);
     }
 
+    let override_custom = find_matching_custom_rule(command, custom_rules, true);
     let detected_lens = detect_display_lens(command);
-    let target_lens = detected_lens.unwrap_or(ClusterLensKind::JsonDocument);
-    if let Some((columns, parsed_rows)) = parse_single_host_for_lens(target_lens, redacted_output)
+    let fallback_custom = if override_custom.is_none() && detected_lens.is_none() {
+        find_matching_custom_rule(command, custom_rules, false)
+    } else {
+        None
+    };
+
+    let (target_lens, title, parsed_opt) = if let Some(rule) = override_custom {
+        (
+            ClusterLensKind::Custom,
+            rule.name.clone(),
+            parse_single_host_with_custom_rule(rule, redacted_output),
+        )
+    } else if let Some(lens) = detected_lens {
+        (
+            lens,
+            lens.title().to_string(),
+            parse_single_host_for_lens(lens, redacted_output),
+        )
+    } else if let Some(rule) = fallback_custom {
+        (
+            ClusterLensKind::Custom,
+            rule.name.clone(),
+            parse_single_host_with_custom_rule(rule, redacted_output),
+        )
+    } else {
+        (
+            ClusterLensKind::JsonDocument,
+            ClusterLensKind::JsonDocument.title().to_string(),
+            parse_single_host_for_lens(ClusterLensKind::JsonDocument, redacted_output),
+        )
+    };
+
+    if let Some((columns, parsed_rows)) = parsed_opt
         && !columns.is_empty()
     {
         let expected_cols = columns.len();
@@ -1459,7 +2387,7 @@ pub fn parse_single_command_lens(
             .count();
         let table = StructuredTable {
             lens: target_lens,
-            title: target_lens.title().into(),
+            title,
             columns,
             rows,
             parsed_host_count: 1,

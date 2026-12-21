@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use data_encoding::{BASE64, BASE64_NOPAD};
@@ -6,8 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::cluster::ClusterParseStatus;
 use crate::cluster::command::ClusterLensKind;
+use crate::cluster::custom_lens::CustomLensRule;
 use crate::cluster::exec::finalize_stream_with_redaction;
-use crate::cluster::structured::{StructuredTable, parse_single_command_lens};
+use crate::cluster::structured::{StructuredTable, parse_single_command_lens_with_custom};
 use crate::store::{new_uuid_v7, now_iso_utc};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -228,6 +230,7 @@ pub struct CoreOscTracker {
     last_notification_at: Option<Instant>,
     dropped_notification_count: u64,
     osc99_pending: Option<Osc99Pending>,
+    custom_lenses: Option<Arc<Mutex<Vec<CustomLensRule>>>>,
 }
 
 impl CoreOscTracker {
@@ -261,7 +264,12 @@ impl CoreOscTracker {
             last_notification_at: None,
             dropped_notification_count: 0,
             osc99_pending: None,
+            custom_lenses: None,
         }
+    }
+
+    pub fn set_custom_lenses_source(&mut self, rules: Arc<Mutex<Vec<CustomLensRule>>>) {
+        self.custom_lenses = Some(rules);
     }
 
     pub fn set_private_mode(&mut self, enabled: bool) {
@@ -948,11 +956,17 @@ impl CoreOscTracker {
                     MAX_BLOCK_CAPTURE_BYTES,
                     true,
                 );
-                let (parse_status, structured) = parse_single_command_lens(
+                let custom_snapshot: Vec<CustomLensRule> = self
+                    .custom_lenses
+                    .as_ref()
+                    .map(|arc| arc.lock().unwrap().clone())
+                    .unwrap_or_default();
+                let (parse_status, structured) = parse_single_command_lens_with_custom(
                     &blk.command,
                     &redacted_display,
                     Some(code),
                     truncated,
+                    &custom_snapshot,
                 );
                 blk.has_captured_output = !redacted_display.is_empty();
                 blk.output_truncated = truncated;

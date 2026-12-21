@@ -158,6 +158,7 @@ export interface AppSettings {
   icloudSync?: IcloudSyncSettings;
   updates?: UpdateSettings;
   ai?: AiSettings;
+  customLenses?: CustomLensRule[];
 }
 
 export interface ThemeColors {
@@ -2289,7 +2290,57 @@ export type ClusterLensKind =
   | 'listening_ports'
   | 'memory_usage'
   | 'process_list'
-  | 'json_document';
+  | 'json_document'
+  | 'journalctl_logs'
+  | 'open_files'
+  | 'git_status'
+  | 'git_log'
+  | 'terraform_plan'
+  | 'helm_releases'
+  | 'network_diag'
+  | 'custom';
+
+export type CustomLensParserKind = 'regex_rows' | 'delimited_table' | 'json_array';
+export type CustomLensDelimiter = 'whitespace' | 'tab' | 'comma' | 'custom';
+export type CustomLensSeverity = 'warn' | 'danger';
+
+export interface CustomLensColumn {
+  label: string;
+  group?: number | null;
+  path?: string | null;
+  numeric?: boolean;
+}
+
+export interface CustomLensAnomalyRule {
+  columnIndex: number;
+  matchRegex: string;
+  severity: CustomLensSeverity;
+  reason?: string;
+}
+
+export interface CustomLensRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  overrideBuiltin?: boolean;
+  commandPattern: string;
+  parserKind: CustomLensParserKind;
+  rowRegex?: string | null;
+  delimiter?: CustomLensDelimiter | null;
+  customDelimiter?: string | null;
+  hasHeader?: boolean;
+  maxColumns?: number | null;
+  rootPath?: string | null;
+  columns: CustomLensColumn[];
+  anomalyRules: CustomLensAnomalyRule[];
+}
+
+export interface CustomLensTestResult {
+  commandMatched: boolean;
+  parseStatus: ClusterParseStatus;
+  table?: StructuredTable | null;
+  message?: string | null;
+}
 
 export type StructuredRowSeverity = 'normal' | 'warn' | 'danger' | 'muted';
 

@@ -41,6 +41,8 @@ import type {
   ConfirmCloseRequest,
   ConnectionLogEntry,
   ContainerDiscoveryResult,
+  CustomLensRule,
+  CustomLensTestResult,
   ExternalMcpToolCallResult,
   ExternalMcpToolListResult,
   TailscaleDiscoveryResult,
@@ -1742,4 +1744,18 @@ export function resolveHostOpsKnowledge(hostId: string): Promise<ResolvedHostOps
 
 export function buildFaultHandoff(source: FaultHandoffSource): Promise<FaultHandoffBundle> {
   return invoke<FaultHandoffBundle>('build_fault_handoff_cmd', { source });
+}
+
+// ---- v0.5.1 M2 Declarative Custom Lenses ----
+
+export function testCustomLens(
+  rule: CustomLensRule,
+  sampleCommand: string,
+  sampleOutput: string,
+): Promise<CustomLensTestResult> {
+  return invoke<CustomLensTestResult>('test_custom_lens_cmd', {
+    rule,
+    sampleCommand,
+    sampleOutput,
+  });
 }

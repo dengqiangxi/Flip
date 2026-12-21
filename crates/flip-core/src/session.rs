@@ -19,6 +19,7 @@ use crate::recording::{
     SessionLogRecord, SessionRecorder, delete_session_log, enforce_recording_retention,
 };
 use crate::serial::{SerialConnectRequest, open_serial_port};
+use crate::cluster::custom_lens::CustomLensRule;
 use crate::cluster::structured::export_single_table_csv;
 use crate::shell_integration::osc::{
     CommandBlock, CommandBlockDetail, CoreOscTracker, ProgramStatusKind, ShellEvent,
@@ -480,6 +481,7 @@ pub struct SessionManager {
     /// Per-window live split layout snapshots keyed by `window.label()` (RAM-only, v0.2 M4).
     /// Lock ordering: ALWAYS acquire `live_window_layouts` before `sessions` / `rt.owner_window`.
     live_window_layouts: Mutex<HashMap<String, LiveWindowLayoutEntry>>,
+    custom_lenses: Arc<Mutex<Vec<CustomLensRule>>>,
 }
 
 impl Default for SessionManager {
@@ -508,6 +510,7 @@ impl SessionManager {
             reconnect_base_delay_ms: AtomicU64::new(1000),
             temp_unlocks: Mutex::new(HashMap::new()),
             live_window_layouts: Mutex::new(HashMap::new()),
+            custom_lenses: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -663,10 +666,23 @@ impl SessionManager {
         data_dir: &Path,
     ) -> FlipResult<LocalIntegrationAssets> {
         let assets = ensure_local_integration_assets(data_dir)?;
+        let initial_lenses = store
+            .get_settings()
+            .map(|s| s.custom_lenses)
+            .unwrap_or_default();
+        *self.custom_lenses.lock().unwrap() = initial_lenses;
         *self.store.lock().unwrap() = Some(store);
         *self.data_dir.lock().unwrap() = Some(data_dir.to_path_buf());
         *self.integration_assets.lock().unwrap() = Some(assets.clone());
         Ok(assets)
+    }
+
+    pub fn refresh_custom_lenses(&self) {
+        if let Some(store) = self.store.lock().unwrap().clone()
+            && let Ok(cfg) = store.get_settings()
+        {
+            *self.custom_lenses.lock().unwrap() = cfg.custom_lenses;
+        }
     }
 
     pub fn start_recording(
@@ -1207,6 +1223,7 @@ impl SessionManager {
         let store = self.store.lock().unwrap().clone();
         let mut osc_tracker = CoreOscTracker::new(session_id.clone(), None, initial_si_status);
         osc_tracker.set_private_mode(opts.private_mode);
+        osc_tracker.set_custom_lenses_source(Arc::clone(&self.custom_lenses));
 
         let rt = Arc::new(SessionRuntime {
             info: Mutex::new(info.clone()),
@@ -1511,6 +1528,7 @@ impl SessionManager {
             ShellIntegrationStatus::Unsupported,
         );
         osc_tracker.set_private_mode(private_mode);
+        osc_tracker.set_custom_lenses_source(Arc::clone(&self.custom_lenses));
 
         let rt = Arc::new(SessionRuntime {
             info: Mutex::new(info.clone()),
@@ -1699,6 +1717,7 @@ impl SessionManager {
             ShellIntegrationStatus::Unsupported,
         );
         osc_tracker.set_private_mode(req.private_mode);
+        osc_tracker.set_custom_lenses_source(Arc::clone(&self.custom_lenses));
 
         let rt = Arc::new(SessionRuntime {
             info: Mutex::new(info.clone()),
@@ -1893,6 +1912,7 @@ impl SessionManager {
             initial_si_status,
         );
         osc_tracker.set_private_mode(req.private_mode);
+        osc_tracker.set_custom_lenses_source(Arc::clone(&self.custom_lenses));
 
         let rt = Arc::new(SessionRuntime {
             info: Mutex::new(info.clone()),

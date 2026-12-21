@@ -15,6 +15,7 @@ import {
   Server,
   Shield,
   Sparkles,
+  Table2,
   Terminal,
   Trash2,
   X,
@@ -88,10 +89,12 @@ import {
 } from '../lib/shortcuts';
 import { DEFAULT_MCP_SETTINGS, McpSettingsPanel } from './McpSettingsPanel';
 import { AiSettingsPanel } from './AiSettingsPanel';
+import { CustomLensesSettingsPanel } from './CustomLensesSettingsPanel';
 
 export type SettingsTab =
   | 'terminal'
   | 'highlights'
+  | 'lenses'
   | 'ssh'
   | 'sftp'
   | 'logs'
@@ -413,6 +416,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       labelKey: 'highlight.tab',
       icon: <Highlighter size={14} strokeWidth={1.7} />,
       keywords: 'highlight keyword regex color error warn log output',
+    },
+    {
+      id: 'lenses',
+      labelKey: 'lenses.tab',
+      icon: <Table2 size={14} strokeWidth={1.7} />,
+      keywords: 'lens lenses command parser regex json delimited table journalctl helm terraform git lsof',
     },
     {
       id: 'ssh',
@@ -2603,6 +2612,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               </div>
             </div>
+          )}
+
+          {tab === 'lenses' && (
+            <CustomLensesSettingsPanel
+              rules={draft.customLenses ?? []}
+              t={t}
+              onSaveRules={async (customLenses) => {
+                await commit({ ...draft, customLenses });
+              }}
+            />
           )}
 
           {tab === 'sync' && (

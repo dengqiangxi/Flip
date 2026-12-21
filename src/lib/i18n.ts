@@ -1135,6 +1135,18 @@ const zhCN = {
   'peek.jumpedApproval': '已跳转至最久未审的 MCP 审批请求',
   'peek.jumpedAuth': '当前存在待响应的交互认证提示',
   'peek.jumpedPane': '已跳转至最久等待窗格',
+  'lenses.tab': '命令解析 (Lenses)',
+  'lenses.title': '命令可视化解析器 (Command Lenses)',
+  'lenses.desc': '内置 16 类高频运维命令解析器（仅作展示，不参与安全审批），并支持最多 32 条线性时间防 ReDoS 的自定义规则。',
+  'lenses.builtinList': '内置解析器：df / docker ps / kubectl / systemctl / ss / free / ps / JSON / journalctl / lsof / git status / git log / terraform plan / helm list / ping / dig',
+  'lenses.addRule': '新建自定义规则',
+  'lenses.saveRule': '保存规则',
+  'lenses.cancelEdit': '取消编辑',
+  'lenses.testRule': '试跑样例',
+  'lenses.overrideBuiltin': '优先于内置解析器',
+  'lenses.empty': '暂无自定义 Lens 规则。点击「新建自定义规则」为内部 CLI 工具配置结构化表格。',
+  'lenses.sampleCmd': '样例命令',
+  'lenses.sampleOut': '样例输出',
 } as const;
 
 export type I18nKey = keyof typeof zhCN;
@@ -2274,6 +2286,18 @@ const en: Record<I18nKey, string> = {
   'peek.jumpedApproval': 'Jumped to oldest pending MCP approval',
   'peek.jumpedAuth': 'Interactive auth prompt requires attention',
   'peek.jumpedPane': 'Jumped to longest-waiting pane',
+  'lenses.tab': 'Command Lenses',
+  'lenses.title': 'Command Output Lenses',
+  'lenses.desc': '16 built-in display-only ops parsers (never bypass approvals) plus up to 32 linear-time ReDoS-safe custom rules.',
+  'lenses.builtinList': 'Built-in: df / docker ps / kubectl / systemctl / ss / free / ps / JSON / journalctl / lsof / git status / git log / terraform plan / helm list / ping / dig',
+  'lenses.addRule': 'New Custom Rule',
+  'lenses.saveRule': 'Save Rule',
+  'lenses.cancelEdit': 'Cancel',
+  'lenses.testRule': 'Test Sample',
+  'lenses.overrideBuiltin': 'Override built-in lens',
+  'lenses.empty': 'No custom lens rules yet. Add a rule for internal CLI tools using regex, delimited tables, or JSON paths.',
+  'lenses.sampleCmd': 'Sample Command',
+  'lenses.sampleOut': 'Sample Output',
 };
 
 const dict: Record<Locale, Record<I18nKey, string>> = {

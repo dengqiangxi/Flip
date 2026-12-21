@@ -1249,6 +1249,7 @@ impl Store {
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> FlipResult<()> {
+        crate::cluster::custom_lens::validate_custom_lens_rules(&settings.custom_lenses)?;
         let raw = serde_json::to_string(settings)
             .map_err(|e| FlipError::Storage(e.to_string()))?;
         let conn = self.conn.lock().unwrap();

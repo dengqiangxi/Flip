@@ -5,6 +5,7 @@
 //! and bounded in-memory task history shared across GUI Cluster Workbench and MCP cluster tools.
 
 pub mod command;
+pub mod custom_lens;
 pub mod exec;
 pub mod health;
 pub mod patch;

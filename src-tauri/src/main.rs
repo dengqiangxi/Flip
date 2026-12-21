@@ -1005,6 +1005,7 @@ fn main() {
             commands::mcp_list_external_tools_cmd,
             commands::mcp_call_external_tool_cmd,
             commands::cluster_list_presets_cmd,
+            commands::test_custom_lens_cmd,
             commands::cluster_health_check_cmd,
             commands::cluster_run_task_cmd,
             commands::cluster_cancel_task_cmd,

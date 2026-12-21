@@ -223,6 +223,22 @@ export function getLensShortLabel(lens: ClusterLensKind): string {
       return 'ps';
     case 'json_document':
       return 'JSON';
+    case 'journalctl_logs':
+      return 'journalctl';
+    case 'open_files':
+      return 'lsof';
+    case 'git_status':
+      return 'git status';
+    case 'git_log':
+      return 'git log';
+    case 'terraform_plan':
+      return 'terraform';
+    case 'helm_releases':
+      return 'helm';
+    case 'network_diag':
+      return 'net';
+    case 'custom':
+      return 'custom';
   }
 }
 
@@ -246,6 +262,22 @@ export function getLensDisplayTitle(lens: ClusterLensKind): string {
       return 'Process List (ps)';
     case 'json_document':
       return 'JSON Data';
+    case 'journalctl_logs':
+      return 'Systemd Journal (journalctl)';
+    case 'open_files':
+      return 'Open Files / Sockets (lsof)';
+    case 'git_status':
+      return 'Git Status';
+    case 'git_log':
+      return 'Git Log';
+    case 'terraform_plan':
+      return 'Terraform Plan';
+    case 'helm_releases':
+      return 'Helm Releases';
+    case 'network_diag':
+      return 'Network Diagnostics (ping / dig)';
+    case 'custom':
+      return 'Custom Lens';
   }
 }
 

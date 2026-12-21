@@ -21,6 +21,14 @@ pub enum ClusterLensKind {
     MemoryUsage,
     ProcessList,
     JsonDocument,
+    JournalctlLogs,
+    OpenFiles,
+    GitStatus,
+    GitLog,
+    TerraformPlan,
+    HelmReleases,
+    NetworkDiag,
+    Custom,
 }
 
 impl ClusterLensKind {
@@ -35,6 +43,14 @@ impl ClusterLensKind {
             ClusterLensKind::MemoryUsage => "Memory Usage (free)",
             ClusterLensKind::ProcessList => "Process List (ps)",
             ClusterLensKind::JsonDocument => "JSON Data",
+            ClusterLensKind::JournalctlLogs => "Systemd Journal (journalctl)",
+            ClusterLensKind::OpenFiles => "Open Files / Sockets (lsof)",
+            ClusterLensKind::GitStatus => "Git Status",
+            ClusterLensKind::GitLog => "Git Log",
+            ClusterLensKind::TerraformPlan => "Terraform Plan",
+            ClusterLensKind::HelmReleases => "Helm Releases",
+            ClusterLensKind::NetworkDiag => "Network Diagnostics (ping / dig)",
+            ClusterLensKind::Custom => "Custom Lens",
         }
     }
 }
@@ -432,6 +448,69 @@ pub fn detect_display_lens(raw: &str) -> Option<ClusterLensKind> {
         }
         "free" => Some(ClusterLensKind::MemoryUsage),
         "ps" => Some(ClusterLensKind::ProcessList),
+        "journalctl" => Some(ClusterLensKind::JournalctlLogs),
+        "lsof" => Some(ClusterLensKind::OpenFiles),
+        "git" => {
+            let mut i = 0;
+            while i < cmd.args.len() {
+                let a = cmd.args[i].as_str();
+                if matches!(
+                    a,
+                    "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
+                ) {
+                    i += 2;
+                } else if a.starts_with('-') {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            match cmd.args.get(i).map(String::as_str) {
+                Some("status") => Some(ClusterLensKind::GitStatus),
+                Some("log") => Some(ClusterLensKind::GitLog),
+                _ => None,
+            }
+        }
+        "terraform" | "tofu" => {
+            let mut i = 0;
+            while i < cmd.args.len() {
+                let a = cmd.args[i].as_str();
+                if a == "-chdir" {
+                    i += 2;
+                } else if a.starts_with('-') {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if cmd.args.get(i).map(String::as_str) == Some("plan") {
+                Some(ClusterLensKind::TerraformPlan)
+            } else {
+                None
+            }
+        }
+        "helm" => {
+            let mut i = 0;
+            while i < cmd.args.len() {
+                let a = cmd.args[i].as_str();
+                if matches!(
+                    a,
+                    "-n" | "--namespace" | "--kube-context" | "--kubeconfig" | "--kube-apiserver"
+                ) {
+                    i += 2;
+                } else if a.starts_with('-') {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if matches!(cmd.args.get(i).map(String::as_str), Some("list" | "ls")) {
+                Some(ClusterLensKind::HelmReleases)
+            } else {
+                None
+            }
+        }
+        "ping" | "ping6" | "dig" => Some(ClusterLensKind::NetworkDiag),
         _ => None,
     }
 }

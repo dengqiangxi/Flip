@@ -324,6 +324,7 @@ pub fn save_settings(
         normalized.ai.base_url = validate_ai_base_url(&normalized.ai.base_url).map_err(map_err)?;
     }
     state.store.save_settings(&normalized).map_err(map_err)?;
+    state.sessions.refresh_custom_lenses();
     let _ = app.emit("settings_changed", &normalized);
     let app_tray = app.clone();
     let _ = app.run_on_main_thread(move || {
@@ -4263,6 +4264,16 @@ pub async fn cluster_verify_mcp_unknown_patch_cmd(
             &ClusterActor::HumanGui { owner_window },
         )
         .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn test_custom_lens_cmd(
+    rule: flip_core::cluster::custom_lens::CustomLensRule,
+    sample_command: String,
+    sample_output: String,
+) -> Result<flip_core::cluster::custom_lens::CustomLensTestResult, FlipErrorPayload> {
+    flip_core::cluster::custom_lens::test_custom_lens_rule(&rule, &sample_command, &sample_output)
         .map_err(map_err)
 }
 

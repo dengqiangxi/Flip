@@ -22,7 +22,7 @@ use crate::cluster::exec::{
     dial_non_interactive_ssh_handle, run_pty_marker_command, run_ssh_exec_command, wait_cancelled,
 };
 use crate::cluster::patch::ClusterPatchManager;
-use crate::cluster::structured::parse_cluster_results_structured;
+use crate::cluster::structured::parse_cluster_results_structured_with_custom;
 use crate::cluster::{
     ClusterActor, ClusterChannelUsed, ClusterConsensus, ClusterExecMode, ClusterHistoryStore,
     ClusterHostResult, ClusterHostStatus, ClusterOperationKind, ClusterParseStatus,
@@ -492,10 +492,18 @@ impl ClusterManager {
         let (mut summary, output_groups, outliers, truncated_hosts, unknown_outcome_hosts) =
             summarize_cluster_results(&ordered_pairs, req.strategy, aborted_by_fail_fast);
 
-        // Structured output parsing (M4): strictly decoupled from `all_complete` and `all_identical`,
-        // runs on post-redaction outputs, and skips any truncated/failed hosts cleanly.
-        let (parse_status, structured) =
-            parse_cluster_results_structured(&req.command, &mut ordered_results);
+        // Structured output parsing (M4 + v0.5.1 M2 custom lenses): strictly decoupled from
+        // `all_complete` and `all_identical`, runs on post-redaction outputs, and skips any
+        // truncated/failed hosts cleanly.
+        let custom_lenses = store
+            .get_settings()
+            .map(|s| s.custom_lenses)
+            .unwrap_or_default();
+        let (parse_status, structured) = parse_cluster_results_structured_with_custom(
+            &req.command,
+            &mut ordered_results,
+            &custom_lenses,
+        );
         summary.parse_status = parse_status;
 
         let report = ClusterTaskReport {
