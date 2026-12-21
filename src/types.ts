@@ -1,3 +1,5 @@
+export type AutocompleteMode = 'ghost' | 'manual' | 'off';
+
 export interface TerminalSettings {
   fontFamily: string;
   fontSize: number;
@@ -16,6 +18,7 @@ export interface TerminalSettings {
   skipRuntimeShells: boolean;
   paddingPx?: number;
   autocompleteEnabled?: boolean;
+  autocompleteMode?: AutocompleteMode | null;
   copyOnSelect?: boolean;
   confirmOnClose?: boolean;
   notifyBackgroundCommand?: boolean;

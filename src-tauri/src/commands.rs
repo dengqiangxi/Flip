@@ -286,6 +286,20 @@ pub fn save_settings(
     normalized.terminal.line_height = normalized.terminal.line_height.clamp(1.0, 2.2);
     normalized.terminal.scrollback = normalized.terminal.scrollback.clamp(500, 100_000);
     normalized.terminal.padding_px = normalized.terminal.padding_px.clamp(4, 28);
+    let ac_mode = match normalized.terminal.autocomplete_mode.as_deref() {
+        Some("ghost") => "ghost",
+        Some("manual") => "manual",
+        Some("off") => "off",
+        _ => {
+            if normalized.terminal.autocomplete_enabled {
+                "ghost"
+            } else {
+                "off"
+            }
+        }
+    };
+    normalized.terminal.autocomplete_mode = Some(ac_mode.to_string());
+    normalized.terminal.autocomplete_enabled = ac_mode != "off";
     normalized.terminal.paste_confirm_bytes =
         normalized.terminal.paste_confirm_bytes.clamp(256, 1_048_576);
     normalized.appearance.ui_font_size = normalized.appearance.ui_font_size.clamp(12, 16);

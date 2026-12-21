@@ -1,4 +1,4 @@
-import type { CommandHistoryRecord } from '../types';
+import type { AutocompleteMode, CommandHistoryRecord, TerminalSettings } from '../types';
 
 export interface CliFlagSpec {
   name: string;
@@ -756,4 +756,111 @@ export function computeAutocompleteItems(
   }
 
   return results.slice(0, maxItems);
+}
+
+export interface GhostSuggestion {
+  /** Exact suffix to render after cursor and inject when accepted via ArrowRight / Alt+ArrowRight. */
+  insertText: string;
+  /** Full completed command (for history) or token label (for CLI spec). */
+  fullText: string;
+  kind: 'hist' | 'cmd' | 'sub' | 'flag' | 'arg';
+}
+
+/**
+ * Resolve effective completion mode while migrating legacy `autocompleteEnabled` cleanly:
+ * - explicit `autocompleteMode` (`'ghost' | 'manual' | 'off'`) takes precedence
+ * - otherwise `autocompleteEnabled === false` -> `'off'`, default -> `'ghost'`
+ */
+export function resolveAutocompleteMode(
+  terminal?: Pick<TerminalSettings, 'autocompleteEnabled' | 'autocompleteMode'> | null,
+): AutocompleteMode {
+  const raw = terminal?.autocompleteMode;
+  if (raw === 'ghost' || raw === 'manual' || raw === 'off') {
+    return raw;
+  }
+  return terminal?.autocompleteEnabled === false ? 'off' : 'ghost';
+}
+
+/**
+ * Compute a single non-intrusive inline ghost suggestion (Fish / zsh-autosuggestions style).
+ * - Requires at least 2 typed characters to avoid 1-char jitter.
+ * - Never suggests failed (`exitCode !== 0`) or multiline commands.
+ * - Prioritizes exact case-sensitive `exit 0` same-`cwd` host-scoped history.
+ * - Falls back to built-in CLI specs ONLY when mid-token (`>= 2` chars, no trailing space),
+ *   never inventing arbitrary flags/args on trailing space (so `cd ` stays quiet and yields to `Tab`).
+ */
+export function computeGhostSuggestion(
+  rawTyped: string,
+  history: CommandHistoryRecord[],
+  options?: AutocompleteOptions,
+): GhostSuggestion | null {
+  const typed = rawTyped.replace(/^\s+/, '');
+  if (typed.length < 2) return null;
+
+  const rankedHistory = rankHistoryCandidates(history, options?.currentCwd, false);
+
+  // 1a. Exact case-sensitive prefix match from host-scoped non-failed history
+  for (const h of rankedHistory) {
+    const cmd = h.command.trim();
+    if (!cmd || cmd.length <= typed.length || cmd.includes('\n') || cmd.includes('\r')) continue;
+    if (cmd.startsWith(typed)) {
+      const insertText = cmd.slice(typed.length);
+      if (insertText) {
+        return { insertText, fullText: cmd, kind: 'hist' };
+      }
+    }
+  }
+
+  // 1b. Case-insensitive prefix match fallback
+  const lowerTyped = typed.toLowerCase();
+  for (const h of rankedHistory) {
+    const cmd = h.command.trim();
+    if (!cmd || cmd.length <= typed.length || cmd.includes('\n') || cmd.includes('\r')) continue;
+    if (cmd.toLowerCase().startsWith(lowerTyped)) {
+      const insertText = cmd.slice(typed.length);
+      if (insertText) {
+        return { insertText, fullText: cmd, kind: 'hist' };
+      }
+    }
+  }
+
+  // 2. Mid-token CLI spec fallback (never on trailing space)
+  const pipeIdx = typed.lastIndexOf('|');
+  const activeSeg = pipeIdx >= 0 ? typed.slice(pipeIdx + 1).replace(/^\s+/, '') : typed;
+  if (!activeSeg) return null;
+  const { trailingSpace, currentToken } = tokenizeLine(activeSeg);
+  if (trailingSpace || currentToken.length < 2) return null;
+
+  const specItems = computeAutocompleteItems(rawTyped, [], false, 4, options);
+  for (const item of specItems) {
+    if (item.insertText && !item.insertText.includes('\n') && !item.insertText.includes('\r')) {
+      return {
+        insertText: item.insertText,
+        fullText: item.label,
+        kind: item.kind,
+      };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Extract the next word or path segment from a ghost suggestion suffix for Alt+ArrowRight
+ * partial acceptance (e.g. `compose -f app.yml` -> `compose `, `/var/log/nginx` -> `/var/`).
+ */
+export function extractNextGhostSegment(ghostText: string): string {
+  if (!ghostText) return '';
+  let i = 0;
+  while (i < ghostText.length && /\s/.test(ghostText[i])) i += 1;
+  if (i >= ghostText.length) return ghostText;
+  if (ghostText[i] === '/') i += 1;
+  while (i < ghostText.length && !/\s/.test(ghostText[i])) {
+    if (ghostText[i] === '/') {
+      return ghostText.slice(0, i + 1);
+    }
+    i += 1;
+  }
+  while (i < ghostText.length && /\s/.test(ghostText[i])) i += 1;
+  return ghostText.slice(0, i);
 }

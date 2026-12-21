@@ -27,6 +27,11 @@ pub struct TerminalSettings {
     pub padding_px: u16,
     #[serde(default = "default_true_term")]
     pub autocomplete_enabled: bool,
+    /// Terminal completion mode: "ghost" (inline ghost text + Tab path + Ctrl+Space popup),
+    /// "manual" (Tab path + Ctrl+Space popup only), or "off" (native shell Tab only).
+    /// `None` migrates automatically from `autocomplete_enabled` (`true` -> "ghost", `false` -> "off").
+    #[serde(default)]
+    pub autocomplete_mode: Option<String>,
     /// Copy selected terminal text to clipboard automatically upon mouse selection release.
     #[serde(default)]
     pub copy_on_select: bool,
@@ -76,6 +81,7 @@ impl Default for TerminalSettings {
             skip_runtime_shells: false,
             padding_px: default_term_padding(),
             autocomplete_enabled: true,
+            autocomplete_mode: Some("ghost".into()),
             copy_on_select: false,
             confirm_on_close: true,
             notify_background_command: true,
@@ -1159,6 +1165,7 @@ mod tests {
         assert_eq!(def.appearance.tab_style, "auto");
         assert!(def.appearance.show_status_bar);
         assert_eq!(def.terminal.padding_px, 12);
+        assert_eq!(def.terminal.autocomplete_mode.as_deref(), Some("ghost"));
 
         // Legacy M5 JSON missing new UI/UE fields deserializes cleanly with defaults
         let legacy = r#"{"themeId":"flip-dark","language":"zh-CN","sidebarCollapsed":false}"#;
@@ -1168,6 +1175,17 @@ mod tests {
         assert_eq!(parsed.ui_density, "comfortable");
         assert_eq!(parsed.ui_font_size, 13);
         assert!(parsed.show_status_bar);
+
+        // Legacy TerminalSettings JSON without autocompleteMode keeps autocompleteEnabled intact
+        let mut legacy_term_val = serde_json::to_value(TerminalSettings::default()).unwrap();
+        legacy_term_val
+            .as_object_mut()
+            .unwrap()
+            .remove("autocompleteMode");
+        legacy_term_val["autocompleteEnabled"] = serde_json::Value::Bool(false);
+        let parsed_term: TerminalSettings = serde_json::from_value(legacy_term_val).unwrap();
+        assert!(!parsed_term.autocomplete_enabled);
+        assert_eq!(parsed_term.autocomplete_mode, None);
     }
 
     #[test]

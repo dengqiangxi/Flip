@@ -2413,7 +2413,40 @@ button:disabled {
   gap: 1px;
 }
 
-/* Command Autocomplete Floating Popup */
+/* Non-intrusive Inline Ghost Suggestion Overlay (Fish / zsh-autosuggestions style) */
+.term-ghost-overlay {
+  position: absolute;
+  z-index: 15;
+  display: inline-flex;
+  align-items: center;
+  overflow: hidden;
+  white-space: pre;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.term-ghost-text {
+  color: var(--term-fg, var(--ui-text));
+  opacity: 0.38;
+  white-space: pre;
+  overflow: hidden;
+}
+
+.term-ghost-hint {
+  flex-shrink: 0;
+  margin-left: 8px;
+  padding: 0 4px;
+  border-radius: 3px;
+  border: 1px solid color-mix(in srgb, var(--term-fg, var(--ui-text)) 22%, transparent);
+  color: var(--term-fg, var(--ui-text));
+  opacity: 0.42;
+  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif;
+  font-size: 9.5px;
+  line-height: 1.35;
+}
+
+/* Command Autocomplete Floating Popup (explicit Ctrl+Space trigger) */
 .ac-popup {
   position: absolute;
   z-index: 60;

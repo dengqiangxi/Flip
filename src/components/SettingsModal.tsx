@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import type {
   AppSettings,
+  AutocompleteMode,
   BundleValidationReport,
   CliInstallScope,
   CliInstallStatus,
@@ -45,6 +46,7 @@ import type {
   VaultStatus,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import { resolveAutocompleteMode } from '../lib/autocomplete';
 import { DEFAULT_HIGHLIGHT_SETTINGS } from '../lib/highlighter';
 import { DEFAULT_APPEARANCE, isLightTheme, UI_STYLE_PRESETS } from '../lib/theme';
 import { Segmented, Switch } from './ui/Controls';
@@ -918,12 +920,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
                 <div className="info-kv">
                   <span>{t('settings.autocompleteEnabled')}</span>
-                  <Switch
-                    checked={draft.terminal.autocompleteEnabled !== false}
-                    onChange={(autocompleteEnabled) =>
+                  <Segmented<AutocompleteMode>
+                    value={resolveAutocompleteMode(draft.terminal)}
+                    options={[
+                      { value: 'ghost', label: t('settings.autocompleteModeGhost') },
+                      { value: 'manual', label: t('settings.autocompleteModeManual') },
+                      { value: 'off', label: t('settings.autocompleteModeOff') },
+                    ]}
+                    onChange={(autocompleteMode) =>
                       void commit({
                         ...draft,
-                        terminal: { ...draft.terminal, autocompleteEnabled },
+                        terminal: {
+                          ...draft.terminal,
+                          autocompleteMode,
+                          autocompleteEnabled: autocompleteMode !== 'off',
+                        },
                       })
                     }
                   />

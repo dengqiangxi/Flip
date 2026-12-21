@@ -100,7 +100,10 @@ import {
 } from '../lib/ipc';
 import {
   computeAutocompleteItems,
+  computeGhostSuggestion,
+  extractNextGhostSegment,
   extractTypedCommandFromLine,
+  resolveAutocompleteMode,
   type AutocompleteItem,
 } from '../lib/autocomplete';
 import {
@@ -427,7 +430,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     }
   }, [sessionId, tempUnlock, t]);
 
-  // Command Autocomplete popup state (V1: built-in CLI specs + FTS5 history)
+  // Command Autocomplete popup (explicit Ctrl+Space only) + Inline Ghost Text (default mode)
   const [acState, setAcState] = useState<{
     items: AutocompleteItem[];
     selectedIndex: number;
@@ -437,6 +440,21 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   } | null>(null);
   const acStateRef = useRef(acState);
   acStateRef.current = acState;
+
+  const [ghostState, setGhostState] = useState<{
+    insertText: string;
+    fullText: string;
+    left: number;
+    top: number;
+    maxWidth: number;
+    cellHeight: number;
+  } | null>(null);
+  const ghostStateRef = useRef(ghostState);
+  ghostStateRef.current = ghostState;
+
+  const protectionModeRef = useRef(protectionMode);
+  protectionModeRef.current = protectionMode;
+
   const historyCacheRef = useRef<CommandHistoryRecord[]>([]);
   const oscPromptAnchorRef = useRef<{ absLine: number; col: number } | null>(null);
   const isCommandExecutingRef = useRef(false);
@@ -444,31 +462,74 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   const lastUserInputAtRef = useRef(0);
   const acTimerRef = useRef<number | null>(null);
 
-  const dismissAutocomplete = useCallback(() => {
-    if (acTimerRef.current !== null) {
-      window.clearTimeout(acTimerRef.current);
-      acTimerRef.current = null;
+  const measureCursorGrid = useCallback(() => {
+    const term = termRef.current;
+    const hostEl = containerRef.current;
+    if (!term || !hostEl) return null;
+    const screenEl = hostEl.querySelector('.xterm-screen') as HTMLElement | null;
+    const paneEl = hostEl.offsetParent as HTMLElement | null;
+    if (screenEl && paneEl) {
+      const paneRect = paneEl.getBoundingClientRect();
+      const screenRect = screenEl.getBoundingClientRect();
+      if (screenRect.width > 0 && screenRect.height > 0) {
+        return {
+          originX: screenRect.left - paneRect.left,
+          originY: screenRect.top - paneRect.top,
+          screenWidth: screenRect.width,
+          screenHeight: screenRect.height,
+          cellW: screenRect.width / Math.max(1, term.cols),
+          cellH: screenRect.height / Math.max(1, term.rows),
+          paneWidth: paneRect.width,
+          paneHeight: paneRect.height,
+        };
+      }
     }
+    const hostRect = hostEl.getBoundingClientRect();
+    const pad = settingsRef.current.terminal.paddingPx ?? 12;
+    const innerW = Math.max(1, hostRect.width - pad * 2);
+    const innerH = Math.max(1, hostRect.height - pad * 2);
+    return {
+      originX: hostEl.offsetLeft + pad,
+      originY: hostEl.offsetTop + pad,
+      screenWidth: innerW,
+      screenHeight: innerH,
+      cellW: innerW / Math.max(1, term.cols),
+      cellH: innerH / Math.max(1, term.rows),
+      paneWidth: hostRect.width,
+      paneHeight: hostRect.height,
+    };
+  }, []);
+
+  const dismissGhost = useCallback(() => {
+    if (ghostStateRef.current !== null) {
+      ghostStateRef.current = null;
+      setGhostState(null);
+    }
+  }, []);
+
+  const dismissPopupOnly = useCallback(() => {
     if (acStateRef.current !== null) {
       acStateRef.current = null;
       setAcState(null);
     }
   }, []);
 
-  const acceptAutocomplete = useCallback(
-    (item: AutocompleteItem) => {
-      dismissAutocomplete();
-      if (!item.insertText) return;
-      if (item.insertText.endsWith(' ')) {
-        acSuppressedRef.current = false;
-        lastUserInputAtRef.current = Date.now();
-      } else {
-        acSuppressedRef.current = true;
-      }
+  const dismissAutocomplete = useCallback(() => {
+    if (acTimerRef.current !== null) {
+      window.clearTimeout(acTimerRef.current);
+      acTimerRef.current = null;
+    }
+    dismissPopupOnly();
+    dismissGhost();
+  }, [dismissGhost, dismissPopupOnly]);
+
+  const sendCompletionText = useCallback(
+    (text: string) => {
+      userInputSeqRef.current += 1;
       if (isBroadcastTargetRef.current && onBroadcastInputRef.current) {
-        onBroadcastInputRef.current(item.insertText);
+        onBroadcastInputRef.current(text);
       } else {
-        void sendTerminalInput(sessionId, item.insertText).catch((err) => {
+        void sendTerminalInput(sessionId, text).catch((err) => {
           const code = (err as { code?: string })?.code;
           if (code === 'HOST_STRICT_READONLY_DENIED' || code === 'HOST_PROTECTED_DENIED') {
             onNotifyRef.current?.(
@@ -482,27 +543,76 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       }
       termRef.current?.focus();
     },
-    [dismissAutocomplete, sessionId, t],
+    [sessionId, t],
   );
+
+  const acceptAutocomplete = useCallback(
+    (item: AutocompleteItem) => {
+      dismissAutocomplete();
+      if (!item.insertText) return;
+      if (item.insertText.endsWith(' ')) {
+        acSuppressedRef.current = false;
+        lastUserInputAtRef.current = Date.now();
+      } else {
+        acSuppressedRef.current = true;
+      }
+      sendCompletionText(item.insertText);
+    },
+    [dismissAutocomplete, sendCompletionText],
+  );
+
+  const acceptGhostText = useCallback(
+    (text: string, remainingAfterPartial: string | null) => {
+      if (!text) return;
+      if (remainingAfterPartial && remainingAfterPartial.length > 0) {
+        const prev = ghostStateRef.current;
+        const grid = measureCursorGrid();
+        if (prev && grid) {
+          const stepPx = grid.cellW * text.length;
+          const nextLeft = prev.left + stepPx;
+          const nextMax = Math.max(0, prev.maxWidth - stepPx);
+          if (nextMax >= grid.cellW * 2) {
+            const nextGhost = {
+              ...prev,
+              insertText: remainingAfterPartial,
+              left: nextLeft,
+              maxWidth: nextMax,
+            };
+            ghostStateRef.current = nextGhost;
+            setGhostState(nextGhost);
+          } else {
+            dismissGhost();
+          }
+        } else {
+          dismissGhost();
+        }
+        acSuppressedRef.current = false;
+        lastUserInputAtRef.current = Date.now();
+      } else {
+        acSuppressedRef.current = true;
+        dismissGhost();
+      }
+      sendCompletionText(text);
+    },
+    [dismissGhost, measureCursorGrid, sendCompletionText],
+  );
+
+  const dismissGhostRef = useRef(dismissGhost);
+  dismissGhostRef.current = dismissGhost;
+  const acceptGhostTextRef = useRef(acceptGhostText);
+  acceptGhostTextRef.current = acceptGhostText;
 
   const evaluateAutocompleteNow = useCallback(
     (manual = false) => {
       const term = termRef.current;
-      const hostEl = containerRef.current;
-      if (!term || !hostEl) return;
-      if (settingsRef.current.terminal.autocompleteEnabled === false && !manual) {
-        dismissAutocomplete();
-        return;
-      }
+      const grid = measureCursorGrid();
+      if (!term || !grid) return;
+
       if (!isPaneFocusedRef.current || !isTabActiveRef.current) {
         dismissAutocomplete();
         return;
       }
       if (term.buffer.active.type !== 'normal' || isCommandExecutingRef.current) {
-        dismissAutocomplete();
-        return;
-      }
-      if (acSuppressedRef.current && !manual) {
         dismissAutocomplete();
         return;
       }
@@ -516,50 +626,103 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       }
       const fullLine = lineObj.translateToString(false);
       const beforeCursor = fullLine.slice(0, buf.cursorX);
+      const afterCursor = fullLine.slice(buf.cursorX);
       const anchor =
         oscPromptAnchorRef.current && oscPromptAnchorRef.current.absLine === absLine
           ? oscPromptAnchorRef.current.col
           : null;
       const typed = extractTypedCommandFromLine(beforeCursor, anchor);
-      if (typed === null) {
-        dismissAutocomplete();
+
+      // 1. Explicit Ctrl+Space popup (or live filtering while Ctrl+Space popup is already open)
+      if (manual || acStateRef.current !== null) {
+        dismissGhost();
+        if (typed === null) {
+          dismissPopupOnly();
+          return;
+        }
+        const items = computeAutocompleteItems(typed, historyCacheRef.current, true, 8, {
+          currentCwd: cwdRef.current,
+        });
+        if (items.length === 0) {
+          dismissPopupOnly();
+          return;
+        }
+
+        const popupW = Math.min(440, Math.max(240, grid.paneWidth - 24));
+        const rawLeft = grid.originX + buf.cursorX * grid.cellW;
+        const left = Math.max(8, Math.min(rawLeft, grid.paneWidth - popupW - 8));
+        const cursorBottomY = grid.originY + (buf.cursorY + 1) * grid.cellH + 4;
+        const placeAbove = cursorBottomY + 230 > grid.paneHeight && buf.cursorY > 5;
+        const top = placeAbove
+          ? Math.max(8, grid.originY + buf.cursorY * grid.cellH - 6)
+          : cursorBottomY;
+
+        const prevSelected = acStateRef.current?.selectedIndex ?? 0;
+        const next = {
+          items,
+          selectedIndex: prevSelected < items.length ? prevSelected : 0,
+          left,
+          top,
+          placeAbove,
+        };
+        acStateRef.current = next;
+        setAcState(next);
         return;
       }
-      const items = computeAutocompleteItems(typed, historyCacheRef.current, manual, 8, {
+
+      // 2. Passive typing path: NEVER auto-open the floating popup.
+      //    Render non-intrusive inline ghost text when in `'ghost'` mode.
+      const mode = resolveAutocompleteMode(settingsRef.current.terminal);
+      if (
+        mode !== 'ghost' ||
+        acSuppressedRef.current ||
+        pathAcStateRef.current !== null ||
+        scrolledUpRef.current ||
+        buf.viewportY !== buf.baseY ||
+        Boolean(sessionInfoRef.current?.tmuxBinding) ||
+        protectionModeRef.current === 'strict_readonly'
+      ) {
+        dismissGhost();
+        return;
+      }
+
+      // Only show ghost text when the cursor is strictly at end-of-line (never mid-line)
+      if (typed === null || afterCursor.trim().length > 0) {
+        dismissGhost();
+        return;
+      }
+
+      const ghost = computeGhostSuggestion(typed, historyCacheRef.current, {
         currentCwd: cwdRef.current,
       });
-      if (items.length === 0) {
-        dismissAutocomplete();
+      if (!ghost || !ghost.insertText) {
+        dismissGhost();
         return;
       }
 
-      const hostRect = hostEl.getBoundingClientRect();
-      const offsetLeft = hostEl.offsetLeft;
-      const offsetTop = hostEl.offsetTop;
-      const pad = settingsRef.current.terminal.paddingPx ?? 12;
-      const innerW = Math.max(1, hostRect.width - pad * 2);
-      const innerH = Math.max(1, hostRect.height - pad * 2);
-      const cellW = innerW / Math.max(1, term.cols);
-      const cellH = innerH / Math.max(1, term.rows);
-      const popupW = Math.min(440, Math.max(240, hostRect.width - 24));
-      const rawLeft = offsetLeft + pad + buf.cursorX * cellW;
-      const left = Math.max(offsetLeft + 8, Math.min(rawLeft, offsetLeft + hostRect.width - popupW - 8));
-      const cursorBottomY = pad + (buf.cursorY + 1) * cellH + 4;
-      const placeAbove = cursorBottomY + 230 > hostRect.height && buf.cursorY > 5;
-      const top = offsetTop + (placeAbove ? Math.max(8, pad + buf.cursorY * cellH - 6) : cursorBottomY);
+      const cursorStyle = settingsRef.current.terminal.cursorStyle;
+      const cursorPad =
+        cursorStyle === 'block' ? Math.ceil(grid.cellW) + 1 : cursorStyle === 'bar' ? 2 : 0;
+      const left = grid.originX + buf.cursorX * grid.cellW + cursorPad;
+      const top = grid.originY + buf.cursorY * grid.cellH;
+      const maxWidth = Math.max(0, grid.originX + grid.screenWidth - left - 4);
+      if (maxWidth < grid.cellW * 2) {
+        dismissGhost();
+        return;
+      }
 
-      const prevSelected = acStateRef.current?.selectedIndex ?? 0;
-      const next = {
-        items,
-        selectedIndex: prevSelected < items.length ? prevSelected : 0,
+      const nextGhost = {
+        insertText: ghost.insertText,
+        fullText: ghost.fullText,
         left,
         top,
-        placeAbove,
+        maxWidth,
+        cellHeight: grid.cellH,
       };
-      acStateRef.current = next;
-      setAcState(next);
+      ghostStateRef.current = nextGhost;
+      setGhostState(nextGhost);
     },
-    [dismissAutocomplete],
+    [dismissAutocomplete, dismissGhost, dismissPopupOnly, measureCursorGrid],
   );
 
   const scheduleAutocompleteRefresh = useCallback(
@@ -575,11 +738,19 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     [evaluateAutocompleteNow],
   );
 
-  // Keep a strictly host/session-scoped history cache so autocomplete never suggests
-  // paths or commands from unrelated servers or local macOS inside a remote host.
+  const effectiveAcMode = resolveAutocompleteMode(settings.terminal);
+
+  useEffect(() => {
+    if (effectiveAcMode !== 'ghost') {
+      dismissGhost();
+    }
+  }, [effectiveAcMode, dismissGhost]);
+
+  // Keep a strictly host/session-scoped history cache so ghost suggestions & Ctrl+Space
+  // never suggest paths or commands from unrelated servers or local macOS inside a remote host.
   useEffect(() => {
     historyCacheRef.current = [];
-    if (settings.terminal.autocompleteEnabled === false || !sessionInfo) return;
+    if (effectiveAcMode === 'off' || !sessionInfo) return;
     let cancelled = false;
     const req = sessionInfo.hostId
       ? searchCommandHistory('', sessionInfo.hostId, 160)
@@ -600,7 +771,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     sessionInfo?.hostId,
     sessionInfo?.kind,
     commandBlocks.length,
-    settings.terminal.autocompleteEnabled,
+    effectiveAcMode,
   ]);
 
   const sessionInfoRef = useRef<SessionInfo | undefined>(sessionInfo);
@@ -897,11 +1068,13 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         }
 
         if (decision.kind === 'direct') {
+          dismissGhost();
           pathTabReqSeqRef.current += 1;
           sendSingleTargetTerminalDelta(decision.insertDelta);
           return;
         }
 
+        dismissGhost();
         const pos = computeCursorPopupPosition(400, 260);
         const nextState: PathAcState = {
           snapshot,
@@ -921,6 +1094,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     },
     [
       computeCursorPopupPosition,
+      dismissGhost,
       readLivePathTabState,
       sendSingleTargetTerminalDelta,
       sessionId,
@@ -1615,6 +1789,9 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     const updateScrollState = () => {
       if (disposed) return;
       const buf = term.buffer.active;
+      if (buf.viewportY !== buf.baseY) {
+        dismissGhostRef.current();
+      }
       const isUp = buf.type === 'normal' && buf.baseY - buf.viewportY >= 2;
       if (scrolledUpRef.current !== isUp) {
         scrolledUpRef.current = isUp;
@@ -1817,18 +1994,24 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         }
       }
 
-      // Manual Ctrl+Space trigger for Command Autocomplete
+      // Manual Ctrl+Space trigger for Command Autocomplete popup
       if (ev.type === 'keydown' && ev.ctrlKey && !ev.metaKey && !ev.altKey && ev.code === 'Space') {
         ev.preventDefault();
         invalidatePathTabRef.current();
+        dismissGhostRef.current();
         acSuppressedRef.current = false;
         scheduleAutocompleteRefresh(true, 0);
         return false;
       }
 
-      // Keyboard navigation when Command Autocomplete popup is open (Enter always executes normally!)
+      // Keyboard navigation when manual Ctrl+Space Command Autocomplete popup is open
+      // Unified with PathCompletionPopup: Enter & Tab accept the highlighted item (never execute!)
       const activeAc = acStateRef.current;
       if (ev.type === 'keydown' && activeAc && activeAc.items.length > 0) {
+        if (ev.isComposing || ev.keyCode === 229) {
+          dismissAutocomplete();
+          return true;
+        }
         if (ev.key === 'ArrowDown' || (ev.ctrlKey && ev.key.toLowerCase() === 'n')) {
           ev.preventDefault();
           const nextIdx = (activeAc.selectedIndex + 1) % activeAc.items.length;
@@ -1846,10 +2029,20 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           setAcState(next);
           return false;
         }
-        if (ev.key === 'Tab' && !ev.shiftKey && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+        if (
+          (ev.key === 'Enter' || ev.key === 'Tab') &&
+          !ev.shiftKey &&
+          !ev.metaKey &&
+          !ev.ctrlKey &&
+          !ev.altKey
+        ) {
           ev.preventDefault();
           const picked = activeAc.items[activeAc.selectedIndex] ?? activeAc.items[0];
-          if (picked) acceptAutocomplete(picked);
+          if (picked) {
+            acceptAutocomplete(picked);
+          } else {
+            dismissAutocomplete();
+          }
           return false;
         }
         if (ev.key === 'Escape') {
@@ -1858,9 +2051,79 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           dismissAutocomplete();
           return false;
         }
-        if (ev.key === 'Enter') {
+        if (
+          ev.key === 'ArrowLeft' ||
+          ev.key === 'ArrowRight' ||
+          ev.key === 'Home' ||
+          ev.key === 'End'
+        ) {
           dismissAutocomplete();
           return true;
+        }
+      }
+
+      // Non-intrusive Inline Ghost Text keyboard handling:
+      // - ArrowRight (at EOL): accept full ghost suggestion
+      // - Alt+ArrowRight (at EOL): accept next word / path segment
+      // - NEVER hijacks Enter, ArrowUp/Down, Tab, or Escape!
+      const activeGhost = ghostStateRef.current;
+      if (activeGhost) {
+        if (ev.isComposing || ev.keyCode === 229) {
+          dismissGhostRef.current();
+          return true;
+        }
+        if (ev.type === 'keydown') {
+          if (
+            ev.key === 'ArrowRight' &&
+            !ev.metaKey &&
+            !ev.ctrlKey &&
+            !ev.shiftKey
+          ) {
+            const buf = term.buffer.active;
+            const lineObj = buf.getLine(buf.baseY + buf.cursorY);
+            const atEol =
+              buf.type === 'normal' &&
+              buf.viewportY === buf.baseY &&
+              lineObj !== undefined &&
+              lineObj.translateToString(false).slice(buf.cursorX).trim().length === 0;
+            if (atEol) {
+              if (!ev.altKey) {
+                ev.preventDefault();
+                acceptGhostTextRef.current(activeGhost.insertText, null);
+                return false;
+              }
+              const seg = extractNextGhostSegment(activeGhost.insertText);
+              if (seg) {
+                ev.preventDefault();
+                const rem = activeGhost.insertText.slice(seg.length);
+                acceptGhostTextRef.current(seg, rem || null);
+                return false;
+              }
+            }
+            dismissGhostRef.current();
+            return true;
+          }
+          if (ev.key === 'Escape') {
+            acSuppressedRef.current = true;
+            dismissGhostRef.current();
+            // Always pass Escape through so vi-mode / TUI apps are never blocked
+            return true;
+          }
+          if (
+            ev.key === 'Enter' ||
+            ev.key === 'ArrowUp' ||
+            ev.key === 'ArrowDown' ||
+            ev.key === 'ArrowLeft' ||
+            ev.key === 'Home' ||
+            ev.key === 'End'
+          ) {
+            dismissGhostRef.current();
+            return true;
+          }
+          if (ev.key === 'Tab' && !ev.shiftKey && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+            // Clear ghost and let Plain Tab path completion (or native shell Tab) run immediately
+            dismissGhostRef.current();
+          }
         }
       }
 
@@ -1877,7 +2140,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       ) {
         const sInfo = sessionInfoRef.current;
         const canTryPathTab =
-          settingsRef.current.terminal.autocompleteEnabled !== false &&
+          resolveAutocompleteMode(settingsRef.current.terminal) !== 'off' &&
           !acStateRef.current &&
           !isBroadcastTargetRef.current &&
           term.buffer.active.type === 'normal' &&
@@ -2014,6 +2277,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       if (
         data.includes('\r') ||
         data.includes('\n') ||
+        data.includes('\t') ||
         data.includes('\x03') ||
         data.includes('\x04') ||
         data.includes('\x15') ||
@@ -2022,7 +2286,10 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         acSuppressedRef.current = false;
         lastUserInputAtRef.current = 0;
         dismissAutocomplete();
-      } else if (settingsRef.current.terminal.autocompleteEnabled !== false) {
+      } else if (
+        acStateRef.current !== null ||
+        resolveAutocompleteMode(settingsRef.current.terminal) === 'ghost'
+      ) {
         acSuppressedRef.current = false;
         lastUserInputAtRef.current = Date.now();
         scheduleAutocompleteRefresh(false, 45);
@@ -2064,6 +2331,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         const cols = term.cols;
         const rows = term.rows;
         if (cols !== lastSentDimsRef.current.cols || rows !== lastSentDimsRef.current.rows) {
+          dismissGhostRef.current();
           setTermDims({ cols, rows });
           if (immediateSend) {
             if (resizeSendTimer !== null) {
@@ -2159,11 +2427,12 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           unackedBytes = 0;
           void ackTerminalOutput(sessionId, toAck);
         }
-        // Re-evaluate autocomplete right after local/remote echo finishes rendering into xterm buffer
+        // Re-evaluate inline ghost suggestion (or active Ctrl+Space popup) right after echo renders
         if (
           lastUserInputAtRef.current > 0 &&
           Date.now() - lastUserInputAtRef.current < 550 &&
-          settingsRef.current.terminal.autocompleteEnabled !== false
+          (acStateRef.current !== null ||
+            resolveAutocompleteMode(settingsRef.current.terminal) === 'ghost')
         ) {
           scheduleAutocompleteRefresh(false, 20);
         }
@@ -3198,6 +3467,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         <div
           className="terminal-host"
           ref={containerRef}
+          onMouseDown={() => dismissGhost()}
           onMouseUp={handleHostMouseUp}
           onPaste={(e) => {
             e.preventDefault();
@@ -3479,6 +3749,25 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               <span className="ctx-item-label"><Unlink size={12} /> {t('tmux.detach')}</span>
             </button>
           )}
+        </div>
+      )}
+
+      {ghostState && !acOpen && !pathAcOpen && isPaneFocused && isTabActive && (
+        <div
+          className="term-ghost-overlay"
+          aria-hidden="true"
+          style={{
+            left: ghostState.left,
+            top: ghostState.top,
+            maxWidth: ghostState.maxWidth,
+            height: ghostState.cellHeight,
+            lineHeight: `${ghostState.cellHeight}px`,
+            fontFamily: settings.terminal.fontFamily,
+            fontSize: settings.terminal.fontSize,
+          }}
+        >
+          <span className="term-ghost-text">{ghostState.insertText}</span>
+          <span className="term-ghost-hint">→</span>
         </div>
       )}
 
