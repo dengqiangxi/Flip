@@ -33,7 +33,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { Terminal, type ILink } from '@xterm/xterm';
+import { Terminal, type ILink, type IMarker } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { SearchAddon } from '@xterm/addon-search';
 import { WebglAddon } from '@xterm/addon-webgl';
@@ -125,6 +125,11 @@ import {
   rewriteUrlForLocalForward,
   type ParsedTerminalLink,
 } from '../lib/terminalLinks';
+import {
+  computeOptionClickCursorMoves,
+  findNextPromptJumpTarget,
+  resolveTerminalKeyAction,
+} from '../lib/terminalKeymap';
 import { useAnimatedPresence, useRetainedValue } from '../lib/useAnimatedPresence';
 import {
   applyAnsiHighlight,
@@ -452,6 +457,21 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   const ghostStateRef = useRef(ghostState);
   ghostStateRef.current = ghostState;
 
+  const [promptJumpFlash, setPromptJumpFlash] = useState<{
+    id: number;
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+    badge: string;
+  } | null>(null);
+  const promptJumpTimerRef = useRef<number | null>(null);
+  const promptJumpSeqRef = useRef(0);
+  const promptMarkersRef = useRef<IMarker[]>([]);
+  const activePromptJumpLineRef = useRef<number | null>(null);
+  const suppressScrollJumpResetRef = useRef(false);
+  const optionMouseDownRef = useRef<{ clientX: number; clientY: number } | null>(null);
+
   const protectionModeRef = useRef(protectionMode);
   protectionModeRef.current = protectionMode;
 
@@ -545,6 +565,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     },
     [sessionId, t],
   );
+  const sendCompletionTextRef = useRef(sendCompletionText);
+  sendCompletionTextRef.current = sendCompletionText;
 
   const acceptAutocomplete = useCallback(
     (item: AutocompleteItem) => {
@@ -1792,6 +1814,9 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       if (buf.viewportY !== buf.baseY) {
         dismissGhostRef.current();
       }
+      if (!suppressScrollJumpResetRef.current) {
+        activePromptJumpLineRef.current = null;
+      }
       const isUp = buf.type === 'normal' && buf.baseY - buf.viewportY >= 2;
       if (scrolledUpRef.current !== isUp) {
         scrolledUpRef.current = isUp;
@@ -1800,6 +1825,93 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       }
     };
     const scrollDisposable = term.onScroll(updateScrollState);
+
+    const recordPromptMarker = () => {
+      if (term.buffer.active.type !== 'normal') return;
+      const buf = term.buffer.active;
+      const absLine = buf.baseY + buf.cursorY;
+      // Prune disposed / evicted markers
+      const live = promptMarkersRef.current.filter((m) => !m.isDisposed && m.line >= 0);
+      if (live.length > 0 && live[live.length - 1].line === absLine) {
+        promptMarkersRef.current = live;
+        return;
+      }
+      const marker = term.registerMarker(0);
+      if (marker && !marker.isDisposed && marker.line >= 0) {
+        live.push(marker);
+        while (live.length > 500) {
+          const removed = live.shift();
+          removed?.dispose();
+        }
+      }
+      promptMarkersRef.current = live;
+    };
+
+    const jumpPromptBlock = (direction: 'prev' | 'next', fallback: 'edge' | 'half-page') => {
+      const buf = term.buffer.active;
+      if (buf.type !== 'normal') return;
+      const live = promptMarkersRef.current.filter((m) => !m.isDisposed && m.line >= 0);
+      promptMarkersRef.current = live;
+      const promptLines = live.map((m) => m.line);
+      const res = findNextPromptJumpTarget({
+        promptLines,
+        currentViewportY: buf.viewportY,
+        baseY: buf.baseY,
+        cursorAbsLine: buf.baseY + buf.cursorY,
+        activePromptLine: activePromptJumpLineRef.current,
+        direction,
+      });
+
+      if (res.kind === 'fallback') {
+        activePromptJumpLineRef.current = null;
+        if (fallback === 'edge') {
+          if (direction === 'prev') {
+            term.scrollToTop();
+          } else {
+            term.scrollToBottom();
+          }
+        } else {
+          const half = Math.max(1, Math.floor(term.rows / 2));
+          term.scrollLines(direction === 'prev' ? -half : half);
+        }
+        return;
+      }
+
+      if (res.kind === 'bottom') {
+        activePromptJumpLineRef.current = null;
+        term.scrollToBottom();
+        setPromptJumpFlash(null);
+        return;
+      }
+
+      activePromptJumpLineRef.current = res.targetLine;
+      suppressScrollJumpResetRef.current = true;
+      term.scrollToLine(res.scrollLine);
+      queueMicrotask(() => {
+        suppressScrollJumpResetRef.current = false;
+      });
+
+      const grid = measureCursorGrid();
+      const rowInViewport = res.targetLine - term.buffer.active.viewportY;
+      if (grid && rowInViewport >= 0 && rowInViewport < term.rows) {
+        const nextId = ++promptJumpSeqRef.current;
+        setPromptJumpFlash({
+          id: nextId,
+          left: grid.originX,
+          top: grid.originY + rowInViewport * grid.cellH,
+          width: grid.screenWidth,
+          height: grid.cellH,
+          badge: `${direction === 'prev' ? '↑' : '↓'} ${res.index + 1}/${res.total}`,
+        });
+        if (promptJumpTimerRef.current !== null) {
+          window.clearTimeout(promptJumpTimerRef.current);
+        }
+        promptJumpTimerRef.current = window.setTimeout(() => {
+          setPromptJumpFlash((cur) => (cur?.id === nextId ? null : cur));
+          promptJumpTimerRef.current = null;
+        }, 950);
+      }
+    };
 
     termRef.current = term;
     fitRef.current = fitAddon;
@@ -1842,15 +1954,22 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
     const osc133Disposable = term.parser.registerOscHandler(133, (data: string) => {
       const code = data.trim().charAt(0);
-      if (code === 'B') {
+      if (code === 'A') {
+        isCommandExecutingRef.current = false;
+        oscPromptAnchorRef.current = null;
+        dismissAutocomplete();
+        invalidatePathTabRef.current();
+        recordPromptMarker();
+      } else if (code === 'B') {
         const buf = term.buffer.active;
         oscPromptAnchorRef.current = { absLine: buf.baseY + buf.cursorY, col: buf.cursorX };
         isCommandExecutingRef.current = false;
+        recordPromptMarker();
       } else if (code === 'C') {
         isCommandExecutingRef.current = true;
         dismissAutocomplete();
         invalidatePathTabRef.current();
-      } else if (code === 'A' || code === 'D') {
+      } else if (code === 'D') {
         isCommandExecutingRef.current = false;
         oscPromptAnchorRef.current = null;
         dismissAutocomplete();
@@ -2101,7 +2220,9 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               }
             }
             dismissGhostRef.current();
-            return true;
+            if (!ev.altKey) {
+              return true;
+            }
           }
           if (ev.key === 'Escape') {
             acSuppressedRef.current = true;
@@ -2118,7 +2239,10 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
             ev.key === 'End'
           ) {
             dismissGhostRef.current();
-            return true;
+            // Let Option/Cmd + Arrow* continue down to the context-aware macOS terminal keymap
+            if (!ev.altKey && !ev.metaKey) {
+              return true;
+            }
           }
           if (ev.key === 'Tab' && !ev.shiftKey && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
             // Clear ghost and let Plain Tab path completion (or native shell Tab) run immediately
@@ -2203,6 +2327,33 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         return false;
       }
 
+      // Context-aware macOS natural line-editing & Command Block navigation (normal screen only;
+      // alternate-screen TUIs like vim/less/htop/tmux and Control+Arrow* pass through unchanged).
+      const termKeyAction = resolveTerminalKeyAction(ev, {
+        bufferType: term.buffer.active.type === 'alternate' ? 'alternate' : 'normal',
+        isCommandExecuting: isCommandExecutingRef.current,
+        isTmuxAttached: Boolean(sessionInfoRef.current?.tmuxBinding),
+      });
+      if (termKeyAction) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        invalidatePathTabRef.current();
+        if (termKeyAction.kind === 'send') {
+          if (termKeyAction.clearGhost) {
+            dismissGhostRef.current();
+          }
+          activePromptJumpLineRef.current = null;
+          if (term.buffer.active.viewportY !== term.buffer.active.baseY) {
+            term.scrollToBottom();
+          }
+          sendCompletionTextRef.current(termKeyAction.data);
+        } else if (termKeyAction.kind === 'jump-prompt') {
+          dismissAutocomplete();
+          jumpPromptBlock(termKeyAction.direction, termKeyAction.fallback);
+        }
+        return false;
+      }
+
       const isMod = ev.metaKey;
       if (isMod && ev.type === 'keydown') {
         const lower = ev.key.toLowerCase();
@@ -2253,6 +2404,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
     const dataDisposable = term.onData((data) => {
       userInputSeqRef.current += 1;
+      activePromptJumpLineRef.current = null;
       invalidatePathTabRef.current();
       if (isBroadcastTargetRef.current && onBroadcastInputRef.current) {
         onBroadcastInputRef.current(data);
@@ -2469,6 +2621,12 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         scrolledUpRef.current = false;
         setScrolledUp(false);
         setHasNewOutput(false);
+        for (const m of promptMarkersRef.current) {
+          m.dispose();
+        }
+        promptMarkersRef.current = [];
+        activePromptJumpLineRef.current = null;
+        setPromptJumpFlash(null);
       },
       getDimensions: () => ({ cols: term.cols, rows: term.rows }),
       getRendererMode: () => rendererModeRef.current,
@@ -2517,6 +2675,15 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       window.clearInterval(ackFlushTimer);
       if (resizeSendTimer !== null) window.clearTimeout(resizeSendTimer);
       if (bellTimer !== null) window.clearTimeout(bellTimer);
+      if (promptJumpTimerRef.current !== null) {
+        window.clearTimeout(promptJumpTimerRef.current);
+        promptJumpTimerRef.current = null;
+      }
+      for (const m of promptMarkersRef.current) {
+        m.dispose();
+      }
+      promptMarkersRef.current = [];
+      activePromptJumpLineRef.current = null;
       if (resizeRaf) cancelAnimationFrame(resizeRaf);
       resizeObserver.disconnect();
       dismissAutocomplete();
@@ -2709,9 +2876,69 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     });
   };
 
-  const handleHostMouseUp = () => {
-    if (!settingsRef.current.terminal.copyOnSelect) return;
+  const handleHostMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    dismissGhost();
+    if (e.button === 0 && e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
+      optionMouseDownRef.current = { clientX: e.clientX, clientY: e.clientY };
+    } else {
+      optionMouseDownRef.current = null;
+    }
+  };
+
+  const handleHostMouseUp = (e: React.MouseEvent<HTMLDivElement>) => {
+    const down = optionMouseDownRef.current;
+    optionMouseDownRef.current = null;
     const term = termRef.current;
+
+    // Option + stationary Click: move cursor precisely within current shell command line
+    // (leaves Option + Drag rectangular selection untouched).
+    if (
+      down &&
+      term &&
+      e.button === 0 &&
+      e.altKey &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.shiftKey &&
+      Math.hypot(e.clientX - down.clientX, e.clientY - down.clientY) <= 4 &&
+      !term.hasSelection() &&
+      term.buffer.active.type === 'normal' &&
+      !isCommandExecutingRef.current &&
+      !sessionInfoRef.current?.tmuxBinding &&
+      !isBroadcastTargetRef.current &&
+      sessionInfoRef.current?.state === 'running'
+    ) {
+      const hostEl = containerRef.current;
+      const screenEl = (hostEl?.querySelector('.xterm-screen') as HTMLElement | null) ?? hostEl;
+      const rect = screenEl?.getBoundingClientRect();
+      if (rect && rect.width > 0 && rect.height > 0) {
+        const cellW = rect.width / Math.max(1, term.cols);
+        const cellH = rect.height / Math.max(1, term.rows);
+        const clickCol = Math.max(
+          0,
+          Math.min(term.cols - 1, Math.floor((e.clientX - rect.left) / cellW)),
+        );
+        const clickRow = Math.max(
+          0,
+          Math.min(term.rows - 1, Math.floor((e.clientY - rect.top) / cellH)),
+        );
+        const clickAbsLine = term.buffer.active.viewportY + clickRow;
+        const move = computeOptionClickCursorMoves({
+          buffer: term.buffer.active,
+          clickAbsLine,
+          clickCol,
+          oscPromptAnchor: oscPromptAnchorRef.current,
+        });
+        if (move) {
+          dismissGhost();
+          invalidatePathTabRef.current();
+          sendCompletionTextRef.current(move.sequence);
+          return;
+        }
+      }
+    }
+
+    if (!settingsRef.current.terminal.copyOnSelect) return;
     if (term && term.hasSelection()) {
       const sel = term.getSelection();
       if (sel) {
@@ -3467,7 +3694,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         <div
           className="terminal-host"
           ref={containerRef}
-          onMouseDown={() => dismissGhost()}
+          onMouseDown={handleHostMouseDown}
           onMouseUp={handleHostMouseUp}
           onPaste={(e) => {
             e.preventDefault();
@@ -3749,6 +3976,22 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               <span className="ctx-item-label"><Unlink size={12} /> {t('tmux.detach')}</span>
             </button>
           )}
+        </div>
+      )}
+
+      {promptJumpFlash && isTabActive && (
+        <div
+          key={promptJumpFlash.id}
+          className="term-prompt-jump-flash"
+          aria-hidden="true"
+          style={{
+            left: promptJumpFlash.left,
+            top: promptJumpFlash.top,
+            width: promptJumpFlash.width,
+            height: promptJumpFlash.height,
+          }}
+        >
+          <span className="term-prompt-jump-badge">{promptJumpFlash.badge}</span>
         </div>
       )}
 

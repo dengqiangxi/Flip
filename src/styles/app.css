@@ -4831,4 +4831,51 @@ button:disabled {
   }
 }
 
+/* Command Block Jump (Cmd/Option + Up/Down) transient prompt highlight */
+.term-prompt-jump-flash {
+  position: absolute;
+  pointer-events: none;
+  z-index: 12;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--ui-accent) 16%, transparent);
+  box-shadow: inset 2px 0 0 var(--ui-accent);
+  animation: termPromptJumpFade 0.95s ease-out forwards;
+  will-change: opacity;
+}
+
+.term-prompt-jump-badge {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  line-height: 1.4;
+  font-weight: 600;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  color: var(--ui-accent);
+  background: color-mix(in srgb, var(--ui-bg) 88%, var(--ui-accent) 12%);
+  border: 1px solid color-mix(in srgb, var(--ui-accent) 32%, transparent);
+}
+
+@keyframes termPromptJumpFade {
+  0% {
+    opacity: 0.95;
+  }
+  55% {
+    opacity: 0.72;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .term-prompt-jump-flash {
+    animation-duration: 0.35s;
+  }
+}
+
+
 
