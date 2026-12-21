@@ -53,7 +53,10 @@ const SECTION_WINDOWS: &str = "__FLIP_TMUX_WINDOWS__";
 const SECTION_PANES: &str = "__FLIP_TMUX_PANES__";
 const SECTION_CLIENTS: &str = "__FLIP_TMUX_CLIENTS__";
 const SECTION_ERR: &str = "__FLIP_TMUX_ERR__";
-const FIELD_SEP: char = '\x1f';
+/// Printable ASCII field delimiter guaranteed never to be sanitized to `_` by `tmux` under
+/// non-interactive OpenSSH `LC_ALL=C` / `POSIX` locales (whereas `0x1F` and `\t` are sanitized).
+/// Contains `:` which tmux forbids in session names, and zero awk/regex/shell metacharacters.
+const FIELD_SEP: &str = "::FLIP_SEP::";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -772,14 +775,15 @@ fn build_tmux_preamble(
     Ok((preamble, sock_flag))
 }
 
-/// Build the single-exec best-effort discovery script using ASCII Unit Separator (`0x1F`).
+/// Build the single-exec best-effort discovery script using printable ASCII sentinel `::FLIP_SEP::`
+/// (immune to `tmux` control-character sanitization under non-interactive OpenSSH `LC_ALL=C`).
 pub fn build_discover_script(
     binary_path: Option<&str>,
     socket_name: Option<&str>,
 ) -> FlipResult<String> {
     let (preamble, sock) = build_tmux_preamble(binary_path, socket_name)?;
     Ok(format!(
-        r##"{preamble}; SEP=$(printf '\037'); printf '{SECTION_VERSION}\n'; "$TMUX_BIN" -V 2>&1 || true; printf '{SECTION_SESSIONS}\n'; SERR=$("$TMUX_BIN"{sock} list-sessions -F "#{{pid}}${{SEP}}#{{start_time}}${{SEP}}#{{session_id}}${{SEP}}#{{session_name}}${{SEP}}#{{session_windows}}${{SEP}}#{{session_attached}}${{SEP}}#{{session_created}}${{SEP}}#{{session_activity}}${{SEP}}#{{session_group}}" 2>&1); SRC=$?; if [ "$SRC" -ne 0 ]; then printf '{SECTION_ERR}\n%s\n' "$SERR"; exit 0; fi; printf '%s\n' "$SERR"; printf '{SECTION_WINDOWS}\n'; "$TMUX_BIN"{sock} list-windows -a -F "#{{session_id}}${{SEP}}#{{window_id}}${{SEP}}#{{window_index}}${{SEP}}#{{window_name}}${{SEP}}#{{window_active}}${{SEP}}#{{window_panes}}${{SEP}}#{{window_layout}}" 2>/dev/null || true; printf '{SECTION_PANES}\n'; "$TMUX_BIN"{sock} list-panes -a -F "#{{session_id}}${{SEP}}#{{window_id}}${{SEP}}#{{pane_id}}${{SEP}}#{{pane_index}}${{SEP}}#{{pane_active}}${{SEP}}#{{pane_current_command}}${{SEP}}#{{pane_current_path}}${{SEP}}#{{pane_title}}${{SEP}}#{{pane_pid}}${{SEP}}#{{pane_width}}${{SEP}}#{{pane_height}}${{SEP}}#{{pane_dead}}" 2>/dev/null || true; printf '{SECTION_CLIENTS}\n'; "$TMUX_BIN"{sock} list-clients -F "#{{client_tty}}${{SEP}}#{{session_name}}${{SEP}}#{{session_id}}${{SEP}}#{{client_width}}${{SEP}}#{{client_height}}${{SEP}}#{{client_readonly}}${{SEP}}#{{client_activity}}" 2>/dev/null || true"##
+        r##"{preamble}; SEP='{FIELD_SEP}'; printf '{SECTION_VERSION}\n'; "$TMUX_BIN" -V 2>&1 || true; printf '{SECTION_SESSIONS}\n'; SERR=$("$TMUX_BIN"{sock} list-sessions -F "#{{pid}}${{SEP}}#{{start_time}}${{SEP}}#{{session_id}}${{SEP}}#{{session_name}}${{SEP}}#{{session_windows}}${{SEP}}#{{session_attached}}${{SEP}}#{{session_created}}${{SEP}}#{{session_activity}}${{SEP}}#{{session_group}}" 2>&1); SRC=$?; if [ "$SRC" -ne 0 ]; then printf '{SECTION_ERR}\n%s\n' "$SERR"; exit 0; fi; printf '%s\n' "$SERR"; printf '{SECTION_WINDOWS}\n'; "$TMUX_BIN"{sock} list-windows -a -F "#{{session_id}}${{SEP}}#{{window_id}}${{SEP}}#{{window_index}}${{SEP}}#{{window_name}}${{SEP}}#{{window_active}}${{SEP}}#{{window_panes}}${{SEP}}#{{window_layout}}" 2>/dev/null || true; printf '{SECTION_PANES}\n'; "$TMUX_BIN"{sock} list-panes -a -F "#{{session_id}}${{SEP}}#{{window_id}}${{SEP}}#{{pane_id}}${{SEP}}#{{pane_index}}${{SEP}}#{{pane_active}}${{SEP}}#{{pane_current_command}}${{SEP}}#{{pane_current_path}}${{SEP}}#{{pane_title}}${{SEP}}#{{pane_pid}}${{SEP}}#{{pane_width}}${{SEP}}#{{pane_height}}${{SEP}}#{{pane_dead}}" 2>/dev/null || true; printf '{SECTION_CLIENTS}\n'; "$TMUX_BIN"{sock} list-clients -F "#{{client_tty}}${{SEP}}#{{session_name}}${{SEP}}#{{session_id}}${{SEP}}#{{client_width}}${{SEP}}#{{client_height}}${{SEP}}#{{client_readonly}}${{SEP}}#{{client_activity}}" 2>/dev/null || true"##
     ))
 }
 
@@ -793,7 +797,7 @@ pub fn build_identity_probe_script(
     let (preamble, sock) = build_tmux_preamble(binary_path, socket_name)?;
     let sid_esc = shell_escape_single_quoted(&valid_sid);
     Ok(format!(
-        r##"{preamble}; SEP=$(printf '\037'); printf '{SECTION_VERSION}\n'; "$TMUX_BIN" -V 2>&1 || true; printf '{SECTION_SESSIONS}\n'; "$TMUX_BIN"{sock} list-sessions -F "#{{pid}}${{SEP}}#{{start_time}}${{SEP}}#{{session_id}}${{SEP}}#{{session_created}}${{SEP}}#{{session_name}}${{SEP}}#{{session_attached}}" 2>/dev/null | awk -F "$SEP" -v target={sid_esc} '$3 == target {{ print; exit 0 }}'"##
+        r##"{preamble}; SEP='{FIELD_SEP}'; printf '{SECTION_VERSION}\n'; "$TMUX_BIN" -V 2>&1 || true; printf '{SECTION_SESSIONS}\n'; "$TMUX_BIN"{sock} list-sessions -F "#{{pid}}${{SEP}}#{{start_time}}${{SEP}}#{{session_id}}${{SEP}}#{{session_created}}${{SEP}}#{{session_name}}${{SEP}}#{{session_attached}}" 2>/dev/null | awk -F "$SEP" -v target={sid_esc} '$3 == target {{ print; exit 0 }}'"##
     ))
 }
 
@@ -807,7 +811,7 @@ pub fn build_name_probe_script(
     let (preamble, sock) = build_tmux_preamble(binary_path, socket_name)?;
     let name_esc = shell_escape_single_quoted(&valid_name);
     Ok(format!(
-        r##"{preamble}; SEP=$(printf '\037'); printf '{SECTION_VERSION}\n'; "$TMUX_BIN" -V 2>&1 || true; printf '{SECTION_SESSIONS}\n'; "$TMUX_BIN"{sock} list-sessions -F "#{{pid}}${{SEP}}#{{start_time}}${{SEP}}#{{session_id}}${{SEP}}#{{session_created}}${{SEP}}#{{session_name}}${{SEP}}#{{session_attached}}" 2>/dev/null | awk -F "$SEP" -v target={name_esc} '$5 == target {{ print; exit 0 }}'"##
+        r##"{preamble}; SEP='{FIELD_SEP}'; printf '{SECTION_VERSION}\n'; "$TMUX_BIN" -V 2>&1 || true; printf '{SECTION_SESSIONS}\n'; "$TMUX_BIN"{sock} list-sessions -F "#{{pid}}${{SEP}}#{{start_time}}${{SEP}}#{{session_id}}${{SEP}}#{{session_created}}${{SEP}}#{{session_name}}${{SEP}}#{{session_attached}}" 2>/dev/null | awk -F "$SEP" -v target={name_esc} '$5 == target {{ print; exit 0 }}'"##
     ))
 }
 
@@ -906,7 +910,7 @@ pub fn build_create_session_command(
         args.push_str(&shell_escape_single_quoted(&valid_dir));
     }
     Ok(format!(
-        r#"{preamble}; SEP=$(printf '\037'); "$TMUX_BIN"{sock}{args}"#
+        r#"{preamble}; SEP='{FIELD_SEP}'; "$TMUX_BIN"{sock}{args}"#
     ))
 }
 

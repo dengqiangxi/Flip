@@ -275,7 +275,7 @@ impl server::Handler for MockTmuxSshHandler {
         // 2. Full discovery snapshot
         if cmd.contains("__FLIP_TMUX_WINDOWS__") {
             let _ = session.channel_success(channel);
-            let sep = '\x1f';
+            let sep = "::FLIP_SEP::";
             let payload = if !snap.server_running {
                 format!(
                     "__FLIP_TMUX_VERSION__\n{}\n__FLIP_TMUX_SESSIONS__\n__FLIP_TMUX_ERR__\nno server running on /tmp/tmux-1000/default\n",
@@ -316,7 +316,7 @@ impl server::Handler for MockTmuxSshHandler {
         // 3. Lightweight identity probe (by $id or name)
         if cmd.contains("__FLIP_TMUX_SESSIONS__") && cmd.contains("awk -F") {
             let _ = session.channel_success(channel);
-            let sep = '\x1f';
+            let sep = "::FLIP_SEP::";
             let mut out = format!("__FLIP_TMUX_VERSION__\n{}\n__FLIP_TMUX_SESSIONS__\n", snap.version_line);
             if snap.server_running && !snap.suppress_identity_probes {
                 let target_matches = cmd.contains(&format!("'{}'", snap.session_id))
@@ -417,7 +417,7 @@ impl server::Handler for MockTmuxSshHandler {
         }
 
         if cmd.contains("new-session -d") {
-            let sep = '\x1f';
+            let sep = "::FLIP_SEP::";
             let mut st = self.state.lock().unwrap();
             st.server_running = true;
             let pid_s = st.server_pid.map(|v| v.to_string()).unwrap_or_default();
