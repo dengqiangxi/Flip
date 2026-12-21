@@ -337,6 +337,17 @@ function stripNode(
   sessions?: Record<string, PersistableSession>,
 ): PersistedLayoutNode | null {
   if (node.kind === 'pane') {
+    // v0.6.0 CR P1-07: Preserve unconfirmed pendingTmuxRestore placeholders across consecutive
+    // Flip restarts BEFORE looking up `sessions[node.sessionId]`, because placeholder panes
+    // intentionally do NOT spawn any local PTY session.
+    if (node.pendingTmuxRestore) {
+      return {
+        kind: 'pane',
+        hostId: node.pendingTmuxRestore.hostId,
+        useMosh: false,
+        tmuxRestore: node.pendingTmuxRestore,
+      };
+    }
     const sess = sessions?.[node.sessionId];
     // Never persist ephemeral private sessions into workspace recovery JSON
     if (sess?.privateMode) {

@@ -33,7 +33,6 @@ import {
   tmuxDetachClient,
   tmuxDiscover,
   tmuxKillSession,
-  tmuxKillWindow,
   tmuxRenameSession,
 } from '../lib/ipc';
 import {
@@ -175,6 +174,7 @@ export const TmuxDrawer: React.FC<TmuxDrawerProps> = ({
         createIfMissing: false,
         expectedIdentity: sess.identity,
         tmuxVersion: inventory.versionMajorMinor ?? null,
+        intent: 'manual_initial',
       },
       { privateMode: sourcePrivateMode },
     );
@@ -234,6 +234,7 @@ export const TmuxDrawer: React.FC<TmuxDrawerProps> = ({
             createIfMissing: false,
             expectedIdentity: res.createdIdentity,
             tmuxVersion: inventory?.versionMajorMinor ?? null,
+            intent: 'manual_initial',
           },
           { privateMode: sourcePrivateMode },
         );
@@ -329,6 +330,8 @@ export const TmuxDrawer: React.FC<TmuxDrawerProps> = ({
         sourceSessionId: sourceSessionId ?? null,
         clientTty: tty,
         socketName: inventory?.socketName ?? socketName ?? null,
+        socketFrozen: Boolean(inventory),
+        expectedConnectionIdentityHash: inventory?.connectionIdentityHash ?? null,
         onDemandConnect: usedOnDemand,
       });
       if (res.outcomeUnknown) {
@@ -372,33 +375,6 @@ export const TmuxDrawer: React.FC<TmuxDrawerProps> = ({
       }
       setKillTarget(null);
       setKillTypedName('');
-      await loadInventory(usedOnDemand);
-    } catch (err) {
-      setError(extractErrText(err).message);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleKillWindow = async (sess: TmuxSessionInfo, windowId: string) => {
-    setBusy(true);
-    setError(null);
-    try {
-      const res = await tmuxKillWindow({
-        hostId,
-        sourceSessionId: sourceSessionId ?? null,
-        expectedIdentity: sess.identity,
-        windowId,
-        onDemandConnect: usedOnDemand,
-      });
-      if (res.outcomeUnknown) {
-        onNotify?.(t('tmux.outcomeUnknownWarn'), 'warn');
-      } else if (res.status !== 'succeeded') {
-        setError(res.message || 'kill-window failed');
-        return;
-      } else {
-        onNotify?.(res.message || 'Window closed', 'ok');
-      }
       await loadInventory(usedOnDemand);
     } catch (err) {
       setError(extractErrText(err).message);
@@ -960,15 +936,6 @@ export const TmuxDrawer: React.FC<TmuxDrawerProps> = ({
                               onClick={() => handleAttach(sess, false, win.id)}
                             >
                               <Play size={10} /> {t('tmux.attachWindow')}
-                            </button>
-                            <button
-                              type="button"
-                              className="btn-ghost btn-xs"
-                              disabled={!canKill || busy}
-                              title={t('tmux.killWindow')}
-                              onClick={() => void handleKillWindow(sess, win.id)}
-                            >
-                              <Trash2 size={10} />
                             </button>
                           </div>
                         </div>

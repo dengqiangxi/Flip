@@ -257,6 +257,9 @@ impl McpRuntime {
                 let Some(sid) = args.get("sessionId").and_then(|v| v.as_str()) else {
                     return McpControlRpcResponse::err("INVALID_ARGUMENT", "missing sessionId");
                 };
+                if self.sessions.is_session_private(sid) {
+                    return McpControlRpcResponse::err("NOT_FOUND", format!("session '{sid}' not found"));
+                }
                 let max_lines = args
                     .get("maxLines")
                     .and_then(|v| v.as_u64())
@@ -273,6 +276,12 @@ impl McpRuntime {
                     .unwrap_or(true);
                 match self.sessions.read_terminal_tail(sid, max_lines, max_bytes) {
                     Ok((raw_output, truncated)) => {
+                        if self.sessions.is_session_private(sid) {
+                            return McpControlRpcResponse::err(
+                                "NOT_FOUND",
+                                format!("session '{sid}' not found"),
+                            );
+                        }
                         let output = if strip_ansi {
                             strip_ansi_and_osc(&raw_output)
                         } else {
@@ -293,6 +302,9 @@ impl McpRuntime {
                 let Some(sid) = args.get("sessionId").and_then(|v| v.as_str()) else {
                     return McpControlRpcResponse::err("INVALID_ARGUMENT", "missing sessionId");
                 };
+                if self.sessions.is_session_private(sid) {
+                    return McpControlRpcResponse::err("NOT_FOUND", format!("session '{sid}' not found"));
+                }
                 let condition = match args
                     .get("until")
                     .and_then(|v| v.as_str())
@@ -340,9 +352,20 @@ impl McpRuntime {
                     .wait_for_session(sid, condition, idle_ms, effective_deadline, max_tail_bytes)
                     .await
                 {
-                    Ok(outcome) => McpControlRpcResponse::success(
-                        serde_json::to_value(outcome).unwrap_or_default(),
-                    ),
+                    Ok(outcome) => {
+                        if self.sessions.is_session_private(sid) {
+                            return McpControlRpcResponse::err(
+                                "NOT_FOUND",
+                                format!("session '{sid}' not found"),
+                            );
+                        }
+                        McpControlRpcResponse::success(
+                            serde_json::to_value(outcome).unwrap_or_default(),
+                        )
+                    }
+                    Err(crate::error::FlipError::SessionNotFound(msg)) => {
+                        McpControlRpcResponse::err("NOT_FOUND", msg)
+                    }
                     Err(e) => McpControlRpcResponse::err("SESSION_ERROR", e.to_string()),
                 }
             }
@@ -350,6 +373,9 @@ impl McpRuntime {
                 let Some(sid) = args.get("sessionId").and_then(|v| v.as_str()) else {
                     return McpControlRpcResponse::err("INVALID_ARGUMENT", "missing sessionId");
                 };
+                if self.sessions.is_session_private(sid) {
+                    return McpControlRpcResponse::err("NOT_FOUND", format!("session '{sid}' not found"));
+                }
                 match self.sessions.collect_session_host_stats(sid).await {
                     Ok(stats) => {
                         McpControlRpcResponse::success(serde_json::to_value(stats).unwrap_or_default())

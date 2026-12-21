@@ -487,6 +487,18 @@ impl RecoveryOrchestrator {
             if s.kind != SessionKind::Ssh || s.state == SessionState::Closed {
                 continue;
             }
+            // v0.6.0 CR P1-05: Never automatically recover a tmux-attached session unless it
+            // carries a frozen Strong identity (`server_pid` + `server_start_time` + `$id` +
+            // `session_created`). Legacy tmux (< 2.1) and AttachOrCreate sessions whose identity
+            // was not yet frozen require manual re-selection from the tmux drawer.
+            if let Some(ref tb) = s.tmux_binding {
+                let has_strong_identity = tb.identity.as_ref().is_some_and(|id| {
+                    id.identity_strength == crate::tmux::TmuxIdentityStrength::Strong
+                });
+                if !has_strong_identity {
+                    continue;
+                }
+            }
             let eligible = match s.state {
                 SessionState::Running => true,
                 SessionState::Failed => s.auto_reconnect || include_manual_failed,

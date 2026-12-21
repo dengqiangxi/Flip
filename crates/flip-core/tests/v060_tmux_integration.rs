@@ -10,12 +10,18 @@ use flip_core::cluster::{
     FrozenTargetSet,
 };
 use flip_core::keychain::InMemoryKeychain;
+use flip_core::mcp::control::{McpControlRpcRequest, McpRuntime};
 use flip_core::mcp::policy::{McpVisibilityContext, is_session_visible_to_client};
 use flip_core::mcp::store::{McpClientPolicy, McpClientRecord};
+use flip_core::mcp::{ALL_MCP_SCOPES, McpCallerIdentity};
 use flip_core::paths::FlipPaths;
+use flip_core::pf::PortForwardManager;
+use flip_core::pty::LocalPtyOptions;
+use flip_core::recovery::{RecoveryOrchestrator, RecoveryTrigger};
 use flip_core::session::{
     AutomatedInputOrigin, SessionInputActor, SessionManager, SessionState,
 };
+use flip_core::sftp::SftpManager;
 use flip_core::ssh::types::SshConnectRequest;
 use flip_core::store::entities::{
     GroupInput, HostEnvironment, HostInput, HostProtectionMode, SshConfigData, TmuxAutoAttachMode,
@@ -23,10 +29,10 @@ use flip_core::store::entities::{
 };
 use flip_core::store::{Store, new_uuid_v7};
 use flip_core::tmux::{
-    TmuxAttachConfig, TmuxCreateSessionRequest, TmuxDetachClientRequest, TmuxDiscoverRequest,
-    TmuxIdentityStrength, TmuxKillSessionRequest, TmuxOpStatus, TmuxPostExitState,
-    TmuxRenameSessionRequest, create_tmux_session, detach_tmux_client, discover_host_tmux,
-    kill_tmux_session, rename_tmux_session,
+    TmuxAttachConfig, TmuxAttachIntent, TmuxCreateSessionRequest, TmuxDetachClientRequest,
+    TmuxDiscoverRequest, TmuxIdentityStrength, TmuxKillSessionRequest, TmuxOpStatus,
+    TmuxPostExitState, TmuxRenameSessionRequest, create_tmux_session, detach_tmux_client,
+    discover_host_tmux, kill_tmux_session, rename_tmux_session,
 };
 use russh::server::{self, Auth, ChannelOpenHandle, Msg, Server as _, Session};
 use russh::{Channel, ChannelId};
@@ -61,16 +67,24 @@ struct MockTmuxState {
     session_created: Option<i64>,
     /// If true, SSH server declines `agent_forwarding_request` with ChannelMsg::Failure.
     decline_agent_forward: bool,
+    /// If true, SSH server NEVER replies to `agent_forwarding_request` (forces timeout, CR P2-01).
+    hang_agent_forward_reply: bool,
     /// If true, SSH server rejects ALL exec requests (menu bastion).
     reject_exec: bool,
     /// If true, mutating exec drops transport after Success without ExitStatus/Close.
     drop_after_exec_success: bool,
-    /// If true, on attach exec, server emits EOF BEFORE ExitStatus(0) + Close after 150ms.
+    /// If true, on attach exec, server emits EOF BEFORE ExitStatus(0) + Close after startup window.
     auto_eof_then_exit_on_attach: bool,
     /// If true, simulating `destroy-unattached on`: closing/exiting attach removes session.
     destroy_unattached: bool,
-    /// If true, drop the FIRST attach abruptly (`Disconnect`) to trigger auto-reconnect.
+    /// If true, drop the FIRST attach abruptly (`Disconnect`) after startup window to trigger auto-reconnect.
     drop_first_attach_unexpectedly: bool,
+    /// If Some(code), attach exec prints an error and exits immediately (20ms) inside startup window (CR P2-01).
+    immediate_attach_exit_code: Option<u32>,
+    /// If true, attach exec outputs a real `::TRZSZ:TRANSFER:` trigger frame to verify zero injection (CR P1-06).
+    emit_trzsz_on_attach: bool,
+    /// If true, lightweight identity probes return empty (simulates post-AttachOrCreate probe failure, CR P1-05).
+    suppress_identity_probes: bool,
 }
 
 impl Default for MockTmuxState {
@@ -85,11 +99,15 @@ impl Default for MockTmuxState {
             session_name: "deploy".into(),
             session_created: Some(1700000100),
             decline_agent_forward: false,
+            hang_agent_forward_reply: false,
             reject_exec: false,
             drop_after_exec_success: false,
             auto_eof_then_exit_on_attach: false,
             destroy_unattached: false,
             drop_first_attach_unexpectedly: false,
+            immediate_attach_exit_code: None,
+            emit_trzsz_on_attach: false,
+            suppress_identity_probes: false,
         }
     }
 }
@@ -168,7 +186,16 @@ impl server::Handler for MockTmuxSshHandler {
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<bool, Self::Error> {
-        let decline = self.state.lock().unwrap().decline_agent_forward;
+        let (decline, hang) = {
+            let st = self.state.lock().unwrap();
+            (st.decline_agent_forward, st.hang_agent_forward_reply)
+        };
+        if hang {
+            // Deliberately delay reply past the client's 5s wait timeout to verify the client
+            // aborts the channel instead of letting a late reply corrupt `exec` (CR P2-01).
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            return Ok(false);
+        }
         if decline {
             let _ = session.channel_failure(channel);
             Ok(false)
@@ -291,7 +318,7 @@ impl server::Handler for MockTmuxSshHandler {
             let _ = session.channel_success(channel);
             let sep = '\x1f';
             let mut out = format!("__FLIP_TMUX_VERSION__\n{}\n__FLIP_TMUX_SESSIONS__\n", snap.version_line);
-            if snap.server_running {
+            if snap.server_running && !snap.suppress_identity_probes {
                 let target_matches = cmd.contains(&format!("'{}'", snap.session_id))
                     || cmd.contains(&format!("'{}'", snap.session_name));
                 if target_matches {
@@ -321,16 +348,37 @@ impl server::Handler for MockTmuxSshHandler {
         if cmd.contains("attach-session") || cmd.contains("new-session -A") {
             let n = self.attach_count.fetch_add(1, Ordering::SeqCst) + 1;
             let _ = session.channel_success(channel);
+            if let Some(code) = snap.immediate_attach_exit_code {
+                let _ = session.data(
+                    channel,
+                    format!("can't find session: {}\r\n", snap.session_name).into_bytes(),
+                );
+                let handle = session.handle();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let _ = handle.exit_status_request(channel, code).await;
+                    let _ = handle.eof(channel).await;
+                    let _ = handle.close(channel).await;
+                });
+                return Ok(());
+            }
             let _ = session.data(
                 channel,
                 format!("TMUX_ATTACHED_OK:{}:{n}\r\n", snap.session_name).into_bytes(),
             );
+            if snap.emit_trzsz_on_attach {
+                // Valid trzsz download trigger frame (CR P1-06)
+                let _ = session.data(
+                    channel,
+                    b"\x1b\x1b::TRZSZ:TRANSFER:D:1.1.0:123456\r\n".to_vec(),
+                );
+            }
             let handle = session.handle();
             if snap.drop_first_attach_unexpectedly
                 && !self.dropped_once.swap(true, Ordering::SeqCst)
             {
                 tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    tokio::time::sleep(Duration::from_millis(260)).await;
                     let _ = handle
                         .disconnect(
                             russh::Disconnect::ConnectionLost,
@@ -344,7 +392,7 @@ impl server::Handler for MockTmuxSshHandler {
             if snap.auto_eof_then_exit_on_attach {
                 let st_arc = Arc::clone(&self.state);
                 tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    tokio::time::sleep(Duration::from_millis(260)).await;
                     {
                         let mut st = st_arc.lock().unwrap();
                         if st.destroy_unattached {
@@ -657,6 +705,7 @@ async fn v060_discover_group_inheritance_strict_readonly_kill_identity_and_outco
                     create_if_missing: false,
                     expected_identity: Some(ro_inv.sessions[0].identity.clone()),
                     tmux_version: Some((3, 4)),
+                    intent: TmuxAttachIntent::ManualInitial,
                 }),
                 ..Default::default()
             },
@@ -740,6 +789,8 @@ async fn v060_discover_group_inheritance_strict_readonly_kill_identity_and_outco
             source_session_id: None,
             client_tty: "/dev/pts/3".into(),
             socket_name: None,
+            socket_frozen: false,
+            expected_connection_identity_hash: None,
             on_demand_connect: true,
             accept_new_host_keys: false,
         },
@@ -892,6 +943,7 @@ async fn v060_handshake_agent_forward_decline_bastion_zero_inject_and_eof_exit_l
                     create_if_missing: false,
                     expected_identity: None,
                     tmux_version: Some((3, 4)),
+                    intent: TmuxAttachIntent::ManualInitial,
                 }),
                 ..Default::default()
             },
@@ -926,6 +978,7 @@ async fn v060_handshake_agent_forward_decline_bastion_zero_inject_and_eof_exit_l
                     create_if_missing: false,
                     expected_identity: None,
                     tmux_version: Some((3, 4)),
+                    intent: TmuxAttachIntent::ManualInitial,
                 }),
                 ..Default::default()
             },
@@ -972,6 +1025,7 @@ async fn v060_handshake_agent_forward_decline_bastion_zero_inject_and_eof_exit_l
                     create_if_missing: false,
                     expected_identity: None,
                     tmux_version: None,
+                    intent: TmuxAttachIntent::ManualInitial,
                 }),
                 ..Default::default()
             },
@@ -1027,6 +1081,7 @@ async fn v060_reconnect_verifies_identity_and_blocks_recreated_session_or_legacy
                     create_if_missing: false,
                     expected_identity: None,
                     tmux_version: Some((3, 4)),
+                    intent: TmuxAttachIntent::ManualInitial,
                 }),
                 ..Default::default()
             },
@@ -1129,6 +1184,7 @@ async fn v060_reconnect_verifies_identity_and_blocks_recreated_session_or_legacy
                     create_if_missing: false,
                     expected_identity: None,
                     tmux_version: Some((1, 8)),
+                    intent: TmuxAttachIntent::ManualInitial,
                 }),
                 ..Default::default()
             },
@@ -1176,6 +1232,7 @@ async fn v060_anti_injection_readonly_attach_and_mcp_privacy_isolation() {
                     create_if_missing: false,
                     expected_identity: None,
                     tmux_version: Some((3, 4)),
+                    intent: TmuxAttachIntent::ManualInitial,
                 }),
                 ..Default::default()
             },
@@ -1206,6 +1263,7 @@ async fn v060_anti_injection_readonly_attach_and_mcp_privacy_isolation() {
                     create_if_missing: false,
                     expected_identity: None,
                     tmux_version: Some((3, 4)),
+                    intent: TmuxAttachIntent::ManualInitial,
                 }),
                 ..Default::default()
             },
@@ -1316,6 +1374,768 @@ async fn v060_anti_injection_readonly_attach_and_mcp_privacy_isolation() {
         .unwrap();
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert!(String::from_utf8_lossy(&pty_rx.lock().unwrap()).contains("echo ok"));
+
+    sessions.close_all();
+}
+
+#[tokio::test]
+async fn v060_cr_socket_drift_and_host_address_drift_zero_wrong_target_ops() {
+    let tmp = TempDirGuard::new("v060-cr-drift");
+    let store = setup_store(&tmp.0);
+    let sessions = Arc::new(SessionManager::new());
+
+    let (port_a, _state_a, _, _, execs_a) = start_mock_tmux_ssh(
+        &tmp.0,
+        "srv-a",
+        MockTmuxState {
+            session_id: "$0".into(),
+            session_name: "server_a_sess".into(),
+            server_pid: Some(1111),
+            server_start_time: Some(1700001111),
+            ..Default::default()
+        },
+    )
+    .await;
+    let (port_b, _state_b, _, _, execs_b) = start_mock_tmux_ssh(
+        &tmp.0,
+        "srv-b",
+        MockTmuxState {
+            session_id: "$0".into(),
+            session_name: "server_b_sess".into(),
+            server_pid: Some(2222),
+            server_start_time: Some(1700002222),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let host = save_host(
+        &store,
+        "mutable-host",
+        port_a,
+        HostEnvironment::Prod,
+        HostProtectionMode::Guarded,
+        false,
+        false,
+        None, // default socket (None)
+    );
+
+    // 1. P1-02: Discover `$0` on default socket (`socket_name = None`), then edit host to `socket_name = Some("ops")`.
+    let default_inv = discover_host_tmux(
+        Arc::clone(&store),
+        Arc::clone(&sessions),
+        TmuxDiscoverRequest {
+            host_id: host.id.clone(),
+            source_session_id: None,
+            socket_name: None,
+            on_demand_connect: true,
+            accept_new_host_keys: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(default_inv.socket_name, None);
+    assert_eq!(default_inv.sessions[0].identity.socket_name, None);
+
+    // Mutate host tmux socket to "ops" while keeping host_id and port unchanged
+    let mut updated_input = HostInput {
+        id: Some(host.id.clone()),
+        label: host.label.clone(),
+        address: host.address.clone(),
+        port: host.port,
+        group_id: host.group_id.clone(),
+        environment: host.environment,
+        protection_mode: host.protection_mode,
+        tags: host.tags.clone(),
+        notes: host.notes.clone(),
+        ssh_config: SshConfigData {
+            tmux: Some(TmuxHostConfig {
+                socket_name: Some("ops".into()),
+                ..Default::default()
+            }),
+            ..host.ssh_config.clone()
+        },
+        password: Some("testpw".into()),
+        clear_password: false,
+        proxy_password: None,
+        clear_proxy_password: false,
+        ..Default::default()
+    };
+    store.save_host(&updated_input).unwrap();
+    execs_a.lock().unwrap().clear();
+
+    let kill_drift_err = kill_tmux_session(
+        Arc::clone(&store),
+        Arc::clone(&sessions),
+        TmuxKillSessionRequest {
+            host_id: host.id.clone(),
+            source_session_id: None,
+            expected_identity: default_inv.sessions[0].identity.clone(),
+            confirm_session_name: "server_a_sess".into(),
+            on_demand_connect: true,
+            accept_new_host_keys: false,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(kill_drift_err.to_string().contains("TMUX_SOCKET_CONFIG_DRIFT"));
+
+    let rename_drift_err = rename_tmux_session(
+        Arc::clone(&store),
+        Arc::clone(&sessions),
+        TmuxRenameSessionRequest {
+            host_id: host.id.clone(),
+            source_session_id: None,
+            expected_identity: default_inv.sessions[0].identity.clone(),
+            new_name: "wrong_rename".into(),
+            on_demand_connect: true,
+            accept_new_host_keys: false,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(rename_drift_err.to_string().contains("TMUX_SOCKET_CONFIG_DRIFT"));
+
+    let detach_drift_err = detach_tmux_client(
+        Arc::clone(&store),
+        Arc::clone(&sessions),
+        TmuxDetachClientRequest {
+            host_id: host.id.clone(),
+            source_session_id: None,
+            client_tty: "/dev/pts/3".into(),
+            socket_name: None,
+            socket_frozen: true,
+            expected_connection_identity_hash: Some(default_inv.connection_identity_hash.clone()),
+            on_demand_connect: true,
+            accept_new_host_keys: false,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(detach_drift_err.to_string().contains("TMUX_SOCKET_CONFIG_DRIFT"));
+
+    assert!(
+        execs_a.lock().unwrap().is_empty(),
+        "ZERO remote commands may execute after tmux socket config drift"
+    );
+
+    // 2. P1-03: Open live SSH tab to Server A (port_a), then edit host port -> Server B (port_b).
+    updated_input.ssh_config.tmux = None;
+    store.save_host(&updated_input).unwrap();
+
+    let tab_a = sessions
+        .create_ssh_session(
+            Arc::clone(&store),
+            SshConnectRequest {
+                host_id: Some(host.id.clone()),
+                enable_shell_integration: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    wait_for_state(&sessions, &tab_a.session_id, &[SessionState::Running], 4000).await;
+
+    // Now re-point the SAME host_id to Server B (`port_b`) while `tab_a` remains connected to Server A!
+    updated_input.port = port_b;
+    store.save_host(&updated_input).unwrap();
+    execs_a.lock().unwrap().clear();
+    execs_b.lock().unwrap().clear();
+
+    // 2a. Explicit source_session_id pointing to stale Server A tab MUST fail closed (no fallback!).
+    let stale_src_err = discover_host_tmux(
+        Arc::clone(&store),
+        Arc::clone(&sessions),
+        TmuxDiscoverRequest {
+            host_id: host.id.clone(),
+            source_session_id: Some(tab_a.session_id.clone()),
+            socket_name: None,
+            on_demand_connect: true,
+            accept_new_host_keys: false,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(stale_src_err.to_string().contains("TMUX_CONNECTION_IDENTITY_DRIFT"));
+    assert!(execs_a.lock().unwrap().is_empty(), "Server A must receive 0 execs");
+
+    // 2b. Discovery with source_session_id=None & on_demand_connect=false MUST NOT borrow stale Server A handle!
+    let no_borrow_err = discover_host_tmux(
+        Arc::clone(&store),
+        Arc::clone(&sessions),
+        TmuxDiscoverRequest {
+            host_id: host.id.clone(),
+            source_session_id: None,
+            socket_name: None,
+            on_demand_connect: false,
+            accept_new_host_keys: false,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(no_borrow_err.to_string().contains("TMUX_NO_ACTIVE_SSH_SESSION"));
+    assert!(execs_a.lock().unwrap().is_empty(), "Server A must receive 0 execs");
+
+    // 2c. Discovery with on_demand_connect=true dials NEW Server B cleanly (0 execs on Server A)!
+    let inv_b = discover_host_tmux(
+        Arc::clone(&store),
+        Arc::clone(&sessions),
+        TmuxDiscoverRequest {
+            host_id: host.id.clone(),
+            source_session_id: None,
+            socket_name: None,
+            on_demand_connect: true,
+            accept_new_host_keys: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(inv_b.sessions[0].name, "server_b_sess");
+    assert!(
+        inv_b.sessions[0].flip_attached_session_ids.is_empty(),
+        "stale Server A tab must not be correlated onto Server B"
+    );
+    assert!(execs_a.lock().unwrap().is_empty(), "Server A must still receive 0 execs");
+    assert!(!execs_b.lock().unwrap().is_empty(), "Server B must receive discovery exec");
+
+    // 2d. Killing with old Server A identity fails with TMUX_CONNECTION_IDENTITY_DRIFT and 0 kills anywhere!
+    execs_b.lock().unwrap().clear();
+    let kill_old_host_err = kill_tmux_session(
+        Arc::clone(&store),
+        Arc::clone(&sessions),
+        TmuxKillSessionRequest {
+            host_id: host.id.clone(),
+            source_session_id: None,
+            expected_identity: default_inv.sessions[0].identity.clone(),
+            confirm_session_name: "server_a_sess".into(),
+            on_demand_connect: true,
+            accept_new_host_keys: false,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(kill_old_host_err.to_string().contains("TMUX_CONNECTION_IDENTITY_DRIFT"));
+    assert!(execs_a.lock().unwrap().is_empty());
+    assert!(execs_b.lock().unwrap().is_empty());
+
+    sessions.close_all();
+}
+
+#[tokio::test]
+async fn v060_cr_mcp_privacy_blocks_read_and_inflight_wait_by_known_session_id() {
+    let tmp = TempDirGuard::new("v060-cr-mcp-priv");
+    let store = setup_store(&tmp.0);
+    let mut cfg = store.get_settings().unwrap();
+    cfg.mcp.server_enabled = true;
+    cfg.mcp.approval_policy = "auto".into();
+    cfg.mcp.approval_timeout_secs = 10;
+    store.save_settings(&cfg).unwrap();
+
+    let sessions = Arc::new(SessionManager::new());
+    let sftp = Arc::new(SftpManager::new());
+    let pf = Arc::new(PortForwardManager::new());
+    let mcp = McpRuntime::new(
+        Arc::clone(&store),
+        tmp.0.clone(),
+        Arc::clone(&sessions),
+        Arc::clone(&sftp),
+        Arc::clone(&pf),
+    );
+
+    let fp = "cr-privacy-agent-fp";
+    let caller = McpCallerIdentity {
+        client_name: "PrivAuditAgent".into(),
+        client_version: "1.0.0".into(),
+        transport: "stdio".into(),
+        executable_path: Some("/usr/local/bin/priv-agent".into()),
+        ancestor_chain: vec!["priv-agent".into()],
+        origin: None,
+        fingerprint: fp.into(),
+    };
+    let all_scopes: Vec<String> = ALL_MCP_SCOPES.iter().map(|s| (*s).to_string()).collect();
+    store
+        .upsert_mcp_client("PrivAuditAgent", fp, &all_scopes)
+        .unwrap();
+
+    // 1. Spawn a public local shell; MCP client learns its sessionId and reads output while public.
+    let info = sessions
+        .create_local_session(LocalPtyOptions {
+            shell: Some("/bin/sh".into()),
+            private_mode: false,
+            ..Default::default()
+        })
+        .unwrap();
+    let sid = info.session_id.clone();
+    sessions
+        .send_input(&sid, b"echo PUBLIC_VISIBLE_OK\n".to_vec())
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let pub_read = mcp
+        .handle_rpc(McpControlRpcRequest {
+            method: "tools/call".into(),
+            caller: caller.clone(),
+            params: serde_json::json!({
+                "name": "read_terminal_output",
+                "arguments": { "sessionId": sid }
+            }),
+        })
+        .await;
+    assert!(pub_read.ok, "public session should be readable before privacy toggle");
+
+    // 2. Start an in-flight `wait_for_session` while public, then toggle privacy ON mid-wait!
+    let sessions_toggle = Arc::clone(&sessions);
+    let sid_toggle = sid.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let _ = sessions_toggle.send_input(&sid_toggle, b"echo PRIVATE_SECRET_VALUE\n".to_vec());
+        let _ = sessions_toggle.set_session_private_mode(&sid_toggle, true, false);
+    });
+
+    let wait_started = tokio::time::Instant::now();
+    let wait_res = mcp
+        .handle_rpc(McpControlRpcRequest {
+            method: "tools/call".into(),
+            caller: caller.clone(),
+            params: serde_json::json!({
+                "name": "wait_for_session",
+                "arguments": {
+                    "sessionId": sid,
+                    "until": "exit",
+                    "timeoutSecs": 10
+                }
+            }),
+        })
+        .await;
+    assert!(
+        wait_started.elapsed() < Duration::from_secs(3),
+        "in-flight wait_for_session must wake immediately when privacy mode is enabled"
+    );
+    assert!(!wait_res.ok, "in-flight wait_for_session must fail closed when session turns private");
+    assert_eq!(wait_res.error_code.as_deref(), Some("NOT_FOUND"));
+    assert!(wait_res.result.is_none(), "zero output bytes may be returned after privacy toggle");
+
+    // 3. Subsequent `read_terminal_output` & `wait_for_session` by known sessionId MUST return NOT_FOUND
+    for (tool, args) in [
+        ("read_terminal_output", serde_json::json!({ "sessionId": sid })),
+        (
+            "wait_for_session",
+            serde_json::json!({ "sessionId": sid, "until": "idle", "idleMs": 1000, "timeoutSecs": 2 }),
+        ),
+        ("get_host_stats", serde_json::json!({ "sessionId": sid })),
+    ] {
+        let res = mcp
+            .handle_rpc(McpControlRpcRequest {
+                method: "tools/call".into(),
+                caller: caller.clone(),
+                params: serde_json::json!({
+                    "name": tool,
+                    "arguments": args
+                }),
+            })
+            .await;
+        assert!(!res.ok, "{tool} must fail on private session by known sessionId");
+        assert_eq!(
+            res.error_code.as_deref(),
+            Some("NOT_FOUND"),
+            "{tool} must present private session as NOT_FOUND"
+        );
+    }
+
+    sessions.close_all();
+}
+
+#[tokio::test]
+async fn v060_cr_manual_legacy_attach_and_unfrozen_attach_or_create_recovery_block() {
+    let tmp = TempDirGuard::new("v060-cr-intent");
+    let store = setup_store(&tmp.0);
+    let sessions = Arc::new(SessionManager::new());
+    let sftp = Arc::new(SftpManager::new());
+    let pf = Arc::new(PortForwardManager::new());
+    sessions.set_reconnect_base_delay_ms(50);
+
+    // Part A: Legacy tmux 1.8 manual attach from GUI (with WeakLegacyTmux expected_identity) SUCCEEDS,
+    // while WorkspaceRestore / AutoReconnect / RecoveryOrchestrator are strictly blocked!
+    let (port_18, _state_18, attach_18, _, _) = start_mock_tmux_ssh(
+        &tmp.0,
+        "legacy18-gui",
+        MockTmuxState {
+            version_line: "tmux 1.8".into(),
+            server_pid: None,
+            server_start_time: None,
+            drop_first_attach_unexpectedly: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let host_18 = save_host(
+        &store,
+        "legacy-gui-18",
+        port_18,
+        HostEnvironment::Dev,
+        HostProtectionMode::Standard,
+        false,
+        true,
+        None,
+    );
+    let inv_18 = discover_host_tmux(
+        Arc::clone(&store),
+        Arc::clone(&sessions),
+        TmuxDiscoverRequest {
+            host_id: host_18.id.clone(),
+            source_session_id: None,
+            socket_name: None,
+            on_demand_connect: true,
+            accept_new_host_keys: false,
+        },
+    )
+    .await
+    .unwrap();
+    let weak_id = inv_18.sessions[0].identity.clone();
+    assert_eq!(weak_id.identity_strength, TmuxIdentityStrength::WeakLegacyTmux);
+
+    // A1. WorkspaceRestore with WeakLegacyTmux fails BEFORE dialing!
+    let ws_err = sessions
+        .create_ssh_session(
+            Arc::clone(&store),
+            SshConnectRequest {
+                host_id: Some(host_18.id.clone()),
+                tmux_attach: Some(TmuxAttachConfig {
+                    session_name: "deploy".into(),
+                    session_id: Some("$0".into()),
+                    window_id: None,
+                    socket_name: None,
+                    binary_path: None,
+                    read_only: false,
+                    create_if_missing: false,
+                    expected_identity: Some(weak_id.clone()),
+                    tmux_version: Some((1, 8)),
+                    intent: TmuxAttachIntent::WorkspaceRestore,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let ws_failed = wait_for_state(&sessions, &ws_err.session_id, &[SessionState::Failed], 4000).await;
+    assert_eq!(
+        ws_failed.error_payload.as_ref().map(|p| p.code.as_str()),
+        Some("TMUX_LEGACY_MANUAL_REATTACH_REQUIRED")
+    );
+    assert_eq!(attach_18.load(Ordering::SeqCst), 0);
+
+    // A2. ManualInitial with exact GUI `expected_identity: Some(weak_id)` SUCCEEDS and reaches Running,
+    //     then after unexpected drop stops cleanly (never auto-reattaches, even via RecoveryOrchestrator).
+    let s18_manual = sessions
+        .create_ssh_session(
+            Arc::clone(&store),
+            SshConnectRequest {
+                host_id: Some(host_18.id.clone()),
+                tmux_attach: Some(TmuxAttachConfig {
+                    session_name: "deploy".into(),
+                    session_id: Some("$0".into()),
+                    window_id: None,
+                    socket_name: None,
+                    binary_path: None,
+                    read_only: false,
+                    create_if_missing: false,
+                    expected_identity: Some(weak_id),
+                    tmux_version: Some((1, 8)),
+                    intent: TmuxAttachIntent::ManualInitial,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let running_18 = wait_for_state(&sessions, &s18_manual.session_id, &[SessionState::Running], 4000).await;
+    assert_eq!(running_18.state, SessionState::Running);
+    assert_eq!(attach_18.load(Ordering::SeqCst), 1);
+
+    let dropped_18 = wait_for_state(&sessions, &s18_manual.session_id, &[SessionState::Failed], 4000).await;
+    assert_eq!(
+        dropped_18.error_payload.as_ref().map(|p| p.code.as_str()),
+        Some("TMUX_LEGACY_MANUAL_REATTACH_REQUIRED")
+    );
+    assert_eq!(attach_18.load(Ordering::SeqCst), 1);
+
+    // Part B: AttachOrCreate where post-create identity probe fails BEFORE disconnect, and
+    // another user recreates a same-name session -> RecoveryOrchestrator & AutoReconnect MUST refuse!
+    let (port_aoc, state_aoc, attach_aoc, _, _) = start_mock_tmux_ssh(
+        &tmp.0,
+        "aoc-unfrozen",
+        MockTmuxState {
+            suppress_identity_probes: true,
+            drop_first_attach_unexpectedly: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let host_aoc = save_host(
+        &store,
+        "aoc-host",
+        port_aoc,
+        HostEnvironment::Dev,
+        HostProtectionMode::Standard,
+        false,
+        true,
+        None,
+    );
+    let saoc = sessions
+        .create_ssh_session(
+            Arc::clone(&store),
+            SshConnectRequest {
+                host_id: Some(host_aoc.id.clone()),
+                tmux_attach: Some(TmuxAttachConfig {
+                    session_name: "deploy".into(),
+                    session_id: None,
+                    window_id: None,
+                    socket_name: None,
+                    binary_path: None,
+                    read_only: false,
+                    create_if_missing: true,
+                    expected_identity: None,
+                    tmux_version: None,
+                    intent: TmuxAttachIntent::ManualInitial,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let aoc_failed = wait_for_state(&sessions, &saoc.session_id, &[SessionState::Failed], 4000).await;
+    assert_eq!(
+        aoc_failed.error_payload.as_ref().map(|p| p.code.as_str()),
+        Some("TMUX_AUTO_RECONNECT_REQUIRES_STRONG_IDENTITY")
+    );
+    assert_eq!(attach_aoc.load(Ordering::SeqCst), 1);
+
+    // Simulate another user recreating same-name "deploy" on a restarted server
+    {
+        let mut st = state_aoc.lock().unwrap();
+        st.suppress_identity_probes = false;
+        st.server_pid = Some(9999);
+        st.server_start_time = Some(1700009999);
+        st.session_created = Some(1700010000);
+    }
+
+    // RecoveryOrchestrator MUST skip both unfrozen AttachOrCreate & weak legacy 1.8 sessions!
+    let orchestrator = Arc::new(RecoveryOrchestrator::new(
+        Arc::clone(&store),
+        Arc::clone(&sessions),
+        Arc::clone(&sftp),
+        Arc::clone(&pf),
+    ));
+    orchestrator.set_debounce_window(Duration::from_millis(1));
+    let _ev = orchestrator
+        .run_recovery(RecoveryTrigger::SystemWake, None)
+        .await;
+    assert_eq!(attach_18.load(Ordering::SeqCst), 1, "RecoveryOrchestrator must not reattach legacy 1.8");
+    assert_eq!(attach_aoc.load(Ordering::SeqCst), 1, "RecoveryOrchestrator must not reattach unfrozen AttachOrCreate");
+
+    // Direct non-interactive reconnect MUST also fail closed with TMUX_AUTO_RECONNECT_REQUIRES_STRONG_IDENTITY
+    sessions
+        .reconnect_ssh_session_with_options(Arc::clone(&store), &saoc.session_id, true)
+        .unwrap();
+    let aoc_retry_failed = wait_for_state(&sessions, &saoc.session_id, &[SessionState::Failed], 4000).await;
+    assert_eq!(
+        aoc_retry_failed.error_payload.as_ref().map(|p| p.code.as_str()),
+        Some("TMUX_AUTO_RECONNECT_REQUIRES_STRONG_IDENTITY")
+    );
+    assert_eq!(attach_aoc.load(Ordering::SeqCst), 1);
+
+    sessions.close_all();
+}
+
+#[tokio::test]
+async fn v060_cr_agent_timeout_immediate_exec_exit_and_trzsz_zero_input() {
+    let tmp = TempDirGuard::new("v060-cr-ssh-trzsz");
+    let store = setup_store(&tmp.0);
+    let sessions = Arc::new(SessionManager::new());
+
+    // Part A (P2-01): Exec returns Success then tmux immediately exits with code 1 inside startup window ->
+    // MUST NEVER emit SessionState::Running!
+    let (port_imm, _, _, _, _) = start_mock_tmux_ssh(
+        &tmp.0,
+        "imm-exit",
+        MockTmuxState {
+            immediate_attach_exit_code: Some(1),
+            ..Default::default()
+        },
+    )
+    .await;
+    let host_imm = save_host(
+        &store,
+        "imm-exit-host",
+        port_imm,
+        HostEnvironment::Dev,
+        HostProtectionMode::Standard,
+        false,
+        false,
+        None,
+    );
+    let mut ev_rx = sessions.subscribe_events();
+    let s_imm = sessions
+        .create_ssh_session(
+            Arc::clone(&store),
+            SshConnectRequest {
+                host_id: Some(host_imm.id.clone()),
+                tmux_attach: Some(TmuxAttachConfig {
+                    session_name: "deploy".into(),
+                    session_id: Some("$0".into()),
+                    window_id: None,
+                    socket_name: None,
+                    binary_path: None,
+                    read_only: false,
+                    create_if_missing: false,
+                    expected_identity: None,
+                    tmux_version: Some((3, 4)),
+                    intent: TmuxAttachIntent::ManualInitial,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let mut saw_running = false;
+    let mut saw_failed = false;
+    let mut fail_msg = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(200), ev_rx.recv()).await {
+            Ok(Ok(ev)) if ev.session_id == s_imm.session_id => {
+                if ev.state == SessionState::Running {
+                    saw_running = true;
+                }
+                if ev.state == SessionState::Failed {
+                    saw_failed = true;
+                    fail_msg = ev.error.unwrap_or_default();
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(!saw_running, "immediate tmux startup failure must NEVER emit Running");
+    assert!(saw_failed, "immediate tmux startup failure must transition directly to Failed");
+    assert!(
+        fail_msg.contains("can't find session") || fail_msg.contains("code 1"),
+        "startup error should preserve remote diagnostic output, got: {fail_msg}"
+    );
+
+    // Part B (P2-01): Hanging agent_forward reply MUST abort the channel (0 attach execs sent!)
+    let (port_hang, _, _, _, execs_hang) = start_mock_tmux_ssh(
+        &tmp.0,
+        "af-hang",
+        MockTmuxState {
+            hang_agent_forward_reply: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let host_hang = save_host(
+        &store,
+        "af-hang-host",
+        port_hang,
+        HostEnvironment::Dev,
+        HostProtectionMode::Standard,
+        true,  // agent_forwarding=true -> server hangs reply!
+        false, // auto_reconnect=false
+        None,
+    );
+    let s_hang = sessions
+        .create_ssh_session(
+            Arc::clone(&store),
+            SshConnectRequest {
+                host_id: Some(host_hang.id.clone()),
+                tmux_attach: Some(TmuxAttachConfig {
+                    session_name: "deploy".into(),
+                    session_id: Some("$0".into()),
+                    window_id: None,
+                    socket_name: None,
+                    binary_path: None,
+                    read_only: false,
+                    create_if_missing: false,
+                    expected_identity: None,
+                    tmux_version: Some((3, 4)),
+                    intent: TmuxAttachIntent::ManualInitial,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let failed_hang = wait_for_state(&sessions, &s_hang.session_id, &[SessionState::Failed], 8000).await;
+    assert!(
+        failed_hang
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("agent_forward"),
+        "expected agent_forward timeout error, got: {:?}",
+        failed_hang.error
+    );
+    assert!(
+        !execs_hang
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.contains("attach-session")),
+        "channel must be aborted on agent_forward reply timeout before sending exec"
+    );
+
+    // Part C (P1-06): `::TRZSZ:TRANSFER:` emitted inside tmux attach (both `-r` and writable) MUST
+    // trigger 0 trzsz transfer requests and write 0 bytes to the remote PTY!
+    let (port_trz, _, _, pty_trz, _) = start_mock_tmux_ssh(
+        &tmp.0,
+        "trz-tmux",
+        MockTmuxState {
+            emit_trzsz_on_attach: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let host_trz = save_host(
+        &store,
+        "trz-tmux-host",
+        port_trz,
+        HostEnvironment::Dev,
+        HostProtectionMode::Standard,
+        false,
+        false,
+        None,
+    );
+    let mut trz_rx = sessions.subscribe_trzsz_requests();
+
+    for read_only in [true, false] {
+        let s_trz = sessions
+            .create_ssh_session(
+                Arc::clone(&store),
+                SshConnectRequest {
+                    host_id: Some(host_trz.id.clone()),
+                    tmux_attach: Some(TmuxAttachConfig {
+                        session_name: "deploy".into(),
+                        session_id: Some("$0".into()),
+                        window_id: None,
+                        socket_name: None,
+                        binary_path: None,
+                        read_only,
+                        create_if_missing: false,
+                        expected_identity: None,
+                        tmux_version: Some((3, 4)),
+                        intent: TmuxAttachIntent::ManualInitial,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        wait_for_state(&sessions, &s_trz.session_id, &[SessionState::Running], 4000).await;
+    }
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        trz_rx.try_recv().is_err(),
+        "trzsz transfer request must NEVER fire on tmux-attached sessions"
+    );
+    assert!(
+        pty_trz.lock().unwrap().is_empty(),
+        "trzsz must write ZERO bytes (including cancel frames) to tmux PTY"
+    );
 
     sessions.close_all();
 }

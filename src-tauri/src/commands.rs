@@ -4397,18 +4397,6 @@ pub async fn tmux_kill_session_cmd(
 }
 
 #[tauri::command]
-pub async fn tmux_kill_window_cmd(
-    req: flip_core::tmux::TmuxKillWindowRequest,
-    window: tauri::WebviewWindow,
-    state: State<'_, AppState>,
-) -> Result<flip_core::tmux::TmuxOpResult, FlipErrorPayload> {
-    enforce_tmux_source_session_window(&state.sessions, &window, req.source_session_id.as_deref())?;
-    flip_core::tmux::kill_tmux_window(Arc::clone(&state.store), Arc::clone(&state.sessions), req)
-        .await
-        .map_err(map_err)
-}
-
-#[tauri::command]
 pub fn tmux_detach_session_cmd(
     session_id: String,
     window: tauri::WebviewWindow,

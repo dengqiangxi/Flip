@@ -862,7 +862,6 @@ fn main() {
             commands::tmux_create_window_cmd,
             commands::tmux_detach_client_cmd,
             commands::tmux_kill_session_cmd,
-            commands::tmux_kill_window_cmd,
             commands::tmux_detach_session_cmd,
             commands::search_command_history,
             commands::delete_command_history_entry,

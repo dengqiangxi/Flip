@@ -566,6 +566,7 @@ export const App: React.FC = () => {
           socketName: effectiveTmux.socketName ?? null,
           readOnly: false,
           createIfMissing: true,
+          intent: 'manual_initial',
         });
         return;
       }
@@ -596,6 +597,7 @@ export const App: React.FC = () => {
             readOnly: Boolean(ref.readOnly),
             createIfMissing: false,
             expectedIdentity: ref.expectedIdentity ?? null,
+            intent: 'workspace_restore',
           },
         });
         sessionsRef.current = { ...sessionsRef.current, [info.sessionId]: info };
@@ -636,7 +638,7 @@ export const App: React.FC = () => {
             };
           }),
         );
-        if (oldSessionId) {
+        if (oldSessionId && !oldSessionId.startsWith('pending-tmux-')) {
           void closeSession(oldSessionId).catch(() => {});
         }
       } catch (err) {
@@ -764,11 +766,13 @@ export const App: React.FC = () => {
       }
       const target = estimateViewportGrid();
       if (node.hostId && node.tmuxRestore) {
-        // v0.6.0 Rev.2 P1-1: never blindly auto-attach on Flip restart; restore as a calm
-        // pending confirmation pane so user verifies SSH + tmux identity before reattaching.
-        const { pane } = await spawnLocalPane();
+        // v0.6.0 Rev.2 P1-1 + CR P1-07: Never blindly auto-attach on Flip restart AND never
+        // spawn a live local shell under a remote host title; restore as a pure non-PTY
+        // placeholder pane that persists across consecutive restarts until confirmed.
         return {
-          ...pane,
+          kind: 'pane',
+          id: nextUiId('pane'),
+          sessionId: nextUiId('pending-tmux'),
           title: `${node.tmuxRestore.hostLabel ?? 'SSH'} · tmux:${node.tmuxRestore.sessionName}`,
           pendingTmuxRestore: node.tmuxRestore,
         };
@@ -2234,7 +2238,9 @@ export const App: React.FC = () => {
       if (target) {
         recordClosedTab(target);
         for (const p of collectPanes(target.root)) {
-          void closeSession(p.sessionId);
+          if (!p.sessionId.startsWith('pending-tmux-')) {
+            void closeSession(p.sessionId);
+          }
         }
       }
       setZoomedPaneByTab((prev) => {
@@ -2350,7 +2356,9 @@ export const App: React.FC = () => {
             out.push(tb);
             continue;
           }
-          void closeSession(found.sessionId);
+          if (!found.sessionId.startsWith('pending-tmux-')) {
+            void closeSession(found.sessionId);
+          }
           if (sessionsRef.current[found.sessionId]?.privateMode) {
             setCommandBlocks((prev) => {
               if (!(found.sessionId in prev)) return prev;
@@ -2404,7 +2412,9 @@ export const App: React.FC = () => {
         prev.map((tb) => {
           const found = findPane(tb.root, paneId);
           if (!found) return tb;
-          void closeSession(found.sessionId);
+          if (!found.sessionId.startsWith('pending-tmux-')) {
+            void closeSession(found.sessionId);
+          }
           return {
             ...tb,
             root: replacePaneSession(tb.root, paneId, info.sessionId, info.title),
@@ -2675,7 +2685,9 @@ export const App: React.FC = () => {
       for (const tb of toClose) {
         recordClosedTab(tb);
         for (const pane of collectPanes(tb.root)) {
-          void closeSession(pane.sessionId);
+          if (!pane.sessionId.startsWith('pending-tmux-')) {
+            void closeSession(pane.sessionId);
+          }
         }
       }
       const closedIds = new Set(toClose.map((tb) => tb.id));
@@ -2708,7 +2720,9 @@ export const App: React.FC = () => {
       for (const tb of toClose) {
         recordClosedTab(tb);
         for (const pane of collectPanes(tb.root)) {
-          void closeSession(pane.sessionId);
+          if (!pane.sessionId.startsWith('pending-tmux-')) {
+            void closeSession(pane.sessionId);
+          }
         }
       }
       const closedIds = new Set(toClose.map((tb) => tb.id));

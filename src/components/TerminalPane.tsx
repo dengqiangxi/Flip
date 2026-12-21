@@ -298,6 +298,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   const [inlineSftpOpen, setInlineSftpOpen] = useState(false);
   const [tmuxDrawerOpen, setTmuxDrawerOpen] = useState(false);
   const [statsEnabled, setStatsEnabled] = useState(false);
+  const isPendingTmuxPlaceholder = Boolean(pendingTmuxRestore && !sessionInfo);
 
   useEffect(() => {
     setTmuxDrawerOpen(false);
@@ -567,7 +568,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   const blockLinesRef = useRef<Map<string, { start: number; end?: number }>>(new Map());
 
   useEffect(() => {
-    if (!timelineOpen) return;
+    if (!timelineOpen || isPendingTmuxPlaceholder) return;
     let cancelled = false;
     void getCommandBlocks(sessionId)
       .then((list) => {
@@ -577,7 +578,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [timelineOpen, sessionId, commandBlocks.length]);
+  }, [timelineOpen, sessionId, commandBlocks.length, isPendingTmuxPlaceholder]);
 
   const effectiveBlocks =
     commandBlocks.length >= (hydratedBlocks?.length ?? 0)
@@ -791,6 +792,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   }, []);
 
   useEffect(() => {
+    if (isPendingTmuxPlaceholder) return;
     const host = containerRef.current;
     if (!host) return;
 
@@ -1324,7 +1326,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId]);
+  }, [sessionId, isPendingTmuxPlaceholder]);
 
   useEffect(() => {
     const term = termRef.current;
@@ -1975,7 +1977,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         </div>
       )}
 
-      {pendingTmuxRestore && onConfirmPendingTmuxRestore && (
+      {pendingTmuxRestore && !isPendingTmuxPlaceholder && onConfirmPendingTmuxRestore && (
         <div
           className="pane-banner"
           style={{
@@ -2167,14 +2169,91 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         </div>
       )}
 
-      <div
-        className="terminal-host"
-        ref={containerRef}
-        onMouseUp={handleHostMouseUp}
-        onPaste={(e) => {
-          e.preventDefault();
-        }}
-      />
+      {isPendingTmuxPlaceholder && pendingTmuxRestore ? (
+        <div
+          className="terminal-host"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: 24,
+            background: 'var(--ui-bg)',
+          }}
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <div
+            style={{
+              maxWidth: 460,
+              width: '100%',
+              padding: 18,
+              borderRadius: 10,
+              border: '1px solid var(--ui-border)',
+              background: 'var(--ui-surface)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 10,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <strong style={{ fontSize: 13.5 }}>
+                {t('tmux.pendingRestoreTitle')}
+              </strong>
+              <span className="mini-tag mono-xs">
+                tmux:{pendingTmuxRestore.sessionName}
+              </span>
+              {pendingTmuxRestore.socketName && (
+                <span className="mini-tag mono-xs">-L {pendingTmuxRestore.socketName}</span>
+              )}
+              {pendingTmuxRestore.readOnly && (
+                <span className="mini-tag">{t('tmux.readOnlyBadge')}</span>
+              )}
+            </div>
+            {pendingTmuxRestore.hostLabel && (
+              <div className="mono-xs muted-text">
+                {pendingTmuxRestore.hostLabel}
+                {pendingTmuxRestore.sessionId ? ` (${pendingTmuxRestore.sessionId})` : ''}
+              </div>
+            )}
+            <div className="muted-text" style={{ fontSize: 12, lineHeight: 1.5 }}>
+              {t('tmux.pendingRestoreDesc')}
+            </div>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 4 }}>
+              {onConfirmPendingTmuxRestore && (
+                <button
+                  type="button"
+                  className="btn-primary btn-xs"
+                  onClick={() => onConfirmPendingTmuxRestore(paneId, pendingTmuxRestore)}
+                >
+                  {t('tmux.reattach')}
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn-secondary btn-xs"
+                onClick={() => setTmuxDrawerOpen(true)}
+              >
+                {t('tmux.manageTmux')}
+              </button>
+              <button
+                type="button"
+                className="btn-ghost btn-xs"
+                onClick={() => onClosePane(paneId)}
+              >
+                {t('pane.close')}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div
+          className="terminal-host"
+          ref={containerRef}
+          onMouseUp={handleHostMouseUp}
+          onPaste={(e) => {
+            e.preventDefault();
+          }}
+        />
+      )}
 
       {scrolledUp && !isEnded && (
         <button
@@ -2545,7 +2624,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           mode="drawer"
           hostId={(sessionInfo?.hostId ?? pendingTmuxRestore?.hostId)!}
           hostLabel={sessionInfo?.title ?? pendingTmuxRestore?.hostLabel ?? undefined}
-          sourceSessionId={isSsh && sessionInfo?.hostId ? sessionId : null}
+          sourceSessionId={isSsh && sessionInfo?.hostId && sessionInfo.state === 'running' ? sessionId : null}
           sourcePrivateMode={Boolean(sessionInfo?.privateMode)}
           socketName={sessionInfo?.tmuxBinding?.socketName ?? pendingTmuxRestore?.socketName ?? null}
           t={t}

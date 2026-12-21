@@ -883,6 +883,12 @@ pub fn resolve_mcp_targets(
             let label_arg = args.get("label").and_then(|v| v.as_str());
             let group_arg = args.get("group").and_then(|v| v.as_str());
             let reuse_sid_arg = args.get("reuseSessionId").and_then(|v| v.as_str());
+            if let Some(rsid) = reuse_sid_arg
+                && let Ok(s) = sessions.get_session(rsid)
+                && s.private_mode
+            {
+                return Err(("NOT_FOUND", format!("session '{rsid}' not found")));
+            }
             let inferred_host_id: Option<String> = if host_id_arg.is_none()
                 && label_arg.is_none()
                 && let Some(rsid) = reuse_sid_arg
@@ -922,6 +928,11 @@ pub fn resolve_mcp_targets(
                 return Err(("INVALID_ARGUMENT", "missing sessionId".into()));
             };
             if let Ok(info) = sessions.get_session(sid) {
+                // v0.6.0 CR P1-04: Private sessions are completely invisible to MCP even when the
+                // client already knew the sessionId before privacy mode was enabled.
+                if info.private_mode {
+                    return Err(("NOT_FOUND", format!("session '{sid}' not found")));
+                }
                 let (env, prot) = resolve_session_risk(&info, host_gov);
                 let is_local = info.kind == SessionKind::Local && info.host_id.is_none();
                 let forced_policy = forced_policy_for_host_id(client, info.host_id.as_deref(), &ctx);
@@ -954,6 +965,9 @@ pub fn resolve_mcp_targets(
                 out.total_matched = explicit_sids.len();
                 for sid in explicit_sids {
                     if let Ok(info) = sessions.get_session(&sid) {
+                        if info.private_mode {
+                            return Err(("NOT_FOUND", format!("session '{sid}' not found")));
+                        }
                         let (env, prot) = resolve_session_risk(&info, host_gov);
                         let is_local = info.kind == SessionKind::Local && info.host_id.is_none();
                         let forced_policy =

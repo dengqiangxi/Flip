@@ -52,7 +52,6 @@ import type {
   TmuxDiscoverRequest,
   TmuxHostInventory,
   TmuxKillSessionRequest,
-  TmuxKillWindowRequest,
   TmuxOpResult,
   TmuxRenameSessionRequest,
   ExternalMcpToolCallResult,
@@ -570,10 +569,6 @@ export function tmuxDetachClient(req: TmuxDetachClientRequest): Promise<TmuxOpRe
 
 export function tmuxKillSession(req: TmuxKillSessionRequest): Promise<TmuxOpResult> {
   return invoke<TmuxOpResult>('tmux_kill_session_cmd', { req });
-}
-
-export function tmuxKillWindow(req: TmuxKillWindowRequest): Promise<TmuxOpResult> {
-  return invoke<TmuxOpResult>('tmux_kill_window_cmd', { req });
 }
 
 export function tmuxDetachSession(sessionId: string): Promise<void> {

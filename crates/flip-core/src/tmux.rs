@@ -112,6 +112,36 @@ impl TmuxSessionIdentity {
             false
         }
     }
+
+    /// Live verification for explicit human-initiated actions (manual initial attach from drawer
+    /// or live mutation on legacy `tmux < 2.1`): requires `matches_live` when Strong, or exact
+    /// connection hash + socket + `$id` + `session_created` + `session_name` when WeakLegacyTmux.
+    /// NEVER used for unattended auto-reconnect or workspace restore (v0.6.0 CR P1-05).
+    pub fn matches_live_manual(&self, live: &TmuxSessionIdentity) -> bool {
+        if self.identity_strength == TmuxIdentityStrength::Strong {
+            self.matches_live(live)
+        } else {
+            self.connection_identity_hash == live.connection_identity_hash
+                && self.socket_name == live.socket_name
+                && self.session_id == live.session_id
+                && self.session_created == live.session_created
+                && self.session_name == live.session_name
+        }
+    }
+}
+
+/// Distinguishes explicit human selection from unattended recovery/workspace restore so legacy
+/// tmux (< 2.1) can be manually attached while auto-recovery strictly requires frozen Strong identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TmuxAttachIntent {
+    /// Human picked a session explicitly in the tmux drawer or triggered host auto-attach.
+    #[default]
+    ManualInitial,
+    /// Restoring a persisted workspace tab or manually clicking reconnect on an existing tab.
+    WorkspaceRestore,
+    /// Unattended automatic reconnect (network drop retry or sleep/wake recovery).
+    AutoReconnect,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -153,6 +183,8 @@ pub struct TmuxAttachConfig {
     pub expected_identity: Option<TmuxSessionIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tmux_version: Option<(u32, u32)>,
+    #[serde(default)]
+    pub intent: TmuxAttachIntent,
 }
 
 /// Runtime metadata exposed on `SessionInfo` / `SessionEvent` for a `tmux`-attached Flip tab.
@@ -406,6 +438,12 @@ pub struct TmuxDetachClientRequest {
     pub client_tty: String,
     #[serde(default)]
     pub socket_name: Option<String>,
+    /// When `true`, `socket_name` (including `None` for the default socket) is frozen from the
+    /// loaded inventory and MUST NOT silently re-inherit a changed host/group socket (CR P1-02).
+    #[serde(default)]
+    pub socket_frozen: bool,
+    #[serde(default)]
+    pub expected_connection_identity_hash: Option<String>,
     #[serde(default)]
     pub on_demand_connect: bool,
     #[serde(default)]
@@ -421,20 +459,6 @@ pub struct TmuxKillSessionRequest {
     pub expected_identity: TmuxSessionIdentity,
     /// Must match live `session_name` unless renamed (verified alongside immutable `$id` + server identity).
     pub confirm_session_name: String,
-    #[serde(default)]
-    pub on_demand_connect: bool,
-    #[serde(default)]
-    pub accept_new_host_keys: bool,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TmuxKillWindowRequest {
-    pub host_id: String,
-    #[serde(default)]
-    pub source_session_id: Option<String>,
-    pub expected_identity: TmuxSessionIdentity,
-    pub window_id: String,
     #[serde(default)]
     pub on_demand_connect: bool,
     #[serde(default)]
@@ -961,19 +985,6 @@ pub fn build_kill_session_command(
     Ok(format!(
         r#"{preamble}; "$TMUX_BIN"{sock} kill-session -t {}"#,
         shell_escape_single_quoted(&valid_sid)
-    ))
-}
-
-pub fn build_kill_window_command(
-    binary_path: Option<&str>,
-    socket_name: Option<&str>,
-    window_id: &str,
-) -> FlipResult<String> {
-    let valid_wid = validate_tmux_window_id(window_id)?;
-    let (preamble, sock) = build_tmux_preamble(binary_path, socket_name)?;
-    Ok(format!(
-        r#"{preamble}; "$TMUX_BIN"{sock} kill-window -t {}"#,
-        shell_escape_single_quoted(&valid_wid)
     ))
 }
 
@@ -1526,21 +1537,48 @@ async fn acquire_host_ssh_handle(
     store: &Arc<Store>,
     sessions: &Arc<SessionManager>,
     host_id: &str,
+    expected_conn_hash: &str,
     source_session_id: Option<&str>,
     on_demand_connect: bool,
     accept_new_host_keys: bool,
     timeout: Duration,
 ) -> FlipResult<AcquiredTmuxHandle> {
     // 1. Explicit source_session_id (e.g. opened from inside a specific tab, including private tabs):
-    //    strictly verify it belongs to `host_id` and borrow ONLY that session's handle.
-    if let Some(sid) = source_session_id
-        && let Ok(info) = sessions.get_session(sid)
-        && info.kind == SessionKind::Ssh
-        && info.state == SessionState::Running
-        && info.host_id.as_deref() == Some(host_id)
-        && let Some(h) = sessions.get_ssh_handle(sid)
-        && !h.is_closed()
-    {
+    //    strictly verify it is running, belongs to `host_id`, AND its frozen connect-time
+    //    connection identity hash matches the host's current connection identity (CR P1-03).
+    //    Fail closed if missing, closed, wrong host, or drifted — NEVER fall back to another handle!
+    if let Some(sid) = source_session_id {
+        let Ok(info) = sessions.get_session(sid) else {
+            return Err(FlipError::PolicyDenied {
+                code: "TMUX_SOURCE_SESSION_UNAVAILABLE".into(),
+                stage: "tmux".into(),
+                message: "Source SSH session is no longer available. Reconnect or refresh before managing tmux.".into(),
+            });
+        };
+        if info.kind != SessionKind::Ssh
+            || info.state != SessionState::Running
+            || info.host_id.as_deref() != Some(host_id)
+        {
+            return Err(FlipError::PolicyDenied {
+                code: "TMUX_SOURCE_SESSION_UNAVAILABLE".into(),
+                stage: "tmux".into(),
+                message: "Source SSH session is no longer running for this host. Reconnect or refresh before managing tmux.".into(),
+            });
+        }
+        let Some(h) = sessions.get_ssh_handle(sid).filter(|h| !h.is_closed()) else {
+            return Err(FlipError::PolicyDenied {
+                code: "TMUX_SOURCE_SESSION_UNAVAILABLE".into(),
+                stage: "tmux".into(),
+                message: "Source SSH transport is closed. Reconnect before managing tmux.".into(),
+            });
+        };
+        if sessions.get_ssh_connected_identity_hash(sid).as_deref() != Some(expected_conn_hash) {
+            return Err(FlipError::PolicyDenied {
+                code: "TMUX_CONNECTION_IDENTITY_DRIFT".into(),
+                stage: "tmux".into(),
+                message: "Host SSH connection settings changed after this terminal was opened. Reconnect to the updated host before managing tmux.".into(),
+            });
+        }
         return Ok(AcquiredTmuxHandle {
             handle: h,
             is_owned: false,
@@ -1549,8 +1587,11 @@ async fn acquire_host_ssh_handle(
         });
     }
 
-    // 2. Otherwise borrow any live NON-PRIVATE SSH handle for this host.
-    if let Some((_, _, h)) = sessions.get_non_private_ssh_handle_for_host(host_id) {
+    // 2. Otherwise borrow ONLY a live NON-PRIVATE SSH handle whose connect-time identity hash
+    //    matches the host's current `expected_conn_hash` (CR P1-03: never reuse a stale pre-edit handle!).
+    if let Some((_, _, h)) =
+        sessions.get_non_private_ssh_handle_for_host_with_identity(host_id, expected_conn_hash)
+    {
         return Ok(AcquiredTmuxHandle {
             handle: h,
             is_owned: false,
@@ -1564,7 +1605,7 @@ async fn acquire_host_ssh_handle(
         return Err(FlipError::PolicyDenied {
             code: "TMUX_NO_ACTIVE_SSH_SESSION".into(),
             stage: "tmux".into(),
-            message: "No active non-private SSH session for this host. Open a terminal or enable on-demand probe.".into(),
+            message: "No active non-private SSH session matching the current host settings. Open a terminal or enable on-demand probe.".into(),
         });
     }
 
@@ -1730,6 +1771,13 @@ pub fn ensure_host_allows_tmux_attach(store: &Store, host_id: &str) -> FlipResul
     Ok(())
 }
 
+fn normalize_opt_socket_name(raw: Option<&str>) -> FlipResult<Option<String>> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(validate_tmux_socket_name)
+        .transpose()
+}
+
 fn resolve_effective_tmux_host_params(
     store: &Store,
     host_id: &str,
@@ -1744,20 +1792,56 @@ fn resolve_effective_tmux_host_params(
         .filter(|s| !s.is_empty())
         .map(validate_tmux_binary_path)
         .transpose()?;
-    let socket_raw = socket_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            merged
-                .tmux
-                .as_ref()
-                .and_then(|t| t.socket_name.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        });
-    let socket_name = socket_raw.map(validate_tmux_socket_name).transpose()?;
+    let configured_socket = normalize_opt_socket_name(
+        merged.tmux.as_ref().and_then(|t| t.socket_name.as_deref()),
+    )?;
+    let socket_name = match normalize_opt_socket_name(socket_override)? {
+        Some(explicit) => Some(explicit),
+        None => configured_socket,
+    };
     let conn_hash = ConnectionIdentitySnapshot::for_host(store, host_id)?.identity_hash;
     Ok((binary_path, socket_name, conn_hash))
+}
+
+/// Resolve mutation parameters for an operation bound to a frozen `expected_identity` (CR P1-02).
+/// Treats `expected.socket_name == None` as the explicit default tmux socket (NEVER re-inheriting
+/// a newly configured host/group socket), verifies both connection identity and configured socket
+/// have not drifted, and returns the exact frozen socket for BOTH verification and execution.
+fn resolve_tmux_mutation_params(
+    store: &Store,
+    host_id: &str,
+    expected: &TmuxSessionIdentity,
+) -> FlipResult<(Option<String>, Option<String>, String)> {
+    let merged = store.resolve_merged_host_config(host_id)?;
+    let binary_path = merged
+        .tmux
+        .as_ref()
+        .and_then(|t| t.binary_path.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(validate_tmux_binary_path)
+        .transpose()?;
+    let configured_socket = normalize_opt_socket_name(
+        merged.tmux.as_ref().and_then(|t| t.socket_name.as_deref()),
+    )?;
+    let frozen_socket = normalize_opt_socket_name(expected.socket_name.as_deref())?;
+    let conn_hash = ConnectionIdentitySnapshot::for_host(store, host_id)?.identity_hash;
+
+    if expected.connection_identity_hash != conn_hash {
+        return Err(FlipError::PolicyDenied {
+            code: "TMUX_CONNECTION_IDENTITY_DRIFT".into(),
+            stage: "tmux".into(),
+            message: "Host SSH connection identity changed since the tmux list was loaded. Refresh before retrying.".into(),
+        });
+    }
+    if frozen_socket != configured_socket {
+        return Err(FlipError::PolicyDenied {
+            code: "TMUX_SOCKET_CONFIG_DRIFT".into(),
+            stage: "tmux".into(),
+            message: "Host tmux socket configuration changed since the tmux list was loaded. Refresh before retrying.".into(),
+        });
+    }
+    Ok((binary_path, frozen_socket, conn_hash))
 }
 
 /// Best-effort single-exec discovery of a remote host's `tmux` sessions, windows, panes & clients.
@@ -1776,6 +1860,7 @@ pub async fn discover_host_tmux(
         &store,
         &sessions,
         &req.host_id,
+        &conn_hash,
         req.source_session_id.as_deref(),
         req.on_demand_connect,
         req.accept_new_host_keys,
@@ -1855,6 +1940,12 @@ pub async fn discover_host_tmux(
         if fs.host_id.as_deref() != Some(merged.host_id.as_str()) {
             continue;
         }
+        // Ignore stale tabs whose connect-time SSH identity no longer matches current host config.
+        if sessions.get_ssh_connected_identity_hash(&fs.session_id).as_deref()
+            != Some(conn_hash.as_str())
+        {
+            continue;
+        }
         // Privacy isolation (P1-6): never expose another private session across tabs.
         if fs.private_mode && source_sid != Some(fs.session_id.as_str()) {
             continue;
@@ -1906,6 +1997,7 @@ pub async fn create_tmux_session(
         &store,
         &sessions,
         &req.host_id,
+        &conn_hash,
         req.source_session_id.as_deref(),
         req.on_demand_connect,
         req.accept_new_host_keys,
@@ -2023,6 +2115,7 @@ pub async fn create_tmux_session(
 async fn verify_expected_identity_before_mutation(
     handle: &Arc<client::Handle<FlipSshHandler>>,
     binary_path: Option<&str>,
+    frozen_socket: Option<&str>,
     expected: &TmuxSessionIdentity,
     current_conn_hash: &str,
 ) -> FlipResult<(TmuxSessionIdentity, Option<(u32, u32)>)> {
@@ -2036,7 +2129,7 @@ async fn verify_expected_identity_before_mutation(
     match probe_tmux_identity_on_handle(
         handle,
         binary_path,
-        expected.socket_name.as_deref(),
+        frozen_socket,
         &expected.session_id,
         current_conn_hash,
         DEFAULT_TMUX_IDENTITY_PROBE_TIMEOUT,
@@ -2048,18 +2141,7 @@ async fn verify_expected_identity_before_mutation(
             version,
             ..
         } => {
-            // For strong identities, require exact match on server_pid/server_start_time/session_id/session_created.
-            // For legacy tmux (< 2.1, weak identity), require connection hash + socket + session_id + session_created + session_name.
-            let matched = if expected.identity_strength == TmuxIdentityStrength::Strong {
-                expected.matches_live(&live)
-            } else {
-                expected.connection_identity_hash == live.connection_identity_hash
-                    && expected.socket_name == live.socket_name
-                    && expected.session_id == live.session_id
-                    && expected.session_created == live.session_created
-                    && expected.session_name == live.session_name
-            };
-            if !matched {
+            if !expected.matches_live_manual(&live) {
                 return Err(FlipError::PolicyDenied {
                     code: "TMUX_SESSION_IDENTITY_MISMATCH".into(),
                     stage: "tmux".into(),
@@ -2089,16 +2171,14 @@ pub async fn rename_tmux_session(
 ) -> FlipResult<TmuxOpResult> {
     ensure_host_allows_tmux_mutation(&store, &req.host_id, "rename_session")?;
     validate_tmux_session_name(&req.new_name)?;
-    let (binary_path, socket_name, conn_hash) = resolve_effective_tmux_host_params(
-        &store,
-        &req.host_id,
-        req.expected_identity.socket_name.as_deref(),
-    )?;
+    let (binary_path, frozen_socket, conn_hash) =
+        resolve_tmux_mutation_params(&store, &req.host_id, &req.expected_identity)?;
 
     let acquired = acquire_host_ssh_handle(
         &store,
         &sessions,
         &req.host_id,
+        &conn_hash,
         req.source_session_id.as_deref(),
         req.on_demand_connect,
         req.accept_new_host_keys,
@@ -2109,6 +2189,7 @@ pub async fn rename_tmux_session(
     if let Err(e) = verify_expected_identity_before_mutation(
         &acquired.handle,
         binary_path.as_deref(),
+        frozen_socket.as_deref(),
         &req.expected_identity,
         &conn_hash,
     )
@@ -2120,7 +2201,7 @@ pub async fn rename_tmux_session(
 
     let cmd = build_rename_session_command(
         binary_path.as_deref(),
-        socket_name.as_deref(),
+        frozen_socket.as_deref(),
         &req.expected_identity.session_id,
         &req.new_name,
     )?;
@@ -2168,16 +2249,14 @@ pub async fn create_tmux_window(
     req: TmuxCreateWindowRequest,
 ) -> FlipResult<TmuxOpResult> {
     ensure_host_allows_tmux_mutation(&store, &req.host_id, "create_window")?;
-    let (binary_path, socket_name, conn_hash) = resolve_effective_tmux_host_params(
-        &store,
-        &req.host_id,
-        req.expected_identity.socket_name.as_deref(),
-    )?;
+    let (binary_path, frozen_socket, conn_hash) =
+        resolve_tmux_mutation_params(&store, &req.host_id, &req.expected_identity)?;
 
     let acquired = acquire_host_ssh_handle(
         &store,
         &sessions,
         &req.host_id,
+        &conn_hash,
         req.source_session_id.as_deref(),
         req.on_demand_connect,
         req.accept_new_host_keys,
@@ -2188,6 +2267,7 @@ pub async fn create_tmux_window(
     let (_, version) = match verify_expected_identity_before_mutation(
         &acquired.handle,
         binary_path.as_deref(),
+        frozen_socket.as_deref(),
         &req.expected_identity,
         &conn_hash,
     )
@@ -2202,7 +2282,7 @@ pub async fn create_tmux_window(
 
     let cmd = match build_create_window_command(
         binary_path.as_deref(),
-        socket_name.as_deref(),
+        frozen_socket.as_deref(),
         &req.expected_identity.session_id,
         req.window_name.as_deref(),
         req.start_dir.as_deref(),
@@ -2260,8 +2340,52 @@ pub async fn detach_tmux_client(
 ) -> FlipResult<TmuxOpResult> {
     ensure_host_allows_tmux_mutation(&store, &req.host_id, "detach_client")?;
     validate_tmux_client_tty(&req.client_tty)?;
-    let (binary_path, socket_name, _) =
-        resolve_effective_tmux_host_params(&store, &req.host_id, req.socket_name.as_deref())?;
+    let (binary_path, socket_name, conn_hash) = if req.socket_frozen {
+        let merged = store.resolve_merged_host_config(&req.host_id)?;
+        let bin = merged
+            .tmux
+            .as_ref()
+            .and_then(|t| t.binary_path.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(validate_tmux_binary_path)
+            .transpose()?;
+        let configured_socket = normalize_opt_socket_name(
+            merged.tmux.as_ref().and_then(|t| t.socket_name.as_deref()),
+        )?;
+        let frozen_socket = normalize_opt_socket_name(req.socket_name.as_deref())?;
+        let hash = ConnectionIdentitySnapshot::for_host(&store, &req.host_id)?.identity_hash;
+        if let Some(ref exp_hash) = req.expected_connection_identity_hash
+            && exp_hash != &hash
+        {
+            return Err(FlipError::PolicyDenied {
+                code: "TMUX_CONNECTION_IDENTITY_DRIFT".into(),
+                stage: "tmux".into(),
+                message: "Host SSH connection identity changed since the tmux list was loaded. Refresh before retrying.".into(),
+            });
+        }
+        if frozen_socket != configured_socket {
+            return Err(FlipError::PolicyDenied {
+                code: "TMUX_SOCKET_CONFIG_DRIFT".into(),
+                stage: "tmux".into(),
+                message: "Host tmux socket configuration changed since the tmux list was loaded. Refresh before retrying.".into(),
+            });
+        }
+        (bin, frozen_socket, hash)
+    } else {
+        let (bin, sock, hash) =
+            resolve_effective_tmux_host_params(&store, &req.host_id, req.socket_name.as_deref())?;
+        if let Some(ref exp_hash) = req.expected_connection_identity_hash
+            && exp_hash != &hash
+        {
+            return Err(FlipError::PolicyDenied {
+                code: "TMUX_CONNECTION_IDENTITY_DRIFT".into(),
+                stage: "tmux".into(),
+                message: "Host SSH connection identity changed since the tmux list was loaded. Refresh before retrying.".into(),
+            });
+        }
+        (bin, sock, hash)
+    };
 
     let cmd = build_detach_client_command(
         binary_path.as_deref(),
@@ -2272,6 +2396,7 @@ pub async fn detach_tmux_client(
         &store,
         &sessions,
         &req.host_id,
+        &conn_hash,
         req.source_session_id.as_deref(),
         req.on_demand_connect,
         req.accept_new_host_keys,
@@ -2323,16 +2448,14 @@ pub async fn kill_tmux_session(
     req: TmuxKillSessionRequest,
 ) -> FlipResult<TmuxOpResult> {
     ensure_host_allows_tmux_mutation(&store, &req.host_id, "kill_session")?;
-    let (binary_path, socket_name, conn_hash) = resolve_effective_tmux_host_params(
-        &store,
-        &req.host_id,
-        req.expected_identity.socket_name.as_deref(),
-    )?;
+    let (binary_path, frozen_socket, conn_hash) =
+        resolve_tmux_mutation_params(&store, &req.host_id, &req.expected_identity)?;
 
     let acquired = acquire_host_ssh_handle(
         &store,
         &sessions,
         &req.host_id,
+        &conn_hash,
         req.source_session_id.as_deref(),
         req.on_demand_connect,
         req.accept_new_host_keys,
@@ -2340,10 +2463,11 @@ pub async fn kill_tmux_session(
     )
     .await?;
 
-    // Strict live identity re-verification before destructive kill (P1-1).
+    // Strict live identity re-verification before destructive kill (P1-1 + CR P1-02).
     let (live, _) = match verify_expected_identity_before_mutation(
         &acquired.handle,
         binary_path.as_deref(),
+        frozen_socket.as_deref(),
         &req.expected_identity,
         &conn_hash,
     )
@@ -2371,7 +2495,7 @@ pub async fn kill_tmux_session(
 
     let cmd = build_kill_session_command(
         binary_path.as_deref(),
-        socket_name.as_deref(),
+        frozen_socket.as_deref(),
         &live.session_id,
     )?;
     let (_tx, rx) = watch::channel(false);
@@ -2405,85 +2529,6 @@ pub async fn kill_tmux_session(
                 out.stderr
                     .trim()
                     .non_empty_or(out.error.as_deref().unwrap_or("tmux kill-session failed")),
-            ),
-        },
-        error_code: match op_status {
-            TmuxOpStatus::Succeeded => None,
-            TmuxOpStatus::OutcomeUnknown => Some("TMUX_OUTCOME_UNKNOWN".into()),
-            TmuxOpStatus::Failed => Some("TMUX_OP_FAILED".into()),
-        },
-    })
-}
-
-pub async fn kill_tmux_window(
-    store: Arc<Store>,
-    sessions: Arc<SessionManager>,
-    req: TmuxKillWindowRequest,
-) -> FlipResult<TmuxOpResult> {
-    ensure_host_allows_tmux_mutation(&store, &req.host_id, "kill_window")?;
-    validate_tmux_window_id(&req.window_id)?;
-    let (binary_path, socket_name, conn_hash) = resolve_effective_tmux_host_params(
-        &store,
-        &req.host_id,
-        req.expected_identity.socket_name.as_deref(),
-    )?;
-
-    let acquired = acquire_host_ssh_handle(
-        &store,
-        &sessions,
-        &req.host_id,
-        req.source_session_id.as_deref(),
-        req.on_demand_connect,
-        req.accept_new_host_keys,
-        DEFAULT_TMUX_CONTROL_TIMEOUT,
-    )
-    .await?;
-
-    if let Err(e) = verify_expected_identity_before_mutation(
-        &acquired.handle,
-        binary_path.as_deref(),
-        &req.expected_identity,
-        &conn_hash,
-    )
-    .await
-    {
-        acquired.release().await;
-        return Err(e);
-    }
-
-    let cmd = build_kill_window_command(
-        binary_path.as_deref(),
-        socket_name.as_deref(),
-        &req.window_id,
-    )?;
-    let (_tx, rx) = watch::channel(false);
-    let sub = AtomicBool::new(false);
-    let out = run_ssh_exec_command(
-        &acquired.handle,
-        &cmd,
-        DEFAULT_TMUX_CONTROL_TIMEOUT,
-        MAX_TMUX_CONTROL_BYTES,
-        false,
-        rx,
-        &sub,
-    )
-    .await;
-    acquired.release().await;
-
-    let op_status = map_exec_status_to_tmux_op(out.status);
-    Ok(TmuxOpResult {
-        status: op_status,
-        outcome_unknown: op_status == TmuxOpStatus::OutcomeUnknown,
-        created_identity: None,
-        message: match op_status {
-            TmuxOpStatus::Succeeded => Some(format!("Killed tmux window {}", req.window_id)),
-            TmuxOpStatus::OutcomeUnknown => Some(
-                "Connection lost or timed out after submitting tmux kill-window; refresh to confirm remote state.".into(),
-            ),
-            TmuxOpStatus::Failed => Some(
-                out.stderr
-                    .trim()
-                    .non_empty_or(out.error.as_deref().unwrap_or("tmux kill-window failed")),
             ),
         },
         error_code: match op_status {
@@ -2713,6 +2758,7 @@ mod tests {
             create_if_missing: false,
             expected_identity: None,
             tmux_version: Some((3, 4)),
+            intent: TmuxAttachIntent::ManualInitial,
         })
         .unwrap();
         assert!(ro_cmd.contains("attach-session -r -E -t '$0'"));
@@ -2728,6 +2774,7 @@ mod tests {
             create_if_missing: false,
             expected_identity: None,
             tmux_version: Some((3, 4)),
+            intent: TmuxAttachIntent::ManualInitial,
         })
         .unwrap();
         assert!(rw_cmd.contains("-L 'ops' attach-session -t '$0' \\; select-window -t '@2'"));

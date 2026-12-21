@@ -236,6 +236,7 @@ enum SessionTransport {
         generation: Arc<AtomicU64>,
         request: Mutex<SshConnectRequest>,
         ssh_handle: Mutex<Option<Arc<client::Handle<FlipSshHandler>>>>,
+        connected_identity_hash: Mutex<Option<String>>,
         chain_guard: Mutex<Option<Arc<JumpChainGuard>>>,
     },
 }
@@ -920,6 +921,8 @@ impl SessionManager {
             }
             rt.osc_tracker.lock().unwrap().clear_blocks();
             rt.logs.lock().unwrap().clear();
+            // Immediately wake any in-flight `wait_for_session` so privacy takes effect without leaking tail output (CR P1-04).
+            rt.status_notify.notify_waiters();
         }
         Ok(rt.info.lock().unwrap().clone())
     }
@@ -1137,6 +1140,18 @@ impl SessionManager {
         }
     }
 
+    /// Return the connect-time frozen `ConnectionIdentitySnapshot` hash for an active SSH session (CR P1-03).
+    pub fn get_ssh_connected_identity_hash(&self, session_id: &str) -> Option<String> {
+        let rt = self.get_runtime(session_id).ok()?;
+        match &rt.transport {
+            SessionTransport::Ssh {
+                connected_identity_hash,
+                ..
+            } => connected_identity_hash.lock().unwrap().clone(),
+            SessionTransport::Local { .. } | SessionTransport::Serial { .. } => None,
+        }
+    }
+
     /// Return the monotonic SSH connection generation for an SSH session (used to detect
     /// reconnect/re-binding drift in frozen cluster targets).
     pub fn get_ssh_generation(&self, session_id: &str) -> Option<u64> {
@@ -1268,6 +1283,46 @@ impl SessionManager {
         None
     }
 
+    /// Return a live, NON-PRIVATE SSH handle for `host_id` whose connect-time frozen identity hash
+    /// strictly matches `expected_identity_hash` (CR P1-03).
+    /// Prevents borrowing an open connection to Server A after host record `host_id` was edited to Server B.
+    pub fn get_non_private_ssh_handle_for_host_with_identity(
+        &self,
+        host_id: &str,
+        expected_identity_hash: &str,
+    ) -> Option<(String, u64, Arc<client::Handle<FlipSshHandler>>)> {
+        let candidates: Vec<Arc<SessionRuntime>> = {
+            let map = self.sessions.lock().unwrap();
+            map.values().cloned().collect()
+        };
+        for rt in candidates {
+            let (matches_host, sid) = {
+                let info = rt.info.lock().unwrap();
+                (
+                    info.kind == SessionKind::Ssh
+                        && info.state == SessionState::Running
+                        && !info.private_mode
+                        && info.host_id.as_deref() == Some(host_id),
+                    info.session_id.clone(),
+                )
+            };
+            if matches_host
+                && let SessionTransport::Ssh {
+                    ssh_handle,
+                    connected_identity_hash,
+                    generation,
+                    ..
+                } = &rt.transport
+                && connected_identity_hash.lock().unwrap().as_deref() == Some(expected_identity_hash)
+                && let Some(h) = ssh_handle.lock().unwrap().clone()
+                && !h.is_closed()
+            {
+                return Some((sid, generation.load(Ordering::Acquire), h));
+            }
+        }
+        None
+    }
+
     /// Return any live SSH handle currently held by a `Running` SSH session for `host_id`.
     pub fn get_ssh_handle_for_host(
         &self,
@@ -1288,6 +1343,7 @@ impl SessionManager {
                 cancel,
                 generation,
                 ssh_handle,
+                connected_identity_hash,
                 chain_guard,
                 ..
             } => {
@@ -1300,6 +1356,7 @@ impl SessionManager {
                 if let Some(cg) = chain_guard.lock().unwrap().take() {
                     cg.teardown_now();
                 }
+                *connected_identity_hash.lock().unwrap() = None;
                 ssh_handle.lock().unwrap().take()
             }
             _ => {
@@ -2192,6 +2249,7 @@ impl SessionManager {
                 generation: Arc::clone(&generation),
                 request: Mutex::new(req),
                 ssh_handle: Mutex::new(None),
+                connected_identity_hash: Mutex::new(None),
                 chain_guard: Mutex::new(None),
             },
             input_tx: Mutex::new(input_tx),
@@ -2261,6 +2319,7 @@ impl SessionManager {
                     generation,
                     request,
                     ssh_handle,
+                    connected_identity_hash,
                     chain_guard,
                     ..
                 } => {
@@ -2272,6 +2331,7 @@ impl SessionManager {
                     };
                     old_cancel.notify_waiters();
                     let stale_handle = ssh_handle.lock().unwrap().take();
+                    *connected_identity_hash.lock().unwrap() = None;
                     if let Some(cg) = chain_guard.lock().unwrap().take() {
                         cg.teardown_now();
                     }
@@ -2292,6 +2352,16 @@ impl SessionManager {
                         req.cols = cols;
                         req.rows = rows;
                         req.private_mode = is_private;
+                        // Reconnecting an existing tmux tab NEVER silently creates a missing session
+                        // and ALWAYS enforces Strong frozen identity (CR P1-05).
+                        if let Some(ref mut ta) = req.tmux_attach {
+                            ta.create_if_missing = false;
+                            ta.intent = if non_interactive_recovery {
+                                crate::tmux::TmuxAttachIntent::AutoReconnect
+                            } else {
+                                crate::tmux::TmuxAttachIntent::WorkspaceRestore
+                            };
+                        }
                     }
                     (new_in_rx, new_resize_rx, fresh_cancel, my_gen, stale_handle)
                 }
@@ -2484,15 +2554,18 @@ impl SessionManager {
                             let is_tmux_attached = connected.tmux_binding.is_some();
                             if let SessionTransport::Ssh {
                                 ssh_handle,
+                                connected_identity_hash,
                                 chain_guard,
                                 request,
                                 ..
                             } = &rt.transport
                             {
                                 *ssh_handle.lock().unwrap() = Some(Arc::clone(&handle));
+                                *connected_identity_hash.lock().unwrap() =
+                                    connected.target.connection_identity_hash.clone();
                                 *chain_guard.lock().unwrap() = connected.chain_guard.clone();
-                                // Freeze verified tmux identity onto `request` for future reconnects
-                                // and disable `create_if_missing` after initial attach (P1-1).
+                                // Freeze verified tmux identity onto `request` for future reconnects,
+                                // switch intent to AutoReconnect, and disable `create_if_missing` (CR P1-05).
                                 if let Some(ref binding) = connected.tmux_binding
                                     && let Some(ref mut ta) = request.lock().unwrap().tmux_attach
                                 {
@@ -2507,6 +2580,7 @@ impl SessionManager {
                                         ta.expected_identity = binding.identity.clone();
                                     }
                                     ta.create_if_missing = false;
+                                    ta.intent = crate::tmux::TmuxAttachIntent::AutoReconnect;
                                 }
                             }
 
@@ -2569,13 +2643,13 @@ impl SessionManager {
                             // startup so later sleep/disconnect recovery can verify it strictly.
                             if let Some(ref binding) = connected.tmux_binding
                                 && binding.identity.is_none()
-                                && let Some(ref hid) = connected.target.host_id
+                                && let Some(ref frozen_conn_hash) =
+                                    connected.target.connection_identity_hash
                             {
                                 let probe_handle = Arc::clone(&handle);
                                 let probe_rt = Arc::clone(&rt);
-                                let probe_store = Arc::clone(&store);
                                 let probe_events = events_tx.clone();
-                                let probe_hid = hid.clone();
+                                let probe_conn_hash = frozen_conn_hash.clone();
                                 let probe_name = binding.session_name.clone();
                                 let probe_sock = binding.socket_name.clone();
                                 let probe_bin = connected
@@ -2588,14 +2662,6 @@ impl SessionManager {
                                     if probe_handle.is_closed() {
                                         return;
                                     }
-                                    let Ok(conn_snap) =
-                                        crate::cluster::ConnectionIdentitySnapshot::for_host(
-                                            &probe_store,
-                                            &probe_hid,
-                                        )
-                                    else {
-                                        return;
-                                    };
                                     if let crate::tmux::TmuxIdentityProbeResult::Found {
                                         identity,
                                         version,
@@ -2606,7 +2672,7 @@ impl SessionManager {
                                         probe_bin.as_deref(),
                                         probe_sock.as_deref(),
                                         &probe_name,
-                                        &conn_snap.identity_hash,
+                                        &probe_conn_hash,
                                         crate::tmux::DEFAULT_TMUX_IDENTITY_PROBE_TIMEOUT,
                                     )
                                     .await
@@ -2632,6 +2698,7 @@ impl SessionManager {
                                             ta.expected_identity = Some(identity);
                                             ta.tmux_version = version;
                                             ta.create_if_missing = false;
+                                            ta.intent = crate::tmux::TmuxAttachIntent::AutoReconnect;
                                         }
                                         let cur_state = probe_rt.info.lock().unwrap().state;
                                         if cur_state == SessionState::Running {
@@ -3047,11 +3114,13 @@ impl SessionManager {
 
                             if let SessionTransport::Ssh {
                                 ssh_handle,
+                                connected_identity_hash,
                                 chain_guard,
                                 ..
                             } = &rt.transport
                             {
                                 *ssh_handle.lock().unwrap() = None;
+                                *connected_identity_hash.lock().unwrap() = None;
                                 if let Some(cg) = chain_guard.lock().unwrap().take() {
                                     cg.teardown_now();
                                 }
@@ -3069,15 +3138,8 @@ impl SessionManager {
                                 if let Some(mut binding) = current_binding {
                                     let conn_hash = connected
                                         .target
-                                        .host_id
-                                        .as_deref()
-                                        .and_then(|hid| {
-                                            crate::cluster::ConnectionIdentitySnapshot::for_host(
-                                                &store, hid,
-                                            )
-                                            .ok()
-                                        })
-                                        .map(|s| s.identity_hash)
+                                        .connection_identity_hash
+                                        .clone()
                                         .unwrap_or_default();
                                     let eff_bin = connected
                                         .target
@@ -3217,26 +3279,38 @@ impl SessionManager {
                                 return;
                             }
 
-                            // Unexpected network drop -> check auto-reconnect policy (§6.3).
-                            // Legacy tmux (< 2.1, WeakLegacyTmux) cannot prove server continuity across
-                            // disconnects, so disable unattended auto-reconnect and ask user to re-pick (P1-1).
-                            let tmux_weak_identity = rt
+                            // Unexpected network drop -> check auto-reconnect policy (§6.3 + CR P1-05).
+                            // Both legacy tmux (< 2.1, WeakLegacyTmux) and AttachOrCreate sessions
+                            // whose identity was not yet frozen cannot prove session continuity across
+                            // disconnects, so disable unattended auto-reconnect and ask user to re-pick.
+                            let tmux_identity_state = rt
                                 .info
                                 .lock()
                                 .unwrap()
                                 .tmux_binding
                                 .as_ref()
-                                .is_some_and(|b| {
-                                    !matches!(
-                                        b.identity.as_ref().map(|i| i.identity_strength),
-                                        Some(crate::tmux::TmuxIdentityStrength::Strong)
+                                .map(|b| b.identity.as_ref().map(|i| i.identity_strength));
+                            if is_tmux_attached
+                                && !matches!(
+                                    tmux_identity_state,
+                                    Some(Some(crate::tmux::TmuxIdentityStrength::Strong))
+                                )
+                            {
+                                let (code, msg) = if matches!(tmux_identity_state, Some(None)) {
+                                    (
+                                        "TMUX_AUTO_RECONNECT_REQUIRES_STRONG_IDENTITY",
+                                        "Connection dropped before remote tmux session identity could be frozen; automatic reconnect is disabled to avoid attaching to a different session. Please re-select from the tmux drawer.",
                                     )
-                                });
-                            if is_tmux_attached && tmux_weak_identity {
+                                } else {
+                                    (
+                                        "TMUX_LEGACY_MANUAL_REATTACH_REQUIRED",
+                                        "Connection dropped. Legacy remote tmux (< 2.1) lacks strong server identity; please re-select the session manually from the tmux drawer.",
+                                    )
+                                };
                                 let legacy_err = FlipError::PolicyDenied {
-                                    code: "TMUX_LEGACY_MANUAL_REATTACH_REQUIRED".into(),
+                                    code: code.into(),
                                     stage: "tmux_reconnect".into(),
-                                    message: "Connection dropped. Legacy remote tmux (< 2.1) lacks strong server identity; please re-select the session manually from the tmux drawer.".into(),
+                                    message: msg.into(),
                                 };
                                 finalize_session_recorder(
                                     &rt,
@@ -3327,11 +3401,25 @@ impl SessionManager {
                                 return;
                             }
 
-                            // Auto-reconnect ONLY on `Network` errors when configured (§6.3)!
+                            // Auto-reconnect ONLY on `Network` errors when configured (§6.3),
+                            // and for tmux tabs ONLY when a Strong identity is already frozen (CR P1-05)!
+                            let tmux_allows_auto_retry = match &req.tmux_attach {
+                                None => true,
+                                Some(ta) => ta.expected_identity.as_ref().is_some_and(|exp| {
+                                    exp.identity_strength == crate::tmux::TmuxIdentityStrength::Strong
+                                }),
+                            };
                             if auto_reconnect
+                                && tmux_allows_auto_retry
                                 && err.is_auto_reconnectable()
                                 && attempt < MAX_AUTO_RECONNECT_ATTEMPTS
                             {
+                                if let SessionTransport::Ssh { request, .. } = &rt.transport
+                                    && let Some(ref mut ta) = request.lock().unwrap().tmux_attach
+                                {
+                                    ta.create_if_missing = false;
+                                    ta.intent = crate::tmux::TmuxAttachIntent::AutoReconnect;
+                                }
                                 attempt += 1;
                                 let delay_ms = (base_delay_ms
                                     .saturating_mul(1u64 << (attempt - 1)))
@@ -3477,6 +3565,11 @@ impl SessionManager {
         max_tail_bytes: usize,
     ) -> FlipResult<WaitForSessionOutcome> {
         let rt = self.get_runtime(session_id)?;
+        if rt.info.lock().unwrap().private_mode {
+            return Err(FlipError::SessionNotFound(format!(
+                "session '{session_id}' not found"
+            )));
+        }
         let started = Instant::now();
         let idle_dur = Duration::from_millis(idle_ms.clamp(100, 60_000));
         let tail_cap = max_tail_bytes.clamp(256, 65_536);
@@ -3504,7 +3597,15 @@ impl SessionManager {
             output_fut.as_mut().enable();
             shutdown_fut.as_mut().enable();
 
-            let state = rt.info.lock().unwrap().state;
+            let (state, is_private) = {
+                let info = rt.info.lock().unwrap();
+                (info.state, info.private_mode)
+            };
+            if is_private {
+                return Err(FlipError::SessionNotFound(format!(
+                    "session '{session_id}' not found"
+                )));
+            }
             let ended = matches!(
                 state,
                 SessionState::Exited | SessionState::Failed | SessionState::Closed
@@ -3601,6 +3702,11 @@ impl SessionManager {
             let info = rt.info.lock().unwrap();
             (info.state, info.private_mode)
         };
+        if is_private {
+            return Err(FlipError::SessionNotFound(format!(
+                "session '{session_id}' not found"
+            )));
+        }
         let (shell_integration_active, at_idle_prompt, program_status, program_status_message) = {
             let tracker = rt.osc_tracker.lock().unwrap();
             let (st, msg, _) = tracker.program_status();
@@ -4439,6 +4545,11 @@ fn start_trzsz_transfer_task(
     trigger: TrzszTrigger,
     initial_trailing: Vec<u8>,
 ) {
+    // v0.6.0 CR P1-06: trzsz writes protocol/cancel frames directly to `input_tx`, bypassing
+    // tmux read-only and anti-injection protections; strictly disabled on tmux-attached sessions.
+    if rt.info.lock().unwrap().tmux_binding.is_some() {
+        return;
+    }
     let session_id = rt.info.lock().unwrap().session_id.clone();
     let request_id = new_uuid_v7();
     let (rx_tx, rx_rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -4570,17 +4681,22 @@ fn push_batched_output(
     shell_events_tx: &broadcast::Sender<SessionShellEvent>,
     batch: &[u8],
 ) {
-    // Route bytes directly to active trzsz transfer without polluting xterm scrollback.
-    if let Some(active) = rt.trzsz_active.lock().unwrap().as_ref() {
-        let _ = active.rx_tx.send(batch.to_vec());
-        return;
-    }
+    // v0.6.0 CR P1-06: disable automatic trzsz trigger detection & framing on all tmux-attached
+    // sessions so neither normal attach nor `-r` read-only observer ever injects trzsz bytes.
+    let is_tmux = rt.info.lock().unwrap().tmux_binding.is_some();
+    if !is_tmux {
+        // Route bytes directly to active trzsz transfer without polluting xterm scrollback.
+        if let Some(active) = rt.trzsz_active.lock().unwrap().as_ref() {
+            let _ = active.rx_tx.send(batch.to_vec());
+            return;
+        }
 
-    // Detect `::TRZSZ:TRANSFER:` trigger line and hand off to async trzsz worker.
-    let maybe_trigger = rt.trzsz_detector.lock().unwrap().feed(batch);
-    if let Some((trigger, trailing)) = maybe_trigger {
-        start_trzsz_transfer_task(Arc::clone(rt), trigger, trailing);
-        return;
+        // Detect `::TRZSZ:TRANSFER:` trigger line and hand off to async trzsz worker.
+        let maybe_trigger = rt.trzsz_detector.lock().unwrap().feed(batch);
+        if let Some((trigger, trailing)) = maybe_trigger {
+            start_trzsz_transfer_task(Arc::clone(rt), trigger, trailing);
+            return;
+        }
     }
 
     let mut offset = 0;

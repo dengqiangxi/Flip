@@ -397,6 +397,8 @@ export interface TmuxSessionIdentity {
 
 export type TmuxPostExitState = 'active' | 'detached_alive' | 'session_ended' | 'unknown';
 
+export type TmuxAttachIntent = 'manual_initial' | 'workspace_restore' | 'auto_reconnect';
+
 export interface TmuxAttachConfig {
   sessionName: string;
   sessionId?: string | null;
@@ -407,6 +409,7 @@ export interface TmuxAttachConfig {
   createIfMissing?: boolean;
   expectedIdentity?: TmuxSessionIdentity | null;
   tmuxVersion?: [number, number] | null;
+  intent?: TmuxAttachIntent;
 }
 
 export interface TmuxSessionBinding {
@@ -551,6 +554,8 @@ export interface TmuxDetachClientRequest {
   sourceSessionId?: string | null;
   clientTty: string;
   socketName?: string | null;
+  socketFrozen?: boolean;
+  expectedConnectionIdentityHash?: string | null;
   onDemandConnect?: boolean;
   acceptNewHostKeys?: boolean;
 }
@@ -560,15 +565,6 @@ export interface TmuxKillSessionRequest {
   sourceSessionId?: string | null;
   expectedIdentity: TmuxSessionIdentity;
   confirmSessionName: string;
-  onDemandConnect?: boolean;
-  acceptNewHostKeys?: boolean;
-}
-
-export interface TmuxKillWindowRequest {
-  hostId: string;
-  sourceSessionId?: string | null;
-  expectedIdentity: TmuxSessionIdentity;
-  windowId: string;
   onDemandConnect?: boolean;
   acceptNewHostKeys?: boolean;
 }

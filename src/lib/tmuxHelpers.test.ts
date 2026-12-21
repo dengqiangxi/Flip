@@ -145,4 +145,85 @@ describe('tmuxHelpers', () => {
     expect(parsed!.tabs[0].root.tmuxRestore?.sessionName).toBe('deploy');
     expect(parsed!.tabs[0].root.tmuxRestore?.expectedIdentity?.serverPid).toBe(1234);
   });
+
+  it('preserves pendingTmuxRestore placeholder metadata across consecutive restarts without user confirmation (CR P1-07)', () => {
+    const initialTabs: TabState[] = [
+      {
+        id: 't1',
+        title: 'prod-01 · tmux:deploy',
+        activePaneId: 'p1',
+        root: { kind: 'pane', id: 'p1', sessionId: 's1', title: 'prod-01' },
+      },
+    ];
+    const jsonAfterRun1 = serializeWorkspaceLayout(initialTabs, 't1', {
+      s1: {
+        kind: 'ssh',
+        hostId: 'h-prod-1',
+        title: 'prod-01',
+        privateMode: false,
+        tmuxBinding: {
+          sessionName: 'deploy',
+          sessionId: '$7',
+          socketName: 'ops',
+          readOnly: true,
+          postExitState: 'active',
+          identity: {
+            connectionIdentityHash: 'hash-prod-1',
+            socketName: 'ops',
+            serverPid: 4321,
+            serverStartTime: 1700001234,
+            sessionId: '$7',
+            sessionCreated: 1700001300,
+            sessionName: 'deploy',
+            identityStrength: 'strong',
+          },
+        },
+      },
+    });
+    const parsedRestart1 = parseWorkspaceLayout(jsonAfterRun1);
+    expect(parsedRestart1).not.toBeNull();
+    const restoreRef = parsedRestart1!.tabs[0].root.tmuxRestore;
+    expect(restoreRef).toBeTruthy();
+
+    // Simulate Restart #1 hydration: non-PTY placeholder pane with NO live backend session in `sessions`!
+    const hydratedTabs: TabState[] = [
+      {
+        id: 't1-r1',
+        title: 'prod-01 · tmux:deploy',
+        activePaneId: 'p1-r1',
+        root: {
+          kind: 'pane',
+          id: 'p1-r1',
+          sessionId: 'pending-tmux-1',
+          title: 'prod-01 · tmux:deploy',
+          pendingTmuxRestore: restoreRef,
+        },
+      },
+    ];
+
+    // User does NOT click confirm; workspace auto-saves and Flip restarts a second time!
+    const jsonAfterRun2 = serializeWorkspaceLayout(hydratedTabs, 't1-r1', {});
+    const parsedRestart2 = parseWorkspaceLayout(jsonAfterRun2);
+    expect(parsedRestart2).not.toBeNull();
+    expect(parsedRestart2!.tabs).toHaveLength(1);
+    expect(parsedRestart2!.tabs[0].root.hostId).toBe('h-prod-1');
+    expect(parsedRestart2!.tabs[0].root.tmuxRestore).toEqual({
+      hostId: 'h-prod-1',
+      hostLabel: 'prod-01',
+      sessionName: 'deploy',
+      sessionId: '$7',
+      socketName: 'ops',
+      readOnly: true,
+      expectedIdentity: {
+        connectionIdentityHash: 'hash-prod-1',
+        socketName: 'ops',
+        serverPid: 4321,
+        serverStartTime: 1700001234,
+        sessionId: '$7',
+        sessionCreated: 1700001300,
+        sessionName: 'deploy',
+        identityStrength: 'strong',
+      },
+    });
+  });
 });
