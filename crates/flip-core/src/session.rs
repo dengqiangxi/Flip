@@ -1013,7 +1013,7 @@ impl SessionManager {
                 info.program_status_message = None;
             }
         }
-        rt.osc_tracker.lock().unwrap().set_private_mode(enabled);
+        lock_osc_tracker(&rt).set_private_mode(enabled);
         // Keep SSH reconnect request in sync so subsequent auto/manual reconnects preserve private_mode
         if let SessionTransport::Ssh { request, .. } = &rt.transport {
             request.lock().unwrap().private_mode = enabled;
@@ -1031,7 +1031,7 @@ impl SessionManager {
             {
                 let _ = delete_session_log(&store, &data_dir, &meta.id);
             }
-            rt.osc_tracker.lock().unwrap().clear_blocks();
+            lock_osc_tracker(&rt).clear_blocks();
             rt.logs.lock().unwrap().clear();
             // Immediately wake any in-flight `wait_for_session` so privacy takes effect without leaking tail output (CR P1-04).
             rt.status_notify.notify_waiters();
@@ -1135,7 +1135,7 @@ impl SessionManager {
 
     pub fn get_command_blocks(&self, session_id: &str) -> FlipResult<Vec<CommandBlock>> {
         let rt = self.get_runtime(session_id)?;
-        Ok(rt.osc_tracker.lock().unwrap().blocks.clone())
+        Ok(lock_osc_tracker(&rt).blocks.clone())
     }
 
     pub fn get_command_block_detail(
@@ -1144,9 +1144,7 @@ impl SessionManager {
         block_id: &str,
     ) -> FlipResult<CommandBlockDetail> {
         let rt = self.get_runtime(session_id)?;
-        rt.osc_tracker
-            .lock()
-            .unwrap()
+        lock_osc_tracker(&rt)
             .get_block_detail(block_id)
             .ok_or_else(|| FlipError::NotFound(format!("command block {block_id}")))
     }
@@ -1203,7 +1201,7 @@ impl SessionManager {
                 }
             }
 
-            let matches = rt.osc_tracker.lock().unwrap().search_blocks(
+            let matches = lock_osc_tracker(&rt).search_blocks(
                 &q_lower,
                 req.only_failed,
                 req.only_anomalies,
@@ -2164,7 +2162,7 @@ impl SessionManager {
                 message: "cannot cd while an alternate-screen application is active".into(),
             });
         }
-        if !rt.osc_tracker.lock().unwrap().is_at_idle_prompt() {
+        if !lock_osc_tracker(&rt).is_at_idle_prompt() {
             return Err(FlipError::PolicyDenied {
                 code: "TERMINAL_CD_NOT_IDLE".into(),
                 stage: "terminal".into(),
@@ -2198,7 +2196,7 @@ impl SessionManager {
         if rt.buffer.is_in_alt_screen() {
             return false;
         }
-        rt.osc_tracker.lock().unwrap().is_at_idle_prompt()
+        lock_osc_tracker(&rt).is_at_idle_prompt()
     }
 
     /// Return a live, NON-PRIVATE, NON-TMUX plain SSH PTY session for `host_id` (v0.6.0 P1-2).
@@ -3629,7 +3627,7 @@ impl SessionManager {
                             }
 
                             {
-                                let mut tracker = rt.osc_tracker.lock().unwrap();
+                                let mut tracker = lock_osc_tracker(&rt);
                                 tracker.status = init_si_status;
                                 if let Some(ref sh) = connected.probed_remote_shell {
                                     tracker.current_shell = Some(sh.clone());
@@ -3884,7 +3882,7 @@ impl SessionManager {
                                             bootstrap_inject_at = None;
                                             if let Some((sh, payload)) = pending_bootstrap.take() {
                                                 let already_active =
-                                                    rt.osc_tracker.lock().unwrap().is_active();
+                                                    lock_osc_tracker(&rt).is_active();
                                                 if already_active {
                                                     if pending_startup_snippet.is_some() {
                                                         startup_snippet_at = Some(
@@ -3895,7 +3893,7 @@ impl SessionManager {
                                                 } else if !saw_bracketed_paste
                                                     && !remote_bootstrap_prompt_ready(&init_probe_buf)
                                                 {
-                                                    rt.osc_tracker.lock().unwrap().status =
+                                                    lock_osc_tracker(&rt).status =
                                                         ShellIntegrationStatus::Unsupported;
                                                     rt.info.lock().unwrap().shell_integration_status =
                                                         ShellIntegrationStatus::Unsupported;
@@ -3991,9 +3989,9 @@ impl SessionManager {
                                         }
                                         if bootstrap_verify_deadline.is_some_and(|t| now >= t) {
                                             bootstrap_verify_deadline = None;
-                                            let is_active = rt.osc_tracker.lock().unwrap().is_active();
+                                            let is_active = lock_osc_tracker(&rt).is_active();
                                             if !is_active {
-                                                rt.osc_tracker.lock().unwrap().status =
+                                                lock_osc_tracker(&rt).status =
                                                     ShellIntegrationStatus::Unsupported;
                                                 rt.info.lock().unwrap().shell_integration_status =
                                                     ShellIntegrationStatus::Unsupported;
@@ -4047,8 +4045,8 @@ impl SessionManager {
                                             let cancelled_shell =
                                                 pending_bootstrap.take().map(|(sh, _)| sh);
                                             bootstrap_inject_at = None;
-                                            if !rt.osc_tracker.lock().unwrap().is_active() {
-                                                rt.osc_tracker.lock().unwrap().status =
+                                            if !lock_osc_tracker(&rt).is_active() {
+                                                lock_osc_tracker(&rt).status =
                                                     ShellIntegrationStatus::Unsupported;
                                                 rt.info.lock().unwrap().shell_integration_status =
                                                     ShellIntegrationStatus::Unsupported;
@@ -4250,7 +4248,7 @@ impl SessionManager {
                                                 } else {
                                                     push_batched_output(&rt, &shell_events_tx, bytes);
                                                     if pending_bootstrap.is_some()
-                                                        && rt.osc_tracker.lock().unwrap().is_active()
+                                                        && lock_osc_tracker(&rt).is_active()
                                                     {
                                                         // Remote shell already has OSC 133 active natively; skip injection.
                                                         pending_bootstrap = None;
@@ -4265,7 +4263,7 @@ impl SessionManager {
                                                 }
 
                                                 if bootstrap_verify_deadline.is_some()
-                                                    && rt.osc_tracker.lock().unwrap().is_active()
+                                                    && lock_osc_tracker(&rt).is_active()
                                                 {
                                                     bootstrap_verify_deadline = None;
                                                     if pending_startup_snippet.is_some() {
@@ -4806,7 +4804,7 @@ impl SessionManager {
         let tail_cap = max_tail_bytes.clamp(256, 65_536);
 
         let (initial_finished_seq, initial_prog_seq) = {
-            let tracker = rt.osc_tracker.lock().unwrap();
+            let tracker = lock_osc_tracker(&rt);
             (tracker.last_finished_block_seq(), tracker.program_status_seq())
         };
 
@@ -4851,7 +4849,7 @@ impl SessionManager {
             let mut wake_at = deadline;
             match condition {
                 WaitForSessionCondition::Prompt => {
-                    let tracker = rt.osc_tracker.lock().unwrap();
+                    let tracker = lock_osc_tracker(&rt);
                     if tracker.is_at_idle_prompt() {
                         satisfied = true;
                         reason = "at_idle_prompt".into();
@@ -4879,7 +4877,7 @@ impl SessionManager {
                     }
                 }
                 WaitForSessionCondition::Exit => {
-                    let tracker = rt.osc_tracker.lock().unwrap();
+                    let tracker = lock_osc_tracker(&rt);
                     if tracker.last_finished_block_seq() > initial_finished_seq {
                         satisfied = true;
                         reason = "command_finished".into();
@@ -4887,7 +4885,7 @@ impl SessionManager {
                     }
                 }
                 WaitForSessionCondition::StatusChange => {
-                    let tracker = rt.osc_tracker.lock().unwrap();
+                    let tracker = lock_osc_tracker(&rt);
                     if tracker.last_finished_block_seq() > initial_finished_seq {
                         satisfied = true;
                         reason = "command_finished".into();
@@ -4939,7 +4937,7 @@ impl SessionManager {
             )));
         }
         let (shell_integration_active, at_idle_prompt, program_status, program_status_message) = {
-            let tracker = rt.osc_tracker.lock().unwrap();
+            let tracker = lock_osc_tracker(&rt);
             let (st, msg, _) = tracker.program_status();
             (
                 tracker.is_active(),
@@ -5444,7 +5442,7 @@ impl SessionManager {
             }
             return Ok(());
         }
-        rt.osc_tracker.lock().unwrap().mark_prompt_input_dirty();
+        lock_osc_tracker(&rt).mark_prompt_input_dirty();
         let len = data.len();
         let reserved = rt
             .input_queued_bytes
@@ -5549,7 +5547,7 @@ impl SessionManager {
         finalize_session_recorder(&rt, fallback_store.as_ref(), data_dir.as_ref(), None);
 
         if rt.info.lock().unwrap().private_mode {
-            rt.osc_tracker.lock().unwrap().clear_blocks();
+            lock_osc_tracker(&rt).clear_blocks();
             rt.logs.lock().unwrap().clear();
         }
 
@@ -5701,18 +5699,38 @@ fn osc_notifications_allowed(rt: &SessionRuntime) -> bool {
         .unwrap_or(true)
 }
 
+fn lock_osc_tracker(rt: &SessionRuntime) -> std::sync::MutexGuard<'_, CoreOscTracker> {
+    rt.osc_tracker.lock().unwrap_or_else(|poisoned| {
+        tracing::error!("recovered poisoned osc_tracker mutex");
+        poisoned.into_inner()
+    })
+}
+
+fn feed_osc_tracker_safely(rt: &SessionRuntime, slice: &[u8]) -> (Vec<ShellEvent>, bool, bool) {
+    let mut tracker = lock_osc_tracker(rt);
+    let was_idle = tracker.is_at_idle_prompt();
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tracker.feed(slice))) {
+        Ok((evs, starts)) => {
+            let now_idle = tracker.is_at_idle_prompt();
+            (evs, starts, was_idle != now_idle)
+        }
+        Err(_) => {
+            tracing::error!(
+                bytes = slice.len(),
+                "isolated panic inside CoreOscTracker::feed; keeping session PTY stream alive"
+            );
+            let now_idle = tracker.is_at_idle_prompt();
+            (Vec::new(), false, was_idle != now_idle)
+        }
+    }
+}
+
 fn ingest_osc_only(
     rt: &SessionRuntime,
     shell_events_tx: &broadcast::Sender<SessionShellEvent>,
     slice: &[u8],
 ) {
-    let (shell_events, _starts_block, idle_changed) = {
-        let mut tracker = rt.osc_tracker.lock().unwrap();
-        let was_idle = tracker.is_at_idle_prompt();
-        let (evs, starts) = tracker.feed(slice);
-        let now_idle = tracker.is_at_idle_prompt();
-        (evs, starts, was_idle != now_idle)
-    };
+    let (shell_events, _starts_block, idle_changed) = feed_osc_tracker_safely(rt, slice);
     let mut should_notify = idle_changed;
     for ev in shell_events {
         match &ev {
@@ -5935,13 +5953,7 @@ fn push_batched_output(
     while offset < batch.len() {
         let end = (offset + MAX_FRAME_BYTES).min(batch.len());
         let slice = &batch[offset..end];
-        let (shell_events, starts_block, idle_changed) = {
-            let mut tracker = rt.osc_tracker.lock().unwrap();
-            let was_idle = tracker.is_at_idle_prompt();
-            let (evs, starts) = tracker.feed(slice);
-            let now_idle = tracker.is_at_idle_prompt();
-            (evs, starts, was_idle != now_idle)
-        };
+        let (shell_events, starts_block, idle_changed) = feed_osc_tracker_safely(rt, slice);
         let (_seq, delivered) = rt.buffer.push_output(slice, starts_block);
         if delivered {
             rt.inflight_bytes.fetch_add(slice.len(), Ordering::AcqRel);

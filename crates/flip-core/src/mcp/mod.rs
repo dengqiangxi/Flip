@@ -1059,6 +1059,9 @@ fn strip_zsh_prompt_sp_tail(raw: &str) -> &str {
         return raw;
     }
 
+    if !raw.is_char_boundary(pos) {
+        return raw;
+    }
     &raw[..pos]
 }
 
@@ -1136,13 +1139,25 @@ pub fn strip_ansi_and_osc(raw: &str) -> String {
                         i += 1;
                     }
                 }
-                // Charset designation ESC ( X / ESC ) X / ESC * X / ESC + X
+                // Charset designation ESC ( X / ESC ) X / ESC * X / ESC + X.
+                // Only consume the 3rd byte if it is a valid ASCII byte so we never step
+                // into the middle of a multi-byte UTF-8 sequence (e.g. `\u{FFFD}` from binary output).
                 b'(' | b')' | b'*' | b'+' => {
-                    i = (i + 3).min(n);
+                    if i + 2 < n && (0x20..=0x7e).contains(&bytes[i + 2]) {
+                        i += 3;
+                    } else {
+                        i += 2;
+                    }
                 }
-                // Other 2-byte ESC sequence
-                _ => {
+                // Other 2-byte ASCII ESC sequences (e.g. ESC =, ESC >, ESC M, ESC 7, ESC 8)
+                next if (0x20..=0x7e).contains(&next) => {
                     i += 2;
+                }
+                // ESC followed by another ESC, C0 control byte, or non-ASCII UTF-8 lead byte:
+                // drop only the stray 0x1b so we stay on a valid UTF-8 char boundary and
+                // never swallow a subsequent valid escape sequence.
+                _ => {
+                    i += 1;
                 }
             }
             continue;
@@ -1178,6 +1193,10 @@ pub fn strip_ansi_and_osc(raw: &str) -> String {
         }
         if b < 0x20 && b != b'\t' {
             i += 1;
+            continue;
+        }
+        if !raw.is_char_boundary(i) {
+            i = raw.ceil_char_boundary(i);
             continue;
         }
         if let Some(ch) = raw[i..].chars().next() {

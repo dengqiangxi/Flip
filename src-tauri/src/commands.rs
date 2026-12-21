@@ -3166,6 +3166,9 @@ pub async fn sftp_resume_transfer(
 
 pub fn parse_hex_rgb(raw: &str) -> Option<(u8, u8, u8)> {
     let cleaned = raw.trim().trim_start_matches('#');
+    if !cleaned.is_ascii() {
+        return None;
+    }
     if cleaned.len() == 6 {
         let r = u8::from_str_radix(&cleaned[0..2], 16).ok()?;
         let g = u8::from_str_radix(&cleaned[2..4], 16).ok()?;

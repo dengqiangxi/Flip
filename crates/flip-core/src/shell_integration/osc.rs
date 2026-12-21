@@ -1116,7 +1116,7 @@ impl CoreOscTracker {
                 let custom_snapshot: Vec<CustomLensRule> = self
                     .custom_lenses
                     .as_ref()
-                    .map(|arc| arc.lock().unwrap().clone())
+                    .map(|arc| arc.lock().unwrap_or_else(|e| e.into_inner()).clone())
                     .unwrap_or_default();
                 let (parse_status, structured) = parse_single_command_lens_with_custom(
                     &blk.command,

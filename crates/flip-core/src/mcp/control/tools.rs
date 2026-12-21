@@ -1454,8 +1454,11 @@ impl McpRuntime {
                             && matches!(info.state, SessionState::Running)
                         {
                             valid_count += 1;
-                            target_preview_lines
-                                .push(format!("  - {} (session {})", info.title, &sid[..sid.len().min(8)]));
+                            target_preview_lines.push(format!(
+                                "  - {} (session {})",
+                                info.title,
+                                &sid[..sid.floor_char_boundary(8)]
+                            ));
                         }
                     }
                     if valid_count == 0 {
