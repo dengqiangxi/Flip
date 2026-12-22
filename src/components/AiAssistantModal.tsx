@@ -419,16 +419,16 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
       cardStyle={{ width: 'min(680px, 92vw)', maxHeight: '86vh', display: 'flex', flexDirection: 'column' }}
     >
         <div className="modal-header">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <Sparkles size={15} style={{ color: 'var(--ui-accent)' }} />
-            <h3 id="ai-assistant-modal-title" style={{ margin: 0 }}>{t('ai.title')}</h3>
+          <div className="u-row u-gap-8">
+            <Sparkles size={15} className="u-text-accent" />
+            <h3 id="ai-assistant-modal-title" className="u-m-0">{t('ai.title')}</h3>
             {aiEnabled && settings.ai?.model && (
               <span className="mini-tag">
                 {settings.ai.provider} · {settings.ai.model}
               </span>
             )}
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <div className="u-row u-gap-6">
             <button
               type="button"
               className="icon-btn"
@@ -449,11 +449,11 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
         <div style={{ overflowY: 'auto', padding: '12px 16px 16px', display: 'flex', flexDirection: 'column', gap: 12 }}>
           {!aiEnabled ? (
             <div className="settings-subcard" style={{ textAlign: 'center', padding: '24px 16px' }}>
-              <Sparkles size={24} style={{ color: 'var(--ui-accent)', marginBottom: 8 }} />
+              <Sparkles size={24} className="u-text-accent u-mb-8" />
               <p className="hint-text" style={{ maxWidth: 460, margin: '0 auto 14px' }}>
                 {t('ai.disabledHint')}
               </p>
-              <div style={{ display: 'flex', justifyContent: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <div className="u-row-center u-gap-8 u-wrap">
                 {activeHandoff && (
                   <button
                     type="button"
@@ -479,7 +479,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
           ) : (
             <>
               {/* Mode tabs */}
-              <div style={{ display: 'flex', gap: 6 }}>
+              <div className="u-flex u-gap-6">
                 <button
                   type="button"
                   className={mode === 'generate' ? 'btn-primary btn-xs' : 'btn-secondary btn-xs'}
@@ -503,27 +503,25 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                 {mcpBridgeEnabled && mode === 'generate' && (
                   <button
                     type="button"
-                    className="btn-ghost btn-xs"
-                    style={{ marginLeft: 'auto' }}
+                    className="btn-ghost btn-xs u-ml-auto"
                     disabled={loadingTools}
                     onClick={() => void refreshMcpTools()}
                     title={t('ai.mcpToolsHint')}
                   >
                     <Wrench size={11} /> MCP Tools ({availableTools.length})
-                    <RefreshCw size={10} style={{ marginLeft: 3 }} />
+                    <RefreshCw size={10} className="u-ml-3" />
                   </button>
                 )}
               </div>
 
               {/* Minimal context transparency bar */}
               <div
-                className="info-card"
-                style={{ padding: '8px 10px', fontSize: 11.5, display: 'flex', flexDirection: 'column', gap: 6 }}
+                className="info-card u-col u-gap-6 u-p-8-10 u-text-115"
               >
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <div className="u-row-between u-gap-8">
                   <span className="muted-text">{t('ai.contextLabel')}</span>
-                  <div style={{ display: 'flex', gap: 10 }}>
-                    <label style={{ display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
+                  <div className="u-flex u-gap-10">
+                    <label className="u-row u-gap-4 u-pointer">
                       <input
                         type="checkbox"
                         checked={includeCwd}
@@ -531,7 +529,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                       />
                       cwd
                     </label>
-                    <label style={{ display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
+                    <label className="u-row u-gap-4 u-pointer">
                       <input
                         type="checkbox"
                         checked={includeHost}
@@ -541,7 +539,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                     </label>
                   </div>
                 </div>
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                <div className="u-flex u-wrap u-gap-4">
                   {contextPreviewChips.map((chip) => (
                     <span key={chip} className="mini-tag">
                       {chip}
@@ -567,9 +565,9 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                       }}
                     />
                   </div>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                    <span className="muted-text" style={{ fontSize: 11 }}>
-                      <ShieldCheck size={11} style={{ verticalAlign: -1, marginRight: 4 }} />
+                  <div className="u-row-between u-gap-8 u-wrap">
+                    <span className="muted-text u-text-11">
+                      <ShieldCheck size={11} className="u-icon-inline-sm" />
                       {t('ai.previewRequiredHint')}
                     </span>
                     <button
@@ -583,9 +581,9 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                   </div>
 
                   {previewData && previewData.mode === 'generate' && (
-                    <div className="info-card form-grid" style={{ padding: '10px 12px', gap: 8 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                        <strong style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                    <div className="info-card form-grid u-p-10-12 u-gap-8">
+                      <div className="u-row-between u-gap-8 u-wrap">
+                        <strong className="u-inline-row u-gap-5 u-text-12">
                           <ShieldCheck size={13} /> {t('ai.previewTitle')}
                         </strong>
                         <span
@@ -598,19 +596,18 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                               : t('ai.previewNoSecrets')}
                         </span>
                       </div>
-                      <div className="muted-text mono-xs" style={{ wordBreak: 'break-all' }}>
+                      <div className="muted-text mono-xs u-break-all">
                         {t('ai.previewTarget')}: {previewData.provider} · {previewData.model} · {previewData.endpointUrl}
                       </div>
-                      <div className="muted-text" style={{ fontSize: 11 }}>
+                      <div className="muted-text u-text-11">
                         {t('ai.previewEditHint')}
                       </div>
                       <textarea
                         rows={6}
                         value={previewDraft}
-                        onChange={(e) => setPreviewDraft(e.target.value)}
-                        style={{ fontFamily: 'var(--term-font-family, monospace)', fontSize: 11.5 }}
+                        onChange={(e) => setPreviewDraft(e.target.value)} className="u-mono-115"
                       />
-                      <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5, cursor: 'pointer' }}>
+                      <label className="u-row u-gap-6 u-text-115 u-pointer">
                         <input
                           type="checkbox"
                           checked={previewKeepManual}
@@ -618,7 +615,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                         />
                         <span>{t('ai.previewKeepManual')}</span>
                       </label>
-                      <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, flexWrap: 'wrap' }}>
+                      <div className="u-row-end u-gap-8 u-wrap">
                         <button
                           type="button"
                           className="btn-ghost btn-xs"
@@ -663,20 +660,9 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                   )}
 
                   {genResp && (
-                    <div className="settings-subcard" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                    <div className="settings-subcard u-col u-gap-10">
                       {genResp.isDangerous && (
-                        <div
-                          style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: 8,
-                            padding: '8px 10px',
-                            borderRadius: 6,
-                            border: '1px solid var(--ui-danger)',
-                            background: 'color-mix(in srgb, var(--ui-danger) 12%, transparent)',
-                            color: 'var(--ui-danger)',
-                            fontSize: 12,
-                          }}
+                        <div className="u-alert-danger"
                         >
                           <AlertTriangle size={15} />
                           <div>
@@ -693,13 +679,9 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                           <textarea
                             rows={2}
                             value={editableCmd}
-                            onChange={(e) => setEditableCmd(e.target.value)}
-                            style={{
-                              fontFamily: 'var(--term-font-family, monospace)',
-                              fontSize: 12.5,
-                            }}
+                            onChange={(e) => setEditableCmd(e.target.value)} className="u-mono-125"
                           />
-                          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                          <div className="u-flex u-gap-8 u-wrap">
                             <button
                               type="button"
                               className="btn-primary btn-xs"
@@ -727,22 +709,22 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
 
                       {/* Human-confirmed External MCP Tool Calls */}
                       {genResp.suggestedToolCalls.length > 0 && (
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 4 }}>
-                          <div className="muted-text" style={{ fontSize: 11.5, display: 'flex', alignItems: 'center', gap: 5 }}>
+                        <div className="u-col u-gap-8 u-mt-4">
+                          <div className="muted-text u-row u-gap-5 u-text-115">
                             <ShieldAlert size={13} /> {t('ai.mcpToolsHint')}
                           </div>
                           {genResp.suggestedToolCalls.map((call, idx) => {
                             const k = `${call.serverId}:${call.toolName}:${idx}`;
                             const isRunning = runningToolKey === k;
                             return (
-                              <div key={k} className="info-card" style={{ padding: '8px 10px' }}>
-                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                              <div key={k} className="info-card u-p-8-10">
+                                <div className="u-row-between u-gap-8">
                                   <div>
-                                    <strong style={{ fontSize: 12 }}>
+                                    <strong className="u-text-12">
                                       {call.serverName} / {call.toolName}
                                     </strong>
                                     {call.reason && (
-                                      <div className="muted-text" style={{ fontSize: 11.5 }}>
+                                      <div className="muted-text u-text-115">
                                         {call.reason}
                                       </div>
                                     )}
@@ -786,7 +768,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                                 <span className="mini-tag">
                                   {t('ai.mcpUntrustedBadge')} · {out.serverName}/{out.toolName}
                                 </span>
-                                <span className="muted-text" style={{ fontSize: 11 }}>
+                                <span className="muted-text u-text-11">
                                   {out.latencyMs}ms{out.truncated ? ' · truncated' : ''}
                                 </span>
                               </div>
@@ -836,9 +818,9 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                         borderColor: 'color-mix(in srgb, var(--ui-accent) 45%, var(--ui-border))',
                       }}
                     >
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                        <strong style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                          <ShieldCheck size={13} style={{ color: 'var(--ui-accent)' }} />
+                      <div className="u-row-between u-gap-8 u-wrap">
+                        <strong className="u-inline-row u-gap-5 u-text-12">
+                          <ShieldCheck size={13} className="u-text-accent" />
                           {activeHandoff.title}
                         </strong>
                         <button
@@ -850,10 +832,10 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                           {t('ai.copyFaultContext')}
                         </button>
                       </div>
-                      <div className="muted-text" style={{ fontSize: 11 }}>
+                      <div className="muted-text u-text-11">
                         {t('ai.handoffBanner')}
                       </div>
-                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                      <div className="u-flex u-wrap u-gap-4">
                         {activeHandoff.environment && (
                           <span className="mini-tag">{activeHandoff.environment.toUpperCase()}</span>
                         )}
@@ -882,7 +864,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                       </div>
                     </div>
                   )}
-                  <div style={{ display: 'flex', gap: 6 }}>
+                  <div className="u-flex u-gap-6">
                     <button
                       type="button"
                       className="btn-secondary btn-xs"
@@ -911,8 +893,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                     <textarea
                       rows={5}
                       value={selection}
-                      placeholder={t('ai.selectionPlaceholder')}
-                      style={{ fontFamily: 'var(--term-font-family, monospace)', fontSize: 11.5 }}
+                      placeholder={t('ai.selectionPlaceholder')} className="u-mono-115"
                       onChange={(e) => setSelection(e.target.value)}
                     />
                   </div>
@@ -929,9 +910,9 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                       }}
                     />
                   </div>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                    <span className="muted-text" style={{ fontSize: 11 }}>
-                      <ShieldCheck size={11} style={{ verticalAlign: -1, marginRight: 4 }} />
+                  <div className="u-row-between u-gap-8 u-wrap">
+                    <span className="muted-text u-text-11">
+                      <ShieldCheck size={11} className="u-icon-inline-sm" />
                       {t('ai.previewRequiredHint')}
                     </span>
                     <button
@@ -945,9 +926,9 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                   </div>
 
                   {previewData && previewData.mode === 'explain' && (
-                    <div className="info-card form-grid" style={{ padding: '10px 12px', gap: 8 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                        <strong style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                    <div className="info-card form-grid u-p-10-12 u-gap-8">
+                      <div className="u-row-between u-gap-8 u-wrap">
+                        <strong className="u-inline-row u-gap-5 u-text-12">
                           <ShieldCheck size={13} /> {t('ai.previewTitle')}
                         </strong>
                         <span
@@ -960,19 +941,18 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                               : t('ai.previewNoSecrets')}
                         </span>
                       </div>
-                      <div className="muted-text mono-xs" style={{ wordBreak: 'break-all' }}>
+                      <div className="muted-text mono-xs u-break-all">
                         {t('ai.previewTarget')}: {previewData.provider} · {previewData.model} · {previewData.endpointUrl}
                       </div>
-                      <div className="muted-text" style={{ fontSize: 11 }}>
+                      <div className="muted-text u-text-11">
                         {t('ai.previewEditHint')}
                       </div>
                       <textarea
                         rows={6}
                         value={previewDraft}
-                        onChange={(e) => setPreviewDraft(e.target.value)}
-                        style={{ fontFamily: 'var(--term-font-family, monospace)', fontSize: 11.5 }}
+                        onChange={(e) => setPreviewDraft(e.target.value)} className="u-mono-115"
                       />
-                      <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5, cursor: 'pointer' }}>
+                      <label className="u-row u-gap-6 u-text-115 u-pointer">
                         <input
                           type="checkbox"
                           checked={previewKeepManual}
@@ -980,7 +960,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                         />
                         <span>{t('ai.previewKeepManual')}</span>
                       </label>
-                      <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, flexWrap: 'wrap' }}>
+                      <div className="u-row-end u-gap-8 u-wrap">
                         <button
                           type="button"
                           className="btn-ghost btn-xs"
@@ -1024,24 +1004,13 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                   )}
 
                   {explainResp && (
-                    <div className="settings-subcard" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                    <div className="settings-subcard u-col u-gap-10">
                       <SafeMarkdownView markdown={explainResp.explanation} t={t} />
 
                       {explainResp.suggestedCommand && (
                         <>
                           {explainResp.isDangerous && (
-                            <div
-                              style={{
-                                display: 'flex',
-                                alignItems: 'center',
-                                gap: 8,
-                                padding: '8px 10px',
-                                borderRadius: 6,
-                                border: '1px solid var(--ui-danger)',
-                                background: 'color-mix(in srgb, var(--ui-danger) 12%, transparent)',
-                                color: 'var(--ui-danger)',
-                                fontSize: 12,
-                              }}
+                            <div className="u-alert-danger"
                             >
                               <AlertTriangle size={15} />
                               <span>

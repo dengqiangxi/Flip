@@ -184,7 +184,7 @@ export const LiveBlockSearchModal: React.FC<LiveBlockSearchModalProps> = ({
             {t('liveSearch.onlyAnomalies')}
           </button>
           <select
-            className="input"
+            className="ui-select"
             aria-label={t('liveSearch.allLenses')}
             style={{ width: 'auto', height: 24, padding: '0 8px', fontSize: 11.5 }}
             value={lensFilter}

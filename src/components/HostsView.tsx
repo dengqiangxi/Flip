@@ -1210,7 +1210,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
   return (
     <div className="page-shell">
       <div className="page-header">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
+        <div className="u-row u-gap-14">
           <h2>{t('hosts.title')}</h2>
           <Segmented<'hosts' | 'containers' | 'tailscale' | 'serial'>
             value={viewMode}
@@ -1236,8 +1236,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
               {t('hosts.importConfig')}
             </button>
             <button
-              className="btn-secondary"
-              style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+              className="btn-secondary u-inline-row u-gap-5"
               onClick={() => {
                 setErrorMsg(null);
                 setTermiusPreview(null);
@@ -1271,7 +1270,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                     : void refreshSerial(serialIncludeBt)
               }
             >
-              <RefreshCw size={12} style={{ verticalAlign: -2, marginRight: 5 }} />
+              <RefreshCw size={12} className="u-icon-inline u-mr-5" />
               {t('runtime.refresh')}
             </button>
           </div>
@@ -1279,15 +1278,15 @@ export const HostsView: React.FC<HostsViewProps> = ({
       </div>
 
       {viewMode === 'containers' && (
-        <div className="form-grid" style={{ flex: 1, minHeight: 0, overflowY: 'auto' }}>
-          <div className="info-card" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+        <div className="form-grid u-scroll-y">
+          <div className="info-card u-row-between u-gap-10 u-wrap">
             <div className="tag-filter-row">
               <span className="mini-tag">
-                <span className={`status-dot ${containers?.dockerAvailable ? 'status-running' : 'dot-stopped'}`} style={{ marginRight: 5 }} />
+                <span className={`status-dot ${containers?.dockerAvailable ? 'status-running' : 'dot-stopped'} u-mr-5`} />
                 Docker {containers?.dockerAvailable ? 'Ready' : 'Not found'}
               </span>
               <span className="mini-tag">
-                <span className={`status-dot ${containers?.kubectlAvailable ? 'status-running' : 'dot-stopped'}`} style={{ marginRight: 5 }} />
+                <span className={`status-dot ${containers?.kubectlAvailable ? 'status-running' : 'dot-stopped'} u-mr-5`} />
                 Kubernetes (kubectl) {containers?.kubectlAvailable ? 'Ready' : 'Not found'}
               </span>
             </div>
@@ -1342,7 +1341,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                         className="btn-primary btn-xs"
                         onClick={() => onConnectContainer?.(ct)}
                       >
-                        <Terminal size={12} style={{ verticalAlign: -2, marginRight: 4 }} />
+                        <Terminal size={12} className="u-icon-inline" />
                         {t('runtime.attachShell')}
                       </button>
                     </div>
@@ -1354,22 +1353,14 @@ export const HostsView: React.FC<HostsViewProps> = ({
       )}
 
       {viewMode === 'tailscale' && (
-        <div className="form-grid" style={{ flex: 1, minHeight: 0, overflowY: 'auto' }}>
+        <div className="form-grid u-scroll-y">
           <div
-            className="info-card"
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 10,
-              flexWrap: 'wrap',
-            }}
+            className="info-card u-row-between u-gap-10 u-wrap"
           >
             <div className="tag-filter-row">
               <span className="mini-tag">
                 <span
-                  className={`status-dot ${tailscale?.tailscaleAvailable && tailscale.backendState === 'Running' ? 'status-running' : 'dot-stopped'}`}
-                  style={{ marginRight: 5 }}
+                  className={`status-dot ${tailscale?.tailscaleAvailable && tailscale.backendState === 'Running' ? 'status-running' : 'dot-stopped'} u-mr-5`}
                 />
                 Tailscale{' '}
                 {!tailscale?.tailscaleAvailable
@@ -1381,7 +1372,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 <span className="mini-tag mono-xs">{tailscale.magicDnsSuffix}</span>
               )}
             </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <div className="u-row u-gap-8 u-wrap">
               <input
                 className="filter-input"
                 style={{ maxWidth: 140, padding: '5px 8px' }}
@@ -1396,7 +1387,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 value={tailscaleFilter}
                 onChange={(e) => setTailscaleFilter(e.target.value)}
               />
-              <label className="checkbox-row" style={{ fontSize: 12 }}>
+              <label className="checkbox-row u-text-12">
                 <input
                   type="checkbox"
                   checked={tailscaleOnlineOnly}
@@ -1490,7 +1481,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                           disabled={!targetAddr}
                           onClick={() => onQuickConnect(`${userPrefix}${qcHost}`)}
                         >
-                          <Terminal size={12} style={{ verticalAlign: -2, marginRight: 4 }} />
+                          <Terminal size={12} className="u-icon-inline" />
                           SSH
                         </button>
                       </div>
@@ -1506,11 +1497,11 @@ export const HostsView: React.FC<HostsViewProps> = ({
         <div className="form-grid" style={{ maxWidth: 680 }}>
           <div className="info-card form-grid">
             <div className="info-kv">
-              <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <strong className="u-inline-row u-gap-6">
                 <Cpu size={14} />
                 <span>{t('runtime.serial')} (/dev/cu.*)</span>
               </strong>
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
+              <span className="u-inline-row u-gap-8 u-text-12">
                 <span className="muted-text">Include Bluetooth</span>
                 <Switch
                   checked={serialIncludeBt}
@@ -1527,6 +1518,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
               <label className="form-row">
                 <span>Detected Device</span>
                 <select
+                  className="ui-select"
                   value={serialPortPath}
                   onChange={(e) => setSerialPortPath(e.target.value)}
                 >
@@ -1552,6 +1544,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
               <label className="form-row">
                 <span>Baud Rate</span>
                 <select
+                  className="ui-select"
                   value={serialBaud}
                   onChange={(e) => setSerialBaud(Number(e.target.value))}
                 >
@@ -1564,8 +1557,9 @@ export const HostsView: React.FC<HostsViewProps> = ({
               </label>
               <div className="form-row">
                 <span>Data / Parity / Stop</span>
-                <div style={{ display: 'flex', gap: 6 }}>
+                <div className="u-flex u-gap-6">
                   <select
+                    className="ui-select"
                     aria-label="Data bits"
                     value={serialDataBits}
                     onChange={(e) => setSerialDataBits(Number(e.target.value))}
@@ -1574,6 +1568,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                     <option value={7}>7</option>
                   </select>
                   <select
+                    className="ui-select"
                     aria-label="Parity"
                     value={serialParity}
                     onChange={(e) => setSerialParity(e.target.value as 'none' | 'odd' | 'even')}
@@ -1583,6 +1578,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                     <option value="odd">O</option>
                   </select>
                   <select
+                    className="ui-select"
                     aria-label="Stop bits"
                     value={serialStopBits}
                     onChange={(e) => setSerialStopBits(Number(e.target.value))}
@@ -1609,7 +1605,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   })
                 }
               >
-                <Terminal size={13} style={{ verticalAlign: -2, marginRight: 6 }} />
+                <Terminal size={13} className="u-icon-inline u-mr-6" />
                 {t('runtime.openSerial')}
               </button>
             </div>
@@ -1669,9 +1665,9 @@ export const HostsView: React.FC<HostsViewProps> = ({
 
       {!unclassifiedDismissed && unclassifiedHosts.length > 0 && (
         <div className="unclassified-banner">
-          <div className="info-kv" style={{ gap: 8 }}>
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-              <ShieldAlert size={14} style={{ color: 'var(--ui-warn)', flexShrink: 0 }} />
+          <div className="info-kv u-gap-8">
+            <div className="u-inline-row u-gap-8">
+              <ShieldAlert size={14} className="u-text-warn u-shrink-0" />
               <strong>
                 {t('hosts.unclassifiedBanner')} ({unclassifiedHosts.length})
               </strong>
@@ -1701,7 +1697,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
               </button>
             </div>
           </div>
-          <div className="muted-text" style={{ fontSize: 11.5, marginTop: 4 }}>
+          <div className="muted-text u-text-115 u-mt-4">
             {t('hosts.unclassifiedDesc')}
           </div>
           {unclassifiedExpanded && (
@@ -1716,14 +1712,13 @@ export const HostsView: React.FC<HostsViewProps> = ({
                       <span className="mono-xs muted-text">{item.address}</span>
                       {item.groupPath && <span className="mini-tag">{item.groupPath}</span>}
                       {item.reason && (
-                        <span className="muted-text" style={{ fontSize: 11 }}>
+                        <span className="muted-text u-text-11">
                           {item.reason}
                         </span>
                       )}
                     </div>
                     <select
-                      className="inline-select"
-                      style={{ height: 26, fontSize: 12 }}
+                      className="ui-select u-input-sm"
                       value={chosen}
                       onChange={(e) =>
                         setUnclassifiedDraft((prev) => ({
@@ -1826,7 +1821,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   onClick={() => setSelectedGroupId(g.id)}
                   onDoubleClick={() => openEditGroupModal(g)}
                 >
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
+                  <span className="u-inline-row u-gap-5 u-min-w-0">
                     {g.effectiveEnvironment && g.effectiveEnvironment !== 'unknown' && (
                       <span
                         className={`env-dot env-dot-${g.effectiveEnvironment}`}
@@ -1894,7 +1889,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
 
         <div className="hosts-list-panel">
           <div className="filter-bar">
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <div className="u-row u-gap-8">
               <div className="settings-search-box" style={{ height: 34, flex: 1 }}>
                 <Search size={13} strokeWidth={1.7} />
                 <input
@@ -1905,8 +1900,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
               </div>
               <button
                 type="button"
-                className={`btn-secondary btn-xs ${selectMode || checkedHostIds.size > 0 ? 'active' : ''}`}
-                style={{ height: 34, whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                className={`btn-secondary btn-xs ${selectMode || checkedHostIds.size > 0 ? 'active' : ''} u-btn-h34`}
                 onClick={() => {
                   if (selectMode || checkedHostIds.size > 0) {
                     setSelectMode(false);
@@ -1923,8 +1917,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 <>
                   <button
                     type="button"
-                    className="btn-secondary btn-xs"
-                    style={{ height: 34, whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                    className="btn-secondary btn-xs u-btn-h34"
                     onClick={() =>
                       setKnowledgeTarget({
                         scopeType: 'group',
@@ -1938,8 +1931,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   </button>
                   <button
                     type="button"
-                    className="btn-secondary btn-xs"
-                    style={{ height: 34, whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                    className="btn-secondary btn-xs u-btn-h34"
                     onClick={() => openEditGroupModal(selectedGroupObj)}
                   >
                     <Edit3 size={12} />
@@ -1971,7 +1963,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
             )}
             {(selectMode || checkedHostIds.size > 0) && (
               <div className="hosts-batch-bar">
-                <label className="checkbox-inline" style={{ fontSize: 12 }}>
+                <label className="checkbox-inline u-text-12">
                   <input
                     type="checkbox"
                     checked={
@@ -1992,8 +1984,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 </label>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                   <select
-                    className="inline-select"
-                    style={{ height: 26, fontSize: 12 }}
+                    className="ui-select u-input-sm"
                     disabled={checkedHostIds.size === 0}
                     value=""
                     onChange={(e) => {
@@ -2062,15 +2053,13 @@ export const HostsView: React.FC<HostsViewProps> = ({
               </div>
             )}
             {batchTagsOpen && checkedHostIds.size > 0 && (
-              <div className="hosts-batch-bar" style={{ flexWrap: 'wrap', gap: 8 }}>
-                <input
-                  style={{ height: 26, fontSize: 12, flex: 1, minWidth: 140 }}
+              <div className="hosts-batch-bar u-wrap u-gap-8">
+                <input className="u-input-sm u-flex-1 u-min-w-140"
                   placeholder={t('hosts.batchAddTags')}
                   value={batchAddTagsText}
                   onChange={(e) => setBatchAddTagsText(e.target.value)}
                 />
-                <input
-                  style={{ height: 26, fontSize: 12, flex: 1, minWidth: 140 }}
+                <input className="u-input-sm u-flex-1 u-min-w-140"
                   placeholder={t('hosts.batchRemoveTags')}
                   value={batchRemoveTagsText}
                   onChange={(e) => setBatchRemoveTagsText(e.target.value)}
@@ -2085,10 +2074,9 @@ export const HostsView: React.FC<HostsViewProps> = ({
               </div>
             )}
             {batchGovOpen && checkedHostIds.size > 0 && (
-              <div className="hosts-batch-bar" style={{ flexWrap: 'wrap', gap: 8 }}>
+              <div className="hosts-batch-bar u-wrap u-gap-8">
                 <select
-                  className="inline-select"
-                  style={{ height: 26, fontSize: 12 }}
+                  className="ui-select u-input-sm"
                   value={batchGovEnv}
                   onChange={(e) =>
                     setBatchGovEnv(e.target.value as '__KEEP__' | '' | HostEnvironment)
@@ -2102,8 +2090,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   <option value="unknown">{t('env.unknown')}</option>
                 </select>
                 <select
-                  className="inline-select"
-                  style={{ height: 26, fontSize: 12 }}
+                  className="ui-select u-input-sm"
                   value={batchGovProt}
                   onChange={(e) =>
                     setBatchGovProt(e.target.value as '__KEEP__' | '' | HostProtectionMode)
@@ -2281,7 +2268,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
           ) : (
             <>
               <div className="info-kv">
-                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                <div className="u-inline-row u-gap-8">
                   <span className={`env-dot env-dot-${inferHostEnv(selectedHost)}`} />
                   <strong style={{ fontSize: 14 }}>{selectedHost.label}</strong>
                 </div>
@@ -2303,9 +2290,8 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 {onConnectMoshHost && (selectedHost.sshConfig.mosh?.enabled || moshAvail?.available) && (
                   <button
                     type="button"
-                    className="btn-secondary"
+                    className="btn-secondary u-inline-row u-gap-5"
                     title={moshAvail?.available ? `Mosh (${moshAvail.binaryPath})` : t('mosh.notInstalled')}
-                    style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
                     onClick={() => onConnectMoshHost(selectedHost)}
                   >
                     <Wifi size={13} />
@@ -2314,8 +2300,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 )}
                 <button
                   type="button"
-                  className="btn-secondary"
-                  style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                  className="btn-secondary u-inline-row u-gap-5"
                   onClick={() => onOpenSftpHost(selectedHost)}
                 >
                   <FolderOpen size={13} />
@@ -2324,8 +2309,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 {onOpenTmuxHost && (
                   <button
                     type="button"
-                    className="btn-secondary"
-                    style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                    className="btn-secondary u-inline-row u-gap-5"
                     title={t('tmux.drawerTooltip')}
                     onClick={() => onOpenTmuxHost(selectedHost)}
                   >
@@ -2344,8 +2328,8 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 const nodes = ['Local', ...hops, selectedHost.label];
                 return (
                   <div className="info-card">
-                    <div className="sidebar-group-title" style={{ padding: 0 }}>
-                      <GitBranch size={11} style={{ verticalAlign: -1, marginRight: 4 }} />
+                    <div className="sidebar-group-title u-p-0">
+                      <GitBranch size={11} className="u-icon-inline-sm" />
                       Topology
                     </div>
                     <div className="hop-topology">
@@ -2362,7 +2346,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
 
                 {(selectedHost.owner || selectedHost.purpose || selectedHost.notes) && (
                   <div className="info-card">
-                    <div className="sidebar-group-title" style={{ padding: 0 }}>
+                    <div className="sidebar-group-title u-p-0">
                       {t('hosts.assetSection')}
                     </div>
                     {selectedHost.owner && (
@@ -2396,7 +2380,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 )}
 
               <div className="info-card">
-                <div className="sidebar-group-title" style={{ padding: 0 }}>
+                <div className="sidebar-group-title u-p-0">
                   Resolved Config
                 </div>
                 <div className="info-kv">
@@ -2553,7 +2537,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   </>
                 )}
                 {selectedHost.tags.length > 0 && (
-                  <div className="entity-tags" style={{ marginTop: 4 }}>
+                  <div className="entity-tags u-mt-4">
                     {selectedHost.tags.map((tg) => (
                       <span key={tg} className="mini-tag">
                         #{tg}
@@ -2575,7 +2559,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                     })
                   }
                 >
-                  <BookOpen size={12} style={{ verticalAlign: -2, marginRight: 4 }} />
+                  <BookOpen size={12} className="u-icon-inline" />
                   {t('knowledge.btn')}
                 </button>
                 <button
@@ -2583,7 +2567,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   className="btn-secondary btn-xs"
                   onClick={() => void openEditHostModal(selectedHost)}
                 >
-                  <Edit3 size={12} style={{ verticalAlign: -2, marginRight: 4 }} />
+                  <Edit3 size={12} className="u-icon-inline" />
                   {t('hosts.edit')}
                 </button>
                 <button
@@ -2591,7 +2575,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   className="btn-ghost btn-xs"
                   onClick={() => void openEditHostModal(selectedHost, true)}
                 >
-                  <Copy size={12} style={{ verticalAlign: -2, marginRight: 4 }} />
+                  <Copy size={12} className="u-icon-inline" />
                   {t('hosts.duplicate')}
                 </button>
                 <button
@@ -2599,7 +2583,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   className="btn-ghost btn-xs text-danger"
                   onClick={() => void handleDeleteHost(selectedHost.id)}
                 >
-                  <Trash2 size={12} style={{ verticalAlign: -2, marginRight: 4 }} />
+                  <Trash2 size={12} className="u-icon-inline" />
                   {t('hosts.delete')}
                 </button>
               </div>
@@ -2642,7 +2626,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   </label>
                   <label className="form-row">
                     <span>{t('hosts.group')}</span>
-                    <select value={hGroupId} onChange={(e) => setHGroupId(e.target.value)}>
+                    <select className="ui-select" value={hGroupId} onChange={(e) => setHGroupId(e.target.value)}>
                       <option value="">{t('hosts.noneOption')}</option>
                       {groups.map((g) => (
                         <option key={g.id} value={g.id}>
@@ -2685,6 +2669,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                       )}
                     </span>
                     <select
+                      className="ui-select"
                       value={hEnvironment}
                       onChange={(e) => setHEnvironment(e.target.value as '' | HostEnvironment)}
                     >
@@ -2705,6 +2690,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                       )}
                     </span>
                     <select
+                      className="ui-select"
                       value={hProtectionMode}
                       onChange={(e) =>
                         setHProtectionMode(e.target.value as '' | HostProtectionMode)
@@ -2745,7 +2731,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                     onChange={(e) => setHNotes(e.target.value)}
                   />
                 </label>
-                <label className="checkbox-inline" style={{ fontSize: 12 }}>
+                <label className="checkbox-inline u-text-12">
                   <input
                     type="checkbox"
                     checked={hIsFavorite}
@@ -2773,6 +2759,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   <label className="form-row">
                     <span>{t('hosts.identity')}</span>
                     <select
+                      className="ui-select"
                       value={hIdentityId}
                       onChange={(e) => setHIdentityId(e.target.value)}
                     >
@@ -2812,7 +2799,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                       }}
                     />
                     {hHasPassword && (
-                      <label className="checkbox-row" style={{ marginTop: 4 }}>
+                      <label className="checkbox-row u-mt-4">
                         <input
                           type="checkbox"
                           checked={hClearPassword}
@@ -2821,7 +2808,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                             if (e.target.checked) setHPassword('');
                           }}
                         />
-                        <span className="muted-text" style={{ fontSize: 11.5 }}>
+                        <span className="muted-text u-text-115">
                           {t('hosts.clearPassword')}
                         </span>
                       </label>
@@ -2838,7 +2825,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                     </span>
                     <div className="vault-form-row">
                       <select
-                        style={{ flex: 1 }}
+                        className="ui-select u-flex-1"
                         value={hKeyId}
                         onChange={(e) => setHKeyId(e.target.value)}
                       >
@@ -2927,6 +2914,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   <label className="form-row">
                     <span>{t('hosts.proxyType')}</span>
                     <select
+                      className="ui-select"
                       value={hProxyType}
                       onChange={(e) => setHProxyType(e.target.value as '' | ProxyType)}
                     >
@@ -3000,6 +2988,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   <label className="form-row">
                     <span>{t('hosts.startupSnippet')}</span>
                     <select
+                      className="ui-select"
                       value={hStartupSnippetId}
                       onChange={(e) => setHStartupSnippetId(e.target.value)}
                     >
@@ -3014,6 +3003,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   <label className="form-row">
                     <span>{t('hosts.jumpChain')}</span>
                     <select
+                      className="ui-select"
                       value={hChainId}
                       onChange={(e) => setHChainId(e.target.value)}
                     >
@@ -3030,6 +3020,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 <label className="form-row">
                   <span>{t('auth.identityAgent')}</span>
                   <select
+                    className="ui-select"
                     value={hIdentityAgent}
                     onChange={(e) => setHIdentityAgent(e.target.value)}
                   >
@@ -3109,6 +3100,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                         <label className="form-row">
                           <span>{t('mosh.predict')}</span>
                           <select
+                            className="ui-select"
                             value={hMoshPredict}
                             onChange={(e) =>
                               setHMoshPredict(e.target.value as 'adaptive' | 'always' | 'never')
@@ -3141,11 +3133,12 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 </div>
 
                 <div className="info-card form-grid">
-                  <strong style={{ fontSize: 12 }}>{t('tmux.hostConfigTitle')}</strong>
+                  <strong className="u-text-12">{t('tmux.hostConfigTitle')}</strong>
                   <div className="form-split-2">
                     <label className="form-row">
                       <span>{t('tmux.autoAttachMode')}</span>
                       <select
+                        className="ui-select"
                         value={hTmuxAutoAttach}
                         onChange={(e) => setHTmuxAutoAttach(e.target.value as TmuxAutoAttachMode)}
                       >
@@ -3257,7 +3250,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
               </div>
               <div className="modal-body form-grid">
                 {errorMsg && <div className="err-box">{errorMsg}</div>}
-                <div className="muted-text" style={{ fontSize: 12 }}>
+                <div className="muted-text u-text-12">
                   {t('hosts.groupAuthHint')}
                 </div>
                 <div className="form-split-2">
@@ -3272,7 +3265,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   </label>
                   <label className="form-row">
                     <span>{t('hosts.parentGroup')}</span>
-                    <select value={gParentId} onChange={(e) => setGParentId(e.target.value)}>
+                    <select className="ui-select" value={gParentId} onChange={(e) => setGParentId(e.target.value)}>
                       <option value="">{t('hosts.noneOption')}</option>
                       {orderedGroups
                         .filter(({ group: g }) => g.id !== editingGroupId)
@@ -3291,6 +3284,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   <label className="form-row">
                     <span>{t('env.label')}</span>
                     <select
+                      className="ui-select"
                       value={gEnvironment}
                       onChange={(e) => setGEnvironment(e.target.value as '' | HostEnvironment)}
                     >
@@ -3304,6 +3298,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   <label className="form-row">
                     <span>{t('protect.label')}</span>
                     <select
+                      className="ui-select"
                       value={gProtectionMode}
                       onChange={(e) =>
                         setGProtectionMode(e.target.value as '' | HostProtectionMode)
@@ -3338,7 +3333,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                       }}
                     />
                     {gHasPassword && (
-                      <label className="checkbox-row" style={{ marginTop: 4 }}>
+                      <label className="checkbox-row u-mt-4">
                         <input
                           type="checkbox"
                           checked={gClearPassword}
@@ -3347,7 +3342,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                             if (e.target.checked) setGPassword('');
                           }}
                         />
-                        <span className="muted-text" style={{ fontSize: 11.5 }}>
+                        <span className="muted-text u-text-115">
                           {t('hosts.clearPassword')}
                         </span>
                       </label>
@@ -3359,7 +3354,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   <span>{t('hosts.sshKey')}</span>
                   <div className="vault-form-row">
                     <select
-                      style={{ flex: 1 }}
+                      className="ui-select u-flex-1"
                       value={gKeyId}
                       onChange={(e) => setGKeyId(e.target.value)}
                     >
@@ -3426,6 +3421,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   <label className="form-row">
                     <span>{t('hosts.identity')}</span>
                     <select
+                      className="ui-select"
                       value={gIdentityId}
                       onChange={(e) => setGIdentityId(e.target.value)}
                     >
@@ -3440,6 +3436,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   <label className="form-row">
                     <span>{t('auth.identityAgent')}</span>
                     <select
+                      className="ui-select"
                       value={gIdentityAgent}
                       onChange={(e) => setGIdentityAgent(e.target.value)}
                     >
@@ -3498,11 +3495,12 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 </label>
 
                 <div className="info-card form-grid">
-                  <strong style={{ fontSize: 12 }}>{t('tmux.hostConfigTitle')}</strong>
+                  <strong className="u-text-12">{t('tmux.hostConfigTitle')}</strong>
                   <div className="form-split-2">
                     <label className="form-row">
                       <span>{t('tmux.autoAttachMode')}</span>
                       <select
+                        className="ui-select"
                         value={gTmuxAutoAttach}
                         onChange={(e) => setGTmuxAutoAttach(e.target.value as TmuxAutoAttachMode)}
                       >
@@ -3541,13 +3539,13 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 </div>
 
                 {editingGroupId && (
-                  <label className="checkbox-row info-card" style={{ padding: '8px 10px' }}>
+                  <label className="checkbox-row info-card u-p-8-10">
                     <input
                       type="checkbox"
                       checked={gApplyToMembers}
                       onChange={(e) => setGApplyToMembers(e.target.checked)}
                     />
-                    <span style={{ fontSize: 12 }}>{t('hosts.groupApplyMembers')}</span>
+                    <span className="u-text-12">{t('hosts.groupApplyMembers')}</span>
                   </label>
                 )}
               </div>
@@ -3655,8 +3653,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
 
                 <div className="sftp-path-bar">
                   <select
-                    className="inline-select"
-                    style={{ flex: 1 }}
+                    className="ui-select u-flex-1"
                     value={cNextHop}
                     onChange={(e) => setCNextHop(e.target.value)}
                   >
@@ -3731,7 +3728,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   </div>
                 )}
 
-                <div className="modal-footer" style={{ padding: 0 }}>
+                <div className="modal-footer u-p-0">
                   {cEditId && (
                     <button
                       type="button"
@@ -3852,9 +3849,10 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   )}
 
                   {importPreview.hosts.some((h) => Boolean(h.duplicateMatch)) && (
-                    <label className="form-row" style={{ marginBottom: 8 }}>
+                    <label className="form-row u-mb-8">
                       <span>{t('hosts.sshDupStrategy')}</span>
                       <select
+                        className="ui-select"
                         value={importDupStrategy}
                         onChange={(e) =>
                           setImportDupStrategy(e.target.value as SshImportDuplicateStrategy)
@@ -3880,7 +3878,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                             }))
                           }
                         />
-                        <div className="import-host-meta" style={{ flex: 1 }}>
+                        <div className="import-host-meta u-flex-1">
                           <strong>{h.alias}</strong>
                           <span className="mono-xs muted-text">
                             {h.username ? `${h.username}@` : ''}
@@ -3902,7 +3900,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                           )}
                           {h.duplicateMatch && (
                             <select
-                              className="inline-select"
+                              className="ui-select"
                               style={{ height: 22, fontSize: 11 }}
                               value={importPerAliasStrategy[h.alias] ?? importDupStrategy}
                               onChange={(e) =>
@@ -4026,7 +4024,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
 
               {termiusPreview && (
                 <>
-                  <div className="muted-text" style={{ fontSize: 12 }}>
+                  <div className="muted-text u-text-12">
                     {termiusPreview.totalRows} host row(s) · {termiusPreview.newGroups.length} new group(s)
                     {termiusPreview.unsupportedRows > 0
                       ? ` · ${termiusPreview.unsupportedRows} unsupported protocol skipped`

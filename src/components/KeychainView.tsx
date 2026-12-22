@@ -473,6 +473,7 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 <label className="form-row">
                   <span>{t('keychain.keyType')}</span>
                   <select
+                    className="ui-select"
                     value={genType}
                     onChange={(e) =>
                       setGenType(e.target.value as 'ed25519' | 'ecdsa256' | 'rsa4096')
@@ -658,7 +659,7 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 </label>
                 <label className="form-row">
                   <span>{t('hosts.sshKey')}</span>
-                  <select value={idKeyId} onChange={(e) => setIdKeyId(e.target.value)}>
+                  <select className="ui-select" value={idKeyId} onChange={(e) => setIdKeyId(e.target.value)}>
                     <option value="">{t('hosts.noneOption')}</option>
                     {sshKeys.map((k) => (
                       <option key={k.id} value={k.id}>
@@ -710,6 +711,7 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 <label className="form-row">
                   <span>{t('keychain.certKey')}</span>
                   <select
+                    className="ui-select"
                     required
                     value={certKeyId}
                     onChange={(e) => setCertKeyId(e.target.value)}

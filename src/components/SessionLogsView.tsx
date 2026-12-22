@@ -1327,7 +1327,7 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
               <span>{t('logs.replay')}</span>
             </button>
             <select
-              className="inline-select"
+              className="ui-select"
               aria-label={`${t('logs.play')} (${speed}x)`}
               value={speed}
               onChange={(e) => setSpeed(Number(e.target.value))}

@@ -404,7 +404,7 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
               <div className="modal-body form-grid">
                 <label className="form-row">
                   <span>{t('pf.host')}</span>
-                  <select value={hostId} onChange={(e) => setHostId(e.target.value)} required>
+                  <select className="ui-select" value={hostId} onChange={(e) => setHostId(e.target.value)} required>
                     <option value="">—</option>
                     {hosts.map((h) => (
                       <option key={h.id} value={h.id}>
@@ -417,6 +417,7 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
                 <label className="form-row">
                   <span>{t('pf.type')}</span>
                   <select
+                    className="ui-select"
                     value={ruleType}
                     onChange={(e) =>
                       setRuleType(e.target.value as 'local' | 'remote' | 'dynamic')

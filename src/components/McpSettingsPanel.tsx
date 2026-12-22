@@ -312,7 +312,7 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
           {(fieldId) => (
             <select
               id={fieldId}
-              className="input"
+              className="ui-select"
               style={{ marginTop: 4 }}
               value={mcp.approvalPresentation ?? 'hybrid'}
               onChange={(e) =>
@@ -817,6 +817,7 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
                                       <div key={h.id} className="info-kv" style={{ fontSize: 11.5 }}>
                                         <span>{h.label}</span>
                                         <select
+                                          className="ui-select"
                                           value={ov}
                                           style={{ height: 22, fontSize: 11, padding: '0 6px' }}
                                           onChange={(e) => {
@@ -941,6 +942,7 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
             <label className="form-row">
               <span>Transport</span>
               <select
+                className="ui-select"
                 value={srvTransport}
                 onChange={(e) => setSrvTransport(e.target.value as 'stdio' | 'streamable_http')}
               >

@@ -367,7 +367,7 @@ export const ClusterPatchTab: React.FC<ClusterPatchTabProps> = ({
           <label className="cluster-field">
             <span>{t('cluster.strategy')}</span>
             <select
-              className="cluster-select"
+              className="ui-select ui-select-sm"
               value={strategy}
               onChange={(e) => {
                 const next = e.target.value as ClusterStrategy;

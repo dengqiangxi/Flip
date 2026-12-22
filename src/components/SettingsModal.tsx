@@ -569,6 +569,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <label className="form-row">
                 <span>{t('settings.shell')}</span>
                 <select
+                  className="ui-select"
                   value={draft.terminal.customShell ?? ''}
                   onChange={(e) =>
                     void commit({
@@ -1078,6 +1079,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <label className="form-row">
                   <span>{t('settings.sftpAutoBackup')}</span>
                   <select
+                    className="ui-select"
                     value={draft.sftp.autoBackupOnEdit ?? 'prod_and_unknown'}
                     onChange={(e) =>
                       void commit({
@@ -2115,6 +2117,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <label className="form-row">
                   <span>{t('data.strategy')}</span>
                   <select
+                    className="ui-select"
                     value={importStrategy}
                     onChange={(e) => {
                       setImportStrategy(e.target.value as ImportStrategy);
@@ -2235,18 +2238,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </div>
                     )}
                     {importPreview.strategy === 'replace' && importPreview.totals.deleted > 0 && (
-                      <label className="checkbox-row warn-box">
-                        <input
-                          type="checkbox"
-                          checked={replaceConfirmed}
-                          onChange={(e) => setReplaceConfirmed(e.target.checked)}
-                        />
-                        <span className="text-danger">
-                          Confirm Replace: permanently delete{' '}
-                          <strong>{importPreview.totals.deleted}</strong> local record(s) not present
-                          in this bundle
-                        </span>
-                      </label>
+                      <SettingRow
+                        className="warn-box"
+                        label={
+                          <span className="text-danger">
+                            Confirm Replace: permanently delete{' '}
+                            <strong>{importPreview.totals.deleted}</strong> local record(s) not
+                            present in this bundle
+                          </span>
+                        }
+                      >
+                        {(labelId) => (
+                          <Switch
+                            checked={replaceConfirmed}
+                            onChange={setReplaceConfirmed}
+                            ariaLabelledBy={labelId}
+                          />
+                        )}
+                      </SettingRow>
                     )}
                     {importPreview.requiresGovernanceDowngradeConfirm &&
                       (importPreview.governanceDowngrades?.length ?? 0) > 0 && (
@@ -2257,14 +2266,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               <div key={idx}>• {item}</div>
                             ))}
                           </div>
-                          <label className="checkbox-row">
-                            <input
-                              type="checkbox"
-                              checked={downgradeConfirmed}
-                              onChange={(e) => setDowngradeConfirmed(e.target.checked)}
-                            />
-                            <span>{t('data.govDowngradeConfirm')}</span>
-                          </label>
+                          <SettingRow label={t('data.govDowngradeConfirm')}>
+                            {(labelId) => (
+                              <Switch
+                                checked={downgradeConfirmed}
+                                onChange={setDowngradeConfirmed}
+                                ariaLabelledBy={labelId}
+                              />
+                            )}
+                          </SettingRow>
                         </div>
                       )}
                     <div>
@@ -2482,14 +2492,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         </div>
                       ))}
                     </div>
-                    <label className="checkbox-row">
-                      <input
-                        type="checkbox"
-                        checked={termiusSkipExisting}
-                        onChange={(e) => setTermiusSkipExisting(e.target.checked)}
-                      />
-                      <span>{t('data.termiusSkipExisting')}</span>
-                    </label>
+                    <SettingRow label={t('data.termiusSkipExisting')}>
+                      {(labelId) => (
+                        <Switch
+                          checked={termiusSkipExisting}
+                          onChange={setTermiusSkipExisting}
+                          ariaLabelledBy={labelId}
+                        />
+                      )}
+                    </SettingRow>
                     <div>
                       <button
                         type="button"
@@ -2681,7 +2692,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </label>
                   <label className="form-row">
                     <span>Scope</span>
-                    <select value={newHlHostId} onChange={(e) => setNewHlHostId(e.target.value)}>
+                    <select
+                      className="ui-select"
+                      value={newHlHostId}
+                      onChange={(e) => setNewHlHostId(e.target.value)}
+                    >
                       <option value="">{t('highlight.scopeGlobal')}</option>
                       {hosts.map((h) => (
                         <option key={h.id} value={h.id}>

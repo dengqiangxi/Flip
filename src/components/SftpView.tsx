@@ -1059,7 +1059,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
         </div>
         <div className="entity-toolbar">
           <select
-            className="inline-select"
+            className="ui-select"
             aria-label={t('sftp.connectHost')}
             value={selectedHostId}
             onChange={(e) => setSelectedHostId(e.target.value)}

@@ -725,7 +725,7 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
           {targetMode === 'group' && (
             <div className="cluster-group-controls">
               <select
-                className="cluster-select"
+                className="ui-select ui-select-sm"
                 aria-label={t('cluster.allGroups')}
                 value={selectedGroupId}
                 onChange={(e) => setSelectedGroupId(e.target.value)}
@@ -1205,7 +1205,7 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
               <label className="cluster-field">
                 <span>{t('cluster.channelMode')}</span>
                 <select
-                  className="cluster-select"
+                  className="ui-select ui-select-sm"
                   value={execMode}
                   onChange={(e) => setExecMode(e.target.value as ClusterExecMode)}
                 >
@@ -1218,7 +1218,7 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
               <label className="cluster-field">
                 <span>{t('cluster.strategy')}</span>
                 <select
-                  className="cluster-select"
+                  className="ui-select ui-select-sm"
                   value={strategy}
                   onChange={(e) => setStrategy(e.target.value as ClusterStrategy)}
                 >
@@ -1799,7 +1799,7 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
                         <label className="cluster-field">
                           <span>{t('cluster.diffBase')}</span>
                           <select
-                            className="cluster-select"
+                            className="ui-select ui-select-sm"
                             value={diffBaseKey}
                             onChange={(e) => setDiffBaseKey(e.target.value)}
                           >
@@ -1813,7 +1813,7 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
                         <label className="cluster-field">
                           <span>{t('cluster.diffCompare')}</span>
                           <select
-                            className="cluster-select"
+                            className="ui-select ui-select-sm"
                             value={diffCompareKey}
                             onChange={(e) => setDiffCompareKey(e.target.value)}
                           >

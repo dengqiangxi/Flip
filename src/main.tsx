@@ -2,6 +2,7 @@ import React from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App';
 import { installGlobalInputHygiene } from './lib/inputHygiene';
+import './styles/layers.css';
 import './styles/app.css';
 import './styles/design-2035.css';
 

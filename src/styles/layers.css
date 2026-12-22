@@ -1,0 +1,6 @@
+/* Explicit CSS Cascade Layer Order:
+   base       -> global resets, root tokens, native element defaults
+   components -> layout structure, reusable controls, views, utilities
+   theme      -> UI style presets, density scales, high-contrast, reduced-motion
+*/
+@layer base, components, theme;

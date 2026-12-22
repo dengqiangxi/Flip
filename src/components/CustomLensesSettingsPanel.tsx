@@ -420,6 +420,7 @@ export const CustomLensesSettingsPanel: React.FC<CustomLensesSettingsPanelProps>
             <label className="form-row">
               <span>Parser Mode</span>
               <select
+                className="ui-select"
                 value={editing.parserKind}
                 onChange={(e) =>
                   setEditing({
@@ -460,6 +461,7 @@ export const CustomLensesSettingsPanel: React.FC<CustomLensesSettingsPanelProps>
               <label className="form-row">
                 <span>Delimiter</span>
                 <select
+                  className="ui-select"
                   value={editing.delimiter ?? 'whitespace'}
                   onChange={(e) =>
                     setEditing({
@@ -616,6 +618,7 @@ export const CustomLensesSettingsPanel: React.FC<CustomLensesSettingsPanelProps>
                   onChange={(e) => updateAnomaly(idx, { matchRegex: e.target.value })}
                 />
                 <select
+                  className="ui-select"
                   value={ar.severity}
                   onChange={(e) =>
                     updateAnomaly(idx, { severity: e.target.value as 'warn' | 'danger' })

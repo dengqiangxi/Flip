@@ -3331,7 +3331,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
             )}
             <span className="pane-micro-title">{sessionInfo?.title ?? 'terminal'}</span>
             {sessionInfo?.tmuxBinding && (
-              <span className="mini-tag" style={{ fontSize: 10 }}>
+              <span className="mini-tag u-text-10">
                 tmux · {sessionInfo.tmuxBinding.sessionName}
                 {sessionInfo.tmuxBinding.readOnly ? ` (${t('tmux.readOnlyBadge')})` : ''}
               </span>
@@ -3426,26 +3426,19 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
       {pendingTmuxRestore && !isPendingTmuxPlaceholder && onConfirmPendingTmuxRestore && (
         <div
-          className="pane-banner"
-          style={{
-            background: 'var(--ui-surface)',
-            borderBottom: '1px solid var(--ui-border)',
-            justifyContent: 'space-between',
-            gap: 8,
-            flexWrap: 'wrap',
-          }}
+          className="pane-banner u-pane-banner"
           onMouseDown={(e) => e.stopPropagation()}
         >
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-            <strong style={{ fontSize: 12 }}>
+          <div className="u-col u-gap-2">
+            <strong className="u-text-12">
               {t('tmux.pendingRestoreTitle')}: {pendingTmuxRestore.sessionName}
               {pendingTmuxRestore.hostLabel ? ` @ ${pendingTmuxRestore.hostLabel}` : ''}
             </strong>
-            <span className="muted-text" style={{ fontSize: 11 }}>
+            <span className="muted-text u-text-11">
               {t('tmux.pendingRestoreDesc')}
             </span>
           </div>
-          <div style={{ display: 'flex', gap: 6 }}>
+          <div className="u-flex u-gap-6">
             <button
               type="button"
               className="btn-primary btn-xs"
@@ -3618,31 +3611,13 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
       {isPendingTmuxPlaceholder && pendingTmuxRestore ? (
         <div
-          className="terminal-host"
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            padding: 24,
-            background: 'var(--ui-bg)',
-          }}
+          className="terminal-host u-pane-empty-wrap"
           onMouseDown={(e) => e.stopPropagation()}
         >
-          <div
-            style={{
-              maxWidth: 460,
-              width: '100%',
-              padding: 18,
-              borderRadius: 10,
-              border: '1px solid var(--ui-border)',
-              background: 'var(--ui-surface)',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 10,
-            }}
+          <div className="u-pane-empty-card"
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-              <strong style={{ fontSize: 13.5 }}>
+            <div className="u-row u-gap-8 u-wrap">
+              <strong className="u-text-135">
                 {t('tmux.pendingRestoreTitle')}
               </strong>
               <span className="mini-tag mono-xs">
@@ -3661,10 +3636,10 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                 {pendingTmuxRestore.sessionId ? ` (${pendingTmuxRestore.sessionId})` : ''}
               </div>
             )}
-            <div className="muted-text" style={{ fontSize: 12, lineHeight: 1.5 }}>
+            <div className="muted-text u-text-12 u-lh-15">
               {t('tmux.pendingRestoreDesc')}
             </div>
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 4 }}>
+            <div className="u-flex u-gap-8 u-wrap u-mt-4">
               {onConfirmPendingTmuxRestore && (
                 <button
                   type="button"
@@ -4365,11 +4340,11 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           style={{ pointerEvents: timelinePresence.phase === 'exiting' ? 'none' : undefined }}
           onMouseDown={(e) => e.stopPropagation()}
         >
-          <div className="conn-log-header" style={{ gap: 6, flexWrap: 'wrap' }}>
+          <div className="conn-log-header u-wrap u-gap-6">
             <strong>
               {t('pane.timeline')} — {sessionInfo?.title} ({effectiveBlocks.length})
             </strong>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginLeft: 'auto' }}>
+            <div className="u-row u-gap-4 u-ml-auto">
               <button
                 type="button"
                 className={drawerFilterMode === 'all' ? 'btn-primary btn-xs' : 'btn-ghost btn-xs'}
@@ -4416,14 +4391,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               </button>
             </div>
           </div>
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 6,
-              padding: '5px 10px',
-              borderBottom: '1px solid var(--ui-border)',
-            }}
+          <div className="u-pane-timeline-bar"
           >
             <input
               style={{ flex: 1, height: 24, fontSize: 11.5 }}
@@ -4432,7 +4400,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               onChange={(e) => setDrawerSearch(e.target.value)}
             />
             {compareMode && (
-              <span className="muted-text" style={{ fontSize: 11 }}>
+              <span className="muted-text u-text-11">
                 {t('block.comparePickHint')} ({compareBlockIds.length}/2)
               </span>
             )}
@@ -4651,30 +4619,23 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                       )}
                     </div>
                     {isPreviewOpen && (
-                      <div
-                        style={{
-                          marginTop: 6,
-                          padding: '6px 8px',
-                          borderRadius: 6,
-                          background: 'var(--ui-bg)',
-                          border: '1px solid var(--ui-border)',
-                        }}
+                      <div className="u-surface-box"
                         onClick={(e) => e.stopPropagation()}
                       >
                         {outputMeta?.evicted ? (
-                          <div className="muted-text" style={{ fontSize: 11 }}>
+                          <div className="muted-text u-text-11">
                             {t('block.outputEvicted')}
                           </div>
                         ) : (
                           <>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 4 }}>
+                            <div className="u-row u-gap-6 u-mb-4">
                               <span className="mini-tag">
                                 {outputMeta?.exact
                                   ? t('block.lensExactCapture')
                                   : t('block.lensScrollbackFallback')}
                               </span>
                               {outputMeta?.truncated && (
-                                <span className="cluster-badge tone-warn" style={{ fontSize: 10 }}>
+                                <span className="cluster-badge tone-warn u-text-10">
                                   Truncated (256 KiB)
                                 </span>
                               )}
@@ -4697,8 +4658,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                             {foldedPreview?.folded && (
                               <button
                                 type="button"
-                                className="btn-ghost btn-xs"
-                                style={{ marginTop: 4 }}
+                                className="btn-ghost btn-xs u-mt-4"
                                 onClick={() =>
                                   setExpandedFullBlockIds((prev) => ({
                                     ...prev,
@@ -4769,18 +4729,18 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               fontSize: 11.5,
             }}
           >
-            <Table2 size={13} style={{ color: 'var(--ui-accent)', flexShrink: 0 }} />
-            <strong style={{ whiteSpace: 'nowrap' }}>
+            <Table2 size={13} className="u-text-accent u-shrink-0" />
+            <strong className="u-nowrap">
               {getLensDisplayTitle(latestCompletedLensBlock.lensKind!)}
             </strong>
             {latestCompletedLensBlock.lensRowCount !== null &&
               latestCompletedLensBlock.lensRowCount !== undefined && (
-                <span className="mini-tag" style={{ whiteSpace: 'nowrap' }}>
+                <span className="mini-tag u-nowrap">
                   {latestCompletedLensBlock.lensRowCount} {t('block.lensRows')}
                 </span>
               )}
             {(latestCompletedLensBlock.lensAnomalyCount ?? 0) > 0 && (
-              <span className="cluster-badge tone-warn" style={{ whiteSpace: 'nowrap' }}>
+              <span className="cluster-badge tone-warn u-nowrap">
                 <AlertTriangle size={11} />
                 {latestCompletedLensBlock.lensAnomalyCount} {t('block.lensAnomalies')}
               </span>
@@ -4794,8 +4754,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
             </button>
             <button
               type="button"
-              className="icon-btn"
-              style={{ width: 20, height: 20 }}
+              className="icon-btn u-icon-btn-20"
               onClick={() => setDismissedLensBlockId(latestCompletedLensBlock.id)}
             >
               <X size={11} />
@@ -4864,8 +4823,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           </button>
           <button
             type="button"
-            className="icon-btn"
-            style={{ width: 20, height: 20 }}
+            className="icon-btn u-icon-btn-20"
             onClick={() => setDismissedFailedBlockId(latestCompletedFailedBlock.id)}
           >
             <X size={11} />
@@ -4896,7 +4854,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               style={{ display: 'flex', flexDirection: 'column', gap: 8, overflow: 'hidden' }}
             >
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, fontSize: 11.5 }}>
-                <div className="info-card" style={{ padding: '6px 8px' }}>
+                <div className="info-card u-p-6-8">
                   <div>
                     <strong>A</strong>{' '}
                     <span className={`exit-pill ${comparePair.blkA.exitCode === 0 ? 'exit-ok' : 'exit-err'}`}>
@@ -4904,11 +4862,11 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                     </span>{' '}
                     <span className="muted-text">{comparePair.blkA.durationMs}ms</span>
                   </div>
-                  <code className="mono-xs truncate" style={{ display: 'block', marginTop: 3 }}>
+                  <code className="mono-xs truncate u-block u-mt-3">
                     {comparePair.blkA.command}
                   </code>
                 </div>
-                <div className="info-card" style={{ padding: '6px 8px' }}>
+                <div className="info-card u-p-6-8">
                   <div>
                     <strong>B</strong>{' '}
                     <span className={`exit-pill ${comparePair.blkB.exitCode === 0 ? 'exit-ok' : 'exit-err'}`}>
@@ -4916,20 +4874,20 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                     </span>{' '}
                     <span className="muted-text">{comparePair.blkB.durationMs}ms</span>
                   </div>
-                  <code className="mono-xs truncate" style={{ display: 'block', marginTop: 3 }}>
+                  <code className="mono-xs truncate u-block u-mt-3">
                     {comparePair.blkB.command}
                   </code>
                 </div>
               </div>
               <div style={{ display: 'flex', gap: 10, fontSize: 11.5 }}>
                 <span style={{ color: 'var(--ui-ok)' }}>+{comparePair.diff.added}</span>
-                <span style={{ color: 'var(--ui-danger)' }}>-{comparePair.diff.removed}</span>
+                <span className="u-text-danger">-{comparePair.diff.removed}</span>
                 <span className="muted-text">{comparePair.diff.unchanged} unchanged</span>
                 {comparePair.diff.truncated && (
-                  <span style={{ color: 'var(--ui-warn)' }}>{t('block.compareTruncated')}</span>
+                  <span className="u-text-warn">{t('block.compareTruncated')}</span>
                 )}
                 {(comparePair.outA.evicted || comparePair.outB.evicted) && (
-                  <span style={{ color: 'var(--ui-warn)' }}>{t('block.outputEvicted')}</span>
+                  <span className="u-text-warn">{t('block.outputEvicted')}</span>
                 )}
               </div>
               <div
@@ -5003,7 +4961,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                 <X size={14} />
               </button>
             </div>
-            <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div className="modal-body u-col u-gap-10">
               {saveSnippetDraft.secretRules.length > 0 && (
                 <div className="danger-box" style={{ display: 'flex', gap: 8, alignItems: 'flex-start', fontSize: 12 }}>
                   <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 2 }} />
@@ -5302,8 +5260,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                       <strong>{t('pf.ephemeralTitle')}</strong>
                       <button
                         type="button"
-                        className="icon-btn"
-                        style={{ width: 20, height: 20 }}
+                        className="icon-btn u-icon-btn-20"
                         onClick={() => setEphemeralPfOpen(false)}
                       >
                         <X size={12} />
@@ -5487,7 +5444,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               >
                 {tempUnlock ? (
                   <>
-                    <Unlock size={11} style={{ color: 'var(--ui-warn)' }} />
+                    <Unlock size={11} className="u-text-warn" />
                     <span className="tabular-nums">
                       {formatUnlockCountdown(unlockRemainingSecs)} · {t('protect.relock')}
                     </span>
@@ -5495,9 +5452,9 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                 ) : (
                   <>
                     {protectionMode === 'strict_readonly' ? (
-                      <Lock size={11} style={{ color: 'var(--ui-danger)' }} />
+                      <Lock size={11} className="u-text-danger" />
                     ) : (
-                      <Shield size={11} style={{ color: 'var(--ui-warn)' }} />
+                      <Shield size={11} className="u-text-warn" />
                     )}
                     <span>
                       {protectionMode === 'strict_readonly'
