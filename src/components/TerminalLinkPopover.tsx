@@ -26,6 +26,7 @@ import {
 } from '../lib/terminalLinks';
 import type { AnimationPhase } from '../lib/useAnimatedPresence';
 import { Drawer } from './ui/Dialog';
+import { IconButton } from './ui/Controls';
 
 export interface TerminalLinkHoverState {
   link: Omit<ParsedTerminalLink, 'startIndex' | 'endIndex'>;
@@ -193,14 +194,15 @@ export const TerminalLinkPopover: React.FC<TerminalLinkPopoverProps> = ({
         <code className="term-link-popover-title truncate" title={isPath ? pathWithLine : link.target}>
           {isPath ? link.rawText : link.target}
         </code>
-        <button
-          type="button"
+        <IconButton
           className="icon-btn btn-compact"
+          label={t('pane.close')}
+          title={t('pane.close')}
           disabled={isExiting}
           onClick={onClose}
         >
           <X size={12} />
-        </button>
+        </IconButton>
       </div>
 
       {isPath && (effectivePath !== link.rawText || (stat?.exists && !stat.isDir)) && (

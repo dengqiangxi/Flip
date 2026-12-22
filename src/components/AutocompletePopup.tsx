@@ -1,6 +1,10 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useId, useRef } from 'react';
 import type { AutocompleteItem } from '../lib/autocomplete';
 import type { I18nKey } from '../lib/i18n';
+
+export function getAutocompleteOptionId(idPrefix: string, index: number): string {
+  return `${idPrefix}-opt-${index}`;
+}
 
 interface AutocompletePopupProps {
   items: AutocompleteItem[];
@@ -9,6 +13,8 @@ interface AutocompletePopupProps {
   top: number;
   placeAbove: boolean;
   phase?: 'entering' | 'open' | 'exiting' | 'closed';
+  idPrefix?: string;
+  listboxId?: string;
   t: (key: I18nKey) => string;
   onSelect: (item: AutocompleteItem) => void;
   onHover: (idx: number) => void;
@@ -29,10 +35,15 @@ export const AutocompletePopup: React.FC<AutocompletePopupProps> = ({
   top,
   placeAbove,
   phase = 'open',
+  idPrefix,
+  listboxId,
   t,
   onSelect,
   onHover,
 }) => {
+  const generatedId = useId();
+  const resolvedPrefix = idPrefix ?? `ac-${generatedId}`;
+  const resolvedListboxId = listboxId ?? `${resolvedPrefix}-listbox`;
   const listRef = useRef<HTMLDivElement | null>(null);
   const isExiting = phase === 'exiting';
 
@@ -57,11 +68,21 @@ export const AutocompletePopup: React.FC<AutocompletePopupProps> = ({
         e.stopPropagation();
       }}
     >
-      <div className="ac-list" ref={listRef}>
+      <div
+        id={resolvedListboxId}
+        className="ac-list"
+        role="listbox"
+        aria-label={t('ac.suggestions')}
+        ref={listRef}
+      >
         {items.map((item, idx) => (
           <button
             key={item.id}
+            id={getAutocompleteOptionId(resolvedPrefix, idx)}
             type="button"
+            role="option"
+            aria-selected={idx === selectedIndex}
+            tabIndex={-1}
             disabled={isExiting}
             className={`ac-item ${idx === selectedIndex ? 'is-active' : ''}`}
             onMouseEnter={() => {

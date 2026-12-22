@@ -763,8 +763,7 @@ kbd {
   gap: 5px;
 }
 
-.form-row input,
-.form-row select {
+.form-row input:not([type='checkbox'], [type='radio']) {
   padding: 7px 10px;
   border-radius: 6px;
   border: 1px solid var(--ui-border);
@@ -772,8 +771,7 @@ kbd {
   outline: none;
 }
 
-.form-row input:focus,
-.form-row select:focus {
+.form-row input:focus {
   border-color: var(--ui-accent);
 }
 
@@ -1440,14 +1438,6 @@ button:disabled {
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
-}
-
-.inline-select {
-  padding: 6px 10px;
-  border-radius: 6px;
-  border: 1px solid var(--ui-border);
-  background: var(--ui-surface);
-  color: var(--ui-text);
 }
 
 .checkbox-inline {
@@ -2924,6 +2914,11 @@ button:disabled {
   background: color-mix(in srgb, var(--ui-accent) 16%, var(--ui-surface-alt));
 }
 
+.cluster-target-chip:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .cluster-target-chip .chip-dot {
   width: 6px;
   height: 6px;
@@ -3424,6 +3419,18 @@ button:disabled {
 
 .spin {
   animation: flip-spin 0.9s linear infinite;
+}
+
+[data-reduce-motion='true'] .spin {
+  animation: none !important;
+  opacity: 0.82;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spin {
+    animation: none !important;
+    opacity: 0.82;
+  }
 }
 
 @keyframes flip-spin {
@@ -4824,6 +4831,22 @@ button:disabled {
   border: 2.5px solid color-mix(in srgb, var(--ui-text-muted) 25%, transparent);
   border-top-color: var(--ui-accent);
   animation: mediaPreviewSpin 0.75s linear infinite;
+}
+
+[data-reduce-motion='true'] .media-preview-spinner {
+  animation: none !important;
+  border-color: color-mix(in srgb, var(--ui-accent) 45%, transparent);
+  border-top-color: var(--ui-accent);
+  opacity: 0.85;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .media-preview-spinner {
+    animation: none !important;
+    border-color: color-mix(in srgb, var(--ui-accent) 45%, transparent);
+    border-top-color: var(--ui-accent);
+    opacity: 0.85;
+  }
 }
 
 @keyframes mediaPreviewSpin {

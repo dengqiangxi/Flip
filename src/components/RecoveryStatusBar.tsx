@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { IconButton } from './ui/Controls';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -212,14 +213,14 @@ export const RecoveryStatusBar: React.FC<RecoveryStatusBarProps> = ({
               {expanded ? t('recovery.collapse') : t('recovery.details')}
             </button>
           )}
-          <button
-            type="button"
+          <IconButton
+            label={t('recovery.dismiss')}
             className="icon-btn btn-compact"
             title={t('recovery.dismiss')}
             onClick={onDismiss}
           >
             <X size={12} />
-          </button>
+          </IconButton>
         </div>
       </div>
 

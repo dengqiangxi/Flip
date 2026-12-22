@@ -155,6 +155,7 @@
 [data-reduce-motion='true'] *::after {
   transition-duration: 0.01ms !important;
   animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -163,6 +164,7 @@
   *::after {
     transition-duration: 0.01ms !important;
     animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
   }
 }
 
@@ -1189,6 +1191,20 @@ kbd {
   animation: flipPulseRec 1.4s ease-in-out infinite;
 }
 
+[data-reduce-motion='true'] .rec-pulse-dot {
+  animation: none !important;
+  opacity: 1;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ui-danger) 35%, transparent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rec-pulse-dot {
+    animation: none !important;
+    opacity: 1;
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--ui-danger) 35%, transparent);
+  }
+}
+
 @keyframes flipPulseRec {
   0%,
   100% {
@@ -1213,7 +1229,7 @@ kbd {
   box-shadow: -12px 0 36px rgba(0, 0, 0, 0.32);
   display: flex;
   flex-direction: column;
-  animation: flipSlideInRight 0.16s var(--ease);
+  animation: flipSlideInRight var(--dur-fast) var(--ease-spring);
 }
 
 @keyframes flipSlideInRight {
@@ -1240,7 +1256,7 @@ kbd {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  animation: flipPopIn 0.12s var(--ease);
+  animation: flipPopIn var(--dur-micro) var(--ease-spring);
 }
 
 .ui-ctx-item {
@@ -1406,7 +1422,7 @@ kbd {
   gap: 8px;
   pointer-events: auto;
   max-width: 100%;
-  animation: flipSlideInRight 0.16s var(--ease);
+  animation: flipSlideInRight var(--dur-fast) var(--ease-spring);
 }
 
 .ui-toast.tone-danger {
@@ -1533,7 +1549,7 @@ kbd {
   background: var(--ui-surface);
   border: 1px solid var(--ui-border-strong);
   box-shadow: 0 30px 70px rgba(0, 0, 0, 0.55), var(--ui-specular);
-  animation: flipPopIn 0.15s var(--ease);
+  animation: flipPopIn var(--dur-fast) var(--ease-spring);
 }
 
 .info-card,
@@ -1548,8 +1564,51 @@ kbd {
   background: var(--term-bg);
 }
 
-.form-row input,
-.form-row select,
+/* Keep the system picker and native checkmarks in high contrast. */
+input[type='checkbox'],
+input[type='radio'] {
+  accent-color: var(--ui-accent);
+}
+
+select {
+  padding: 6px 10px;
+  border: 1px solid var(--ui-control-border);
+  border-radius: var(--radius-sm);
+  background-color: var(--ui-bg);
+  color: var(--ui-text);
+  cursor: pointer;
+}
+
+.ui-select {
+  background-color: var(--ui-surface);
+}
+
+.ui-select-sm {
+  padding: 4px 8px;
+  font-size: 12px;
+  background-color: var(--ui-surface-alt);
+}
+
+.form-row select {
+  padding: 7px 10px;
+}
+
+select:where(:hover:not(:disabled)) {
+  border-color: var(--ui-border-strong);
+}
+
+select:disabled,
+input[type='checkbox']:disabled,
+input[type='radio']:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+[data-high-contrast='true'] select {
+  border-color: var(--ui-text-muted);
+}
+
+.form-row input:not([type='checkbox'], [type='radio']),
 .form-row textarea,
 .vault-form-row input,
 .quick-connect-input,
@@ -1561,7 +1620,7 @@ kbd {
 }
 
 .form-row input:focus,
-.form-row select:focus,
+select:focus,
 .form-row textarea:focus,
 .quick-connect-input:focus,
 .pane-search-input:focus {
@@ -2380,7 +2439,7 @@ kbd {
   justify-content: center;
   gap: 8px;
   pointer-events: none;
-  animation: flipPopIn 0.12s var(--ease);
+  animation: flipPopIn var(--dur-micro) var(--ease-spring);
 }
 
 .inline-sftp-drawer {
@@ -2410,6 +2469,21 @@ summary:focus-visible {
   outline-offset: var(--focus-ring-offset);
 }
 
+.tab-item:focus-visible,
+.split-divider:focus-visible,
+.pip-header:focus-visible,
+.pip-resize-handle:focus-visible,
+.host-row-item:focus-visible,
+.logs-item:focus-visible,
+.logs-group-subitem:focus-visible,
+.sftp-row:focus-visible,
+.sftp-session-pill:focus-visible,
+.sftp-name:focus-visible,
+.timeline-row:focus-visible {
+  outline: 1.5px solid color-mix(in srgb, var(--ui-accent) 75%, transparent);
+  outline-offset: -1.5px;
+}
+
 /* Borderless embedded inputs never draw an outer boxy outline */
 .palette-input:focus-visible,
 .pane-search-input:focus-visible,
@@ -2421,7 +2495,7 @@ summary:focus-visible {
 }
 
 .modal-card {
-  animation: flipModalEnter 0.16s var(--ease);
+  animation: flipModalEnter var(--dur-fast) var(--ease-spring);
 }
 
 @keyframes flipModalEnter {
@@ -2479,8 +2553,8 @@ summary:focus-visible {
   font-weight: 500;
   cursor: pointer;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28), var(--ui-specular);
-  animation: flipPopIn 0.14s var(--ease);
-  transition: transform 0.14s var(--ease), border-color 0.14s var(--ease), background 0.14s var(--ease);
+  animation: flipPopIn var(--dur-fast) var(--ease-spring);
+  transition: transform var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
 }
 
 .scroll-bottom-pill:hover {
@@ -2546,7 +2620,7 @@ summary:focus-visible {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  animation: flipModalEnter 0.18s var(--ease);
+  animation: flipModalEnter var(--dur-normal) var(--ease-spring);
 }
 
 .ssh-connect-head {
@@ -2789,7 +2863,7 @@ summary:focus-visible {
   white-space: nowrap;
   pointer-events: none;
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.34), var(--ui-specular);
-  animation: flipPopIn 0.1s var(--ease);
+  animation: flipPopIn var(--dur-micro) var(--ease-spring);
 }
 
 .rail-tooltip kbd {
@@ -2822,7 +2896,7 @@ summary:focus-visible {
   letter-spacing: 0.02em;
   pointer-events: none;
   box-shadow: 0 14px 36px rgba(0, 0, 0, 0.36), var(--ui-specular);
-  animation: flipPopIn 0.12s var(--ease);
+  animation: flipPopIn var(--dur-micro) var(--ease-spring);
 }
 
 /* Elevated Empty Terminal Stage */
@@ -3288,7 +3362,9 @@ summary:focus-visible {
   backdrop-filter: blur(4px);
   -webkit-backdrop-filter: blur(4px);
   pointer-events: none;
-  transition: all 0.1s var(--ease);
+  transition:
+    transform var(--dur-micro) var(--ease),
+    opacity var(--dur-micro) var(--ease);
 }
 
 .pane-split-ghost span {
@@ -3774,7 +3850,7 @@ summary:focus-visible {
 
 /* ---- Non-Terminal View Subtle Fade (never unmounts or fades active WebGL terminal) ---- */
 .anim-view-fade {
-  animation: flipViewFade 120ms var(--ease-spring);
+  animation: flipViewFade var(--dur-micro) var(--ease-spring);
 }
 
 @keyframes flipViewFade {

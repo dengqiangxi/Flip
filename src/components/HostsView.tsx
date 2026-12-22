@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { ignoreRowKey } from '../lib/inputHygiene';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   Box,
@@ -60,7 +61,10 @@ import {
   validateClientTmuxSocketName,
 } from '../lib/tmuxHelpers';
 import type { I18nKey } from '../lib/i18n';
-import { Dialog } from './ui/Dialog';
+import { Dialog, Drawer } from './ui/Dialog';
+import { useAnimatedPresence, useRetainedValue } from '../lib/useAnimatedPresence';
+import { ConfirmDialog } from './ui/ConfirmDialog';
+import { useAsyncAction, useDirtyFields } from '../lib/actionGuard';
 import {
   applyGroupDefaultsToMembers,
   applySshConfigImport,
@@ -107,7 +111,7 @@ function parseEnvLines(raw: string): Array<[string, string]> {
   }
   return out;
 }
-import { Segmented, SettingRow, Switch } from './ui/Controls';
+import { InlineBanner, Segmented, SettingRow, Switch } from './ui/Controls';
 
 interface HostsViewProps {
   hosts: HostRecord[];
@@ -237,6 +241,16 @@ export const HostsView: React.FC<HostsViewProps> = ({
   const [hHostKeyAlias, setHHostKeyAlias] = useState('');
   const [hCharset, setHCharset] = useState('');
   const [hEnvVarsText, setHEnvVarsText] = useState('');
+  const [chainInitialSnapshot, setChainInitialSnapshot] = useState(
+    JSON.stringify({ cEditId: null, cLabel: '', cHops: [] as string[] }),
+  );
+  const [deleteConfirmTarget, setDeleteConfirmTarget] = useState<
+    | { kind: 'host'; host: HostRecord }
+    | { kind: 'group'; group: GroupRecord }
+    | null
+  >(null);
+  const saveHostAction = useAsyncAction({ key: 'save-host' });
+  const saveGroupAction = useAsyncAction({ key: 'save-group' });
 
   // Multi-select batch actions, drag-to-group, & right-click context menu
   const [selectMode, setSelectMode] = useState(false);
@@ -302,6 +316,78 @@ export const HostsView: React.FC<HostsViewProps> = ({
   } | null>(null);
   const [pendingKeyPass, setPendingKeyPass] = useState('');
   const [keyPickErr, setKeyPickErr] = useState<string | null>(null);
+
+  const isHostDirty = useDirtyFields(hostModalOpen, [
+    hLabel,
+    hAddress,
+    hPort,
+    hGroupId,
+    hEnvironment,
+    hProtectionMode,
+    hIsFavorite,
+    hOwner,
+    hPurpose,
+    hNotes,
+    hUsername,
+    !!hPassword,
+    hClearPassword,
+    hIdentityId,
+    hKeyId,
+    hIdentityAgent,
+    hMoshEnabled,
+    hMoshPredict,
+    hMoshPortRange,
+    hMoshServerBin,
+    hTmuxAutoAttach,
+    hTmuxDefaultSession,
+    hTmuxSocketName,
+    hTmuxBinaryPath,
+    hIdentitiesOnly,
+    hAgentForwarding,
+    hStrictKh,
+    hAutoReconnect,
+    hKeepalive,
+    hProxyType,
+    hProxyHost,
+    hProxyPort,
+    hProxyUser,
+    !!hProxyPass,
+    hProxyCommand,
+    hStartupSnippetId,
+    hChainId,
+    hTags,
+    hHostKeyAlias,
+    hCharset,
+    hEnvVarsText,
+    pendingKeyPick?.target === 'host',
+  ]);
+
+  const isGroupDirty = useDirtyFields(groupModalOpen, [
+    gLabel,
+    gParentId,
+    gEnvironment,
+    gProtectionMode,
+    gUsername,
+    !!gPassword,
+    gClearPassword,
+    gIdentityId,
+    gKeyId,
+    gIdentityAgent,
+    gKeepalive,
+    gProxyCommand,
+    gCharset,
+    gEnvVarsText,
+    gTmuxAutoAttach,
+    gTmuxDefaultSession,
+    gTmuxSocketName,
+    gTmuxBinaryPath,
+    gApplyToMembers,
+    pendingKeyPick?.target === 'group',
+  ]);
+
+  const isChainDirty =
+    chainsOpen &&
+    JSON.stringify({ cEditId, cLabel, cHops }) !== chainInitialSnapshot;
 
   // ~/.ssh/config Import wizard state
   const [importOpen, setImportOpen] = useState(false);
@@ -437,20 +523,27 @@ export const HostsView: React.FC<HostsViewProps> = ({
   }, [viewMode, containers, tailscale, refreshContainers, refreshTailscale, refreshSerial, serialIncludeBt]);
 
   const openNewHostModal = (prefill?: { label?: string; address?: string; port?: number; username?: string }) => {
+    const nextLabel = prefill?.label ?? '';
+    const nextAddress = prefill?.address ?? '';
+    const nextPort = prefill?.port ?? 22;
+    const nextGroupId =
+      selectedGroupId !== 'ALL' && selectedGroupId !== 'UNGROUPED' ? selectedGroupId : '';
+    const nextUsername = prefill?.username ?? '';
     setErrorMsg(null);
+    saveHostAction.clearError();
     setEditingHostId(null);
     setMergedPreview(null);
-    setHLabel(prefill?.label ?? '');
-    setHAddress(prefill?.address ?? '');
-    setHPort(prefill?.port ?? 22);
-    setHGroupId(selectedGroupId !== 'ALL' && selectedGroupId !== 'UNGROUPED' ? selectedGroupId : '');
+    setHLabel(nextLabel);
+    setHAddress(nextAddress);
+    setHPort(nextPort);
+    setHGroupId(nextGroupId);
     setHEnvironment('');
     setHProtectionMode('');
     setHIsFavorite(false);
     setHOwner('');
     setHPurpose('');
     setHNotes('');
-    setHUsername(prefill?.username ?? '');
+    setHUsername(nextUsername);
     setHPassword('');
     setHHasPassword(false);
     setHClearPassword(false);
@@ -489,53 +582,91 @@ export const HostsView: React.FC<HostsViewProps> = ({
   };
 
   const openEditHostModal = async (host: HostRecord, duplicate = false) => {
+    const nextLabel = duplicate ? `${host.label} (copy)` : host.label;
+    const nextGroupId = host.groupId ?? '';
+    const nextEnv = host.environment ?? '';
+    const nextProt = host.protectionMode ?? '';
+    const nextFav = !duplicate && Boolean(host.isFavorite);
+    const nextOwner = host.owner ?? '';
+    const nextPurpose = host.purpose ?? '';
+    const nextNotes = host.notes ?? '';
+    const nextUsername = host.sshConfig.username ?? '';
+    const nextIdentityId = host.sshConfig.identityId ?? '';
+    const nextKeyId = host.sshConfig.sshKeyId ?? '';
+    const nextAgent = host.sshConfig.identityAgent ?? '';
+    const nextMoshEnabled = Boolean(host.sshConfig.mosh?.enabled);
+    const nextMoshPredict = host.sshConfig.mosh?.predictMode ?? 'adaptive';
+    const nextMoshPortRange = host.sshConfig.mosh?.portRange ?? '';
+    const nextMoshServerBin = host.sshConfig.mosh?.serverBinary ?? '';
+    const nextTmuxAuto = host.sshConfig.tmux?.autoAttachMode ?? 'off';
+    const nextTmuxSession = host.sshConfig.tmux?.defaultSessionName ?? '';
+    const nextTmuxSocket = host.sshConfig.tmux?.socketName ?? '';
+    const nextTmuxBin = host.sshConfig.tmux?.binaryPath ?? '';
+    const nextIdentitiesOnly = host.sshConfig.identitiesOnly ?? true;
+    const nextAgentFwd = host.sshConfig.agentForwarding ?? false;
+    const nextStrictKh = host.sshConfig.strictHostKeyChecking ?? true;
+    const nextAutoReconnect = host.sshConfig.autoReconnect ?? false;
+    const nextKeepalive = host.sshConfig.keepaliveIntervalSecs ?? 30;
+    const nextProxyType = host.sshConfig.proxy?.proxyType ?? '';
+    const nextProxyHost = host.sshConfig.proxy?.host ?? '';
+    const nextProxyPort = host.sshConfig.proxy?.port ?? 1080;
+    const nextProxyUser = host.sshConfig.proxy?.username ?? '';
+    const nextProxyCmd = host.sshConfig.proxyCommand ?? '';
+    const nextStartupSnippet = host.sshConfig.startupSnippetId ?? '';
+    const nextChainId = host.sshConfig.hostChainId ?? '';
+    const nextTags = host.tags.join(', ');
+    const nextHostKeyAlias = host.sshConfig.hostKeyAlias ?? '';
+    const nextCharset = host.sshConfig.charset ?? '';
+    const nextEnvVars = formatEnvLines(host.sshConfig.envVariables);
+
     setErrorMsg(null);
+    saveHostAction.clearError();
     setEditingHostId(duplicate ? null : host.id);
-    setHLabel(duplicate ? `${host.label} (copy)` : host.label);
+    setHLabel(nextLabel);
     setHAddress(host.address);
     setHPort(host.port);
-    setHGroupId(host.groupId ?? '');
-    setHEnvironment(host.environment ?? '');
-    setHProtectionMode(host.protectionMode ?? '');
-    setHIsFavorite(!duplicate && Boolean(host.isFavorite));
-    setHOwner(host.owner ?? '');
-    setHPurpose(host.purpose ?? '');
-    setHNotes(host.notes ?? '');
-    setHUsername(host.sshConfig.username ?? '');
+    setHGroupId(nextGroupId);
+    setHEnvironment(nextEnv);
+    setHProtectionMode(nextProt);
+    setHIsFavorite(nextFav);
+    setHOwner(nextOwner);
+    setHPurpose(nextPurpose);
+    setHNotes(nextNotes);
+    setHUsername(nextUsername);
     setHPassword('');
     setHHasPassword(Boolean(!duplicate && host.hasPassword));
     setHClearPassword(false);
-    setHIdentityId(host.sshConfig.identityId ?? '');
-    setHKeyId(host.sshConfig.sshKeyId ?? '');
+    setHIdentityId(nextIdentityId);
+    setHKeyId(nextKeyId);
     setPendingKeyPick(null);
     setPendingKeyPass('');
     setKeyPickErr(null);
-    setHIdentityAgent(host.sshConfig.identityAgent ?? '');
-    setHMoshEnabled(Boolean(host.sshConfig.mosh?.enabled));
-    setHMoshPredict(host.sshConfig.mosh?.predictMode ?? 'adaptive');
-    setHMoshPortRange(host.sshConfig.mosh?.portRange ?? '');
-    setHMoshServerBin(host.sshConfig.mosh?.serverBinary ?? '');
-    setHTmuxAutoAttach(host.sshConfig.tmux?.autoAttachMode ?? 'off');
-    setHTmuxDefaultSession(host.sshConfig.tmux?.defaultSessionName ?? '');
-    setHTmuxSocketName(host.sshConfig.tmux?.socketName ?? '');
-    setHTmuxBinaryPath(host.sshConfig.tmux?.binaryPath ?? '');
-    setHIdentitiesOnly(host.sshConfig.identitiesOnly ?? true);
-    setHAgentForwarding(host.sshConfig.agentForwarding ?? false);
-    setHStrictKh(host.sshConfig.strictHostKeyChecking ?? true);
-    setHAutoReconnect(host.sshConfig.autoReconnect ?? false);
-    setHKeepalive(host.sshConfig.keepaliveIntervalSecs ?? 30);
-    setHProxyType(host.sshConfig.proxy?.proxyType ?? '');
-    setHProxyHost(host.sshConfig.proxy?.host ?? '');
-    setHProxyPort(host.sshConfig.proxy?.port ?? 1080);
-    setHProxyUser(host.sshConfig.proxy?.username ?? '');
+    setHIdentityAgent(nextAgent);
+    setHMoshEnabled(nextMoshEnabled);
+    setHMoshPredict(nextMoshPredict);
+    setHMoshPortRange(nextMoshPortRange);
+    setHMoshServerBin(nextMoshServerBin);
+    setHTmuxAutoAttach(nextTmuxAuto);
+    setHTmuxDefaultSession(nextTmuxSession);
+    setHTmuxSocketName(nextTmuxSocket);
+    setHTmuxBinaryPath(nextTmuxBin);
+    setHIdentitiesOnly(nextIdentitiesOnly);
+    setHAgentForwarding(nextAgentFwd);
+    setHStrictKh(nextStrictKh);
+    setHAutoReconnect(nextAutoReconnect);
+    setHKeepalive(nextKeepalive);
+    setHProxyType(nextProxyType);
+    setHProxyHost(nextProxyHost);
+    setHProxyPort(nextProxyPort);
+    setHProxyUser(nextProxyUser);
     setHProxyPass('');
-    setHProxyCommand(host.sshConfig.proxyCommand ?? '');
-    setHStartupSnippetId(host.sshConfig.startupSnippetId ?? '');
-    setHChainId(host.sshConfig.hostChainId ?? '');
-    setHTags(host.tags.join(', '));
-    setHHostKeyAlias(host.sshConfig.hostKeyAlias ?? '');
-    setHCharset(host.sshConfig.charset ?? '');
-    setHEnvVarsText(formatEnvLines(host.sshConfig.envVariables));
+    setHProxyCommand(nextProxyCmd);
+    setHStartupSnippetId(nextStartupSnippet);
+    setHChainId(nextChainId);
+    setHTags(nextTags);
+    setHHostKeyAlias(nextHostKeyAlias);
+    setHCharset(nextCharset);
+    setHEnvVarsText(nextEnvVars);
     setHostModalOpen(true);
     if (!duplicate) {
       try {
@@ -629,17 +760,21 @@ export const HostsView: React.FC<HostsViewProps> = ({
         .map((s) => s.trim())
         .filter(Boolean),
     };
-    try {
-      await saveHost(input);
-      setHostModalOpen(false);
-      await onRefresh();
-    } catch (err) {
-      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
-    }
+    await saveHostAction.run(
+      async () => {
+        await saveHost(input);
+        setHostModalOpen(false);
+        await onRefresh();
+      },
+      {
+        onError: (msg) => setErrorMsg(msg),
+      },
+    );
   };
 
   const openNewGroupModal = (parentId = '') => {
     setErrorMsg(null);
+    saveGroupAction.clearError();
     setKeyPickErr(null);
     setPendingKeyPick(null);
     setPendingKeyPass('');
@@ -668,32 +803,48 @@ export const HostsView: React.FC<HostsViewProps> = ({
   };
 
   const openEditGroupModal = (g: GroupRecord) => {
+    const nextParentId = g.parentGroupId ?? '';
+    const nextEnv = g.environment ?? '';
+    const nextProt = g.protectionMode ?? '';
+    const nextUser = g.sshConfig.username ?? '';
+    const nextIdentityId = g.sshConfig.identityId ?? '';
+    const nextKeyId = g.sshConfig.sshKeyId ?? '';
+    const nextAgent = g.sshConfig.identityAgent ?? '';
+    const nextKeepalive =
+      g.sshConfig.keepaliveIntervalSecs != null ? String(g.sshConfig.keepaliveIntervalSecs) : '';
+    const nextProxyCmd = g.sshConfig.proxyCommand ?? '';
+    const nextCharset = g.sshConfig.charset ?? '';
+    const nextEnvVars = formatEnvLines(g.sshConfig.envVariables);
+    const nextTmuxAuto = g.sshConfig.tmux?.autoAttachMode ?? 'off';
+    const nextTmuxSession = g.sshConfig.tmux?.defaultSessionName ?? '';
+    const nextTmuxSocket = g.sshConfig.tmux?.socketName ?? '';
+    const nextTmuxBin = g.sshConfig.tmux?.binaryPath ?? '';
+
     setErrorMsg(null);
+    saveGroupAction.clearError();
     setKeyPickErr(null);
     setPendingKeyPick(null);
     setPendingKeyPass('');
     setEditingGroupId(g.id);
     setGLabel(g.label);
-    setGParentId(g.parentGroupId ?? '');
-    setGEnvironment(g.environment ?? '');
-    setGProtectionMode(g.protectionMode ?? '');
-    setGUsername(g.sshConfig.username ?? '');
+    setGParentId(nextParentId);
+    setGEnvironment(nextEnv);
+    setGProtectionMode(nextProt);
+    setGUsername(nextUser);
     setGPassword('');
     setGHasPassword(Boolean(g.hasPassword));
     setGClearPassword(false);
-    setGIdentityId(g.sshConfig.identityId ?? '');
-    setGKeyId(g.sshConfig.sshKeyId ?? '');
-    setGIdentityAgent(g.sshConfig.identityAgent ?? '');
-    setGKeepalive(
-      g.sshConfig.keepaliveIntervalSecs != null ? String(g.sshConfig.keepaliveIntervalSecs) : '',
-    );
-    setGProxyCommand(g.sshConfig.proxyCommand ?? '');
-    setGCharset(g.sshConfig.charset ?? '');
-    setGEnvVarsText(formatEnvLines(g.sshConfig.envVariables));
-    setGTmuxAutoAttach(g.sshConfig.tmux?.autoAttachMode ?? 'off');
-    setGTmuxDefaultSession(g.sshConfig.tmux?.defaultSessionName ?? '');
-    setGTmuxSocketName(g.sshConfig.tmux?.socketName ?? '');
-    setGTmuxBinaryPath(g.sshConfig.tmux?.binaryPath ?? '');
+    setGIdentityId(nextIdentityId);
+    setGKeyId(nextKeyId);
+    setGIdentityAgent(nextAgent);
+    setGKeepalive(nextKeepalive);
+    setGProxyCommand(nextProxyCmd);
+    setGCharset(nextCharset);
+    setGEnvVarsText(nextEnvVars);
+    setGTmuxAutoAttach(nextTmuxAuto);
+    setGTmuxDefaultSession(nextTmuxSession);
+    setGTmuxSocketName(nextTmuxSocket);
+    setGTmuxBinaryPath(nextTmuxBin);
     setGApplyToMembers(false);
     setGroupModalOpen(true);
   };
@@ -802,55 +953,37 @@ export const HostsView: React.FC<HostsViewProps> = ({
       password: gPassword ? gPassword : null,
       clearPassword: gClearPassword,
     };
-    try {
-      const saved = await saveGroup(input);
-      if (editingGroupId && gApplyToMembers) {
-        await applyGroupDefaultsToMembers(saved.id, {
-          includeSubgroups: true,
-          clearUsername: Boolean(gUsername.trim()),
-          clearSshKey: Boolean(gKeyId),
-          clearIdentity: Boolean(gIdentityId),
-          clearPassword: Boolean(gPassword) || (gHasPassword && !gClearPassword),
-        });
-      }
-      setGroupModalOpen(false);
-      setEditingGroupId(null);
-      setGLabel('');
-      setGParentId('');
-      setGUsername('');
-      setGPassword('');
-      setGHasPassword(false);
-      setGClearPassword(false);
-      setGIdentityId('');
-      setGKeyId('');
-      setGIdentityAgent('');
-      setGKeepalive('');
-      setGApplyToMembers(false);
-      await onRefresh();
-    } catch (err) {
-      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
-    }
-  };
-
-  const handleDeleteHost = async (id: string) => {
-    setErrorMsg(null);
-    try {
-      await deleteHost(id);
-      await onRefresh();
-    } catch (err) {
-      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
-    }
-  };
-
-  const handleDeleteGroup = async (id: string) => {
-    setErrorMsg(null);
-    try {
-      await deleteGroup(id);
-      if (selectedGroupId === id) setSelectedGroupId('ALL');
-      await onRefresh();
-    } catch (err) {
-      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
-    }
+    await saveGroupAction.run(
+      async () => {
+        const saved = await saveGroup(input);
+        if (editingGroupId && gApplyToMembers) {
+          await applyGroupDefaultsToMembers(saved.id, {
+            includeSubgroups: true,
+            clearUsername: Boolean(gUsername.trim()),
+            clearSshKey: Boolean(gKeyId),
+            clearIdentity: Boolean(gIdentityId),
+            clearPassword: Boolean(gPassword) || (gHasPassword && !gClearPassword),
+          });
+        }
+        setGroupModalOpen(false);
+        setEditingGroupId(null);
+        setGLabel('');
+        setGParentId('');
+        setGUsername('');
+        setGPassword('');
+        setGHasPassword(false);
+        setGClearPassword(false);
+        setGIdentityId('');
+        setGKeyId('');
+        setGIdentityAgent('');
+        setGKeepalive('');
+        setGApplyToMembers(false);
+        await onRefresh();
+      },
+      {
+        onError: (msg) => setErrorMsg(msg),
+      },
+    );
   };
 
   const toggleHostChecked = (hostId: string) => {
@@ -878,19 +1011,15 @@ export const HostsView: React.FC<HostsViewProps> = ({
   const handleConfirmBatchDelete = async () => {
     const ids = Array.from(checkedHostIds);
     if (ids.length === 0) return;
-    setBatchDeleteConfirmOpen(false);
     setErrorMsg(null);
-    try {
-      await batchDeleteHosts(ids);
-      if (selectedHostId && checkedHostIds.has(selectedHostId)) {
-        setSelectedHostId(null);
-      }
-      setCheckedHostIds(new Set());
-      setSelectMode(false);
-      await onRefresh();
-    } catch (err) {
-      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+    await batchDeleteHosts(ids);
+    setBatchDeleteConfirmOpen(false);
+    if (selectedHostId && checkedHostIds.has(selectedHostId)) {
+      setSelectedHostId(null);
     }
+    setCheckedHostIds(new Set());
+    setSelectMode(false);
+    await onRefresh();
   };
 
   const handleToggleFavorite = async (host: HostRecord) => {
@@ -1020,18 +1149,16 @@ export const HostsView: React.FC<HostsViewProps> = ({
     }
   };
 
-  // Close floating host context menu on outside click / Escape
+  const hostCtxMenuPresence = useAnimatedPresence(Boolean(contextMenu), { exitMs: 140 });
+  const retainedContextMenu = useRetainedValue(contextMenu, hostCtxMenuPresence.mounted);
+
+  // Close floating host context menu on window blur (Escape and click-outside handled by overlayStack)
   useEffect(() => {
     if (!contextMenu) return;
-    const onClose = () => setContextMenu(null);
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setContextMenu(null);
-    };
-    window.addEventListener('mousedown', onClose);
-    window.addEventListener('keydown', onKey);
+    const onBlur = () => setContextMenu(null);
+    window.addEventListener('blur', onBlur);
     return () => {
-      window.removeEventListener('mousedown', onClose);
-      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('blur', onBlur);
     };
   }, [contextMenu]);
 
@@ -1157,11 +1284,13 @@ export const HostsView: React.FC<HostsViewProps> = ({
     };
   }, [selectedHost?.id, groups, hosts, sshKeys, identities]);
 
+  const hostRowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+
   // Keyboard navigation inside Hosts list (ArrowUp / ArrowDown / Enter to connect)
   useEffect(() => {
     if (viewMode !== 'hosts' || hostModalOpen || groupModalOpen || chainsOpen || importOpen || termiusOpen || batchDeleteConfirmOpen) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.defaultPrevented) return;
+      if (ignoreRowKey(e)) return;
       if (document.querySelector('.modal-backdrop')) return;
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName;
@@ -1171,6 +1300,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
         tag === 'SELECT' ||
         tag === 'BUTTON' ||
         tag === 'A' ||
+        target?.closest?.('[role="listitem"], [role="tab"]') ||
         target?.isContentEditable
       ) {
         return;
@@ -1184,7 +1314,9 @@ export const HostsView: React.FC<HostsViewProps> = ({
           curIdx < 0
             ? 0
             : (curIdx + delta + filteredHosts.length) % filteredHosts.length;
-        setSelectedHostId(filteredHosts[nextIdx].id);
+        const nextHost = filteredHosts[nextIdx];
+        setSelectedHostId(nextHost.id);
+        hostRowRefs.current.get(nextHost.id)?.scrollIntoView({ block: 'nearest' });
       } else if (e.key === 'Enter' && selectedHost) {
         e.preventDefault();
         onConnectHost(selectedHost);
@@ -1200,6 +1332,8 @@ export const HostsView: React.FC<HostsViewProps> = ({
     groupModalOpen,
     chainsOpen,
     importOpen,
+    termiusOpen,
+    batchDeleteConfirmOpen,
     onConnectHost,
   ]);
 
@@ -1248,7 +1382,19 @@ export const HostsView: React.FC<HostsViewProps> = ({
               <FileSpreadsheet size={13} />
               <span>{t('hosts.importTermiusCsv')}</span>
             </button>
-            <button className="btn-secondary" onClick={() => setChainsOpen(true)}>
+            <button
+              className="btn-secondary"
+              onClick={() => {
+                setCEditId(null);
+                setCLabel('');
+                setCHops([]);
+                setCNextHop('');
+                setChainInitialSnapshot(
+                  JSON.stringify({ cEditId: null, cLabel: '', cHops: [] as string[] }),
+                );
+                setChainsOpen(true);
+              }}
+            >
               ⇄ {t('hosts.manageChains')} ({hostChains.length})
             </button>
             <button className="btn-secondary" onClick={() => openNewGroupModal()}>
@@ -1300,9 +1446,9 @@ export const HostsView: React.FC<HostsViewProps> = ({
             />
           </div>
           {containers?.warnings.map((w, i) => (
-            <div key={i} className="warn-box mono-xs">
+            <InlineBanner key={i} tone="warn" className="warn-box mono-xs">
               {w}
-            </div>
+            </InlineBanner>
           ))}
           {containersBusy ? (
             <div className="empty-state muted-text">Discovering Docker containers & Kubernetes pods…</div>
@@ -1408,9 +1554,9 @@ export const HostsView: React.FC<HostsViewProps> = ({
           </div>
 
           {tailscale?.warnings.map((w, i) => (
-            <div key={i} className="warn-box mono-xs">
+            <InlineBanner key={i} tone="warn" className="warn-box mono-xs">
               {w}
-            </div>
+            </InlineBanner>
           ))}
 
           {tailscaleBusy ? (
@@ -1722,7 +1868,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                       )}
                     </div>
                     <select
-                      className="inline-select"
+                      className="ui-select"
                       style={{ height: 26, fontSize: 12 }}
                       value={chosen}
                       onChange={(e) =>
@@ -1882,7 +2028,8 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   <button
                     className="icon-btn"
                     title={t('hosts.delete')}
-                    onClick={() => void handleDeleteGroup(g.id)}
+                    aria-label={`${t('hosts.delete')} ${g.label}`}
+                    onClick={() => setDeleteConfirmTarget({ kind: 'group', group: g })}
                   >
                     <X size={12} />
                   </button>
@@ -1992,7 +2139,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 </label>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                   <select
-                    className="inline-select"
+                    className="ui-select"
                     style={{ height: 26, fontSize: 12 }}
                     disabled={checkedHostIds.size === 0}
                     value=""
@@ -2087,7 +2234,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
             {batchGovOpen && checkedHostIds.size > 0 && (
               <div className="hosts-batch-bar" style={{ flexWrap: 'wrap', gap: 8 }}>
                 <select
-                  className="inline-select"
+                  className="ui-select"
                   style={{ height: 26, fontSize: 12 }}
                   value={batchGovEnv}
                   onChange={(e) =>
@@ -2102,7 +2249,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   <option value="unknown">{t('env.unknown')}</option>
                 </select>
                 <select
-                  className="inline-select"
+                  className="ui-select"
                   style={{ height: 26, fontSize: 12 }}
                   value={batchGovProt}
                   onChange={(e) =>
@@ -2129,8 +2276,8 @@ export const HostsView: React.FC<HostsViewProps> = ({
           {filteredHosts.length === 0 ? (
             <div className="empty-state muted-text">{t('hosts.empty')}</div>
           ) : (
-            <div className="host-rows-list">
-              {filteredHosts.map((h) => {
+            <div className="host-rows-list" role="list">
+              {filteredHosts.map((h, hostIdx) => {
                 const env = inferHostEnv(h);
                 const isSel = selectedHost?.id === h.id;
                 const isChecked = checkedHostIds.has(h.id);
@@ -2140,6 +2287,12 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 return (
                   <div
                     key={h.id}
+                    ref={(el) => {
+                      if (el) hostRowRefs.current.set(h.id, el);
+                      else hostRowRefs.current.delete(h.id);
+                    }}
+                    role="listitem"
+                    tabIndex={isSel || (!selectedHost && hostIdx === 0) ? 0 : -1}
                     draggable
                     className={`host-row-item ${isSel ? 'is-selected' : ''} ${isChecked ? 'is-checked' : ''}`}
                     onDragStart={(e) => {
@@ -2159,6 +2312,37 @@ export const HostsView: React.FC<HostsViewProps> = ({
                     }}
                     onDoubleClick={() => {
                       if (!selectMode) onConnectHost(h);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget || ignoreRowKey(e.nativeEvent)) return;
+                      if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
+                        e.preventDefault();
+                        if (filteredHosts.length === 0) return;
+                        let nextIdx = hostIdx;
+                        if (e.key === 'ArrowDown') nextIdx = (hostIdx + 1) % filteredHosts.length;
+                        else if (e.key === 'ArrowUp') nextIdx = (hostIdx - 1 + filteredHosts.length) % filteredHosts.length;
+                        else if (e.key === 'Home') nextIdx = 0;
+                        else if (e.key === 'End') nextIdx = filteredHosts.length - 1;
+                        const nextHost = filteredHosts[nextIdx];
+                        setSelectedHostId(nextHost.id);
+                        const nextEl = hostRowRefs.current.get(nextHost.id);
+                        nextEl?.focus();
+                        nextEl?.scrollIntoView({ block: 'nearest' });
+                      } else if (e.key === 'Enter') {
+                        e.preventDefault();
+                        if (selectMode) {
+                          toggleHostChecked(h.id);
+                        } else {
+                          onConnectHost(h);
+                        }
+                      } else if (e.key === ' ') {
+                        e.preventDefault();
+                        if (selectMode) {
+                          toggleHostChecked(h.id);
+                        } else {
+                          setSelectedHostId(h.id);
+                        }
+                      }
                     }}
                     onContextMenu={(e) => {
                       e.preventDefault();
@@ -2596,7 +2780,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 <button
                   type="button"
                   className="btn-ghost btn-xs text-danger"
-                  onClick={() => void handleDeleteHost(selectedHost.id)}
+                  onClick={() => setDeleteConfirmTarget({ kind: 'host', host: selectedHost })}
                 >
                   <Trash2 size={12} style={{ verticalAlign: -2, marginRight: 4 }} />
                   {t('hosts.delete')}
@@ -2613,17 +2797,26 @@ export const HostsView: React.FC<HostsViewProps> = ({
       {hostModalOpen && (
         <Dialog
           open
+          dirty={isHostDirty}
+          closeOnBackdrop={!saveHostAction.pending}
+          closeOnEscape={!saveHostAction.pending}
+          confirmDiscardMessage={t('sftp.confirmClose')}
+          confirmDiscardLabel={t('sftp.discard')}
+          keepEditingLabel={t('dialog.keepEditing')}
           onClose={() => setHostModalOpen(false)}
           ariaLabelledBy="hosts-edit-modal-title"
           cardClassName="modal-card modal-lg"
         >
+          {(_phase, requestClose) => (
             <form onSubmit={(e) => void handleSaveHost(e)}>
               <div className="modal-header">
                 <h3 id="hosts-edit-modal-title">{editingHostId ? t('hosts.edit') : t('hosts.newHost')}</h3>
                 <button
                   type="button"
                   className="icon-btn"
-                  onClick={() => setHostModalOpen(false)}
+                  aria-label={t('auth.cancel')}
+                  disabled={saveHostAction.pending}
+                  onClick={requestClose}
                 >
                   <X size={14} />
                 </button>
@@ -2863,7 +3056,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 {pendingKeyPick?.target === 'host' && (
                   <div className="info-card form-grid">
                     <div className="mono-xs muted-text">{pendingKeyPick.path}</div>
-                    {keyPickErr && <div className="warn-box">{keyPickErr}</div>}
+                    {keyPickErr && <InlineBanner tone="error" className="warn-box">{keyPickErr}</InlineBanner>}
                     <div className="vault-form-row">
                       <input
                         type="password"
@@ -3102,7 +3295,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   {hMoshEnabled && (
                     <>
                       {moshAvail && !moshAvail.available && (
-                        <div className="warn-box mono-xs">{t('mosh.notInstalled')}</div>
+                        <InlineBanner tone="warn" className="warn-box mono-xs">{t('mosh.notInstalled')}</InlineBanner>
                       )}
                       <div className="form-split-2">
                         <label className="form-row">
@@ -3223,15 +3416,17 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 <button
                   type="button"
                   className="btn-ghost"
-                  onClick={() => setHostModalOpen(false)}
+                  disabled={saveHostAction.pending}
+                  onClick={requestClose}
                 >
                   {t('auth.cancel')}
                 </button>
-                <button type="submit" className="btn-primary">
-                  {t('settings.save')}
+                <button type="submit" className="btn-primary" disabled={saveHostAction.pending}>
+                  {saveHostAction.pending ? t('common.saving') : t('settings.save')}
                 </button>
               </div>
             </form>
+          )}
         </Dialog>
       )}
 
@@ -3239,17 +3434,26 @@ export const HostsView: React.FC<HostsViewProps> = ({
       {groupModalOpen && (
         <Dialog
           open
+          dirty={isGroupDirty}
+          closeOnBackdrop={!saveGroupAction.pending}
+          closeOnEscape={!saveGroupAction.pending}
+          confirmDiscardMessage={t('sftp.confirmClose')}
+          confirmDiscardLabel={t('sftp.discard')}
+          keepEditingLabel={t('dialog.keepEditing')}
           onClose={() => setGroupModalOpen(false)}
           ariaLabelledBy="hosts-group-modal-title"
           cardClassName="modal-card modal-md"
         >
+          {(_phase, requestClose) => (
             <form onSubmit={(e) => void handleSaveGroup(e)}>
               <div className="modal-header">
                 <h3 id="hosts-group-modal-title">{editingGroupId ? `${t('hosts.editGroup')} — ${gLabel}` : t('hosts.newGroup')}</h3>
                 <button
                   type="button"
                   className="icon-btn"
-                  onClick={() => setGroupModalOpen(false)}
+                  aria-label={t('auth.cancel')}
+                  disabled={saveGroupAction.pending}
+                  onClick={requestClose}
                 >
                   <X size={14} />
                 </button>
@@ -3383,7 +3587,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 {pendingKeyPick?.target === 'group' && (
                   <div className="info-card form-grid">
                     <div className="mono-xs muted-text">{pendingKeyPick.path}</div>
-                    {keyPickErr && <div className="warn-box">{keyPickErr}</div>}
+                    {keyPickErr && <InlineBanner tone="error" className="warn-box">{keyPickErr}</InlineBanner>}
                     <div className="vault-form-row">
                       <input
                         type="password"
@@ -3554,15 +3758,17 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 <button
                   type="button"
                   className="btn-ghost"
-                  onClick={() => setGroupModalOpen(false)}
+                  disabled={saveGroupAction.pending}
+                  onClick={requestClose}
                 >
                   {t('auth.cancel')}
                 </button>
-                <button type="submit" className="btn-primary">
-                  {t('settings.save')}
+                <button type="submit" className="btn-primary" disabled={saveGroupAction.pending}>
+                  {saveGroupAction.pending ? t('common.saving') : t('settings.save')}
                 </button>
               </div>
             </form>
+          )}
         </Dialog>
       )}
 
@@ -3570,13 +3776,24 @@ export const HostsView: React.FC<HostsViewProps> = ({
       {chainsOpen && (
         <Dialog
           open
+          dirty={isChainDirty}
+          confirmDiscardMessage={t('sftp.confirmClose')}
+          confirmDiscardLabel={t('sftp.discard')}
+          keepEditingLabel={t('dialog.keepEditing')}
           onClose={() => setChainsOpen(false)}
           ariaLabelledBy="hosts-chains-modal-title"
           cardClassName="modal-card modal-lg"
         >
+          {(_phase, requestClose) => (
+            <>
             <div className="modal-header">
               <h3 id="hosts-chains-modal-title">{t('chains.title')}</h3>
-              <button className="icon-btn" onClick={() => setChainsOpen(false)}>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label={t('auth.cancel')}
+                onClick={requestClose}
+              >
                 <X size={14} />
               </button>
             </div>
@@ -3599,9 +3816,17 @@ export const HostsView: React.FC<HostsViewProps> = ({
                           <button
                             className="btn-ghost btn-xs"
                             onClick={() => {
+                              const nextHops = [...ch.hopHostIds];
                               setCEditId(ch.id);
                               setCLabel(ch.label);
-                              setCHops([...ch.hopHostIds]);
+                              setCHops(nextHops);
+                              setChainInitialSnapshot(
+                                JSON.stringify({
+                                  cEditId: ch.id,
+                                  cLabel: ch.label,
+                                  cHops: nextHops,
+                                }),
+                              );
                             }}
                           >
                             {t('hosts.edit')}
@@ -3636,6 +3861,9 @@ export const HostsView: React.FC<HostsViewProps> = ({
                     setCEditId(null);
                     setCLabel('');
                     setCHops([]);
+                    setChainInitialSnapshot(
+                      JSON.stringify({ cEditId: null, cLabel: '', cHops: [] as string[] }),
+                    );
                     await onRefresh();
                   } catch (err) {
                     setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
@@ -3654,7 +3882,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
 
                 <div className="sftp-path-bar">
                   <select
-                    className="inline-select"
+                    className="ui-select"
                     style={{ flex: 1 }}
                     value={cNextHop}
                     onChange={(e) => setCNextHop(e.target.value)}
@@ -3739,6 +3967,9 @@ export const HostsView: React.FC<HostsViewProps> = ({
                         setCEditId(null);
                         setCLabel('');
                         setCHops([]);
+                        setChainInitialSnapshot(
+                          JSON.stringify({ cEditId: null, cLabel: '', cHops: [] as string[] }),
+                        );
                       }}
                     >
                       {t('auth.cancel')}
@@ -3754,6 +3985,8 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 </div>
               </form>
             </div>
+            </>
+          )}
         </Dialog>
       )}
 
@@ -3811,7 +4044,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   <div className="muted-text mono-xs">{importPreview.sourcePath}</div>
 
                   {importPreview.warnings.length > 0 && (
-                    <div className="warn-box">
+                    <InlineBanner tone="warn" className="warn-box">
                       <strong>
                         {t('import.warnings')} ({importPreview.warnings.length})
                       </strong>
@@ -3823,7 +4056,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                           </li>
                         ))}
                       </ul>
-                    </div>
+                    </InlineBanner>
                   )}
 
                   {importPreview.detectedKeyPaths.length > 0 && (
@@ -3901,7 +4134,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                           )}
                           {h.duplicateMatch && (
                             <select
-                              className="inline-select"
+                              className="ui-select"
                               style={{ height: 22, fontSize: 11 }}
                               value={importPerAliasStrategy[h.alias] ?? importDupStrategy}
                               onChange={(e) =>
@@ -4118,71 +4351,89 @@ export const HostsView: React.FC<HostsViewProps> = ({
       )}
 
       {/* Batch Delete Confirmation Modal */}
-      {batchDeleteConfirmOpen && (
-        <Dialog
-          open
-          role="alertdialog"
-          onClose={() => setBatchDeleteConfirmOpen(false)}
-          ariaLabelledBy="hosts-batch-delete-modal-title"
-          cardClassName="modal-card modal-sm"
-        >
-            <div className="modal-header">
-              <h3 id="hosts-batch-delete-modal-title">
-                {t('hosts.delete')} ({checkedHostIds.size})
-              </h3>
-              <button
-                type="button"
-                className="icon-btn"
-                onClick={() => setBatchDeleteConfirmOpen(false)}
-              >
-                <X size={14} />
-              </button>
-            </div>
-            <div className="modal-body form-grid">
-              <div className="warn-box">{t('hosts.batchDeleteConfirm')}</div>
-              <div className="diff-list" style={{ maxHeight: 160 }}>
-                {Array.from(checkedHostIds).map((id) => {
-                  const h = hostMap.get(id);
-                  return (
-                    <div key={id} className="diff-row mono-xs">
-                      <strong>{h?.label ?? id}</strong>
-                      <span className="muted-text">{h?.address}</span>
-                    </div>
-                  );
-                })}
+      <ConfirmDialog
+        open={batchDeleteConfirmOpen}
+        title={`${t('hosts.delete')} (${checkedHostIds.size})`}
+        message={t('hosts.batchDeleteConfirm')}
+        targetSummary={
+          <div className="diff-list" style={{ maxHeight: 160 }}>
+            {Array.from(checkedHostIds).map((id) => {
+              const h = hostMap.get(id);
+              return (
+                <div key={id} className="diff-row mono-xs">
+                  <strong>{h?.label ?? id}</strong>
+                  <span className="muted-text">{h?.address}</span>
+                </div>
+              );
+            })}
+          </div>
+        }
+        confirmLabel={`${t('hosts.delete')} (${checkedHostIds.size})`}
+        pendingLabel={t('confirm.deleting')}
+        cancelLabel={t('auth.cancel')}
+        onCancel={() => setBatchDeleteConfirmOpen(false)}
+        onConfirm={handleConfirmBatchDelete}
+      />
+
+      {/* Single Host / Group Delete Confirmation Modal */}
+      <ConfirmDialog
+        open={deleteConfirmTarget !== null}
+        title={t('confirm.deleteTitle')}
+        message={t('confirm.deleteIrreversible')}
+        targetSummary={
+          deleteConfirmTarget ? (
+            deleteConfirmTarget.kind === 'host' ? (
+              <div className="diff-row mono-xs">
+                <strong>{deleteConfirmTarget.host.label}</strong>
+                <span className="muted-text">
+                  {deleteConfirmTarget.host.address}:{deleteConfirmTarget.host.port}
+                </span>
               </div>
-            </div>
-            <div className="modal-footer">
-              <button
-                type="button"
-                className="btn-ghost"
-                onClick={() => setBatchDeleteConfirmOpen(false)}
-              >
-                {t('auth.cancel')}
-              </button>
-              <button
-                type="button"
-                className="btn-danger"
-                onClick={() => void handleConfirmBatchDelete()}
-              >
-                {t('hosts.delete')} ({checkedHostIds.size})
-              </button>
-            </div>
-        </Dialog>
-      )}
+            ) : (
+              <div className="diff-row mono-xs">
+                <strong>{deleteConfirmTarget.group.label}</strong>
+              </div>
+            )
+          ) : null
+        }
+        confirmLabel={t('hosts.delete')}
+        pendingLabel={t('confirm.deleting')}
+        cancelLabel={t('auth.cancel')}
+        onCancel={() => setDeleteConfirmTarget(null)}
+        onConfirm={async () => {
+          if (!deleteConfirmTarget) return;
+          setErrorMsg(null);
+          if (deleteConfirmTarget.kind === 'host') {
+            await deleteHost(deleteConfirmTarget.host.id);
+          } else {
+            const { id } = deleteConfirmTarget.group;
+            await deleteGroup(id);
+            if (selectedGroupId === id) setSelectedGroupId('ALL');
+          }
+          setDeleteConfirmTarget(null);
+          await onRefresh();
+        }}
+      />
 
       {/* Floating Right-Click Context Menu on Host Rows */}
-      {contextMenu && (
-        <div
-          className="context-menu-popover"
-          style={{ left: contextMenu.x, top: contextMenu.y }}
-          onMouseDown={(e) => e.stopPropagation()}
+      {hostCtxMenuPresence.mounted && retainedContextMenu && (
+        <Drawer
+          open={Boolean(contextMenu)}
+          externalPhase={hostCtxMenuPresence.phase}
+          onClose={() => setContextMenu(null)}
+          modal={false}
+          closeOnClickOutside
+          autoFocus={false}
+          restoreFocus={false}
+          ariaLabel={retainedContextMenu.host.label}
+          className="context-menu-popover anim-popover"
+          style={{ left: retainedContextMenu.x, top: retainedContextMenu.y }}
         >
           <button
             type="button"
             className="context-menu-item"
             onClick={() => {
-              const target = contextMenu.host;
+              const target = retainedContextMenu.host;
               setContextMenu(null);
               onConnectHost(target);
             }}
@@ -4194,7 +4445,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
             type="button"
             className="context-menu-item"
             onClick={() => {
-              const target = contextMenu.host;
+              const target = retainedContextMenu.host;
               setContextMenu(null);
               onOpenSftpHost(target);
             }}
@@ -4207,7 +4458,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
               type="button"
               className="context-menu-item"
               onClick={() => {
-                const target = contextMenu.host;
+                const target = retainedContextMenu.host;
                 setContextMenu(null);
                 onOpenTmuxHost(target);
               }}
@@ -4221,7 +4472,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
             type="button"
             className="context-menu-item"
             onClick={() => {
-              const target = contextMenu.host;
+              const target = retainedContextMenu.host;
               setContextMenu(null);
               void openEditHostModal(target);
             }}
@@ -4233,7 +4484,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
             type="button"
             className="context-menu-item"
             onClick={() => {
-              const target = contextMenu.host;
+              const target = retainedContextMenu.host;
               setContextMenu(null);
               void openEditHostModal(target, true);
             }}
@@ -4249,8 +4500,8 @@ export const HostsView: React.FC<HostsViewProps> = ({
           <div className="context-menu-group-scroll">
             <button
               type="button"
-              className={`context-menu-item ${!contextMenu.host.groupId ? 'is-current' : ''}`}
-              onClick={() => void handleMoveHostsToGroup([contextMenu.host.id], null)}
+              className={`context-menu-item ${!retainedContextMenu.host.groupId ? 'is-current' : ''}`}
+              onClick={() => void handleMoveHostsToGroup([retainedContextMenu.host.id], null)}
             >
               <span>{t('hosts.ungrouped')}</span>
             </button>
@@ -4258,9 +4509,9 @@ export const HostsView: React.FC<HostsViewProps> = ({
               <button
                 key={g.id}
                 type="button"
-                className={`context-menu-item ${contextMenu.host.groupId === g.id ? 'is-current' : ''}`}
+                className={`context-menu-item ${retainedContextMenu.host.groupId === g.id ? 'is-current' : ''}`}
                 style={{ paddingLeft: 12 + depth * 10 }}
-                onClick={() => void handleMoveHostsToGroup([contextMenu.host.id], g.id)}
+                onClick={() => void handleMoveHostsToGroup([retainedContextMenu.host.id], g.id)}
               >
                 <span className="truncate">
                   {depth > 0 ? '↳ ' : ''}
@@ -4274,15 +4525,15 @@ export const HostsView: React.FC<HostsViewProps> = ({
             type="button"
             className="context-menu-item is-danger"
             onClick={() => {
-              const id = contextMenu.host.id;
+              const targetHost = retainedContextMenu.host;
               setContextMenu(null);
-              void handleDeleteHost(id);
+              setDeleteConfirmTarget({ kind: 'host', host: targetHost });
             }}
           >
             <Trash2 size={13} />
             <span>{t('hosts.delete')}</span>
           </button>
-        </div>
+        </Drawer>
       )}
       <OpsKnowledgeModal
         target={knowledgeTarget}
