@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -38,6 +38,7 @@ import type {
   SessionInfo,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import { useArmedAction } from '../lib/actionGuard';
 import {
   buildFaultHandoff,
   clipboardWriteText,
@@ -531,11 +532,23 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
     }
   };
 
-  const handleClearHistory = async () => {
+  const handleClearHistory = useCallback(async () => {
     await clusterClearHistory().catch(() => {});
     setHistory([]);
     setHistoryOpen(false);
-  };
+  }, []);
+
+  const clearHistoryGuard = useArmedAction({
+    timeoutMs: 4000,
+    onConfirm: handleClearHistory,
+  });
+  const { disarm: disarmClearHistory } = clearHistoryGuard;
+
+  useEffect(() => {
+    if (!historyOpen) {
+      disarmClearHistory();
+    }
+  }, [historyOpen, disarmClearHistory]);
 
   const visibleHealthRows = useMemo<ClusterHealthHostRow[]>(() => {
     if (!healthReport) return [];
@@ -651,11 +664,19 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
                   {history.length > 0 && (
                     <button
                       type="button"
-                      className="btn-ghost btn-xs"
-                      onClick={() => void handleClearHistory()}
+                      className={clearHistoryGuard.armed ? 'btn-danger btn-xs' : 'btn-ghost btn-xs'}
+                      disabled={clearHistoryGuard.busy}
+                      onClick={() => void clearHistoryGuard.trigger()}
+                      onBlur={() => clearHistoryGuard.disarm()}
                     >
                       <Trash2 size={11} />
-                      <span>{t('cluster.clearHistory')}</span>
+                      <span>
+                        {clearHistoryGuard.busy
+                          ? t('confirm.clearing')
+                          : clearHistoryGuard.armed
+                            ? t('confirm.clearAction')
+                            : t('cluster.clearHistory')}
+                      </span>
                     </button>
                   )}
                 </div>

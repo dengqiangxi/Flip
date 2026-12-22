@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -23,6 +23,7 @@ import type {
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import { clearCommandHistory, listBatchCommandHistory } from '../lib/ipc';
+import { useArmedAction } from '../lib/actionGuard';
 import { collectPanes } from '../state/workspace';
 import { isDangerousSnippet } from '../lib/highlighter';
 import { inferEnvFromText, inferHostEnv } from './Sidebar';
@@ -334,11 +335,23 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
     }
   };
 
-  const handleClearBatchHistory = async () => {
+  const handleClearBatchHistory = useCallback(async () => {
     await clearCommandHistory('batch').catch(() => {});
     setHistory([]);
     setHistoryIdx(-1);
-  };
+  }, []);
+
+  const clearHistoryGuard = useArmedAction({
+    timeoutMs: 4000,
+    onConfirm: handleClearBatchHistory,
+  });
+  const { disarm: disarmClearHistory } = clearHistoryGuard;
+
+  useEffect(() => {
+    if (history.length === 0) {
+      disarmClearHistory();
+    }
+  }, [history.length, disarmClearHistory]);
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'e') {
@@ -477,11 +490,21 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
           {history.length > 0 && (
             <button
               type="button"
-              className="btn-ghost btn-xs"
-              title={t('batch.clearHistory')}
-              onClick={() => void handleClearBatchHistory()}
+              className={clearHistoryGuard.armed ? 'btn-danger btn-xs' : 'btn-ghost btn-xs'}
+              disabled={clearHistoryGuard.busy}
+              aria-label={
+                clearHistoryGuard.armed ? t('confirm.clearAction') : t('batch.clearHistory')
+              }
+              title={clearHistoryGuard.armed ? t('confirm.clearAction') : t('batch.clearHistory')}
+              onClick={() => void clearHistoryGuard.trigger()}
+              onBlur={() => clearHistoryGuard.disarm()}
             >
               <Trash2 size={11} />
+              {clearHistoryGuard.busy ? (
+                <span>{t('confirm.clearing')}</span>
+              ) : clearHistoryGuard.armed ? (
+                <span>{t('confirm.clearAction')}</span>
+              ) : null}
             </button>
           )}
 

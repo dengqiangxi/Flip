@@ -42,6 +42,63 @@ export async function runGuardedAction<T>(
   }
 }
 
+export interface UseAsyncActionOptions {
+  key?: string;
+}
+
+export interface AsyncActionRunOptions {
+  onError?: (message: string, err: unknown) => void;
+}
+
+export function useAsyncAction(options: UseAsyncActionOptions = {}) {
+  const actionKey = options.key ?? 'default';
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const inFlightKeysRef = useRef<Set<string>>(new Set());
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const clearError = useCallback(() => {
+    if (mountedRef.current) setError(null);
+  }, []);
+
+  const run = useCallback(
+    async <T,>(
+      action: () => Promise<T>,
+      runOpts?: AsyncActionRunOptions,
+    ): Promise<{ ok: true; value: T } | { ok: false; skipped?: boolean; error?: string }> => {
+      return runGuardedAction({
+        key: actionKey,
+        inFlightKeys: inFlightKeysRef.current,
+        onPendingChange: (_k, isPending) => {
+          if (!mountedRef.current) return;
+          if (isPending) setError(null);
+          setPending(isPending);
+        },
+        action,
+        onError: (message, err) => {
+          if (mountedRef.current) setError(message);
+          runOpts?.onError?.(message, err);
+        },
+      });
+    },
+    [actionKey],
+  );
+
+  return {
+    pending,
+    error,
+    clearError,
+    run,
+  };
+}
+
 export interface UseArmedActionOptions {
   timeoutMs?: number;
   onConfirm: () => Promise<void> | void;

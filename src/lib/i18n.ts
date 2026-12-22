@@ -1363,6 +1363,13 @@ const zhCN = {
   'tab.confirmCloseActiveBulk': '确认关闭包含活跃 SSH/PROD 的标签？',
   'tab.confirm': '确认',
   'tab.cancel': '取消',
+  'common.saving': '保存中…',
+  'dialog.keepEditing': '继续编辑',
+  'confirm.deleteTitle': '确认删除',
+  'confirm.deleteIrreversible': '此操作不可撤销，确定要永久删除吗？',
+  'confirm.deleting': '正在删除…',
+  'confirm.clearAction': '确认清空',
+  'confirm.clearing': '正在清空…',
 } as const;
 
 export type I18nKey = keyof typeof zhCN;
@@ -2730,6 +2737,13 @@ const en: Record<I18nKey, string> = {
   'tab.confirmCloseActiveBulk': 'Confirm closing active SSH/PROD tabs?',
   'tab.confirm': 'Confirm',
   'tab.cancel': 'Cancel',
+  'common.saving': 'Saving…',
+  'dialog.keepEditing': 'Keep Editing',
+  'confirm.deleteTitle': 'Confirm Delete',
+  'confirm.deleteIrreversible': 'This action cannot be undone. Are you sure you want to permanently delete this item?',
+  'confirm.deleting': 'Deleting…',
+  'confirm.clearAction': 'Confirm Clear',
+  'confirm.clearing': 'Clearing…',
 };
 
 const dict: Record<Locale, Record<I18nKey, string>> = {

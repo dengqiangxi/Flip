@@ -3,7 +3,9 @@ import { Folder, ShieldAlert, X } from 'lucide-react';
 import type { SnippetExpandPreview, SnippetRecord } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import { Dialog } from './ui/Dialog';
+import { ConfirmDialog } from './ui/ConfirmDialog';
 import { deleteSnippet, expandSnippetPreview, saveSnippet } from '../lib/ipc';
+import { useAsyncAction } from '../lib/actionGuard';
 import { IconButton, SettingRow, Switch } from './ui/Controls';
 import { extractSnippetCustomVars, isDangerousSnippet } from '../lib/highlighter';
 
@@ -42,6 +44,18 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({
   const [confirmBeforeRun, setConfirmBeforeRun] = useState(false);
   const [script, setScript] = useState('');
   const [tags, setTags] = useState('');
+  const [initialSnapshot, setInitialSnapshot] = useState('');
+  const [deleteTarget, setDeleteTarget] = useState<SnippetRecord | null>(null);
+  const saveAction = useAsyncAction({ key: 'save-snippet' });
+
+  const currentSnapshot = JSON.stringify({
+    label,
+    folder,
+    confirmBeforeRun,
+    script,
+    tags,
+  });
+  const isSnippetDirty = modalOpen && currentSnapshot !== initialSnapshot;
 
   // Safe variable-expansion preview modal (§6.18)
   const [previewTarget, setPreviewTarget] = useState<{
@@ -73,25 +87,27 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    await saveSnippet({
-      id: editingId,
-      label: label.trim(),
-      script,
-      folder: folder.trim() || null,
-      confirmBeforeRun,
-      tags: tags
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean),
+    await saveAction.run(async () => {
+      await saveSnippet({
+        id: editingId,
+        label: label.trim(),
+        script,
+        folder: folder.trim() || null,
+        confirmBeforeRun,
+        tags: tags
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+      });
+      setModalOpen(false);
+      setEditingId(null);
+      setLabel('');
+      setFolder('');
+      setConfirmBeforeRun(false);
+      setScript('');
+      setTags('');
+      await onRefresh();
     });
-    setModalOpen(false);
-    setEditingId(null);
-    setLabel('');
-    setFolder('');
-    setConfirmBeforeRun(false);
-    setScript('');
-    setTags('');
-    await onRefresh();
   };
 
   const handleRunClick = async (snippet: SnippetRecord) => {
@@ -110,12 +126,23 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({
         <button
           className="btn-primary"
           onClick={() => {
+            const nextFolder = selectedFolder !== 'ALL' ? selectedFolder : '';
             setEditingId(null);
             setLabel('');
-            setFolder(selectedFolder !== 'ALL' ? selectedFolder : '');
+            setFolder(nextFolder);
             setConfirmBeforeRun(false);
             setScript('');
             setTags('');
+            setInitialSnapshot(
+              JSON.stringify({
+                label: '',
+                folder: nextFolder,
+                confirmBeforeRun: false,
+                script: '',
+                tags: '',
+              }),
+            );
+            saveAction.clearError();
             setModalOpen(true);
           }}
         >
@@ -203,12 +230,25 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({
                   <button
                     className="btn-ghost btn-xs"
                     onClick={() => {
+                      const nextFolder = s.folder ?? '';
+                      const nextConfirm = Boolean(s.confirmBeforeRun);
+                      const nextTags = s.tags.join(', ');
                       setEditingId(s.id);
                       setLabel(s.label);
-                      setFolder(s.folder ?? '');
-                      setConfirmBeforeRun(Boolean(s.confirmBeforeRun));
+                      setFolder(nextFolder);
+                      setConfirmBeforeRun(nextConfirm);
                       setScript(s.script);
-                      setTags(s.tags.join(', '));
+                      setTags(nextTags);
+                      setInitialSnapshot(
+                        JSON.stringify({
+                          label: s.label,
+                          folder: nextFolder,
+                          confirmBeforeRun: nextConfirm,
+                          script: s.script,
+                          tags: nextTags,
+                        }),
+                      );
+                      saveAction.clearError();
                       setModalOpen(true);
                     }}
                   >
@@ -216,7 +256,7 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({
                   </button>
                   <button
                     className="btn-ghost btn-xs text-danger"
-                    onClick={() => void deleteSnippet(s.id).then(onRefresh)}
+                    onClick={() => setDeleteTarget(s)}
                   >
                     {t('hosts.delete')}
                   </button>
@@ -231,15 +271,23 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({
       {modalOpen && (
         <Dialog
           open
+          dirty={isSnippetDirty}
+          closeOnBackdrop={!saveAction.pending}
+          closeOnEscape={!saveAction.pending}
+          confirmDiscardMessage={t('sftp.confirmClose')}
+          confirmDiscardLabel={t('sftp.discard')}
+          keepEditingLabel={t('dialog.keepEditing')}
           onClose={() => setModalOpen(false)}
           ariaLabelledBy="snippet-edit-modal-title"
           cardClassName="modal-card modal-sm"
         >
+          {(_phase, requestClose) => (
             <form onSubmit={(e) => void handleSave(e)}>
               <div className="modal-header">
                 <h3 id="snippet-edit-modal-title">{editingId ? t('hosts.edit') : t('snippets.new')}</h3>
               </div>
               <div className="modal-body form-grid">
+                {saveAction.error && <div className="err-box" role="alert">{saveAction.error}</div>}
                 <div className="form-split-2">
                   <label className="form-row">
                     <span>{t('hosts.label')}</span>
@@ -294,17 +342,43 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({
                 <button
                   type="button"
                   className="btn-ghost"
-                  onClick={() => setModalOpen(false)}
+                  disabled={saveAction.pending}
+                  onClick={requestClose}
                 >
                   {t('auth.cancel')}
                 </button>
-                <button type="submit" className="btn-primary">
-                  {t('settings.save')}
+                <button type="submit" className="btn-primary" disabled={saveAction.pending}>
+                  {saveAction.pending ? t('common.saving') : t('settings.save')}
                 </button>
               </div>
             </form>
+          )}
         </Dialog>
       )}
+
+      <ConfirmDialog
+        open={deleteTarget !== null}
+        title={t('confirm.deleteTitle')}
+        message={t('confirm.deleteIrreversible')}
+        targetSummary={
+          deleteTarget ? (
+            <div className="diff-row mono-xs">
+              <strong>{deleteTarget.label}</strong>
+              {deleteTarget.folder && <span className="muted-text">{deleteTarget.folder}</span>}
+            </div>
+          ) : null
+        }
+        confirmLabel={t('hosts.delete')}
+        pendingLabel={t('confirm.deleting')}
+        cancelLabel={t('auth.cancel')}
+        onCancel={() => setDeleteTarget(null)}
+        onConfirm={async () => {
+          if (!deleteTarget) return;
+          await deleteSnippet(deleteTarget.id);
+          setDeleteTarget(null);
+          await onRefresh();
+        }}
+      />
 
       {/* Variable Expansion Preview Modal (Safe Paste Default vs Explicit Run) */}
       {previewTarget && (
