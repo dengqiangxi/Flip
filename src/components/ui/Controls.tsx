@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import { Check, Copy, X } from 'lucide-react';
 import { isReducedMotionActive } from '../../lib/useAnimatedPresence';
 import { copyTextToClipboard } from '../../lib/notificationCenter';
@@ -60,6 +60,28 @@ export function Segmented<T extends string>({
   ariaLabel,
   ariaLabelledBy,
 }: SegmentedProps<T>) {
+  const btnRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const activeIdx = options.findIndex((opt) => opt.value === value);
+  const tabStopIdx = activeIdx >= 0 ? activeIdx : 0;
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, idx: number) => {
+    if (disabled || options.length === 0) return;
+    let nextIdx: number | null = null;
+    if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+      nextIdx = (idx + 1) % options.length;
+    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+      nextIdx = (idx - 1 + options.length) % options.length;
+    } else if (e.key === 'Home') {
+      nextIdx = 0;
+    } else if (e.key === 'End') {
+      nextIdx = options.length - 1;
+    }
+    if (nextIdx === null) return;
+    e.preventDefault();
+    onChange(options[nextIdx].value);
+    btnRefs.current[nextIdx]?.focus();
+  };
+
   return (
     <div
       className="ui-segmented"
@@ -67,15 +89,20 @@ export function Segmented<T extends string>({
       aria-label={ariaLabel}
       aria-labelledby={ariaLabelledBy}
     >
-      {options.map((opt) => (
+      {options.map((opt, idx) => (
         <button
           key={opt.value}
+          ref={(el) => {
+            btnRefs.current[idx] = el;
+          }}
           type="button"
           role="radio"
           aria-checked={value === opt.value}
+          tabIndex={disabled ? -1 : idx === tabStopIdx ? 0 : -1}
           disabled={disabled}
           className={`ui-seg-opt ${value === opt.value ? 'active' : ''}`}
           onClick={() => !disabled && onChange(opt.value)}
+          onKeyDown={(e) => handleKeyDown(e, idx)}
         >
           {opt.label}
         </button>
@@ -182,6 +209,57 @@ export const IconButton: React.FC<IconButtonProps> = ({
     {markDecorativeIcons(children)}
   </button>
 );
+
+export type InlineBannerTone = 'error' | 'warn' | 'info';
+
+export interface InlineBannerProps extends React.HTMLAttributes<HTMLDivElement> {
+  tone?: InlineBannerTone;
+  /** Optional decorative icon rendered with aria-hidden="true". */
+  icon?: React.ReactNode;
+  /**
+   * Suppresses live-region semantics when the same event is already announced
+   * by a ToastStack alert.
+   */
+  silent?: boolean;
+  children: React.ReactNode;
+}
+
+const DEFAULT_BANNER_CLASS: Record<InlineBannerTone, string> = {
+  error: 'error-banner',
+  warn: 'warn-box',
+  info: 'info-banner',
+};
+
+export const InlineBanner: React.FC<InlineBannerProps> = ({
+  tone = 'warn',
+  icon,
+  silent = false,
+  className,
+  children,
+  role,
+  'aria-live': ariaLive,
+  'aria-atomic': ariaAtomic,
+  ...rest
+}) => {
+  const resolvedRole = silent ? role : (role ?? (tone === 'error' ? 'alert' : 'status'));
+  const resolvedLive = silent
+    ? ariaLive
+    : (ariaLive ?? (tone === 'error' ? 'assertive' : 'polite'));
+  const resolvedAtomic = silent ? ariaAtomic : (ariaAtomic ?? 'true');
+
+  return (
+    <div
+      role={resolvedRole}
+      aria-live={resolvedLive}
+      aria-atomic={resolvedAtomic}
+      className={className ?? DEFAULT_BANNER_CLASS[tone]}
+      {...rest}
+    >
+      {icon ? markDecorativeIcons(icon) : null}
+      {children}
+    </div>
+  );
+};
 
 export interface ToastMessage {
   id: string;

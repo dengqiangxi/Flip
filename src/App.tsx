@@ -44,7 +44,7 @@ import type {
   VaultStatus,
   WorkspacePresetRecord,
 } from './types';
-import { createTranslator, type I18nKey } from './lib/i18n';
+import { createTranslator, syncDocumentLanguage, type I18nKey } from './lib/i18n';
 import { Dialog } from './components/ui/Dialog';
 import {
   applyApprovalSnapshot,
@@ -153,7 +153,7 @@ import { applyThemeCssVars, isLightTheme, UI_STYLE_PRESETS } from './lib/theme';
 import { sanitizeAiCommandForInsert } from './lib/aiHelpers';
 import { planPaletteHistoryInsert } from './lib/paletteSearch';
 import { runLegacyPrivacyStorageCleanup } from './lib/privacy';
-import { ToastStack, type ToastMessage } from './components/ui/Controls';
+import { InlineBanner, ToastStack, type ToastMessage } from './components/ui/Controls';
 import {
   appendNotification,
   countUnreadErrors,
@@ -193,6 +193,8 @@ import {
   findPane,
   findSiblingPaneId,
   nextUiId,
+  persistWorkspaceSnapshot,
+  type WorkspaceSaveTracker,
   parseWorkspaceLayout,
   recoverLiveWindowLayout,
   removePane,
@@ -663,7 +665,10 @@ export const App: React.FC = () => {
   tabsRef.current = tabs;
   const zoomedPaneByTabRef = useRef(zoomedPaneByTab);
   zoomedPaneByTabRef.current = zoomedPaneByTab;
-  const lastSavedWorkspaceJsonRef = useRef<string | null>(null);
+  const workspaceSaveTrackerRef = useRef<WorkspaceSaveTracker>({
+    lastSavedJson: null,
+    lastErrorToastAt: 0,
+  });
   const liveLayoutSeqRef = useRef<number>(0);
   const lastSavedLiveLayoutJsonRef = useRef<string | null>(null);
   const liveLayoutHydratedRef = useRef<boolean>(false);
@@ -686,9 +691,15 @@ export const App: React.FC = () => {
     return themes.find((th) => th.id === id) ?? themes[0];
   }, [themes, settings?.appearance.themeId]);
 
+  const activeLocale = settings?.appearance.language ?? 'zh-CN';
+
+  useEffect(() => {
+    syncDocumentLanguage(activeLocale);
+  }, [activeLocale]);
+
   const t = useMemo(
-    () => createTranslator(settings?.appearance.language ?? 'zh-CN'),
-    [settings?.appearance.language],
+    () => createTranslator(activeLocale),
+    [activeLocale],
   );
 
   const dismissToast = useCallback((id: string) => {
@@ -1291,22 +1302,32 @@ export const App: React.FC = () => {
   );
 
   const persistWorkspaceNow = useCallback(
-    (
+    async (
       curTabs: TabState[],
       curActiveTabId: string,
       curSessions: Record<string, SessionInfo>,
+      options?: { suppressToast?: boolean },
     ): Promise<void> => {
-      if (IS_SECONDARY_WINDOW || curTabs.length === 0) return Promise.resolve();
+      if (IS_SECONDARY_WINDOW || curTabs.length === 0) return;
       const allPanesKnown = curTabs.every((tb) =>
         collectPanes(tb.root).every((p) => Boolean(curSessions[p.sessionId])),
       );
-      if (!allPanesKnown) return Promise.resolve();
+      if (!allPanesKnown) return;
       const json = serializeWorkspaceLayout(curTabs, curActiveTabId, curSessions);
-      if (json === lastSavedWorkspaceJsonRef.current) return Promise.resolve();
-      lastSavedWorkspaceJsonRef.current = json;
-      return saveWorkspace(json).catch(() => {});
+      await persistWorkspaceSnapshot({
+        tracker: workspaceSaveTrackerRef.current,
+        json,
+        saveWorkspace,
+        suppressToast: options?.suppressToast,
+        onError: (err) => {
+          const detail =
+            (err as { detail?: string; message?: string })?.detail ||
+            (err instanceof Error ? err.message : String(err));
+          pushToast(`${t('workspace.saveFailed')}: ${detail}`, 'warn', 'System');
+        },
+      });
     },
-    [],
+    [pushToast, t],
   );
 
   const persistLiveWindowLayoutNow = useCallback(
@@ -2041,7 +2062,7 @@ export const App: React.FC = () => {
         const persisted = boot.smokeMode
           ? null
           : parseWorkspaceLayout(boot.workspaceLayout);
-        lastSavedWorkspaceJsonRef.current = boot.workspaceLayout ?? null;
+        workspaceSaveTrackerRef.current.lastSavedJson = boot.workspaceLayout ?? null;
 
         if (liveLayoutSnapshot.layoutJson && existingWindowSessions.length > 0 && !cancelled) {
           // Recover exact split tree(s), ratios, active pane/tab, zoomed pane, and append any orphan sessions
@@ -2340,7 +2361,9 @@ export const App: React.FC = () => {
         activeTabIdRef.current,
         zoomedPaneByTabRef.current,
       );
-      void persistWorkspaceNow(tabsRef.current, activeTabIdRef.current, sessionsRef.current);
+      void persistWorkspaceNow(tabsRef.current, activeTabIdRef.current, sessionsRef.current, {
+        suppressToast: true,
+      });
     };
     window.addEventListener('beforeunload', onBeforeUnload);
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
@@ -5939,10 +5962,10 @@ export const App: React.FC = () => {
 
   if (bootError) {
     return (
-      <div className="boot-error">
+      <InlineBanner tone="error" className="boot-error">
         <h2>flip failed to initialize</h2>
         <pre>{bootError}</pre>
-      </div>
+      </InlineBanner>
     );
   }
 
@@ -6371,6 +6394,7 @@ export const App: React.FC = () => {
               setBatchBarOpen(false);
               setActiveSection('cluster');
             }}
+            onNotify={pushToast}
             onClose={() => {
               setBatchBarOpen(false);
               if (activeSessionId) {
@@ -6781,7 +6805,7 @@ export const App: React.FC = () => {
               <h3 id="private-stop-rec-title">{t('pane.privateModeStopRecTitle')}</h3>
             </div>
             <div className="modal-body">
-              <div className="warn-box">{t('pane.privateModeStopRecBody')}</div>
+              <InlineBanner tone="warn" className="warn-box">{t('pane.privateModeStopRecBody')}</InlineBanner>
             </div>
             <div className="modal-footer">
               <button
@@ -6829,7 +6853,7 @@ export const App: React.FC = () => {
               <h3 id="broadcast-prod-confirm-title" className="text-danger">{t('broadcast.prodWarnTitle')}</h3>
             </div>
             <div className="modal-body">
-              <div className="warn-box">{t('broadcast.prodWarnBody')}</div>
+              <InlineBanner tone="warn" className="warn-box">{t('broadcast.prodWarnBody')}</InlineBanner>
             </div>
             <div className="modal-footer">
               <button
@@ -6918,14 +6942,14 @@ export const App: React.FC = () => {
               <p className="muted-text" style={{ margin: 0, fontSize: 12.5 }}>
                 {t('closeGuard.desc')}
               </p>
-              <div className="warn-box mono-xs">
+              <InlineBanner tone="warn" className="warn-box mono-xs">
                 {confirmCloseReq.activeSshCount > 0 && (
                   <div>• {t('closeGuard.activeSsh')}: {confirmCloseReq.activeSshCount}</div>
                 )}
                 {confirmCloseReq.activeTunnelCount > 0 && (
                   <div>• {t('closeGuard.activeTunnels')}: {confirmCloseReq.activeTunnelCount}</div>
                 )}
-              </div>
+              </InlineBanner>
               <label className="check-row" style={{ fontSize: 12 }}>
                 <input
                   type="checkbox"
@@ -6954,6 +6978,7 @@ export const App: React.FC = () => {
                       tabsRef.current,
                       activeTabIdRef.current,
                       sessionsRef.current,
+                      { suppressToast: true },
                     ),
                     confirmCloseDontAsk && settings
                       ? handleSaveSettings({

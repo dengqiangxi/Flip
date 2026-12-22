@@ -22,6 +22,7 @@ import type {
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import { Dialog } from './ui/Dialog';
+import { IconButton } from './ui/Controls';
 import {
   prepareSessionMediaPreview,
   releaseMediaPreview,
@@ -387,22 +388,20 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
                 >
                   <ZoomIn size={14} />
                 </button>
-                <button
-                  type="button"
-                  className="icon-btn"
+                <IconButton
+                  label={t('media.zoomFit')}
                   title={t('media.zoomFit')}
                   onClick={handleResetFit}
                 >
                   <Maximize2 size={13} />
-                </button>
-                <button
-                  type="button"
-                  className="icon-btn"
+                </IconButton>
+                <IconButton
+                  label={t('media.rotate')}
                   title={t('media.rotate')}
                   onClick={handleRotate}
                 >
                   <RotateCw size={13} />
-                </button>
+                </IconButton>
               </div>
             )}
 

@@ -122,6 +122,9 @@ describe('SplitView drag commit and memoization', () => {
     });
 
     fireEvent.pointerDown(divider, { clientX: 500, pointerId: 1 });
+    fireEvent.pointerMove(divider, { clientX: 250, pointerId: 2 });
+    fireEvent.pointerUp(divider, { clientX: 250, pointerId: 2 });
+    expect(cbs.onResizeSplit).not.toHaveBeenCalled();
     // Multiple pointermove events before the next animation frame coalesce into one rAF
     fireEvent.pointerMove(divider, { clientX: 600, pointerId: 1 });
     fireEvent.pointerMove(divider, { clientX: 700, pointerId: 1 });
@@ -279,7 +282,22 @@ describe('SplitView drag commit and memoization', () => {
   });
 });
 
-describe('CommandPalette exit presence retention', () => {
+describe('CommandPalette presence', () => {
+  it('connects the input to the selected option when first opened from a closed state', () => {
+    Element.prototype.scrollIntoView = vi.fn();
+    const props = { t, onClose: vi.fn() };
+    const { rerender } = render(<CommandPalette {...props} open={false} commands={[]} />);
+    const command: PaletteCommand = { id: 'open', label: 'Open', category: 'action', run: vi.fn() };
+    rerender(<CommandPalette {...props} open commands={[command]} />);
+    const input = screen.getByRole('combobox');
+    expect(input.getAttribute('aria-controls')).toBe(screen.getByRole('listbox').id);
+    expect(input.getAttribute('aria-activedescendant')).toBe(screen.getByRole('option').id);
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+    fireEvent.keyDown(input, { key: 'Enter', repeat: true });
+    expect(command.run).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(command.run).toHaveBeenCalledOnce();
+  });
   it('retains rendered commands during exit transition when commands becomes empty on close', () => {
     Element.prototype.scrollIntoView = vi.fn();
     const sampleCommands: PaletteCommand[] = [

@@ -93,3 +93,10 @@ export function installGlobalInputHygiene(doc: Document = document): () => void 
     doc.removeEventListener('focusin', onFocusIn, true);
   };
 }
+
+/** Keep list activation separate from IME confirmation and application shortcuts. */
+export function ignoreRowKey(event: KeyboardEvent): boolean {
+  return event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
+    event.metaKey || event.ctrlKey || event.altKey ||
+    (event.repeat && (event.key === 'Enter' || event.key === ' '));
+}

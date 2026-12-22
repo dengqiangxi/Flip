@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import type { AuthPromptRequest, AuthPromptResponse } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import { Dialog } from './ui/Dialog';
+import { InlineBanner } from './ui/Controls';
 
 interface AuthPromptModalProps {
   prompt: AuthPromptRequest | null;
@@ -78,7 +79,7 @@ export const AuthPromptModal: React.FC<AuthPromptModalProps> = ({
                 </div>
               </div>
               {k.importedCandidateMatch && (
-                <div className="warn-box">{t('auth.fingerprintImportHint')}</div>
+                <InlineBanner tone="warn" className="warn-box">{t('auth.fingerprintImportHint')}</InlineBanner>
               )}
             </div>
             <div className="modal-footer">
@@ -226,7 +227,7 @@ export const AuthPromptModal: React.FC<AuthPromptModalProps> = ({
               <h3 id="auth-prompt-title">{t('auth.chooseKeyTitle')}</h3>
             </div>
             <div className="modal-body form-grid">
-              {k.lastError && <div className="warn-box">{k.lastError}</div>}
+              {k.lastError && <InlineBanner tone="error" className="warn-box">{k.lastError}</InlineBanner>}
               <div className="key-radio-list">
                 {k.keys.map((item) => (
                   <label key={item.id} className="key-radio-item">
@@ -403,7 +404,7 @@ export const AuthPromptModal: React.FC<AuthPromptModalProps> = ({
               <div className="muted-text">
                 {k.username}@{k.host}
               </div>
-              {k.lastError && <div className="warn-box">{k.lastError}</div>}
+              {k.lastError && <InlineBanner tone="error" className="warn-box">{k.lastError}</InlineBanner>}
               <div className="method-btn-list">
                 {k.methods.map((method) => (
                   <button

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   Code2,
   Command,
@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import type { CommandHistoryRecord, EnvTag, LiveBlockSearchHit } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import { ignoreRowKey } from '../lib/inputHygiene';
 import { parsePaletteQuery } from '../lib/paletteSearch';
 import { useAnimatedPresence, useRetainedValue } from '../lib/useAnimatedPresence';
 import { Dialog } from './ui/Dialog';
@@ -161,6 +162,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onClose,
 }) => {
   const [query, setQuery] = useState('');
+  const listboxId = useId();
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [historyHits, setHistoryHits] = useState<CommandHistoryRecord[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
@@ -455,6 +457,13 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     inputRef.current?.focus();
   };
 
+  const hasOptions = groupedAndFlat.flat.length > 0;
+  const clampedSelectedIdx = hasOptions
+    ? Math.min(Math.max(selectedIdx, 0), groupedAndFlat.flat.length - 1)
+    : -1;
+  const activeOptionId =
+    clampedSelectedIdx >= 0 ? `${listboxId}-opt-${clampedSelectedIdx}` : undefined;
+
   return (
     <Dialog
       open={open}
@@ -470,6 +479,11 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           <input
             ref={inputRef}
             className="palette-input"
+            role="combobox"
+            aria-autocomplete="list"
+            aria-expanded={hasOptions}
+            aria-controls={listboxId}
+            aria-activedescendant={activeOptionId}
             aria-label={t('tab.commandPalette')}
             value={query}
             disabled={isExiting}
@@ -480,7 +494,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
               setSelectedIdx(0);
             }}
             onKeyDown={(e) => {
-              if (isExiting) return;
+              if (isExiting || ignoreRowKey(e.nativeEvent)) return;
               const len = groupedAndFlat.flat.length;
               if (e.key === 'ArrowDown') {
                 e.preventDefault();
@@ -490,7 +504,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                 setSelectedIdx((i) => (len ? (i - 1 + len) % len : 0));
               } else if (e.key === 'Enter') {
                 e.preventDefault();
-                execute(groupedAndFlat.flat[selectedIdx], e.shiftKey);
+                execute(groupedAndFlat.flat[clampedSelectedIdx], e.shiftKey);
               }
             }}
           />
@@ -513,8 +527,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
               <button
                 key={chip.prefix}
                 type="button"
-                className={active ? 'btn-primary btn-xs' : 'btn-ghost btn-xs'}
-                style={{ fontSize: 11, height: 21, padding: '0 7px' }}
+                className={active ? 'btn-primary btn-xs btn-compact' : 'btn-ghost btn-xs btn-compact'}
+                style={{ fontSize: 11, padding: '0 7px' }}
                 onClick={() => applyPrefixChip(chip.prefix)}
               >
                 <span className="mono-xs" style={{ fontWeight: 700, marginRight: 3 }}>
@@ -531,26 +545,44 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           )}
         </div>
 
-        <div className="palette-list">
+        <div
+          id={listboxId}
+          className="palette-list"
+          role={hasOptions ? 'listbox' : undefined}
+          aria-label={hasOptions ? t('tab.commandPalette') : undefined}
+        >
           {groupedAndFlat.flat.length === 0 ? (
-            <div className="palette-empty">{t('palette.empty')}</div>
+            <div className="palette-empty" role="status" aria-live="polite">
+              {t('palette.empty')}
+            </div>
           ) : (
             groupedAndFlat.sections.map((sec) => (
-              <div key={sec.category} className="palette-section">
-                <div className="palette-section-title">{categoryTitle(sec.category, t)}</div>
+              <div
+                key={sec.category}
+                className="palette-section"
+                role="group"
+                aria-label={categoryTitle(sec.category, t)}
+              >
+                <div className="palette-section-title" aria-hidden="true">
+                  {categoryTitle(sec.category, t)}
+                </div>
                 {sec.items.map((cmd) => {
-                  const isSel = cmd.flatIndex === selectedIdx;
+                  const isSel = cmd.flatIndex === clampedSelectedIdx;
                   return (
                     <button
                       key={cmd.id}
+                      id={`${listboxId}-opt-${cmd.flatIndex}`}
                       ref={isSel ? activeRowRef : null}
                       type="button"
+                      role="option"
+                      aria-selected={isSel}
+                      tabIndex={-1}
                       className={`palette-row ${isSel ? 'selected' : ''}`}
                       onMouseEnter={() => setSelectedIdx(cmd.flatIndex)}
                       onClick={(e) => execute(cmd, e.shiftKey)}
                     >
                       <span className="palette-row-left">
-                        <span className="palette-row-icon">
+                        <span className="palette-row-icon" aria-hidden="true">
                           {categoryIcon(sec.category, cmd)}
                         </span>
                         <span

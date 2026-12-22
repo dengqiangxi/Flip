@@ -1,4 +1,5 @@
-import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ignoreRowKey } from '../lib/inputHygiene';
+import React, { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -62,7 +63,7 @@ import type {
   TmuxWorkspaceRestoreRef,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
-import { Dialog } from './ui/Dialog';
+import { Dialog, Drawer } from './ui/Dialog';
 import {
   ackTerminalOutput,
   buildFaultHandoff,
@@ -145,8 +146,9 @@ import {
   getLensDisplayTitle,
   getLensShortLabel,
 } from '../lib/commandBlocks';
-import { AutocompletePopup } from './AutocompletePopup';
-import { PathCompletionPopup } from './PathCompletionPopup';
+import { AutocompletePopup, getAutocompleteOptionId } from './AutocompletePopup';
+import { PathCompletionPopup, getPathCompletionOptionId } from './PathCompletionPopup';
+import { IconButton } from './ui/Controls';
 import type {
   TerminalLinkHoverState,
   TerminalLinkPopoverData,
@@ -1178,6 +1180,79 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
   });
   const retainedAc = useRetainedValue(acState, acPresence.mounted);
 
+  const completionIdBase = useId();
+  const acIdPrefix = `${completionIdBase}-ac`;
+  const acListboxId = `${acIdPrefix}-listbox`;
+  const pathAcIdPrefix = `${completionIdBase}-path`;
+  const pathAcListboxId = `${pathAcIdPrefix}-listbox`;
+
+  const retainedPathAcFilteredEntries = useMemo(() => {
+    if (!pathAcPresence.mounted || !retainedPathAc) return [];
+    return filterPathPopupEntries(
+      retainedPathAc.baseEntries,
+      retainedPathAc.snapshot.rawBasePrefix,
+      retainedPathAc.filterInput,
+    );
+  }, [pathAcPresence.mounted, retainedPathAc]);
+
+  const activeCompletionA11y = useMemo(() => {
+    if (
+      acPresence.mounted &&
+      acPresence.phase !== 'exiting' &&
+      retainedAc &&
+      retainedAc.items.length > 0
+    ) {
+      const idx = Math.min(Math.max(retainedAc.selectedIndex, 0), retainedAc.items.length - 1);
+      const item = retainedAc.items[idx];
+      return {
+        listboxId: acListboxId,
+        optionId: getAutocompleteOptionId(acIdPrefix, idx),
+        announcement: item ? `${item.label}${item.description ? `, ${item.description}` : ''}` : '',
+      };
+    }
+    if (
+      pathAcPresence.mounted &&
+      pathAcPresence.phase !== 'exiting' &&
+      retainedPathAc &&
+      retainedPathAcFilteredEntries.length > 0
+    ) {
+      const idx = Math.min(
+        Math.max(retainedPathAc.selectedIndex, 0),
+        retainedPathAcFilteredEntries.length - 1,
+      );
+      const entry = retainedPathAcFilteredEntries[idx];
+      return {
+        listboxId: pathAcListboxId,
+        optionId: getPathCompletionOptionId(pathAcIdPrefix, idx),
+        announcement: entry ? `${entry.name}${entry.isDir ? '/' : ''}` : '',
+      };
+    }
+    return null;
+  }, [
+    acIdPrefix,
+    acListboxId,
+    acPresence.mounted,
+    acPresence.phase,
+    pathAcIdPrefix,
+    pathAcListboxId,
+    pathAcPresence.mounted,
+    pathAcPresence.phase,
+    retainedAc,
+    retainedPathAc,
+    retainedPathAcFilteredEntries,
+  ]);
+
+  useEffect(() => {
+    const input = termRef.current?.textarea;
+    if (!input || !activeCompletionA11y) return;
+    input.setAttribute('aria-controls', activeCompletionA11y.listboxId);
+    input.setAttribute('aria-activedescendant', activeCompletionA11y.optionId);
+    return () => {
+      input.removeAttribute('aria-controls');
+      input.removeAttribute('aria-activedescendant');
+    };
+  }, [activeCompletionA11y]);
+
   const invalidatePathTabRef = useRef(invalidatePathTab);
   invalidatePathTabRef.current = invalidatePathTab;
   const acceptPathCompletionRef = useRef(acceptPathCompletion);
@@ -1484,26 +1559,6 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
     },
   );
 
-  // Dismiss ephemeral PF popover on Escape or outside click (bound strictly to logical open state)
-  useEffect(() => {
-    if (!ephemeralPfOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        setEphemeralPfOpen(false);
-      }
-    };
-    const onMouseDown = () => {
-      setEphemeralPfOpen(false);
-    };
-    window.addEventListener('keydown', onKey, true);
-    window.addEventListener('mousedown', onMouseDown);
-    return () => {
-      window.removeEventListener('keydown', onKey, true);
-      window.removeEventListener('mousedown', onMouseDown);
-    };
-  }, [ephemeralPfOpen]);
-
   const inlineSftpPresence = useAnimatedPresence(
     Boolean(inlineSftpOpen && sessionInfo?.kind === 'ssh' && sessionInfo?.hostId),
     { exitMs: 160, reduceMotion: settings.appearance.reduceMotion },
@@ -1560,6 +1615,12 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
   const [lensCardBlockId, setLensCardBlockId] = useState<string | null>(null);
   const [lensCardDetail, setLensCardDetail] = useState<CommandBlockDetail | null>(null);
   const [lensCardLoading, setLensCardLoading] = useState(false);
+  const lensCardPresence = useAnimatedPresence(Boolean(lensCardBlockId), {
+    exitMs: 160,
+    reduceMotion: settings.appearance.reduceMotion,
+  });
+  const retainedLensCardBlockId = useRetainedValue(lensCardBlockId, lensCardPresence.mounted);
+  const retainedLensCardDetail = useRetainedValue(lensCardDetail, lensCardPresence.mounted);
   const lensReqSeqRef = useRef(0);
   const blockDetailCacheRef = useRef<Map<string, CommandBlockDetail>>(new Map());
   const [resolvedBlockOutputs, setResolvedBlockOutputs] = useState<
@@ -2809,16 +2870,9 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
   useEffect(() => {
     if (!termCtxMenu) return;
     const close = () => setTermCtxMenu(null);
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') close();
-    };
-    window.addEventListener('click', close);
     window.addEventListener('blur', close);
-    window.addEventListener('keydown', onKey);
     return () => {
-      window.removeEventListener('click', close);
       window.removeEventListener('blur', close);
-      window.removeEventListener('keydown', onKey);
     };
   }, [termCtxMenu]);
 
@@ -3625,14 +3679,14 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
           >
             ↓
           </button>
-          <button
-            type="button"
+          <IconButton
+            label={t('pane.close')}
             className="search-nav-btn"
             title={t('pane.close')}
             onClick={handleCloseSearch}
           >
             <X size={12} />
-          </button>
+          </IconButton>
         </div>
       )}
 
@@ -3743,17 +3797,21 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
       )}
 
       {termCtxMenuPresence.mounted && retainedTermCtxMenu && (
-        <div
-          className={`ui-ctx-menu anim-popover is-${termCtxMenuPresence.phase}`}
-          aria-hidden={termCtxMenuPresence.phase === 'exiting' ? 'true' : undefined}
+        <Drawer
+          open={Boolean(termCtxMenu)}
+          externalPhase={termCtxMenuPresence.phase}
+          onClose={() => setTermCtxMenu(null)}
+          modal={false}
+          closeOnClickOutside
+          autoFocus={false}
+          restoreFocus={false}
+          ariaLabel={sessionInfo?.title || 'Terminal'}
+          className="ui-ctx-menu anim-popover"
           style={{
             left: retainedTermCtxMenu.x,
             top: retainedTermCtxMenu.y,
             minWidth: 204,
-            pointerEvents: termCtxMenuPresence.phase === 'exiting' ? 'none' : undefined,
           }}
-          onMouseDown={(e) => e.stopPropagation()}
-          onClick={(e) => e.stopPropagation()}
         >
           <button
             type="button"
@@ -3997,7 +4055,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
               <span className="ctx-item-label"><Unlink size={12} /> {t('tmux.detach')}</span>
             </button>
           )}
-        </div>
+        </Drawer>
       )}
 
       {promptJumpFlash && isTabActive && (
@@ -4043,6 +4101,8 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
           top={retainedAc.top}
           placeAbove={retainedAc.placeAbove}
           phase={acPresence.phase}
+          idPrefix={acIdPrefix}
+          listboxId={acListboxId}
           t={t}
           onSelect={acceptAutocomplete}
           onHover={(idx) =>
@@ -4056,41 +4116,40 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
         />
       )}
 
-      {pathAcPresence.mounted && retainedPathAc && (() => {
-        const filteredEntries = filterPathPopupEntries(
-          retainedPathAc.baseEntries,
-          retainedPathAc.snapshot.rawBasePrefix,
-          retainedPathAc.filterInput,
-        );
-        return (
-          <PathCompletionPopup
-            entries={filteredEntries}
-            totalMatchedCount={retainedPathAc.baseEntries.length}
-            selectedIndex={Math.min(
-              retainedPathAc.selectedIndex,
-              Math.max(0, filteredEntries.length - 1),
-            )}
-            rawToken={retainedPathAc.snapshot.rawToken}
-            rawBasePrefix={retainedPathAc.snapshot.rawBasePrefix}
-            filterInput={retainedPathAc.filterInput}
-            truncated={retainedPathAc.truncated}
-            left={retainedPathAc.left}
-            top={retainedPathAc.top}
-            placeAbove={retainedPathAc.placeAbove}
-            phase={pathAcPresence.phase}
-            t={t}
-            onSelect={acceptPathCompletion}
-            onHover={(idx) =>
-              setPathAcState((prev) => {
-                if (!prev) return null;
-                const next = { ...prev, selectedIndex: idx };
-                pathAcStateRef.current = next;
-                return next;
-              })
-            }
-          />
-        );
-      })()}
+      {pathAcPresence.mounted && retainedPathAc && (
+        <PathCompletionPopup
+          entries={retainedPathAcFilteredEntries}
+          totalMatchedCount={retainedPathAc.baseEntries.length}
+          selectedIndex={Math.min(
+            retainedPathAc.selectedIndex,
+            Math.max(0, retainedPathAcFilteredEntries.length - 1),
+          )}
+          rawToken={retainedPathAc.snapshot.rawToken}
+          rawBasePrefix={retainedPathAc.snapshot.rawBasePrefix}
+          filterInput={retainedPathAc.filterInput}
+          truncated={retainedPathAc.truncated}
+          left={retainedPathAc.left}
+          top={retainedPathAc.top}
+          placeAbove={retainedPathAc.placeAbove}
+          phase={pathAcPresence.phase}
+          idPrefix={pathAcIdPrefix}
+          listboxId={pathAcListboxId}
+          t={t}
+          onSelect={acceptPathCompletion}
+          onHover={(idx) =>
+            setPathAcState((prev) => {
+              if (!prev) return null;
+              const next = { ...prev, selectedIndex: idx };
+              pathAcStateRef.current = next;
+              return next;
+            })
+          }
+        />
+      )}
+
+      <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+        {activeCompletionA11y?.announcement ?? ''}
+      </div>
 
       {isDragOver && !draggingTabId && (
         <div className="pane-drop-overlay">
@@ -4391,11 +4450,17 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
       )}
 
       {timelinePresence.mounted && (
-        <div
-          className={`pane-blocks-drawer anim-drawer is-${timelinePresence.phase}`}
-          aria-hidden={timelinePresence.phase === 'exiting' ? 'true' : undefined}
-          style={{ pointerEvents: timelinePresence.phase === 'exiting' ? 'none' : undefined }}
-          onMouseDown={(e) => e.stopPropagation()}
+        <Drawer
+          open={timelineOpen}
+          externalPhase={timelinePresence.phase}
+          onClose={() => {
+            setTimelineOpen(false);
+            setCompareMode(false);
+            setCompareBlockIds([]);
+          }}
+          modal={false}
+          ariaLabel={t('pane.timeline')}
+          className="pane-blocks-drawer anim-drawer"
         >
           <div className="conn-log-header" style={{ gap: 6, flexWrap: 'wrap' }}>
             <strong>
@@ -4469,7 +4534,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
               </span>
             )}
           </div>
-          <div className="conn-log-list">
+          <div className="conn-log-list" role="list">
             {filteredDrawerBlocks.length === 0 ? (
               <div className="muted-text">{t('pane.timelineEmpty')}</div>
             ) : (
@@ -4485,9 +4550,19 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
                   outputMeta && !outputMeta.evicted
                     ? formatFoldedBlockPreview(outputMeta.text)
                     : null;
+                const toggleCompareBlock = () => {
+                  if (!compareMode) return;
+                  setCompareBlockIds((prev) => {
+                    if (prev.includes(blk.id)) return prev.filter((id) => id !== blk.id);
+                    if (prev.length >= 2) return [prev[1], blk.id];
+                    return [...prev, blk.id];
+                  });
+                };
                 return (
                   <div
                     key={blk.id}
+                    role="listitem"
+                    tabIndex={0}
                     className="timeline-row"
                     style={
                       compareIdx >= 0
@@ -4497,13 +4572,14 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
                           }
                         : undefined
                     }
-                    onClick={() => {
-                      if (!compareMode) return;
-                      setCompareBlockIds((prev) => {
-                        if (prev.includes(blk.id)) return prev.filter((id) => id !== blk.id);
-                        if (prev.length >= 2) return [prev[1], blk.id];
-                        return [...prev, blk.id];
-                      });
+                    onClick={toggleCompareBlock}
+                    onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget || ignoreRowKey(e.nativeEvent)) return;
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        if (!compareMode) return;
+                        e.preventDefault();
+                        toggleCompareBlock();
+                      }
                     }}
                   >
                     <div className="timeline-top">
@@ -4752,21 +4828,23 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
               })
             )}
           </div>
-        </div>
+        </Drawer>
       )}
 
-      {lensCardBlockId && (
+      {lensCardPresence.mounted && retainedLensCardBlockId && (
         <Suspense fallback={null}>
           <CommandLensCard
+            open={Boolean(lensCardBlockId)}
+            phase={lensCardPresence.phase}
             sessionId={sessionId}
-            detail={lensCardDetail}
+            detail={retainedLensCardDetail}
             loading={lensCardLoading}
-            fallbackRawText={extractBlockOutputWithMeta(lensCardBlockId).text}
+            fallbackRawText={extractBlockOutputWithMeta(retainedLensCardBlockId).text}
             t={t}
             onNotify={onNotify}
             onFaultHandoff={
               onFaultHandoff || onExplainError
-                ? (blockId) => void handleBlockFaultHandoff(blockId, lensCardDetail?.block)
+                ? (blockId) => void handleBlockFaultHandoff(blockId, retainedLensCardDetail?.block)
                 : undefined
             }
             onCopyFaultContext={(blockId) => void handleCopyBlockFaultContext(blockId)}
@@ -4828,8 +4906,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
             </button>
             <button
               type="button"
-              className="icon-btn"
-              style={{ width: 20, height: 20 }}
+              className="icon-btn btn-compact"
               onClick={() => setDismissedLensBlockId(latestCompletedLensBlock.id)}
             >
               <X size={11} />
@@ -4898,8 +4975,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
           </button>
           <button
             type="button"
-            className="icon-btn"
-            style={{ width: 20, height: 20 }}
+            className="icon-btn btn-compact"
             onClick={() => setDismissedFailedBlockId(latestCompletedFailedBlock.id)}
           >
             <X size={11} />
@@ -5100,11 +5176,13 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
       )}
 
       {logsDrawerPresence.mounted && isSsh && (
-        <div
-          className={`pane-blocks-drawer anim-drawer is-${logsDrawerPresence.phase}`}
-          aria-hidden={logsDrawerPresence.phase === 'exiting' ? 'true' : undefined}
-          style={{ pointerEvents: logsDrawerPresence.phase === 'exiting' ? 'none' : undefined }}
-          onMouseDown={(e) => e.stopPropagation()}
+        <Drawer
+          open={logsOpen && isSsh}
+          externalPhase={logsDrawerPresence.phase}
+          onClose={() => setLogsOpen(false)}
+          modal={false}
+          ariaLabel={t('pane.logs')}
+          className="pane-blocks-drawer anim-drawer"
         >
           <div className="conn-log-header">
             <strong>
@@ -5131,7 +5209,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
               </div>
             ))}
           </div>
-        </div>
+        </Drawer>
       )}
 
       {isEnded && (
@@ -5324,20 +5402,21 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
                   </span>
                 </button>
                 {ephemeralPfPresence.mounted && (
-                  <div
-                    className={`ephemeral-pf-popover anim-popover is-above is-${ephemeralPfPresence.phase}`}
-                    aria-hidden={ephemeralPfPresence.phase === 'exiting' ? 'true' : undefined}
-                    style={{
-                      pointerEvents: ephemeralPfPresence.phase === 'exiting' ? 'none' : undefined,
-                    }}
-                    onMouseDown={(e) => e.stopPropagation()}
+                  <Drawer
+                    open={ephemeralPfOpen}
+                    externalPhase={ephemeralPfPresence.phase}
+                    onClose={() => setEphemeralPfOpen(false)}
+                    modal={false}
+                    closeOnClickOutside
+                    autoFocus={false}
+                    ariaLabel={t('pf.ephemeralTitle')}
+                    className="ephemeral-pf-popover anim-popover is-above"
                   >
                     <div className="ephemeral-pf-popover-hdr">
                       <strong>{t('pf.ephemeralTitle')}</strong>
                       <button
                         type="button"
-                        className="icon-btn"
-                        style={{ width: 20, height: 20 }}
+                        className="icon-btn btn-compact"
                         onClick={() => setEphemeralPfOpen(false)}
                       >
                         <X size={12} />
@@ -5402,7 +5481,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
                         );
                       })}
                     </div>
-                  </div>
+                  </Drawer>
                 )}
               </div>
             )}

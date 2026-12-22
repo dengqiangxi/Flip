@@ -21,8 +21,13 @@ import { clipboardWriteText, exportCommandBlockCsv, exportTextFile } from '../li
 import { RichDiffViewer } from './RichDiffViewer';
 import { SafeMarkdownView } from './SafeMarkdownView';
 import { MermaidDiagram } from './MermaidDiagram';
+import { Drawer } from './ui/Dialog';
+import type { AnimationPhase } from '../lib/useAnimatedPresence';
+import { IconButton } from './ui/Controls';
 
 interface CommandLensCardProps {
+  open?: boolean;
+  phase?: AnimationPhase;
   sessionId: string;
   detail: CommandBlockDetail | null;
   loading: boolean;
@@ -35,6 +40,8 @@ interface CommandLensCardProps {
 }
 
 export const CommandLensCard: React.FC<CommandLensCardProps> = ({
+  open = true,
+  phase,
   sessionId,
   detail,
   loading,
@@ -152,7 +159,14 @@ export const CommandLensCard: React.FC<CommandLensCardProps> = ({
       : t('block.lensCardTitle');
 
   return (
-    <div className="pane-blocks-drawer pane-lens-drawer" onMouseDown={(e) => e.stopPropagation()}>
+    <Drawer
+      open={open}
+      externalPhase={phase}
+      onClose={onClose}
+      modal={false}
+      ariaLabel={lensTitle}
+      className={`pane-blocks-drawer pane-lens-drawer anim-drawer${phase ? ` is-${phase}` : ''}`}
+    >
       <div
         className="conn-log-header"
         style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}
@@ -185,14 +199,15 @@ export const CommandLensCard: React.FC<CommandLensCardProps> = ({
               </span>
             </>
           )}
-          <button
-            type="button"
+          <IconButton
+            label={t('pane.close')}
+            title={t('pane.close')}
             className="btn-ghost btn-xs"
             style={{ marginLeft: 'auto', flexShrink: 0 }}
             onClick={onClose}
           >
             <X size={13} />
-          </button>
+          </IconButton>
         </div>
 
         <div
@@ -398,11 +413,24 @@ export const CommandLensCard: React.FC<CommandLensCardProps> = ({
                           <th
                             key={col.key}
                             className={col.numeric ? 'num' : undefined}
-                            style={{ cursor: 'pointer', userSelect: 'none' }}
-                            onClick={() => handleSort(idx)}
+                            aria-sort={
+                              sortColIdx === idx
+                                ? sortDir === 'asc'
+                                  ? 'ascending'
+                                  : 'descending'
+                                : 'none'
+                            }
                           >
-                            {col.label}
-                            {sortColIdx === idx ? (sortDir === 'asc' ? ' ↑' : ' ↓') : ''}
+                            <button
+                              type="button"
+                              className="th-sort-btn"
+                              onClick={() => handleSort(idx)}
+                            >
+                              <span>{col.label}</span>
+                              {sortColIdx === idx && (
+                                <span aria-hidden="true">{sortDir === 'asc' ? '↑' : '↓'}</span>
+                              )}
+                            </button>
                           </th>
                         ))}
                         {table.anomalyRowCount > 0 && <th>{t('block.lensAnomalies')}</th>}
@@ -460,6 +488,6 @@ export const CommandLensCard: React.FC<CommandLensCardProps> = ({
           </div>
         </>
       )}
-    </div>
+    </Drawer>
   );
 };

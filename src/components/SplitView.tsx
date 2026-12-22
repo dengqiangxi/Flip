@@ -257,6 +257,8 @@ const SplitViewInner: React.FC<SplitViewProps> = ({
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
+    if (activeDragCleanupRef.current || e.button !== 0) return;
+    const pointerId = e.pointerId;
     const container = containerRef.current;
     if (!container) return;
     const rect = container.getBoundingClientRect();
@@ -272,16 +274,14 @@ const SplitViewInner: React.FC<SplitViewProps> = ({
       }
     }
 
-    activeDragCleanupRef.current?.();
-    let latestRatio: number | null = null;
     pendingRatioRef.current = null;
 
     const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
       const ratio = isHorizontal
         ? (ev.clientX - rect.left) / rect.width
         : (ev.clientY - rect.top) / rect.height;
       const clamped = Math.min(0.85, Math.max(0.15, ratio));
-      latestRatio = clamped;
       pendingRatioRef.current = clamped;
       if (rafIdRef.current === null) {
         if (typeof requestAnimationFrame === 'function') {
@@ -298,18 +298,20 @@ const SplitViewInner: React.FC<SplitViewProps> = ({
     };
 
     const removeListeners = () => {
-      target.removeEventListener('pointermove', onMove);
-      target.removeEventListener('pointerup', onEnd);
-      target.removeEventListener('pointercancel', onEnd);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onEnd);
+      window.removeEventListener('pointercancel', onEnd);
+      target.removeEventListener('lostpointercapture', onEnd);
       activeDragCleanupRef.current = null;
     };
 
-    const onEnd = () => {
+    const onEnd = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
       if (rafIdRef.current !== null && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(rafIdRef.current);
         rafIdRef.current = null;
       }
-      const finalRatio = pendingRatioRef.current ?? latestRatio;
+      const finalRatio = pendingRatioRef.current;
       pendingRatioRef.current = null;
       setDraggingRatio(null);
       removeListeners();
@@ -317,7 +319,6 @@ const SplitViewInner: React.FC<SplitViewProps> = ({
         onResizeSplitRef.current(node.id, finalRatio);
       }
     };
-
     activeDragCleanupRef.current = () => {
       if (rafIdRef.current !== null && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(rafIdRef.current);
@@ -327,9 +328,10 @@ const SplitViewInner: React.FC<SplitViewProps> = ({
       removeListeners();
     };
 
-    target.addEventListener('pointermove', onMove);
-    target.addEventListener('pointerup', onEnd);
-    target.addEventListener('pointercancel', onEnd);
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onEnd);
+    window.addEventListener('pointercancel', onEnd);
+    target.addEventListener('lostpointercapture', onEnd);
   };
 
   const effectiveRatio = draggingRatio ?? node.ratio;
@@ -399,9 +401,33 @@ const SplitViewInner: React.FC<SplitViewProps> = ({
       </div>
       {!hideFirst && !hideSecond && (
         <div
+          role="separator"
+          aria-orientation={isHorizontal ? 'vertical' : 'horizontal'}
+          aria-valuemin={15}
+          aria-valuemax={85}
+          aria-valuenow={Math.round((draggingRatio ?? node.ratio) * 100)}
+          aria-label={isHorizontal ? 'Resize horizontal split' : 'Resize vertical split'}
+          tabIndex={0}
           className={`split-divider ${isHorizontal ? 'divider-horizontal' : 'divider-vertical'} ${draggingRatio !== null ? 'is-dragging' : ''}`}
           onPointerDown={handlePointerDown}
           onDoubleClick={() => onResizeSplit(node.id, 0.5)}
+          onKeyDown={(e) => {
+            const step = e.shiftKey ? 0.01 : 0.05;
+            if (isHorizontal && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+              e.preventDefault();
+              const delta = e.key === 'ArrowLeft' ? -step : step;
+              const next = Math.min(0.85, Math.max(0.15, Math.round((node.ratio + delta) * 100) / 100));
+              onResizeSplit(node.id, next);
+            } else if (!isHorizontal && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+              e.preventDefault();
+              const delta = e.key === 'ArrowUp' ? -step : step;
+              const next = Math.min(0.85, Math.max(0.15, Math.round((node.ratio + delta) * 100) / 100));
+              onResizeSplit(node.id, next);
+            } else if (e.key === 'Home' || e.key === 'Enter') {
+              e.preventDefault();
+              onResizeSplit(node.id, 0.5);
+            }
+          }}
         >
           {draggingRatio !== null && (
             <span className="split-ratio-hud tabular-nums">
