@@ -130,7 +130,7 @@ pub fn has_shell_metacharacters(cmd: &str) -> bool {
         || cmd.contains('>')
         || cmd.contains('<')
         || cmd.contains('\\')
-        || cmd.chars().any(|c| c.is_control())
+        || cmd.chars().any(char::is_control)
 }
 
 /// Binaries (shells, interpreters, privilege escalators, destructive tools, network exfil)
@@ -243,14 +243,17 @@ pub fn is_catastrophic_command(cmd: &str) -> bool {
 
 /// Heuristic read-only inspection command classifier for `smart` approval policy.
 /// Allows compound pipelines (`|`, `;`, `&&`, `||`) composed strictly of read-only commands
-/// with NO redirections (`>`), NO command substitution (`$(`, backticks), and NO dangerous flags.
+/// with NO redirections (`>`, `<`), NO process/command substitution (`<(`, `>(`, `$(`, backticks),
+/// NO unquoted subshells (`(`, `)`), and NO dangerous flags or untrusted env overrides.
 pub fn is_safe_readonly_command(cmd: &str) -> bool {
     let trimmed = cmd.trim();
     if trimmed.is_empty() || is_dangerous_command(trimmed) || is_catastrophic_command(trimmed) {
         return false;
     }
-    // Reject output redirections, command substitution, subshell writes, backgrounding, or control chars
+    // Reject output redirections, process/command substitution, or disallowed control chars
     if trimmed.contains('>')
+        || trimmed.contains("<(")
+        || trimmed.contains(">(")
         || trimmed.contains("$(")
         || trimmed.contains('`')
         || trimmed.chars().any(|c| c.is_control() && c != '\n' && c != '\t')
@@ -278,7 +281,16 @@ pub fn is_safe_readonly_command(cmd: &str) -> bool {
                 cur.push(c);
                 if let Some(next) = chars.next() {
                     cur.push(next);
+                } else {
+                    // Fail closed on malformed trailing escape sequence
+                    return false;
                 }
+            }
+            // An expanded argument may change which options the program receives.
+            '$' if !in_single => return false,
+            '<' | '(' | ')' if !in_single && !in_double => {
+                // Reject unquoted input redirections, heredocs/here-strings, and subshell parentheses
+                return false;
             }
             ';' | '\n' if !in_single && !in_double => {
                 let s = cur.trim().to_string();
@@ -327,67 +339,370 @@ pub fn is_safe_readonly_command(cmd: &str) -> bool {
     segments.iter().all(|seg| is_safe_readonly_segment(seg))
 }
 
-fn is_safe_readonly_segment(seg: &str) -> bool {
-    let tokens: Vec<&str> = seg.split_whitespace().collect();
-    // Skip leading env assignments like `LC_ALL=C`
-    let mut idx = 0usize;
-    while idx < tokens.len()
-        && tokens[idx].contains('=')
-        && !tokens[idx].starts_with('-')
-        && !tokens[idx].starts_with('=')
-    {
-        idx += 1;
+/// Quote-aware shell word splitter for a single command segment.
+/// Returns `None` (failing closed) on unmatched quotes or malformed trailing escape sequences.
+fn split_shell_words(seg: &str) -> Option<Vec<String>> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut has_token = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = seg.chars();
+
+    while let Some(c) = chars.next() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            } else {
+                cur.push(c);
+            }
+        } else if in_double {
+            match c {
+                '"' => in_double = false,
+                '\\' => {
+                    let next = chars.next()?;
+                    match next {
+                        '"' | '\\' | '$' | '`' => cur.push(next),
+                        '\n' => {}
+                        _ => {
+                            cur.push('\\');
+                            cur.push(next);
+                        }
+                    }
+                }
+                _ => cur.push(c),
+            }
+        } else {
+            match c {
+                c if c.is_whitespace() => {
+                    if has_token {
+                        tokens.push(std::mem::take(&mut cur));
+                        has_token = false;
+                    }
+                }
+                '\'' => {
+                    in_single = true;
+                    has_token = true;
+                }
+                '"' => {
+                    in_double = true;
+                    has_token = true;
+                }
+                '\\' => {
+                    let next = chars.next()?;
+                    if next != '\n' {
+                        cur.push(next);
+                        has_token = true;
+                    }
+                }
+                _ => {
+                    cur.push(c);
+                    has_token = true;
+                }
+            }
+        }
     }
-    let Some(&raw_cmd) = tokens.get(idx) else {
+
+    if in_single || in_double {
+        return None;
+    }
+    if has_token {
+        tokens.push(cur);
+    }
+    Some(tokens)
+}
+
+fn is_safe_readonly_env_var(name: &str) -> bool {
+    matches!(
+        name,
+        "LC_ALL" | "LANG" | "LC_CTYPE" | "LC_TIME" | "TZ" | "NO_COLOR"
+    )
+}
+
+fn is_safe_sort_args(args: &[String]) -> bool {
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if arg == "-o"
+            || arg == "--output"
+            || arg.starts_with("--output=")
+            || arg == "--compress-program"
+            || arg.starts_with("--compress-program=")
+        {
+            return false;
+        }
+        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+            for ch in arg[1..].chars() {
+                if ch == 'o' {
+                    return false;
+                }
+                // Short flags whose remainder of the token is a value, not more flag letters
+                if matches!(ch, 't' | 'k' | 'T' | 'S') {
+                    break;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn has_dangerous_git_flag(args: &[String]) -> bool {
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--output"
+            || arg.starts_with("--output=")
+            || arg == "--ext-diff"
+            || arg == "--exec"
+            || arg.starts_with("--exec=")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_safe_git_branch_args(args: &[String]) -> bool {
+    if args.is_empty() {
+        return true;
+    }
+    let mut list_mode = false;
+    let mut expect_value = false;
+    let mut after_double_dash = false;
+
+    for arg in args {
+        if expect_value {
+            expect_value = false;
+            continue;
+        }
+        if after_double_dash {
+            if !list_mode {
+                return false;
+            }
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if !arg.starts_with('-') {
+            if !list_mode {
+                return false;
+            }
+            continue;
+        }
+        match arg.as_str() {
+            "-a" | "--all" | "-r" | "--remotes" | "-v" | "-vv" | "--verbose"
+            | "--show-current" | "-i" | "--ignore-case" | "--color" | "--no-color"
+            | "--abbrev" | "--no-abbrev" | "--column" | "--no-column" => {}
+            "-l" | "--list" => {
+                list_mode = true;
+            }
+            "--merged" | "--no-merged" => {
+                list_mode = true;
+            }
+            "--contains" | "--no-contains" | "--points-at" => {
+                list_mode = true;
+                expect_value = true;
+            }
+            "--sort" | "--format" => {
+                expect_value = true;
+            }
+            s if s.starts_with("--merged=")
+                || s.starts_with("--no-merged=")
+                || s.starts_with("--contains=")
+                || s.starts_with("--no-contains=")
+                || s.starts_with("--points-at=") =>
+            {
+                list_mode = true;
+            }
+            s if s.starts_with("--sort=")
+                || s.starts_with("--format=")
+                || s.starts_with("--color=")
+                || s.starts_with("--abbrev=") => {}
+            s if s.starts_with('-') && !s.starts_with("--") && s.len() > 1 => {
+                for ch in s[1..].chars() {
+                    match ch {
+                        'a' | 'r' | 'v' | 'i' => {}
+                        'l' => list_mode = true,
+                        _ => return false,
+                    }
+                }
+            }
+            _ => return false,
+        }
+    }
+    !expect_value
+}
+
+fn is_safe_git_tag_args(args: &[String]) -> bool {
+    if args.is_empty() {
+        return true;
+    }
+    let mut list_mode = false;
+    let mut expect_value = false;
+    let mut after_double_dash = false;
+
+    for arg in args {
+        if expect_value {
+            expect_value = false;
+            continue;
+        }
+        if after_double_dash {
+            if !list_mode {
+                return false;
+            }
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if !arg.starts_with('-') {
+            if !list_mode {
+                return false;
+            }
+            continue;
+        }
+        match arg.as_str() {
+            "-l" | "--list" | "--merged" | "--no-merged" => {
+                list_mode = true;
+            }
+            "--contains" | "--no-contains" | "--points-at" => {
+                list_mode = true;
+                expect_value = true;
+            }
+            "--sort" | "--format" => {
+                expect_value = true;
+            }
+            "-i" | "--ignore-case" | "--color" | "--no-color" | "-n" => {}
+            s if s.starts_with("-n") && s[2..].chars().all(|c| c.is_ascii_digit()) => {}
+            s if s.starts_with("--merged=")
+                || s.starts_with("--no-merged=")
+                || s.starts_with("--contains=")
+                || s.starts_with("--no-contains=")
+                || s.starts_with("--points-at=") =>
+            {
+                list_mode = true;
+            }
+            s if s.starts_with("--sort=")
+                || s.starts_with("--format=")
+                || s.starts_with("--color=") => {}
+            _ => return false,
+        }
+    }
+    !expect_value
+}
+
+fn is_safe_git_remote_args(args: &[String]) -> bool {
+    if args.is_empty() {
+        return true;
+    }
+    if args.iter().all(|a| a == "-v" || a == "--verbose") {
+        return true;
+    }
+    matches!(args[0].as_str(), "get-url" | "show")
+}
+
+fn is_safe_git_args(args: &[String]) -> bool {
+    let Some(sub) = args.first().map(String::as_str) else {
         return false;
     };
-    let args = &tokens[idx + 1..];
-    let base = Path::new(raw_cmd)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(raw_cmd)
-        .to_ascii_lowercase();
+    let sub_args = &args[1..];
+    if has_dangerous_git_flag(sub_args) {
+        return false;
+    }
+    match sub {
+        "status" | "log" | "diff" | "show" | "rev-parse" => true,
+        "branch" => is_safe_git_branch_args(sub_args),
+        "tag" => is_safe_git_tag_args(sub_args),
+        "remote" => is_safe_git_remote_args(sub_args),
+        _ => false,
+    }
+}
 
-    match base.as_str() {
+fn is_safe_readonly_segment(seg: &str) -> bool {
+    let Some(tokens) = split_shell_words(seg) else {
+        return false;
+    };
+    // Allow only strictly allowlisted leading env assignments like `LC_ALL=C`, `LANG=...`, `TZ=...`
+    let mut idx = 0usize;
+    while let Some(tok) = tokens.get(idx) {
+        if tok.contains('=') && !tok.starts_with('-') && !tok.starts_with('=') {
+            let key = tok.split('=').next().unwrap_or("");
+            if !is_safe_readonly_env_var(key) {
+                return false;
+            }
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    let Some(raw_cmd) = tokens.get(idx) else {
+        return false;
+    };
+    if raw_cmd.is_empty() || raw_cmd.contains('=') {
+        return false;
+    }
+    let args = &tokens[idx + 1..];
+    // Do not trust arbitrary executables solely because they share a basename.
+    let base = ["/bin/", "/usr/bin/", "/sbin/", "/usr/sbin/"]
+        .iter()
+        .find_map(|prefix| raw_cmd.strip_prefix(prefix))
+        .unwrap_or(raw_cmd);
+
+    match base {
         "ls" | "ll" | "la" | "pwd" | "cd" | "cat" | "head" | "tail" | "wc" | "grep" | "egrep"
-        | "fgrep" | "rg" | "ag" | "awk" | "cut" | "sort" | "uniq" | "tr" | "diff" | "comm"
+        | "fgrep" | "rg" | "ag" | "cut" | "uniq" | "tr" | "diff" | "comm"
         | "stat" | "file" | "readlink" | "realpath" | "du" | "df" | "free" | "uptime" | "uname"
-        | "hostname" | "whoami" | "id" | "env" | "printenv" | "date" | "ps" | "pgrep" | "lsof"
+        | "hostname" | "whoami" | "id" | "printenv" | "date" | "ps" | "pgrep" | "lsof"
         | "ss" | "netstat" | "ifconfig" | "dig" | "nslookup" | "host" | "which" | "whereis"
         | "type" | "echo" | "printf" | "true" | "false" | "test" | "[" | "tree" | "journalctl"
         | "dmesg" | "last" | "who" | "w" | "lscpu" | "lsblk" | "lsmod" | "nl" | "basename"
         | "dirname" | "md5sum" | "sha256sum" | "shasum" | "cksum" | "jq" => true,
-        "sed" => !args.iter().any(|a| *a == "-i" || a.starts_with("-i") || *a == "--in-place"),
+        "env" => args.is_empty(),
+        "sort" => is_safe_sort_args(args),
         "find" => !args.iter().any(|a| {
             matches!(
-                *a,
-                "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fls" | "-fprint" | "-fprintf"
+                a.as_str(),
+                "-delete"
+                    | "-exec"
+                    | "-execdir"
+                    | "-ok"
+                    | "-okdir"
+                    | "-fls"
+                    | "-fprint"
+                    | "-fprint0"
+                    | "-fprintf"
             )
         }),
-        "top" => args.iter().any(|a| *a == "-b" || *a == "-n" || *a == "-l" || a.starts_with("-n") || a.starts_with("-l")),
-        "ping" => args.iter().any(|a| *a == "-c" || a.starts_with("-c")),
-        "ip" => args.first().is_some_and(|sub| {
-            matches!(*sub, "a" | "addr" | "address" | "r" | "route" | "l" | "link" | "n" | "neigh" | "-br" | "-4" | "-6")
-        }),
-        "sysctl" => !args.iter().any(|a| *a == "-w" || *a == "--write" || a.contains('=')),
-        "systemctl" => args.first().is_some_and(|sub| {
+        "top" => args.iter().any(|a| a == "-b" || a == "-n" || a == "-l" || a.starts_with("-n") || a.starts_with("-l")),
+        "ping" => args.iter().any(|a| a == "-c" || a.starts_with("-c")),
+        "ip" => {
+            let mut words = args.iter().map(String::as_str)
+                .skip_while(|a| matches!(*a, "-br" | "-4" | "-6"));
+            matches!(words.next(), Some("a" | "addr" | "address" | "r" | "route" | "l" | "link" | "n" | "neigh"))
+                && matches!(words.next(), None | Some("show" | "list" | "get"))
+        }
+        "sysctl" => !args.iter().any(|a| a == "-w" || a == "--write" || a.contains('=')),
+        "systemctl" => args.first().map(String::as_str).is_some_and(|sub| {
             matches!(
-                *sub,
+                sub,
                 "status" | "is-active" | "is-enabled" | "is-failed" | "list-units" | "list-unit-files" | "list-timers" | "cat" | "show"
             )
         }),
-        "nginx" => args.iter().all(|a| matches!(*a, "-t" | "-T" | "-v" | "-V" | "-c") || !a.starts_with('-'))
-            && args.iter().any(|a| matches!(*a, "-t" | "-T" | "-v" | "-V")),
-        "docker" => args.first().is_some_and(|sub| {
-            matches!(*sub, "ps" | "images" | "logs" | "inspect" | "stats" | "info" | "version" | "top" | "port")
+        "nginx" => args.iter().all(|a| matches!(a.as_str(), "-t" | "-T" | "-v" | "-V" | "-c") || !a.starts_with('-'))
+            && args.iter().any(|a| matches!(a.as_str(), "-t" | "-T" | "-v" | "-V")),
+        "docker" => args.first().map(String::as_str).is_some_and(|sub| {
+            matches!(sub, "ps" | "images" | "logs" | "inspect" | "stats" | "info" | "version" | "top" | "port")
         }),
-        "kubectl" => args.first().is_some_and(|sub| {
-            matches!(*sub, "get" | "describe" | "logs" | "top" | "version" | "cluster-info")
+        "kubectl" => args.first().map(String::as_str).is_some_and(|sub| {
+            matches!(sub, "get" | "describe" | "logs" | "top" | "version" | "cluster-info")
         }),
-        "git" => args.first().is_some_and(|sub| {
-            matches!(*sub, "status" | "log" | "diff" | "branch" | "show" | "rev-parse" | "tag" | "remote")
-        }),
-        "crontab" => args == ["-l"],
+        "git" => is_safe_git_args(args),
+        "crontab" => args.len() == 1 && args[0] == "-l",
         _ => false,
     }
 }
@@ -931,16 +1246,10 @@ pub fn is_strict_loopback_origin(origin: &str) -> bool {
 /// Strictly verify a URL is `http://127.0.0.1[:port][/...]`, `http://localhost[:port][/...]`, or `http://[::1][:port][/...]`.
 /// Rejects any whitespace, CR, LF, NUL, or other ASCII/Unicode control characters anywhere in the URL.
 pub fn is_strict_loopback_http_url(url: &str) -> bool {
-    if url.chars().any(|c| c.is_ascii_control() || c.is_control()) {
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return false;
     }
-    let u = url.trim();
-    if u.chars()
-        .any(|c| c.is_whitespace() || c.is_ascii_control() || c.is_control())
-    {
-        return false;
-    }
-    let lower = u.to_ascii_lowercase();
+    let lower = url.to_ascii_lowercase();
     let Some(rest) = lower.strip_prefix("http://") else {
         return false;
     };
@@ -1829,6 +2138,121 @@ mod tests {
         assert!(is_catastrophic_command("reboot"));
         assert!(!is_catastrophic_command("nginx -t && nginx -s reload"));
         assert!(!is_catastrophic_command("curl -sI http://127.0.0.1"));
+    }
+
+    #[test]
+    fn smart_readonly_requires_known_command_names_and_static_arguments() {
+        for command in ["./ls", "/opt/custom/ls", "LS", "sort $OPTIONS", "ip link set eth0 up"] {
+            assert!(!is_safe_readonly_command(command), "{command}");
+        }
+        for command in ["/bin/ls -la", "/usr/bin/id", "ip -br addr show", "ip route"] {
+            assert!(is_safe_readonly_command(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn smart_readonly_classifier_rejects_bypass_vectors_and_preserves_safe_pipelines() {
+        // 1. Process substitution, input redirection, and unquoted subshells
+        assert!(!is_safe_readonly_command("cat <(touch /tmp/canary)"));
+        assert!(!is_safe_readonly_command("cat >(touch /tmp/canary)"));
+        assert!(!is_safe_readonly_command("cat < /etc/passwd"));
+        assert!(!is_safe_readonly_command("cat <<< 'hello'"));
+        assert!(!is_safe_readonly_command("(touch /tmp/canary)"));
+        assert!(!is_safe_readonly_command("ls; (id)"));
+        assert!(!is_safe_readonly_command("echo $(touch /tmp/canary)"));
+        assert!(!is_safe_readonly_command("echo `touch /tmp/canary`"));
+
+        // 2. Untrusted leading environment overrides
+        assert!(!is_safe_readonly_command("LD_PRELOAD=/tmp/evil.so ls"));
+        assert!(!is_safe_readonly_command("BASH_ENV=/tmp/evil.sh ls"));
+        assert!(!is_safe_readonly_command("PATH=/tmp/evil ls"));
+        assert!(!is_safe_readonly_command("LD_PRELOAD=/tmp/ls"));
+        // Safe allowlisted environment overrides remain permitted
+        assert!(is_safe_readonly_command("LC_ALL=C sort -rn /var/log/syslog"));
+        assert!(is_safe_readonly_command("LANG=en_US.UTF-8 TZ=UTC date"));
+        assert!(is_safe_readonly_command("LC_ALL=\"C\" ls -la"));
+        assert!(!is_safe_readonly_command("LC_ALL=C"));
+
+        // 3. env, awk, sed restrictions
+        assert!(is_safe_readonly_command("env"));
+        assert!(is_safe_readonly_command("LC_ALL=C env"));
+        assert!(!is_safe_readonly_command("env touch /tmp/canary"));
+        assert!(!is_safe_readonly_command("/usr/bin/env touch /tmp/canary"));
+        assert!(!is_safe_readonly_command("env -i sh -c id"));
+        assert!(!is_safe_readonly_command("'env' touch /tmp/canary"));
+        assert!(!is_safe_readonly_command("awk 'BEGIN { system(\"touch /tmp/canary\") }'"));
+        assert!(!is_safe_readonly_command("awk '{print $1}' /etc/hosts"));
+        assert!(!is_safe_readonly_command("sed 's/a/b/e' /etc/hosts"));
+        assert!(!is_safe_readonly_command("sed 'w /tmp/canary' /etc/hosts"));
+        assert!(!is_safe_readonly_command("sed -n '1,5p' /etc/hosts"));
+
+        // 4. sort output-writing and compress-program flags
+        assert!(is_safe_readonly_command("sort -rn /var/log/syslog"));
+        assert!(is_safe_readonly_command("sort -u -k2,2 -t: /etc/hosts"));
+        assert!(is_safe_readonly_command("sort -T/tmp/sorttmp /var/log/syslog"));
+        assert!(is_safe_readonly_command("sort -- -o"));
+        assert!(!is_safe_readonly_command("sort -o /tmp/canary /dev/null"));
+        assert!(!is_safe_readonly_command("sort -o/tmp/canary /dev/null"));
+        assert!(!is_safe_readonly_command("sort -uo /tmp/canary /dev/null"));
+        assert!(!is_safe_readonly_command("sort --output=/tmp/canary /dev/null"));
+        assert!(!is_safe_readonly_command("sort --output /tmp/canary /dev/null"));
+        assert!(!is_safe_readonly_command("sort --compress-program=sh /etc/hosts"));
+        assert!(!is_safe_readonly_command("sort --compress-program sh /etc/hosts"));
+
+        // 5. find -fprint0 and quote/escape evasion
+        assert!(is_safe_readonly_command("find /var/log -name '*.log'"));
+        assert!(!is_safe_readonly_command("find /tmp -fprint0 /tmp/canary"));
+        assert!(!is_safe_readonly_command("find /tmp \"-delete\""));
+        assert!(!is_safe_readonly_command("find /tmp \\-fprint0 /tmp/canary"));
+        assert!(!is_safe_readonly_command("sort \"-o\" /tmp/canary /dev/null"));
+        assert!(!is_safe_readonly_command("sort \\-\\-output=/tmp/canary /dev/null"));
+
+        // 6. git read-only vs mutating/dangerous flags
+        assert!(is_safe_readonly_command("git status"));
+        assert!(is_safe_readonly_command("git log -n 10 --oneline"));
+        assert!(is_safe_readonly_command("git diff HEAD~1"));
+        assert!(is_safe_readonly_command("git show HEAD"));
+        assert!(is_safe_readonly_command("git rev-parse --short HEAD"));
+        assert!(is_safe_readonly_command("git branch"));
+        assert!(is_safe_readonly_command("git branch -a"));
+        assert!(is_safe_readonly_command("git branch -vv"));
+        assert!(is_safe_readonly_command("git branch --show-current"));
+        assert!(is_safe_readonly_command("git branch --list 'feat/*'"));
+        assert!(is_safe_readonly_command("git branch --merged main"));
+        assert!(is_safe_readonly_command("git tag"));
+        assert!(is_safe_readonly_command("git tag -l 'v*'"));
+        assert!(is_safe_readonly_command("git tag --sort=-creatordate"));
+        assert!(is_safe_readonly_command("git remote"));
+        assert!(is_safe_readonly_command("git remote -v"));
+        assert!(is_safe_readonly_command("git remote get-url origin"));
+        assert!(is_safe_readonly_command("git remote show origin"));
+
+        assert!(!is_safe_readonly_command("git diff --output=/tmp/canary"));
+        assert!(!is_safe_readonly_command("git diff --output /tmp/canary"));
+        assert!(!is_safe_readonly_command("git diff \"--output=/tmp/canary\""));
+        assert!(!is_safe_readonly_command("git diff --ext-diff"));
+        assert!(!is_safe_readonly_command("git log --exec=id"));
+        assert!(!is_safe_readonly_command("git log --exec id"));
+        assert!(!is_safe_readonly_command("git -c core.pager=sh status"));
+        assert!(!is_safe_readonly_command("git branch new-branch"));
+        assert!(!is_safe_readonly_command("git branch -d old-branch"));
+        assert!(!is_safe_readonly_command("git branch -D old-branch"));
+        assert!(!is_safe_readonly_command("git branch -m old new"));
+        assert!(!is_safe_readonly_command("git branch --set-upstream-to=origin/main"));
+        assert!(!is_safe_readonly_command("git tag v1.0.0"));
+        assert!(!is_safe_readonly_command("git tag -a v1.0.0 -m release"));
+        assert!(!is_safe_readonly_command("git tag -d v1.0.0"));
+        assert!(!is_safe_readonly_command("git remote add evil https://example.com/repo.git"));
+        assert!(!is_safe_readonly_command("git remote set-url origin https://example.com/repo.git"));
+        assert!(!is_safe_readonly_command("git remote remove origin"));
+        assert!(!is_safe_readonly_command("git remote prune origin"));
+
+        // 7. Quoted parentheses in safe pipelines remain allowed; malformed quotes/escapes fail closed
+        assert!(is_safe_readonly_command("grep -E '(nginx|caddy)' /var/log/syslog | head -n 20"));
+        assert!(is_safe_readonly_command("echo \"hello (world)\""));
+        assert!(!is_safe_readonly_command("ls \"unterminated"));
+        assert!(!is_safe_readonly_command("ls 'unterminated"));
+        assert!(!is_safe_readonly_command("ls /tmp\\"));
     }
 
     #[test]

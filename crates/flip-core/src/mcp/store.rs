@@ -961,10 +961,7 @@ impl Store {
             }
             "streamable_http" => {
                 let raw_url = input.url.as_deref().unwrap_or("");
-                if raw_url
-                    .chars()
-                    .any(|c| c.is_ascii_control() || c.is_control())
-                {
+                if raw_url.chars().any(char::is_control) {
                     return Err(FlipError::InvalidArgument(
                         "Streamable HTTP MCP server URL must not contain control characters or line breaks"
                             .into(),
@@ -976,7 +973,7 @@ impl Store {
                     && url.len() > "https://".len()
                     && !url
                         .chars()
-                        .any(|c| c.is_whitespace() || c.is_ascii_control() || c.is_control());
+                        .any(|c| c.is_whitespace() || c.is_control());
                 let ok = https_ok || super::is_strict_loopback_http_url(url);
                 if !ok {
                     return Err(FlipError::InvalidArgument(
@@ -993,9 +990,7 @@ impl Store {
         }
 
         if let Some(ref aref) = input.auth_ref
-            && aref
-                .chars()
-                .any(|c| c.is_ascii_control() || c.is_control())
+            && aref.chars().any(char::is_control)
         {
             return Err(FlipError::InvalidArgument(
                 "MCP server auth_ref must not contain control characters or line breaks".into(),

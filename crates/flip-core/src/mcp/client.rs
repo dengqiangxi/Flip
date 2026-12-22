@@ -218,10 +218,9 @@ async fn health_check_stdio(
 
 fn validate_http_request_path(path: &str) -> FlipResult<()> {
     if !path.starts_with('/')
-        || path.bytes().any(|b| b <= 0x20 || b == 0x7f)
         || path
             .chars()
-            .any(|c| c.is_whitespace() || c.is_ascii_control() || c.is_control())
+            .any(|c| c.is_whitespace() || c.is_control())
     {
         return Err(FlipError::InvalidArgument(
             "invalid HTTP request path: contains whitespace or control characters".into(),
@@ -231,11 +230,7 @@ fn validate_http_request_path(path: &str) -> FlipResult<()> {
 }
 
 fn validate_http_header_value(field_name: &str, value: &str) -> FlipResult<()> {
-    if value.bytes().any(|b| b < 0x20 || b == 0x7f)
-        || value
-            .chars()
-            .any(|c| c.is_ascii_control() || c.is_control())
-    {
+    if value.chars().any(char::is_control) {
         return Err(FlipError::InvalidArgument(format!(
             "invalid HTTP {field_name} header value: contains control characters or line breaks"
         )));
@@ -287,10 +282,7 @@ async fn health_check_streamable_http(
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| FlipError::InvalidArgument("streamable_http server missing url".into()))?;
-    if raw_url
-        .chars()
-        .any(|c| c.is_ascii_control() || c.is_control())
-    {
+    if raw_url.chars().any(char::is_control) {
         return Err(FlipError::InvalidArgument(
             "streamable_http server url must not contain control characters or line breaks".into(),
         ));
@@ -1224,12 +1216,12 @@ mod tests {
         let server_task = tokio::spawn(async move {
             for _ in 0..2 {
                 let (mut sock, _) = listener.accept().await.unwrap();
-                let mut buf = [0u8; 2048];
-                let n = sock.read(&mut buf).await.unwrap();
-                let req = String::from_utf8_lossy(&buf[..n]);
-                assert!(req.starts_with("POST /mcp%20v1?mode=rpc HTTP/1.1\r\n"));
-                assert!(req.contains("Authorization: Bearer valid-token-123\r\n"));
-                let body = if req.contains("\"initialize\"") {
+                let req = crate::mcp::control::read_http_request(&mut sock).await.unwrap();
+                assert_eq!(req.method, "POST");
+                assert_eq!(req.path, "/mcp%20v1?mode=rpc");
+                assert!(req.headers["authorization"] == "Bearer valid-token-123");
+                let payload: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let body = if payload["method"] == "initialize" {
                     r#"{"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"mock","version":"1.0"}}}"#
                 } else {
                     r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"ping","description":"ok"}]}}"#

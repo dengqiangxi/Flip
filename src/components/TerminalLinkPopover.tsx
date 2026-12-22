@@ -25,6 +25,7 @@ import {
   type ParsedTerminalLink,
 } from '../lib/terminalLinks';
 import type { AnimationPhase } from '../lib/useAnimatedPresence';
+import { Drawer } from './ui/Dialog';
 
 export interface TerminalLinkHoverState {
   link: Omit<ParsedTerminalLink, 'startIndex' | 'endIndex'>;
@@ -152,27 +153,6 @@ export const TerminalLinkPopover: React.FC<TerminalLinkPopoverProps> = ({
     setConfirmPrivateDownload(false);
   }, [data.resolvedPath, data.link.rawText]);
 
-  // Global Escape / outside-click listener bound strictly to logical `open` (NEVER `mounted`, per M3)
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        onClose();
-      }
-    };
-    const onMouseDown = () => {
-      onClose();
-    };
-    window.addEventListener('keydown', onKey, true);
-    window.addEventListener('mousedown', onMouseDown);
-    return () => {
-      window.removeEventListener('keydown', onKey, true);
-      window.removeEventListener('mousedown', onMouseDown);
-    };
-  }, [open, onClose]);
-
   const { link, resolvedPath, isRelative, cwd, statLoading, stat, statError } = data;
   const isStrictReadonly = protectionMode === 'strict_readonly';
   const effectivePath = stat?.exists ? stat.resolvedPath || resolvedPath : resolvedPath;
@@ -196,16 +176,17 @@ export const TerminalLinkPopover: React.FC<TerminalLinkPopoverProps> = ({
   );
 
   return (
-    <div
+    <Drawer
+      open={open}
+      externalPhase={phase}
+      onClose={onClose}
+      modal={false}
+      closeOnClickOutside
+      ariaLabel={isPath ? link.rawText : link.target}
       className={`term-link-popover ${data.placeAbove ? 'is-above' : ''} anim-popover is-${phase}`}
       style={{
         left: data.left,
         top: data.top,
-        pointerEvents: isExiting ? 'none' : undefined,
-      }}
-      aria-hidden={isExiting ? 'true' : undefined}
-      onMouseDown={(e) => {
-        e.stopPropagation();
       }}
     >
       <div className="term-link-popover-hdr">
@@ -595,6 +576,6 @@ export const TerminalLinkPopover: React.FC<TerminalLinkPopoverProps> = ({
           )}
         </div>
       )}
-    </div>
+    </Drawer>
   );
 };

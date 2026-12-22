@@ -10,6 +10,7 @@ import type {
   SshKeyRecord,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import { Dialog } from './ui/Dialog';
 import {
   clipboardWriteText,
   deleteIdentity,
@@ -448,11 +449,15 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
 
       {/* Generate Key Modal */}
       {genOpen && (
-        <div className="modal-backdrop" onMouseDown={() => setGenOpen(false)}>
-          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          onClose={() => setGenOpen(false)}
+          ariaLabelledBy="keychain-gen-modal-title"
+          cardClassName="modal-card modal-sm"
+        >
             <form onSubmit={(e) => void handleGenerateKey(e)}>
               <div className="modal-header">
-                <h3>{t('keychain.generateKey')}</h3>
+                <h3 id="keychain-gen-modal-title">{t('keychain.generateKey')}</h3>
               </div>
               <div className="modal-body form-grid">
                 {errorMsg && <div className="err-box">{errorMsg}</div>}
@@ -500,17 +505,20 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 </button>
               </div>
             </form>
-          </div>
-        </div>
+        </Dialog>
       )}
 
       {/* Import Key Modal */}
       {impOpen && (
-        <div className="modal-backdrop" onMouseDown={() => setImpOpen(false)}>
-          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          onClose={() => setImpOpen(false)}
+          ariaLabelledBy="keychain-imp-modal-title"
+          cardClassName="modal-card modal-sm"
+        >
             <form onSubmit={(e) => void handleImportKey(e)}>
               <div className="modal-header">
-                <h3>{t('keychain.importKey')}</h3>
+                <h3 id="keychain-imp-modal-title">{t('keychain.importKey')}</h3>
               </div>
               <div className="modal-body form-grid">
                 {errorMsg && <div className="err-box">{errorMsg}</div>}
@@ -606,17 +614,20 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 </button>
               </div>
             </form>
-          </div>
-        </div>
+        </Dialog>
       )}
 
       {/* Identity Modal */}
       {idOpen && (
-        <div className="modal-backdrop" onMouseDown={() => setIdOpen(false)}>
-          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          onClose={() => setIdOpen(false)}
+          ariaLabelledBy="keychain-id-modal-title"
+          cardClassName="modal-card modal-sm"
+        >
             <form onSubmit={(e) => void handleSaveIdentity(e)}>
               <div className="modal-header">
-                <h3>{editingId ? t('hosts.edit') : t('keychain.newIdentity')}</h3>
+                <h3 id="keychain-id-modal-title">{editingId ? t('hosts.edit') : t('keychain.newIdentity')}</h3>
               </div>
               <div className="modal-body form-grid">
                 {errorMsg && <div className="err-box">{errorMsg}</div>}
@@ -670,16 +681,19 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 </button>
               </div>
             </form>
-          </div>
-        </div>
+        </Dialog>
       )}
       {/* Bind OpenSSH Certificate Modal */}
       {certOpen && (
-        <div className="modal-backdrop" onMouseDown={() => setCertOpen(false)}>
-          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          onClose={() => setCertOpen(false)}
+          ariaLabelledBy="keychain-cert-modal-title"
+          cardClassName="modal-card modal-sm"
+        >
             <form onSubmit={(e) => void handleSaveCert(e)}>
               <div className="modal-header">
-                <h3>{t('keychain.addCert')}</h3>
+                <h3 id="keychain-cert-modal-title">{t('keychain.addCert')}</h3>
               </div>
               <div className="modal-body form-grid">
                 {errorMsg && <div className="err-box">{errorMsg}</div>}
@@ -731,14 +745,17 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 </button>
               </div>
             </form>
-          </div>
-        </div>
+        </Dialog>
       )}
 
       {/* Export Vault Embedded Private Key (0600 direct from Rust core, §7.6) */}
       {exportModal && (
-        <div className="modal-backdrop" onMouseDown={() => setExportModal(null)}>
-          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          onClose={() => setExportModal(null)}
+          ariaLabelledBy="keychain-export-modal-title"
+          cardClassName="modal-card modal-sm"
+        >
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -758,7 +775,7 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
               }}
             >
               <div className="modal-header">
-                <h3>
+                <h3 id="keychain-export-modal-title">
                   {t('keychain.exportTitle')} — {exportModal.key.label}
                 </h3>
                 <button
@@ -827,8 +844,7 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 </button>
               </div>
             </form>
-          </div>
-        </div>
+        </Dialog>
       )}
     </div>
   );

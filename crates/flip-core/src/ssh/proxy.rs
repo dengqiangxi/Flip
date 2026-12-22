@@ -395,7 +395,7 @@ fn validate_http_proxy_target_host(target_host: &str) -> FlipResult<()> {
         || target_host.contains('/')
         || target_host
             .chars()
-            .any(|c| c.is_whitespace() || c.is_ascii_control() || c.is_control())
+            .any(|c| c.is_whitespace() || c.is_control())
     {
         return Err(FlipError::InvalidArgument(
             "invalid HTTP proxy target host: contains whitespace, slash, or control characters"
