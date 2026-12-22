@@ -192,6 +192,11 @@ export const SftpView: React.FC<SftpViewProps> = ({
     };
   }, [remoteRowMenu]);
 
+  const sessionPillRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const [localFocusedIdx, setLocalFocusedIdx] = useState(0);
+  const localRowRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const [remoteFocusedIdx, setRemoteFocusedIdx] = useState(0);
+  const remoteRowRefs = useRef<Array<HTMLDivElement | null>>([]);
   const activeSftp = sftpSessions.find((s) => s.sftpId === activeSftpId) ?? null;
   const activeSftpHost = activeSftp?.hostId
     ? (hosts.find((h) => h.id === activeSftp.hostId) ?? null)
@@ -1091,30 +1096,67 @@ export const SftpView: React.FC<SftpViewProps> = ({
 
       {sftpSessions.length > 0 && (
         <div className="sftp-session-bar">
-          <div className="sftp-session-tabs">
-            {sftpSessions.map((s) => (
-              <div
-                key={s.sftpId}
-                className={`sftp-session-pill ${s.sftpId === activeSftpId ? 'active' : ''}`}
-                onClick={() => {
-                  setActiveSftpId(s.sftpId);
-                  void refreshRemote(s.sftpId, s.cwd);
-                }}
-              >
-                <span>{s.label}</span>
-                {s.usedIndependentFallback && <span className="pill-badge">fallback</span>}
-                <IconButton
-                  className="btn-ghost btn-xs"
-                  label={`${t('tab.close')}: ${s.label}`}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    void handleCloseSftp(s.sftpId);
+          <div className="sftp-session-tabs" role="tablist">
+            {sftpSessions.map((s, sIdx) => {
+              const isSelected = s.sftpId === activeSftpId;
+              const isTabStop = isSelected || (!activeSftp && sIdx === 0);
+              return (
+                <div
+                  key={s.sftpId}
+                  ref={(el) => {
+                    if (el) sessionPillRefs.current.set(s.sftpId, el);
+                    else sessionPillRefs.current.delete(s.sftpId);
+                  }}
+                  role="tab"
+                  aria-selected={isSelected}
+                  tabIndex={isTabStop ? 0 : -1}
+                  className={`sftp-session-pill ${isSelected ? 'active' : ''}`}
+                  onClick={() => {
+                    setActiveSftpId(s.sftpId);
+                    void refreshRemote(s.sftpId, s.cwd);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.target !== e.currentTarget) return;
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setActiveSftpId(s.sftpId);
+                      void refreshRemote(s.sftpId, s.cwd);
+                    } else if (
+                      e.key === 'ArrowLeft' ||
+                      e.key === 'ArrowRight' ||
+                      e.key === 'Home' ||
+                      e.key === 'End'
+                    ) {
+                      e.preventDefault();
+                      if (sftpSessions.length === 0) return;
+                      let nextIdx = sIdx;
+                      if (e.key === 'ArrowRight') nextIdx = (sIdx + 1) % sftpSessions.length;
+                      else if (e.key === 'ArrowLeft')
+                        nextIdx = (sIdx - 1 + sftpSessions.length) % sftpSessions.length;
+                      else if (e.key === 'Home') nextIdx = 0;
+                      else if (e.key === 'End') nextIdx = sftpSessions.length - 1;
+                      const nextSess = sftpSessions[nextIdx];
+                      setActiveSftpId(nextSess.sftpId);
+                      void refreshRemote(nextSess.sftpId, nextSess.cwd);
+                      sessionPillRefs.current.get(nextSess.sftpId)?.focus();
+                    }
                   }}
                 >
-                  <X size={12} />
-                </IconButton>
-              </div>
-            ))}
+                  <span>{s.label}</span>
+                  {s.usedIndependentFallback && <span className="pill-badge">fallback</span>}
+                  <IconButton
+                    className="btn-ghost btn-xs"
+                    label={`${t('tab.close')}: ${s.label}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleCloseSftp(s.sftpId);
+                    }}
+                  >
+                    <X size={12} />
+                  </IconButton>
+                </div>
+              );
+            })}
           </div>
           <label className="checkbox-inline">
             <input
@@ -1248,7 +1290,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
             </div>
           </div>
 
-          <div className="sftp-file-list" aria-busy={localLoading}>
+          <div className="sftp-file-list" role="list" aria-busy={localLoading}>
             {localLoading && localEntries.length === 0 ? (
               <div className="empty-state muted-text" role="status">
                 {t('sftp.loading')}
@@ -1270,14 +1312,46 @@ export const SftpView: React.FC<SftpViewProps> = ({
                     {t('sftp.loading')}
                   </div>
                 )}
-                {localEntries.map((entry) => {
+                {localEntries.map((entry, idx) => {
               const checked = selectedLocalPaths.has(entry.path);
+              const safeIdx = Math.min(localFocusedIdx, Math.max(0, localEntries.length - 1));
               return (
                 <div
                   key={entry.path}
+                  ref={(el) => {
+                    localRowRefs.current[idx] = el;
+                  }}
+                  role="listitem"
+                  tabIndex={idx === safeIdx ? 0 : -1}
                   className={`sftp-row ${checked ? 'is-selected' : ''}`}
+                  onFocus={() => setLocalFocusedIdx(idx)}
                   onDoubleClick={() => {
                     if (entry.isDir) void refreshLocal(entry.path);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.target !== e.currentTarget) return;
+                    if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
+                      e.preventDefault();
+                      if (localEntries.length === 0) return;
+                      let nextIdx = idx;
+                      if (e.key === 'ArrowDown') nextIdx = (idx + 1) % localEntries.length;
+                      else if (e.key === 'ArrowUp') nextIdx = (idx - 1 + localEntries.length) % localEntries.length;
+                      else if (e.key === 'Home') nextIdx = 0;
+                      else if (e.key === 'End') nextIdx = localEntries.length - 1;
+                      setLocalFocusedIdx(nextIdx);
+                      const nextEl = localRowRefs.current[nextIdx];
+                      nextEl?.focus();
+                      nextEl?.scrollIntoView({ block: 'nearest' });
+                    } else if (e.key === 'Enter') {
+                      e.preventDefault();
+                      if (entry.isDir) void refreshLocal(entry.path);
+                    } else if (e.key === ' ') {
+                      e.preventDefault();
+                      toggleLocalSelect(entry.path);
+                    } else if (e.key === 'Backspace') {
+                      e.preventDefault();
+                      void refreshLocal(parentDir(localPath));
+                    }
                   }}
                 >
                   <label
@@ -1466,7 +1540,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
           {!activeSftp ? (
             <div className="empty-state">{t('sftp.emptySessions')}</div>
           ) : (
-            <div className="sftp-file-list" aria-busy={remoteLoading}>
+            <div className="sftp-file-list" role="list" aria-busy={remoteLoading}>
               {remoteLoading && remoteEntries.length === 0 ? (
                 <div className="empty-state muted-text" role="status">
                   {t('sftp.loading')}
@@ -1488,12 +1562,19 @@ export const SftpView: React.FC<SftpViewProps> = ({
                       {t('sftp.loading')}
                     </div>
                   )}
-                  {remoteEntries.map((entry) => {
+                  {remoteEntries.map((entry, idx) => {
                 const checked = selectedRemotePaths.has(entry.path);
+                const safeIdx = Math.min(remoteFocusedIdx, Math.max(0, remoteEntries.length - 1));
                 return (
                   <div
                     key={entry.path}
+                    ref={(el) => {
+                      remoteRowRefs.current[idx] = el;
+                    }}
+                    role="listitem"
+                    tabIndex={idx === safeIdx ? 0 : -1}
                     className={`sftp-row ${checked ? 'is-selected' : ''}`}
+                    onFocus={() => setRemoteFocusedIdx(idx)}
                     onContextMenu={(e) => {
                       e.preventDefault();
                       setRemoteRowMenu({
@@ -1507,6 +1588,35 @@ export const SftpView: React.FC<SftpViewProps> = ({
                         void refreshRemote(activeSftp.sftpId, entry.path);
                       } else {
                         setEditorTarget({ sftpId: activeSftp.sftpId, remotePath: entry.path });
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget) return;
+                      if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
+                        e.preventDefault();
+                        if (remoteEntries.length === 0) return;
+                        let nextIdx = idx;
+                        if (e.key === 'ArrowDown') nextIdx = (idx + 1) % remoteEntries.length;
+                        else if (e.key === 'ArrowUp') nextIdx = (idx - 1 + remoteEntries.length) % remoteEntries.length;
+                        else if (e.key === 'Home') nextIdx = 0;
+                        else if (e.key === 'End') nextIdx = remoteEntries.length - 1;
+                        setRemoteFocusedIdx(nextIdx);
+                        const nextEl = remoteRowRefs.current[nextIdx];
+                        nextEl?.focus();
+                        nextEl?.scrollIntoView({ block: 'nearest' });
+                      } else if (e.key === 'Enter') {
+                        e.preventDefault();
+                        if (entry.isDir) {
+                          void refreshRemote(activeSftp.sftpId, entry.path);
+                        } else {
+                          setEditorTarget({ sftpId: activeSftp.sftpId, remotePath: entry.path });
+                        }
+                      } else if (e.key === ' ') {
+                        e.preventDefault();
+                        toggleRemoteSelect(entry.path);
+                      } else if (e.key === 'Backspace') {
+                        e.preventDefault();
+                        void refreshRemote(activeSftp.sftpId, parentDir(remotePath));
                       }
                     }}
                   >

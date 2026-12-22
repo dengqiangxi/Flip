@@ -4437,7 +4437,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               </span>
             )}
           </div>
-          <div className="conn-log-list">
+          <div className="conn-log-list" role="list">
             {filteredDrawerBlocks.length === 0 ? (
               <div className="muted-text">{t('pane.timelineEmpty')}</div>
             ) : (
@@ -4453,9 +4453,19 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                   outputMeta && !outputMeta.evicted
                     ? formatFoldedBlockPreview(outputMeta.text)
                     : null;
+                const toggleCompareBlock = () => {
+                  if (!compareMode) return;
+                  setCompareBlockIds((prev) => {
+                    if (prev.includes(blk.id)) return prev.filter((id) => id !== blk.id);
+                    if (prev.length >= 2) return [prev[1], blk.id];
+                    return [...prev, blk.id];
+                  });
+                };
                 return (
                   <div
                     key={blk.id}
+                    role="listitem"
+                    tabIndex={0}
                     className="timeline-row"
                     style={
                       compareIdx >= 0
@@ -4465,13 +4475,14 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                           }
                         : undefined
                     }
-                    onClick={() => {
-                      if (!compareMode) return;
-                      setCompareBlockIds((prev) => {
-                        if (prev.includes(blk.id)) return prev.filter((id) => id !== blk.id);
-                        if (prev.length >= 2) return [prev[1], blk.id];
-                        return [...prev, blk.id];
-                      });
+                    onClick={toggleCompareBlock}
+                    onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget) return;
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        if (!compareMode) return;
+                        e.preventDefault();
+                        toggleCompareBlock();
+                      }
                     }}
                   >
                     <div className="timeline-top">

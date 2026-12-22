@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   Box,
@@ -1157,6 +1157,8 @@ export const HostsView: React.FC<HostsViewProps> = ({
     };
   }, [selectedHost?.id, groups, hosts, sshKeys, identities]);
 
+  const hostRowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+
   // Keyboard navigation inside Hosts list (ArrowUp / ArrowDown / Enter to connect)
   useEffect(() => {
     if (viewMode !== 'hosts' || hostModalOpen || groupModalOpen || chainsOpen || importOpen || termiusOpen || batchDeleteConfirmOpen) return;
@@ -1184,7 +1186,9 @@ export const HostsView: React.FC<HostsViewProps> = ({
           curIdx < 0
             ? 0
             : (curIdx + delta + filteredHosts.length) % filteredHosts.length;
-        setSelectedHostId(filteredHosts[nextIdx].id);
+        const nextHost = filteredHosts[nextIdx];
+        setSelectedHostId(nextHost.id);
+        hostRowRefs.current.get(nextHost.id)?.scrollIntoView({ block: 'nearest' });
       } else if (e.key === 'Enter' && selectedHost) {
         e.preventDefault();
         onConnectHost(selectedHost);
@@ -1200,6 +1204,8 @@ export const HostsView: React.FC<HostsViewProps> = ({
     groupModalOpen,
     chainsOpen,
     importOpen,
+    termiusOpen,
+    batchDeleteConfirmOpen,
     onConnectHost,
   ]);
 
@@ -2129,8 +2135,8 @@ export const HostsView: React.FC<HostsViewProps> = ({
           {filteredHosts.length === 0 ? (
             <div className="empty-state muted-text">{t('hosts.empty')}</div>
           ) : (
-            <div className="host-rows-list">
-              {filteredHosts.map((h) => {
+            <div className="host-rows-list" role="list">
+              {filteredHosts.map((h, hostIdx) => {
                 const env = inferHostEnv(h);
                 const isSel = selectedHost?.id === h.id;
                 const isChecked = checkedHostIds.has(h.id);
@@ -2140,6 +2146,12 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 return (
                   <div
                     key={h.id}
+                    ref={(el) => {
+                      if (el) hostRowRefs.current.set(h.id, el);
+                      else hostRowRefs.current.delete(h.id);
+                    }}
+                    role="listitem"
+                    tabIndex={isSel || (!selectedHost && hostIdx === 0) ? 0 : -1}
                     draggable
                     className={`host-row-item ${isSel ? 'is-selected' : ''} ${isChecked ? 'is-checked' : ''}`}
                     onDragStart={(e) => {
@@ -2159,6 +2171,37 @@ export const HostsView: React.FC<HostsViewProps> = ({
                     }}
                     onDoubleClick={() => {
                       if (!selectMode) onConnectHost(h);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget) return;
+                      if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
+                        e.preventDefault();
+                        if (filteredHosts.length === 0) return;
+                        let nextIdx = hostIdx;
+                        if (e.key === 'ArrowDown') nextIdx = (hostIdx + 1) % filteredHosts.length;
+                        else if (e.key === 'ArrowUp') nextIdx = (hostIdx - 1 + filteredHosts.length) % filteredHosts.length;
+                        else if (e.key === 'Home') nextIdx = 0;
+                        else if (e.key === 'End') nextIdx = filteredHosts.length - 1;
+                        const nextHost = filteredHosts[nextIdx];
+                        setSelectedHostId(nextHost.id);
+                        const nextEl = hostRowRefs.current.get(nextHost.id);
+                        nextEl?.focus();
+                        nextEl?.scrollIntoView({ block: 'nearest' });
+                      } else if (e.key === 'Enter') {
+                        e.preventDefault();
+                        if (selectMode) {
+                          toggleHostChecked(h.id);
+                        } else {
+                          onConnectHost(h);
+                        }
+                      } else if (e.key === ' ') {
+                        e.preventDefault();
+                        if (selectMode) {
+                          toggleHostChecked(h.id);
+                        } else {
+                          setSelectedHostId(h.id);
+                        }
+                      }
                     }}
                     onContextMenu={(e) => {
                       e.preventDefault();

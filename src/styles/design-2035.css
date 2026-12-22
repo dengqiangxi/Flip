@@ -2315,6 +2315,21 @@ textarea:focus-visible {
   outline-offset: 1px;
 }
 
+.tab-item:focus-visible,
+.split-divider:focus-visible,
+.pip-header:focus-visible,
+.pip-resize-handle:focus-visible,
+.host-row-item:focus-visible,
+.logs-item:focus-visible,
+.logs-group-subitem:focus-visible,
+.sftp-row:focus-visible,
+.sftp-session-pill:focus-visible,
+.sftp-name:focus-visible,
+.timeline-row:focus-visible {
+  outline: 1.5px solid color-mix(in srgb, var(--ui-accent) 75%, transparent);
+  outline-offset: -1.5px;
+}
+
 /* Borderless embedded inputs never draw an outer boxy outline */
 .palette-input:focus-visible,
 .pane-search-input:focus-visible,

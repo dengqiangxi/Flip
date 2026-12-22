@@ -328,6 +328,8 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
   const [logs, setLogs] = useState<SessionLogRecord[]>([]);
   const [groups, setGroups] = useState<RecordingGroupRecord[]>([]);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
+  const [focusedRowKey, setFocusedRowKey] = useState<string | null>(null);
+  const logsListRef = useRef<HTMLDivElement | null>(null);
 
   // Single-pane selection state
   const [selectedId, setSelectedId] = useState<string>('');
@@ -1029,11 +1031,59 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
             </div>
           </div>
 
-          <div className="logs-items-scroll">
+          <div className="logs-items-scroll" ref={logsListRef} role="list">
             {visibleItems.length === 0 ? (
               <div className="empty-state">{t('logs.empty')}</div>
-            ) : (
-              visibleItems.map((item) => {
+            ) : (() => {
+              const allRowKeys: string[] = [];
+              for (const item of visibleItems) {
+                if (item.kind === 'group') {
+                  allRowKeys.push(`grp-${item.group.id}`);
+                  if (expandedGroups[item.group.id]) {
+                    for (const pane of item.group.panes) {
+                      allRowKeys.push(`sub-${pane.id}`);
+                    }
+                  }
+                } else {
+                  allRowKeys.push(`log-${item.log.id}`);
+                }
+              }
+              const activeTabStopKey =
+                (focusedRowKey && allRowKeys.includes(focusedRowKey) ? focusedRowKey : null) ??
+                (activeGroup && allRowKeys.includes(`grp-${activeGroup.group.id}`)
+                  ? `grp-${activeGroup.group.id}`
+                  : null) ??
+                (!isGroupMode && selectedId && allRowKeys.includes(`log-${selectedId}`)
+                  ? `log-${selectedId}`
+                  : null) ??
+                allRowKeys[0] ??
+                null;
+
+              const moveLogListFocus = (
+                currentEl: HTMLElement,
+                mode: 'prev' | 'next' | 'first' | 'last',
+              ) => {
+                const container = logsListRef.current;
+                if (!container) return;
+                const rows = Array.from(
+                  container.querySelectorAll<HTMLElement>('[data-log-row="true"]'),
+                );
+                if (rows.length === 0) return;
+                const curIdx = rows.indexOf(currentEl);
+                let nextIdx = 0;
+                if (mode === 'first') nextIdx = 0;
+                else if (mode === 'last') nextIdx = rows.length - 1;
+                else if (mode === 'next') nextIdx = curIdx < 0 ? 0 : (curIdx + 1) % rows.length;
+                else nextIdx = curIdx < 0 ? 0 : (curIdx - 1 + rows.length) % rows.length;
+                const target = rows[nextIdx];
+                if (target) {
+                  setFocusedRowKey(target.dataset.logRowKey ?? null);
+                  target.focus();
+                  target.scrollIntoView({ block: 'nearest' });
+                }
+              };
+
+              return visibleItems.map((item) => {
                 if (item.kind === 'group') {
                   const g = item.group;
                   const dur = formatDurationBetween(g.startedAt, g.endedAt);
@@ -1042,12 +1092,49 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
                   const expanded = Boolean(expandedGroups[g.id]);
                   const isActive = activeGroup?.group.id === g.id;
                   const previewCmd = g.panes.find((p) => p.commandPreview)?.commandPreview ?? null;
+                  const rowKey = `grp-${g.id}`;
 
                   return (
                     <div
-                      key={`grp-${g.id}`}
+                      key={rowKey}
+                      role="listitem"
+                      tabIndex={rowKey === activeTabStopKey ? 0 : -1}
+                      data-log-row="true"
+                      data-log-row-key={rowKey}
                       className={`logs-item ${isActive ? 'active' : ''}`}
+                      onFocus={() => setFocusedRowKey(rowKey)}
                       onClick={() => void loadGroup(g)}
+                      onKeyDown={(e) => {
+                        if (e.target !== e.currentTarget) return;
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          void loadGroup(g);
+                        } else if (e.key === 'ArrowRight') {
+                          e.preventDefault();
+                          if (!expanded) {
+                            setExpandedGroups((prev) => ({ ...prev, [g.id]: true }));
+                          } else {
+                            moveLogListFocus(e.currentTarget, 'next');
+                          }
+                        } else if (e.key === 'ArrowLeft') {
+                          if (expanded) {
+                            e.preventDefault();
+                            setExpandedGroups((prev) => ({ ...prev, [g.id]: false }));
+                          }
+                        } else if (e.key === 'ArrowDown') {
+                          e.preventDefault();
+                          moveLogListFocus(e.currentTarget, 'next');
+                        } else if (e.key === 'ArrowUp') {
+                          e.preventDefault();
+                          moveLogListFocus(e.currentTarget, 'prev');
+                        } else if (e.key === 'Home') {
+                          e.preventDefault();
+                          moveLogListFocus(e.currentTarget, 'first');
+                        } else if (e.key === 'End') {
+                          e.preventDefault();
+                          moveLogListFocus(e.currentTarget, 'last');
+                        }
+                      }}
                     >
                       <div className="logs-item-head">
                         <span className="logs-kind-tag is-split">
@@ -1149,13 +1236,49 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
                       </div>
 
                       {expanded && (
-                        <div className="logs-group-sublist" onClick={(e) => e.stopPropagation()}>
-                          {g.panes.map((pane) => (
-                            <div
-                              key={pane.id}
-                              className={`logs-group-subitem ${selectedId === pane.id ? 'active' : ''}`}
-                              onClick={() => void loadLog(pane)}
-                            >
+                        <div className="logs-group-sublist" role="list" onClick={(e) => e.stopPropagation()}>
+                          {g.panes.map((pane) => {
+                            const subKey = `sub-${pane.id}`;
+                            return (
+                              <div
+                                key={pane.id}
+                                role="listitem"
+                                tabIndex={subKey === activeTabStopKey ? 0 : -1}
+                                data-log-row="true"
+                                data-log-row-key={subKey}
+                                className={`logs-group-subitem ${selectedId === pane.id ? 'active' : ''}`}
+                                onFocus={() => setFocusedRowKey(subKey)}
+                                onClick={() => void loadLog(pane)}
+                                onKeyDown={(e) => {
+                                  if (e.target !== e.currentTarget) return;
+                                  if (e.key === 'Enter' || e.key === ' ') {
+                                    e.preventDefault();
+                                    void loadLog(pane);
+                                  } else if (e.key === 'ArrowLeft') {
+                                    e.preventDefault();
+                                    const parentEl = logsListRef.current?.querySelector<HTMLElement>(
+                                      `[data-log-row-key="grp-${g.id}"]`,
+                                    );
+                                    if (parentEl) {
+                                      setFocusedRowKey(`grp-${g.id}`);
+                                      parentEl.focus();
+                                      parentEl.scrollIntoView({ block: 'nearest' });
+                                    }
+                                  } else if (e.key === 'ArrowDown') {
+                                    e.preventDefault();
+                                    moveLogListFocus(e.currentTarget, 'next');
+                                  } else if (e.key === 'ArrowUp') {
+                                    e.preventDefault();
+                                    moveLogListFocus(e.currentTarget, 'prev');
+                                  } else if (e.key === 'Home') {
+                                    e.preventDefault();
+                                    moveLogListFocus(e.currentTarget, 'first');
+                                  } else if (e.key === 'End') {
+                                    e.preventDefault();
+                                    moveLogListFocus(e.currentTarget, 'last');
+                                  }
+                                }}
+                              >
                               <span className="truncate mono-xs">{pane.hostLabel}</span>
                               <span className="muted-text mono-xs tabular-nums">
                                 {formatBytes(pane.size)} · {pane.commandCount} cmds
@@ -1176,7 +1299,8 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
                                 <Download size={10} />
                               </IconButton>
                             </div>
-                          ))}
+                            );
+                          })}
                         </div>
                       )}
                     </div>
@@ -1188,11 +1312,36 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
                 const fullTime = formatDateTime(log.startedAt);
                 const shortTime = formatSmartDateTime(log.startedAt);
                 const sshKind = isSshLog(log);
+                const rowKey = `log-${log.id}`;
                 return (
                   <div
                     key={log.id}
+                    role="listitem"
+                    tabIndex={rowKey === activeTabStopKey ? 0 : -1}
+                    data-log-row="true"
+                    data-log-row-key={rowKey}
                     className={`logs-item ${!isGroupMode && selectedId === log.id ? 'active' : ''}`}
+                    onFocus={() => setFocusedRowKey(rowKey)}
                     onClick={() => void loadLog(log)}
+                    onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget) return;
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        void loadLog(log);
+                      } else if (e.key === 'ArrowDown') {
+                        e.preventDefault();
+                        moveLogListFocus(e.currentTarget, 'next');
+                      } else if (e.key === 'ArrowUp') {
+                        e.preventDefault();
+                        moveLogListFocus(e.currentTarget, 'prev');
+                      } else if (e.key === 'Home') {
+                        e.preventDefault();
+                        moveLogListFocus(e.currentTarget, 'first');
+                      } else if (e.key === 'End') {
+                        e.preventDefault();
+                        moveLogListFocus(e.currentTarget, 'last');
+                      }
+                    }}
                   >
                     <div className="logs-item-head">
                       <span className={`logs-kind-tag ${sshKind ? 'is-ssh' : 'is-local'}`}>
@@ -1282,8 +1431,8 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
                     </div>
                   </div>
                 );
-              })
-            )}
+              });
+            })()}
           </div>
         </section>
 

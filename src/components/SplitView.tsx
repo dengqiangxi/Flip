@@ -307,9 +307,33 @@ export const SplitView: React.FC<SplitViewProps> = ({
       </div>
       {!hideFirst && !hideSecond && (
         <div
+          role="separator"
+          aria-orientation={isHorizontal ? 'vertical' : 'horizontal'}
+          aria-valuemin={15}
+          aria-valuemax={85}
+          aria-valuenow={Math.round((draggingRatio ?? node.ratio) * 100)}
+          aria-label={isHorizontal ? 'Resize horizontal split' : 'Resize vertical split'}
+          tabIndex={0}
           className={`split-divider ${isHorizontal ? 'divider-horizontal' : 'divider-vertical'} ${draggingRatio !== null ? 'is-dragging' : ''}`}
           onPointerDown={handlePointerDown}
           onDoubleClick={() => onResizeSplit(node.id, 0.5)}
+          onKeyDown={(e) => {
+            const step = e.shiftKey ? 0.01 : 0.05;
+            if (isHorizontal && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+              e.preventDefault();
+              const delta = e.key === 'ArrowLeft' ? -step : step;
+              const next = Math.min(0.85, Math.max(0.15, Math.round((node.ratio + delta) * 100) / 100));
+              onResizeSplit(node.id, next);
+            } else if (!isHorizontal && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+              e.preventDefault();
+              const delta = e.key === 'ArrowUp' ? -step : step;
+              const next = Math.min(0.85, Math.max(0.15, Math.round((node.ratio + delta) * 100) / 100));
+              onResizeSplit(node.id, next);
+            } else if (e.key === 'Home' || e.key === 'Enter') {
+              e.preventDefault();
+              onResizeSplit(node.id, 0.5);
+            }
+          }}
         >
           {draggingRatio !== null && (
             <span className="split-ratio-hud tabular-nums">
