@@ -56,6 +56,7 @@ import {
   derivePaneAttention,
   selectNextWaitingTarget,
 } from './lib/parkedPanes';
+import { mergePortForwardStates } from './lib/portForwardState';
 import {
   buildFaultHandoff,
   cancelTrzsz,
@@ -322,6 +323,9 @@ export const App: React.FC = () => {
   const pendingBlockCardRef = useRef<{ sessionId: string; blockId: string } | null>(null);
   const [sftpTransfers, setSftpTransfers] = useState<Record<string, SftpTransferProgress>>({});
   const [pfStates, setPfStates] = useState<Record<string, PortForwardState>>({});
+  const handlePfStatesLoaded = useCallback((list: PortForwardState[]) => {
+    setPfStates((prev) => mergePortForwardStates(prev, list));
+  }, []);
   const [pendingSftpOpen, setPendingSftpOpen] = useState<{
     hostId?: string;
     reuseSessionId?: string;
@@ -5472,13 +5476,7 @@ export const App: React.FC = () => {
                 hosts={hosts}
                 pfStates={pfStates}
                 t={t}
-                onStatesLoaded={(list) =>
-                  setPfStates((prev) => {
-                    const next = { ...prev };
-                    for (const item of list) next[item.ruleId] = item;
-                    return next;
-                  })
-                }
+                onStatesLoaded={handlePfStatesLoaded}
               />
             </div>
           )}
