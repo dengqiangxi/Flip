@@ -309,10 +309,12 @@ export const TabBar: React.FC<TabBarProps> = ({
                 }}
                 onClick={() => onSelectTab(tab.id)}
                 onMouseDown={(e) => {
-                  // Middle-click closes tab
+                  // Middle-click closes non-pinned tab
                   if (e.button === 1) {
                     e.preventDefault();
-                    onCloseTab(tab.id);
+                    if (!tab.pinned) {
+                      onCloseTab(tab.id);
+                    }
                   }
                 }}
                 onDoubleClick={(e) => {
@@ -701,7 +703,9 @@ export const TabBar: React.FC<TabBarProps> = ({
           <button
             type="button"
             className="ui-ctx-item is-danger"
+            disabled={Boolean(ctxTab.pinned)}
             onClick={() => {
+              if (ctxTab.pinned) return;
               onCloseTab(ctxTab.id);
               setCtxMenu(null);
             }}

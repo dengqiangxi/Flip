@@ -1,5 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Check, Copy, X } from 'lucide-react';
 import { isReducedMotionActive } from '../../lib/useAnimatedPresence';
+import { getToastTimeoutMs } from '../../lib/toastLifecycle';
 
 interface SwitchProps {
   checked: boolean;
@@ -72,7 +74,129 @@ interface RenderedToast extends ToastMessage {
   exiting: boolean;
 }
 
-export const ToastStack: React.FC<{ toasts: ToastMessage[] }> = ({ toasts }) => {
+interface ToastItemProps {
+  item: RenderedToast;
+  onDismiss: (id: string) => void;
+  copyLabel?: string;
+  copiedLabel?: string;
+  closeLabel?: string;
+}
+
+const ToastItem: React.FC<ToastItemProps> = ({
+  item,
+  onDismiss,
+  copyLabel = 'Copy',
+  copiedLabel = 'Copied',
+  closeLabel = 'Close',
+}) => {
+  const tone = item.tone ?? 'info';
+  const initialTimeoutMs = getToastTimeoutMs(tone);
+  const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const remainingRef = useRef<number | null>(initialTimeoutMs);
+  const startedAtRef = useRef<number | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  const paused = hovered || focused;
+
+  useEffect(() => {
+    if (item.exiting || remainingRef.current === null || paused) {
+      return;
+    }
+    const delay = Math.max(0, remainingRef.current);
+    startedAtRef.current = Date.now();
+    const timer = window.setTimeout(() => {
+      remainingRef.current = 0;
+      onDismiss(item.id);
+    }, delay);
+    return () => {
+      window.clearTimeout(timer);
+      if (startedAtRef.current !== null && remainingRef.current !== null) {
+        const elapsed = Date.now() - startedAtRef.current;
+        remainingRef.current = Math.max(0, remainingRef.current - elapsed);
+        startedAtRef.current = null;
+      }
+    };
+  }, [item.id, item.exiting, paused, onDismiss]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopy = useCallback(() => {
+    if (item.exiting) return;
+    void navigator.clipboard?.writeText(item.text).catch(() => {});
+    setCopied(true);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopied(false);
+      copyTimerRef.current = null;
+    }, 1500);
+  }, [item.exiting, item.text]);
+
+  return (
+    <div
+      className={`ui-toast anim-toast tone-${tone} ${item.exiting ? 'is-exiting' : 'is-open'}`}
+      aria-hidden={item.exiting ? 'true' : undefined}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      onFocus={() => setFocused(true)}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          setFocused(false);
+        }
+      }}
+    >
+      <span className={`toast-dot tone-${tone}`} />
+      <span className="toast-text">{item.text}</span>
+      <div className="toast-actions">
+        <button
+          type="button"
+          className="toast-action-btn"
+          aria-label={copied ? copiedLabel : copyLabel}
+          title={copied ? copiedLabel : copyLabel}
+          disabled={item.exiting}
+          onClick={handleCopy}
+        >
+          {copied ? <Check size={13} /> : <Copy size={13} />}
+        </button>
+        <button
+          type="button"
+          className="toast-action-btn"
+          aria-label={closeLabel}
+          title={closeLabel}
+          disabled={item.exiting}
+          onClick={() => onDismiss(item.id)}
+        >
+          <X size={13} />
+        </button>
+      </div>
+    </div>
+  );
+};
+
+export interface ToastStackProps {
+  toasts: ToastMessage[];
+  onDismiss: (id: string) => void;
+  copyLabel?: string;
+  copiedLabel?: string;
+  closeLabel?: string;
+}
+
+export const ToastStack: React.FC<ToastStackProps> = ({
+  toasts,
+  onDismiss,
+  copyLabel,
+  copiedLabel,
+  closeLabel,
+}) => {
   const [rendered, setRendered] = useState<RenderedToast[]>(() =>
     toasts.map((t) => ({ ...t, exiting: false })),
   );
@@ -113,18 +237,40 @@ export const ToastStack: React.FC<{ toasts: ToastMessage[] }> = ({ toasts }) => 
   }, [toasts]);
 
   if (rendered.length === 0) return null;
+
+  const statusToasts = rendered.filter((item) => (item.tone ?? 'info') !== 'danger');
+  const alertToasts = rendered.filter((item) => item.tone === 'danger');
+
   return (
-    <div className="toast-stack" aria-live="polite">
-      {rendered.map((item) => (
-        <div
-          key={item.id}
-          className={`ui-toast anim-toast tone-${item.tone ?? 'info'} ${item.exiting ? 'is-exiting' : 'is-open'}`}
-          aria-hidden={item.exiting ? 'true' : undefined}
-        >
-          <span className={`toast-dot tone-${item.tone ?? 'info'}`} />
-          <span>{item.text}</span>
+    <div className="toast-stack">
+      {statusToasts.length > 0 && (
+        <div className="toast-group" role="status" aria-live="polite" aria-atomic="false">
+          {statusToasts.map((item) => (
+            <ToastItem
+              key={item.id}
+              item={item}
+              onDismiss={onDismiss}
+              copyLabel={copyLabel}
+              copiedLabel={copiedLabel}
+              closeLabel={closeLabel}
+            />
+          ))}
         </div>
-      ))}
+      )}
+      {alertToasts.length > 0 && (
+        <div className="toast-group" role="alert" aria-live="assertive" aria-atomic="false">
+          {alertToasts.map((item) => (
+            <ToastItem
+              key={item.id}
+              item={item}
+              onDismiss={onDismiss}
+              copyLabel={copyLabel}
+              copiedLabel={copiedLabel}
+              closeLabel={closeLabel}
+            />
+          ))}
+        </div>
+      )}
     </div>
   );
 };

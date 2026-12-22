@@ -18,9 +18,9 @@ import type {
 interface RecoveryStatusBarProps {
   event: RecoveryProgressEvent | null;
   t: (key: I18nKey) => string;
-  onRetryFailed: () => void;
-  onAuthHost: (groupKey: string) => void;
-  onDismiss: () => void;
+  onRetryFailed: () => Promise<void> | void;
+  onAuthHost: (groupKey: string) => Promise<void> | void;
+  onDismiss: () => Promise<void> | void;
 }
 
 function stageLabel(status: RecoveryStageStatus, t: (k: I18nKey) => string): string {
@@ -68,6 +68,44 @@ export const RecoveryStatusBar: React.FC<RecoveryStatusBarProps> = ({
   onDismiss,
 }) => {
   const [expanded, setExpanded] = useState(false);
+  const [retryingAll, setRetryingAll] = useState(false);
+  const [pendingHosts, setPendingHosts] = useState<Record<string, boolean>>({});
+  const [dismissing, setDismissing] = useState(false);
+
+  const handleRetryFailedClick = async () => {
+    if (retryingAll || dismissing || event?.inProgress) return;
+    setRetryingAll(true);
+    try {
+      await onRetryFailed();
+    } finally {
+      setRetryingAll(false);
+    }
+  };
+
+  const handleAuthHostClick = async (groupKey: string) => {
+    if (retryingAll || dismissing || event?.inProgress || pendingHosts[groupKey]) return;
+    setPendingHosts((prev) => ({ ...prev, [groupKey]: true }));
+    try {
+      await onAuthHost(groupKey);
+    } finally {
+      setPendingHosts((prev) => {
+        if (!prev[groupKey]) return prev;
+        const next = { ...prev };
+        delete next[groupKey];
+        return next;
+      });
+    }
+  };
+
+  const handleDismissClick = async () => {
+    if (dismissing) return;
+    setDismissing(true);
+    try {
+      await onDismiss();
+    } finally {
+      setDismissing(false);
+    }
+  };
 
   const hasUrgent = Boolean(
     event && (event.needsManualAuthCount > 0 || event.failedCount > 0),
@@ -189,10 +227,11 @@ export const RecoveryStatusBar: React.FC<RecoveryStatusBarProps> = ({
             <button
               type="button"
               className="btn-secondary btn-xs"
-              onClick={onRetryFailed}
+              disabled={retryingAll || dismissing}
+              onClick={() => void handleRetryFailedClick()}
             >
-              <RefreshCw size={11} />
-              {t('recovery.retryFailed')}
+              <RefreshCw size={11} className={retryingAll ? 'spin' : undefined} />
+              {retryingAll ? t('recovery.retrying') : t('recovery.retryFailed')}
             </button>
           )}
           {actionableHosts.length > 0 && (
@@ -210,7 +249,8 @@ export const RecoveryStatusBar: React.FC<RecoveryStatusBarProps> = ({
             className="icon-btn"
             style={{ width: 22, height: 22 }}
             title={t('recovery.dismiss')}
-            onClick={onDismiss}
+            disabled={dismissing}
+            onClick={() => void handleDismissClick()}
           >
             <X size={12} />
           </button>
@@ -274,22 +314,26 @@ export const RecoveryStatusBar: React.FC<RecoveryStatusBarProps> = ({
                   <button
                     type="button"
                     className="btn-primary btn-xs"
-                    disabled={event.inProgress}
-                    onClick={() => onAuthHost(h.groupKey)}
+                    disabled={event.inProgress || retryingAll || dismissing || Boolean(pendingHosts[h.groupKey])}
+                    onClick={() => void handleAuthHostClick(h.groupKey)}
                   >
-                    <KeyRound size={11} />
-                    {t('recovery.authAndReconnect')}
+                    {pendingHosts[h.groupKey] ? (
+                      <RefreshCw size={11} className="spin" />
+                    ) : (
+                      <KeyRound size={11} />
+                    )}
+                    {pendingHosts[h.groupKey] ? t('recovery.retrying') : t('recovery.authAndReconnect')}
                   </button>
                 )}
                 {h.overall === 'failed' && (
                   <button
                     type="button"
                     className="btn-secondary btn-xs"
-                    disabled={event.inProgress}
-                    onClick={() => onAuthHost(h.groupKey)}
+                    disabled={event.inProgress || retryingAll || dismissing || Boolean(pendingHosts[h.groupKey])}
+                    onClick={() => void handleAuthHostClick(h.groupKey)}
                   >
-                    <RefreshCw size={11} />
-                    {t('recovery.retryFailed')}
+                    <RefreshCw size={11} className={pendingHosts[h.groupKey] ? 'spin' : undefined} />
+                    {pendingHosts[h.groupKey] ? t('recovery.retrying') : t('recovery.retryFailed')}
                   </button>
                 )}
               </div>

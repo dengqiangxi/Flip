@@ -27,6 +27,26 @@ export const ApprovalDrawer: React.FC<ApprovalDrawerProps> = ({
 }) => {
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [busyAll, setBusyAll] = useState(false);
+  const [denyingIds, setDenyingIds] = useState<Record<string, boolean>>({});
+
+  const handleQuickDeny = async (requestId: string) => {
+    if (busyAll || denyingIds[requestId]) return;
+    setDenyingIds((prev) => ({ ...prev, [requestId]: true }));
+    try {
+      await onRespond(requestId, {
+        approved: false,
+        grantedScopes: [],
+        allowSessionPrefix: null,
+      });
+    } finally {
+      setDenyingIds((prev) => {
+        if (!prev[requestId]) return prev;
+        const next = { ...prev };
+        delete next[requestId];
+        return next;
+      });
+    }
+  };
 
   useEffect(() => {
     if (!open || queue.length === 0) return;
@@ -90,6 +110,7 @@ export const ApprovalDrawer: React.FC<ApprovalDrawerProps> = ({
               className="btn-danger btn-xs"
               disabled={busyAll}
               onClick={async () => {
+                if (busyAll) return;
                 setBusyAll(true);
                 try {
                   await onDenyAll();
@@ -182,19 +203,15 @@ export const ApprovalDrawer: React.FC<ApprovalDrawerProps> = ({
                   <button
                     type="button"
                     className="btn-secondary btn-xs"
-                    onClick={() =>
-                      void onRespond(req.requestId, {
-                        approved: false,
-                        grantedScopes: [],
-                        allowSessionPrefix: null,
-                      })
-                    }
+                    disabled={busyAll || Boolean(denyingIds[req.requestId])}
+                    onClick={() => void handleQuickDeny(req.requestId)}
                   >
-                    {t('aiOps.quickDeny')}
+                    {denyingIds[req.requestId] ? '…' : t('aiOps.quickDeny')}
                   </button>
                   <button
                     type="button"
                     className={isHigh ? 'btn-danger btn-xs' : 'btn-primary btn-xs'}
+                    disabled={busyAll || Boolean(denyingIds[req.requestId])}
                     onClick={() => onInspect(req.requestId)}
                   >
                     {t('aiOps.reviewNow')}

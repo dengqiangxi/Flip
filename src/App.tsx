@@ -151,7 +151,14 @@ import { applyThemeCssVars, isLightTheme, UI_STYLE_PRESETS } from './lib/theme';
 import { sanitizeAiCommandForInsert } from './lib/aiHelpers';
 import { planPaletteHistoryInsert } from './lib/paletteSearch';
 import { runLegacyPrivacyStorageCleanup } from './lib/privacy';
+import { enqueueToast } from './lib/toastLifecycle';
+import {
+  collectProtectedSessionsForPane,
+  collectProtectedSessionsForTabs,
+  formatProtectedSessionLine,
+} from './lib/closeGuard';
 import { ToastStack, type ToastMessage } from './components/ui/Controls';
+import { ConfirmActionModal } from './components/ConfirmActionModal';
 import { SnippetRunModal } from './components/SnippetRunModal';
 import {
   DEFAULT_SHORTCUTS,
@@ -361,6 +368,13 @@ export const App: React.FC = () => {
   const [fontZoomHud, setFontZoomHud] = useState<string | null>(null);
   const [confirmCloseReq, setConfirmCloseReq] = useState<ConfirmCloseRequest | null>(null);
   const [confirmCloseDontAsk, setConfirmCloseDontAsk] = useState(false);
+  const [pendingCloseConfirm, setPendingCloseConfirm] = useState<{
+    title: string;
+    confirmLabel: string;
+    items: string[];
+    onConfirm: () => void;
+  } | null>(null);
+  const [pendingCloseDontAsk, setPendingCloseDontAsk] = useState(false);
   const [closedTabsCount, setClosedTabsCount] = useState(0);
   const [parkedPanes, setParkedPanes] = useState<ParkedPaneEntry[]>([]);
   const [parkedDockOpen, setParkedDockOpen] = useState(false);
@@ -424,13 +438,14 @@ export const App: React.FC = () => {
     [settings?.appearance.language],
   );
 
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
   const pushToast = useCallback(
     (text: string, tone: ToastMessage['tone'] = 'info') => {
       const id = nextUiId('toast');
-      setToasts((prev) => [...prev.slice(-3), { id, text, tone }]);
-      window.setTimeout(() => {
-        setToasts((prev) => prev.filter((item) => item.id !== id));
-      }, 2400);
+      setToasts((prev) => enqueueToast(prev, { id, text, tone }));
     },
     [],
   );
@@ -2275,9 +2290,9 @@ export const App: React.FC = () => {
     [handleNewTab, pushToast],
   );
 
-  const handleCloseTab = useCallback(
+  const executeCloseTab = useCallback(
     (tabId: string) => {
-      const target = tabs.find((tb) => tb.id === tabId);
+      const target = tabsRef.current.find((tb) => tb.id === tabId);
       if (target) {
         recordClosedTab(target);
         for (const p of collectPanes(target.root)) {
@@ -2300,7 +2315,7 @@ export const App: React.FC = () => {
       });
       setTabs((prev) => {
         const next = prev.filter((tb) => tb.id !== tabId);
-        if (activeTabId === tabId) {
+        if (activeTabIdRef.current === tabId) {
           const idx = prev.findIndex((tb) => tb.id === tabId);
           const fallback = next[Math.max(0, idx - 1)] ?? next[0];
           setActiveTabId(fallback?.id ?? '');
@@ -2308,7 +2323,34 @@ export const App: React.FC = () => {
         return next;
       });
     },
-    [tabs, activeTabId, recordClosedTab],
+    [recordClosedTab],
+  );
+
+  const handleCloseTab = useCallback(
+    (tabId: string) => {
+      const target = tabs.find((tb) => tb.id === tabId);
+      if (!target) return;
+      const shouldGuard = settings?.terminal?.confirmOnClose !== false;
+      if (shouldGuard) {
+        const protectedItems = collectProtectedSessionsForTabs(
+          [target],
+          sessionsRef.current,
+          hosts,
+        );
+        if (protectedItems.length > 0) {
+          setPendingCloseDontAsk(false);
+          setPendingCloseConfirm({
+            title: t('closeGuard.tabTitle'),
+            confirmLabel: t('closeGuard.closeTab'),
+            items: protectedItems.map(formatProtectedSessionLine),
+            onConfirm: () => executeCloseTab(tabId),
+          });
+          return;
+        }
+      }
+      executeCloseTab(tabId);
+    },
+    [tabs, settings?.terminal?.confirmOnClose, hosts, t, executeCloseTab],
   );
 
   const handleSplitActivePane = useCallback(
@@ -2358,89 +2400,114 @@ export const App: React.FC = () => {
     [tabs, activeTabId, handleNewTab, spawnLocalPane, estimateViewportGrid],
   );
 
+  const executeClosePane = useCallback((paneId: string) => {
+    const ownerTab = tabsRef.current.find((tb) => findPane(tb.root, paneId));
+    if (ownerTab) {
+      const remaining = collectPanes(ownerTab.root).filter((p) => p.id !== paneId);
+      setZoomedPaneByTab((prev) => {
+        if (remaining.length <= 1 || prev[ownerTab.id] === paneId) {
+          if (!(ownerTab.id in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[ownerTab.id];
+          return copy;
+        }
+        return prev;
+      });
+      setBroadcastByTab((prev) => {
+        const cur = prev[ownerTab.id];
+        if (!cur) return prev;
+        if (remaining.length <= 1) {
+          const copy = { ...prev };
+          delete copy[ownerTab.id];
+          return copy;
+        }
+        return {
+          ...prev,
+          [ownerTab.id]: {
+            ...cur,
+            selectedPaneIds: cur.selectedPaneIds.filter((id) => id !== paneId),
+          },
+        };
+      });
+    }
+    setTabs((prev) => {
+      const out: TabState[] = [];
+      let nextActive = activeTabIdRef.current;
+
+      for (const tb of prev) {
+        const found = findPane(tb.root, paneId);
+        if (!found) {
+          out.push(tb);
+          continue;
+        }
+        if (!found.sessionId.startsWith('pending-tmux-')) {
+          void closeSession(found.sessionId);
+        }
+        if (sessionsRef.current[found.sessionId]?.privateMode) {
+          setCommandBlocks((prevBlocks) => {
+            if (!(found.sessionId in prevBlocks)) return prevBlocks;
+            const next = { ...prevBlocks };
+            delete next[found.sessionId];
+            return next;
+          });
+          setConnectionLogs((prevLogs) => {
+            if (!(found.sessionId in prevLogs)) return prevLogs;
+            const next = { ...prevLogs };
+            delete next[found.sessionId];
+            return next;
+          });
+        }
+        const nextRoot = removePane(tb.root, paneId);
+        if (!nextRoot) {
+          if (activeTabIdRef.current === tb.id) nextActive = '';
+          continue;
+        }
+        const sibling =
+          tb.activePaneId === paneId
+            ? findSiblingPaneId(tb.root, paneId) ?? collectPanes(nextRoot)[0].id
+            : tb.activePaneId;
+        out.push({
+          ...tb,
+          root: nextRoot,
+          activePaneId: sibling,
+        });
+      }
+
+      if (!nextActive && out.length > 0) {
+        setActiveTabId(out[out.length - 1].id);
+      } else if (out.length === 0) {
+        setActiveTabId('');
+      }
+      return out;
+    });
+  }, []);
+
   const handleClosePane = useCallback(
     (paneId: string) => {
       const ownerTab = tabs.find((tb) => findPane(tb.root, paneId));
-      if (ownerTab) {
-        const remaining = collectPanes(ownerTab.root).filter((p) => p.id !== paneId);
-        setZoomedPaneByTab((prev) => {
-          if (remaining.length <= 1 || prev[ownerTab.id] === paneId) {
-            if (!(ownerTab.id in prev)) return prev;
-            const copy = { ...prev };
-            delete copy[ownerTab.id];
-            return copy;
-          }
-          return prev;
-        });
-        setBroadcastByTab((prev) => {
-          const cur = prev[ownerTab.id];
-          if (!cur) return prev;
-          if (remaining.length <= 1) {
-            const copy = { ...prev };
-            delete copy[ownerTab.id];
-            return copy;
-          }
-          return {
-            ...prev,
-            [ownerTab.id]: {
-              ...cur,
-              selectedPaneIds: cur.selectedPaneIds.filter((id) => id !== paneId),
-            },
-          };
-        });
-      }
-      setTabs((prev) => {
-        const out: TabState[] = [];
-        let nextActive = activeTabId;
-
-        for (const tb of prev) {
-          const found = findPane(tb.root, paneId);
-          if (!found) {
-            out.push(tb);
-            continue;
-          }
-          if (!found.sessionId.startsWith('pending-tmux-')) {
-            void closeSession(found.sessionId);
-          }
-          if (sessionsRef.current[found.sessionId]?.privateMode) {
-            setCommandBlocks((prev) => {
-              if (!(found.sessionId in prev)) return prev;
-              const next = { ...prev };
-              delete next[found.sessionId];
-              return next;
-            });
-            setConnectionLogs((prev) => {
-              if (!(found.sessionId in prev)) return prev;
-              const next = { ...prev };
-              delete next[found.sessionId];
-              return next;
-            });
-          }
-          const nextRoot = removePane(tb.root, paneId);
-          if (!nextRoot) {
-            if (activeTabId === tb.id) nextActive = '';
-            continue;
-          }
-          const sibling =
-            tb.activePaneId === paneId
-              ? findSiblingPaneId(tb.root, paneId) ?? collectPanes(nextRoot)[0].id
-              : tb.activePaneId;
-          out.push({
-            ...tb,
-            root: nextRoot,
-            activePaneId: sibling,
+      const shouldGuard = settings?.terminal?.confirmOnClose !== false;
+      if (ownerTab && shouldGuard) {
+        const protectedItems = collectProtectedSessionsForPane(
+          ownerTab,
+          paneId,
+          sessionsRef.current,
+          hosts,
+        );
+        if (protectedItems.length > 0) {
+          const closingWholeTab = collectPanes(ownerTab.root).length <= 1;
+          setPendingCloseDontAsk(false);
+          setPendingCloseConfirm({
+            title: closingWholeTab ? t('closeGuard.tabTitle') : t('closeGuard.paneTitle'),
+            confirmLabel: closingWholeTab ? t('closeGuard.closeTab') : t('closeGuard.closePane'),
+            items: protectedItems.map(formatProtectedSessionLine),
+            onConfirm: () => executeClosePane(paneId),
           });
+          return;
         }
-
-        if (!nextActive && out.length > 0) {
-          setActiveTabId(out[out.length - 1].id);
-        } else if (out.length === 0) {
-          setActiveTabId('');
-        }
-        return out;
-      });
+      }
+      executeClosePane(paneId);
     },
-    [tabs, activeTabId],
+    [tabs, settings?.terminal?.confirmOnClose, hosts, t, executeClosePane],
   );
 
   const handleReopenPane = useCallback(
@@ -2722,9 +2789,9 @@ export const App: React.FC = () => {
     );
   }, []);
 
-  const handleCloseOtherTabs = useCallback(
+  const executeCloseOtherTabs = useCallback(
     (keepTabId: string) => {
-      const toClose = tabs.filter((tb) => tb.id !== keepTabId && !tb.pinned);
+      const toClose = tabsRef.current.filter((tb) => tb.id !== keepTabId && !tb.pinned);
       for (const tb of toClose) {
         recordClosedTab(tb);
         for (const pane of collectPanes(tb.root)) {
@@ -2751,14 +2818,41 @@ export const App: React.FC = () => {
       setTabs((prev) => prev.filter((tb) => !closedIds.has(tb.id)));
       setActiveTabId(keepTabId);
     },
-    [tabs, recordClosedTab],
+    [recordClosedTab],
   );
 
-  const handleCloseTabsToRight = useCallback(
+  const handleCloseOtherTabs = useCallback(
+    (keepTabId: string) => {
+      const toClose = tabs.filter((tb) => tb.id !== keepTabId && !tb.pinned);
+      if (toClose.length === 0) return;
+      const shouldGuard = settings?.terminal?.confirmOnClose !== false;
+      if (shouldGuard) {
+        const protectedItems = collectProtectedSessionsForTabs(
+          toClose,
+          sessionsRef.current,
+          hosts,
+        );
+        if (protectedItems.length > 0) {
+          setPendingCloseDontAsk(false);
+          setPendingCloseConfirm({
+            title: t('closeGuard.bulkTitle'),
+            confirmLabel: t('closeGuard.closeTabs'),
+            items: protectedItems.map(formatProtectedSessionLine),
+            onConfirm: () => executeCloseOtherTabs(keepTabId),
+          });
+          return;
+        }
+      }
+      executeCloseOtherTabs(keepTabId);
+    },
+    [tabs, settings?.terminal?.confirmOnClose, hosts, t, executeCloseOtherTabs],
+  );
+
+  const executeCloseTabsToRight = useCallback(
     (tabId: string) => {
-      const idx = tabs.findIndex((tb) => tb.id === tabId);
+      const idx = tabsRef.current.findIndex((tb) => tb.id === tabId);
       if (idx < 0) return;
-      const toClose = tabs.slice(idx + 1).filter((tb) => !tb.pinned);
+      const toClose = tabsRef.current.slice(idx + 1).filter((tb) => !tb.pinned);
       if (toClose.length === 0) return;
       for (const tb of toClose) {
         recordClosedTab(tb);
@@ -2784,11 +2878,40 @@ export const App: React.FC = () => {
         return next;
       });
       setTabs((prev) => prev.filter((tb) => !closedIds.has(tb.id)));
-      if (closedIds.has(activeTabId)) {
+      if (closedIds.has(activeTabIdRef.current)) {
         setActiveTabId(tabId);
       }
     },
-    [tabs, activeTabId, recordClosedTab],
+    [recordClosedTab],
+  );
+
+  const handleCloseTabsToRight = useCallback(
+    (tabId: string) => {
+      const idx = tabs.findIndex((tb) => tb.id === tabId);
+      if (idx < 0) return;
+      const toClose = tabs.slice(idx + 1).filter((tb) => !tb.pinned);
+      if (toClose.length === 0) return;
+      const shouldGuard = settings?.terminal?.confirmOnClose !== false;
+      if (shouldGuard) {
+        const protectedItems = collectProtectedSessionsForTabs(
+          toClose,
+          sessionsRef.current,
+          hosts,
+        );
+        if (protectedItems.length > 0) {
+          setPendingCloseDontAsk(false);
+          setPendingCloseConfirm({
+            title: t('closeGuard.bulkTitle'),
+            confirmLabel: t('closeGuard.closeTabs'),
+            items: protectedItems.map(formatProtectedSessionLine),
+            onConfirm: () => executeCloseTabsToRight(tabId),
+          });
+          return;
+        }
+      }
+      executeCloseTabsToRight(tabId);
+    },
+    [tabs, settings?.terminal?.confirmOnClose, hosts, t, executeCloseTabsToRight],
   );
 
   const handleTogglePinTab = useCallback((tabId: string) => {
@@ -5358,15 +5481,36 @@ export const App: React.FC = () => {
           <RecoveryStatusBar
             event={recoveryEvent}
             t={t}
-            onRetryFailed={() => {
-              void triggerNetworkRecovery('manual_retry').catch(() => {});
+            onRetryFailed={async () => {
+              try {
+                await triggerNetworkRecovery('manual_retry');
+              } catch (err) {
+                pushToast(
+                  (err as { detail?: string })?.detail || String(err),
+                  'danger',
+                );
+              }
             }}
-            onAuthHost={(groupKey) => {
-              void recoverHostInteractive(groupKey).catch(() => {});
+            onAuthHost={async (groupKey) => {
+              try {
+                await recoverHostInteractive(groupKey);
+              } catch (err) {
+                pushToast(
+                  (err as { detail?: string })?.detail || String(err),
+                  'danger',
+                );
+              }
             }}
-            onDismiss={() => {
-              setRecoveryEvent(null);
-              void dismissRecoveryStatus().catch(() => {});
+            onDismiss={async () => {
+              try {
+                await dismissRecoveryStatus();
+                setRecoveryEvent(null);
+              } catch (err) {
+                pushToast(
+                  (err as { detail?: string })?.detail || String(err),
+                  'danger',
+                );
+              }
             }}
           />
           <div className="viewport-frame">
@@ -6184,71 +6328,83 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {confirmCloseReq && (
-        <div className="modal-backdrop" onMouseDown={() => setConfirmCloseReq(null)}>
-          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
-            <div className="modal-header">
-              <h3>{t('closeGuard.title')}</h3>
-            </div>
-            <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              <p className="muted-text" style={{ margin: 0, fontSize: 12.5 }}>
-                {t('closeGuard.desc')}
-              </p>
-              <div className="warn-box mono-xs">
-                {confirmCloseReq.activeSshCount > 0 && (
-                  <div>• {t('closeGuard.activeSsh')}: {confirmCloseReq.activeSshCount}</div>
-                )}
-                {confirmCloseReq.activeTunnelCount > 0 && (
-                  <div>• {t('closeGuard.activeTunnels')}: {confirmCloseReq.activeTunnelCount}</div>
-                )}
-              </div>
-              <label className="check-row" style={{ fontSize: 12 }}>
-                <input
-                  type="checkbox"
-                  checked={confirmCloseDontAsk}
-                  onChange={(e) => setConfirmCloseDontAsk(e.target.checked)}
-                />
-                <span>{t('closeGuard.dontAsk')}</span>
-              </label>
-            </div>
-            <div className="modal-footer">
-              <button
-                type="button"
-                className="btn-ghost"
-                onClick={() => setConfirmCloseReq(null)}
-              >
-                {t('auth.cancel')}
-              </button>
-              <button
-                type="button"
-                className="btn-danger"
-                onClick={() => {
-                  const req = confirmCloseReq;
-                  setConfirmCloseReq(null);
-                  const persist = Promise.all([
-                    persistWorkspaceNow(
-                      tabsRef.current,
-                      activeTabIdRef.current,
-                      sessionsRef.current,
-                    ),
-                    confirmCloseDontAsk && settings
-                      ? handleSaveSettings({
-                          ...settings,
-                          terminal: { ...settings.terminal, confirmOnClose: false },
-                        })
-                      : Promise.resolve(),
-                  ]);
-                  void persist.finally(() => {
-                    void confirmAppExit(req.isQuit);
-                  });
-                }}
-              >
-                {confirmCloseReq.isQuit ? t('closeGuard.confirmQuit') : t('closeGuard.confirm')}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <ConfirmActionModal
+        open={Boolean(confirmCloseReq)}
+        title={t('closeGuard.title')}
+        description={t('closeGuard.desc')}
+        items={
+          confirmCloseReq
+            ? [
+                ...(confirmCloseReq.activeSshCount > 0
+                  ? [`${t('closeGuard.activeSsh')}: ${confirmCloseReq.activeSshCount}`]
+                  : []),
+                ...(confirmCloseReq.activeTunnelCount > 0
+                  ? [`${t('closeGuard.activeTunnels')}: ${confirmCloseReq.activeTunnelCount}`]
+                  : []),
+              ]
+            : undefined
+        }
+        checkbox={{
+          label: t('closeGuard.dontAsk'),
+          checked: confirmCloseDontAsk,
+          onChange: setConfirmCloseDontAsk,
+        }}
+        cancelLabel={t('auth.cancel')}
+        confirmLabel={
+          confirmCloseReq?.isQuit ? t('closeGuard.confirmQuit') : t('closeGuard.confirm')
+        }
+        tone="danger"
+        onCancel={() => setConfirmCloseReq(null)}
+        onConfirm={() => {
+          if (!confirmCloseReq) return;
+          const req = confirmCloseReq;
+          setConfirmCloseReq(null);
+          const persist = Promise.all([
+            persistWorkspaceNow(
+              tabsRef.current,
+              activeTabIdRef.current,
+              sessionsRef.current,
+            ),
+            confirmCloseDontAsk && settings
+              ? handleSaveSettings({
+                  ...settings,
+                  terminal: { ...settings.terminal, confirmOnClose: false },
+                })
+              : Promise.resolve(),
+          ]);
+          void persist.finally(() => {
+            void confirmAppExit(req.isQuit);
+          });
+        }}
+      />
+
+      <ConfirmActionModal
+        open={Boolean(pendingCloseConfirm)}
+        title={pendingCloseConfirm?.title ?? ''}
+        items={pendingCloseConfirm?.items}
+        checkbox={{
+          label: t('closeGuard.dontAsk'),
+          checked: pendingCloseDontAsk,
+          onChange: setPendingCloseDontAsk,
+        }}
+        cancelLabel={t('auth.cancel')}
+        confirmLabel={pendingCloseConfirm?.confirmLabel ?? t('closeGuard.confirm')}
+        tone="danger"
+        onCancel={() => setPendingCloseConfirm(null)}
+        onConfirm={() => {
+          if (!pendingCloseConfirm) return;
+          const req = pendingCloseConfirm;
+          const shouldDisable = pendingCloseDontAsk;
+          setPendingCloseConfirm(null);
+          if (shouldDisable && settings) {
+            void handleSaveSettings({
+              ...settings,
+              terminal: { ...settings.terminal, confirmOnClose: false },
+            });
+          }
+          req.onConfirm();
+        }}
+      />
 
       {trzszProgress && (
         <div
@@ -6335,7 +6491,13 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      <ToastStack toasts={toasts} />
+      <ToastStack
+        toasts={toasts}
+        onDismiss={dismissToast}
+        copyLabel={t('toast.copy')}
+        copiedLabel={t('toast.copied')}
+        closeLabel={t('toast.close')}
+      />
     </div>
   );
 };

@@ -31,6 +31,7 @@ import {
 } from '../lib/ipc';
 import { computeApprovalRemainingSecs } from '../lib/mcpApproval';
 import { RichDiffViewer } from './RichDiffViewer';
+import { ConfirmActionModal } from './ConfirmActionModal';
 
 interface AiOpsCenterViewProps {
   isActive?: boolean;
@@ -105,6 +106,10 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
   const [takeoverBusy, setTakeoverBusy] = useState(false);
   const [lastRollbackReport, setLastRollbackReport] = useState<ManualRollbackReport | null>(null);
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
+  const [denyingAll, setDenyingAll] = useState(false);
+  const [denyingIds, setDenyingIds] = useState<Record<string, boolean>>({});
+  const [confirmClearAuditOpen, setConfirmClearAuditOpen] = useState(false);
+  const [clearingAudit, setClearingAudit] = useState(false);
 
   const refreshData = useCallback(async () => {
     setLoading(true);
@@ -184,13 +189,47 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
   };
 
   const handleClearTimeline = async () => {
+    if (clearingAudit) return;
+    setClearingAudit(true);
     try {
       await mcpClearAuditLogs();
       setAuditLogs([]);
       setActiveDiff(null);
+      setConfirmClearAuditOpen(false);
       onToast(t('mcp.clearAudit'), 'info');
     } catch (err) {
       onToast(String(err), 'danger');
+    } finally {
+      setClearingAudit(false);
+    }
+  };
+
+  const handleDenyAllClick = async () => {
+    if (denyingAll) return;
+    setDenyingAll(true);
+    try {
+      await onDenyAllApprovals();
+    } finally {
+      setDenyingAll(false);
+    }
+  };
+
+  const handleQuickDenyClick = async (requestId: string) => {
+    if (denyingAll || denyingIds[requestId]) return;
+    setDenyingIds((prev) => ({ ...prev, [requestId]: true }));
+    try {
+      await onRespondApproval(requestId, {
+        approved: false,
+        grantedScopes: [],
+        allowSessionPrefix: null,
+      });
+    } finally {
+      setDenyingIds((prev) => {
+        if (!prev[requestId]) return prev;
+        const next = { ...prev };
+        delete next[requestId];
+        return next;
+      });
     }
   };
 
@@ -366,8 +405,13 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
         <div style={{ flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 10 }}>
           {pendingQueue.length > 0 && (
             <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-              <button type="button" className="btn-danger btn-sm" onClick={() => void onDenyAllApprovals()}>
-                {t('aiOps.denyAll')} ({pendingQueue.length})
+              <button
+                type="button"
+                className="btn-danger btn-sm"
+                disabled={denyingAll}
+                onClick={() => void handleDenyAllClick()}
+              >
+                {denyingAll ? '…' : `${t('aiOps.denyAll')} (${pendingQueue.length})`}
               </button>
             </div>
           )}
@@ -423,19 +467,15 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
                     <button
                       type="button"
                       className="btn-secondary btn-sm"
-                      onClick={() =>
-                        void onRespondApproval(req.requestId, {
-                          approved: false,
-                          grantedScopes: [],
-                          allowSessionPrefix: null,
-                        })
-                      }
+                      disabled={denyingAll || Boolean(denyingIds[req.requestId])}
+                      onClick={() => void handleQuickDenyClick(req.requestId)}
                     >
-                      {t('aiOps.quickDeny')}
+                      {denyingIds[req.requestId] ? '…' : t('aiOps.quickDeny')}
                     </button>
                     <button
                       type="button"
                       className={isHigh ? 'btn-danger btn-sm' : 'btn-primary btn-sm'}
+                      disabled={denyingAll || Boolean(denyingIds[req.requestId])}
                       onClick={() => onInspectApproval(req.requestId)}
                     >
                       {t('aiOps.reviewNow')}
@@ -483,7 +523,12 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
               value={searchText}
               onChange={(e) => setSearchText(e.target.value)}
             />
-            <button type="button" className="btn-secondary btn-sm" onClick={() => void handleClearTimeline()}>
+            <button
+              type="button"
+              className="btn-secondary btn-sm"
+              disabled={clearingAudit}
+              onClick={() => setConfirmClearAuditOpen(true)}
+            >
               <Trash2 size={13} />
               <span>{t('mcp.clearAudit')}</span>
             </button>
@@ -790,6 +835,18 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
           </div>
         </div>
       )}
+
+      <ConfirmActionModal
+        open={confirmClearAuditOpen}
+        title={t('aiOps.clearAuditTitle')}
+        description={t('aiOps.clearAuditDesc')}
+        confirmLabel={clearingAudit ? '…' : t('aiOps.clearAuditConfirm')}
+        cancelLabel={t('auth.cancel')}
+        tone="danger"
+        busy={clearingAudit}
+        onCancel={() => setConfirmClearAuditOpen(false)}
+        onConfirm={handleClearTimeline}
+      />
     </div>
   );
 };
