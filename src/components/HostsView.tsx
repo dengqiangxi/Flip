@@ -106,7 +106,7 @@ function parseEnvLines(raw: string): Array<[string, string]> {
   }
   return out;
 }
-import { Segmented, Switch } from './ui/Controls';
+import { Segmented, SettingRow, Switch } from './ui/Controls';
 
 interface HostsViewProps {
   hosts: HostRecord[];
@@ -1513,6 +1513,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 <span className="muted-text">Include Bluetooth</span>
                 <Switch
                   checked={serialIncludeBt}
+                  ariaLabel="Include Bluetooth"
                   onChange={(v) => {
                     setSerialIncludeBt(v);
                     void refreshSerial(v);
@@ -1560,10 +1561,11 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   ))}
                 </select>
               </label>
-              <label className="form-row">
+              <div className="form-row">
                 <span>Data / Parity / Stop</span>
                 <div style={{ display: 'flex', gap: 6 }}>
                   <select
+                    aria-label="Data bits"
                     value={serialDataBits}
                     onChange={(e) => setSerialDataBits(Number(e.target.value))}
                   >
@@ -1571,6 +1573,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                     <option value={7}>7</option>
                   </select>
                   <select
+                    aria-label="Parity"
                     value={serialParity}
                     onChange={(e) => setSerialParity(e.target.value as 'none' | 'odd' | 'even')}
                   >
@@ -1579,6 +1582,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                     <option value="odd">O</option>
                   </select>
                   <select
+                    aria-label="Stop bits"
                     value={serialStopBits}
                     onChange={(e) => setSerialStopBits(Number(e.target.value))}
                   >
@@ -1586,7 +1590,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                     <option value={2}>2</option>
                   </select>
                 </div>
-              </label>
+              </div>
             </div>
 
             <div>
@@ -3082,10 +3086,15 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 </label>
 
                 <div className="info-card form-grid">
-                  <div className="info-kv">
-                    <span>{t('mosh.enable')}</span>
-                    <Switch checked={hMoshEnabled} onChange={setHMoshEnabled} />
-                  </div>
+                  <SettingRow label={t('mosh.enable')}>
+                    {(labelId) => (
+                      <Switch
+                        checked={hMoshEnabled}
+                        ariaLabelledBy={labelId}
+                        onChange={setHMoshEnabled}
+                      />
+                    )}
+                  </SettingRow>
                   {hMoshEnabled && (
                     <>
                       {moshAvail && !moshAvail.available && (

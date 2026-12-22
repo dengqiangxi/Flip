@@ -15,7 +15,7 @@ import {
   aiSetApiKey,
   mcpListExternalTools,
 } from '../lib/ipc';
-import { Segmented, Switch } from './ui/Controls';
+import { FormField, Segmented, Switch } from './ui/Controls';
 import { isInsecureRemoteHttpUrl } from '../lib/aiHelpers';
 
 export const DEFAULT_AI_SETTINGS: AiSettings = {
@@ -172,6 +172,7 @@ export const AiSettingsPanel: React.FC<AiSettingsPanelProps> = ({
         <label className="check-row" style={{ marginTop: 10 }}>
           <Switch
             checked={aiCfg.enabled}
+            ariaLabel={t('ai.enableToggle')}
             onChange={(checked) => void updateAi({ enabled: checked })}
           />
           <span>{t('ai.enableToggle')}</span>
@@ -180,9 +181,10 @@ export const AiSettingsPanel: React.FC<AiSettingsPanelProps> = ({
 
       <div className="settings-subcard">
         <div className="form-field">
-          <label>{t('ai.provider')}</label>
+          <span>{t('ai.provider')}</span>
           <Segmented
             value={aiCfg.provider}
+            ariaLabel={t('ai.provider')}
             options={[
               { value: 'openai', label: 'OpenAI' },
               { value: 'anthropic', label: 'Anthropic' },
@@ -193,43 +195,49 @@ export const AiSettingsPanel: React.FC<AiSettingsPanelProps> = ({
           />
         </div>
 
-        <div className="form-field" style={{ marginTop: 10 }}>
-          <label>{t('ai.baseUrl')}</label>
-          <input
-            value={localBaseUrl}
-            placeholder="https://api.openai.com/v1"
-            onChange={(e) => setLocalBaseUrl(e.target.value)}
-            onBlur={() => {
-              if (localBaseUrl.trim() !== aiCfg.baseUrl) {
-                void updateAi({ baseUrl: localBaseUrl.trim() });
-              }
-            }}
-          />
-          {insecureHttpWarning && (
-            <p className="hint-text text-danger" style={{ marginTop: 4 }}>
-              HTTPS is required for remote endpoints; plaintext http:// is allowed for loopback
-              (127.0.0.1 / localhost / [::1]) only.
-            </p>
+        <FormField label={t('ai.baseUrl')} className="form-field" style={{ marginTop: 10 }}>
+          {(fieldId) => (
+            <>
+              <input
+                id={fieldId}
+                value={localBaseUrl}
+                placeholder="https://api.openai.com/v1"
+                onChange={(e) => setLocalBaseUrl(e.target.value)}
+                onBlur={() => {
+                  if (localBaseUrl.trim() !== aiCfg.baseUrl) {
+                    void updateAi({ baseUrl: localBaseUrl.trim() });
+                  }
+                }}
+              />
+              {insecureHttpWarning && (
+                <p className="hint-text text-danger" style={{ marginTop: 4 }}>
+                  HTTPS is required for remote endpoints; plaintext http:// is allowed for loopback
+                  (127.0.0.1 / localhost / [::1]) only.
+                </p>
+              )}
+            </>
           )}
-        </div>
+        </FormField>
 
-        <div className="form-field" style={{ marginTop: 8 }}>
-          <label>{t('ai.model')}</label>
-          <input
-            value={localModel}
-            placeholder="gpt-4o-mini"
-            onChange={(e) => setLocalModel(e.target.value)}
-            onBlur={() => {
-              if (localModel.trim() !== aiCfg.model) {
-                void updateAi({ model: localModel.trim() });
-              }
-            }}
-          />
-        </div>
+        <FormField label={t('ai.model')} className="form-field" style={{ marginTop: 8 }}>
+          {(fieldId) => (
+            <input
+              id={fieldId}
+              value={localModel}
+              placeholder="gpt-4o-mini"
+              onChange={(e) => setLocalModel(e.target.value)}
+              onBlur={() => {
+                if (localModel.trim() !== aiCfg.model) {
+                  void updateAi({ model: localModel.trim() });
+                }
+              }}
+            />
+          )}
+        </FormField>
 
         <div className="form-field" style={{ marginTop: 10 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-            <label>{t('ai.apiKey')}</label>
+            <label htmlFor="ai-api-key-input">{t('ai.apiKey')}</label>
             <span
               className={`pill ${status?.apiKeyConfigured ? 'pill-ok' : ''}`}
               style={{ fontSize: 11 }}
@@ -244,6 +252,7 @@ export const AiSettingsPanel: React.FC<AiSettingsPanelProps> = ({
           </div>
           <div style={{ display: 'flex', gap: 6, marginTop: 4 }}>
             <input
+              id="ai-api-key-input"
               type="password"
               value={apiKeyInput}
               placeholder={
@@ -307,6 +316,7 @@ export const AiSettingsPanel: React.FC<AiSettingsPanelProps> = ({
         <label className="check-row" style={{ marginTop: 8 }}>
           <Switch
             checked={aiCfg.enableExternalMcpTools}
+            ariaLabel={t('ai.enableMcpTools')}
             onChange={(checked) => void updateAi({ enableExternalMcpTools: checked })}
           />
           <span>{t('ai.enableMcpTools')}</span>

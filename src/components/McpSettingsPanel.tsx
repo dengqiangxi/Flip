@@ -17,7 +17,7 @@ import {
   type ProdAccessPolicy,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
-import { Switch } from './ui/Controls';
+import { FormField, SettingRow, Switch } from './ui/Controls';
 import {
   clipboardWriteText,
   deleteNamedSecret,
@@ -268,55 +268,65 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
           {t('mcp.serverDesc')}
         </p>
 
-        <div className="info-kv">
-          <span>{t('mcp.enableServer')}</span>
-          <Switch
-            checked={mcp.serverEnabled}
-            onChange={(serverEnabled) => void updateMcp({ serverEnabled })}
-          />
-        </div>
+        <SettingRow label={t('mcp.enableServer')}>
+          {(labelId) => (
+            <Switch
+              checked={mcp.serverEnabled}
+              ariaLabelledBy={labelId}
+              onChange={(serverEnabled) => void updateMcp({ serverEnabled })}
+            />
+          )}
+        </SettingRow>
 
-        <div className="info-kv">
-          <span>{t('mcp.autoLaunch')}</span>
-          <Switch
-            checked={mcp.autoLaunch}
-            onChange={(autoLaunch) => void updateMcp({ autoLaunch })}
-          />
-        </div>
+        <SettingRow label={t('mcp.autoLaunch')}>
+          {(labelId) => (
+            <Switch
+              checked={mcp.autoLaunch}
+              ariaLabelledBy={labelId}
+              onChange={(autoLaunch) => void updateMcp({ autoLaunch })}
+            />
+          )}
+        </SettingRow>
 
-        <div className="info-kv">
-          <span>{t('mcp.exposeConfig')}</span>
-          <Switch
-            checked={mcp.exposeConfigTools}
-            onChange={(exposeConfigTools) => void updateMcp({ exposeConfigTools })}
-          />
-        </div>
+        <SettingRow label={t('mcp.exposeConfig')}>
+          {(labelId) => (
+            <Switch
+              checked={mcp.exposeConfigTools}
+              ariaLabelledBy={labelId}
+              onChange={(exposeConfigTools) => void updateMcp({ exposeConfigTools })}
+            />
+          )}
+        </SettingRow>
 
-        <div className="info-kv">
-          <span>{t('mcp.autoSplitSameGroup')}</span>
-          <Switch
-            checked={mcp.autoSplitSameGroup !== false}
-            onChange={(autoSplitSameGroup) => void updateMcp({ autoSplitSameGroup })}
-          />
-        </div>
+        <SettingRow label={t('mcp.autoSplitSameGroup')}>
+          {(labelId) => (
+            <Switch
+              checked={mcp.autoSplitSameGroup !== false}
+              ariaLabelledBy={labelId}
+              onChange={(autoSplitSameGroup) => void updateMcp({ autoSplitSameGroup })}
+            />
+          )}
+        </SettingRow>
 
-        <div className="form-row">
-          <span>{t('mcp.presentationLabel')}</span>
-          <select
-            className="input"
-            style={{ marginTop: 4 }}
-            value={mcp.approvalPresentation ?? 'hybrid'}
-            onChange={(e) =>
-              void updateMcp({
-                approvalPresentation: e.target.value as 'hybrid' | 'non_invasive' | 'modal',
-              })
-            }
-          >
-            <option value="hybrid">{t('mcp.presentationHybrid')}</option>
-            <option value="non_invasive">{t('mcp.presentationNonInvasive')}</option>
-            <option value="modal">{t('mcp.presentationModal')}</option>
-          </select>
-        </div>
+        <FormField label={t('mcp.presentationLabel')}>
+          {(fieldId) => (
+            <select
+              id={fieldId}
+              className="input"
+              style={{ marginTop: 4 }}
+              value={mcp.approvalPresentation ?? 'hybrid'}
+              onChange={(e) =>
+                void updateMcp({
+                  approvalPresentation: e.target.value as 'hybrid' | 'non_invasive' | 'modal',
+                })
+              }
+            >
+              <option value="hybrid">{t('mcp.presentationHybrid')}</option>
+              <option value="non_invasive">{t('mcp.presentationNonInvasive')}</option>
+              <option value="modal">{t('mcp.presentationModal')}</option>
+            </select>
+          )}
+        </FormField>
 
         <div className="form-row">
           <span>{t('mcp.approvalPolicy')}</span>

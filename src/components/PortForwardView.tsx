@@ -17,7 +17,7 @@ import {
   startPfRule,
   stopPfRule,
 } from '../lib/ipc';
-import { Switch } from './ui/Controls';
+import { IconButton, SettingRow, Switch } from './ui/Controls';
 
 interface PortForwardViewProps {
   hosts: HostRecord[];
@@ -303,12 +303,13 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
                   <span title={t('pf.autoStart')} style={{ display: 'inline-flex', alignItems: 'center', gap: 5, marginRight: 4 }}>
                     <Switch
                       checked={Boolean(r.autoStart)}
+                      ariaLabel={`${t('pf.autoStart')}: ${r.bindAddress}:${r.localPort}`}
                       onChange={(next) => void handleToggleAutoStart(r, next)}
                     />
                   </span>
-                  <button
-                    type="button"
+                  <IconButton
                     className="btn-ghost btn-xs"
+                    label={t('pf.copyAddr')}
                     title={t('pf.copyAddr')}
                     onClick={() => {
                       void clipboardWriteText(copyAddr);
@@ -318,7 +319,7 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
                   >
                     <Copy size={11} />
                     {copiedId === r.id ? ' ✓' : ''}
-                  </button>
+                  </IconButton>
                   {running && r.ruleType === 'local' && effectivePort > 0 && (
                     <button
                       type="button"
@@ -453,10 +454,11 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
                   </div>
                 )}
 
-                <div className="info-kv">
-                  <span>{t('pf.autoStart')}</span>
-                  <Switch checked={autoStart} onChange={setAutoStart} />
-                </div>
+                <SettingRow label={t('pf.autoStart')}>
+                  {(labelId) => (
+                    <Switch checked={autoStart} ariaLabelledBy={labelId} onChange={setAutoStart} />
+                  )}
+                </SettingRow>
               </div>
               <div className="modal-footer">
                 <button type="button" className="btn-ghost" onClick={() => setModalOpen(false)}>

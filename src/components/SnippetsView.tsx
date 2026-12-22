@@ -3,7 +3,7 @@ import { Folder, ShieldAlert, X } from 'lucide-react';
 import type { SnippetExpandPreview, SnippetRecord } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import { deleteSnippet, expandSnippetPreview, saveSnippet } from '../lib/ipc';
-import { Switch } from './ui/Controls';
+import { IconButton, SettingRow, Switch } from './ui/Controls';
 import { extractSnippetCustomVars, isDangerousSnippet } from '../lib/highlighter';
 
 export interface SnippetContext {
@@ -275,10 +275,15 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({
                     onChange={(e) => setTags(e.target.value)}
                   />
                 </label>
-                <div className="info-kv">
-                  <span>{t('snippet.confirmBeforeRun')}</span>
-                  <Switch checked={confirmBeforeRun} onChange={setConfirmBeforeRun} />
-                </div>
+                <SettingRow label={t('snippet.confirmBeforeRun')}>
+                  {(labelId) => (
+                    <Switch
+                      checked={confirmBeforeRun}
+                      ariaLabelledBy={labelId}
+                      onChange={setConfirmBeforeRun}
+                    />
+                  )}
+                </SettingRow>
               </div>
               <div className="modal-footer">
                 <button
@@ -305,9 +310,9 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({
               <h3>
                 {t('snippets.previewTitle')} — {previewTarget.snippet.label}
               </h3>
-              <button className="icon-btn" onClick={() => setPreviewTarget(null)}>
+              <IconButton label={t('auth.cancel')} onClick={() => setPreviewTarget(null)}>
                 <X size={14} />
-              </button>
+              </IconButton>
             </div>
             <div className="modal-body form-grid">
               <pre className="snippet-preview snippet-preview-lg">
