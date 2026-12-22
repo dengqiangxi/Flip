@@ -662,3 +662,65 @@ export function recoverLiveWindowLayout(
     recoveredFromLayout,
   };
 }
+
+export const WORKSPACE_SAVE_ERROR_TOAST_COOLDOWN_MS = 15_000;
+
+export interface WorkspaceSaveTracker {
+  pending?: Promise<boolean>;
+  lastSavedJson: string | null;
+  lastErrorToastAt: number;
+}
+
+export interface PersistWorkspaceSnapshotOptions {
+  tracker: WorkspaceSaveTracker;
+  json: string;
+  saveWorkspace: (json: string) => Promise<void>;
+  onError?: (err: unknown) => void;
+  suppressToast?: boolean;
+  now?: () => number;
+  toastCooldownMs?: number;
+}
+
+/**
+ * Persists a serialized workspace snapshot only when it differs from the last
+ * successfully persisted snapshot. If `saveWorkspace` rejects, `lastSavedJson`
+ * is left untouched so subsequent calls remain eligible to retry, and `onError`
+ * is throttled (and skipped when `suppressToast` is true, e.g. on beforeunload).
+ */
+export async function persistWorkspaceSnapshot(options: PersistWorkspaceSnapshotOptions): Promise<boolean> {
+  const { tracker } = options;
+  // Compare against the last committed snapshot only after earlier writes finish.
+  while (tracker.pending) await tracker.pending;
+  tracker.pending = writeWorkspaceSnapshot(options);
+  try {
+    return await tracker.pending;
+  } finally {
+    delete tracker.pending;
+  }
+}
+
+async function writeWorkspaceSnapshot({
+  tracker,
+  json,
+  saveWorkspace,
+  onError,
+  suppressToast = false,
+  now = () => Date.now(),
+  toastCooldownMs = WORKSPACE_SAVE_ERROR_TOAST_COOLDOWN_MS,
+}: PersistWorkspaceSnapshotOptions): Promise<boolean> {
+  if (json === tracker.lastSavedJson) return false;
+  try {
+    await saveWorkspace(json);
+    tracker.lastSavedJson = json;
+    return true;
+  } catch (err) {
+    if (!suppressToast && onError) {
+      const ts = now();
+      if (tracker.lastErrorToastAt === 0 || ts - tracker.lastErrorToastAt >= toastCooldownMs) {
+        tracker.lastErrorToastAt = ts;
+        onError(err);
+      }
+    }
+    return false;
+  }
+}
