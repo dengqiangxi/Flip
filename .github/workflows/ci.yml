@@ -66,3 +66,6 @@ jobs:
 
       - name: Run workspace unit & integration tests
         run: cargo test --workspace
+
+      - name: Verify macOS packaging strips fresh and cached binaries
+        run: bash scripts/test-macos-release.sh
