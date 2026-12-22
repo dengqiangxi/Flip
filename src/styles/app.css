@@ -3759,8 +3759,8 @@ button:disabled {
   position: absolute;
   top: 0;
   left: 0;
-  width: 14px;
-  height: 14px;
+  width: var(--hit-target-min, 24px);
+  height: var(--hit-target-min, 24px);
   cursor: nwse-resize;
   z-index: 3;
 }

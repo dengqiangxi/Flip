@@ -195,10 +195,9 @@ export const TerminalLinkPopover: React.FC<TerminalLinkPopoverProps> = ({
         </code>
         <button
           type="button"
-          className="icon-btn"
+          className="icon-btn btn-compact"
           disabled={isExiting}
           onClick={onClose}
-          style={{ width: 20, height: 20 }}
         >
           <X size={12} />
         </button>

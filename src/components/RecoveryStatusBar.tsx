@@ -214,8 +214,7 @@ export const RecoveryStatusBar: React.FC<RecoveryStatusBarProps> = ({
           )}
           <button
             type="button"
-            className="icon-btn"
-            style={{ width: 22, height: 22 }}
+            className="icon-btn btn-compact"
             title={t('recovery.dismiss')}
             onClick={onDismiss}
           >

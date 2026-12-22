@@ -512,8 +512,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
               <button
                 key={chip.prefix}
                 type="button"
-                className={active ? 'btn-primary btn-xs' : 'btn-ghost btn-xs'}
-                style={{ fontSize: 11, height: 21, padding: '0 7px' }}
+                className={active ? 'btn-primary btn-xs btn-compact' : 'btn-ghost btn-xs btn-compact'}
+                style={{ fontSize: 11, padding: '0 7px' }}
                 onClick={() => applyPrefixChip(chip.prefix)}
               >
                 <span className="mono-xs" style={{ fontWeight: 700, marginRight: 3 }}>

@@ -42,6 +42,14 @@
   --nav-item-h: 31px;
   --sidebar-w: 224px;
   --sidebar-rail-w: 52px;
+
+  /* Shared focus visibility & WCAG 2.2 minimum hit-target tokens */
+  --focus-ring-width: 1.5px;
+  --focus-ring-offset: 1px;
+  --focus-ring-color: color-mix(in srgb, var(--ui-accent) 75%, transparent);
+  --focus-ring-shadow: 0 0 0 var(--focus-ring-width) var(--focus-ring-color);
+  --hit-target-min: 24px;
+  --divider-hit-inset: -5px;
 }
 
 /* ---- Density Scale ---- */
@@ -104,9 +112,14 @@
 [data-high-contrast='true'],
 [data-high-contrast='true'][data-ui-style='zen'] {
   --chrome-idle-opacity: 1;
+  --focus-ring-color: var(--ui-accent);
 }
 
 @media (prefers-contrast: more) {
+  :root {
+    --focus-ring-color: var(--ui-accent);
+  }
+
   [data-ui-style='zen'] {
     --chrome-idle-opacity: 1;
   }
@@ -218,7 +231,8 @@ body,
   transition: width 0.2s var(--ease), opacity 0.2s var(--ease);
 }
 
-.sidebar:hover {
+.sidebar:hover,
+.sidebar:focus-within {
   opacity: 1;
 }
 
@@ -546,7 +560,8 @@ body,
   transition: opacity 0.2s var(--ease);
 }
 
-.tabbar:hover {
+.tabbar:hover,
+.tabbar:focus-within {
   opacity: 1;
 }
 
@@ -621,6 +636,14 @@ body,
   box-shadow: inset 0 2px 0 var(--ui-accent);
 }
 
+.tab-item:has(.tab-rename-input):focus-within,
+.tab-item.active:has(.tab-rename-input):focus-within,
+[data-ui-style='zen'][data-tab-style='auto'] .tab-item.active:has(.tab-rename-input):focus-within,
+[data-tab-style='underline'] .tab-item.active:has(.tab-rename-input):focus-within {
+  border-color: var(--ui-accent);
+  box-shadow: var(--focus-ring-shadow);
+}
+
 .tab-rename-input {
   width: 118px;
   height: 20px;
@@ -634,6 +657,7 @@ body,
 }
 
 .tab-close-btn {
+  position: relative;
   width: 17px;
   height: 17px;
   padding: 0;
@@ -645,12 +669,24 @@ body,
   transition: opacity 0.12s var(--ease), background 0.12s var(--ease);
 }
 
+.tab-close-btn::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: max(100%, var(--hit-target-min));
+  height: max(100%, var(--hit-target-min));
+  transform: translate(-50%, -50%);
+}
+
 .tab-item:hover .tab-close-btn,
+.tab-item:focus-within .tab-close-btn,
 .tab-item.active .tab-close-btn {
   opacity: 0.72;
 }
 
-.tab-close-btn:hover {
+.tab-close-btn:hover,
+.tab-close-btn:focus-visible {
   opacity: 1 !important;
   background: var(--ui-hover);
 }
@@ -815,6 +851,22 @@ body,
   color: var(--ui-accent);
 }
 
+/* Shared 24px compact button class meeting WCAG 2.2 SC 2.5.8 minimum target size */
+.btn-compact {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: var(--hit-target-min);
+  min-height: var(--hit-target-min);
+  flex-shrink: 0;
+}
+
+.icon-btn.btn-compact {
+  width: var(--hit-target-min);
+  height: var(--hit-target-min);
+  padding: 0;
+}
+
 .palette-trigger {
   border-radius: var(--radius-sm);
   border: 1px solid var(--ui-border);
@@ -975,6 +1027,7 @@ kbd {
 }
 
 .micro-action-btn {
+  position: relative;
   height: 20px;
   padding: 0 6px;
   border-radius: var(--radius-xs);
@@ -988,6 +1041,16 @@ kbd {
   gap: 4px;
   cursor: pointer;
   transition: background 0.12s var(--ease), color 0.12s var(--ease);
+}
+
+.micro-action-btn::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: max(100%, var(--hit-target-min));
+  height: max(100%, var(--hit-target-min));
+  transform: translate(-50%, -50%);
 }
 
 .micro-action-btn:hover {
@@ -1007,7 +1070,7 @@ kbd {
 .divider-horizontal::after {
   content: '';
   position: absolute;
-  inset: 0 -3px;
+  inset: 0 var(--divider-hit-inset);
 }
 
 .divider-vertical {
@@ -1018,7 +1081,7 @@ kbd {
 .divider-vertical::after {
   content: '';
   position: absolute;
-  inset: -3px 0;
+  inset: var(--divider-hit-inset) 0;
 }
 
 /* ---- 26px Quiet Bottom Telemetry Status Bar ---- */
@@ -1055,7 +1118,8 @@ kbd {
   }
 }
 
-.terminal-statusbar:hover {
+.terminal-statusbar:hover,
+.terminal-statusbar:focus-within {
   opacity: 1;
 }
 
@@ -1075,7 +1139,8 @@ kbd {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 20px;
+  height: var(--hit-target-min);
+  min-width: var(--hit-target-min);
   padding: 0 6px;
   border-radius: var(--radius-xs);
   border: none;
@@ -1232,6 +1297,16 @@ kbd {
   cursor: pointer;
   flex-shrink: 0;
   transition: background 0.16s var(--ease), border-color 0.16s var(--ease);
+}
+
+.ui-switch::before {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: max(100%, var(--hit-target-min));
+  height: max(100%, var(--hit-target-min));
+  transform: translate(-50%, -50%);
 }
 
 .ui-switch::after {
@@ -1561,6 +1636,13 @@ kbd {
   padding: 0 14px;
   border-bottom: 1px solid var(--ui-border);
   color: var(--ui-text-muted);
+  transition: border-color 0.14s var(--ease), box-shadow 0.14s var(--ease), color 0.14s var(--ease);
+}
+
+.palette-input-row:focus-within {
+  border-bottom-color: var(--ui-accent);
+  box-shadow: inset 0 0 0 var(--focus-ring-width) var(--focus-ring-color);
+  color: var(--ui-text);
 }
 
 .palette-input-row .palette-input {
@@ -1675,7 +1757,8 @@ kbd {
 }
 
 .settings-search-box:focus-within {
-  border-color: var(--ui-border-strong);
+  border-color: var(--ui-accent);
+  box-shadow: var(--focus-ring-shadow);
   color: var(--ui-text);
 }
 
@@ -1759,8 +1842,8 @@ kbd {
 }
 
 .tree-row-actions .icon-btn {
-  width: 22px;
-  height: 22px;
+  width: var(--hit-target-min);
+  height: var(--hit-target-min);
   padding: 0;
 }
 
@@ -1839,7 +1922,9 @@ kbd {
 }
 
 .host-row-item:hover .host-row-hover-actions,
-.host-row-item.is-selected .host-row-hover-actions {
+.host-row-item:focus-within .host-row-hover-actions,
+.host-row-item.is-selected .host-row-hover-actions,
+.host-row-hover-actions:focus-within {
   opacity: 1;
 }
 
@@ -2206,6 +2291,11 @@ kbd {
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.36), var(--ui-specular);
 }
 
+.pane-search-bar:focus-within {
+  border-color: var(--ui-accent);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.36), var(--focus-ring-shadow);
+}
+
 .ok-box,
 .err-box,
 .warn-box {
@@ -2310,9 +2400,14 @@ kbd {
 button:focus-visible,
 input:focus-visible,
 select:focus-visible,
-textarea:focus-visible {
-  outline: 1.5px solid color-mix(in srgb, var(--ui-accent) 75%, transparent);
-  outline-offset: 1px;
+textarea:focus-visible,
+a:focus-visible,
+[tabindex]:focus-visible,
+[role='button']:focus-visible,
+[role='tab']:focus-visible,
+summary:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset);
 }
 
 /* Borderless embedded inputs never draw an outer boxy outline */
@@ -2968,6 +3063,7 @@ textarea:focus-visible {
 
 .logs-search-wrap:focus-within {
   border-color: var(--ui-accent);
+  box-shadow: var(--focus-ring-shadow);
 }
 
 .logs-search-input {

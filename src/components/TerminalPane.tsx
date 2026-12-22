@@ -4794,8 +4794,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
             </button>
             <button
               type="button"
-              className="icon-btn"
-              style={{ width: 20, height: 20 }}
+              className="icon-btn btn-compact"
               onClick={() => setDismissedLensBlockId(latestCompletedLensBlock.id)}
             >
               <X size={11} />
@@ -4864,8 +4863,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           </button>
           <button
             type="button"
-            className="icon-btn"
-            style={{ width: 20, height: 20 }}
+            className="icon-btn btn-compact"
             onClick={() => setDismissedFailedBlockId(latestCompletedFailedBlock.id)}
           >
             <X size={11} />
@@ -5302,8 +5300,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                       <strong>{t('pf.ephemeralTitle')}</strong>
                       <button
                         type="button"
-                        className="icon-btn"
-                        style={{ width: 20, height: 20 }}
+                        className="icon-btn btn-compact"
                         onClick={() => setEphemeralPfOpen(false)}
                       >
                         <X size={12} />

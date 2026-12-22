@@ -1784,8 +1784,8 @@ export const HostsView: React.FC<HostsViewProps> = ({
             <span>{t('hosts.group')}</span>
             <button
               type="button"
-              className="icon-btn"
-              style={{ width: 20, height: 20, fontSize: 13 }}
+              className="icon-btn btn-compact"
+              style={{ fontSize: 13 }}
               title={t('hosts.newGroup')}
               onClick={() => openNewGroupModal()}
             >
@@ -2182,8 +2182,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                       )}
                       <button
                         type="button"
-                        className="icon-btn"
-                        style={{ width: 20, height: 20, flexShrink: 0 }}
+                        className="icon-btn btn-compact"
                         title={h.isFavorite ? t('hosts.unfavorite') : t('hosts.favoritePin')}
                         onClick={(e) => {
                           e.stopPropagation();
