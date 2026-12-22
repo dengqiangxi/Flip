@@ -5,8 +5,8 @@ import type { I18nKey } from '../lib/i18n';
 import { Dialog } from './ui/Dialog';
 import { ConfirmDialog } from './ui/ConfirmDialog';
 import { deleteSnippet, expandSnippetPreview, saveSnippet } from '../lib/ipc';
-import { useAsyncAction } from '../lib/actionGuard';
-import { IconButton, SettingRow, Switch } from './ui/Controls';
+import { useAsyncAction, useDirtyFields } from '../lib/actionGuard';
+import { IconButton, InlineBanner, SettingRow, Switch } from './ui/Controls';
 import { extractSnippetCustomVars, isDangerousSnippet } from '../lib/highlighter';
 
 export interface SnippetContext {
@@ -44,18 +44,16 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({
   const [confirmBeforeRun, setConfirmBeforeRun] = useState(false);
   const [script, setScript] = useState('');
   const [tags, setTags] = useState('');
-  const [initialSnapshot, setInitialSnapshot] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<SnippetRecord | null>(null);
   const saveAction = useAsyncAction({ key: 'save-snippet' });
 
-  const currentSnapshot = JSON.stringify({
+  const isSnippetDirty = useDirtyFields(modalOpen, [
     label,
     folder,
     confirmBeforeRun,
     script,
     tags,
-  });
-  const isSnippetDirty = modalOpen && currentSnapshot !== initialSnapshot;
+  ]);
 
   // Safe variable-expansion preview modal (§6.18)
   const [previewTarget, setPreviewTarget] = useState<{
@@ -133,15 +131,6 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({
             setConfirmBeforeRun(false);
             setScript('');
             setTags('');
-            setInitialSnapshot(
-              JSON.stringify({
-                label: '',
-                folder: nextFolder,
-                confirmBeforeRun: false,
-                script: '',
-                tags: '',
-              }),
-            );
             saveAction.clearError();
             setModalOpen(true);
           }}
@@ -239,15 +228,6 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({
                       setConfirmBeforeRun(nextConfirm);
                       setScript(s.script);
                       setTags(nextTags);
-                      setInitialSnapshot(
-                        JSON.stringify({
-                          label: s.label,
-                          folder: nextFolder,
-                          confirmBeforeRun: nextConfirm,
-                          script: s.script,
-                          tags: nextTags,
-                        }),
-                      );
                       saveAction.clearError();
                       setModalOpen(true);
                     }}
@@ -401,10 +381,10 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({
                 {previewTarget.preview.resolved}
               </pre>
               {previewTarget.preview.unresolvedVars.length > 0 && (
-                <div className="warn-box">
+                <InlineBanner tone="warn" className="warn-box">
                   Unresolved variables kept verbatim:{' '}
                   <code>{previewTarget.preview.unresolvedVars.join(', ')}</code>
-                </div>
+                </InlineBanner>
               )}
             </div>
             <div className="modal-footer">

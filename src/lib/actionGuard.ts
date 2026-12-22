@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 
 export const DEFAULT_ARMED_TIMEOUT_MS = 4000;
 
@@ -40,6 +40,20 @@ export async function runGuardedAction<T>(
     opts.inFlightKeys.delete(opts.key);
     opts.onPendingChange?.(opts.key, false);
   }
+}
+
+type FormValue = string | number | boolean | null | undefined;
+
+// Capture the populated fields once per opening, including prefilled edit forms.
+export function useDirtyFields(open: boolean, fields: readonly FormValue[]): boolean {
+  const initial = useRef<readonly FormValue[] | null>(null);
+  useLayoutEffect(() => {
+    if (!open) initial.current = null;
+    else initial.current ??= fields;
+  }, [open, fields]);
+  const baseline = initial.current;
+  return open && baseline !== null &&
+    (baseline.length !== fields.length || fields.some((value, i) => value !== baseline[i]));
 }
 
 export interface UseAsyncActionOptions {

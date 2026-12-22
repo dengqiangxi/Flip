@@ -12,6 +12,7 @@ import type {
 import type { I18nKey } from '../lib/i18n';
 import { Dialog } from './ui/Dialog';
 import { useArmedAction } from '../lib/actionGuard';
+import { IconButton } from './ui/Controls';
 import {
   deleteOpsKnowledge,
   getOpsKnowledge,
@@ -205,15 +206,13 @@ export const OpsKnowledgeModal: React.FC<OpsKnowledgeModalProps> = ({ target, t,
               </div>
             </div>
           </div>
-          <button
-            type="button"
-            className="icon-btn"
-            aria-label={t('auth.cancel')}
+          <IconButton
+            label={t('auth.cancel')}
             disabled={saving || clearGuard.busy}
             onClick={requestClose}
           >
             <X size={15} />
-          </button>
+          </IconButton>
         </div>
 
         <div className="modal-body form-grid" style={{ overflowY: 'auto', flex: 1 }}>

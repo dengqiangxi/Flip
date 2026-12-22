@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AppSettings,
   BroadcastTabState,
@@ -20,6 +20,9 @@ import type { I18nKey } from '../lib/i18n';
 import { collectPanes } from '../state/workspace';
 import { inferHostEnv } from './Sidebar';
 import { TerminalPane, type TerminalPaneHandle } from './TerminalPane';
+
+const EMPTY_CONNECTION_LOGS: ConnectionLogEntry[] = [];
+const EMPTY_COMMAND_BLOCKS: CommandBlock[] = [];
 
 interface SplitViewProps {
   node: SplitNode;
@@ -81,7 +84,7 @@ function subtreeContainsPane(node: SplitNode, paneId: string): boolean {
   return subtreeContainsPane(node.first, paneId) || subtreeContainsPane(node.second, paneId);
 }
 
-export const SplitView: React.FC<SplitViewProps> = ({
+const SplitViewInner: React.FC<SplitViewProps> = ({
   node,
   activePaneId,
   zoomedPaneId = null,
@@ -133,6 +136,47 @@ export const SplitView: React.FC<SplitViewProps> = ({
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [draggingRatio, setDraggingRatio] = useState<number | null>(null);
+  const rafIdRef = useRef<number | null>(null);
+  const pendingRatioRef = useRef<number | null>(null);
+  const activeDragCleanupRef = useRef<(() => void) | null>(null);
+  const onResizeSplitRef = useRef(onResizeSplit);
+  onResizeSplitRef.current = onResizeSplit;
+
+  useEffect(() => {
+    return () => {
+      activeDragCleanupRef.current?.();
+      if (rafIdRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
+      pendingRatioRef.current = null;
+    };
+  }, []);
+
+  const handleToggleZoom = useMemo(
+    () => (onToggleZoomPane ? () => onToggleZoomPane(node.id) : undefined),
+    [onToggleZoomPane, node.id],
+  );
+  const handleToggleBroadcastPane = useMemo(
+    () => (onToggleBroadcastPane ? () => onToggleBroadcastPane(node.id) : undefined),
+    [onToggleBroadcastPane, node.id],
+  );
+  const handleBroadcastInput = useMemo(
+    () =>
+      onBroadcastInput
+        ? (data: string | Uint8Array) => onBroadcastInput(node.id, data)
+        : undefined,
+    [onBroadcastInput, node.id],
+  );
+  const handleParkPane = useMemo(
+    () => (onParkPane ? () => onParkPane(node.id) : undefined),
+    [onParkPane, node.id],
+  );
+  const handleFloatPipPane = useMemo(
+    () => (onFloatPipPane ? () => onFloatPipPane(node.id) : undefined),
+    [onFloatPipPane, node.id],
+  );
+
   const splitActive = isSplitRoot ?? collectPanes(node).length > 1;
 
   if (node.kind === 'pane') {
@@ -154,8 +198,8 @@ export const SplitView: React.FC<SplitViewProps> = ({
         paneId={node.id}
         sessionId={node.sessionId}
         sessionInfo={paneSess}
-        connectionLogs={connectionLogs[node.sessionId] ?? []}
-        commandBlocks={commandBlocks[node.sessionId] ?? []}
+        connectionLogs={connectionLogs[node.sessionId] ?? EMPTY_CONNECTION_LOGS}
+        commandBlocks={commandBlocks[node.sessionId] ?? EMPTY_COMMAND_BLOCKS}
         isTabActive={isTabActive}
         isPaneFocused={activePaneId === node.id}
         isSplitPane={splitActive}
@@ -173,13 +217,9 @@ export const SplitView: React.FC<SplitViewProps> = ({
         theme={theme}
         t={t}
         onFocusPane={onFocusPane}
-        onToggleZoom={onToggleZoomPane ? () => onToggleZoomPane(node.id) : undefined}
-        onToggleBroadcastPane={
-          onToggleBroadcastPane ? () => onToggleBroadcastPane(node.id) : undefined
-        }
-        onBroadcastInput={
-          onBroadcastInput ? (data) => onBroadcastInput(node.id, data) : undefined
-        }
+        onToggleZoom={handleToggleZoom}
+        onToggleBroadcastPane={handleToggleBroadcastPane}
+        onBroadcastInput={handleBroadcastInput}
         onCloseSearch={onCloseSearch}
         onRequestPasteConfirm={onRequestPasteConfirm}
         onReopenPane={onReopenPane}
@@ -194,8 +234,8 @@ export const SplitView: React.FC<SplitViewProps> = ({
         onTogglePrivateMode={onTogglePrivateMode}
         onSplitRight={onSplitRight}
         onSplitDown={onSplitDown}
-        onParkPane={onParkPane ? () => onParkPane(node.id) : undefined}
-        onFloatPipPane={onFloatPipPane ? () => onFloatPipPane(node.id) : undefined}
+        onParkPane={handleParkPane}
+        onFloatPipPane={handleFloatPipPane}
         onOpenSearch={onOpenSearch}
         onBell={onBell}
         onBackgroundOutput={onBackgroundOutput}
@@ -217,30 +257,86 @@ export const SplitView: React.FC<SplitViewProps> = ({
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
+    if (activeDragCleanupRef.current || e.button !== 0) return;
+    const pointerId = e.pointerId;
     const container = containerRef.current;
     if (!container) return;
     const rect = container.getBoundingClientRect();
+    const axisSize = isHorizontal ? rect.width : rect.height;
+    if (axisSize <= 0) return;
+
     const target = e.currentTarget;
-    target.setPointerCapture(e.pointerId);
+    if (typeof target.setPointerCapture === 'function') {
+      try {
+        target.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore capture failures in synthetic/test pointer events
+      }
+    }
+
+
+    pendingRatioRef.current = null;
 
     const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
       const ratio = isHorizontal
         ? (ev.clientX - rect.left) / rect.width
         : (ev.clientY - rect.top) / rect.height;
       const clamped = Math.min(0.85, Math.max(0.15, ratio));
-      setDraggingRatio(clamped);
-      onResizeSplit(node.id, clamped);
+      pendingRatioRef.current = clamped;
+      if (rafIdRef.current === null) {
+        if (typeof requestAnimationFrame === 'function') {
+          rafIdRef.current = requestAnimationFrame(() => {
+            rafIdRef.current = null;
+            if (pendingRatioRef.current !== null) {
+              setDraggingRatio(pendingRatioRef.current);
+            }
+          });
+        } else {
+          setDraggingRatio(clamped);
+        }
+      }
     };
-    const onUp = () => {
+
+    const removeListeners = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onEnd);
+      window.removeEventListener('pointercancel', onEnd);
+      target.removeEventListener('lostpointercapture', onEnd);
+      activeDragCleanupRef.current = null;
+    };
+
+    const onEnd = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      if (rafIdRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
+      const finalRatio = pendingRatioRef.current;
+      pendingRatioRef.current = null;
       setDraggingRatio(null);
-      target.removeEventListener('pointermove', onMove);
-      target.removeEventListener('pointerup', onUp);
-      target.removeEventListener('pointercancel', onUp);
+      removeListeners();
+      if (finalRatio !== null) {
+        onResizeSplitRef.current(node.id, finalRatio);
+      }
     };
-    target.addEventListener('pointermove', onMove);
-    target.addEventListener('pointerup', onUp);
-    target.addEventListener('pointercancel', onUp);
+
+    activeDragCleanupRef.current = () => {
+      if (rafIdRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
+      pendingRatioRef.current = null;
+      removeListeners();
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onEnd);
+    window.addEventListener('pointercancel', onEnd);
+    target.addEventListener('lostpointercapture', onEnd);
   };
+
+  const effectiveRatio = draggingRatio ?? node.ratio;
 
   return (
     <div
@@ -250,7 +346,7 @@ export const SplitView: React.FC<SplitViewProps> = ({
       <div
         className="split-child"
         style={{
-          flex: hideSecond ? 1 : node.ratio,
+          flex: hideSecond ? 1 : effectiveRatio,
           display: hideFirst ? 'none' : 'flex',
         }}
       >
@@ -307,9 +403,33 @@ export const SplitView: React.FC<SplitViewProps> = ({
       </div>
       {!hideFirst && !hideSecond && (
         <div
+          role="separator"
+          aria-orientation={isHorizontal ? 'vertical' : 'horizontal'}
+          aria-valuemin={15}
+          aria-valuemax={85}
+          aria-valuenow={Math.round((draggingRatio ?? node.ratio) * 100)}
+          aria-label={isHorizontal ? 'Resize horizontal split' : 'Resize vertical split'}
+          tabIndex={0}
           className={`split-divider ${isHorizontal ? 'divider-horizontal' : 'divider-vertical'} ${draggingRatio !== null ? 'is-dragging' : ''}`}
           onPointerDown={handlePointerDown}
           onDoubleClick={() => onResizeSplit(node.id, 0.5)}
+          onKeyDown={(e) => {
+            const step = e.shiftKey ? 0.01 : 0.05;
+            if (isHorizontal && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+              e.preventDefault();
+              const delta = e.key === 'ArrowLeft' ? -step : step;
+              const next = Math.min(0.85, Math.max(0.15, Math.round((node.ratio + delta) * 100) / 100));
+              onResizeSplit(node.id, next);
+            } else if (!isHorizontal && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+              e.preventDefault();
+              const delta = e.key === 'ArrowUp' ? -step : step;
+              const next = Math.min(0.85, Math.max(0.15, Math.round((node.ratio + delta) * 100) / 100));
+              onResizeSplit(node.id, next);
+            } else if (e.key === 'Home' || e.key === 'Enter') {
+              e.preventDefault();
+              onResizeSplit(node.id, 0.5);
+            }
+          }}
         >
           {draggingRatio !== null && (
             <span className="split-ratio-hud tabular-nums">
@@ -321,7 +441,7 @@ export const SplitView: React.FC<SplitViewProps> = ({
       <div
         className="split-child"
         style={{
-          flex: hideFirst ? 1 : 1 - node.ratio,
+          flex: hideFirst ? 1 : 1 - effectiveRatio,
           display: hideSecond ? 'none' : 'flex',
         }}
       >
@@ -379,3 +499,6 @@ export const SplitView: React.FC<SplitViewProps> = ({
     </div>
   );
 };
+
+export const SplitView = React.memo(SplitViewInner);
+SplitView.displayName = 'SplitView';

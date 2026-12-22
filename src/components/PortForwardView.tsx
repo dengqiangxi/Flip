@@ -9,7 +9,7 @@ import type {
 import type { I18nKey } from '../lib/i18n';
 import { Dialog } from './ui/Dialog';
 import { ConfirmDialog } from './ui/ConfirmDialog';
-import { useAsyncAction } from '../lib/actionGuard';
+import { useAsyncAction, useDirtyFields } from '../lib/actionGuard';
 import {
   clipboardWriteText,
   deletePfRule,
@@ -61,11 +61,10 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
   const [targetPort, setTargetPort] = useState<number>(80);
   const [autoStart, setAutoStart] = useState<boolean>(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [initialSnapshot, setInitialSnapshot] = useState<string>('');
   const [deleteTarget, setDeleteTarget] = useState<PortForwardRuleRecord | null>(null);
   const saveAction = useAsyncAction({ key: 'save-pf-rule' });
 
-  const currentSnapshot = JSON.stringify({
+  const isRuleDirty = useDirtyFields(modalOpen, [
     hostId,
     ruleType,
     bindAddress,
@@ -73,8 +72,7 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
     targetHost,
     targetPort,
     autoStart,
-  });
-  const isRuleDirty = modalOpen && currentSnapshot !== initialSnapshot;
+  ]);
 
   // Optional memory-only SOCKS5 credentials keyed by ruleId
   const [socksAuth, setSocksAuth] = useState<Record<string, { user: string; pass: string }>>({});
@@ -136,17 +134,6 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
     setTargetHost('127.0.0.1');
     setTargetPort(80);
     setAutoStart(false);
-    setInitialSnapshot(
-      JSON.stringify({
-        hostId: nextHostId,
-        ruleType: 'local',
-        bindAddress: '127.0.0.1',
-        localPort: 8080,
-        targetHost: '127.0.0.1',
-        targetPort: 80,
-        autoStart: false,
-      }),
-    );
     setModalOpen(true);
   };
 
@@ -167,17 +154,6 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
     setTargetHost(nextTargetHost);
     setTargetPort(nextTargetPort);
     setAutoStart(nextAutoStart);
-    setInitialSnapshot(
-      JSON.stringify({
-        hostId: r.hostId,
-        ruleType: nextRuleType,
-        bindAddress: nextBind,
-        localPort: r.localPort,
-        targetHost: nextTargetHost,
-        targetPort: nextTargetPort,
-        autoStart: nextAutoStart,
-      }),
-    );
     setModalOpen(true);
   };
 
@@ -244,16 +220,6 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
       setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
     } finally {
       setBusyId(null);
-    }
-  };
-
-  const handleDelete = async (id: string) => {
-    setErrorMsg(null);
-    try {
-      await deletePfRule(id);
-      await refresh();
-    } catch (err) {
-      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
     }
   };
 
@@ -587,8 +553,10 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
         onCancel={() => setDeleteTarget(null)}
         onConfirm={async () => {
           if (!deleteTarget) return;
-          await handleDelete(deleteTarget.id);
+          setErrorMsg(null);
+          await deletePfRule(deleteTarget.id);
           setDeleteTarget(null);
+          await refresh();
         }}
       />
     </div>

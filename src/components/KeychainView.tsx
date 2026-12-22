@@ -10,8 +10,10 @@ import type {
   SshKeyRecord,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import { useDirtyFields } from '../lib/actionGuard';
 import { Dialog } from './ui/Dialog';
 import { ConfirmDialog } from './ui/ConfirmDialog';
+import { InlineBanner } from './ui/Controls';
 import {
   clipboardWriteText,
   deleteIdentity,
@@ -95,12 +97,6 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
 
   const [busy, setBusy] = useState(false);
 
-  // Initial form snapshots for dirty-dismissal guards
-  const [genInitialSnapshot, setGenInitialSnapshot] = useState('');
-  const [impInitialSnapshot, setImpInitialSnapshot] = useState('');
-  const [idInitialSnapshot, setIdInitialSnapshot] = useState('');
-  const [certInitialSnapshot, setCertInitialSnapshot] = useState('');
-
   // Pending delete confirmation target
   const [deleteTarget, setDeleteTarget] = useState<
     | { kind: 'key'; item: SshKeyRecord }
@@ -109,21 +105,14 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
     | null
   >(null);
 
-  const isGenDirty =
-    genOpen &&
-    JSON.stringify({ genLabel, genType, genPassphrase }) !== genInitialSnapshot;
-  const isImpDirty =
-    impOpen &&
-    JSON.stringify({ impLabel, impMode, impPath, impPem, impPassphrase }) !== impInitialSnapshot;
-  const isIdDirty =
-    idOpen &&
-    JSON.stringify({ idLabel, idUsername, idPassword, idKeyId }) !== idInitialSnapshot;
-  const isCertDirty =
-    certOpen &&
-    JSON.stringify({ certKeyId, certLabel, certBody }) !== certInitialSnapshot;
+  const isGenDirty = useDirtyFields(genOpen, [genLabel, genType, !!genPassphrase]);
+  const isImpDirty = useDirtyFields(impOpen, [impLabel, impMode, impPath, !!impPem, !!impPassphrase]);
+  const isIdDirty = useDirtyFields(idOpen, [idLabel, idUsername, !!idPassword, idKeyId]);
+  const isCertDirty = useDirtyFields(certOpen, [certKeyId, certLabel, !!certBody]);
 
   const handleGenerateKey = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busy) return;
     setBusy(true);
     setErrorMsg(null);
     try {
@@ -145,6 +134,7 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
 
   const handleImportKey = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busy) return;
     setBusy(true);
     setErrorMsg(null);
     try {
@@ -169,6 +159,7 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
 
   const handleSaveIdentity = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busy) return;
     setBusy(true);
     setErrorMsg(null);
     const input: IdentityInput = {
@@ -196,6 +187,7 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
 
   const handleSaveCert = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busy) return;
     setBusy(true);
     setErrorMsg(null);
     try {
@@ -227,15 +219,6 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                   setImpPath('~/.ssh/id_ed25519');
                   setImpPem('');
                   setImpPassphrase('');
-                  setImpInitialSnapshot(
-                    JSON.stringify({
-                      impLabel: '',
-                      impMode: 'file_ref',
-                      impPath: '~/.ssh/id_ed25519',
-                      impPem: '',
-                      impPassphrase: '',
-                    }),
-                  );
                   setImpOpen(true);
                 }}
               >
@@ -248,13 +231,6 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                   setGenLabel('');
                   setGenType('ed25519');
                   setGenPassphrase('');
-                  setGenInitialSnapshot(
-                    JSON.stringify({
-                      genLabel: '',
-                      genType: 'ed25519',
-                      genPassphrase: '',
-                    }),
-                  );
                   setGenOpen(true);
                 }}
               >
@@ -271,13 +247,6 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 setCertKeyId(nextKeyId);
                 setCertLabel('');
                 setCertBody('');
-                setCertInitialSnapshot(
-                  JSON.stringify({
-                    certKeyId: nextKeyId,
-                    certLabel: '',
-                    certBody: '',
-                  }),
-                );
                 setCertOpen(true);
               }}
             >
@@ -293,14 +262,6 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 setIdUsername('');
                 setIdPassword('');
                 setIdKeyId('');
-                setIdInitialSnapshot(
-                  JSON.stringify({
-                    idLabel: '',
-                    idUsername: '',
-                    idPassword: '',
-                    idKeyId: '',
-                  }),
-                );
                 setIdOpen(true);
               }}
             >
@@ -481,14 +442,6 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                     setIdUsername(id.username);
                     setIdPassword('');
                     setIdKeyId(nextKeyId);
-                    setIdInitialSnapshot(
-                      JSON.stringify({
-                        idLabel: id.label,
-                        idUsername: id.username,
-                        idPassword: '',
-                        idKeyId: nextKeyId,
-                      }),
-                    );
                     setIdOpen(true);
                   }}
                 >
@@ -923,9 +876,9 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 </button>
               </div>
               <div className="modal-body form-grid">
-                <div className="warn-box" style={{ fontSize: 12 }}>
+                <InlineBanner tone="warn" className="warn-box" style={{ fontSize: 12 }}>
                   ⚠ {t('keychain.exportWarn')}
-                </div>
+                </InlineBanner>
                 {errorMsg && <div className="err-box">{errorMsg}</div>}
                 <label className="form-row">
                   <span>{t('keychain.exportDest')}</span>

@@ -55,7 +55,7 @@ export interface DialogProps {
   closeOnBackdrop?: boolean;
   /** Whether pressing Escape dismisses the dialog (default: true when onClose is provided). */
   closeOnEscape?: boolean;
-  /** Use built-in useAnimatedPresence enter/exit transitions (default: false). */
+  /** Use built-in useAnimatedPresence enter/exit transitions (default: true). */
   animated?: boolean;
   /** Exit animation duration in ms when animated=true (default: 140). */
   exitMs?: number;
@@ -108,7 +108,7 @@ export const Dialog: React.FC<DialogProps> = ({
   ariaDescribedBy,
   closeOnBackdrop = true,
   closeOnEscape = true,
-  animated = false,
+  animated = true,
   exitMs = 140,
   externalPhase,
   backdropClassName = '',
@@ -130,6 +130,8 @@ export const Dialog: React.FC<DialogProps> = ({
   const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const closeOnEscapeRef = useRef(closeOnEscape);
+  closeOnEscapeRef.current = closeOnEscape;
   const allowTabRef = useRef(allowTabPassThrough);
   allowTabRef.current = allowTabPassThrough;
   const dirtyRef = useRef(dirty);
@@ -143,7 +145,10 @@ export const Dialog: React.FC<DialogProps> = ({
     }
   }, [open, dirty]);
 
-  const internalPresence = useAnimatedPresence(animated ? open : false, { exitMs });
+  const internalPresence = useAnimatedPresence(
+    externalPhase === undefined && animated ? open : false,
+    { exitMs },
+  );
 
   const hasAnimation = externalPhase !== undefined || animated;
   const phase: AnimationPhase =
@@ -193,13 +198,15 @@ export const Dialog: React.FC<DialogProps> = ({
       id: `dialog-${id}`,
       getContainer: () => cardRef.current,
       modal: true,
-      closeOnEscape: closeOnEscape && Boolean(onCloseRef.current),
+      get closeOnEscape() {
+        return closeOnEscapeRef.current && Boolean(onCloseRef.current);
+      },
       onEscape: () => handleEscapeRef.current(),
       get allowTabPassThrough() {
         return allowTabRef.current;
       },
     }, true, restoreFocus, initialFocusRef);
-  }, [id, isActive, closeOnEscape, restoreFocus, initialFocusRef]);
+  }, [id, isActive, restoreFocus, initialFocusRef]);
 
   if (!mounted) return null;
 
@@ -254,7 +261,7 @@ export const Dialog: React.FC<DialogProps> = ({
         onMouseDown={(e) => e.stopPropagation()}
         onKeyDown={onKeyDown}
       >
-        {confirmDiscardOpen && (
+        {confirmDiscardOpen && dirty && (closeOnBackdrop || closeOnEscape) && (
           <div
             className="warn-box"
             role="alert"
@@ -318,7 +325,7 @@ export interface DrawerProps {
   closeOnEscape?: boolean;
   /** Whether clicking outside the drawer dismisses it (default: false; useful for popovers). */
   closeOnClickOutside?: boolean;
-  /** Use built-in useAnimatedPresence enter/exit transitions (default: false). */
+  /** Use built-in useAnimatedPresence enter/exit transitions (default: true). */
   animated?: boolean;
   /** Exit animation duration in ms when animated=true (default: 140). */
   exitMs?: number;
@@ -353,7 +360,7 @@ export const Drawer: React.FC<DrawerProps> = ({
   modal = false,
   closeOnEscape = true,
   closeOnClickOutside = false,
-  animated = false,
+  animated = true,
   exitMs = 140,
   externalPhase,
   className = '',
@@ -368,8 +375,13 @@ export const Drawer: React.FC<DrawerProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const closeOnEscapeRef = useRef(closeOnEscape);
+  closeOnEscapeRef.current = closeOnEscape;
 
-  const internalPresence = useAnimatedPresence(animated ? open : false, { exitMs });
+  const internalPresence = useAnimatedPresence(
+    externalPhase === undefined && animated ? open : false,
+    { exitMs },
+  );
 
   const hasAnimation = externalPhase !== undefined || animated;
   const phase: AnimationPhase =
@@ -397,14 +409,16 @@ export const Drawer: React.FC<DrawerProps> = ({
       id: `drawer-${id}`,
       getContainer: () => containerRef.current,
       modal,
-      closeOnEscape: closeOnEscape && Boolean(onCloseRef.current),
+      get closeOnEscape() {
+        return closeOnEscapeRef.current && Boolean(onCloseRef.current);
+      },
       onEscape: () => onCloseRef.current?.(),
       onClickOutside:
         closeOnClickOutside && onCloseRef.current
           ? () => onCloseRef.current?.()
           : undefined,
     }, autoFocus, restoreFocus, initialFocusRef);
-  }, [id, isActive, modal, closeOnEscape, closeOnClickOutside, autoFocus, restoreFocus, initialFocusRef]);
+  }, [id, isActive, modal, closeOnClickOutside, autoFocus, restoreFocus, initialFocusRef]);
 
   if (!mounted) return null;
 

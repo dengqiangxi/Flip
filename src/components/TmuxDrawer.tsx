@@ -27,6 +27,7 @@ import type {
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import { Dialog, Drawer } from './ui/Dialog';
+import { IconButton, InlineBanner } from './ui/Controls';
 import {
   clipboardWriteText,
   tmuxCreateSession,
@@ -440,18 +441,23 @@ export const TmuxDrawer: React.FC<TmuxDrawerProps> = ({
               <Plus size={12} /> {t('tmux.newSession')}
             </button>
           )}
-          <button
-            type="button"
+          <IconButton
+            label={t('tmux.refresh')}
             className="btn-ghost btn-xs"
             disabled={loading || busy}
             onClick={() => void loadInventory(usedOnDemand)}
             title={t('tmux.refresh')}
           >
             <RefreshCw size={12} className={loading ? 'spin' : undefined} />
-          </button>
-          <button type="button" className="btn-ghost btn-xs" onClick={onClose}>
+          </IconButton>
+          <IconButton
+            label={t('pane.close')}
+            title={t('pane.close')}
+            className="btn-ghost btn-xs"
+            onClick={onClose}
+          >
             <X size={13} />
-          </button>
+          </IconButton>
         </div>
       </div>
 
@@ -467,34 +473,42 @@ export const TmuxDrawer: React.FC<TmuxDrawerProps> = ({
         }}
       >
         {sourcePrivateMode && (
-          <div className="warn-box" style={{ fontSize: 11.5 }}>
+          <InlineBanner tone="warn" className="warn-box" style={{ fontSize: 11.5 }}>
             {t('tmux.privateInheritHint')}
-          </div>
+          </InlineBanner>
         )}
 
         {inventory?.protectionMode === 'strict_readonly' && (
-          <div className="warn-box" style={{ fontSize: 11.5, display: 'flex', gap: 6, alignItems: 'flex-start' }}>
-            <ShieldAlert size={14} style={{ flexShrink: 0, marginTop: 1 }} />
+          <InlineBanner
+            tone="warn"
+            className="warn-box"
+            style={{ fontSize: 11.5, display: 'flex', gap: 6, alignItems: 'flex-start' }}
+            icon={<ShieldAlert size={14} style={{ flexShrink: 0, marginTop: 1 }} />}
+          >
             <span>{t('tmux.strictReadonlyBanner')}</span>
-          </div>
+          </InlineBanner>
         )}
 
         {inventory?.incomplete && (
-          <div className="err-box" style={{ fontSize: 11.5, display: 'flex', gap: 6, alignItems: 'flex-start' }}>
-            <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 1 }} />
+          <InlineBanner
+            tone="error"
+            className="err-box"
+            style={{ fontSize: 11.5, display: 'flex', gap: 6, alignItems: 'flex-start' }}
+            icon={<AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 1 }} />}
+          >
             <span>{t('tmux.incompleteBanner')}</span>
-          </div>
+          </InlineBanner>
         )}
 
         {inventory?.installed &&
           inventory.versionMajorMinor &&
           !inventory.capabilities.supportsStrongIdentity && (
-            <div className="warn-box" style={{ fontSize: 11.5 }}>
+            <InlineBanner tone="warn" className="warn-box" style={{ fontSize: 11.5 }}>
               {t('tmux.legacyBanner')}
-            </div>
+            </InlineBanner>
           )}
 
-        {error && <div className="err-box">{error}</div>}
+        {error && <InlineBanner tone="error" className="err-box">{error}</InlineBanner>}
 
         {/* Create Session Inline Panel */}
         {createOpen && canMutate && (

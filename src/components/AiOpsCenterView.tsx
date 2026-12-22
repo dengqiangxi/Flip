@@ -493,13 +493,13 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
       {tab === 'timeline' && (
         <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', gap: 10 }}>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
-            <select className="input" aria-label={t('aiOps.filterActor')} style={{ width: 'auto' }} value={actorFilter} onChange={(e) => setActorFilter(e.target.value)}>
+            <select className="ui-select" aria-label={t('aiOps.filterActor')} style={{ width: 'auto' }} value={actorFilter} onChange={(e) => setActorFilter(e.target.value)}>
               <option value="all">{t('aiOps.filterActor')}: All</option>
               <option value="mcp">MCP Agent</option>
               <option value="builtin_ai">Built-in AI</option>
               <option value="human_takeover">Human Takeover</option>
             </select>
-            <select className="input" aria-label={t('aiOps.filterOutcome')} style={{ width: 'auto' }} value={outcomeFilter} onChange={(e) => setOutcomeFilter(e.target.value)}>
+            <select className="ui-select" aria-label={t('aiOps.filterOutcome')} style={{ width: 'auto' }} value={outcomeFilter} onChange={(e) => setOutcomeFilter(e.target.value)}>
               <option value="all">{t('aiOps.filterOutcome')}: All</option>
               <option value="succeeded">succeeded</option>
               <option value="partial_failure">partial_failure</option>
@@ -510,7 +510,7 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
               <option value="denied">denied</option>
               <option value="timed_out">timed_out</option>
             </select>
-            <select className="input" aria-label={t('aiOps.filterEnv')} style={{ width: 'auto' }} value={envFilter} onChange={(e) => setEnvFilter(e.target.value)}>
+            <select className="ui-select" aria-label={t('aiOps.filterEnv')} style={{ width: 'auto' }} value={envFilter} onChange={(e) => setEnvFilter(e.target.value)}>
               <option value="all">{t('aiOps.filterEnv')}: All</option>
               <option value="prod">PROD</option>
               <option value="staging">STAGING</option>

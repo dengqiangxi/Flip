@@ -6,6 +6,7 @@ import {
   extractIpcErrorMessage,
   useArmedAction,
   useAsyncAction,
+  useDirtyFields,
   runGuardedAction,
 } from './actionGuard';
 
@@ -161,4 +162,21 @@ describe('actionGuard helpers', () => {
 
     unmount();
   });
+});
+
+it('tracks changes and reversions against each newly opened form', () => {
+  const { result, rerender } = renderHook(
+    ({ open, label, enabled }) => useDirtyFields(open, [label, enabled]),
+    { initialProps: { open: true, label: 'A', enabled: false } },
+  );
+  expect(result.current).toBe(false);
+  rerender({ open: true, label: 'A', enabled: true });
+  expect(result.current).toBe(true);
+  rerender({ open: true, label: 'A', enabled: false });
+  expect(result.current).toBe(false);
+  rerender({ open: false, label: 'A', enabled: false });
+  rerender({ open: true, label: 'B', enabled: true });
+  expect(result.current).toBe(false);
+  rerender({ open: true, label: 'C', enabled: true });
+  expect(result.current).toBe(true);
 });

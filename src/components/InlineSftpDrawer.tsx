@@ -1,3 +1,4 @@
+import { ignoreRowKey } from '../lib/inputHygiene';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowUp,
@@ -25,6 +26,7 @@ import type {
 import type { I18nKey } from '../lib/i18n';
 import type { AnimationPhase } from '../lib/useAnimatedPresence';
 import { Drawer } from './ui/Dialog';
+import { IconButton, InlineBanner } from './ui/Controls';
 import {
   onSftpEditSync,
   onSftpReconnected,
@@ -101,6 +103,8 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
   const [cwd, setCwd] = useState<string>(targetPath || remoteCwd || '.');
   const [pathInput, setPathInput] = useState<string>(targetPath || remoteCwd || '.');
   const [entries, setEntries] = useState<SftpEntry[]>([]);
+  const [focusedRowIdx, setFocusedRowIdx] = useState(0);
+  const rowRefs = useRef<Array<HTMLDivElement | null>>([]);
   const [loading, setLoading] = useState(true);
   const [listError, setListError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -524,17 +528,22 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
           >
             <FolderPlus size={12} />
           </button>
-          <button
-            type="button"
+          <IconButton
+            label={t('sftp.popOut')}
             className="btn-ghost btn-xs"
             title={t('sftp.popOut')}
             onClick={onPopOutFull}
           >
             <ExternalLink size={12} />
-          </button>
-          <button type="button" className="btn-ghost btn-xs" onClick={onClose}>
+          </IconButton>
+          <IconButton
+            label={t('pane.close')}
+            title={t('pane.close')}
+            className="btn-ghost btn-xs"
+            onClick={onClose}
+          >
             <X size={13} />
-          </button>
+          </IconButton>
         </div>
       </div>
 
@@ -602,9 +611,15 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
           >
             <Folder size={11} />
           </button>
-          <button type="submit" className="btn-primary btn-xs" disabled={actionBusy || !uploadPath.trim()}>
+          <IconButton
+            type="submit"
+            label={t('sftp.uploadFile')}
+            title={t('sftp.uploadFile')}
+            className="btn-primary btn-xs"
+            disabled={actionBusy || !uploadPath.trim()}
+          >
             <Upload size={11} />
-          </button>
+          </IconButton>
         </form>
       )}
 
@@ -628,7 +643,8 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
       )}
 
       {pendingConflict && (
-        <div
+        <InlineBanner
+          tone="warn"
           className="warn-box"
           style={{
             margin: '6px 8px',
@@ -680,11 +696,12 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
               {t('sftp.cancel')}
             </button>
           </div>
-        </div>
+        </InlineBanner>
       )}
 
       {activeEdit && (
-        <div
+        <InlineBanner
+          tone="warn"
           className="warn-box"
           style={{
             margin: '6px 8px',
@@ -723,7 +740,7 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
               disabled={editBusy}
               onClick={() => void handleSaveEdit(editConflict)}
             >
-              <Save size={11} />
+              <Save size={11} aria-hidden="true" />
               <span>{editConflict ? 'Force Overwrite' : 'Save to Remote'}</span>
             </button>
             <button
@@ -735,11 +752,12 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
               Discard
             </button>
           </div>
-        </div>
+        </InlineBanner>
       )}
 
       {needsIndependentConfirm && (
-        <div
+        <InlineBanner
+          tone="warn"
           className="warn-box"
           style={{
             margin: 8,
@@ -762,7 +780,7 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
               {t('link.maxSessionsFallbackConfirm')}
             </button>
           </div>
-        </div>
+        </InlineBanner>
       )}
 
       {actionError && (
@@ -819,7 +837,7 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
         </div>
       )}
 
-      <div className="conn-log-list" ref={listContainerRef} style={{ padding: 0 }}>
+      <div className="conn-log-list" ref={listContainerRef} role="list" style={{ padding: 0 }}>
         {loading ? (
           <div className="muted-text" style={{ padding: 12, fontSize: 12 }}>
             {t('sftp.loading')}
@@ -829,36 +847,90 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
             Empty directory
           </div>
         ) : (
-          entries.map((entry) => (
-            <div
-              key={entry.path}
-              className={`sftp-row inline-sftp-row ${highlightedName === entry.name ? 'is-highlighted' : ''}`}
-              onDoubleClick={() => {
-                if (entry.isDir && sftpSession) {
-                  void loadDir(sftpSession.sftpId, entry.path);
-                } else if (sftpSession) {
-                  setInlineEditorLine(null);
-                  setInlineEditorPath(entry.path);
-                }
-              }}
-            >
-              <span
-                className="sftp-name"
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 6,
-                  cursor: entry.isDir ? 'pointer' : 'default',
+          entries.map((entry, idx) => {
+            const safeFocusedIdx = Math.min(focusedRowIdx, Math.max(0, entries.length - 1));
+            return (
+              <div
+                key={entry.path}
+                ref={(el) => {
+                  rowRefs.current[idx] = el;
                 }}
-                onClick={() => entry.isDir && sftpSession && void loadDir(sftpSession.sftpId, entry.path)}
+                role="listitem"
+                tabIndex={idx === safeFocusedIdx ? 0 : -1}
+                className={`sftp-row inline-sftp-row ${highlightedName === entry.name ? 'is-highlighted' : ''}`}
+                onFocus={() => setFocusedRowIdx(idx)}
+                onDoubleClick={() => {
+                  if (entry.isDir && sftpSession) {
+                    void loadDir(sftpSession.sftpId, entry.path);
+                  } else if (sftpSession) {
+                    setInlineEditorLine(null);
+                    setInlineEditorPath(entry.path);
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.target !== e.currentTarget || ignoreRowKey(e.nativeEvent)) return;
+                  if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
+                    e.preventDefault();
+                    if (entries.length === 0) return;
+                    let nextIdx = idx;
+                    if (e.key === 'ArrowDown') nextIdx = (idx + 1) % entries.length;
+                    else if (e.key === 'ArrowUp') nextIdx = (idx - 1 + entries.length) % entries.length;
+                    else if (e.key === 'Home') nextIdx = 0;
+                    else if (e.key === 'End') nextIdx = entries.length - 1;
+                    setFocusedRowIdx(nextIdx);
+                    const nextEl = rowRefs.current[nextIdx];
+                    nextEl?.focus();
+                    nextEl?.scrollIntoView({ block: 'nearest' });
+                  } else if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    if (entry.isDir && sftpSession) {
+                      void loadDir(sftpSession.sftpId, entry.path);
+                    } else if (sftpSession) {
+                      setInlineEditorLine(null);
+                      setInlineEditorPath(entry.path);
+                    }
+                  } else if (e.key === 'Backspace') {
+                    e.preventDefault();
+                    if (sftpSession) {
+                      void loadDir(sftpSession.sftpId, parentRemote(cwd));
+                    }
+                  }
+                }}
               >
-                {entry.isDir ? (
-                  <Folder size={13} style={{ color: 'var(--ui-accent)', flexShrink: 0 }} />
-                ) : (
-                  <FileText size={13} style={{ color: 'var(--ui-text-muted)', flexShrink: 0 }} />
-                )}
-                <span className="truncate">{entry.name}</span>
-              </span>
+                <span
+                  className="sftp-name"
+                  role={entry.isDir ? 'button' : undefined}
+                  tabIndex={entry.isDir ? 0 : undefined}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    cursor: entry.isDir ? 'pointer' : 'default',
+                  }}
+                  onClick={
+                    entry.isDir
+                      ? () => sftpSession && void loadDir(sftpSession.sftpId, entry.path)
+                      : undefined
+                  }
+                  onKeyDown={
+                    entry.isDir
+                      ? (e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            if (sftpSession) void loadDir(sftpSession.sftpId, entry.path);
+                          }
+                        }
+                      : undefined
+                  }
+                >
+                  {entry.isDir ? (
+                    <Folder size={13} style={{ color: 'var(--ui-accent)', flexShrink: 0 }} />
+                  ) : (
+                    <FileText size={13} style={{ color: 'var(--ui-text-muted)', flexShrink: 0 }} />
+                  )}
+                  <span className="truncate">{entry.name}</span>
+                </span>
               <span className="sftp-meta mono-xs">{entry.isDir ? 'dir' : formatSize(entry.size)}</span>
               <div className="sftp-row-actions">
                 {!entry.isDir && confirmDeletePath !== entry.path && (
@@ -928,7 +1000,8 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
                 )}
               </div>
             </div>
-          ))
+            );
+          })
         )}
       </div>
 

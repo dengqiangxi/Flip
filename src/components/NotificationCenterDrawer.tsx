@@ -34,8 +34,6 @@ export const NotificationCenterDrawer: React.FC<NotificationCenterDrawerProps> =
     return () => window.clearTimeout(timer);
   }, [copiedId]);
 
-  if (!open) return null;
-
   const filtered = filterNotifications(entries, filter);
   const errorCount = entries.filter((e) => e.tone === 'danger').length;
   const warnCount = entries.filter((e) => e.tone === 'warn').length;
@@ -48,7 +46,7 @@ export const NotificationCenterDrawer: React.FC<NotificationCenterDrawerProps> =
   };
 
   return (
-    <Drawer open={open} className="notif-drawer" onClose={onClose} ariaLabel={t('notif.title')}>
+    <Drawer open={open} className="notif-drawer anim-drawer" onClose={onClose} ariaLabel={t('notif.title')}>
       <div className="notif-drawer-header">
         <div className="notif-drawer-title-row">
           <span className="notif-drawer-title">{t('notif.title')}</span>

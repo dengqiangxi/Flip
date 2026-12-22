@@ -1113,6 +1113,9 @@ const zhCN = {
   'cluster.exported': '已导出',
   'cluster.copied': '已复制',
   'cluster.privateMixedError': '禁止在同一集群任务中混选隐私会话与普通会话',
+  'cluster.targetCapTruncated': '集群任务单次最多支持 {limit} 个目标；当前匹配 {total} 个，仅作用于前 {limit} 个',
+  'cluster.targetCapReached': '已达到单次集群任务上限（最多 {limit} 个目标），请先取消已选目标再添加其他目标',
+  'workspace.saveFailed': '工作区布局保存失败',
   'cluster.confirmProtectedTitle': '二次确认：包含生产或受保护目标',
   'cluster.confirmProtectedProceed': '确认并执行',
   'cluster.confirmCancel': '取消',
@@ -1352,6 +1355,10 @@ const zhCN = {
   'notif.copied': '已复制',
   'notif.dismiss': '关闭通知',
   'notif.toggleDrawer': '切换通知中心',
+  'notif.toggleDrawerUnread': '切换通知中心（{count} 条未读）',
+  'batch.scopeLabel': '批量目标范围',
+  'ac.suggestions': '命令补全建议',
+  'pathAc.suggestions': '路径补全建议',
   'recovery.connecting': '连接中…',
   'aiOps.confirmClearAudit': '确认清空',
   'aiOps.clearingAudit': '正在清空…',
@@ -2487,6 +2494,9 @@ const en: Record<I18nKey, string> = {
   'cluster.exported': 'Exported',
   'cluster.copied': 'Copied',
   'cluster.privateMixedError': 'Cannot mix private-mode sessions with non-private sessions in the same cluster task',
+  'cluster.targetCapTruncated': 'Cluster tasks are capped at {limit} targets; showing the first {limit} of {total} matching targets',
+  'cluster.targetCapReached': 'Reached the {limit}-target cap; deselect a target before adding another',
+  'workspace.saveFailed': 'Failed to save workspace layout',
   'cluster.confirmProtectedTitle': 'Confirmation Required: PROD or Protected Targets',
   'cluster.confirmProtectedProceed': 'Confirm & Run',
   'cluster.confirmCancel': 'Cancel',
@@ -2726,6 +2736,10 @@ const en: Record<I18nKey, string> = {
   'notif.copied': 'Copied',
   'notif.dismiss': 'Dismiss notification',
   'notif.toggleDrawer': 'Toggle Notifications',
+  'notif.toggleDrawerUnread': 'Toggle Notifications ({count} unread)',
+  'batch.scopeLabel': 'Batch target scope',
+  'ac.suggestions': 'Command suggestions',
+  'pathAc.suggestions': 'Path completion suggestions',
   'recovery.connecting': 'Connecting...',
   'aiOps.confirmClearAudit': 'Confirm Clear',
   'aiOps.clearingAudit': 'Clearing...',
@@ -2754,4 +2768,10 @@ const dict: Record<Locale, Record<I18nKey, string>> = {
 export function createTranslator(locale: Locale) {
   const table = dict[locale] ?? zhCN;
   return (key: I18nKey): string => table[key] ?? key;
+}
+
+export function syncDocumentLanguage(locale: Locale): void {
+  if (typeof document !== 'undefined' && document.documentElement) {
+    document.documentElement.lang = locale;
+  }
 }

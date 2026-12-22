@@ -16,6 +16,7 @@ import {
 } from '../lib/mcpApproval';
 import { useAnimatedPresence, useRetainedValue } from '../lib/useAnimatedPresence';
 import { Dialog } from './ui/Dialog';
+import { InlineBanner } from './ui/Controls';
 
 interface McpApprovalModalProps {
   request: McpApprovalRequest | null;
@@ -234,11 +235,11 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
                 })}
               </div>
               {!selectedScopes.includes(d.requiredScope) && (
-                <div className="warn-box" style={{ marginTop: 8 }}>
+                <InlineBanner tone="warn" className="warn-box" style={{ marginTop: 8 }}>
                   Requested tool <code>{d.requestedTool}</code> requires{' '}
                   <code>{d.requiredScope}</code>. Leaving it unchecked authorizes only the selected
                   minimal scopes and denies this call.
-                </div>
+                </InlineBanner>
               )}
             </div>
 
