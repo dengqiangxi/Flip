@@ -63,7 +63,19 @@ interface BatchCommandBarProps {
     rawCommand?: string | null,
   ) => Promise<{ ok: number; failed: number }>;
   onOpenClusterWorkbench?: (draft: { command: string; sessionIds: string[] }) => void;
+  onNotify?: (message: string, tone?: 'info' | 'ok' | 'warn' | 'danger') => void;
   onClose: () => void;
+}
+
+function extractErrorMessage(err: unknown): string {
+  if (typeof err === 'string') return err;
+  if (err && typeof err === 'object') {
+    const e = err as { code?: string; detail?: string; message?: string; title?: string };
+    const msg = e.detail || e.message || e.title;
+    if (e.code && msg) return `[${e.code}] ${msg}`;
+    if (msg) return msg;
+  }
+  return String(err);
 }
 
 function buildGroupPathMap(groups: GroupRecord[]): Map<string, string> {
@@ -98,6 +110,7 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
   t,
   onSendBatch,
   onOpenClusterWorkbench,
+  onNotify,
   onClose,
 }) => {
   const [scope, setScope] = useState<BatchTargetScope>('currentSplit');
@@ -335,9 +348,13 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
   };
 
   const handleClearBatchHistory = async () => {
-    await clearCommandHistory('batch').catch(() => {});
-    setHistory([]);
-    setHistoryIdx(-1);
+    try {
+      await clearCommandHistory('batch');
+      setHistory([]);
+      setHistoryIdx(-1);
+    } catch (err) {
+      onNotify?.(extractErrorMessage(err), 'danger');
+    }
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {

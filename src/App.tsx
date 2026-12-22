@@ -193,6 +193,8 @@ import {
   findPane,
   findSiblingPaneId,
   nextUiId,
+  persistWorkspaceSnapshot,
+  type WorkspaceSaveTracker,
   parseWorkspaceLayout,
   recoverLiveWindowLayout,
   removePane,
@@ -439,7 +441,10 @@ export const App: React.FC = () => {
   tabsRef.current = tabs;
   const zoomedPaneByTabRef = useRef(zoomedPaneByTab);
   zoomedPaneByTabRef.current = zoomedPaneByTab;
-  const lastSavedWorkspaceJsonRef = useRef<string | null>(null);
+  const workspaceSaveTrackerRef = useRef<WorkspaceSaveTracker>({
+    lastSavedJson: null,
+    lastErrorToastAt: 0,
+  });
   const liveLayoutSeqRef = useRef<number>(0);
   const lastSavedLiveLayoutJsonRef = useRef<string | null>(null);
   const liveLayoutHydratedRef = useRef<boolean>(false);
@@ -1067,22 +1072,32 @@ export const App: React.FC = () => {
   );
 
   const persistWorkspaceNow = useCallback(
-    (
+    async (
       curTabs: TabState[],
       curActiveTabId: string,
       curSessions: Record<string, SessionInfo>,
+      options?: { suppressToast?: boolean },
     ): Promise<void> => {
-      if (IS_SECONDARY_WINDOW || curTabs.length === 0) return Promise.resolve();
+      if (IS_SECONDARY_WINDOW || curTabs.length === 0) return;
       const allPanesKnown = curTabs.every((tb) =>
         collectPanes(tb.root).every((p) => Boolean(curSessions[p.sessionId])),
       );
-      if (!allPanesKnown) return Promise.resolve();
+      if (!allPanesKnown) return;
       const json = serializeWorkspaceLayout(curTabs, curActiveTabId, curSessions);
-      if (json === lastSavedWorkspaceJsonRef.current) return Promise.resolve();
-      lastSavedWorkspaceJsonRef.current = json;
-      return saveWorkspace(json).catch(() => {});
+      await persistWorkspaceSnapshot({
+        tracker: workspaceSaveTrackerRef.current,
+        json,
+        saveWorkspace,
+        suppressToast: options?.suppressToast,
+        onError: (err) => {
+          const detail =
+            (err as { detail?: string; message?: string })?.detail ||
+            (err instanceof Error ? err.message : String(err));
+          pushToast(`${t('workspace.saveFailed')}: ${detail}`, 'warn', 'System');
+        },
+      });
     },
-    [],
+    [pushToast, t],
   );
 
   const persistLiveWindowLayoutNow = useCallback(
@@ -1817,7 +1832,7 @@ export const App: React.FC = () => {
         const persisted = boot.smokeMode
           ? null
           : parseWorkspaceLayout(boot.workspaceLayout);
-        lastSavedWorkspaceJsonRef.current = boot.workspaceLayout ?? null;
+        workspaceSaveTrackerRef.current.lastSavedJson = boot.workspaceLayout ?? null;
 
         if (liveLayoutSnapshot.layoutJson && existingWindowSessions.length > 0 && !cancelled) {
           // Recover exact split tree(s), ratios, active pane/tab, zoomed pane, and append any orphan sessions
@@ -2116,7 +2131,9 @@ export const App: React.FC = () => {
         activeTabIdRef.current,
         zoomedPaneByTabRef.current,
       );
-      void persistWorkspaceNow(tabsRef.current, activeTabIdRef.current, sessionsRef.current);
+      void persistWorkspaceNow(tabsRef.current, activeTabIdRef.current, sessionsRef.current, {
+        suppressToast: true,
+      });
     };
     window.addEventListener('beforeunload', onBeforeUnload);
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
@@ -6065,6 +6082,7 @@ export const App: React.FC = () => {
               setBatchBarOpen(false);
               setActiveSection('cluster');
             }}
+            onNotify={pushToast}
             onClose={() => {
               setBatchBarOpen(false);
               if (activeSessionId) {
@@ -6653,6 +6671,7 @@ export const App: React.FC = () => {
                       tabsRef.current,
                       activeTabIdRef.current,
                       sessionsRef.current,
+                      { suppressToast: true },
                     ),
                     confirmCloseDontAsk && settings
                       ? handleSaveSettings({

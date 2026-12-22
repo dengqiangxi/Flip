@@ -1,0 +1,282 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { createTranslator } from '../lib/i18n';
+import type { ClusterTaskReport, GroupRecord, HostRecord, SessionInfo } from '../types';
+
+vi.mock('../lib/ipc', () => ({
+  buildFaultHandoff: vi.fn(),
+  clipboardWriteText: vi.fn().mockResolvedValue(undefined),
+  clusterCancelTask: vi.fn().mockResolvedValue(undefined),
+  clusterClearHistory: vi.fn().mockResolvedValue(undefined),
+  clusterExportCsv: vi.fn().mockResolvedValue(''),
+  clusterGetTaskSnapshot: vi.fn().mockResolvedValue(null),
+  clusterHealthCheck: vi.fn(),
+  clusterListHistory: vi.fn().mockResolvedValue([]),
+  clusterListPresets: vi.fn().mockResolvedValue([]),
+  clusterRunTask: vi.fn(),
+  exportTextFile: vi.fn().mockResolvedValue(0),
+  onClusterTaskProgress: vi.fn().mockResolvedValue(() => {}),
+}));
+
+import { clusterClearHistory, clusterListHistory } from '../lib/ipc';
+import { ClusterView, MAX_CLUSTER_TARGETS } from './ClusterView';
+
+const t = createTranslator('en');
+
+function makeHost(idx: number, groupId: string | null = 'grp-all'): HostRecord {
+  return {
+    id: `host-${idx}`,
+    label: `web-${String(idx).padStart(2, '0')}`,
+    address: `10.0.0.${idx}`,
+    port: 22,
+    groupId,
+    ipVersion: null,
+    osName: null,
+    sshConfig: {} as HostRecord['sshConfig'],
+    hasProxyPassword: false,
+    tags: [],
+    createdAt: '2026-12-20T00:00:00Z',
+    updatedAt: '2026-12-20T00:00:00Z',
+    lastUsedAt: null,
+  };
+}
+
+function makeGroup(id: string, label: string): GroupRecord {
+  return {
+    id,
+    label,
+    parentGroupId: null,
+    sshConfig: {} as GroupRecord['sshConfig'],
+    hasProxyPassword: false,
+    createdAt: '2026-12-20T00:00:00Z',
+    updatedAt: '2026-12-20T00:00:00Z',
+  };
+}
+
+function makeSession(idx: number): SessionInfo {
+  return {
+    sessionId: `sess-${idx}`,
+    kind: 'ssh',
+    title: `ssh-${String(idx).padStart(2, '0')}`,
+    shell: '/bin/zsh',
+    cwd: null,
+    hostId: `host-${idx}`,
+    state: 'running',
+    connectionStage: null,
+    exitCode: null,
+    error: null,
+    errorPayload: null,
+    negotiatedKex: null,
+    autoReconnect: false,
+    reconnectAttempt: 0,
+    cols: 120,
+    rows: 34,
+    pid: null,
+    shellIntegrationStatus: 'active',
+    recordingLogId: null,
+    createdAt: '2026-12-20T00:00:00Z',
+  };
+}
+
+function makeHistoryReport(taskId: string): ClusterTaskReport {
+  return {
+    taskId,
+    ownerWindow: 'main',
+    command: 'uptime',
+    execMode: 'exec_only',
+    createdAt: '2026-12-20T12:00:00Z',
+    privateTask: false,
+    summary: {
+      targetTotal: 2,
+      succeeded: 2,
+      failed: 0,
+      timedOut: 0,
+      truncated: 0,
+      unknownOutcome: 0,
+      missingExit: 0,
+      cancelled: 0,
+      skipped: 0,
+      blockedByPolicy: 0,
+      connectFailed: 0,
+      allComplete: true,
+      allIdentical: true,
+      consensus: 'identical',
+      parseStatus: 'fallback_raw',
+      strategy: 'parallel',
+      abortedByFailFast: false,
+    },
+    results: [],
+    outputGroups: [],
+    outliers: [],
+    truncatedHosts: [],
+    unknownOutcomeHosts: [],
+    structured: null,
+  };
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  vi.mocked(clusterListHistory).mockResolvedValue([]);
+  vi.mocked(clusterClearHistory).mockResolvedValue(1);
+});
+
+afterEach(() => {
+  cleanup();
+});
+
+describe('ClusterView target cap feedback and history clear error handling', () => {
+  it('shows active/total counts and a status warning banner when all-hosts or a group exceeds 24 hosts', () => {
+    const groups: GroupRecord[] = [
+      makeGroup('grp-large', 'Large Fleet'),
+      makeGroup('grp-small', 'Small Fleet'),
+    ];
+    const hosts: HostRecord[] = [
+      ...Array.from({ length: 26 }, (_, i) => makeHost(i + 1, 'grp-large')),
+      ...Array.from({ length: 2 }, (_, i) => makeHost(100 + i, 'grp-small')),
+    ];
+
+    render(
+      <ClusterView
+        hosts={hosts}
+        groups={groups}
+        sessions={{}}
+        t={t}
+        onConnectHost={vi.fn()}
+      />,
+    );
+
+    // Default "All Groups" view has 28 matching hosts -> capped at 24 / 28
+    expect(screen.getByText(`${t('cluster.selectedTargets')}: 24 / 28`)).toBeTruthy();
+    const statusBanner = screen.getByRole('status');
+    expect(statusBanner.textContent).toContain('24');
+    expect(statusBanner.textContent).toContain('28');
+
+    // Switch to grp-large (26 hosts) -> still capped at 24 / 26
+    const groupSelect = screen.getByLabelText(t('cluster.allGroups'));
+    fireEvent.change(groupSelect, { target: { value: 'grp-large' } });
+    expect(screen.getByText(`${t('cluster.selectedTargets')}: 24 / 26`)).toBeTruthy();
+    expect(screen.getByRole('status').textContent).toContain('26');
+
+    // Switch to grp-small (2 hosts) -> uncapped, no status banner
+    fireEvent.change(groupSelect, { target: { value: 'grp-small' } });
+    expect(screen.getByText(`${t('cluster.selectedTargets')}: 2`)).toBeTruthy();
+    expect(screen.queryByRole('status')).toBeNull();
+  });
+
+  it('guards host chip selection at 24 items, disables extra chips, and shows a cap-reached banner', () => {
+    const hosts = Array.from({ length: 26 }, (_, i) => makeHost(i + 1));
+
+    render(
+      <ClusterView
+        hosts={hosts}
+        groups={[]}
+        sessions={{}}
+        t={t}
+        onConnectHost={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: `${t('cluster.targetByHosts')} (0)` }));
+    fireEvent.click(screen.getByRole('button', { name: t('cluster.selectAll') }));
+
+    expect(
+      screen.getByRole('button', {
+        name: `${t('cluster.targetByHosts')} (${MAX_CLUSTER_TARGETS})`,
+      }),
+    ).toBeTruthy();
+    expect(screen.getByRole('status').textContent).toContain(String(MAX_CLUSTER_TARGETS));
+
+    const chip25 = screen.getByRole('button', { name: /web-25/ }) as HTMLButtonElement;
+    const chip26 = screen.getByRole('button', { name: /web-26/ }) as HTMLButtonElement;
+    expect(chip25.disabled).toBe(true);
+    expect(chip26.disabled).toBe(true);
+
+    // Attempt to click disabled chip -> count stays at 24
+    fireEvent.click(chip25);
+    expect(
+      screen.getByRole('button', {
+        name: `${t('cluster.targetByHosts')} (${MAX_CLUSTER_TARGETS})`,
+      }),
+    ).toBeTruthy();
+
+    // Deselecting a selected chip re-enables chip25 and clears the cap banner
+    const chip01 = screen.getByRole('button', { name: /web-01/ }) as HTMLButtonElement;
+    expect(chip01.disabled).toBe(false);
+    fireEvent.click(chip01);
+
+    expect(screen.getByRole('button', { name: `${t('cluster.targetByHosts')} (23)` })).toBeTruthy();
+    expect(chip25.disabled).toBe(false);
+    expect(screen.queryByRole('status')).toBeNull();
+  });
+
+  it('guards session chip selection at 24 items and shows a cap-reached banner', () => {
+    const sessions: Record<string, SessionInfo> = {};
+    for (let i = 1; i <= 26; i += 1) {
+      const s = makeSession(i);
+      sessions[s.sessionId] = s;
+    }
+
+    render(
+      <ClusterView
+        hosts={[]}
+        groups={[]}
+        sessions={sessions}
+        t={t}
+        onConnectHost={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: `${t('cluster.targetBySessions')} (26)` }));
+    fireEvent.click(screen.getByRole('button', { name: t('cluster.selectAll') }));
+
+    expect(screen.getByText(`${t('cluster.selectedTargets')}: ${MAX_CLUSTER_TARGETS}`)).toBeTruthy();
+    expect(screen.getByRole('status').textContent).toContain(String(MAX_CLUSTER_TARGETS));
+
+    const sess25 = screen.getByRole('button', { name: /ssh-25/ }) as HTMLButtonElement;
+    expect(sess25.disabled).toBe(true);
+
+    // Deselecting one session re-enables sess25
+    fireEvent.click(screen.getByRole('button', { name: /ssh-01/ }));
+    expect(screen.getByText(`${t('cluster.selectedTargets')}: 23`)).toBeTruthy();
+    expect(sess25.disabled).toBe(false);
+  });
+
+  it('keeps local history and notifies with danger tone when clusterClearHistory fails', async () => {
+    vi.mocked(clusterListHistory).mockResolvedValue([makeHistoryReport('task-1')]);
+    vi.mocked(clusterClearHistory).mockRejectedValueOnce({
+      code: 'E_HISTORY',
+      detail: 'Disk read-only',
+    });
+    const onNotify = vi.fn();
+
+    render(
+      <ClusterView
+        hosts={[]}
+        groups={[]}
+        sessions={{}}
+        t={t}
+        onConnectHost={vi.fn()}
+        onNotify={onNotify}
+      />,
+    );
+
+    const historyToggle = await screen.findByRole('button', { name: `${t('cluster.history')} (1)` });
+    fireEvent.click(historyToggle);
+    fireEvent.click(screen.getByRole('button', { name: t('cluster.clearHistory') }));
+
+    await waitFor(() => {
+      expect(onNotify).toHaveBeenCalledWith('[E_HISTORY] Disk read-only', 'danger');
+    });
+    // Local history entry must remain intact
+    expect(screen.getByRole('button', { name: `${t('cluster.history')} (1)` })).toBeTruthy();
+    expect(screen.getByText('uptime')).toBeTruthy();
+
+    // Retry succeeds -> local history clears
+    vi.mocked(clusterClearHistory).mockResolvedValueOnce(1);
+    fireEvent.click(screen.getByRole('button', { name: t('cluster.clearHistory') }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: `${t('cluster.history')} (0)` })).toBeTruthy();
+    });
+  });
+});

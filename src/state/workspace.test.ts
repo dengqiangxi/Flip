@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   buildBalancedSplitTree,
   buildSplitRecordingLayout,
@@ -7,12 +7,14 @@ import {
   findAdjacentPaneId,
   findPane,
   parseWorkspaceLayout,
+  persistWorkspaceSnapshot,
   recoverLiveWindowLayout,
   removePane,
   serializeLiveWindowLayout,
   serializeWorkspaceLayout,
   splitPane,
   updateSplitRatio,
+  type WorkspaceSaveTracker,
 } from './workspace';
 import type { PaneNode, SessionInfo, SplitNode, TabState } from '../types';
 
@@ -364,5 +366,87 @@ describe('workspace split-tree operations', () => {
       'sa',
       'sb',
     ]);
+  });
+
+  it('preserves retry state, throttles failure toasts, and suppresses toasts on unload in persistWorkspaceSnapshot', async () => {
+    const tracker: WorkspaceSaveTracker = { lastSavedJson: null, lastErrorToastAt: 0 };
+    const onError = vi.fn();
+    let nowMs = 1_000;
+    const json = '{"version":1,"tabs":[]}';
+
+    // 1. First failure leaves lastSavedJson null and emits a warning toast
+    const failingSave = vi.fn().mockRejectedValue(new Error('EACCES'));
+    const first = await persistWorkspaceSnapshot({
+      tracker,
+      json,
+      saveWorkspace: failingSave,
+      onError,
+      now: () => nowMs,
+      toastCooldownMs: 15_000,
+    });
+    expect(first).toBe(false);
+    expect(tracker.lastSavedJson).toBeNull();
+    expect(onError).toHaveBeenCalledTimes(1);
+
+    // 2. Rapid retry with the SAME json is attempted (not deduplicated) and throttles toast
+    nowMs += 2_000;
+    const second = await persistWorkspaceSnapshot({
+      tracker,
+      json,
+      saveWorkspace: failingSave,
+      onError,
+      now: () => nowMs,
+      toastCooldownMs: 15_000,
+    });
+    expect(second).toBe(false);
+    expect(failingSave).toHaveBeenCalledTimes(2);
+    expect(onError).toHaveBeenCalledTimes(1);
+
+    // 3. Failure during beforeunload (suppressToast: true) skips toast even after cooldown
+    nowMs += 20_000;
+    await persistWorkspaceSnapshot({
+      tracker,
+      json,
+      saveWorkspace: failingSave,
+      onError,
+      suppressToast: true,
+      now: () => nowMs,
+      toastCooldownMs: 15_000,
+    });
+    expect(failingSave).toHaveBeenCalledTimes(3);
+    expect(onError).toHaveBeenCalledTimes(1);
+
+    // 4. Failure after cooldown with suppressToast: false fires toast again
+    await persistWorkspaceSnapshot({
+      tracker,
+      json,
+      saveWorkspace: failingSave,
+      onError,
+      now: () => nowMs,
+      toastCooldownMs: 15_000,
+    });
+    expect(onError).toHaveBeenCalledTimes(2);
+
+    // 5. Subsequent retry succeeds -> marks lastSavedJson and deduplicates identical follow-up
+    const succeedingSave = vi.fn().mockResolvedValue(undefined);
+    const saved = await persistWorkspaceSnapshot({
+      tracker,
+      json,
+      saveWorkspace: succeedingSave,
+      onError,
+      now: () => nowMs,
+    });
+    expect(saved).toBe(true);
+    expect(tracker.lastSavedJson).toBe(json);
+
+    const deduped = await persistWorkspaceSnapshot({
+      tracker,
+      json,
+      saveWorkspace: succeedingSave,
+      onError,
+      now: () => nowMs,
+    });
+    expect(deduped).toBe(false);
+    expect(succeedingSave).toHaveBeenCalledTimes(1);
   });
 });

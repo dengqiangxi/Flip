@@ -2924,6 +2924,11 @@ button:disabled {
   background: color-mix(in srgb, var(--ui-accent) 16%, var(--ui-surface-alt));
 }
 
+.cluster-target-chip:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .cluster-target-chip .chip-dot {
   width: 6px;
   height: 6px;
