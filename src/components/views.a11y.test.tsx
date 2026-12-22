@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, waitFor, within } from '@testing-library/react';
 import axe from 'axe-core';
 import { createTranslator } from '../lib/i18n';
+import * as ipc from '../lib/ipc';
 import type { AppSettings, HostRecord, ThemeDefinition, VaultStatus } from '../types';
 
 if (typeof Element !== 'undefined' && !Element.prototype.scrollIntoView) {
@@ -76,6 +77,11 @@ vi.mock('@xterm/addon-fit', () => ({
   },
 }));
 
+import { invoke } from '@tauri-apps/api/core';
+import { McpApprovalModal } from './McpApprovalModal';
+import { PasteConfirmModal } from './PasteConfirmModal';
+import { Dialog, Drawer } from './ui/Dialog';
+import { PortForwardView } from './PortForwardView';
 import { SettingsModal, type SettingsTab } from './SettingsModal';
 import { CommandPalette } from './CommandPalette';
 import { LiveBlockSearchModal } from './LiveBlockSearchModal';
@@ -456,4 +462,115 @@ describe('Core workspace views axe-core accessibility (button-name, select-name,
 
     await expectNoNameOrLabelViolations(container);
   });
+});
+
+it('does not reload port forwarding data when a parent replaces its callback', async () => {
+  vi.mocked(invoke).mockClear();
+  const onLoaded = vi.fn();
+  const props = { hosts: [], pfStates: {}, t };
+  const { rerender } = render(<PortForwardView {...props} onStatesLoaded={onLoaded} />);
+  await waitFor(() => expect(onLoaded).toHaveBeenCalledTimes(1));
+  rerender(<PortForwardView {...props} onStatesLoaded={vi.fn()} />);
+  const commands = vi.mocked(invoke).mock.calls.map(([command]) => command);
+  expect(commands.filter((cmd) => cmd === 'list_pf_rules')).toHaveLength(1);
+  expect(commands.filter((cmd) => cmd === 'list_pf_states')).toHaveLength(1);
+});
+
+it('keeps the SFTP directory draft when Escape dismisses an IME candidate', async () => {
+  const list = vi.spyOn(ipc, 'sftpListSessions').mockResolvedValueOnce([{
+    sftpId: 'test', hostId: null, label: 'test', cwd: '/tmp',
+    usedIndependentFallback: false, fallbackReason: null,
+  }]);
+  const { findByRole, getByRole } = render(
+    <SftpView
+      hosts={TEST_HOSTS} sessions={{}} activeSessionId={null} transfers={{}}
+      settings={TEST_SETTINGS} pendingOpenRequest={null} t={t} onConsumePendingOpen={vi.fn()}
+    />,
+  );
+  list.mockRestore();
+  fireEvent.click(await findByRole('button', { name: t('sftp.mkdir') }));
+  const dialog = getByRole('dialog', { name: t('sftp.mkdir') });
+  const input = within(dialog).getByRole<HTMLInputElement>('textbox');
+  fireEvent.change(input, { target: { value: '目录' } });
+  fireEvent.keyDown(input, { key: 'Escape', isComposing: true });
+  fireEvent.keyDown(input, { key: 'Escape', keyCode: 229 });
+  expect(dialog.isConnected).toBe(true);
+  expect(input.value).toBe('目录');
+  fireEvent.keyDown(input, { key: 'Escape' });
+  expect(dialog.isConnected).toBe(false);
+});
+
+it('leaves Enter to the focused button and never confirms paste from another dialog', async () => {
+  const onCancel = vi.fn();
+  const onConfirm = vi.fn();
+  const paste = (
+    <PasteConfirmModal
+      request={{ sessionId: 'term', text: 'first\nsecond', byteLength: 12, lineCount: 2, bracketed: false }}
+      t={t} onCancel={onCancel} onConfirm={onConfirm}
+    />
+  );
+  const { getByRole, rerender } = render(<>{paste}</>);
+  const cancel = getByRole('button', { name: t('paste.cancel') });
+  expect(getByRole('button', { name: 'Paste' })).toBeTruthy();
+  await waitFor(() => expect(document.activeElement).toBe(cancel));
+  // jsdom does not synthesize the button click after an uncancelled Enter.
+  if (fireEvent.keyDown(cancel, { key: 'Enter' })) fireEvent.click(cancel);
+  expect(onConfirm).not.toHaveBeenCalled();
+  expect(onCancel).toHaveBeenCalledOnce();
+  rerender(<>{paste}<Dialog open ariaLabel="Search"><input aria-label="Query" /></Dialog></>);
+  const input = getByRole('textbox');
+  fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+  fireEvent.keyDown(input, { key: 'Enter' });
+  expect(onConfirm).not.toHaveBeenCalled();
+  rerender(<>{paste}</>);
+  fireEvent.click(getByRole('button', { name: t('paste.confirm') }));
+  expect(onConfirm).toHaveBeenCalledOnce();
+});
+
+it('returns an MCP approval to the queue on Escape without making a decision', () => {
+  const onRespond = vi.fn();
+  const onMinimizeToQueue = vi.fn();
+  const { getByRole } = render(
+    <McpApprovalModal
+      t={t}
+      queueLength={1}
+      onDismissExpired={vi.fn()}
+      onMinimizeToQueue={onMinimizeToQueue}
+      onRespond={onRespond}
+      request={{
+        requestId: 'pending',
+        timeoutSecs: 60,
+        detail: {
+          kind: 'toolConfirm', clientId: 'test', clientName: 'Test', tool: 'run_command',
+          targetLabel: 'Local', sessionId: null, summary: 'test', dangerous: false,
+          hasMetacharacters: false, canAllowSessionPrefix: false, suggestedPrefix: null,
+        },
+      }}
+    />,
+  );
+  expect(getByRole('button', { name: 'Deny' })).toBeTruthy();
+  fireEvent.keyDown(window, { key: 'Escape', isComposing: true });
+  expect(onMinimizeToQueue).not.toHaveBeenCalled();
+  fireEvent.keyDown(window, { key: 'Escape' });
+  expect(onMinimizeToQueue).toHaveBeenCalledWith('pending');
+  expect(onRespond).not.toHaveBeenCalled();
+});
+
+it('keeps focus in the active dialog when a drawer below it closes', () => {
+  const layers = (drawerOpen: boolean, dialogOpen: boolean) => (
+    <>
+      <button type="button">Trigger</button>
+      <Drawer open={drawerOpen} ariaLabel="Queue"><button type="button">Back</button></Drawer>
+      <Dialog open={dialogOpen} ariaLabel="Details"><button type="button">Inspect</button></Dialog>
+    </>
+  );
+  const { getByText, rerender } = render(layers(false, false));
+  getByText('Trigger').focus();
+  rerender(layers(true, false));
+  getByText('Back').focus();
+  rerender(layers(true, true));
+  const inspect = getByText('Inspect');
+  inspect.focus();
+  rerender(layers(false, true));
+  expect(document.activeElement).toBe(inspect);
 });

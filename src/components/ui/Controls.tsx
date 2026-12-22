@@ -1,5 +1,7 @@
 import React, { useEffect, useId, useState } from 'react';
+import { Check, Copy, X } from 'lucide-react';
 import { isReducedMotionActive } from '../../lib/useAnimatedPresence';
+import { copyTextToClipboard } from '../../lib/notificationCenter';
 
 type SwitchAccessibleName =
   | { ariaLabel: string; ariaLabelledBy?: never }
@@ -185,16 +187,42 @@ export interface ToastMessage {
   id: string;
   text: string;
   tone?: 'ok' | 'info' | 'warn' | 'danger';
+  source?: string;
 }
 
 interface RenderedToast extends ToastMessage {
   exiting: boolean;
 }
 
-export const ToastStack: React.FC<{ toasts: ToastMessage[] }> = ({ toasts }) => {
+export interface ToastStackProps {
+  toasts: ToastMessage[];
+  onDismiss?: (id: string) => void;
+  onPause?: (id: string) => void;
+  onResume?: (id: string) => void;
+  copyLabel?: string;
+  copiedLabel?: string;
+  dismissLabel?: string;
+}
+
+export const ToastStack: React.FC<ToastStackProps> = ({
+  toasts,
+  onDismiss,
+  onPause,
+  onResume,
+  copyLabel = 'Copy',
+  copiedLabel = 'Copied',
+  dismissLabel = 'Dismiss',
+}) => {
   const [rendered, setRendered] = useState<RenderedToast[]>(() =>
     toasts.map((t) => ({ ...t, exiting: false })),
   );
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!copiedId) return;
+    const timer = window.setTimeout(() => setCopiedId(null), 1200);
+    return () => window.clearTimeout(timer);
+  }, [copiedId]);
 
   useEffect(() => {
     const reduced = isReducedMotionActive();
@@ -233,17 +261,59 @@ export const ToastStack: React.FC<{ toasts: ToastMessage[] }> = ({ toasts }) => 
 
   if (rendered.length === 0) return null;
   return (
-    <div className="toast-stack" aria-live="polite">
-      {rendered.map((item) => (
-        <div
-          key={item.id}
-          className={`ui-toast anim-toast tone-${item.tone ?? 'info'} ${item.exiting ? 'is-exiting' : 'is-open'}`}
-          aria-hidden={item.exiting ? 'true' : undefined}
-        >
-          <span className={`toast-dot tone-${item.tone ?? 'info'}`} />
-          <span>{item.text}</span>
-        </div>
-      ))}
+    <div className="toast-stack">
+      {rendered.map((item) => {
+        const tone = item.tone ?? 'info';
+        const isDanger = tone === 'danger';
+        const isCopied = copiedId === item.id;
+        return (
+          <div
+            key={item.id}
+            role={isDanger ? 'alert' : 'status'}
+            aria-live={isDanger ? 'assertive' : 'polite'}
+            aria-atomic="true"
+            className={`ui-toast anim-toast tone-${tone} ${item.exiting ? 'is-exiting' : 'is-open'}`}
+            aria-hidden={item.exiting ? 'true' : undefined}
+            onMouseEnter={() => onPause?.(item.id)}
+            onMouseLeave={() => onResume?.(item.id)}
+            onFocus={() => onPause?.(item.id)}
+            onBlur={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                onResume?.(item.id);
+              }
+            }}
+          >
+            <span className={`toast-dot tone-${tone}`} />
+            <span className="ui-toast-text">{item.text}</span>
+            <div className="ui-toast-actions">
+              <button
+                type="button"
+                className="ui-toast-btn"
+                title={isCopied ? copiedLabel : copyLabel}
+                aria-label={isCopied ? copiedLabel : copyLabel}
+                onClick={() => {
+                  void copyTextToClipboard(item.text).then((ok) => {
+                    if (ok) setCopiedId(item.id);
+                  });
+                }}
+              >
+                {isCopied ? <Check size={12} /> : <Copy size={12} />}
+              </button>
+              {onDismiss && (
+                <button
+                  type="button"
+                  className="ui-toast-btn"
+                  title={dismissLabel}
+                  aria-label={dismissLabel}
+                  onClick={() => onDismiss(item.id)}
+                >
+                  <X size={12} />
+                </button>
+              )}
+            </div>
+          </div>
+        );
+      })}
     </div>
   );
 };

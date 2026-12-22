@@ -60,6 +60,7 @@ import {
   validateClientTmuxSocketName,
 } from '../lib/tmuxHelpers';
 import type { I18nKey } from '../lib/i18n';
+import { Dialog } from './ui/Dialog';
 import {
   applyGroupDefaultsToMembers,
   applySshConfigImport,
@@ -2611,11 +2612,15 @@ export const HostsView: React.FC<HostsViewProps> = ({
 
       {/* Host Create / Edit Modal */}
       {hostModalOpen && (
-        <div className="modal-backdrop" onMouseDown={() => setHostModalOpen(false)}>
-          <div className="modal-card modal-lg" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          onClose={() => setHostModalOpen(false)}
+          ariaLabelledBy="hosts-edit-modal-title"
+          cardClassName="modal-card modal-lg"
+        >
             <form onSubmit={(e) => void handleSaveHost(e)}>
               <div className="modal-header">
-                <h3>{editingHostId ? t('hosts.edit') : t('hosts.newHost')}</h3>
+                <h3 id="hosts-edit-modal-title">{editingHostId ? t('hosts.edit') : t('hosts.newHost')}</h3>
                 <button
                   type="button"
                   className="icon-btn"
@@ -3228,17 +3233,20 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 </button>
               </div>
             </form>
-          </div>
-        </div>
+        </Dialog>
       )}
 
       {/* Group Create / Edit Modal with Unified Auth (Username / Password / SSH Key / Agent) */}
       {groupModalOpen && (
-        <div className="modal-backdrop" onMouseDown={() => setGroupModalOpen(false)}>
-          <div className="modal-card modal-md" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          onClose={() => setGroupModalOpen(false)}
+          ariaLabelledBy="hosts-group-modal-title"
+          cardClassName="modal-card modal-md"
+        >
             <form onSubmit={(e) => void handleSaveGroup(e)}>
               <div className="modal-header">
-                <h3>{editingGroupId ? `${t('hosts.editGroup')} — ${gLabel}` : t('hosts.newGroup')}</h3>
+                <h3 id="hosts-group-modal-title">{editingGroupId ? `${t('hosts.editGroup')} — ${gLabel}` : t('hosts.newGroup')}</h3>
                 <button
                   type="button"
                   className="icon-btn"
@@ -3556,16 +3564,19 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 </button>
               </div>
             </form>
-          </div>
-        </div>
+        </Dialog>
       )}
 
       {/* Jump Chains Manager Modal (§6.8) */}
       {chainsOpen && (
-        <div className="modal-backdrop" onMouseDown={() => setChainsOpen(false)}>
-          <div className="modal-card modal-lg" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          onClose={() => setChainsOpen(false)}
+          ariaLabelledBy="hosts-chains-modal-title"
+          cardClassName="modal-card modal-lg"
+        >
             <div className="modal-header">
-              <h3>{t('chains.title')}</h3>
+              <h3 id="hosts-chains-modal-title">{t('chains.title')}</h3>
               <button className="icon-btn" onClick={() => setChainsOpen(false)}>
                 <X size={14} />
               </button>
@@ -3744,16 +3755,19 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 </div>
               </form>
             </div>
-          </div>
-        </div>
+        </Dialog>
       )}
 
       {/* ~/.ssh/config Import Wizard Modal */}
       {importOpen && (
-        <div className="modal-backdrop" onMouseDown={() => setImportOpen(false)}>
-          <div className="modal-card modal-lg" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          onClose={() => setImportOpen(false)}
+          ariaLabelledBy="hosts-import-modal-title"
+          cardClassName="modal-card modal-lg"
+        >
             <div className="modal-header">
-              <h3>{t('import.title')}</h3>
+              <h3 id="hosts-import-modal-title">{t('import.title')}</h3>
               <button className="icon-btn" onClick={() => setImportOpen(false)}>
                 <X size={14} />
               </button>
@@ -3950,16 +3964,19 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 {t('import.apply')}
               </button>
             </div>
-          </div>
-        </div>
+        </Dialog>
       )}
 
       {/* Termius CSV One-Click Import Modal */}
       {termiusOpen && (
-        <div className="modal-backdrop" onMouseDown={() => setTermiusOpen(false)}>
-          <div className="modal-card modal-lg" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          onClose={() => setTermiusOpen(false)}
+          ariaLabelledBy="hosts-termius-modal-title"
+          cardClassName="modal-card modal-lg"
+        >
             <div className="modal-header">
-              <h3>{t('data.termiusTitle')}</h3>
+              <h3 id="hosts-termius-modal-title">{t('data.termiusTitle')}</h3>
               <button className="icon-btn" onClick={() => setTermiusOpen(false)}>
                 <X size={14} />
               </button>
@@ -4098,16 +4115,20 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 {Object.values(termiusSelected).filter(Boolean).length})
               </button>
             </div>
-          </div>
-        </div>
+        </Dialog>
       )}
 
       {/* Batch Delete Confirmation Modal */}
       {batchDeleteConfirmOpen && (
-        <div className="modal-backdrop" onMouseDown={() => setBatchDeleteConfirmOpen(false)}>
-          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          role="alertdialog"
+          onClose={() => setBatchDeleteConfirmOpen(false)}
+          ariaLabelledBy="hosts-batch-delete-modal-title"
+          cardClassName="modal-card modal-sm"
+        >
             <div className="modal-header">
-              <h3>
+              <h3 id="hosts-batch-delete-modal-title">
                 {t('hosts.delete')} ({checkedHostIds.size})
               </h3>
               <button
@@ -4148,8 +4169,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 {t('hosts.delete')} ({checkedHostIds.size})
               </button>
             </div>
-          </div>
-        </div>
+        </Dialog>
       )}
 
       {/* Floating Right-Click Context Menu on Host Rows */}

@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { cleanup, fireEvent, render } from '@testing-library/react';
 import axe from 'axe-core';
+import type { IconButtonProps, SwitchProps } from './Controls';
 import { FormField, IconButton, Segmented, SettingRow, Switch } from './Controls';
 
 afterEach(() => {
@@ -118,15 +119,7 @@ describe('Shared UI primitives accessibility', () => {
   });
 
   it('enforces accessible name props at compile time', () => {
-    // Compile-time checks verified by `npm run typecheck`:
-    /* eslint-disable jsx-a11y/control-has-associated-label */
-    // @ts-expect-error Switch requires either ariaLabel or ariaLabelledBy
-    const invalidSwitch = <Switch checked={false} onChange={() => {}} />;
-    // @ts-expect-error IconButton requires label
-    const invalidIconButton = <IconButton><span /></IconButton>;
-    /* eslint-enable jsx-a11y/control-has-associated-label */
-
-    expect(invalidSwitch).toBeTruthy();
-    expect(invalidIconButton).toBeTruthy();
+    expectTypeOf({ checked: false, onChange: () => {} }).not.toMatchTypeOf<SwitchProps>();
+    expectTypeOf({ children: <span /> }).not.toMatchTypeOf<IconButtonProps>();
   });
 });

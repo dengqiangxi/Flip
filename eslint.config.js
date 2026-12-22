@@ -4,9 +4,6 @@ import jsxA11y from 'eslint-plugin-jsx-a11y';
 export default [
   {
     files: ['src/components/**/*.{ts,tsx}'],
-    linterOptions: {
-      reportUnusedDisableDirectives: 'off',
-    },
     languageOptions: {
       parser: tsParser,
       parserOptions: {
@@ -19,13 +16,6 @@ export default [
     },
     plugins: {
       'jsx-a11y': jsxA11y,
-      'react-hooks': {
-        rules: {
-          'exhaustive-deps': {
-            create: () => ({}),
-          },
-        },
-      },
     },
     rules: {
       'jsx-a11y/label-has-associated-control': [

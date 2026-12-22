@@ -33,6 +33,7 @@ import type {
   TempProtectionUnlockStatus,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import { Dialog } from './ui/Dialog';
 import {
   getSftpTempUnlock,
   grantSftpTempUnlock,
@@ -114,8 +115,10 @@ export const SftpView: React.FC<SftpViewProps> = ({
 
   const [localPath, setLocalPath] = useState<string>(settings.sftp.defaultLocalDir ?? '');
   const [localEntries, setLocalEntries] = useState<SftpEntry[]>([]);
+  const [localLoading, setLocalLoading] = useState<boolean>(false);
   const [remotePath, setRemotePath] = useState<string>('/');
   const [remoteEntries, setRemoteEntries] = useState<SftpEntry[]>([]);
+  const [remoteLoading, setRemoteLoading] = useState<boolean>(false);
 
   // Multi-select state for batch operations
   const [selectedLocalPaths, setSelectedLocalPaths] = useState<Set<string>>(new Set());
@@ -297,6 +300,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
 
   const refreshLocal = useCallback(
     async (targetPath?: string) => {
+      setLocalLoading(true);
       try {
         const res = await sftpListLocal(targetPath ?? (localPath || null));
         setLocalPath(res.path);
@@ -304,12 +308,15 @@ export const SftpView: React.FC<SftpViewProps> = ({
         setSelectedLocalPaths(new Set());
       } catch (err) {
         setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+      } finally {
+        setLocalLoading(false);
       }
     },
     [localPath],
   );
 
   const refreshRemote = useCallback(async (sftpId: string, path: string) => {
+    setRemoteLoading(true);
     try {
       const res = await sftpListRemote(sftpId, path);
       setRemotePath(res.path);
@@ -317,6 +324,8 @@ export const SftpView: React.FC<SftpViewProps> = ({
       setSelectedRemotePaths(new Set());
     } catch (err) {
       setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+    } finally {
+      setRemoteLoading(false);
     }
   }, []);
 
@@ -649,6 +658,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
     ) => {
       if (sourcePaths.length === 0) return;
       setErrorMsg(null);
+      setBusy(true);
       try {
         const conflicts = await sftpCheckConflicts(
           sftpId,
@@ -664,10 +674,14 @@ export const SftpView: React.FC<SftpViewProps> = ({
             conflicts,
             clearSelectionOnDone,
           });
+          setBusy(false);
           return;
         }
-      } catch {
-        // If conflict precheck fails transiently, proceed with atomic transfer (backend still guards safety)
+      } catch (err) {
+        const detail = (err as FlipErrorPayload)?.detail || String(err);
+        setErrorMsg(`Conflict check failed: ${detail}. Transfer stopped to prevent overwrite.`);
+        setBusy(false);
+        return;
       }
       await executeTransfers(
         sftpId,
@@ -1113,8 +1127,44 @@ export const SftpView: React.FC<SftpViewProps> = ({
         </div>
       )}
 
-      {errorMsg && <div className="banner-error">{errorMsg}</div>}
-      {infoMsg && <div className="banner-info">{infoMsg}</div>}
+      {errorMsg && (
+        <div
+          className="banner-error"
+          role="alert"
+          style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}
+        >
+          <span>{errorMsg}</span>
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label={t('sftp.dismissError')}
+            title={t('pane.close')}
+            onClick={() => setErrorMsg(null)}
+            style={{ flexShrink: 0 }}
+          >
+            <X size={13} />
+          </button>
+        </div>
+      )}
+      {infoMsg && (
+        <div
+          className="banner-info"
+          role="status"
+          style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}
+        >
+          <span>{infoMsg}</span>
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label={t('sftp.dismissNotice')}
+            title={t('pane.close')}
+            onClick={() => setInfoMsg(null)}
+            style={{ flexShrink: 0 }}
+          >
+            <X size={13} />
+          </button>
+        </div>
+      )}
 
       <div className="sftp-dual-grid">
         {/* Local Pane */}
@@ -1190,6 +1240,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
                 className="icon-btn sftp-bar-icon"
                 label={t('sftp.refresh')}
                 title={t('sftp.refresh')}
+                disabled={localLoading}
                 onClick={() => void refreshLocal(localPath)}
               >
                 <RefreshCw size={12} />
@@ -1197,8 +1248,29 @@ export const SftpView: React.FC<SftpViewProps> = ({
             </div>
           </div>
 
-          <div className="sftp-file-list">
-            {localEntries.map((entry) => {
+          <div className="sftp-file-list" aria-busy={localLoading}>
+            {localLoading && localEntries.length === 0 ? (
+              <div className="empty-state muted-text" role="status">
+                {t('sftp.loading')}
+              </div>
+            ) : !localLoading && localEntries.length === 0 ? (
+              <div className="empty-state muted-text">{t('sftp.emptyDir')}</div>
+            ) : (
+              <>
+                {localLoading && (
+                  <div
+                    className="muted-text"
+                    role="status"
+                    style={{
+                      padding: '6px 10px',
+                      fontSize: 11.5,
+                      borderBottom: '1px solid var(--ui-border)',
+                    }}
+                  >
+                    {t('sftp.loading')}
+                  </div>
+                )}
+                {localEntries.map((entry) => {
               const checked = selectedLocalPaths.has(entry.path);
               return (
                 <div
@@ -1241,6 +1313,8 @@ export const SftpView: React.FC<SftpViewProps> = ({
                 </div>
               );
             })}
+              </>
+            )}
           </div>
         </section>
 
@@ -1380,6 +1454,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
                   className="icon-btn sftp-bar-icon"
                   label={t('sftp.refresh')}
                   title={t('sftp.refresh')}
+                  disabled={remoteLoading}
                   onClick={() => void refreshRemote(activeSftp.sftpId, remotePath)}
                 >
                   <RefreshCw size={12} />
@@ -1391,8 +1466,29 @@ export const SftpView: React.FC<SftpViewProps> = ({
           {!activeSftp ? (
             <div className="empty-state">{t('sftp.emptySessions')}</div>
           ) : (
-            <div className="sftp-file-list">
-              {remoteEntries.map((entry) => {
+            <div className="sftp-file-list" aria-busy={remoteLoading}>
+              {remoteLoading && remoteEntries.length === 0 ? (
+                <div className="empty-state muted-text" role="status">
+                  {t('sftp.loading')}
+                </div>
+              ) : !remoteLoading && remoteEntries.length === 0 ? (
+                <div className="empty-state muted-text">{t('sftp.emptyDir')}</div>
+              ) : (
+                <>
+                  {remoteLoading && (
+                    <div
+                      className="muted-text"
+                      role="status"
+                      style={{
+                        padding: '6px 10px',
+                        fontSize: 11.5,
+                        borderBottom: '1px solid var(--ui-border)',
+                      }}
+                    >
+                      {t('sftp.loading')}
+                    </div>
+                  )}
+                  {remoteEntries.map((entry) => {
                 const checked = selectedRemotePaths.has(entry.path);
                 return (
                   <div
@@ -1475,6 +1571,8 @@ export const SftpView: React.FC<SftpViewProps> = ({
                   </div>
                 );
               })}
+                </>
+              )}
             </div>
           )}
 
@@ -1633,58 +1731,87 @@ export const SftpView: React.FC<SftpViewProps> = ({
                     !(tr.error && tr.error.includes('SFTP_REPLACE_OUTCOME_UNKNOWN')),
                 );
                 return (
-                  <div key={tr.transferId} className="sftp-transfer-row">
-                    <span className="pill-badge">
-                      {tr.direction === 'upload' ? '↑ UP' : '↓ DN'}
-                    </span>
-                    <span className="mono truncate">{tr.remotePath}</span>
-                    <div className="progress-track">
-                      <div className="progress-fill" style={{ width: `${pct}%` }} />
-                    </div>
-                    <span className="muted-text" title={tr.error ?? undefined}>
-                      {formatBytes(tr.bytesTransferred)} / {formatBytes(tr.totalBytes)} ({tr.status})
-                      {tr.resumedFromBytes && tr.resumedFromBytes > 0
-                        ? ` · ${t('sftp.resumedFrom')} ${formatBytes(tr.resumedFromBytes)}`
-                        : ''}
-                    </span>
-                    {tr.status === 'running' && (
-                      <button
-                        className="btn-danger-ghost btn-xs"
-                        onClick={() => void sftpCancelTransfer(tr.transferId)}
-                      >
-                        {t('sftp.cancel')}
-                      </button>
-                    )}
-                    {isResumableFailure && tr.checkpointId && (
-                      <>
+                  <div
+                    key={tr.transferId}
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 4,
+                      ...(tr.status === 'failed'
+                        ? {
+                            padding: '4px 6px',
+                            borderRadius: 6,
+                            background: 'rgba(248, 81, 73, 0.08)',
+                          }
+                        : {}),
+                    }}
+                  >
+                    <div className="sftp-transfer-row">
+                      <span className="pill-badge">
+                        {tr.direction === 'upload' ? '↑ UP' : '↓ DN'}
+                      </span>
+                      <span className="mono truncate">{tr.remotePath}</span>
+                      <div className="progress-track">
+                        <div className="progress-fill" style={{ width: `${pct}%` }} />
+                      </div>
+                      <span className="muted-text">
+                        {formatBytes(tr.bytesTransferred)} / {formatBytes(tr.totalBytes)} ({tr.status})
+                        {tr.resumedFromBytes && tr.resumedFromBytes > 0
+                          ? ` · ${t('sftp.resumedFrom')} ${formatBytes(tr.resumedFromBytes)}`
+                          : ''}
+                      </span>
+                      {tr.status === 'running' && (
                         <button
-                          className="btn-primary btn-xs"
-                          disabled={busy}
-                          onClick={() => void handleResumeCheckpoint(tr.checkpointId!, tr.sftpId)}
+                          className="btn-danger-ghost btn-xs"
+                          onClick={() => void sftpCancelTransfer(tr.transferId)}
                         >
-                          <RefreshCw size={11} /> {t('sftp.resumeTransfer')}
-                        </button>
-                        <button
-                          className="btn-ghost btn-xs"
-                          disabled={busy}
-                          onClick={() => void handleDiscardAndRestart(tr)}
-                        >
-                          {t('sftp.discardAndRestart')}
-                        </button>
-                      </>
-                    )}
-                    {!isResumableFailure &&
-                      (tr.status === 'failed' || tr.status === 'cancelled') &&
-                      !(tr.error && tr.error.includes('SFTP_REPLACE_OUTCOME_UNKNOWN')) &&
-                      canActOnSession && (
-                        <button
-                          className="btn-secondary btn-xs"
-                          disabled={busy}
-                          onClick={() => void handleRetryTransfer(tr)}
-                        >
-                          <RefreshCw size={11} /> {t('sftp.retryTransfer')}
+                          {t('sftp.cancel')}
                         </button>
                       )}
+                      {isResumableFailure && tr.checkpointId && (
+                        <>
+                          <button
+                            className="btn-primary btn-xs"
+                            disabled={busy}
+                            onClick={() => void handleResumeCheckpoint(tr.checkpointId!, tr.sftpId)}
+                          >
+                            <RefreshCw size={11} /> {t('sftp.resumeTransfer')}
+                          </button>
+                          <button
+                            className="btn-ghost btn-xs"
+                            disabled={busy}
+                            onClick={() => void handleDiscardAndRestart(tr)}
+                          >
+                            {t('sftp.discardAndRestart')}
+                          </button>
+                        </>
+                      )}
+                      {!isResumableFailure &&
+                        (tr.status === 'failed' || tr.status === 'cancelled') &&
+                        !(tr.error && tr.error.includes('SFTP_REPLACE_OUTCOME_UNKNOWN')) &&
+                        canActOnSession && (
+                          <button
+                            className="btn-secondary btn-xs"
+                            disabled={busy}
+                            onClick={() => void handleRetryTransfer(tr)}
+                          >
+                            <RefreshCw size={11} /> {t('sftp.retryTransfer')}
+                          </button>
+                        )}
+                    </div>
+                    {tr.error && (
+                      <div
+                        className="text-danger"
+                        role="alert"
+                        style={{
+                          fontSize: 11.5,
+                          paddingLeft: 4,
+                          wordBreak: 'break-word',
+                        }}
+                      >
+                        {tr.error}
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -1750,28 +1877,53 @@ export const SftpView: React.FC<SftpViewProps> = ({
       )}
 
       {/* Built-in Lightweight Text/Code Editor Modal */}
-      {editorTarget && (
-        <SftpEditorModal
-          sftpId={editorTarget.sftpId}
-          remotePath={editorTarget.remotePath}
-          t={t}
-          onSaved={(savedPath) => {
-            setInfoMsg(`${t('sftp.editorSaved')}: ${savedPath}`);
-            if (activeSftp) {
-              void refreshRemote(activeSftp.sftpId, remotePath);
-            }
-          }}
-          onClose={() => setEditorTarget(null)}
-        />
-      )}
+      {editorTarget && (() => {
+        const editorSession =
+          sftpSessions.find((s) => s.sftpId === editorTarget.sftpId) ?? activeSftp;
+        const editorHost = editorSession?.hostId
+          ? (hosts.find((h) => h.id === editorSession.hostId) ?? null)
+          : null;
+        const editorProtectionMode =
+          editorHost?.effectiveProtectionMode ?? activeSftpProtection;
+        return (
+          <SftpEditorModal
+            sftpId={editorTarget.sftpId}
+            remotePath={editorTarget.remotePath}
+            protectionMode={editorProtectionMode}
+            t={t}
+            onSaved={(savedPath) => {
+              setInfoMsg(`${t('sftp.editorSaved')}: ${savedPath}`);
+              if (activeSftp) {
+                void refreshRemote(activeSftp.sftpId, remotePath);
+              }
+            }}
+            onClose={() => {
+              setEditorTarget(null);
+              if (activeSftp && isActiveSftpProtected) {
+                void getSftpTempUnlock(activeSftp.sftpId)
+                  .then((st) => {
+                    setSftpUnlock(st);
+                    setSftpUnlockRemaining(st?.remainingSecs ?? 0);
+                  })
+                  .catch(() => {});
+              }
+            }}
+          />
+        );
+      })()}
 
       {/* In-app SFTP Action Modal (mkdir / rename / chmod / delete / batchDelete) */}
       {actionDialog && (
-        <div className="modal-backdrop" onMouseDown={() => setActionDialog(null)}>
-          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          role={actionDialog.kind === 'delete' || actionDialog.kind === 'batchDelete' ? 'alertdialog' : 'dialog'}
+          onClose={() => setActionDialog(null)}
+          ariaLabelledBy="sftp-action-modal-title"
+          cardClassName="modal-card modal-sm"
+        >
             <form onSubmit={(e) => void handleConfirmActionDialog(e)}>
               <div className="modal-header">
-                <h3>
+                <h3 id="sftp-action-modal-title">
                   {actionDialog.kind === 'mkdir'
                     ? t('sftp.mkdir')
                     : actionDialog.kind === 'rename'
@@ -1843,19 +1995,19 @@ export const SftpView: React.FC<SftpViewProps> = ({
                 </button>
               </div>
             </form>
-          </div>
-        </div>
+        </Dialog>
       )}
 
       {/* Pre-Transfer Conflict Resolution Modal */}
       {pendingConflictTransfer && (
-        <div
-          className="modal-backdrop"
-          onMouseDown={() => setPendingConflictTransfer(null)}
+        <Dialog
+          open
+          onClose={() => setPendingConflictTransfer(null)}
+          ariaLabelledBy="sftp-conflict-transfer-title"
+          cardClassName="modal-card"
         >
-          <div className="modal-card" onMouseDown={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <h3>{t('sftp.conflictModalTitle')}</h3>
+              <h3 id="sftp-conflict-transfer-title">{t('sftp.conflictModalTitle')}</h3>
               <IconButton
                 label={t('auth.cancel')}
                 onClick={() => setPendingConflictTransfer(null)}
@@ -1943,16 +2095,20 @@ export const SftpView: React.FC<SftpViewProps> = ({
                 {t('sftp.conflictOverwrite')}
               </button>
             </div>
-          </div>
-        </div>
+        </Dialog>
       )}
 
       {/* Explicit Risk Confirmation Modal (Dev/Staging non-atomic fallback or non-Prod ownership change) */}
       {riskConfirm && (
-        <div className="modal-backdrop" onMouseDown={() => setRiskConfirm(null)}>
-          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          role="alertdialog"
+          onClose={() => setRiskConfirm(null)}
+          ariaLabelledBy="sftp-risk-confirm-title"
+          cardClassName="modal-card modal-sm"
+        >
             <div className="modal-header">
-              <h3 className="text-danger">
+              <h3 id="sftp-risk-confirm-title" className="text-danger">
                 {riskConfirm.kind === 'fallback'
                   ? t('sftp.riskFallbackTitle')
                   : t('sftp.riskOwnershipTitle')}
@@ -1991,16 +2147,20 @@ export const SftpView: React.FC<SftpViewProps> = ({
                 {t('sftp.riskProceed')}
               </button>
             </div>
-          </div>
-        </div>
+        </Dialog>
       )}
 
       {/* External Editor Conflict Modal */}
       {conflictEdit && (
-        <div className="modal-backdrop" onMouseDown={() => setConflictEdit(null)}>
-          <div className="modal-card" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          role="alertdialog"
+          onClose={() => setConflictEdit(null)}
+          ariaLabelledBy="sftp-conflict-edit-title"
+          cardClassName="modal-card"
+        >
             <div className="modal-header">
-              <h3>{t('sftp.conflictTitle')}</h3>
+              <h3 id="sftp-conflict-edit-title">{t('sftp.conflictTitle')}</h3>
             </div>
             <div className="modal-body">
               <p>{t('sftp.conflictDesc')}</p>
@@ -2020,8 +2180,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
                 {t('sftp.forceOverwrite')}
               </button>
             </div>
-          </div>
-        </div>
+        </Dialog>
       )}
     </div>
   );

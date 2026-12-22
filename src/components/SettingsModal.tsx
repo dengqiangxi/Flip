@@ -48,7 +48,12 @@ import type {
 import type { I18nKey } from '../lib/i18n';
 import { resolveAutocompleteMode } from '../lib/autocomplete';
 import { DEFAULT_HIGHLIGHT_SETTINGS } from '../lib/highlighter';
-import { DEFAULT_APPEARANCE, isLightTheme, UI_STYLE_PRESETS } from '../lib/theme';
+import {
+  DEFAULT_APPEARANCE,
+  isLightTheme,
+  solveThemeTokens,
+  UI_STYLE_PRESETS,
+} from '../lib/theme';
 import { FormField, IconButton, Segmented, SettingRow, Switch } from './ui/Controls';
 import {
   applyPuttyImport,
@@ -93,6 +98,7 @@ import { DEFAULT_MCP_SETTINGS, McpSettingsPanel } from './McpSettingsPanel';
 import { AiSettingsPanel } from './AiSettingsPanel';
 import { CustomLensesSettingsPanel } from './CustomLensesSettingsPanel';
 import { useAnimatedPresence } from '../lib/useAnimatedPresence';
+import { Dialog } from './ui/Dialog';
 
 export type SettingsTab =
   | 'terminal'
@@ -314,35 +320,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   }, [open, tab]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || !recordingAction) return;
     const onKey = (e: KeyboardEvent) => {
-      if (recordingAction) {
-        e.preventDefault();
-        e.stopPropagation();
-        if (e.key === 'Escape') {
-          setRecordingAction(null);
-          return;
-        }
-        const captured = captureShortcutFromEvent(e);
-        if (captured) {
-          const nextShortcuts = {
-            ...DEFAULT_SHORTCUTS,
-            ...(draft.shortcuts ?? {}),
-            [recordingAction]: captured,
-          };
-          setRecordingAction(null);
-          void commit({ ...draft, shortcuts: nextShortcuts });
-        }
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === 'Escape') {
+        setRecordingAction(null);
         return;
       }
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onClose();
+      const captured = captureShortcutFromEvent(e);
+      if (captured) {
+        const nextShortcuts = {
+          ...DEFAULT_SHORTCUTS,
+          ...(draft.shortcuts ?? {}),
+          [recordingAction]: captured,
+        };
+        setRecordingAction(null);
+        void commit({ ...draft, shortcuts: nextShortcuts });
       }
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [open, onClose, recordingAction, draft]);
+  }, [open, recordingAction, draft]);
 
   const shortcutConflicts = useMemo(
     () => findShortcutConflicts({ ...DEFAULT_SHORTCUTS, ...(draft.shortcuts ?? {}) }),
@@ -506,20 +505,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     : navTabs;
 
   return (
-    <div
-      className={`modal-backdrop anim-modal-backdrop is-${presence.phase}`}
-      aria-hidden={isExiting ? 'true' : undefined}
-      style={{ pointerEvents: isExiting ? 'none' : undefined }}
-      onMouseDown={() => {
-        if (!isExiting) onClose();
-      }}
+    <Dialog
+      open={open}
+      externalPhase={presence.phase}
+      onClose={onClose}
+      closeOnEscape={!recordingAction}
+      ariaLabelledBy="settings-modal-title"
+      cardClassName="modal-card modal-settings-2col"
     >
-      <div
-        className={`modal-card modal-settings-2col anim-modal-card is-${presence.phase}`}
-        onMouseDown={(e) => e.stopPropagation()}
-      >
         <div className="modal-header">
-          <h3>{t('settings.title')}</h3>
+          <h3 id="settings-modal-title">{t('settings.title')}</h3>
           <IconButton
             label={t('auth.cancel')}
             disabled={isExiting}
@@ -1523,6 +1518,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
 
               <div className="info-card form-grid">
+                <SettingRow
+                  label={t('appearance.highContrast')}
+                  description={<span className="muted-text">{t('appearance.highContrastDesc')}</span>}
+                >
+                  {(labelId) => (
+                    <Switch
+                      ariaLabelledBy={labelId}
+                      checked={Boolean(draft.appearance.highContrast)}
+                      onChange={(highContrast) =>
+                        void commit({
+                          ...draft,
+                          appearance: { ...draft.appearance, highContrast },
+                        })
+                      }
+                    />
+                  )}
+                </SettingRow>
                 <SettingRow label={t('appearance.uiDensity')}>
                   {(labelId) => (
                     <Segmented<UiDensity>
@@ -1740,27 +1752,35 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 {(() => {
                   const sel = themes.find((x) => x.id === draft.appearance.themeId);
                   if (!sel || sel.isBuiltin) return null;
+                  const solved = solveThemeTokens(sel, draft.appearance);
                   return (
-                    <button
-                      type="button"
-                      className="btn-ghost btn-xs text-danger"
-                      onClick={() => {
-                        void deleteCustomTheme(sel.id)
-                          .then(async () => {
-                            await onThemesReloaded();
-                            await commit({
-                              ...draft,
-                              appearance: { ...draft.appearance, themeId: 'flip-dark' },
-                            });
-                            setThemeMsg(`Deleted custom theme '${sel.name}'`);
-                          })
-                          .catch((err) =>
-                            setThemeErr((err as FlipErrorPayload)?.detail || String(err)),
-                          );
-                      }}
-                    >
-                      {t('themes.deleteCustom')}
-                    </button>
+                    <>
+                      {solved.wasAdjusted && (
+                        <span className="tag-pill" title={solved.adjustedKeys.join(', ')}>
+                          {t('appearance.autoAdjusted')}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        className="btn-ghost btn-xs text-danger"
+                        onClick={() => {
+                          void deleteCustomTheme(sel.id)
+                            .then(async () => {
+                              await onThemesReloaded();
+                              await commit({
+                                ...draft,
+                                appearance: { ...draft.appearance, themeId: 'flip-dark' },
+                              });
+                              setThemeMsg(`Deleted custom theme '${sel.name}'`);
+                            })
+                            .catch((err) =>
+                              setThemeErr((err as FlipErrorPayload)?.detail || String(err)),
+                            );
+                        }}
+                      >
+                        {t('themes.deleteCustom')}
+                      </button>
+                    </>
                   );
                 })()}
               </div>
@@ -3489,7 +3509,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             {t('settings.close')}
           </button>
         </div>
-      </div>
-    </div>
+    </Dialog>
   );
 };

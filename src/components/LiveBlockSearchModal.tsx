@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import type { ClusterLensKind, LiveBlockSearchHit } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import { Dialog } from './ui/Dialog';
 import { IconButton } from './ui/Controls';
 import { getLensDisplayTitle, getLensShortLabel } from '../lib/commandBlocks';
 import { searchLiveCommandBlocks } from '../lib/ipc';
@@ -121,26 +122,25 @@ export const LiveBlockSearchModal: React.FC<LiveBlockSearchModalProps> = ({
   };
 
   return (
-    <div className="modal-backdrop" onMouseDown={onClose}>
-      <div
-        className="modal-card live-search-modal"
-        onMouseDown={(e) => e.stopPropagation()}
-        onKeyDown={(e) => {
-          if (e.key === 'Escape') {
-            e.preventDefault();
-            onClose();
-          } else if (e.key === 'ArrowDown') {
-            e.preventDefault();
-            setSelectedIdx((i) => (hits.length === 0 ? 0 : (i + 1) % hits.length));
-          } else if (e.key === 'ArrowUp') {
-            e.preventDefault();
-            setSelectedIdx((i) => (hits.length === 0 ? 0 : (i - 1 + hits.length) % hits.length));
-          } else if (e.key === 'Enter' && hits[selectedIdx]) {
-            e.preventDefault();
-            choose(hits[selectedIdx]);
-          }
-        }}
-      >
+    <Dialog
+      open={open}
+      onClose={onClose}
+      ariaLabel={t('liveSearch.placeholder')}
+      cardClassName="modal-card live-search-modal"
+      initialFocusRef={inputRef}
+      onKeyDown={(e) => {
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          setSelectedIdx((i) => (hits.length === 0 ? 0 : (i + 1) % hits.length));
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          setSelectedIdx((i) => (hits.length === 0 ? 0 : (i - 1 + hits.length) % hits.length));
+        } else if (e.key === 'Enter' && hits[selectedIdx]) {
+          e.preventDefault();
+          choose(hits[selectedIdx]);
+        }
+      }}
+    >
         <div className="modal-header" style={{ padding: '10px 14px' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 1, minWidth: 0 }}>
             <Search size={15} aria-hidden="true" style={{ color: 'var(--ui-accent)', flexShrink: 0 }} />
@@ -314,7 +314,6 @@ export const LiveBlockSearchModal: React.FC<LiveBlockSearchModalProps> = ({
             })
           )}
         </div>
-      </div>
-    </div>
+    </Dialog>
   );
 };
