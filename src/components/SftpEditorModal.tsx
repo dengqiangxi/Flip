@@ -101,7 +101,7 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
     detail: string;
   } | null>(null);
   const [wordWrap, setWordWrap] = useState(false);
-  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const [confirmDiscard, setConfirmDiscard] = useState<'close' | 'reload' | null>(null);
   const [sftpUnlock, setSftpUnlock] = useState<TempProtectionUnlockStatus | null>(null);
   const [unlocking, setUnlocking] = useState(false);
 
@@ -171,7 +171,7 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
     setConflict(null);
     setRiskPrompt(null);
     setLastBackupPath(null);
-    setConfirmDiscard(false);
+    setConfirmDiscard(null);
     try {
       let res: RemoteTextFile;
       if (mode === 'local-preview') {
@@ -322,11 +322,20 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
 
   const attemptClose = useCallback(() => {
     if (isDirty) {
-      setConfirmDiscard(true);
+      setConfirmDiscard('close');
       return;
     }
     onClose();
   }, [isDirty, onClose]);
+
+  const attemptRefresh = useCallback(() => {
+    if (loading || saving) return;
+    if (isDirty) {
+      setConfirmDiscard('reload');
+      return;
+    }
+    void loadFile();
+  }, [loading, saving, isDirty, loadFile]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -338,7 +347,7 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
       } else if (e.key === 'Escape') {
         e.preventDefault();
         if (confirmDiscard) {
-          setConfirmDiscard(false);
+          setConfirmDiscard(null);
         } else {
           attemptClose();
         }
@@ -424,7 +433,7 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
               className="btn-ghost btn-xs"
               title={t('sftp.refresh')}
               disabled={loading || saving}
-              onClick={() => void loadFile()}
+              onClick={attemptRefresh}
             >
               <RefreshCw size={12} />
             </button>
@@ -598,6 +607,7 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
         {confirmDiscard && (
           <div
             className="warn-box"
+            role="alert"
             style={{
               margin: '8px 14px 0',
               display: 'flex',
@@ -607,25 +617,60 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
               fontSize: 12,
             }}
           >
-            <span>{t('sftp.editorUnsaved')} — discard changes and close?</span>
-            <div style={{ display: 'flex', gap: 6 }}>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <AlertTriangle size={14} />
+              {confirmDiscard === 'reload'
+                ? `${t('sftp.editorUnsaved')} — discard changes and reload?`
+                : `${t('sftp.editorUnsaved')} — discard changes and close?`}
+            </span>
+            <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
               <button
                 type="button"
                 className="btn-ghost btn-xs"
-                onClick={() => setConfirmDiscard(false)}
+                onClick={() => setConfirmDiscard(null)}
               >
                 {t('auth.cancel')}
               </button>
-              <button type="button" className="btn-danger btn-xs" onClick={onClose}>
-                {t('sftp.discard')}
-              </button>
+              {confirmDiscard === 'reload' ? (
+                <button
+                  type="button"
+                  className="btn-danger btn-xs"
+                  onClick={() => void loadFile()}
+                >
+                  Discard &amp; Reload
+                </button>
+              ) : (
+                <button type="button" className="btn-danger btn-xs" onClick={onClose}>
+                  {t('sftp.discard')}
+                </button>
+              )}
             </div>
           </div>
         )}
 
         {error && (
-          <div className="err-box" style={{ margin: '8px 14px 0' }}>
-            {error}
+          <div
+            className="err-box"
+            role="alert"
+            style={{
+              margin: '8px 14px 0',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+            }}
+          >
+            <span style={{ wordBreak: 'break-word' }}>{error}</span>
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="Dismiss error"
+              title="Dismiss"
+              onClick={() => setError(null)}
+              style={{ flexShrink: 0 }}
+            >
+              <X size={12} />
+            </button>
           </div>
         )}
 
