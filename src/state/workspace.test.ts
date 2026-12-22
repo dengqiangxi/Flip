@@ -450,3 +450,16 @@ describe('workspace split-tree operations', () => {
     expect(succeedingSave).toHaveBeenCalledTimes(1);
   });
 });
+
+it('saves a revert that arrives while a different snapshot is still being written', async () => {
+  const tracker: WorkspaceSaveTracker = { lastSavedJson: 'A', lastErrorToastAt: 0 };
+  let finish!: () => void;
+  const saveWorkspace = vi.fn().mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+  const first = persistWorkspaceSnapshot({ tracker, json: 'B', saveWorkspace });
+  const revert = persistWorkspaceSnapshot({ tracker, json: 'A', saveWorkspace });
+  expect(saveWorkspace).toHaveBeenCalledTimes(1);
+  finish();
+  await Promise.all([first, revert]);
+  expect(saveWorkspace.mock.calls.map(([json]) => json)).toEqual(['B', 'A']);
+  expect(tracker.lastSavedJson).toBe('A');
+});

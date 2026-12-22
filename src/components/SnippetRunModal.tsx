@@ -3,6 +3,7 @@ import { AlertTriangle, EyeOff, Play, Terminal, Trash2, X } from 'lucide-react';
 import type { EnvTag, SnippetRecord } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import { Dialog } from './ui/Dialog';
+import { IconButton, InlineBanner } from './ui/Controls';
 import {
   expandSnippetVariables,
   extractSnippetCustomVars,
@@ -126,9 +127,9 @@ export const SnippetRunModal: React.FC<SnippetRunModalProps> = ({
               {t('snippet.runModalTitle')}: {snippet.label}
             </span>
           </h3>
-          <button type="button" className="icon-btn" onClick={onClose}>
+          <IconButton label={t('pane.close')} title={t('pane.close')} onClick={onClose}>
             <X size={14} />
-          </button>
+          </IconButton>
         </div>
 
         <form
@@ -139,19 +140,27 @@ export const SnippetRunModal: React.FC<SnippetRunModalProps> = ({
         >
           <div className="modal-body form-grid">
             {broadcastTargetCount > 1 && (
-              <div className="warn-box" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <AlertTriangle size={15} style={{ flexShrink: 0, color: 'var(--ui-accent)' }} />
+              <InlineBanner
+                tone="warn"
+                className="warn-box"
+                style={{ display: 'flex', alignItems: 'center', gap: 8 }}
+                icon={<AlertTriangle size={15} style={{ flexShrink: 0, color: 'var(--ui-accent)' }} />}
+              >
                 <span>
                   {t('batch.snippetModalBroadcastWarn')} ({broadcastTargetCount})
                 </span>
-              </div>
+              </InlineBanner>
             )}
 
             {dangerous && (
-              <div className="warn-box" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <AlertTriangle size={15} style={{ flexShrink: 0, color: 'var(--ui-warn)' }} />
+              <InlineBanner
+                tone="warn"
+                className="warn-box"
+                style={{ display: 'flex', alignItems: 'center', gap: 8 }}
+                icon={<AlertTriangle size={15} style={{ flexShrink: 0, color: 'var(--ui-warn)' }} />}
+              >
                 <span>{t('snippet.dangerWarn')}</span>
-              </div>
+              </InlineBanner>
             )}
 
             {isPrivateTarget && (

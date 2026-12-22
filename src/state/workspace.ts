@@ -666,6 +666,7 @@ export function recoverLiveWindowLayout(
 export const WORKSPACE_SAVE_ERROR_TOAST_COOLDOWN_MS = 15_000;
 
 export interface WorkspaceSaveTracker {
+  pending?: Promise<boolean>;
   lastSavedJson: string | null;
   lastErrorToastAt: number;
 }
@@ -686,7 +687,19 @@ export interface PersistWorkspaceSnapshotOptions {
  * is left untouched so subsequent calls remain eligible to retry, and `onError`
  * is throttled (and skipped when `suppressToast` is true, e.g. on beforeunload).
  */
-export async function persistWorkspaceSnapshot({
+export async function persistWorkspaceSnapshot(options: PersistWorkspaceSnapshotOptions): Promise<boolean> {
+  const { tracker } = options;
+  // Compare against the last committed snapshot only after earlier writes finish.
+  while (tracker.pending) await tracker.pending;
+  tracker.pending = writeWorkspaceSnapshot(options);
+  try {
+    return await tracker.pending;
+  } finally {
+    delete tracker.pending;
+  }
+}
+
+async function writeWorkspaceSnapshot({
   tracker,
   json,
   saveWorkspace,

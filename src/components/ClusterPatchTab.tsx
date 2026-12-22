@@ -29,6 +29,7 @@ import {
   clusterVerifyUnknownPatch,
 } from '../lib/ipc';
 import { getManualRollbackStatusMeta, getPatchStatusMeta } from '../lib/clusterHelpers';
+import { InlineBanner } from './ui/Controls';
 
 interface ClusterPatchTabProps {
   isActive?: boolean;
@@ -281,8 +282,7 @@ export const ClusterPatchTab: React.FC<ClusterPatchTabProps> = ({
   return (
     <div className="cluster-body" style={isActive ? undefined : { display: 'none' }}>
       {targetMode === 'sessions' && (
-        <div className="cluster-warn-banner">
-          <AlertTriangle size={14} />
+        <InlineBanner tone="warn" className="cluster-warn-banner" icon={<AlertTriangle size={14} />}>
           <span>{t('cluster.patchHostModeHint')}</span>
           <button
             type="button"
@@ -292,7 +292,7 @@ export const ClusterPatchTab: React.FC<ClusterPatchTabProps> = ({
           >
             {t('cluster.targetByGroup')}
           </button>
-        </div>
+        </InlineBanner>
       )}
 
       {/* Patch Form */}
@@ -367,7 +367,7 @@ export const ClusterPatchTab: React.FC<ClusterPatchTabProps> = ({
           <label className="cluster-field">
             <span>{t('cluster.strategy')}</span>
             <select
-              className="cluster-select"
+              className="ui-select ui-select-sm"
               value={strategy}
               onChange={(e) => {
                 const next = e.target.value as ClusterStrategy;
@@ -469,7 +469,7 @@ export const ClusterPatchTab: React.FC<ClusterPatchTabProps> = ({
         </div>
       </div>
 
-      {patchError && <div className="error-banner">{patchError}</div>}
+      {patchError && <InlineBanner tone="error" className="error-banner">{patchError}</InlineBanner>}
 
       {/* STAGE 2: PREPARED PATCH PREVIEW & MULTI-DIFF APPROVAL */}
       {prepared && (
@@ -565,13 +565,12 @@ export const ClusterPatchTab: React.FC<ClusterPatchTabProps> = ({
           )}
 
           {prepared.failedPrecheckHosts.length > 0 && (
-            <div className="cluster-warn-banner">
-              <AlertTriangle size={13} />
+            <InlineBanner tone="warn" className="cluster-warn-banner" icon={<AlertTriangle size={13} />}>
               <span>
                 Skipped precheck failures ({prepared.failedPrecheckHosts.length}):{' '}
                 {prepared.failedPrecheckHosts.map((f) => `${f.hostLabel} (${f.error})`).join('; ')}
               </span>
-            </div>
+            </InlineBanner>
           )}
 
           {/* Diff Groups */}
@@ -655,7 +654,7 @@ export const ClusterPatchTab: React.FC<ClusterPatchTabProps> = ({
                       </td>
                       <td>
                         {r.error ? (
-                          <div className="cell-error">{r.error}</div>
+                          <InlineBanner tone="error" className="cell-error">{r.error}</InlineBanner>
                         ) : r.verifyExitCode != null ? (
                           <span className="mono cell-sub">verify exit {r.verifyExitCode}</span>
                         ) : (

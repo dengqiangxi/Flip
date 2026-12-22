@@ -217,7 +217,7 @@ describe('ClusterView target cap feedback and history clear error handling', () 
       sessions[s.sessionId] = s;
     }
 
-    render(
+    const { rerender } = render(
       <ClusterView
         hosts={[]}
         groups={[]}
@@ -239,6 +239,13 @@ describe('ClusterView target cap feedback and history clear error handling', () 
     // Deselecting one session re-enables sess25
     fireEvent.click(screen.getByRole('button', { name: /ssh-01/ }));
     expect(screen.getByText(`${t('cluster.selectedTargets')}: 23`)).toBeTruthy();
+    expect(sess25.disabled).toBe(false);
+
+    fireEvent.click(screen.getByRole('button', { name: /ssh-01/ }));
+    expect(sess25.disabled).toBe(true);
+    const remaining = { ...sessions };
+    delete remaining[makeSession(1).sessionId];
+    rerender(<ClusterView hosts={[]} groups={[]} sessions={remaining} t={t} onConnectHost={vi.fn()} />);
     expect(sess25.disabled).toBe(false);
   });
 
@@ -264,6 +271,8 @@ describe('ClusterView target cap feedback and history clear error handling', () 
     const historyToggle = await screen.findByRole('button', { name: `${t('cluster.history')} (1)` });
     fireEvent.click(historyToggle);
     fireEvent.click(screen.getByRole('button', { name: t('cluster.clearHistory') }));
+    expect(clusterClearHistory).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: t('confirm.clearAction') }));
 
     await waitFor(() => {
       expect(onNotify).toHaveBeenCalledWith('[E_HISTORY] Disk read-only', 'danger');
@@ -275,6 +284,7 @@ describe('ClusterView target cap feedback and history clear error handling', () 
     // Retry succeeds -> local history clears
     vi.mocked(clusterClearHistory).mockResolvedValueOnce(1);
     fireEvent.click(screen.getByRole('button', { name: t('cluster.clearHistory') }));
+    fireEvent.click(screen.getByRole('button', { name: t('confirm.clearAction') }));
     await waitFor(() => {
       expect(screen.getByRole('button', { name: `${t('cluster.history')} (0)` })).toBeTruthy();
     });

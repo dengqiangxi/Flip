@@ -30,6 +30,7 @@ import type {
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import { Dialog } from './ui/Dialog';
+import { IconButton } from './ui/Controls';
 import {
   aiExplainSelection,
   aiGenerateCommand,
@@ -250,8 +251,6 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
     };
   }, [open, aiEnabled, activeHandoff, selection, question, contextPayload]);
 
-  if (!open) return null;
-
   const buildAttachedToolResults = (
     outputs?: ExternalMcpToolCallResult[],
   ): AiToolResultInput[] =>
@@ -456,9 +455,9 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
             >
               <Settings size={14} />
             </button>
-            <button type="button" className="icon-btn" onClick={onClose}>
+            <IconButton label={t('pane.close')} title={t('pane.close')} onClick={onClose}>
               <X size={15} />
-            </button>
+            </IconButton>
           </div>
         </div>
 

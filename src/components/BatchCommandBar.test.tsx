@@ -85,6 +85,8 @@ describe('BatchCommandBar history clear error handling', () => {
 
     const clearBtn = await screen.findByTitle(t('batch.clearHistory'));
     fireEvent.click(clearBtn);
+    expect(clearCommandHistory).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: t('confirm.clearAction') }));
 
     await waitFor(() => {
       expect(onNotify).toHaveBeenCalledWith('SQLite busy', 'danger');
@@ -95,6 +97,7 @@ describe('BatchCommandBar history clear error handling', () => {
     // Subsequent successful clear empties history and hides the clear button
     vi.mocked(clearCommandHistory).mockResolvedValueOnce(2);
     fireEvent.click(clearBtn);
+    fireEvent.click(screen.getByRole('button', { name: t('confirm.clearAction') }));
 
     await waitFor(() => {
       expect(screen.queryByTitle(t('batch.clearHistory'))).toBeNull();

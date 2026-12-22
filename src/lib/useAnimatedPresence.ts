@@ -22,7 +22,7 @@ export function isReducedMotionActive(explicit?: boolean): boolean {
   }
   if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
     try {
-      if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      if ((motionQuery ?? window.matchMedia('(prefers-reduced-motion: reduce)')).matches) {
         return true;
       }
     } catch {
@@ -51,6 +51,41 @@ export function computeNextPresencePhase(
   return 'exiting';
 }
 
+// One subscription per window, even when each split pane owns several overlays.
+const motionListeners = new Set<() => void>();
+let motionQuery: MediaQueryList | undefined;
+let motionObserver: MutationObserver | undefined;
+
+function notifyMotionChange() {
+  motionListeners.forEach(listener => listener());
+}
+
+function subscribeToMotion(listener: () => void) {
+  motionListeners.add(listener);
+  if (motionListeners.size === 1) {
+    motionQuery = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+    motionQuery?.addEventListener('change', notifyMotionChange);
+    motionObserver = new MutationObserver(notifyMotionChange);
+    motionObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-reduce-motion'],
+    });
+  }
+  return () => {
+    motionListeners.delete(listener);
+    if (motionListeners.size !== 0) return;
+    motionQuery?.removeEventListener('change', notifyMotionChange);
+    motionQuery = undefined;
+    motionObserver?.disconnect();
+    motionObserver = undefined;
+  };
+}
+
+export function useReducedMotion(explicit?: boolean): boolean {
+  const reduced = React.useSyncExternalStore(subscribeToMotion, isReducedMotionActive, isReducedMotionActive);
+  return explicit === true || reduced;
+}
+
 /**
  * Zero-dependency presence hook enabling enter/exit transitions without unmounting
  * before exit animation completes, with synchronous bypass when reduceMotion is active (v0.6.1 M3).
@@ -60,7 +95,7 @@ export function useAnimatedPresence(
   options?: AnimatedPresenceOptions,
 ): AnimatedPresenceState {
   const exitMs = options?.exitMs ?? 140;
-  const reduced = isReducedMotionActive(options?.reduceMotion);
+  const reduced = useReducedMotion(options?.reduceMotion);
 
   const [phase, setPhase] = useState<AnimationPhase>(() =>
     open ? (reduced ? 'open' : 'entering') : 'closed',
