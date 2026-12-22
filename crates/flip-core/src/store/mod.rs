@@ -1100,6 +1100,33 @@ impl Store {
         self.conn.lock().unwrap()
     }
 
+    #[cfg(test)]
+    pub(crate) fn count_sql_queries<F, T>(&self, f: F) -> (usize, T)
+    where
+        F: FnOnce() -> T,
+    {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let count = Arc::new(AtomicUsize::new(0));
+        let count_cb = Arc::clone(&count);
+        {
+            let mut conn = self.conn.lock().unwrap();
+            let _ = conn.trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(move |_event: TraceEvent<'_>| {
+                    count_cb.fetch_add(1, Ordering::SeqCst);
+                }),
+            );
+        }
+        let result = f();
+        {
+            let mut conn = self.conn.lock().unwrap();
+            let _ = conn.trace_v2::<fn(TraceEvent<'_>)>(TraceEventCodes::empty(), None);
+        }
+        (count.load(Ordering::SeqCst), result)
+    }
+
     // ---- Encrypted named secrets (`secrets` table, §7.5/§7.6 v1.6) ----
 
     pub fn set_secret(&self, name: &str, value: &[u8]) -> FlipResult<()> {

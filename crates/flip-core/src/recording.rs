@@ -828,6 +828,38 @@ fn sha256_file(path: &Path) -> FlipResult<String> {
 // Store Queries, Decryption, Random Seek, asciicast v3 Export & Retention
 // =========================================================================
 
+fn session_log_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionLogRecord> {
+    let started_at: String = r.get(9)?;
+    let raw_ms: i64 = r.get::<_, Option<i64>>(15)?.unwrap_or(0);
+    let started_at_ms = if raw_ms > 0 {
+        raw_ms
+    } else {
+        started_at.parse::<i64>().unwrap_or(0).saturating_mul(1000)
+    };
+    Ok(SessionLogRecord {
+        id: r.get(0)?,
+        connection_id: r.get(1)?,
+        host_label: r.get(2)?,
+        file_name: r.get(3)?,
+        size: r.get::<_, i64>(4)?.max(0) as u64,
+        encrypted: r.get::<_, i64>(5)? != 0,
+        checksum: r.get(6)?,
+        command_count: r.get::<_, i64>(7)?.max(0) as u64,
+        status: r.get(8)?,
+        started_at,
+        ended_at: r.get(10)?,
+        session_kind: r
+            .get::<_, Option<String>>(11)?
+            .unwrap_or_else(|| "local".into()),
+        last_cwd: r.get(12)?,
+        command_preview: r.get(13)?,
+        recording_group_id: r.get(14)?,
+        started_at_ms,
+        host_id: r.get(16)?,
+        environment: r.get(17)?,
+    })
+}
+
 pub fn list_session_logs(store: &Store) -> FlipResult<Vec<SessionLogRecord>> {
     let conn = store.conn_lock();
     let mut stmt = conn
@@ -837,37 +869,7 @@ pub fn list_session_logs(store: &Store) -> FlipResult<Vec<SessionLogRecord>> {
         )
         .map_err(|e| FlipError::Storage(e.to_string()))?;
     let rows = stmt
-        .query_map([], |r| {
-            let started_at: String = r.get(9)?;
-            let raw_ms: i64 = r.get::<_, Option<i64>>(15)?.unwrap_or(0);
-            let started_at_ms = if raw_ms > 0 {
-                raw_ms
-            } else {
-                started_at.parse::<i64>().unwrap_or(0).saturating_mul(1000)
-            };
-            Ok(SessionLogRecord {
-                id: r.get(0)?,
-                connection_id: r.get(1)?,
-                host_label: r.get(2)?,
-                file_name: r.get(3)?,
-                size: r.get::<_, i64>(4)?.max(0) as u64,
-                encrypted: r.get::<_, i64>(5)? != 0,
-                checksum: r.get(6)?,
-                command_count: r.get::<_, i64>(7)?.max(0) as u64,
-                status: r.get(8)?,
-                started_at,
-                ended_at: r.get(10)?,
-                session_kind: r
-                    .get::<_, Option<String>>(11)?
-                    .unwrap_or_else(|| "local".into()),
-                last_cwd: r.get(12)?,
-                command_preview: r.get(13)?,
-                recording_group_id: r.get(14)?,
-                started_at_ms,
-                host_id: r.get(16)?,
-                environment: r.get(17)?,
-            })
-        })
+        .query_map([], session_log_from_row)
         .map_err(|e| FlipError::Storage(e.to_string()))?;
     let mut out = Vec::new();
     for r in rows {
@@ -927,10 +929,16 @@ pub fn delete_empty_session_logs(store: &Store, data_dir: &Path) -> FlipResult<u
 }
 
 pub fn get_session_log(store: &Store, log_id: &str) -> FlipResult<SessionLogRecord> {
-    list_session_logs(store)?
-        .into_iter()
-        .find(|l| l.id == log_id)
-        .ok_or_else(|| FlipError::NotFound(format!("session log not found: {log_id}")))
+    let conn = store.conn_lock();
+    conn.query_row(
+        "SELECT id, connection_id, host_label, file_name, size, encrypted, checksum, command_count, status, started_at, ended_at, session_kind, last_cwd, command_preview, recording_group_id, started_at_ms, host_id, environment
+         FROM session_logs WHERE id = ?1",
+        params![log_id],
+        session_log_from_row,
+    )
+    .optional()
+    .map_err(|e| FlipError::Storage(e.to_string()))?
+    .ok_or_else(|| FlipError::NotFound(format!("session log not found: {log_id}")))
 }
 
 pub fn load_session_key(store: &Store, log_id: &str) -> FlipResult<Zeroizing<[u8; 32]>> {
@@ -1709,10 +1717,69 @@ pub fn list_recording_groups(store: &Store) -> FlipResult<Vec<RecordingGroupReco
 }
 
 pub fn get_recording_group(store: &Store, group_id: &str) -> FlipResult<RecordingGroupRecord> {
-    list_recording_groups(store)?
-        .into_iter()
-        .find(|g| g.id == group_id)
-        .ok_or_else(|| FlipError::NotFound(format!("recording group not found: {group_id}")))
+    let conn = store.conn_lock();
+    let row: Option<(String, String, String, String, i64, Option<String>)> = conn
+        .query_row(
+            "SELECT id, title, layout_json, started_at, started_at_ms, ended_at
+             FROM recording_groups WHERE id = ?1",
+            params![group_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                    r.get::<_, Option<String>>(5)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+
+    let Some((id, title, layout_json, started_at, started_at_ms, ended_at)) = row else {
+        return Err(FlipError::NotFound(format!(
+            "recording group not found: {group_id}"
+        )));
+    };
+
+    let mut panes = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, connection_id, host_label, file_name, size, encrypted, checksum, command_count, status, started_at, ended_at, session_kind, last_cwd, command_preview, recording_group_id, started_at_ms, host_id, environment
+                 FROM session_logs WHERE recording_group_id = ?1
+                 ORDER BY started_at_ms DESC, started_at DESC, id DESC",
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![&id], session_log_from_row)
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        for r in rows {
+            panes.push(r.map_err(|e| FlipError::Storage(e.to_string()))?);
+        }
+    }
+
+    if panes.len() < 2 {
+        let _ = conn.execute(
+            "UPDATE session_logs SET recording_group_id = NULL WHERE recording_group_id = ?1",
+            params![&id],
+        );
+        let _ = conn.execute("DELETE FROM recording_groups WHERE id = ?1", params![&id]);
+        return Err(FlipError::NotFound(format!(
+            "recording group not found: {group_id}"
+        )));
+    }
+
+    Ok(assemble_recording_group(
+        id,
+        title,
+        layout_json,
+        started_at,
+        started_at_ms,
+        ended_at,
+        panes,
+    ))
 }
 
 pub fn rename_recording_group(
@@ -2711,6 +2778,103 @@ mod tests {
         assert_eq!(deleted, 2);
         assert!(list_recording_groups(&store).unwrap().is_empty());
         assert!(list_session_logs(&store).unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn get_recording_group_uses_direct_pk_lookup_and_cleans_orphans() {
+        let dir = std::env::temp_dir().join(format!("flip_rec_pk_test_{}", new_uuid_v7()));
+        let paths = FlipPaths::from_data_dir(dir.clone());
+        let store = Arc::new(Store::open(&paths, Arc::new(InMemoryKeychain::default())).unwrap());
+
+        // Missing ID returns NotFound in 1 query
+        let (q_missing, res_missing) =
+            store.count_sql_queries(|| get_recording_group(&store, "no-such-group"));
+        assert!(matches!(res_missing, Err(FlipError::NotFound(_))));
+        assert_eq!(q_missing, 1);
+
+        // Seed 3 recording groups (6 session logs total)
+        let mut group_ids = Vec::new();
+        for g_idx in 0..3 {
+            let mut m_ids = Vec::new();
+            for p_idx in 0..2 {
+                let mut rec = SessionRecorder::start_with_meta(
+                    Arc::clone(&store),
+                    &dir,
+                    &format!("sess-{g_idx}-{p_idx}"),
+                    &format!("host-{g_idx}-{p_idx}"),
+                    "ssh",
+                    Some("/tmp"),
+                    80,
+                    24,
+                    true,
+                    false,
+                )
+                .unwrap();
+                rec.record_output(b"ok\r\n", true).unwrap();
+                let meta = rec.finish(Some(0)).unwrap();
+                m_ids.push(meta.id);
+            }
+            let layout = serde_json::json!({
+                "kind": "split",
+                "direction": "horizontal",
+                "ratio": 0.5,
+                "first": { "kind": "pane", "logId": m_ids[0], "title": "p0" },
+                "second": { "kind": "pane", "logId": m_ids[1], "title": "p1" }
+            })
+            .to_string();
+            let grp = upsert_recording_group(
+                &store,
+                None,
+                &format!("group-{g_idx}"),
+                &layout,
+                &m_ids,
+            )
+            .unwrap();
+            group_ids.push(grp.id);
+        }
+
+        // Direct lookup executes exactly 2 queries (recording_groups PK + session_logs by recording_group_id)
+        let (q_get, loaded) =
+            store.count_sql_queries(|| get_recording_group(&store, &group_ids[1]).unwrap());
+        assert_eq!(loaded.id, group_ids[1]);
+        assert_eq!(loaded.pane_count, 2);
+        assert_eq!(q_get, 2);
+
+        // Orphan cleanup: unlink one pane directly so group has < 2 panes
+        let orphan_gid = &group_ids[0];
+        let surviving_pane_id = get_recording_group(&store, orphan_gid).unwrap().panes[0].id.clone();
+        {
+            let conn = store.conn_lock();
+            conn.execute(
+                "UPDATE session_logs SET recording_group_id = NULL WHERE id = ?1",
+                params![surviving_pane_id],
+            )
+            .unwrap();
+        }
+        let orphan_res = get_recording_group(&store, orphan_gid);
+        assert!(matches!(orphan_res, Err(FlipError::NotFound(_))));
+        // Verify orphan group row was deleted and remaining pane's recording_group_id was cleared
+        {
+            let conn = store.conn_lock();
+            let group_exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM recording_groups WHERE id = ?1",
+                    params![orphan_gid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(group_exists, 0);
+            let linked_panes: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM session_logs WHERE recording_group_id = ?1",
+                    params![orphan_gid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(linked_panes, 0);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
