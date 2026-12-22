@@ -8,6 +8,7 @@ import type {
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import { Dialog } from './ui/Dialog';
+import { InlineBanner } from './ui/Controls';
 import {
   getSftpTempUnlock,
   grantSftpTempUnlock,
@@ -523,7 +524,8 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
         </div>
 
         {needsGuardedSftpUnlock && sftpId && (
-          <div
+          <InlineBanner
+            tone="warn"
             className="warn-box"
             style={{
               margin: '8px 14px 0',
@@ -535,7 +537,7 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
             }}
           >
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-              <Shield size={13} />
+              <Shield size={13} aria-hidden="true" />
               {t('sftp.unlockNeededEdit')}
             </span>
             <button
@@ -554,10 +556,10 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
               }}
               style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 }}
             >
-              <Unlock size={11} />
+              <Unlock size={11} aria-hidden="true" />
               <span>{t('sftp.unlockForEdit')}</span>
             </button>
-          </div>
+          </InlineBanner>
         )}
 
         {lastBackupPath && (
@@ -567,7 +569,8 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
         )}
 
         {riskPrompt && (
-          <div
+          <InlineBanner
+            tone="error"
             className="warn-box"
             style={{
               margin: '8px 14px 0',
@@ -578,7 +581,7 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
             }}
           >
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600 }}>
-              <AlertTriangle size={14} />
+              <AlertTriangle size={14} aria-hidden="true" />
               <span>
                 {riskPrompt.kind === 'fallback'
                   ? t('sftp.riskFallbackTitle')
@@ -613,17 +616,18 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
                 {t('sftp.riskProceed')}
               </button>
             </div>
-          </div>
+          </InlineBanner>
         )}
 
         {file?.lossyUtf8 && (
-          <div className="warn-box" style={{ margin: '8px 14px 0', fontSize: 12 }}>
+          <InlineBanner tone="warn" className="warn-box" style={{ margin: '8px 14px 0', fontSize: 12 }}>
             ⚠ {t('sftp.editorLossyWarn')}
-          </div>
+          </InlineBanner>
         )}
 
         {conflict && (
-          <div
+          <InlineBanner
+            tone="error"
             className="warn-box"
             style={{
               margin: '8px 14px 0',
@@ -635,7 +639,7 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
             }}
           >
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-              <AlertTriangle size={14} />
+              <AlertTriangle size={14} aria-hidden="true" />
               {t('sftp.editorConflict')} ({conflict.originalSize} B → {conflict.remoteSize} B)
             </span>
             <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
@@ -656,13 +660,13 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
                 {t('sftp.editorForceOverwrite')}
               </button>
             </div>
-          </div>
+          </InlineBanner>
         )}
 
         {confirmDiscard && (
-          <div
+          <InlineBanner
+            tone="error"
             className="warn-box"
-            role="alert"
             style={{
               margin: '8px 14px 0',
               display: 'flex',
@@ -673,7 +677,7 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
             }}
           >
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-              <AlertTriangle size={14} />
+              <AlertTriangle size={14} aria-hidden="true" />
               {t(confirmDiscard === 'reload' ? 'sftp.confirmReload' : 'sftp.confirmClose')}
             </span>
             <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
@@ -698,7 +702,7 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
                 </button>
               )}
             </div>
-          </div>
+          </InlineBanner>
         )}
 
         {error && (

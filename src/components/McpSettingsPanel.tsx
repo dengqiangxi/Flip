@@ -17,7 +17,7 @@ import {
   type ProdAccessPolicy,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
-import { FormField, SettingRow, Switch } from './ui/Controls';
+import { FormField, InlineBanner, SettingRow, Switch } from './ui/Controls';
 import {
   clipboardWriteText,
   deleteNamedSecret,
@@ -554,7 +554,8 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
                   {!revoked && (
                     <>
                       {cl.policyCorrupted && (
-                        <div
+                        <InlineBanner
+                          tone="warn"
                           className="warn-box"
                           style={{
                             marginTop: 6,
@@ -586,7 +587,7 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
                           >
                             {t('mcp.policyCorruptedRepair')}
                           </button>
-                        </div>
+                        </InlineBanner>
                       )}
                       <div className="info-kv" style={{ marginTop: 6, marginBottom: 6 }}>
                         <span className="muted-text" style={{ fontSize: 11.5 }}>

@@ -30,6 +30,7 @@ import type {
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import { Dialog } from './ui/Dialog';
+import { IconButton } from './ui/Controls';
 import {
   aiExplainSelection,
   aiGenerateCommand,
@@ -250,8 +251,6 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
     };
   }, [open, aiEnabled, activeHandoff, selection, question, contextPayload]);
 
-  if (!open) return null;
-
   const buildAttachedToolResults = (
     outputs?: ExternalMcpToolCallResult[],
   ): AiToolResultInput[] =>
@@ -375,9 +374,17 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
 
   const handleCopyHandoffMarkdown = async () => {
     if (!activeHandoff?.markdown) return;
-    await clipboardWriteText(activeHandoff.markdown).catch(() => {});
-    setHandoffCopiedFlag(true);
-    window.setTimeout(() => setHandoffCopiedFlag(false), 1600);
+    try {
+      await clipboardWriteText(activeHandoff.markdown);
+      setError(null);
+      setHandoffCopiedFlag(true);
+      window.setTimeout(() => setHandoffCopiedFlag(false), 1600);
+    } catch (e) {
+      setHandoffCopiedFlag(false);
+      setError(
+        (e as FlipErrorPayload)?.detail || (e instanceof Error ? e.message : String(e)),
+      );
+    }
   };
 
   const previewDirty = Boolean(previewData && previewDraft !== previewData.userMessage);
@@ -405,9 +412,17 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
 
   const handleCopy = async (text: string) => {
     if (!text.trim()) return;
-    await clipboardWriteText(text).catch(() => {});
-    setCopiedFlag(true);
-    window.setTimeout(() => setCopiedFlag(false), 1600);
+    try {
+      await clipboardWriteText(text);
+      setError(null);
+      setCopiedFlag(true);
+      window.setTimeout(() => setCopiedFlag(false), 1600);
+    } catch (e) {
+      setCopiedFlag(false);
+      setError(
+        (e as FlipErrorPayload)?.detail || (e instanceof Error ? e.message : String(e)),
+      );
+    }
   };
 
   return (
@@ -440,9 +455,9 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
             >
               <Settings size={14} />
             </button>
-            <button type="button" className="icon-btn" onClick={onClose}>
+            <IconButton label={t('pane.close')} title={t('pane.close')} onClick={onClose}>
               <X size={15} />
-            </button>
+            </IconButton>
           </div>
         </div>
 
@@ -1057,8 +1072,12 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                 </>
               )}
 
-              {error && <div className="hint-text text-danger">{error}</div>}
             </>
+          )}
+          {error && (
+            <div className="hint-text text-danger" role="alert">
+              {error}
+            </div>
           )}
         </div>
     </Dialog>

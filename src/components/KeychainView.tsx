@@ -10,7 +10,10 @@ import type {
   SshKeyRecord,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import { useDirtyFields } from '../lib/actionGuard';
 import { Dialog } from './ui/Dialog';
+import { ConfirmDialog } from './ui/ConfirmDialog';
+import { InlineBanner } from './ui/Controls';
 import {
   clipboardWriteText,
   deleteIdentity,
@@ -94,8 +97,22 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
 
   const [busy, setBusy] = useState(false);
 
+  // Pending delete confirmation target
+  const [deleteTarget, setDeleteTarget] = useState<
+    | { kind: 'key'; item: SshKeyRecord }
+    | { kind: 'cert'; item: SshCertificateSummary }
+    | { kind: 'identity'; item: IdentityRecord }
+    | null
+  >(null);
+
+  const isGenDirty = useDirtyFields(genOpen, [genLabel, genType, !!genPassphrase]);
+  const isImpDirty = useDirtyFields(impOpen, [impLabel, impMode, impPath, !!impPem, !!impPassphrase]);
+  const isIdDirty = useDirtyFields(idOpen, [idLabel, idUsername, !!idPassword, idKeyId]);
+  const isCertDirty = useDirtyFields(certOpen, [certKeyId, certLabel, !!certBody]);
+
   const handleGenerateKey = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busy) return;
     setBusy(true);
     setErrorMsg(null);
     try {
@@ -117,6 +134,7 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
 
   const handleImportKey = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busy) return;
     setBusy(true);
     setErrorMsg(null);
     try {
@@ -141,6 +159,7 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
 
   const handleSaveIdentity = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busy) return;
     setBusy(true);
     setErrorMsg(null);
     const input: IdentityInput = {
@@ -168,6 +187,7 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
 
   const handleSaveCert = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busy) return;
     setBusy(true);
     setErrorMsg(null);
     try {
@@ -194,6 +214,11 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 className="btn-secondary"
                 onClick={() => {
                   setErrorMsg(null);
+                  setImpLabel('');
+                  setImpMode('file_ref');
+                  setImpPath('~/.ssh/id_ed25519');
+                  setImpPem('');
+                  setImpPassphrase('');
                   setImpOpen(true);
                 }}
               >
@@ -203,6 +228,9 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 className="btn-primary"
                 onClick={() => {
                   setErrorMsg(null);
+                  setGenLabel('');
+                  setGenType('ed25519');
+                  setGenPassphrase('');
                   setGenOpen(true);
                 }}
               >
@@ -214,8 +242,9 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
               className="btn-primary"
               disabled={sshKeys.length === 0}
               onClick={() => {
+                const nextKeyId = sshKeys[0]?.id ?? '';
                 setErrorMsg(null);
-                setCertKeyId(sshKeys[0]?.id ?? '');
+                setCertKeyId(nextKeyId);
                 setCertLabel('');
                 setCertBody('');
                 setCertOpen(true);
@@ -337,13 +366,7 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                   )}
                   <button
                     className="btn-ghost btn-xs text-danger"
-                    onClick={() =>
-                      void deleteSshKey(k.id)
-                        .then(onRefresh)
-                        .catch((err) =>
-                          setErrorMsg((err as FlipErrorPayload)?.detail || String(err)),
-                        )
-                    }
+                    onClick={() => setDeleteTarget({ kind: 'key', item: k })}
                   >
                     {t('hosts.delete')}
                   </button>
@@ -385,13 +408,7 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                   <div className="entity-card-actions">
                     <button
                       className="btn-ghost btn-xs text-danger"
-                      onClick={() =>
-                        void deleteSshCertificate(c.id)
-                          .then(reloadCerts)
-                          .catch((err) =>
-                            setErrorMsg((err as FlipErrorPayload)?.detail || String(err)),
-                          )
-                      }
+                      onClick={() => setDeleteTarget({ kind: 'cert', item: c })}
                     >
                       {t('hosts.delete')}
                     </button>
@@ -419,11 +436,12 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 <button
                   className="btn-ghost btn-xs"
                   onClick={() => {
+                    const nextKeyId = id.sshKeyId ?? '';
                     setEditingId(id.id);
                     setIdLabel(id.label);
                     setIdUsername(id.username);
                     setIdPassword('');
-                    setIdKeyId(id.sshKeyId ?? '');
+                    setIdKeyId(nextKeyId);
                     setIdOpen(true);
                   }}
                 >
@@ -431,13 +449,7 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 </button>
                 <button
                   className="btn-ghost btn-xs text-danger"
-                  onClick={() =>
-                    void deleteIdentity(id.id)
-                      .then(onRefresh)
-                      .catch((err) =>
-                        setErrorMsg((err as FlipErrorPayload)?.detail || String(err)),
-                      )
-                  }
+                  onClick={() => setDeleteTarget({ kind: 'identity', item: id })}
                 >
                   {t('hosts.delete')}
                 </button>
@@ -451,10 +463,17 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
       {genOpen && (
         <Dialog
           open
+          dirty={isGenDirty}
+          closeOnBackdrop={!busy}
+          closeOnEscape={!busy}
+          confirmDiscardMessage={t('sftp.confirmClose')}
+          confirmDiscardLabel={t('sftp.discard')}
+          keepEditingLabel={t('dialog.keepEditing')}
           onClose={() => setGenOpen(false)}
           ariaLabelledBy="keychain-gen-modal-title"
           cardClassName="modal-card modal-sm"
         >
+          {(_phase, requestClose) => (
             <form onSubmit={(e) => void handleGenerateKey(e)}>
               <div className="modal-header">
                 <h3 id="keychain-gen-modal-title">{t('keychain.generateKey')}</h3>
@@ -497,7 +516,8 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 <button
                   type="button"
                   className="btn-ghost"
-                  onClick={() => setGenOpen(false)}
+                  disabled={busy}
+                  onClick={requestClose}
                 >
                   {t('auth.cancel')}
                 </button>
@@ -506,6 +526,7 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 </button>
               </div>
             </form>
+          )}
         </Dialog>
       )}
 
@@ -513,10 +534,17 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
       {impOpen && (
         <Dialog
           open
+          dirty={isImpDirty}
+          closeOnBackdrop={!busy}
+          closeOnEscape={!busy}
+          confirmDiscardMessage={t('sftp.confirmClose')}
+          confirmDiscardLabel={t('sftp.discard')}
+          keepEditingLabel={t('dialog.keepEditing')}
           onClose={() => setImpOpen(false)}
           ariaLabelledBy="keychain-imp-modal-title"
           cardClassName="modal-card modal-sm"
         >
+          {(_phase, requestClose) => (
             <form onSubmit={(e) => void handleImportKey(e)}>
               <div className="modal-header">
                 <h3 id="keychain-imp-modal-title">{t('keychain.importKey')}</h3>
@@ -606,7 +634,8 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 <button
                   type="button"
                   className="btn-ghost"
-                  onClick={() => setImpOpen(false)}
+                  disabled={busy}
+                  onClick={requestClose}
                 >
                   {t('auth.cancel')}
                 </button>
@@ -615,6 +644,7 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 </button>
               </div>
             </form>
+          )}
         </Dialog>
       )}
 
@@ -622,10 +652,17 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
       {idOpen && (
         <Dialog
           open
+          dirty={isIdDirty}
+          closeOnBackdrop={!busy}
+          closeOnEscape={!busy}
+          confirmDiscardMessage={t('sftp.confirmClose')}
+          confirmDiscardLabel={t('sftp.discard')}
+          keepEditingLabel={t('dialog.keepEditing')}
           onClose={() => setIdOpen(false)}
           ariaLabelledBy="keychain-id-modal-title"
           cardClassName="modal-card modal-sm"
         >
+          {(_phase, requestClose) => (
             <form onSubmit={(e) => void handleSaveIdentity(e)}>
               <div className="modal-header">
                 <h3 id="keychain-id-modal-title">{editingId ? t('hosts.edit') : t('keychain.newIdentity')}</h3>
@@ -673,7 +710,8 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 <button
                   type="button"
                   className="btn-ghost"
-                  onClick={() => setIdOpen(false)}
+                  disabled={busy}
+                  onClick={requestClose}
                 >
                   {t('auth.cancel')}
                 </button>
@@ -682,16 +720,24 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 </button>
               </div>
             </form>
+          )}
         </Dialog>
       )}
       {/* Bind OpenSSH Certificate Modal */}
       {certOpen && (
         <Dialog
           open
+          dirty={isCertDirty}
+          closeOnBackdrop={!busy}
+          closeOnEscape={!busy}
+          confirmDiscardMessage={t('sftp.confirmClose')}
+          confirmDiscardLabel={t('sftp.discard')}
+          keepEditingLabel={t('dialog.keepEditing')}
           onClose={() => setCertOpen(false)}
           ariaLabelledBy="keychain-cert-modal-title"
           cardClassName="modal-card modal-sm"
         >
+          {(_phase, requestClose) => (
             <form onSubmit={(e) => void handleSaveCert(e)}>
               <div className="modal-header">
                 <h3 id="keychain-cert-modal-title">{t('keychain.addCert')}</h3>
@@ -738,7 +784,8 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 <button
                   type="button"
                   className="btn-ghost"
-                  onClick={() => setCertOpen(false)}
+                  disabled={busy}
+                  onClick={requestClose}
                 >
                   {t('auth.cancel')}
                 </button>
@@ -747,8 +794,50 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 </button>
               </div>
             </form>
+          )}
         </Dialog>
       )}
+
+      <ConfirmDialog
+        open={deleteTarget !== null}
+        title={t('confirm.deleteTitle')}
+        message={t('confirm.deleteIrreversible')}
+        targetSummary={
+          deleteTarget ? (
+            <div className="diff-row mono-xs">
+              <strong>{deleteTarget.item.label}</strong>
+              <span className="muted-text">
+                {deleteTarget.kind === 'key'
+                  ? deleteTarget.item.fingerprint
+                  : deleteTarget.kind === 'cert'
+                    ? deleteTarget.item.keyId
+                    : deleteTarget.item.username}
+              </span>
+            </div>
+          ) : null
+        }
+        confirmLabel={t('hosts.delete')}
+        pendingLabel={t('confirm.deleting')}
+        cancelLabel={t('auth.cancel')}
+        onCancel={() => setDeleteTarget(null)}
+        onConfirm={async () => {
+          if (!deleteTarget) return;
+          setErrorMsg(null);
+          if (deleteTarget.kind === 'key') {
+            await deleteSshKey(deleteTarget.item.id);
+            setDeleteTarget(null);
+            await onRefresh();
+          } else if (deleteTarget.kind === 'cert') {
+            await deleteSshCertificate(deleteTarget.item.id);
+            setDeleteTarget(null);
+            await reloadCerts();
+          } else {
+            await deleteIdentity(deleteTarget.item.id);
+            setDeleteTarget(null);
+            await onRefresh();
+          }
+        }}
+      />
 
       {/* Export Vault Embedded Private Key (0600 direct from Rust core, §7.6) */}
       {exportModal && (
@@ -789,9 +878,9 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 </button>
               </div>
               <div className="modal-body form-grid">
-                <div className="warn-box" style={{ fontSize: 12 }}>
+                <InlineBanner tone="warn" className="warn-box" style={{ fontSize: 12 }}>
                   ⚠ {t('keychain.exportWarn')}
-                </div>
+                </InlineBanner>
                 {errorMsg && <div className="err-box">{errorMsg}</div>}
                 <label className="form-row">
                   <span>{t('keychain.exportDest')}</span>
