@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Copy, ExternalLink, X, Zap } from 'lucide-react';
 import type {
   FlipErrorPayload,
@@ -18,7 +18,7 @@ import {
   startPfRule,
   stopPfRule,
 } from '../lib/ipc';
-import { Switch } from './ui/Controls';
+import { IconButton, SettingRow, Switch } from './ui/Controls';
 
 interface PortForwardViewProps {
   hosts: HostRecord[];
@@ -63,15 +63,28 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
   // Optional memory-only SOCKS5 credentials keyed by ruleId
   const [socksAuth, setSocksAuth] = useState<Record<string, { user: string; pass: string }>>({});
 
+  const onStatesLoadedRef = useRef(onStatesLoaded);
+  onStatesLoadedRef.current = onStatesLoaded;
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const refresh = useCallback(async () => {
     try {
       const [r, st] = await Promise.all([listPfRules(), listPfStates()]);
+      if (!mountedRef.current) return;
       setRules(r);
-      onStatesLoaded(st);
+      onStatesLoadedRef.current(st);
     } catch (err) {
+      if (!mountedRef.current) return;
       setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
     }
-  }, [onStatesLoaded]);
+  }, []);
 
   useEffect(() => {
     void refresh();
@@ -81,13 +94,19 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
   const hasRunning = Object.values(pfStates).some((st) => st.status === 'running');
   useEffect(() => {
     if (!hasRunning) return;
+    let cancelled = false;
     const timer = window.setInterval(() => {
       void listPfStates()
-        .then(onStatesLoaded)
+        .then((states) => {
+          if (!cancelled) onStatesLoadedRef.current(states);
+        })
         .catch(() => {});
     }, 2000);
-    return () => window.clearInterval(timer);
-  }, [hasRunning, onStatesLoaded]);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [hasRunning]);
 
   const openNew = () => {
     setErrorMsg(null);
@@ -304,12 +323,13 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
                   <span title={t('pf.autoStart')} style={{ display: 'inline-flex', alignItems: 'center', gap: 5, marginRight: 4 }}>
                     <Switch
                       checked={Boolean(r.autoStart)}
+                      ariaLabel={`${t('pf.autoStart')}: ${r.bindAddress}:${r.localPort}`}
                       onChange={(next) => void handleToggleAutoStart(r, next)}
                     />
                   </span>
-                  <button
-                    type="button"
+                  <IconButton
                     className="btn-ghost btn-xs"
+                    label={t('pf.copyAddr')}
                     title={t('pf.copyAddr')}
                     onClick={() => {
                       void clipboardWriteText(copyAddr);
@@ -319,7 +339,7 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
                   >
                     <Copy size={11} />
                     {copiedId === r.id ? ' ✓' : ''}
-                  </button>
+                  </IconButton>
                   {running && r.ruleType === 'local' && effectivePort > 0 && (
                     <button
                       type="button"
@@ -458,10 +478,11 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
                   </div>
                 )}
 
-                <div className="info-kv">
-                  <span>{t('pf.autoStart')}</span>
-                  <Switch checked={autoStart} onChange={setAutoStart} />
-                </div>
+                <SettingRow label={t('pf.autoStart')}>
+                  {(labelId) => (
+                    <Switch checked={autoStart} ariaLabelledBy={labelId} onChange={setAutoStart} />
+                  )}
+                </SettingRow>
               </div>
               <div className="modal-footer">
                 <button type="button" className="btn-ghost" onClick={() => setModalOpen(false)}>

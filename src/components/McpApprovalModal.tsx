@@ -95,6 +95,15 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
   const isExpired = remainingSecs <= 0;
   const actionsDisabled = submitting || isExiting;
 
+  const handleDismiss = () => {
+    if (actionsDisabled || !request) return;
+    if (computeApprovalRemainingSecs(request) <= 0) {
+      onDismissExpired(request.requestId);
+    } else {
+      onMinimizeToQueue?.(request.requestId);
+    }
+  };
+
   const handleDeny = () => {
     if (actionsDisabled || !request) return;
     if (isExpired) {
@@ -144,7 +153,7 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
         open={Boolean(request)}
         externalPhase={presence.phase}
         role="alertdialog"
-        onClose={handleDeny}
+        onClose={handleDismiss}
         closeOnBackdrop={false}
         ariaLabelledBy="mcp-approve-client-title"
         cardClassName="modal-card"
@@ -418,7 +427,7 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
       open={Boolean(request)}
       externalPhase={presence.phase}
       role="alertdialog"
-      onClose={handleDeny}
+      onClose={handleDismiss}
       closeOnBackdrop={false}
       ariaLabelledBy="mcp-approve-tool-title"
       cardClassName="modal-card"

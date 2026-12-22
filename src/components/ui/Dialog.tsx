@@ -10,6 +10,33 @@ import {
   type AnimationPhase,
 } from '../../lib/useAnimatedPresence';
 
+function registerOverlay(
+  entry: OverlayEntry,
+  autoFocus: boolean,
+  restoreFocus: boolean,
+  initialFocusRef?: React.RefObject<HTMLElement | null>,
+) {
+  const previous = typeof document === 'undefined' ? null : document.activeElement as HTMLElement | null;
+  const unregister = overlayStack.push(entry);
+  const focus = () => {
+    if (overlayStack.isTop(entry.id)) {
+      focusInitialElement(entry.getContainer(), initialFocusRef?.current ?? null);
+    }
+  };
+  let frame: number | undefined;
+  if (autoFocus) {
+    if (typeof requestAnimationFrame === 'function') frame = requestAnimationFrame(focus);
+    else focus();
+  }
+
+  return () => {
+    if (frame !== undefined) cancelAnimationFrame(frame);
+    const wasTop = overlayStack.isTop(entry.id);
+    unregister();
+    if (wasTop && restoreFocus) restoreFocusTarget(previous);
+  };
+}
+
 export interface DialogProps {
   /** Logical open state. */
   open: boolean;
@@ -87,7 +114,6 @@ export const Dialog: React.FC<DialogProps> = ({
 }) => {
   const id = useId();
   const cardRef = useRef<HTMLDivElement | null>(null);
-  const previousFocusRef = useRef<HTMLElement | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const allowTabRef = useRef(allowTabPassThrough);
@@ -117,52 +143,16 @@ export const Dialog: React.FC<DialogProps> = ({
   useEffect(() => {
     if (!isActive) return;
 
-    previousFocusRef.current =
-      typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
-
-    const unregister = overlayStack.push({
+    return registerOverlay({
       id: `dialog-${id}`,
       getContainer: () => cardRef.current,
       modal: true,
       closeOnEscape: closeOnEscape && Boolean(onCloseRef.current),
       onEscape: () => onCloseRef.current?.(),
-      allowTabPassThrough: (e) => {
-        const opt = allowTabRef.current;
-        if (!opt) return false;
-        if (typeof opt === 'function') return opt(e);
-        const target = e.target as HTMLElement | null;
-        if (!target) return false;
-        if (target.getAttribute?.('data-allow-tab') === 'true') return true;
-        if (target.tagName === 'TEXTAREA') {
-          const ta = target as HTMLTextAreaElement;
-          return !ta.readOnly && !ta.disabled;
-        }
-        return false;
+      get allowTabPassThrough() {
+        return allowTabRef.current;
       },
-    });
-
-    // Move focus inside the dialog after mount/paint so refs and autoFocus settle.
-    const rafId =
-      typeof requestAnimationFrame === 'function'
-        ? requestAnimationFrame(() => {
-            focusInitialElement(cardRef.current, initialFocusRef?.current ?? null);
-          })
-        : null;
-    if (rafId === null) {
-      focusInitialElement(cardRef.current, initialFocusRef?.current ?? null);
-    }
-
-    return () => {
-      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
-        cancelAnimationFrame(rafId);
-      }
-      unregister();
-      if (restoreFocus) {
-        const prev = previousFocusRef.current;
-        previousFocusRef.current = null;
-        restoreFocusTarget(prev);
-      }
-    };
+    }, true, restoreFocus, initialFocusRef);
   }, [id, isActive, closeOnEscape, restoreFocus, initialFocusRef]);
 
   if (!mounted) return null;
@@ -197,7 +187,10 @@ export const Dialog: React.FC<DialogProps> = ({
       style={mergedBackdropStyle}
       onMouseDown={(e) => {
         e.stopPropagation();
-        if (!isExiting && closeOnBackdrop && onClose && e.target === e.currentTarget) {
+        if (
+          !isExiting && closeOnBackdrop && onClose && e.target === e.currentTarget &&
+          overlayStack.isTop(`dialog-${id}`)
+        ) {
           onClose();
         }
       }}
@@ -289,7 +282,6 @@ export const Drawer: React.FC<DrawerProps> = ({
 }) => {
   const id = useId();
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const previousFocusRef = useRef<HTMLElement | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
@@ -317,10 +309,7 @@ export const Drawer: React.FC<DrawerProps> = ({
   useEffect(() => {
     if (!isActive) return;
 
-    previousFocusRef.current =
-      typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
-
-    const unregister = overlayStack.push({
+    return registerOverlay({
       id: `drawer-${id}`,
       getContainer: () => containerRef.current,
       modal,
@@ -330,30 +319,7 @@ export const Drawer: React.FC<DrawerProps> = ({
         closeOnClickOutside && onCloseRef.current
           ? () => onCloseRef.current?.()
           : undefined,
-    });
-
-    let rafId: number | null = null;
-    if (autoFocus) {
-      if (typeof requestAnimationFrame === 'function') {
-        rafId = requestAnimationFrame(() => {
-          focusInitialElement(containerRef.current, initialFocusRef?.current ?? null);
-        });
-      } else {
-        focusInitialElement(containerRef.current, initialFocusRef?.current ?? null);
-      }
-    }
-
-    return () => {
-      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
-        cancelAnimationFrame(rafId);
-      }
-      unregister();
-      if (restoreFocus) {
-        const prev = previousFocusRef.current;
-        previousFocusRef.current = null;
-        restoreFocusTarget(prev);
-      }
-    };
+    }, autoFocus, restoreFocus, initialFocusRef);
   }, [id, isActive, modal, closeOnEscape, closeOnClickOutside, autoFocus, restoreFocus, initialFocusRef]);
 
   if (!mounted) return null;

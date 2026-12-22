@@ -331,10 +331,4 @@ export function createOverlayStack(
   };
 }
 
-let overlaySeq = 0;
-export function nextOverlayId(prefix = 'overlay'): string {
-  overlaySeq += 1;
-  return `${prefix}-${overlaySeq}`;
-}
-
 export const overlayStack: OverlayStack = createOverlayStack();

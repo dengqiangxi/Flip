@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React from 'react';
 import type { PasteConfirmation } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import { Dialog } from './ui/Dialog';
@@ -16,18 +16,6 @@ export const PasteConfirmModal: React.FC<PasteConfirmModalProps> = ({
   onCancel,
   onConfirm,
 }) => {
-  useEffect(() => {
-    if (!request) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        onConfirm();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [request, onConfirm]);
-
   if (!request) return null;
 
   const preview =
@@ -60,10 +48,10 @@ export const PasteConfirmModal: React.FC<PasteConfirmModalProps> = ({
           <pre className="paste-preview">{preview}</pre>
         </div>
         <div className="modal-footer">
-          <button className="btn-ghost" onClick={onCancel}>
+          <button type="button" className="btn-ghost" onClick={onCancel}>
             {t('paste.cancel')}
           </button>
-          <button className="btn-primary" onClick={onConfirm}>
+          <button type="button" className="btn-primary" onClick={onConfirm}>
             {t('paste.confirm')}
           </button>
         </div>

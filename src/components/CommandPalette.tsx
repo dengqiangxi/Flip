@@ -465,10 +465,11 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       initialFocusRef={inputRef}
     >
         <div className="palette-input-row">
-          <Search size={15} strokeWidth={1.7} />
+          <Search size={15} strokeWidth={1.7} aria-hidden="true" />
           <input
             ref={inputRef}
             className="palette-input"
+            aria-label={t('tab.commandPalette')}
             value={query}
             disabled={isExiting}
             placeholder={t('palette.unifiedPlaceholder')}

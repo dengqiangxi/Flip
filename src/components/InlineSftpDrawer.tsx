@@ -102,7 +102,9 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
   const [pathInput, setPathInput] = useState<string>(targetPath || remoteCwd || '.');
   const [entries, setEntries] = useState<SftpEntry[]>([]);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [listError, setListError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionBusy, setActionBusy] = useState(false);
   const [needsIndependentConfirm, setNeedsIndependentConfirm] = useState(false);
   const [highlightedName, setHighlightedName] = useState<string | null>(highlightFileName ?? null);
   const [uploadPath, setUploadPath] = useState('');
@@ -131,7 +133,7 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
 
   const loadDir = useCallback(async (sftpId: string, dir: string) => {
     setLoading(true);
-    setError(null);
+    setListError(null);
     setConfirmDeletePath(null);
     setPendingConflict(null);
     try {
@@ -140,7 +142,7 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
       setPathInput(listing.path);
       setEntries(listing.entries);
     } catch (err) {
-      setError((err as FlipErrorPayload)?.detail || String(err));
+      setListError((err as FlipErrorPayload)?.detail || String(err));
     } finally {
       setLoading(false);
     }
@@ -149,7 +151,7 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
   const connectDrawerSftp = useCallback(
     async (allowIndependentFallback: boolean, isCancelled?: () => boolean) => {
       setLoading(true);
-      setError(null);
+      setListError(null);
       setNeedsIndependentConfirm(false);
       // v0.6.1 P1-04: Always release the read-only Aux SFTP channel before claiming the 2nd SSH channel
       await releaseAuxSftp(sessionId).catch(() => {});
@@ -171,7 +173,7 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
         if (payload?.code === 'SFTP_REUSE_FALLBACK_REQUIRED') {
           setNeedsIndependentConfirm(true);
         } else {
-          setError(payload?.detail || String(err));
+          setListError(payload?.detail || String(err));
         }
         setLoading(false);
       }
@@ -230,7 +232,7 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
     let unlisten: (() => void) | undefined;
     void onSftpReconnected((ev) => {
       if (!sftpSession || ev.sftpId !== sftpSession.sftpId) return;
-      setError(null);
+      setListError(null);
       if (ev.cwdFallback) {
         onNotify?.(`SFTP reconnected; previous directory unavailable, fell back to ${ev.cwd}`, 'warn');
       }
@@ -253,14 +255,14 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
       if (!cur || ev.editId !== cur.editId) return;
       if (ev.status === 'synced') {
         setEditConflict(false);
-        setError(null);
+        setActionError(null);
         onNotify?.(ev.message, 'ok');
         void loadDir(cur.sftpId, cwdRef.current);
       } else if (ev.status === 'conflict') {
         setEditConflict(true);
-        setError(ev.message);
+        setActionError(ev.message);
       } else {
-        setError(ev.message);
+        setActionError(ev.message);
       }
     })
       .then((fn) => {
@@ -279,12 +281,14 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
   ) => {
     if (!sftpSession) return;
     const fileName = local.split('/').filter(Boolean).pop() || 'upload.bin';
+    setActionBusy(true);
+    setActionError(null);
     try {
       const summary = await sftpUploadPath(sftpSession.sftpId, local, destDir, { conflictPolicy });
       if (summary.outcome === 'cancelled') {
         onNotify?.(`Upload cancelled: ${fileName} (existing remote files preserved)`, 'info');
       } else if (summary.outcome === 'failed') {
-        setError(summary.failures?.[0]?.error || `Upload failed: ${fileName}`);
+        setActionError(summary.failures?.[0]?.error || `Upload failed: ${fileName}`);
       } else if (summary.outcome === 'partial_completed') {
         onNotify?.(
           `Uploaded ${summary.filesTransferred} file(s), ${summary.failedCount} failed -> ${destDir}`,
@@ -304,17 +308,20 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
       setShowUploadRow(false);
       void loadDir(sftpSession.sftpId, destDir);
     } catch (err) {
-      setError((err as FlipErrorPayload)?.detail || String(err));
+      setActionError((err as FlipErrorPayload)?.detail || String(err));
+    } finally {
+      setActionBusy(false);
     }
   };
 
   const handleUpload = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!sftpSession || !uploadPath.trim()) return;
+    if (!sftpSession || !uploadPath.trim() || actionBusy) return;
     const local = uploadPath.trim();
     const targetDir = cwd;
     const fileName = local.split('/').filter(Boolean).pop() || 'upload.bin';
-    setError(null);
+    setActionError(null);
+    setActionBusy(true);
     try {
       const conflicts = await sftpCheckConflicts(sftpSession.sftpId, 'upload', [
         { sourcePath: local, destDir: targetDir },
@@ -327,10 +334,12 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
           label: fileName,
           conflicts,
         });
+        setActionBusy(false);
         return;
       }
     } catch (err) {
-      setError((err as FlipErrorPayload)?.detail || String(err));
+      setActionError((err as FlipErrorPayload)?.detail || String(err));
+      setActionBusy(false);
       return;
     }
     await executeUpload(local, targetDir, 'overwrite');
@@ -338,14 +347,18 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
 
   const handleMkdir = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!sftpSession || !mkdirName.trim()) return;
+    if (!sftpSession || !mkdirName.trim() || actionBusy) return;
+    setActionError(null);
+    setActionBusy(true);
     try {
       await sftpMkdir(sftpSession.sftpId, joinRemote(cwd, mkdirName.trim()));
       setMkdirName('');
       setShowMkdirRow(false);
       void loadDir(sftpSession.sftpId, cwd);
     } catch (err) {
-      setError((err as FlipErrorPayload)?.detail || String(err));
+      setActionError((err as FlipErrorPayload)?.detail || String(err));
+    } finally {
+      setActionBusy(false);
     }
   };
 
@@ -356,12 +369,14 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
     conflictPolicy: SftpConflictPolicy,
   ) => {
     if (!sftpSession) return;
+    setActionBusy(true);
+    setActionError(null);
     try {
       const summary = await sftpDownloadPath(sftpSession.sftpId, remotePath, destDir, conflictPolicy);
       if (summary.outcome === 'cancelled') {
         onNotify?.(`Download cancelled: ${label} (existing local files preserved)`, 'info');
       } else if (summary.outcome === 'failed') {
-        setError(summary.failures?.[0]?.error || `Download failed: ${label}`);
+        setActionError(summary.failures?.[0]?.error || `Download failed: ${label}`);
       } else if (summary.outcome === 'partial_completed') {
         onNotify?.(
           `Downloaded ${summary.filesTransferred} file(s), ${summary.failedCount} failed -> ${destDir}`,
@@ -378,14 +393,17 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
         );
       }
     } catch (err) {
-      setError((err as FlipErrorPayload)?.detail || String(err));
+      setActionError((err as FlipErrorPayload)?.detail || String(err));
+    } finally {
+      setActionBusy(false);
     }
   };
 
   const handleDownload = async (entry: SftpEntry) => {
-    if (!sftpSession) return;
+    if (!sftpSession || actionBusy) return;
     const destDir = '~/Downloads';
-    setError(null);
+    setActionError(null);
+    setActionBusy(true);
     try {
       const conflicts = await sftpCheckConflicts(sftpSession.sftpId, 'download', [
         { sourcePath: entry.path, destDir },
@@ -398,10 +416,12 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
           label: entry.name,
           conflicts,
         });
+        setActionBusy(false);
         return;
       }
     } catch (err) {
-      setError((err as FlipErrorPayload)?.detail || String(err));
+      setActionError((err as FlipErrorPayload)?.detail || String(err));
+      setActionBusy(false);
       return;
     }
     await executeDownload(entry.path, entry.name, destDir, 'overwrite');
@@ -409,21 +429,21 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
 
   const handleEdit = async (entry: SftpEntry) => {
     if (!sftpSession) return;
-    setError(null);
+    setActionError(null);
     try {
       const handle = await sftpPrepareEdit(sftpSession.sftpId, entry.path);
       setActiveEdit(handle);
       setEditConflict(false);
       onNotify?.(`Editing ${entry.name} (${handle.localTempPath})`, 'info');
     } catch (err) {
-      setError((err as FlipErrorPayload)?.detail || String(err));
+      setActionError((err as FlipErrorPayload)?.detail || String(err));
     }
   };
 
   const handleSaveEdit = async (forceOverwrite: boolean) => {
     if (!activeEdit || !sftpSession) return;
     setEditBusy(true);
-    setError(null);
+    setActionError(null);
     try {
       const res = await sftpSaveEdit(activeEdit.editId, forceOverwrite);
       if (res.outcome === 'saved') {
@@ -434,10 +454,10 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
         void loadDir(sftpSession.sftpId, cwd);
       } else {
         setEditConflict(true);
-        setError('Remote file changed since edit started. Click Overwrite to force save.');
+        setActionError('Remote file changed since edit started. Click Overwrite to force save.');
       }
     } catch (err) {
-      setError((err as FlipErrorPayload)?.detail || String(err));
+      setActionError((err as FlipErrorPayload)?.detail || String(err));
     } finally {
       setEditBusy(false);
     }
@@ -451,21 +471,25 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
       setActiveEdit(null);
       setEditConflict(false);
     } catch (err) {
-      setError((err as FlipErrorPayload)?.detail || String(err));
+      setActionError((err as FlipErrorPayload)?.detail || String(err));
     } finally {
       setEditBusy(false);
     }
   };
 
   const handleDelete = async (entry: SftpEntry) => {
-    if (!sftpSession) return;
+    if (!sftpSession || actionBusy) return;
     setConfirmDeletePath(null);
+    setActionError(null);
+    setActionBusy(true);
     try {
       await sftpDelete(sftpSession.sftpId, entry.path, entry.isDir);
       onNotify?.(`Deleted ${entry.name}`, 'warn');
       void loadDir(sftpSession.sftpId, cwd);
     } catch (err) {
-      setError((err as FlipErrorPayload)?.detail || String(err));
+      setActionError((err as FlipErrorPayload)?.detail || String(err));
+    } finally {
+      setActionBusy(false);
     }
   };
 
@@ -486,6 +510,7 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
             type="button"
             className="btn-ghost btn-xs"
             title={t('sftp.uploadFile')}
+            disabled={actionBusy}
             onClick={() => setShowUploadRow((v) => !v)}
           >
             <Upload size={12} />
@@ -494,6 +519,7 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
             type="button"
             className="btn-ghost btn-xs"
             title={t('sftp.mkdir')}
+            disabled={actionBusy}
             onClick={() => setShowMkdirRow((v) => !v)}
           >
             <FolderPlus size={12} />
@@ -552,6 +578,7 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
           <input
             className="sftp-path-input"
             placeholder="/path/to/local/file"
+            disabled={actionBusy}
             value={uploadPath}
             onChange={(e) => setUploadPath(e.target.value)}
           />
@@ -559,6 +586,7 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
             type="button"
             className="btn-secondary btn-xs"
             title={t('common.browse')}
+            disabled={actionBusy}
             onClick={() => {
               void pickLocalPath({
                 title: t('sftp.uploadPick'),
@@ -574,7 +602,7 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
           >
             <Folder size={11} />
           </button>
-          <button type="submit" className="btn-primary btn-xs">
+          <button type="submit" className="btn-primary btn-xs" disabled={actionBusy || !uploadPath.trim()}>
             <Upload size={11} />
           </button>
         </form>
@@ -589,10 +617,11 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
           <input
             className="sftp-path-input"
             placeholder="new-folder"
+            disabled={actionBusy}
             value={mkdirName}
             onChange={(e) => setMkdirName(e.target.value)}
           />
-          <button type="submit" className="btn-primary btn-xs">
+          <button type="submit" className="btn-primary btn-xs" disabled={actionBusy || !mkdirName.trim()}>
             OK
           </button>
         </form>
@@ -625,6 +654,7 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
                 key={pol}
                 type="button"
                 className={pol === 'overwrite' ? 'btn-primary btn-xs' : 'btn-secondary btn-xs'}
+                disabled={actionBusy}
                 onClick={() => {
                   const cur = pendingConflict;
                   setPendingConflict(null);
@@ -682,7 +712,7 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
                     .then((actual) =>
                       setActiveEdit((prev) => (prev ? { ...prev, autoSync: actual } : null)),
                     )
-                    .catch((err) => setError((err as FlipErrorPayload)?.detail || String(err)));
+                    .catch((err) => setActionError((err as FlipErrorPayload)?.detail || String(err)));
                 }}
               />
               <span>{t('sftp.autoSync')}</span>
@@ -735,16 +765,64 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
         </div>
       )}
 
-      {error && (
-        <div className="err-box" style={{ margin: 8, fontSize: 11 }}>
-          {error}
+      {actionError && (
+        <div
+          className="err-box"
+          role="alert"
+          style={{
+            margin: 8,
+            fontSize: 11,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+          }}
+        >
+          <span style={{ wordBreak: 'break-word' }}>{actionError}</span>
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label={t('sftp.dismissError')}
+            title={t('pane.close')}
+            onClick={() => setActionError(null)}
+            style={{ flexShrink: 0 }}
+          >
+            <X size={12} />
+          </button>
+        </div>
+      )}
+
+      {listError && (
+        <div
+          className="err-box"
+          role="alert"
+          style={{
+            margin: 8,
+            fontSize: 11,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+          }}
+        >
+          <span style={{ wordBreak: 'break-word' }}>{listError}</span>
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label={t('sftp.dismissError')}
+            title={t('pane.close')}
+            onClick={() => setListError(null)}
+            style={{ flexShrink: 0 }}
+          >
+            <X size={12} />
+          </button>
         </div>
       )}
 
       <div className="conn-log-list" ref={listContainerRef} style={{ padding: 0 }}>
         {loading ? (
           <div className="muted-text" style={{ padding: 12, fontSize: 12 }}>
-            Loading…
+            {t('sftp.loading')}
           </div>
         ) : entries.length === 0 ? (
           <div className="muted-text" style={{ padding: 12, fontSize: 12 }}>
@@ -811,6 +889,7 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
                     type="button"
                     className="btn-ghost btn-xs"
                     title={t('sftp.download')}
+                    disabled={actionBusy}
                     onClick={() => void handleDownload(entry)}
                   >
                     <Download size={11} />
@@ -822,6 +901,7 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
                       type="button"
                       className="btn-danger btn-xs"
                       title={t('sftp.delete')}
+                      disabled={actionBusy}
                       onClick={() => void handleDelete(entry)}
                     >
                       <Check size={11} />
@@ -829,6 +909,7 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
                     <button
                       type="button"
                       className="btn-ghost btn-xs"
+                      disabled={actionBusy}
                       onClick={() => setConfirmDeletePath(null)}
                     >
                       <X size={11} />
@@ -839,6 +920,7 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
                     type="button"
                     className="btn-ghost btn-xs text-danger"
                     title={t('sftp.delete')}
+                    disabled={actionBusy}
                     onClick={() => setConfirmDeletePath(entry.path)}
                   >
                     <Trash2 size={11} />
