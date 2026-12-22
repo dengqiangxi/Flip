@@ -19,7 +19,7 @@ use crate::mosh::{MoshConnectRequest, build_mosh_launch_spec};
 use crate::pty::buffer::{AttachSnapshot, DEFAULT_RING_CAPACITY, OutputChunk, SessionBuffer};
 use crate::pty::{LocalPtyOptions, is_password_prompt_fd, spawn_command_pty, spawn_local_pty};
 use crate::recording::{
-    SessionLogRecord, SessionRecorder, delete_session_log, enforce_recording_retention,
+    AsyncSessionRecorder, SessionLogRecord, SessionRecorder, delete_session_log,
 };
 use crate::serial::{SerialConnectRequest, open_serial_port};
 use crate::cluster::custom_lens::CustomLensRule;
@@ -401,6 +401,110 @@ impl TrzszHub {
     }
 }
 
+const SHELL_PERSISTENCE_QUEUE_CAPACITY: usize = 512;
+
+enum ShellPersistenceJob {
+    CommandFinished {
+        store: Arc<Store>,
+        kind: SessionKind,
+        host_id: Option<String>,
+        title: String,
+        block: CommandBlock,
+    },
+    Flush(std::sync::mpsc::SyncSender<()>),
+}
+
+/// Bounded background worker for offloading shell-event SQLite persistence
+/// (`resolve_host_governance` + `record_command_block_with_env`) off Tokio worker threads.
+#[derive(Clone)]
+struct ShellPersistenceHandle {
+    tx: std::sync::mpsc::SyncSender<ShellPersistenceJob>,
+    dropped_jobs: Arc<AtomicU64>,
+}
+
+impl ShellPersistenceHandle {
+    fn new() -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<ShellPersistenceJob>(
+            SHELL_PERSISTENCE_QUEUE_CAPACITY,
+        );
+        let _ = std::thread::Builder::new()
+            .name("flip-shell-persist".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    match job {
+                        ShellPersistenceJob::CommandFinished {
+                            store,
+                            kind,
+                            host_id,
+                            title,
+                            block,
+                        } => {
+                            let env_snap = resolve_session_env_snapshot(
+                                Some(&store),
+                                kind,
+                                host_id.as_deref(),
+                                &title,
+                            );
+                            let _ = store.record_command_block_with_env(
+                                &block,
+                                Some(env_snap.as_str()),
+                            );
+                        }
+                        ShellPersistenceJob::Flush(reply) => {
+                            let _ = reply.send(());
+                        }
+                    }
+                }
+            });
+        Self {
+            tx,
+            dropped_jobs: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn enqueue_command_finished(
+        &self,
+        store: Arc<Store>,
+        kind: SessionKind,
+        host_id: Option<String>,
+        title: String,
+        block: CommandBlock,
+    ) {
+        let job = ShellPersistenceJob::CommandFinished {
+            store,
+            kind,
+            host_id,
+            title,
+            block,
+        };
+        if let Err(std::sync::mpsc::TrySendError::Full(_)) = self.tx.try_send(job) {
+            let dropped = self.dropped_jobs.fetch_add(1, Ordering::Relaxed) + 1;
+            if dropped == 1 || dropped.is_multiple_of(64) {
+                tracing::warn!(
+                    dropped_jobs = dropped,
+                    "shell persistence queue full; dropped command history event to avoid stalling Tokio worker"
+                );
+            }
+        }
+    }
+
+    fn flush_sync(&self) {
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        let mut job = ShellPersistenceJob::Flush(reply_tx);
+        loop {
+            match self.tx.try_send(job) {
+                Ok(()) => break,
+                Err(std::sync::mpsc::TrySendError::Full(returned)) => {
+                    job = returned;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return,
+            }
+        }
+        let _ = reply_rx.recv();
+    }
+}
+
 struct SessionRuntime {
     info: Mutex<SessionInfo>,
     buffer: Arc<SessionBuffer>,
@@ -416,7 +520,8 @@ struct SessionRuntime {
     logs: Mutex<VecDeque<ConnectionLogEntry>>,
     osc_tracker: Mutex<CoreOscTracker>,
     status_notify: Arc<Notify>,
-    recorder: Mutex<Option<SessionRecorder>>,
+    recorder: Mutex<Option<AsyncSessionRecorder>>,
+    shell_persistence: ShellPersistenceHandle,
     store: Option<Arc<Store>>,
     metrics: Arc<SessionMetrics>,
     trzsz_detector: Mutex<TrzszDetector>,
@@ -693,6 +798,7 @@ pub struct SessionManager {
     /// Lock ordering: ALWAYS acquire `live_window_layouts` before `sessions` / `rt.owner_window`.
     live_window_layouts: Mutex<HashMap<String, LiveWindowLayoutEntry>>,
     custom_lenses: Arc<Mutex<Vec<CustomLensRule>>>,
+    shell_persistence: ShellPersistenceHandle,
 }
 
 impl Default for SessionManager {
@@ -722,7 +828,13 @@ impl SessionManager {
             temp_unlocks: Mutex::new(HashMap::new()),
             live_window_layouts: Mutex::new(HashMap::new()),
             custom_lenses: Arc::new(Mutex::new(Vec::new())),
+            shell_persistence: ShellPersistenceHandle::new(),
         }
+    }
+
+    /// Block until all previously queued background shell-event SQLite writes have completed.
+    pub fn flush_shell_persistence(&self) {
+        self.shell_persistence.flush_sync();
     }
 
     /// Grant a time-bounded (`30..=3600` secs, default `900s` = 15 min) human-GUI-only
@@ -1007,7 +1119,7 @@ impl SessionManager {
             record_input,
         )?;
         let log_id = recorder.log_id.clone();
-        *rt.recorder.lock().unwrap() = Some(recorder);
+        *rt.recorder.lock().unwrap() = Some(AsyncSessionRecorder::new(recorder));
         rt.info.lock().unwrap().recording_log_id = Some(log_id.clone());
         Ok(log_id)
     }
@@ -1063,19 +1175,83 @@ impl SessionManager {
         Ok(rt.info.lock().unwrap().clone())
     }
 
+    /// Async variant of `set_session_private_mode` that awaits recording finalization via a
+    /// `oneshot` reply channel before optional deletion of the prior recording.
+    pub async fn set_session_private_mode_async(
+        &self,
+        session_id: &str,
+        enabled: bool,
+        delete_prior_recording: bool,
+    ) -> FlipResult<SessionInfo> {
+        let rt = self.get_runtime(session_id)?;
+        {
+            let mut info = rt.info.lock().unwrap();
+            info.private_mode = enabled;
+            if enabled {
+                info.program_status_message = None;
+            }
+        }
+        lock_osc_tracker(&rt).set_private_mode(enabled);
+        if let SessionTransport::Ssh { request, .. } = &rt.transport {
+            request.lock().unwrap().private_mode = enabled;
+        }
+        if enabled {
+            let stopped = self.stop_recording_async(session_id).await?;
+            if delete_prior_recording
+                && let Some(meta) = stopped
+                && let (Some(store), Some(data_dir)) = (
+                    rt.store
+                        .clone()
+                        .or_else(|| self.store.lock().unwrap().clone()),
+                    self.data_dir.lock().unwrap().clone(),
+                )
+            {
+                let log_id = meta.id;
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = delete_session_log(&store, &data_dir, &log_id);
+                })
+                .await;
+            }
+            lock_osc_tracker(&rt).clear_blocks();
+            rt.logs.lock().unwrap().clear();
+            rt.status_notify.notify_waiters();
+        }
+        Ok(rt.info.lock().unwrap().clone())
+    }
+
     pub fn stop_recording(&self, session_id: &str) -> FlipResult<Option<SessionLogRecord>> {
         let rt = self.get_runtime(session_id)?;
         let maybe_rec = rt.recorder.lock().unwrap().take();
         rt.info.lock().unwrap().recording_log_id = None;
-        if let Some(mut rec) = maybe_rec {
-            let meta = rec.finish(None)?;
-            if let (Some(store), Some(dir)) = (
-                self.store.lock().unwrap().clone(),
-                self.data_dir.lock().unwrap().clone(),
-            ) && let Ok(settings) = store.get_settings()
-            {
-                let _ = enforce_recording_retention(&store, &dir, &settings.recording);
-            }
+        if let Some(rec) = maybe_rec {
+            let retention = rt
+                .store
+                .clone()
+                .or_else(|| self.store.lock().unwrap().clone())
+                .zip(self.data_dir.lock().unwrap().clone());
+            let meta = rec.finish_sync(None, retention)?;
+            Ok(Some(meta))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Async variant of `stop_recording` that drains queued recording events and awaits
+    /// finalization + retention cleanup via a `oneshot` reply channel without blocking Tokio.
+    pub async fn stop_recording_async(
+        &self,
+        session_id: &str,
+    ) -> FlipResult<Option<SessionLogRecord>> {
+        let rt = self.get_runtime(session_id)?;
+        let maybe_rec = rt.recorder.lock().unwrap().take();
+        rt.info.lock().unwrap().recording_log_id = None;
+        if let Some(rec) = maybe_rec {
+            let retention = rt
+                .store
+                .clone()
+                .or_else(|| self.store.lock().unwrap().clone())
+                .zip(self.data_dir.lock().unwrap().clone());
+            let meta = rec.finish_async(None, retention).await?;
             Ok(Some(meta))
         } else {
             Ok(None)
@@ -2786,6 +2962,7 @@ impl SessionManager {
             osc_tracker: Mutex::new(osc_tracker),
             status_notify: Arc::new(Notify::new()),
             recorder: Mutex::new(None),
+            shell_persistence: self.shell_persistence.clone(),
             store,
             metrics: Arc::clone(&metrics),
             trzsz_detector: Mutex::new(TrzszDetector::new()),
@@ -2906,7 +3083,7 @@ impl SessionManager {
                 if wait_for_backpressure(&pump_rt).await {
                     return;
                 }
-                push_batched_output(&pump_rt, &pump_shell_tx, &batch);
+                push_batched_output(&pump_rt, &pump_shell_tx, &batch).await;
                 last_flush = Instant::now();
             }
         });
@@ -3093,6 +3270,7 @@ impl SessionManager {
             osc_tracker: Mutex::new(osc_tracker),
             status_notify: Arc::new(Notify::new()),
             recorder: Mutex::new(None),
+            shell_persistence: self.shell_persistence.clone(),
             store,
             metrics: Arc::clone(&metrics),
             trzsz_detector: Mutex::new(TrzszDetector::new()),
@@ -3173,7 +3351,7 @@ impl SessionManager {
                 if wait_for_backpressure(&pump_rt).await {
                     return;
                 }
-                push_batched_output(&pump_rt, &pump_shell_tx, &batch);
+                push_batched_output(&pump_rt, &pump_shell_tx, &batch).await;
             }
         });
 
@@ -3282,6 +3460,7 @@ impl SessionManager {
             osc_tracker: Mutex::new(osc_tracker),
             status_notify: Arc::new(Notify::new()),
             recorder: Mutex::new(None),
+            shell_persistence: self.shell_persistence.clone(),
             store,
             metrics: Arc::clone(&metrics),
             trzsz_detector: Mutex::new(TrzszDetector::new()),
@@ -3374,7 +3553,7 @@ impl SessionManager {
                 if wait_for_backpressure(&pump_rt).await {
                     return;
                 }
-                push_batched_output(&pump_rt, &pump_shell_tx, &chunk);
+                push_batched_output(&pump_rt, &pump_shell_tx, &chunk).await;
             }
         });
 
@@ -3510,6 +3689,7 @@ impl SessionManager {
             osc_tracker: Mutex::new(osc_tracker),
             status_notify: Arc::new(Notify::new()),
             recorder: Mutex::new(None),
+            shell_persistence: self.shell_persistence.clone(),
             store: Some(Arc::clone(&store)),
             metrics: Arc::new(SessionMetrics::default()),
             trzsz_detector: Mutex::new(TrzszDetector::new()),
@@ -3874,7 +4054,8 @@ impl SessionManager {
                                 }
                             }
                             if !connected.early_output.is_empty() {
-                                push_batched_output(&rt, &shell_events_tx, &connected.early_output);
+                                push_batched_output(&rt, &shell_events_tx, &connected.early_output)
+                                    .await;
                             }
                             emit_state_event(
                                 &events_tx,
@@ -4206,7 +4387,8 @@ impl SessionManager {
                                                         &rt,
                                                         &shell_events_tx,
                                                         &buffered,
-                                                    );
+                                                    )
+                                                    .await;
                                                 }
                                             }
                                         }
@@ -4456,7 +4638,8 @@ impl SessionManager {
                                                             &rt,
                                                             &shell_events_tx,
                                                             &clean,
-                                                        );
+                                                        )
+                                                        .await;
                                                     } else if !suppress_bootstrap_overflowed {
                                                         suppress_bootstrap_tail.clear();
                                                         let keep = suppress_bootstrap_buf
@@ -4469,7 +4652,12 @@ impl SessionManager {
                                                         );
                                                     }
                                                 } else {
-                                                    push_batched_output(&rt, &shell_events_tx, bytes);
+                                                    push_batched_output(
+                                                        &rt,
+                                                        &shell_events_tx,
+                                                        bytes,
+                                                    )
+                                                    .await;
                                                     if pending_bootstrap.is_some()
                                                         && lock_osc_tracker(&rt).is_active()
                                                     {
@@ -4501,7 +4689,12 @@ impl SessionManager {
                                                 if wait_for_backpressure(&rt).await {
                                                     return;
                                                 }
-                                                push_batched_output(&rt, &shell_events_tx, data.as_ref());
+                                                push_batched_output(
+                                                    &rt,
+                                                    &shell_events_tx,
+                                                    data.as_ref(),
+                                                )
+                                                .await;
                                             }
                                             Some(ChannelMsg::ExitStatus { exit_status }) => {
                                                 remote_exit_code = Some(exit_status as i32);
@@ -4688,7 +4881,7 @@ impl SessionManager {
                             }
 
                             // Emit terminal state reset sequence on disconnect (§6.4)
-                            push_batched_output(&rt, &shell_events_tx, DISCONNECT_RESET_SEQ);
+                            push_batched_output(&rt, &shell_events_tx, DISCONNECT_RESET_SEQ).await;
                             let _ = tokio::time::timeout(
                                 Duration::from_millis(800),
                                 handle.disconnect(
@@ -5691,8 +5884,9 @@ impl SessionManager {
                 SessionTransport::Serial { .. } => (false, false),
                 SessionTransport::Ssh { .. } => (false, true),
             };
-            if let Some(ref mut rec) = *rt.recorder.lock().unwrap() {
-                let _ = rec.record_input(&data, local_pw, is_ssh);
+            let maybe_rec = rt.recorder.lock().unwrap().clone();
+            if let Some(rec) = maybe_rec {
+                rec.try_record_input(data.clone(), local_pw, is_ssh);
             }
         }
 
@@ -5733,8 +5927,9 @@ impl SessionManager {
             info.cols = c;
             info.rows = r;
         }
-        if let Some(ref mut rec) = *rt.recorder.lock().unwrap() {
-            let _ = rec.record_resize(c, r);
+        let maybe_rec = rt.recorder.lock().unwrap().clone();
+        if let Some(rec) = maybe_rec {
+            rec.try_record_resize(c, r);
         }
         Ok(())
     }
@@ -5899,18 +6094,16 @@ fn finalize_session_recorder(
     data_dir: Option<&PathBuf>,
     exit_code: Option<i32>,
 ) {
-    let finished = if let Some(mut rec) = rt.recorder.lock().unwrap().take() {
-        let _ = rec.finish(exit_code);
-        true
-    } else {
-        false
-    };
+    let maybe_rec = rt.recorder.lock().unwrap().take();
     rt.info.lock().unwrap().recording_log_id = None;
-    if finished
-        && let (Some(store), Some(dir)) = (rt.store.as_ref().or(fallback_store), data_dir)
-        && let Ok(cfg) = store.get_settings()
-    {
-        let _ = enforce_recording_retention(store, dir, &cfg.recording);
+    if let Some(rec) = maybe_rec {
+        let retention = rt
+            .store
+            .as_ref()
+            .or(fallback_store)
+            .cloned()
+            .zip(data_dir.cloned());
+        rec.finish_background(exit_code, retention);
     }
 }
 
@@ -5972,13 +6165,13 @@ fn ingest_osc_only(
                 if !is_private
                     && let Some(ref store) = rt.store
                 {
-                    let env_snap = resolve_session_env_snapshot(
-                        Some(store),
+                    rt.shell_persistence.enqueue_command_finished(
+                        Arc::clone(store),
                         kind,
-                        host_id.as_deref(),
-                        &title,
+                        host_id,
+                        title,
+                        block.clone(),
                     );
-                    let _ = store.record_command_block_with_env(block, Some(env_snap.as_str()));
                 }
                 should_notify = true;
             }
@@ -6149,7 +6342,7 @@ fn start_trzsz_transfer_task(
     }
 }
 
-fn push_batched_output(
+async fn push_batched_output(
     rt: &Arc<SessionRuntime>,
     shell_events_tx: &broadcast::Sender<SessionShellEvent>,
     batch: &[u8],
@@ -6186,8 +6379,10 @@ fn push_batched_output(
             .fetch_add(slice.len() as u64, Ordering::Relaxed);
 
         let is_ssh = matches!(rt.transport, SessionTransport::Ssh { .. });
-        if let Some(ref mut rec) = *rt.recorder.lock().unwrap() {
-            let _ = rec.record_output(slice, is_ssh);
+        let rec_handle = rt.recorder.lock().unwrap().clone();
+        if let Some(ref rec) = rec_handle {
+            rec.record_output(slice.to_vec(), is_ssh, Some(&rt.shutdown))
+                .await;
         }
 
         let mut should_notify = idle_changed;
@@ -6195,8 +6390,9 @@ fn push_batched_output(
             match &ev {
                 ShellEvent::CwdChanged { cwd } => {
                     rt.info.lock().unwrap().cwd = Some(cwd.clone());
-                    if let Some(ref mut rec) = *rt.recorder.lock().unwrap() {
-                        rec.update_cwd(cwd);
+                    let maybe_rec = rt.recorder.lock().unwrap().clone();
+                    if let Some(rec) = maybe_rec {
+                        rec.update_cwd(cwd.clone(), Some(&rt.shutdown)).await;
                     }
                 }
                 ShellEvent::IntegrationStatus { status, .. } => {
@@ -6211,16 +6407,18 @@ fn push_batched_output(
                     if !is_private
                         && let Some(ref store) = rt.store
                     {
-                        let env_snap = resolve_session_env_snapshot(
-                            Some(store),
+                        rt.shell_persistence.enqueue_command_finished(
+                            Arc::clone(store),
                             kind,
-                            host_id.as_deref(),
-                            &title,
+                            host_id,
+                            title,
+                            block.clone(),
                         );
-                        let _ = store.record_command_block_with_env(block, Some(env_snap.as_str()));
                     }
-                    if let Some(ref mut rec) = *rt.recorder.lock().unwrap() {
-                        let _ = rec.record_command_marker(block);
+                    let maybe_rec = rt.recorder.lock().unwrap().clone();
+                    if let Some(rec) = maybe_rec {
+                        rec.record_command_marker(block.clone(), Some(&rt.shutdown))
+                            .await;
                     }
                     should_notify = true;
                 }
