@@ -17,6 +17,7 @@ import type { CommandHistoryRecord, EnvTag, LiveBlockSearchHit } from '../types'
 import type { I18nKey } from '../lib/i18n';
 import { parsePaletteQuery } from '../lib/paletteSearch';
 import { useAnimatedPresence } from '../lib/useAnimatedPresence';
+import { Dialog } from './ui/Dialog';
 
 export type PaletteCategory =
   | 'quick'
@@ -454,23 +455,21 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   };
 
   return (
-    <div
-      className={`modal-backdrop palette-backdrop anim-modal-backdrop is-${presence.phase}`}
-      aria-hidden={isExiting ? 'true' : undefined}
-      style={{ pointerEvents: isExiting ? 'none' : undefined }}
-      onMouseDown={() => {
-        if (!isExiting) onClose();
-      }}
+    <Dialog
+      open={open}
+      externalPhase={presence.phase}
+      onClose={onClose}
+      ariaLabel={t('palette.unifiedPlaceholder')}
+      backdropClassName="palette-backdrop"
+      cardClassName="palette-card"
+      initialFocusRef={inputRef}
     >
-      <div
-        className={`palette-card anim-modal-card is-${presence.phase}`}
-        onMouseDown={(e) => e.stopPropagation()}
-      >
         <div className="palette-input-row">
-          <Search size={15} strokeWidth={1.7} />
+          <Search size={15} strokeWidth={1.7} aria-hidden="true" />
           <input
             ref={inputRef}
             className="palette-input"
+            aria-label={t('tab.commandPalette')}
             value={query}
             disabled={isExiting}
             placeholder={t('palette.unifiedPlaceholder')}
@@ -482,10 +481,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             onKeyDown={(e) => {
               if (isExiting) return;
               const len = groupedAndFlat.flat.length;
-              if (e.key === 'Escape') {
-                e.preventDefault();
-                onClose();
-              } else if (e.key === 'ArrowDown') {
+              if (e.key === 'ArrowDown') {
                 e.preventDefault();
                 setSelectedIdx((i) => (len ? (i + 1) % len : 0));
               } else if (e.key === 'ArrowUp') {
@@ -601,7 +597,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           </span>
           <span className="mono-xs">flip ⌘K</span>
         </div>
-      </div>
-    </div>
+    </Dialog>
   );
 };

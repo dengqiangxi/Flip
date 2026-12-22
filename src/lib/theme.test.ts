@@ -1,3 +1,7 @@
+/// <reference types="vite/client" />
+import settingsRs from '../../crates/flip-core/src/store/settings.rs?raw';
+import designCss from '../styles/design-2035.css?raw';
+import appCss from '../styles/app.css?raw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AppearanceSettings, ThemeDefinition, UiStyle } from '../types';
 import {
@@ -18,183 +22,38 @@ vi.mock('./ipc', () => ({
   syncWindowTheme: vi.fn().mockResolvedValue(undefined),
 }));
 
-const BUILTIN_THEMES: ThemeDefinition[] = [
-  {
-    id: 'flip-dark',
-    name: 'Obsidian Dark',
-    isBuiltin: true,
-    colors: {
-      uiBg: '#0c0d10',
-      uiSurface: '#14151a',
-      uiSurfaceAlt: '#1b1d24',
-      uiBorder: '#262830',
-      uiText: '#ededf0',
-      uiTextMuted: '#989aa6',
-      uiAccent: '#38bdf8',
-      uiDanger: '#f43f5e',
-      termBackground: '#09090b',
-      termForeground: '#ededf0',
-      termCursor: '#38bdf8',
-      termSelection: 'rgba(56, 189, 248, 0.24)',
-      ansi: [
-        '#18181b', '#f43f5e', '#34d399', '#f59e0b',
-        '#38bdf8', '#a78bfa', '#2dd4bf', '#d4d4d8',
-        '#52525b', '#fb7185', '#6ee7b7', '#fbbf24',
-        '#7dd3fc', '#c4b5fd', '#5eead4', '#fafafa',
-      ],
-    },
-  },
-  {
-    id: 'flip-light',
-    name: 'Alabaster Light',
-    isBuiltin: true,
-    colors: {
-      uiBg: '#f6f6f4',
-      uiSurface: '#ffffff',
-      uiSurfaceAlt: '#ecece8',
-      uiBorder: '#deded8',
-      uiText: '#141413',
-      uiTextMuted: '#5c5c58',
-      uiAccent: '#0284c7',
-      uiDanger: '#e11d48',
-      termBackground: '#ffffff',
-      termForeground: '#141413',
-      termCursor: '#0284c7',
-      termSelection: 'rgba(2, 132, 199, 0.18)',
-      ansi: [
-        '#18181b', '#e11d48', '#059669', '#d97706',
-        '#0284c7', '#7c3aed', '#0d9488', '#52525b',
-        '#71717a', '#f43f5e', '#10b981', '#f59e0b',
-        '#0ea5e9', '#8b5cf6', '#14b8a6', '#27272a',
-      ],
-    },
-  },
-  {
-    id: 'quartz-dark',
-    name: 'Quartz Slate',
-    isBuiltin: true,
-    colors: {
-      uiBg: '#0e121b',
-      uiSurface: '#151b28',
-      uiSurfaceAlt: '#1d2536',
-      uiBorder: '#2a3449',
-      uiText: '#f1f5f9',
-      uiTextMuted: '#94a3b8',
-      uiAccent: '#7dd3fc',
-      uiDanger: '#fb7185',
-      termBackground: '#0b0d13',
-      termForeground: '#f1f5f9',
-      termCursor: '#7dd3fc',
-      termSelection: 'rgba(125, 211, 252, 0.24)',
-      ansi: [
-        '#1e293b', '#fb7185', '#34d399', '#fbbf24',
-        '#7dd3fc', '#c4b5fd', '#5eead4', '#cbd5e1',
-        '#64748b', '#fda4af', '#6ee7b7', '#fde68a',
-        '#bae6fd', '#ddd6fe', '#99f6e4', '#f8fafc',
-      ],
-    },
-  },
-  {
-    id: 'braun-dark',
-    name: 'Braun Graphite',
-    isBuiltin: true,
-    colors: {
-      uiBg: '#141412',
-      uiSurface: '#1c1c19',
-      uiSurfaceAlt: '#252521',
-      uiBorder: '#32322d',
-      uiText: '#ecebe4',
-      uiTextMuted: '#9d9b90',
-      uiAccent: '#ff5a1f',
-      uiDanger: '#ef4444',
-      termBackground: '#0f0f0d',
-      termForeground: '#ecebe4',
-      termCursor: '#ff5a1f',
-      termSelection: 'rgba(255, 90, 31, 0.25)',
-      ansi: [
-        '#20201d', '#ef4444', '#4ade80', '#facc15',
-        '#60a5fa', '#c084fc', '#2dd4bf', '#d6d4cb',
-        '#636259', '#f87171', '#86efac', '#fde047',
-        '#93c5fd', '#d8b4fe', '#5eead4', '#faf9f5',
-      ],
-    },
-  },
-  {
-    id: 'braun-light',
-    name: 'Braun Bone',
-    isBuiltin: true,
-    colors: {
-      uiBg: '#eeece4',
-      uiSurface: '#f5f3ec',
-      uiSurfaceAlt: '#e3e0d5',
-      uiBorder: '#cfcbc0',
-      uiText: '#181714',
-      uiTextMuted: '#5b5951',
-      uiAccent: '#e5430b',
-      uiDanger: '#dc2626',
-      termBackground: '#faf9f5',
-      termForeground: '#181714',
-      termCursor: '#e5430b',
-      termSelection: 'rgba(229, 67, 11, 0.18)',
-      ansi: [
-        '#181714', '#dc2626', '#15803d', '#b45309',
-        '#1d4ed8', '#7e22ce', '#0f766e', '#5b5951',
-        '#8c897f', '#ef4444', '#16a34a', '#d97706',
-        '#2563eb', '#9333ea', '#0d9488', '#2c2b26',
-      ],
-    },
-  },
-  {
-    id: 'tokyo-night',
-    name: 'Tokyo Night',
-    isBuiltin: true,
-    colors: {
-      uiBg: '#16161e',
-      uiSurface: '#1a1b26',
-      uiSurfaceAlt: '#24283b',
-      uiBorder: '#2f354d',
-      uiText: '#c0caf5',
-      uiTextMuted: '#9aa5ce',
-      uiAccent: '#7aa2f7',
-      uiDanger: '#f7768e',
-      termBackground: '#1a1b26',
-      termForeground: '#c0caf5',
-      termCursor: '#c0caf5',
-      termSelection: 'rgba(122, 162, 247, 0.28)',
-      ansi: [
-        '#15161e', '#f7768e', '#9ece6a', '#e0af68',
-        '#7aa2f7', '#bb9af7', '#7dcfff', '#a9b1d6',
-        '#414868', '#f7768e', '#9ece6a', '#e0af68',
-        '#7aa2f7', '#bb9af7', '#7dcfff', '#c0caf5',
-      ],
-    },
-  },
-  {
-    id: 'solarized-dark',
-    name: 'Solarized Dark',
-    isBuiltin: true,
-    colors: {
-      uiBg: '#00212b',
-      uiSurface: '#002b36',
-      uiSurfaceAlt: '#073642',
-      uiBorder: '#164652',
-      uiText: '#eee8d5',
-      uiTextMuted: '#839496',
-      uiAccent: '#2aa198',
-      uiDanger: '#dc322f',
-      termBackground: '#002b36',
-      termForeground: '#93a1a1',
-      termCursor: '#2aa198',
-      termSelection: 'rgba(42, 161, 152, 0.28)',
-      ansi: [
-        '#073642', '#dc322f', '#859900', '#b58900',
-        '#268bd2', '#d33682', '#2aa198', '#eee8d5',
-        '#586e75', '#cb4b16', '#586e75', '#657b83',
-        '#839496', '#6c71c4', '#93a1a1', '#fdf6e3',
-      ],
-    },
-  },
-];
+// Read the shipped palettes so Rust changes cannot leave these tests exercising stale fixtures.
+const BUILTIN_THEMES = settingsRs
+  .split('pub fn builtin_themes()')[1]
+  .split('fn sanitize_theme_id')[0]
+  .split('ThemeDefinition {')
+  .slice(1)
+  .map((block): ThemeDefinition => {
+    const fields = Object.fromEntries(
+      Array.from(block.matchAll(/(\w+):\s*"([^"]+)"/g), ([, key, value]) => [key, value]),
+    );
+    const ansi = Array.from(block.split('ansi:')[1].matchAll(/"(#[\da-f]{6})"/gi), (m) => m[1]);
+    return {
+      id: fields.id,
+      name: fields.name,
+      isBuiltin: true,
+      colors: {
+        uiBg: fields.ui_bg,
+        uiSurface: fields.ui_surface,
+        uiSurfaceAlt: fields.ui_surface_alt,
+        uiBorder: fields.ui_border,
+        uiText: fields.ui_text,
+        uiTextMuted: fields.ui_text_muted,
+        uiAccent: fields.ui_accent,
+        uiDanger: fields.ui_danger,
+        termBackground: fields.term_background,
+        termForeground: fields.term_foreground,
+        termCursor: fields.term_cursor,
+        termSelection: fields.term_selection,
+        ansi,
+      },
+    };
+  });
 
 const UI_STYLES: UiStyle[] = ['obsidian', 'quartz', 'braun', 'zen'];
 
@@ -307,8 +166,51 @@ afterEach(() => {
 });
 
 describe('WCAG 2.2 runtime contrast solver', () => {
+  it('keeps notification, session and confirmation labels legible on their actual backgrounds', () => {
+    const { props } = createMockDom();
+    const styles = appCss + '\n' + designCss;
+    const rule = (selector: string) => styles.split(selector + ' {').slice(1).at(-1)?.split('}')[0] ?? '';
+    expect(rule('.notif-filter-count')).not.toContain('opacity:');
+    const pairs = [
+      '.tab-close-confirm-btn.is-confirm',
+      '.tab-close-confirm-btn.is-cancel',
+      '.tab-close-confirm-btn.is-cancel:hover',
+      '.status-notif-badge.tone-danger',
+      '.status-notif-badge.tone-warn',
+      '.status-notif-badge.tone-idle',
+      '.notif-card-source',
+      '.tag-pill',
+      '.pane-kex-badge',
+      '.pane-si-badge.si-active',
+      '.pane-si-badge.si-injecting',
+      '.exit-ok',
+      '.pane-banner-warn',
+    ].map((selector) => {
+      const css = rule(selector);
+      const fg = css.match(/\bcolor:\s*var\((--[\w-]+)\);/)?.[1];
+      const bg = css.match(/\bbackground:\s*var\((--[\w-]+)\);/)?.[1];
+      expect(fg && bg, selector + ' requires an opaque theme color pair').toBeTruthy();
+      expect(css).not.toContain('opacity:');
+      return { selector, fg: fg!, bg: bg! };
+    });
+    expect(rule('.tab-close-confirm-btn.is-confirm:hover')).not.toMatch(/background|color:|opacity:/);
+    for (const theme of [...BUILTIN_THEMES, ...ADVERSARIAL_CUSTOM_THEMES]) {
+      for (const uiStyle of UI_STYLES) {
+        for (const highContrast of [false, true]) {
+          applyThemeCssVars(theme, { ...DEFAULT_APPEARANCE, uiStyle, highContrast });
+          for (const { selector, fg, bg } of pairs) {
+            expect(contrastRatio(props.get(fg)!, props.get(bg)!), theme.id + ' ' + selector)
+              .toBeGreaterThanOrEqual(4.5);
+          }
+        }
+      }
+    }
+  });
+
   it('passes WCAG 1.4.3 (>= 4.5:1) and 1.4.11 (>= 3.0:1) across all 7 built-in themes and 4 UI styles', () => {
+    expect(BUILTIN_THEMES).toHaveLength(7);
     for (const theme of BUILTIN_THEMES) {
+      expect(theme.colors.ansi).toHaveLength(16);
       const surfaces = [theme.colors.uiBg, theme.colors.uiSurface, theme.colors.uiSurfaceAlt];
 
       for (const uiStyle of UI_STYLES) {

@@ -120,15 +120,10 @@ pub fn sync_tray(app: &AppHandle) {
 
     let (active_ssh, active_tunnels) = count_active_protected_work(&state);
     let pending_approvals = state.mcp.list_pending_approvals().items.len();
-    let mut favorites: Vec<(String, String)> = state
+    let favorites: Vec<(String, String)> = state
         .store
-        .list_hosts()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|h| h.is_favorite)
-        .map(|h| (h.id, h.label))
-        .collect();
-    favorites.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+        .list_favorite_host_labels()
+        .unwrap_or_default();
 
     let Ok(menu) = build_tray_menu(
         app,

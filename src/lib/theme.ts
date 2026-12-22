@@ -368,6 +368,7 @@ export interface SolvedThemeTokens {
   uiPrimaryBg: string;
   uiPrimaryFg: string;
   uiDangerFg: string;
+  uiWarnFg: string;
   uiSwitchThumb: string;
   adjustedKeys: string[];
   wasAdjusted: boolean;
@@ -444,6 +445,7 @@ export function solveThemeTokens(
     uiPrimaryBg,
     uiPrimaryFg,
     uiDangerFg,
+    uiWarnFg: pickContrastingInk(uiWarn),
     uiSwitchThumb,
     adjustedKeys,
     wasAdjusted: adjustedKeys.length > 0,
@@ -574,6 +576,7 @@ export function applyThemeCssVars(
   root.setProperty('--ui-primary-bg', solved.uiPrimaryBg);
   root.setProperty('--ui-primary-fg', solved.uiPrimaryFg);
   root.setProperty('--ui-danger-fg', solved.uiDangerFg);
+  root.setProperty('--ui-warn-fg', solved.uiWarnFg);
   root.setProperty('--ui-switch-thumb', solved.uiSwitchThumb);
 
   // Typography & spacing preferences

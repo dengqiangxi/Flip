@@ -690,7 +690,7 @@ export const ClusterPatchTab: React.FC<ClusterPatchTabProps> = ({
                   <th>Path</th>
                   <th>Original / Target SHA-256</th>
                   <th>Live Check</th>
-                  <th />
+                  <th aria-label="Actions" />
                 </tr>
               </thead>
               <tbody>

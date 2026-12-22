@@ -1014,7 +1014,7 @@ pub fn dispatch_automated_input(
 }
 
 #[tauri::command]
-pub fn set_session_private_mode(
+pub async fn set_session_private_mode(
     session_id: String,
     enabled: bool,
     delete_prior_recording: Option<bool>,
@@ -1022,7 +1022,8 @@ pub fn set_session_private_mode(
 ) -> Result<SessionInfo, FlipErrorPayload> {
     state
         .sessions
-        .set_session_private_mode(&session_id, enabled, delete_prior_recording.unwrap_or(false))
+        .set_session_private_mode_async(&session_id, enabled, delete_prior_recording.unwrap_or(false))
+        .await
         .map_err(map_err)
 }
 
@@ -1218,13 +1219,14 @@ pub fn list_batch_command_history(
 }
 
 #[tauri::command]
-pub fn clear_command_history(
+pub async fn clear_command_history(
     scope: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<usize, FlipErrorPayload> {
     state
-        .store
-        .clear_command_history(scope.as_deref().unwrap_or("all"))
+        .sessions
+        .clear_command_history(Arc::clone(&state.store), scope.as_deref().unwrap_or("all"))
+        .await
         .map_err(map_err)
 }
 
@@ -1782,11 +1784,11 @@ pub fn start_session_recording(
 }
 
 #[tauri::command]
-pub fn stop_session_recording(
+pub async fn stop_session_recording(
     session_id: String,
     state: State<'_, AppState>,
 ) -> Result<Option<SessionLogRecord>, FlipErrorPayload> {
-    state.sessions.stop_recording(&session_id).map_err(map_err)
+    state.sessions.stop_recording_async(&session_id).await.map_err(map_err)
 }
 
 #[tauri::command]

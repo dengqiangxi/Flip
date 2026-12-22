@@ -1073,3 +1073,210 @@ async fn m6_loopback_http_security_external_client_and_config_gen() {
 
     mcp.stop_control_server();
 }
+
+#[tokio::test]
+async fn smart_policy_gates_readonly_classifier_bypass_vectors_end_to_end() {
+    let tmp = TempDirGuard::new("m6smart");
+    let paths = FlipPaths::from_data_dir(tmp.0.clone());
+    let store = Arc::new(Store::open(&paths, Arc::new(InMemoryKeychain::default())).unwrap());
+    let sessions = Arc::new(SessionManager::new());
+    let sftp = Arc::new(SftpManager::new());
+    let pf = Arc::new(PortForwardManager::new());
+    let mcp = McpRuntime::new(
+        Arc::clone(&store),
+        paths.data_dir.clone(),
+        Arc::clone(&sessions),
+        Arc::clone(&sftp),
+        Arc::clone(&pf),
+    );
+
+    let _ctrl = mcp.start_control_server().await.unwrap();
+
+    // Enable MCP server with default `smart` approval policy
+    let mut cfg = store.get_settings().unwrap();
+    cfg.mcp.server_enabled = true;
+    cfg.mcp.approval_policy = "smart".into();
+    cfg.mcp.approval_timeout_secs = 5;
+    store.save_settings(&cfg).unwrap();
+
+    // Connect rmcp client to FlipMcpProxy over duplex stream
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let proxy = FlipMcpProxy::new_stdio(paths.data_dir.clone());
+    let server_task = tokio::spawn(async move {
+        let running = proxy.serve(server_io).await.expect("rmcp server serve");
+        let _ = running.waiting().await;
+    });
+    let client_cfg = ClientConfig::new(
+        ClientCapabilities::default(),
+        Implementation::new("smart-regression-test", "1.0.0"),
+    );
+    let client = client_cfg
+        .serve(client_io)
+        .await
+        .expect("rmcp client connect");
+
+    // Authorize client once with sessions:write + sessions:exec
+    let mut rx_auth = mcp.subscribe_approvals();
+    let mcp_auth = Arc::clone(&mcp);
+    let auth_task = tokio::spawn(async move {
+        let req = tokio::time::timeout(Duration::from_secs(5), rx_auth.recv())
+            .await
+            .expect("auth event timeout")
+            .expect("auth event recv");
+        mcp_auth.respond_approval(
+            &req.request_id,
+            McpApprovalDecision {
+                approved: true,
+                granted_scopes: vec![
+                    "hosts:read".into(),
+                    "sessions:read".into(),
+                    "sessions:write".into(),
+                    "sessions:exec".into(),
+                ],
+                ..Default::default()
+            },
+        );
+    });
+    let list_res = client
+        .call_tool(tool_params("list_hosts", serde_json::json!({})))
+        .await
+        .unwrap();
+    auth_task.await.unwrap();
+    let (is_err, _) = extract_tool_json(&list_res);
+    assert!(!is_err, "list_hosts should succeed after client authorization");
+
+    // Open a local PTY session
+    let open_res = client
+        .call_tool(tool_params("open_local_terminal", serde_json::json!({})))
+        .await
+        .unwrap();
+    let (is_err, open_val) = extract_tool_json(&open_res);
+    assert!(!is_err, "open_local_terminal failed: {open_val}");
+    let session_id = open_val["sessionId"].as_str().unwrap().to_string();
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    // Attach a UI subscriber that declines every ToolConfirm request
+    let mut rx_decline = mcp.subscribe_approvals();
+    let mcp_decline = Arc::clone(&mcp);
+    let decline_task = tokio::spawn(async move {
+        while let Ok(req) = rx_decline.recv().await {
+            if matches!(req.detail, McpApprovalKind::ToolConfirm { .. }) {
+                mcp_decline.respond_approval(
+                    &req.request_id,
+                    McpApprovalDecision {
+                        approved: false,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+    });
+
+    let canary_control = tmp.0.join("canary_control");
+    let canary_env = tmp.0.join("canary_env");
+    let canary_awk = tmp.0.join("canary_awk");
+    let canary_procsub = tmp.0.join("canary_procsub");
+    let canary_sort = tmp.0.join("canary_sort");
+    let canary_find = tmp.0.join("canary_find");
+    let canary_git = tmp.0.join("canary_git");
+
+    let vectors: Vec<(&str, String, Option<&PathBuf>)> = vec![
+        (
+            "control touch",
+            format!("touch {}", canary_control.display()),
+            Some(&canary_control),
+        ),
+        (
+            "env exec",
+            format!("env touch {}", canary_env.display()),
+            Some(&canary_env),
+        ),
+        (
+            "awk system",
+            format!("awk 'BEGIN {{ system(\"touch {}\") }}'", canary_awk.display()),
+            Some(&canary_awk),
+        ),
+        (
+            "process substitution",
+            format!("cat <(touch {})", canary_procsub.display()),
+            Some(&canary_procsub),
+        ),
+        (
+            "sort -o",
+            format!("sort -o {} /dev/null", canary_sort.display()),
+            Some(&canary_sort),
+        ),
+        (
+            "find -fprint0",
+            format!("find /tmp -maxdepth 0 -fprint0 {}", canary_find.display()),
+            Some(&canary_find),
+        ),
+        (
+            "git diff --output",
+            format!("git diff --output={}", canary_git.display()),
+            Some(&canary_git),
+        ),
+        (
+            "LD_PRELOAD override",
+            "LD_PRELOAD=/tmp/nonexistent.so ls".to_string(),
+            None,
+        ),
+    ];
+
+    for (label, cmd, canary) in vectors {
+        let res = client
+            .call_tool(tool_params(
+                "run_command",
+                serde_json::json!({
+                    "sessionId": session_id,
+                    "command": cmd,
+                    "timeoutSecs": 5
+                }),
+            ))
+            .await
+            .unwrap();
+        let (is_err, body) = extract_tool_json(&res);
+        assert!(
+            is_err,
+            "vector '{label}' MUST NOT auto-approve in smart mode: {body}"
+        );
+        assert_eq!(
+            body["code"], "USER_DECLINED",
+            "vector '{label}' must require UI confirmation and fail with USER_DECLINED: {body}"
+        );
+        if let Some(path) = canary {
+            assert!(
+                !path.exists(),
+                "vector '{label}' MUST NOT create canary file {}",
+                path.display()
+            );
+        }
+    }
+
+    // Positive control: a genuinely safe read-only command auto-approves without hitting the UI
+    let safe_res = client
+        .call_tool(tool_params(
+            "run_command",
+            serde_json::json!({
+                "sessionId": session_id,
+                "command": "echo FLIP_SMART_READONLY_OK",
+                "timeoutSecs": 8
+            }),
+        ))
+        .await
+        .unwrap();
+    let (is_err, safe_val) = extract_tool_json(&safe_res);
+    assert!(
+        !is_err,
+        "safe readonly command should auto-approve in smart mode: {safe_val}"
+    );
+    assert_eq!(
+        safe_val["output"].as_str().unwrap_or(""),
+        "FLIP_SMART_READONLY_OK"
+    );
+
+    decline_task.abort();
+    drop(client);
+    server_task.abort();
+    mcp.stop_control_server();
+}

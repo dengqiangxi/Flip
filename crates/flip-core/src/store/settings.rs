@@ -769,7 +769,7 @@ pub fn builtin_themes() -> Vec<ThemeDefinition> {
                 ui_text: "#ededf0".into(),
                 ui_text_muted: "#989aa6".into(),
                 ui_accent: "#38bdf8".into(),
-                ui_danger: "#f43f5e".into(),
+                ui_danger: "#fb7185".into(),
                 term_background: "#09090b".into(),
                 term_foreground: "#ededf0".into(),
                 term_cursor: "#38bdf8".into(),
@@ -793,8 +793,8 @@ pub fn builtin_themes() -> Vec<ThemeDefinition> {
                 ui_border: "#deded8".into(),
                 ui_text: "#141413".into(),
                 ui_text_muted: "#5c5c58".into(),
-                ui_accent: "#0284c7".into(),
-                ui_danger: "#e11d48".into(),
+                ui_accent: "#0369a1".into(),
+                ui_danger: "#be123c".into(),
                 term_background: "#ffffff".into(),
                 term_foreground: "#141413".into(),
                 term_cursor: "#0284c7".into(),
@@ -844,7 +844,7 @@ pub fn builtin_themes() -> Vec<ThemeDefinition> {
                 ui_text: "#ecebe4".into(),
                 ui_text_muted: "#9d9b90".into(),
                 ui_accent: "#ff5a1f".into(),
-                ui_danger: "#ef4444".into(),
+                ui_danger: "#f87171".into(),
                 term_background: "#0f0f0d".into(),
                 term_foreground: "#ecebe4".into(),
                 term_cursor: "#ff5a1f".into(),
@@ -868,8 +868,8 @@ pub fn builtin_themes() -> Vec<ThemeDefinition> {
                 ui_border: "#cfcbc0".into(),
                 ui_text: "#181714".into(),
                 ui_text_muted: "#5b5951".into(),
-                ui_accent: "#e5430b".into(),
-                ui_danger: "#dc2626".into(),
+                ui_accent: "#ad2e05".into(),
+                ui_danger: "#b91c1c".into(),
                 term_background: "#faf9f5".into(),
                 term_foreground: "#181714".into(),
                 term_cursor: "#e5430b".into(),
@@ -917,9 +917,9 @@ pub fn builtin_themes() -> Vec<ThemeDefinition> {
                 ui_surface_alt: "#073642".into(),
                 ui_border: "#164652".into(),
                 ui_text: "#eee8d5".into(),
-                ui_text_muted: "#839496".into(),
-                ui_accent: "#2aa198".into(),
-                ui_danger: "#dc322f".into(),
+                ui_text_muted: "#93a1a1".into(),
+                ui_accent: "#32bfb5".into(),
+                ui_danger: "#f87171".into(),
                 term_background: "#002b36".into(),
                 term_foreground: "#93a1a1".into(),
                 term_cursor: "#2aa198".into(),
@@ -1199,6 +1199,63 @@ mod tests {
         let parsed_term: TerminalSettings = serde_json::from_value(legacy_term_val).unwrap();
         assert!(!parsed_term.autocomplete_enabled);
         assert_eq!(parsed_term.autocomplete_mode, None);
+    }
+
+    fn relative_luminance(hex: &str) -> f64 {
+        let (r, g, b) = parse_hex_rgb(hex).expect("built-in theme color must be 6-digit hex");
+        let linear = |channel: u8| -> f64 {
+            let v = channel as f64 / 255.0;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+    }
+
+    fn contrast_ratio(fg: &str, bg: &str) -> f64 {
+        let l1 = relative_luminance(fg);
+        let l2 = relative_luminance(bg);
+        let (lighter, darker) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (lighter + 0.05) / (darker + 0.05)
+    }
+
+    #[test]
+    fn builtin_themes_meet_wcag_aa_text_contrast() {
+        let themes = builtin_themes();
+        assert_eq!(themes.len(), BUILTIN_THEME_IDS.len());
+
+        for theme in &themes {
+            let c = &theme.colors;
+            let surfaces = [
+                ("ui_bg", c.ui_bg.as_str()),
+                ("ui_surface", c.ui_surface.as_str()),
+                ("ui_surface_alt", c.ui_surface_alt.as_str()),
+            ];
+            let foregrounds = [
+                ("ui_text", c.ui_text.as_str()),
+                ("ui_text_muted", c.ui_text_muted.as_str()),
+                ("ui_accent", c.ui_accent.as_str()),
+                ("ui_danger", c.ui_danger.as_str()),
+            ];
+
+            for (fg_name, fg_hex) in foregrounds {
+                for (bg_name, bg_hex) in surfaces {
+                    let ratio = contrast_ratio(fg_hex, bg_hex);
+                    assert!(
+                        ratio >= 4.5,
+                        "theme '{}' fails WCAG 1.4.3 AA: {} ({}) on {} ({}) = {:.2}:1 (< 4.5:1)",
+                        theme.id,
+                        fg_name,
+                        fg_hex,
+                        bg_name,
+                        bg_hex,
+                        ratio
+                    );
+                }
+            }
+        }
     }
 
     #[test]
