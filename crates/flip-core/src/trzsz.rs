@@ -6,13 +6,15 @@
 //! Security invariants:
 //! - Received file/directory names are strictly validated against path traversal (`..`,
 //!   absolute paths, path separators, NUL/control characters).
+//! - Downloads ignore untrusted remote `overwrite` flags, reject any local symlink
+//!   component under `save_dir`, and create files with `create_new` + `O_NOFOLLOW`.
 //! - File reads/writes stream directly inside `flip-core` with bounded chunk memory;
 //!   raw file bytes never cross WebView IPC.
 //! - Duplicate trigger `unique_id` values are ignored so scrollback replays cannot
 //!   re-trigger file dialogs.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -248,6 +250,7 @@ struct RemoteTransferConfig {
     #[serde(default)]
     directory: bool,
     #[serde(default)]
+    #[allow(dead_code)]
     overwrite: bool,
     #[serde(default)]
     bufsize: Option<usize>,
@@ -489,21 +492,123 @@ fn collect_dir_recursive(
     Ok(())
 }
 
+fn path_entry_exists(path: &Path) -> FlipResult<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(FlipError::Io(e)),
+    }
+}
+
 /// Resolve a non-conflicting local filename inside `base_dir` (respecting `overwrite`).
+/// Uses `symlink_metadata` so dangling symlinks are treated as occupied names.
 fn resolve_unique_name(base_dir: &Path, name: &str, overwrite: bool) -> FlipResult<String> {
     validate_path_component(name)?;
-    if overwrite || !base_dir.join(name).exists() {
+    if overwrite || !path_entry_exists(&base_dir.join(name))? {
         return Ok(name.to_string());
     }
     for idx in 1..10_000 {
         let candidate = format!("{name}.{idx}");
-        if !base_dir.join(&candidate).exists() {
+        if !path_entry_exists(&base_dir.join(&candidate))? {
             return Ok(candidate);
         }
     }
     Err(FlipError::Storage(format!(
         "could not allocate unique filename for '{name}'"
     )))
+}
+
+fn symlink_write_denied(path: &Path) -> FlipError {
+    FlipError::PolicyDenied {
+        code: "TRZSZ_SYMLINK_WRITE_DENIED".into(),
+        stage: "trzsz".into(),
+        message: format!(
+            "Refusing to write download through local symlink: {}",
+            path.display()
+        ),
+    }
+}
+
+/// Walk each relative component under `base_dir` with `fs::symlink_metadata`,
+/// rejecting any symlink component and creating missing parent directories one-by-one.
+fn prepare_safe_download_path(
+    base_dir: &Path,
+    rel_components: &[String],
+    is_dir: bool,
+) -> FlipResult<PathBuf> {
+    if rel_components.is_empty() {
+        return Err(FlipError::InvalidArgument(
+            "empty trzsz download path".into(),
+        ));
+    }
+
+    let dir_count = if is_dir {
+        rel_components.len()
+    } else {
+        rel_components.len() - 1
+    };
+
+    let mut current = base_dir.to_path_buf();
+    for comp in &rel_components[..dir_count] {
+        validate_path_component(comp)?;
+        current.push(comp);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(symlink_write_denied(&current));
+                }
+                if !meta.is_dir() {
+                    return Err(FlipError::Storage(format!(
+                        "cannot create directory over non-directory path: {}",
+                        current.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&current)?;
+            }
+            Err(e) => return Err(FlipError::Io(e)),
+        }
+    }
+
+    if !is_dir {
+        let leaf = &rel_components[rel_components.len() - 1];
+        validate_path_component(leaf)?;
+        current.push(leaf);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(symlink_write_denied(&current));
+                }
+                return Err(FlipError::Storage(format!(
+                    "refusing to overwrite existing download target: {}",
+                    current.display()
+                )));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(FlipError::Io(e)),
+        }
+    }
+
+    Ok(current)
+}
+
+/// Atomically create a brand-new regular file without following symlinks.
+fn open_new_download_file(path: &Path) -> FlipResult<File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path).map_err(|e| {
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            return symlink_write_denied(path);
+        }
+        FlipError::Io(e)
+    })
 }
 
 struct LineBuffer {
@@ -1024,6 +1129,18 @@ where
                 save_dir.display()
             )));
         }
+        // Canonicalize `save_dir` once so symlinked parent directories (e.g. macOS `/tmp` -> `/private/tmp`)
+        // work normally while every relative child component under `canonical_save_dir` is checked for symlinks.
+        let canonical_save_dir = match fs::canonicalize(save_dir) {
+            Ok(p) => p,
+            Err(e) => {
+                self.send_cancel(remote_is_windows).await?;
+                return Err(FlipError::NotFound(format!(
+                    "cannot resolve download directory {}: {e}",
+                    save_dir.display()
+                )));
+            }
+        };
 
         self.send_action(true, remote_is_windows).await?;
         let cfg = self.recv_config().await?;
@@ -1037,7 +1154,9 @@ where
 
         for idx in 0..total {
             let raw_name = self.recv_string("NAME", false).await?;
-            let (local_path, display_name, ack_name, is_dir) = if cfg.directory {
+            // Remote `cfg.overwrite` is untrusted; never overwrite existing local files without explicit local consent.
+            let allow_overwrite = false;
+            let (rel_components, display_name, ack_name, is_dir) = if cfg.directory {
                 let meta: DirectoryFileMetadata = serde_json::from_str(&raw_name).map_err(|e| {
                     FlipError::InvalidArgument(format!("invalid trzsz directory metadata: {e}"))
                 })?;
@@ -1052,23 +1171,29 @@ where
                 let root_local = if let Some(existing) = dir_root_map.get(&meta.path_id) {
                     existing.clone()
                 } else {
-                    let unique = resolve_unique_name(save_dir, &meta.path_name[0], cfg.overwrite)?;
+                    let unique = resolve_unique_name(
+                        &canonical_save_dir,
+                        &meta.path_name[0],
+                        allow_overwrite,
+                    )?;
                     dir_root_map.insert(meta.path_id, unique.clone());
                     unique
                 };
-                let mut full = save_dir.join(&root_local);
-                for seg in meta.path_name.iter().skip(1) {
-                    full.push(seg);
-                }
+                let mut rel = Vec::with_capacity(meta.path_name.len());
+                rel.push(root_local.clone());
+                rel.extend(meta.path_name.iter().skip(1).cloned());
                 let disp = meta.path_name.last().cloned().unwrap_or_default();
-                (full, disp, root_local, meta.is_dir)
+                (rel, disp, root_local, meta.is_dir)
             } else {
-                let local_name = resolve_unique_name(save_dir, &raw_name, cfg.overwrite)?;
-                (save_dir.join(&local_name), raw_name, local_name, false)
+                let local_name =
+                    resolve_unique_name(&canonical_save_dir, &raw_name, allow_overwrite)?;
+                (vec![local_name.clone()], raw_name, local_name, false)
             };
 
+            let local_path =
+                prepare_safe_download_path(&canonical_save_dir, &rel_components, is_dir)?;
+
             if is_dir {
-                fs::create_dir_all(&local_path)?;
                 self.send_string("SUCC", &ack_name)?;
                 if !saved_names.contains(&ack_name) {
                     saved_names.push(ack_name);
@@ -1077,10 +1202,8 @@ where
                 continue;
             }
 
-            if let Some(parent) = local_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let mut file = File::create(&local_path)?;
+            let mut file = open_new_download_file(&local_path)?;
+            let created_local_file = true;
             self.send_string("SUCC", &ack_name)?;
             if !saved_names.contains(&ack_name) {
                 saved_names.push(ack_name);
@@ -1123,7 +1246,12 @@ where
             let digest: [u8; 16] = hasher.finalize().into();
             let expected_md5 = self.recv_binary("MD5", false).await?;
             if expected_md5.as_slice() != digest.as_slice() {
-                let _ = fs::remove_file(&local_path);
+                if created_local_file
+                    && fs::symlink_metadata(&local_path)
+                        .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+                {
+                    let _ = fs::remove_file(&local_path);
+                }
                 let msg = format!("MD5 verification failed for '{display_name}'");
                 let _ = self.send_string("fail", &msg);
                 return Err(FlipError::Storage(msg));
@@ -1373,6 +1501,425 @@ mod tests {
         server2.await.unwrap();
         assert_eq!(fs::read(dst_dir.join("dl.bin.1")).unwrap(), payload);
         assert_eq!(fs::read(dst_dir.join("dl.bin")).unwrap(), b"existing");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    async fn run_mock_download(
+        save_dir: &Path,
+        overwrite: bool,
+        file_name: &str,
+        payload: &[u8],
+    ) -> FlipResult<Vec<String>> {
+        let (s2c_tx, s2c_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (c2s_tx, c2s_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let file_name_owned = file_name.to_string();
+        let payload_owned = payload.to_vec();
+
+        let server = tokio::spawn(async move {
+            let mut srv_buf = LineBuffer::new(c2s_rx, Arc::new(AtomicBool::new(false)));
+            let act_line = srv_buf.read_line(Duration::from_secs(5)).await.unwrap();
+            assert!(act_line.starts_with("#ACT:"));
+
+            let cfg = serde_json::json!({
+                "lang": "py",
+                "binary": false,
+                "directory": false,
+                "overwrite": overwrite,
+            });
+            s2c_tx
+                .send(
+                    format!(
+                        "#CFG:{}\n",
+                        encode_buffer(cfg.to_string().as_bytes()).unwrap()
+                    )
+                    .into_bytes(),
+                )
+                .unwrap();
+
+            s2c_tx.send(b"#NUM:1\n".to_vec()).unwrap();
+            assert_eq!(
+                srv_buf.read_line(Duration::from_secs(5)).await.unwrap(),
+                "#SUCC:1"
+            );
+
+            s2c_tx
+                .send(
+                    format!(
+                        "#NAME:{}\n",
+                        encode_buffer(file_name_owned.as_bytes()).unwrap()
+                    )
+                    .into_bytes(),
+                )
+                .unwrap();
+            let ack_line = match srv_buf.read_line(Duration::from_secs(5)).await {
+                Ok(line) => line,
+                Err(_) => return,
+            };
+            if !ack_line.starts_with("#SUCC:") {
+                return;
+            }
+
+            s2c_tx
+                .send(format!("#SIZE:{}\n", payload_owned.len()).into_bytes())
+                .unwrap();
+            if srv_buf.read_line(Duration::from_secs(5)).await.is_err() {
+                return;
+            }
+
+            if !payload_owned.is_empty() {
+                s2c_tx
+                    .send(
+                        format!("#DATA:{}\n", encode_buffer(&payload_owned).unwrap()).into_bytes(),
+                    )
+                    .unwrap();
+                if srv_buf.read_line(Duration::from_secs(5)).await.is_err() {
+                    return;
+                }
+            }
+
+            let digest: [u8; 16] = md5::compute(&payload_owned).into();
+            s2c_tx
+                .send(format!("#MD5:{}\n", encode_buffer(&digest).unwrap()).into_bytes())
+                .unwrap();
+            let _ = srv_buf.read_line(Duration::from_secs(5)).await;
+            let _ = srv_buf.read_line(Duration::from_secs(5)).await;
+        });
+
+        let mut client = TrzszClient::new(
+            "sess-dl".into(),
+            "req-dl".into(),
+            TrzszMode::Download,
+            s2c_rx,
+            Arc::new(AtomicBool::new(false)),
+            false,
+            move |bytes| c2s_tx.send(bytes).map_err(|e| FlipError::Storage(e.to_string())),
+            |_| {},
+        );
+        let result = client.run_download(save_dir, false).await;
+        drop(client);
+        let _ = server.await;
+        result
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn download_rejects_symlinks_and_ignores_remote_overwrite() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!("flip-trzsz-symlink-{}", new_uuid_v7()));
+        let save_dir = root.join("save");
+        let outside_dir = root.join("outside");
+        fs::create_dir_all(&save_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        // 1. Dangling symlink with overwrite: false must not create target outside save_dir
+        symlink(
+            &outside_dir.join("dangling_target.txt"),
+            &save_dir.join("dangling_link"),
+        )
+        .unwrap();
+        let saved_dangling = run_mock_download(
+            &save_dir,
+            false,
+            "dangling_link",
+            b"FLIP_TRZSZ_DANGLING_MARKER",
+        )
+        .await
+        .unwrap();
+        assert!(!outside_dir.join("dangling_target.txt").exists());
+        assert_eq!(saved_dangling, vec!["dangling_link.1"]);
+        assert_eq!(
+            fs::read(save_dir.join("dangling_link.1")).unwrap(),
+            b"FLIP_TRZSZ_DANGLING_MARKER"
+        );
+        assert!(
+            fs::symlink_metadata(save_dir.join("dangling_link"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // 2. Existing symlink with overwrite: true must not overwrite outside target
+        fs::write(outside_dir.join("existing_target.txt"), "ORIGINAL_SAFE_CONTENT").unwrap();
+        symlink(
+            &outside_dir.join("existing_target.txt"),
+            &save_dir.join("existing_link"),
+        )
+        .unwrap();
+        let saved_existing_link = run_mock_download(
+            &save_dir,
+            true,
+            "existing_link",
+            b"FLIP_TRZSZ_SYMLINK_OVERWRITE_MARKER",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(outside_dir.join("existing_target.txt")).unwrap(),
+            "ORIGINAL_SAFE_CONTENT"
+        );
+        assert_eq!(saved_existing_link, vec!["existing_link.1"]);
+        assert_eq!(
+            fs::read(save_dir.join("existing_link.1")).unwrap(),
+            b"FLIP_TRZSZ_SYMLINK_OVERWRITE_MARKER"
+        );
+
+        // 3. Colliding regular file with overwrite: true must preserve original local file
+        fs::write(save_dir.join("existing_file.txt"), "ORIGINAL_LOCAL_FILE").unwrap();
+        let saved_regular = run_mock_download(
+            &save_dir,
+            true,
+            "existing_file.txt",
+            b"FLIP_TRZSZ_OVERWRITE_MARKER",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(save_dir.join("existing_file.txt")).unwrap(),
+            "ORIGINAL_LOCAL_FILE"
+        );
+        assert_eq!(saved_regular, vec!["existing_file.txt.1"]);
+        assert_eq!(
+            fs::read(save_dir.join("existing_file.txt.1")).unwrap(),
+            b"FLIP_TRZSZ_OVERWRITE_MARKER"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn download_directory_mode_blocks_intermediate_symlink_and_nested_overwrite() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!("flip-trzsz-dir-symlink-{}", new_uuid_v7()));
+        let save_dir = root.join("save");
+        let outside_dir = root.join("outside");
+        fs::create_dir_all(&save_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        // Case A: intermediate symlink created inside downloaded directory root
+        let (s2c_tx, s2c_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (c2s_tx, c2s_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let save_dir_clone = save_dir.clone();
+        let outside_dir_clone = outside_dir.clone();
+
+        let server = tokio::spawn(async move {
+            let mut srv_buf = LineBuffer::new(c2s_rx, Arc::new(AtomicBool::new(false)));
+            let act_line = srv_buf.read_line(Duration::from_secs(5)).await.unwrap();
+            assert!(act_line.starts_with("#ACT:"));
+
+            let cfg = serde_json::json!({
+                "lang": "py",
+                "binary": false,
+                "directory": true,
+                "overwrite": true,
+            });
+            s2c_tx
+                .send(
+                    format!(
+                        "#CFG:{}\n",
+                        encode_buffer(cfg.to_string().as_bytes()).unwrap()
+                    )
+                    .into_bytes(),
+                )
+                .unwrap();
+
+            s2c_tx.send(b"#NUM:2\n".to_vec()).unwrap();
+            assert_eq!(
+                srv_buf.read_line(Duration::from_secs(5)).await.unwrap(),
+                "#SUCC:2"
+            );
+
+            // Entry 1: create root dir `pkg`
+            let dir_meta = serde_json::json!({
+                "path_id": 0,
+                "path_name": ["pkg"],
+                "is_dir": true,
+            });
+            s2c_tx
+                .send(
+                    format!(
+                        "#NAME:{}\n",
+                        encode_buffer(dir_meta.to_string().as_bytes()).unwrap()
+                    )
+                    .into_bytes(),
+                )
+                .unwrap();
+            let ack1 = srv_buf.read_line(Duration::from_secs(5)).await.unwrap();
+            assert!(ack1.starts_with("#SUCC:"));
+
+            // Place an intermediate symlink `pkg/sub -> outside_dir`
+            symlink(&outside_dir_clone, &save_dir_clone.join("pkg").join("sub")).unwrap();
+
+            // Entry 2: attempt to write `pkg/sub/escape.txt` through the symlink
+            let file_meta = serde_json::json!({
+                "path_id": 0,
+                "path_name": ["pkg", "sub", "escape.txt"],
+                "is_dir": false,
+            });
+            s2c_tx
+                .send(
+                    format!(
+                        "#NAME:{}\n",
+                        encode_buffer(file_meta.to_string().as_bytes()).unwrap()
+                    )
+                    .into_bytes(),
+                )
+                .unwrap();
+            let _ = srv_buf.read_line(Duration::from_secs(5)).await;
+        });
+
+        let mut client = TrzszClient::new(
+            "sess-dir-sym".into(),
+            "req-dir-sym".into(),
+            TrzszMode::Download,
+            s2c_rx,
+            Arc::new(AtomicBool::new(false)),
+            false,
+            move |bytes| c2s_tx.send(bytes).map_err(|e| FlipError::Storage(e.to_string())),
+            |_| {},
+        );
+        let err = client.run_download(&save_dir, false).await.unwrap_err();
+        drop(client);
+        let _ = server.await;
+        assert!(
+            matches!(
+                err,
+                FlipError::PolicyDenied { ref code, .. } if code == "TRZSZ_SYMLINK_WRITE_DENIED"
+            ),
+            "expected TRZSZ_SYMLINK_WRITE_DENIED, got {err:?}"
+        );
+        assert!(!outside_dir.join("escape.txt").exists());
+
+        // Case B: duplicate nested file path inside root_local must not overwrite earlier file
+        let (s2c_tx2, s2c_rx2) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (c2s_tx2, c2s_rx2) = mpsc::unbounded_channel::<Vec<u8>>();
+        let server2 = tokio::spawn(async move {
+            let mut srv_buf = LineBuffer::new(c2s_rx2, Arc::new(AtomicBool::new(false)));
+            let _ = srv_buf.read_line(Duration::from_secs(5)).await.unwrap();
+
+            let cfg = serde_json::json!({
+                "lang": "py",
+                "binary": false,
+                "directory": true,
+                "overwrite": true,
+            });
+            s2c_tx2
+                .send(
+                    format!(
+                        "#CFG:{}\n",
+                        encode_buffer(cfg.to_string().as_bytes()).unwrap()
+                    )
+                    .into_bytes(),
+                )
+                .unwrap();
+            s2c_tx2.send(b"#NUM:3\n".to_vec()).unwrap();
+            let _ = srv_buf.read_line(Duration::from_secs(5)).await.unwrap();
+
+            let dir_meta = serde_json::json!({
+                "path_id": 0,
+                "path_name": ["bundle"],
+                "is_dir": true,
+            });
+            s2c_tx2
+                .send(
+                    format!(
+                        "#NAME:{}\n",
+                        encode_buffer(dir_meta.to_string().as_bytes()).unwrap()
+                    )
+                    .into_bytes(),
+                )
+                .unwrap();
+            let _ = srv_buf.read_line(Duration::from_secs(5)).await.unwrap();
+
+            let file_meta = serde_json::json!({
+                "path_id": 0,
+                "path_name": ["bundle", "dup.txt"],
+                "is_dir": false,
+            });
+            let first = b"FIRST_CONTENT";
+            s2c_tx2
+                .send(
+                    format!(
+                        "#NAME:{}\n",
+                        encode_buffer(file_meta.to_string().as_bytes()).unwrap()
+                    )
+                    .into_bytes(),
+                )
+                .unwrap();
+            let _ = srv_buf.read_line(Duration::from_secs(5)).await.unwrap();
+            s2c_tx2
+                .send(format!("#SIZE:{}\n", first.len()).into_bytes())
+                .unwrap();
+            let _ = srv_buf.read_line(Duration::from_secs(5)).await.unwrap();
+            s2c_tx2
+                .send(format!("#DATA:{}\n", encode_buffer(first).unwrap()).into_bytes())
+                .unwrap();
+            let _ = srv_buf.read_line(Duration::from_secs(5)).await.unwrap();
+            let digest: [u8; 16] = md5::compute(first).into();
+            s2c_tx2
+                .send(format!("#MD5:{}\n", encode_buffer(&digest).unwrap()).into_bytes())
+                .unwrap();
+            let _ = srv_buf.read_line(Duration::from_secs(5)).await.unwrap();
+
+            // Send colliding second file with same nested path
+            s2c_tx2
+                .send(
+                    format!(
+                        "#NAME:{}\n",
+                        encode_buffer(file_meta.to_string().as_bytes()).unwrap()
+                    )
+                    .into_bytes(),
+                )
+                .unwrap();
+            let _ = srv_buf.read_line(Duration::from_secs(5)).await;
+        });
+
+        let mut client2 = TrzszClient::new(
+            "sess-dir-dup".into(),
+            "req-dir-dup".into(),
+            TrzszMode::Download,
+            s2c_rx2,
+            Arc::new(AtomicBool::new(false)),
+            false,
+            move |bytes| c2s_tx2.send(bytes).map_err(|e| FlipError::Storage(e.to_string())),
+            |_| {},
+        );
+        let err2 = client2.run_download(&save_dir, false).await.unwrap_err();
+        drop(client2);
+        let _ = server2.await;
+        assert!(
+            matches!(err2, FlipError::Storage(_)),
+            "expected Storage error on nested collision, got {err2:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(save_dir.join("bundle").join("dup.txt")).unwrap(),
+            "FIRST_CONTENT"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn download_succeeds_when_save_dir_has_symlinked_parent() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!("flip-trzsz-symlink-parent-{}", new_uuid_v7()));
+        let real_parent = root.join("real_parent");
+        let real_save = real_parent.join("downloads");
+        fs::create_dir_all(&real_save).unwrap();
+        let link_parent = root.join("link_parent");
+        symlink(&real_parent, &link_parent).unwrap();
+
+        let symlinked_save_dir = link_parent.join("downloads");
+        let saved = run_mock_download(&symlinked_save_dir, false, "ok.txt", b"SAFE_PAYLOAD")
+            .await
+            .unwrap();
+        assert_eq!(saved, vec!["ok.txt"]);
+        assert_eq!(fs::read(real_save.join("ok.txt")).unwrap(), b"SAFE_PAYLOAD");
 
         let _ = fs::remove_dir_all(&root);
     }
