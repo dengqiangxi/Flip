@@ -390,12 +390,28 @@ pub async fn connect_tcp_or_proxy(
     }
 }
 
+fn validate_http_proxy_target_host(target_host: &str) -> FlipResult<()> {
+    if target_host.is_empty()
+        || target_host.contains('/')
+        || target_host
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_ascii_control() || c.is_control())
+    {
+        return Err(FlipError::InvalidArgument(
+            "invalid HTTP proxy target host: contains whitespace, slash, or control characters"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 async fn connect_via_http_proxy(
     proxy_addr: &str,
     target_host: &str,
     target_port: u16,
     auth: Option<(&str, &str)>,
 ) -> FlipResult<TcpStream> {
+    validate_http_proxy_target_host(target_host)?;
     let mut stream = TcpStream::connect(proxy_addr)
         .await
         .map_err(|e| FlipError::SshNetwork {
@@ -717,5 +733,78 @@ mod tests {
 
         drop(stream);
         server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_proxy_connect_rejects_crlf_and_allows_valid_hosts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_bg = Arc::clone(&accepted);
+        let server_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                accepted_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let proxy_cfg = ProxyConfig {
+            proxy_type: ProxyType::Http,
+            host: "127.0.0.1".into(),
+            port: proxy_port,
+            username: None,
+        };
+
+        // CRLF, spaces, NUL, and slash in target_host must be rejected before connecting
+        for bad_host in [
+            "example.com:22 HTTP/1.1\r\nX-Injected-Marker: flip-crlf-ssh-proxy\r\nHost: example.com",
+            "example.com\r\nX-Injected: 1",
+            "example.com\n",
+            "example.com\0",
+            "example.com/path",
+            "example.com host",
+            "",
+        ] {
+            let res = connect_tcp_or_proxy(
+                bad_host,
+                22,
+                Some(&proxy_cfg),
+                None,
+                Duration::from_secs(3),
+            )
+            .await;
+            assert!(
+                matches!(res, Err(FlipError::InvalidArgument(_))),
+                "expected InvalidArgument for target_host={bad_host:?}"
+            );
+        }
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            0,
+            "malicious target_host must be rejected before connecting to HTTP proxy"
+        );
+
+        // Valid DNS and bracketed IPv6 targets still connect cleanly
+        for good_host in ["example.com", "127.0.0.1", "[::1]", "[2001:db8::1]"] {
+            let res = connect_tcp_or_proxy(
+                good_host,
+                22,
+                Some(&proxy_cfg),
+                None,
+                Duration::from_secs(3),
+            )
+            .await;
+            assert!(res.is_ok(), "expected valid target_host={good_host:?} to succeed");
+        }
+        assert_eq!(accepted.load(Ordering::SeqCst), 4);
+        server_task.abort();
     }
 }

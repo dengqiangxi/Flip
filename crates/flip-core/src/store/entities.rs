@@ -1206,6 +1206,16 @@ impl Store {
                 "host label and address cannot be empty".into(),
             ));
         }
+        if input
+            .address
+            .chars()
+            .any(|c| c.is_ascii_control() || c.is_control())
+            || address.chars().any(char::is_whitespace)
+        {
+            return Err(FlipError::InvalidArgument(
+                "host address cannot contain whitespace or control characters".into(),
+            ));
+        }
         if let Some(ref tmux_cfg) = input.ssh_config.tmux {
             crate::tmux::validate_tmux_host_config(tmux_cfg)?;
         }
@@ -3793,6 +3803,41 @@ mod tests {
             HostProtectionMode::Guarded
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_host_rejects_whitespace_and_control_chars_in_address() {
+        let (store, dir) = temp_store();
+        for bad_addr in [
+            "example.com:22 HTTP/1.1\r\nX-Injected-Marker: flip-crlf-ssh-proxy\r\nHost: example.com",
+            "example.com\r\n",
+            "example.com\n",
+            "example.com\0",
+            "example.com extra",
+            "example.com\tfoo",
+        ] {
+            let res = store.save_host(&HostInput {
+                label: "bad-host".into(),
+                address: bad_addr.into(),
+                port: 22,
+                ..Default::default()
+            });
+            assert!(
+                matches!(res, Err(FlipError::InvalidArgument(_))),
+                "expected InvalidArgument for address={bad_addr:?}"
+            );
+        }
+
+        for good_addr in ["example.com", "10.0.0.1", "[::1]", "[2001:db8::1]", "2001:db8::1"] {
+            let res = store.save_host(&HostInput {
+                label: format!("ok-{good_addr}"),
+                address: good_addr.into(),
+                port: 22,
+                ..Default::default()
+            });
+            assert!(res.is_ok(), "expected valid address={good_addr:?} to succeed");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -929,8 +929,17 @@ pub fn is_strict_loopback_origin(origin: &str) -> bool {
 }
 
 /// Strictly verify a URL is `http://127.0.0.1[:port][/...]`, `http://localhost[:port][/...]`, or `http://[::1][:port][/...]`.
+/// Rejects any whitespace, CR, LF, NUL, or other ASCII/Unicode control characters anywhere in the URL.
 pub fn is_strict_loopback_http_url(url: &str) -> bool {
+    if url.chars().any(|c| c.is_ascii_control() || c.is_control()) {
+        return false;
+    }
     let u = url.trim();
+    if u.chars()
+        .any(|c| c.is_whitespace() || c.is_ascii_control() || c.is_control())
+    {
+        return false;
+    }
     let lower = u.to_ascii_lowercase();
     let Some(rest) = lower.strip_prefix("http://") else {
         return false;
@@ -1942,5 +1951,27 @@ mod tests {
         assert_eq!(g4.len(), 1);
         assert!(o4.is_empty());
         assert!(th4.is_empty());
+    }
+
+    #[test]
+    fn strict_loopback_http_url_rejects_crlf_whitespace_and_control_chars() {
+        // Valid loopback URLs (IPv4, localhost, bracketed IPv6, percent-encoded path & query)
+        assert!(is_strict_loopback_http_url("http://127.0.0.1:8080/mcp"));
+        assert!(is_strict_loopback_http_url("http://127.0.0.1/mcp%20v1?foo=bar#frag"));
+        assert!(is_strict_loopback_http_url("http://localhost:3000/rpc"));
+        assert!(is_strict_loopback_http_url("http://[::1]:8080/mcp"));
+        assert!(is_strict_loopback_http_url("http://[::1]/"));
+
+        // Must reject CRLF, spaces, NUL, tabs, and control chars in path/query/fragment or trailing
+        assert!(!is_strict_loopback_http_url(
+            "http://127.0.0.1:8080/mcp HTTP/1.1\r\nX-Injected-Marker: flip-crlf-mcp-url\r\nX-Trail: "
+        ));
+        assert!(!is_strict_loopback_http_url("http://127.0.0.1:8080/mcp\r\n"));
+        assert!(!is_strict_loopback_http_url("http://127.0.0.1:8080/mcp\n"));
+        assert!(!is_strict_loopback_http_url("http://127.0.0.1:8080/mcp\0"));
+        assert!(!is_strict_loopback_http_url("http://127.0.0.1:8080/mcp v1"));
+        assert!(!is_strict_loopback_http_url("http://localhost:3000/mcp?a=1\t2"));
+        assert!(!is_strict_loopback_http_url("http://[::1]:8080/mcp\x7f"));
+        assert!(!is_strict_loopback_http_url("http://127.0.0.1.evil.com/mcp"));
     }
 }

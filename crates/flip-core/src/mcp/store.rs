@@ -960,11 +960,23 @@ impl Store {
                 }
             }
             "streamable_http" => {
-                let url = input.url.as_deref().map(str::trim).unwrap_or("");
+                let raw_url = input.url.as_deref().unwrap_or("");
+                if raw_url
+                    .chars()
+                    .any(|c| c.is_ascii_control() || c.is_control())
+                {
+                    return Err(FlipError::InvalidArgument(
+                        "Streamable HTTP MCP server URL must not contain control characters or line breaks"
+                            .into(),
+                    ));
+                }
+                let url = raw_url.trim();
                 let lower = url.to_ascii_lowercase();
                 let https_ok = lower.starts_with("https://")
                     && url.len() > "https://".len()
-                    && !lower.contains(char::is_whitespace);
+                    && !url
+                        .chars()
+                        .any(|c| c.is_whitespace() || c.is_ascii_control() || c.is_control());
                 let ok = https_ok || super::is_strict_loopback_http_url(url);
                 if !ok {
                     return Err(FlipError::InvalidArgument(
@@ -978,6 +990,16 @@ impl Store {
                     "unsupported MCP server transport '{other}'; expected 'stdio' or 'streamable_http'"
                 )));
             }
+        }
+
+        if let Some(ref aref) = input.auth_ref
+            && aref
+                .chars()
+                .any(|c| c.is_ascii_control() || c.is_control())
+        {
+            return Err(FlipError::InvalidArgument(
+                "MCP server auth_ref must not contain control characters or line breaks".into(),
+            ));
         }
 
         let id = input
