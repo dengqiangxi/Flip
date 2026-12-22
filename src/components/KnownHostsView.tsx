@@ -6,6 +6,7 @@ import type {
   KnownHostsImportPreview,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import { Dialog } from './ui/Dialog';
 import {
   applyKnownHostsImport,
   deleteKnownHost,
@@ -170,10 +171,14 @@ export const KnownHostsView: React.FC<KnownHostsViewProps> = ({
       )}
 
       {importOpen && (
-        <div className="modal-backdrop" onMouseDown={() => setImportOpen(false)}>
-          <div className="modal-card modal-lg" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          onClose={() => setImportOpen(false)}
+          ariaLabelledBy="known-hosts-import-title"
+          cardClassName="modal-card modal-lg"
+        >
             <div className="modal-header">
-              <h3>{t('knownHosts.importTitle')}</h3>
+              <h3 id="known-hosts-import-title">{t('knownHosts.importTitle')}</h3>
               <button className="icon-btn" onClick={() => setImportOpen(false)}>
                 <X size={14} />
               </button>
@@ -256,8 +261,7 @@ export const KnownHostsView: React.FC<KnownHostsViewProps> = ({
                 {t('knownHosts.importApply')}
               </button>
             </div>
-          </div>
-        </div>
+        </Dialog>
       )}
     </div>
   );
