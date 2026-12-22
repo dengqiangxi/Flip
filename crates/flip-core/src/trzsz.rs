@@ -250,7 +250,6 @@ struct RemoteTransferConfig {
     #[serde(default)]
     directory: bool,
     #[serde(default)]
-    #[allow(dead_code)]
     overwrite: bool,
     #[serde(default)]
     bufsize: Option<usize>,
@@ -500,11 +499,10 @@ fn path_entry_exists(path: &Path) -> FlipResult<bool> {
     }
 }
 
-/// Resolve a non-conflicting local filename inside `base_dir` (respecting `overwrite`).
-/// Uses `symlink_metadata` so dangling symlinks are treated as occupied names.
-fn resolve_unique_name(base_dir: &Path, name: &str, overwrite: bool) -> FlipResult<String> {
+/// Remote overwrite requests never authorize replacing local entries, even dangling symlinks.
+fn resolve_unique_name(base_dir: &Path, name: &str) -> FlipResult<String> {
     validate_path_component(name)?;
-    if overwrite || !path_entry_exists(&base_dir.join(name))? {
+    if !path_entry_exists(&base_dir.join(name))? {
         return Ok(name.to_string());
     }
     for idx in 1..10_000 {
@@ -1154,8 +1152,6 @@ where
 
         for idx in 0..total {
             let raw_name = self.recv_string("NAME", false).await?;
-            // Remote `cfg.overwrite` is untrusted; never overwrite existing local files without explicit local consent.
-            let allow_overwrite = false;
             let (rel_components, display_name, ack_name, is_dir) = if cfg.directory {
                 let meta: DirectoryFileMetadata = serde_json::from_str(&raw_name).map_err(|e| {
                     FlipError::InvalidArgument(format!("invalid trzsz directory metadata: {e}"))
@@ -1171,11 +1167,7 @@ where
                 let root_local = if let Some(existing) = dir_root_map.get(&meta.path_id) {
                     existing.clone()
                 } else {
-                    let unique = resolve_unique_name(
-                        &canonical_save_dir,
-                        &meta.path_name[0],
-                        allow_overwrite,
-                    )?;
+                    let unique = resolve_unique_name(&canonical_save_dir, &meta.path_name[0])?;
                     dir_root_map.insert(meta.path_id, unique.clone());
                     unique
                 };
@@ -1185,8 +1177,7 @@ where
                 let disp = meta.path_name.last().cloned().unwrap_or_default();
                 (rel, disp, root_local, meta.is_dir)
             } else {
-                let local_name =
-                    resolve_unique_name(&canonical_save_dir, &raw_name, allow_overwrite)?;
+                let local_name = resolve_unique_name(&canonical_save_dir, &raw_name)?;
                 (vec![local_name.clone()], raw_name, local_name, false)
             };
 
@@ -1203,7 +1194,6 @@ where
             }
 
             let mut file = open_new_download_file(&local_path)?;
-            let created_local_file = true;
             self.send_string("SUCC", &ack_name)?;
             if !saved_names.contains(&ack_name) {
                 saved_names.push(ack_name);
@@ -1246,9 +1236,7 @@ where
             let digest: [u8; 16] = hasher.finalize().into();
             let expected_md5 = self.recv_binary("MD5", false).await?;
             if expected_md5.as_slice() != digest.as_slice() {
-                if created_local_file
-                    && fs::symlink_metadata(&local_path)
-                        .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+                if fs::symlink_metadata(&local_path).is_ok_and(|m| m.is_file())
                 {
                     let _ = fs::remove_file(&local_path);
                 }

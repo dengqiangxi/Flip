@@ -29,6 +29,7 @@ import type {
   SessionInfo,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import { Dialog } from './ui/Dialog';
 import {
   aiExplainSelection,
   aiGenerateCommand,
@@ -179,19 +180,6 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
       void refreshMcpTools();
     }
   }, [open, aiEnabled, mcpBridgeEnabled, refreshMcpTools]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [open, onClose]);
 
   const contextPayload = useMemo<AiContextInput>(() => {
     const resolvedHostLabel =
@@ -423,16 +411,17 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
   };
 
   return (
-    <div className="modal-backdrop" onMouseDown={onClose}>
-      <div
-        className="modal-card"
-        style={{ width: 'min(680px, 92vw)', maxHeight: '86vh', display: 'flex', flexDirection: 'column' }}
-        onMouseDown={(e) => e.stopPropagation()}
-      >
+    <Dialog
+      open={open}
+      onClose={onClose}
+      ariaLabelledBy="ai-assistant-modal-title"
+      cardClassName="modal-card"
+      cardStyle={{ width: 'min(680px, 92vw)', maxHeight: '86vh', display: 'flex', flexDirection: 'column' }}
+    >
         <div className="modal-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <Sparkles size={15} style={{ color: 'var(--ui-accent)' }} />
-            <h3 style={{ margin: 0 }}>{t('ai.title')}</h3>
+            <h3 id="ai-assistant-modal-title" style={{ margin: 0 }}>{t('ai.title')}</h3>
             {aiEnabled && settings.ai?.model && (
               <span className="mini-tag">
                 {settings.ai.provider} · {settings.ai.model}
@@ -1103,7 +1092,6 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
             </>
           )}
         </div>
-      </div>
-    </div>
+    </Dialog>
   );
 };

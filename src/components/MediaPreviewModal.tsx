@@ -21,6 +21,7 @@ import type {
   SessionMediaPreviewMeta,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import { Dialog } from './ui/Dialog';
 import {
   prepareSessionMediaPreview,
   releaseMediaPreview,
@@ -239,15 +240,9 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
     }
   }, [onDownloadRemote, privateMode, effectivePath]);
 
-  // Keyboard shortcuts (Esc to close; +/-/0/1/R for image controls)
+  // Keyboard shortcuts (+/- /0/1/R for image controls; Escape handled by Dialog)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        onClose();
-        return;
-      }
       if (effectiveKind !== 'image' || loading || error || imageDecodeFailed) return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.key === '+' || e.key === '=') {
@@ -279,7 +274,6 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
     handleResetFit,
     handleActualSize,
     handleRotate,
-    onClose,
   ]);
 
   // Non-passive native wheel listener avoids passive-listener preventDefault warnings in WebKit/Chrome.
@@ -338,18 +332,12 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
   const useRotatedFitTransform = zoomMode === 'fit' && isQuarterRotated && Boolean(naturalSize && stageSize);
 
   return (
-    <div
-      className="modal-backdrop"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) {
-          onClose();
-        }
-      }}
+    <Dialog
+      open
+      onClose={onClose}
+      ariaLabel={fileName}
+      cardClassName={`modal-card media-preview-modal ${effectiveKind === 'pdf' ? 'is-pdf' : 'is-image'}`}
     >
-      <div
-        className={`modal-card media-preview-modal ${effectiveKind === 'pdf' ? 'is-pdf' : 'is-image'}`}
-        onMouseDown={(e) => e.stopPropagation()}
-      >
         <div className="modal-header media-preview-hdr">
           <div className="media-preview-title-group">
             {effectiveKind === 'pdf' ? (
@@ -677,7 +665,6 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
             />
           )}
         </div>
-      </div>
-    </div>
+    </Dialog>
   );
 };
