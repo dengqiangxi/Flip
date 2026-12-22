@@ -1,8 +1,9 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
@@ -11,6 +12,7 @@ use hkdf::Hkdf;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::sync::{Notify, mpsc, oneshot};
 use zeroize::Zeroizing;
 
 use crate::crypto::{decrypt_db_field, encrypt_db_field, random_bytes, random_key32};
@@ -25,6 +27,9 @@ pub const FLIPSIDECAR_MAGIC: &[u8; 8] = b"FLIPSID1";
 pub const FLIPCAST_VERSION: u8 = 1;
 pub const FLAG_ENCRYPTED: u8 = 0x01;
 const FRAME_FLUSH_THRESHOLD_BYTES: usize = 64 * 1024;
+/// Maximum number of queued recording events per session before cooperative backpressure engages.
+/// At 128 KiB per output chunk, queued output is bounded to 16 MiB.
+pub const RECORDER_QUEUE_CAPACITY: usize = 128;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -230,6 +235,7 @@ pub struct SessionRecorder {
     preview_commands: Vec<String>,
     last_cwd: Option<String>,
     finished: bool,
+    incomplete: bool,
 }
 
 impl SessionRecorder {
@@ -443,6 +449,7 @@ impl SessionRecorder {
             preview_commands: Vec::new(),
             last_cwd: norm_cwd,
             finished: false,
+            incomplete: false,
         })
     }
 
@@ -483,6 +490,10 @@ impl SessionRecorder {
     }
 
     pub fn record_output(&mut self, bytes: &[u8], is_ssh: bool) -> FlipResult<()> {
+        self.record_output_at(bytes, is_ssh, Instant::now())
+    }
+
+    pub fn record_output_at(&mut self, bytes: &[u8], is_ssh: bool, at: Instant) -> FlipResult<()> {
         if self.finished || bytes.is_empty() {
             return Ok(());
         }
@@ -501,7 +512,7 @@ impl SessionRecorder {
                 self.ssh_secret_prompt_active = true;
             }
         }
-        self.push_event("o", &text)?;
+        self.push_event_at("o", &text, at)?;
         if self.pending_ndjson.len() >= FRAME_FLUSH_THRESHOLD_BYTES {
             self.flush_frame(false)?;
         }
@@ -513,6 +524,16 @@ impl SessionRecorder {
         bytes: &[u8],
         local_password_prompt: bool,
         is_ssh: bool,
+    ) -> FlipResult<()> {
+        self.record_input_at(bytes, local_password_prompt, is_ssh, Instant::now())
+    }
+
+    pub fn record_input_at(
+        &mut self,
+        bytes: &[u8],
+        local_password_prompt: bool,
+        is_ssh: bool,
+        at: Instant,
     ) -> FlipResult<()> {
         if self.finished || !self.record_input || bytes.is_empty() {
             return Ok(());
@@ -528,7 +549,7 @@ impl SessionRecorder {
             return Ok(());
         }
         let text = String::from_utf8_lossy(bytes);
-        self.push_event("i", &text)?;
+        self.push_event_at("i", &text, at)?;
         if self.pending_ndjson.len() >= FRAME_FLUSH_THRESHOLD_BYTES {
             self.flush_frame(false)?;
         }
@@ -536,11 +557,17 @@ impl SessionRecorder {
     }
 
     pub fn record_resize(&mut self, cols: u16, rows: u16) -> FlipResult<()> {
+        self.record_resize_at(cols, rows, Instant::now())
+    }
+
+    pub fn record_resize_at(&mut self, cols: u16, rows: u16, at: Instant) -> FlipResult<()> {
         if self.finished {
             return Ok(());
         }
         self.flush_frame(false)?;
-        let elapsed_ms = self.started_instant.elapsed().as_millis() as u64;
+        let elapsed_ms = at
+            .saturating_duration_since(self.started_instant)
+            .as_millis() as u64;
         self.index_entries.push(RecordingIndexEntry {
             kind: "resize".into(),
             elapsed_ms,
@@ -555,7 +582,7 @@ impl SessionRecorder {
             duration_ms: None,
         });
         let data = format!("{cols}x{rows}");
-        self.push_event("r", &data)?;
+        self.push_event_at("r", &data, at)?;
         self.flush_frame(false)
     }
 
@@ -576,6 +603,14 @@ impl SessionRecorder {
     }
 
     pub fn record_command_marker(&mut self, block: &CommandBlock) -> FlipResult<()> {
+        self.record_command_marker_at(block, Instant::now())
+    }
+
+    pub fn record_command_marker_at(
+        &mut self,
+        block: &CommandBlock,
+        at: Instant,
+    ) -> FlipResult<()> {
         if self.finished {
             return Ok(());
         }
@@ -593,7 +628,9 @@ impl SessionRecorder {
                 }
             }
         }
-        let elapsed_ms = self.started_instant.elapsed().as_millis() as u64;
+        let elapsed_ms = at
+            .saturating_duration_since(self.started_instant)
+            .as_millis() as u64;
         self.index_entries.push(RecordingIndexEntry {
             kind: "marker".into(),
             elapsed_ms,
@@ -620,7 +657,7 @@ impl SessionRecorder {
             "startedAt": block.started_at,
         })
         .to_string();
-        self.push_event("m", &marker_json)?;
+        self.push_event_at("m", &marker_json, at)?;
         self.flush_frame(false)?;
         let preview = (!self.preview_commands.is_empty()).then(|| self.preview_commands.join(" · "));
         let live_size = fs::metadata(&self.file_path)
@@ -646,16 +683,24 @@ impl SessionRecorder {
     /// Finalize recording with an authenticated `is_final=1` frame, persist encrypted/plaintext
     /// index sidecar, compute file SHA-256, and update SQLite `session_logs` row.
     pub fn finish(&mut self, exit_code: Option<i32>) -> FlipResult<SessionLogRecord> {
+        self.finish_at(exit_code, Instant::now())
+    }
+
+    pub fn finish_at(
+        &mut self,
+        exit_code: Option<i32>,
+        at: Instant,
+    ) -> FlipResult<SessionLogRecord> {
         if self.finished {
             return get_session_log(&self.store, &self.log_id);
         }
         if !self.utf8_carry.is_empty() {
             let leftover = String::from_utf8_lossy(&self.utf8_carry).to_string();
             self.utf8_carry.clear();
-            let _ = self.push_event("o", &leftover);
+            let _ = self.push_event_at("o", &leftover, at);
         }
         if let Some(code) = exit_code {
-            let _ = self.push_event("x", &code.to_string());
+            let _ = self.push_event_at("x", &code.to_string(), at);
         }
         self.flush_frame(true)?;
         self.file.flush()?;
@@ -668,14 +713,15 @@ impl SessionRecorder {
         {
             let conn = self.store.conn_lock();
             conn.execute(
-                "UPDATE session_logs SET size = ?1, checksum = ?2, command_count = ?3, status = 'completed', ended_at = ?4
+                "UPDATE session_logs SET size = ?1, checksum = ?2, command_count = ?3, status = ?6, ended_at = ?4
                  WHERE id = ?5",
                 params![
                     size as i64,
                     checksum,
                     self.command_count as i64,
                     ended_at,
-                    self.log_id
+                    self.log_id,
+                    if self.incomplete { "incomplete" } else { "completed" }
                 ],
             )
             .map_err(|e| FlipError::Storage(e.to_string()))?;
@@ -683,12 +729,16 @@ impl SessionRecorder {
         get_session_log(&self.store, &self.log_id)
     }
 
-    fn push_event(&mut self, kind: &str, data: &str) -> FlipResult<()> {
-        let now = Instant::now();
-        let delta = now
+    fn push_event_at(&mut self, kind: &str, data: &str, at: Instant) -> FlipResult<()> {
+        let effective_at = if at < self.last_event_instant {
+            self.last_event_instant
+        } else {
+            at
+        };
+        let delta = effective_at
             .saturating_duration_since(self.last_event_instant)
             .as_secs_f64();
-        self.last_event_instant = now;
+        self.last_event_instant = effective_at;
         let line = serde_json::to_string(&(delta, kind, data))
             .map_err(|e| FlipError::Storage(e.to_string()))?;
         self.pending_ndjson.push_str(&line);
@@ -740,7 +790,10 @@ impl SessionRecorder {
 
         // Periodic keyframe every 4 frames (256 KiB) for fast random seek in large logs
         if seq > 0 && seq % 4 == 0 && !is_final {
-            let elapsed_ms = self.started_instant.elapsed().as_millis() as u64;
+            let elapsed_ms = self
+                .last_event_instant
+                .saturating_duration_since(self.started_instant)
+                .as_millis() as u64;
             self.index_entries.push(RecordingIndexEntry {
                 kind: "keyframe".into(),
                 elapsed_ms,
@@ -810,7 +863,377 @@ impl Drop for SessionRecorder {
     }
 }
 
-fn sha256_file(path: &Path) -> FlipResult<String> {
+enum RecorderFinishReply {
+    Async(oneshot::Sender<FlipResult<SessionLogRecord>>),
+    Sync(std::sync::mpsc::SyncSender<FlipResult<SessionLogRecord>>),
+}
+
+impl RecorderFinishReply {
+    fn send(self, result: FlipResult<SessionLogRecord>) {
+        match self {
+            Self::Async(tx) => {
+                let _ = tx.send(result);
+            }
+            Self::Sync(tx) => {
+                let _ = tx.send(result);
+            }
+        }
+    }
+}
+
+enum RecorderCommand {
+    Output {
+        bytes: Vec<u8>,
+        is_ssh: bool,
+        at: Instant,
+    },
+    Input {
+        bytes: Vec<u8>,
+        is_ssh: bool,
+        at: Instant,
+    },
+    Resize {
+        cols: u16,
+        rows: u16,
+        at: Instant,
+    },
+    UpdateCwd {
+        cwd: String,
+    },
+    CommandMarker {
+        block: CommandBlock,
+        at: Instant,
+    },
+    Finish {
+        exit_code: Option<i32>,
+        at: Instant,
+        retention: Option<(Arc<Store>, PathBuf)>,
+        reply: Option<RecorderFinishReply>,
+    },
+}
+
+// A full channel must not stall the synchronous input and resize paths. Attach their
+// bounded backlog to the next packet (including Finish) to preserve input ordering.
+type RecorderPacket = (Vec<RecorderCommand>, RecorderCommand);
+
+#[derive(Default)]
+struct RecorderBacklog {
+    events: Vec<RecorderCommand>,
+    input_bytes: usize,
+}
+
+impl RecorderBacklog {
+    fn packet(&mut self, cmd: RecorderCommand) -> RecorderPacket {
+        self.input_bytes = 0;
+        (std::mem::take(&mut self.events), cmd)
+    }
+
+    fn push(&mut self, cmd: RecorderCommand) -> bool {
+        if let RecorderCommand::Input { bytes, .. } = &cmd {
+            if self.events.len() >= RECORDER_QUEUE_CAPACITY || self.input_bytes + bytes.len() > 64 * 1024 {
+                return false;
+            }
+            self.input_bytes += bytes.len();
+        } else if matches!(self.events.last(), Some(RecorderCommand::Resize { .. })) {
+            // Only consecutive resizes can be coalesced without moving an input.
+            self.events.pop();
+        }
+        self.events.push(cmd);
+        true
+    }
+}
+
+/// Async-friendly handle to a `SessionRecorder` owned exclusively by a dedicated blocking worker.
+///
+/// All encryption (`XChaCha20Poly1305`), file I/O, sidecar writing, full-file SHA-256 hashing,
+/// SQLite `session_logs` updates, and retention enforcement execute off Tokio worker threads in
+/// strict FIFO order through a bounded `mpsc` channel.
+#[derive(Clone)]
+pub struct AsyncSessionRecorder {
+    pub log_id: String,
+    store: Arc<Store>,
+    record_input: bool,
+    tx: mpsc::Sender<RecorderPacket>,
+    backlog: Arc<Mutex<RecorderBacklog>>,
+    dropped_events: Arc<AtomicU64>,
+}
+
+impl AsyncSessionRecorder {
+    pub fn new(recorder: SessionRecorder) -> Self {
+        Self::with_capacity(recorder, RECORDER_QUEUE_CAPACITY)
+    }
+
+    pub fn with_capacity(recorder: SessionRecorder, capacity: usize) -> Self {
+        Self::spawn(recorder, capacity, None)
+    }
+
+    pub(crate) fn tracked(recorder: SessionRecorder, guard: tokio::sync::watch::Receiver<bool>) -> Self {
+        Self::spawn(recorder, RECORDER_QUEUE_CAPACITY, Some(guard))
+    }
+
+    fn spawn(
+        recorder: SessionRecorder,
+        capacity: usize,
+        guard: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Self {
+        let cap = capacity.max(1);
+        let log_id = recorder.log_id.clone();
+        let store = Arc::clone(&recorder.store);
+        let record_input = recorder.record_input;
+        let (tx, rx) = mpsc::channel(cap);
+        let dropped_events = Arc::new(AtomicU64::new(0));
+        let dropped = Arc::clone(&dropped_events);
+        let worker_fn = move || {
+            run_recorder_worker(recorder, rx, &dropped);
+            drop(guard);
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(worker_fn);
+        } else {
+            let _ = std::thread::Builder::new()
+                .name("flip-recorder".into())
+                .spawn(worker_fn);
+        }
+        Self {
+            log_id,
+            store,
+            record_input,
+            tx,
+            backlog: Arc::new(Mutex::new(RecorderBacklog::default())),
+            dropped_events,
+        }
+    }
+
+    pub fn dropped_events(&self) -> u64 {
+        self.dropped_events.load(Ordering::Relaxed)
+    }
+
+    fn try_queue(&self, cmd: RecorderCommand) -> Result<(), mpsc::error::TrySendError<RecorderPacket>> {
+        let mut backlog = self.backlog.lock().unwrap();
+        self.tx.try_send(backlog.packet(cmd))
+    }
+
+    async fn send_cooperative(&self, cmd: RecorderCommand, shutdown: Option<&Notify>) {
+        match self.try_queue(cmd) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(cmd)) => {
+                if let Some(notify) = shutdown {
+                    tokio::select! {
+                        _ = self.tx.send(cmd) => {}
+                        _ = notify.notified() => {
+                            self.dropped_events.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                } else {
+                    let _ = self.tx.send(cmd).await;
+                }
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {}
+        }
+    }
+
+    fn try_send_nonblocking(&self, cmd: RecorderCommand) {
+        let mut backlog = self.backlog.lock().unwrap();
+        match self.tx.try_reserve() {
+            Ok(permit) => return permit.send(backlog.packet(cmd)),
+            Err(mpsc::error::TrySendError::Closed(_)) => return,
+            Err(mpsc::error::TrySendError::Full(_)) => {}
+        }
+        if !backlog.push(cmd) {
+            let dropped = self.dropped_events.fetch_add(1, Ordering::Relaxed) + 1;
+            if dropped == 1 || dropped.is_multiple_of(128) {
+                tracing::warn!(
+                    log_id = %self.log_id,
+                    dropped_events = dropped,
+                    "recorder queue full; dropped non-blocking sync event to avoid stalling caller"
+                );
+            }
+        }
+    }
+
+    /// Enqueue PTY output with producer-side timestamp capture and cooperative async backpressure.
+    pub async fn record_output(&self, bytes: Vec<u8>, is_ssh: bool, shutdown: Option<&Notify>) {
+        if bytes.is_empty() {
+            return;
+        }
+        let at = Instant::now();
+        self.send_cooperative(RecorderCommand::Output { bytes, is_ssh, at }, shutdown)
+            .await;
+    }
+
+    /// Non-blocking enqueue of user input with producer-side timestamp capture.
+    pub fn try_record_input(&self, bytes: &[u8], local_password_prompt: bool, is_ssh: bool) {
+        if !self.record_input || local_password_prompt || bytes.is_empty() {
+            return;
+        }
+        let at = Instant::now();
+        self.try_send_nonblocking(RecorderCommand::Input {
+            bytes: bytes.to_vec(),
+            is_ssh,
+            at,
+        });
+    }
+
+    /// Non-blocking enqueue of terminal resize with producer-side timestamp capture.
+    pub fn try_record_resize(&self, cols: u16, rows: u16) {
+        let at = Instant::now();
+        self.try_send_nonblocking(RecorderCommand::Resize { cols, rows, at });
+    }
+
+    /// Enqueue CWD update with cooperative async backpressure.
+    pub async fn update_cwd(&self, cwd: String, shutdown: Option<&Notify>) {
+        if cwd.trim().is_empty() {
+            return;
+        }
+        self.send_cooperative(RecorderCommand::UpdateCwd { cwd }, shutdown)
+            .await;
+    }
+
+    /// Enqueue command marker with producer-side timestamp capture and cooperative async backpressure.
+    pub async fn record_command_marker(&self, block: CommandBlock, shutdown: Option<&Notify>) {
+        let at = Instant::now();
+        self.send_cooperative(RecorderCommand::CommandMarker { block, at }, shutdown)
+            .await;
+    }
+
+    /// Fire-and-forget teardown finalization (used by session exit/close supervisors).
+    /// Never blocks a Tokio worker thread and never drops the `Finish` command even if the queue is full.
+    pub fn finish_background(
+        &self,
+        exit_code: Option<i32>,
+        retention: Option<(Arc<Store>, PathBuf)>,
+    ) {
+        let cmd = RecorderCommand::Finish {
+            exit_code,
+            at: Instant::now(),
+            retention,
+            reply: None,
+        };
+        match self.try_queue(cmd) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(cmd)) => {
+                let tx = self.tx.clone();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = tx.send(cmd).await;
+                    });
+                } else {
+                    let _ = std::thread::Builder::new()
+                        .name("flip-recorder-finish".into())
+                        .spawn(move || {
+                            let _ = tx.blocking_send(cmd);
+                        });
+                }
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {}
+        }
+    }
+
+    /// Async completion handshake via a `oneshot` reply channel. Drains all prior queued frames,
+    /// finalizes the recording, runs optional retention on the blocking worker, and returns metadata.
+    pub async fn finish_async(
+        &self,
+        exit_code: Option<i32>,
+        retention: Option<(Arc<Store>, PathBuf)>,
+    ) -> FlipResult<SessionLogRecord> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let cmd = RecorderCommand::Finish {
+            exit_code,
+            at: Instant::now(),
+            retention,
+            reply: Some(RecorderFinishReply::Async(reply_tx)),
+        };
+        let packet = self.backlog.lock().unwrap().packet(cmd);
+        if self.tx.send(packet).await.is_err() {
+            return get_session_log(&self.store, &self.log_id);
+        }
+        match reply_rx.await {
+            Ok(res) => res,
+            Err(_) => get_session_log(&self.store, &self.log_id),
+        }
+    }
+
+    /// Synchronous completion handshake safe to call from both non-Tokio threads and inside a
+    /// Tokio runtime (including `current_thread` tests) without panicking.
+    pub fn finish_sync(
+        &self,
+        exit_code: Option<i32>,
+        retention: Option<(Arc<Store>, PathBuf)>,
+    ) -> FlipResult<SessionLogRecord> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        let cmd = RecorderCommand::Finish {
+            exit_code,
+            at: Instant::now(),
+            retention,
+            reply: Some(RecorderFinishReply::Sync(reply_tx)),
+        };
+        let mut packet = self.backlog.lock().unwrap().packet(cmd);
+        loop {
+            match self.tx.try_send(packet) {
+                Ok(()) => break,
+                Err(mpsc::error::TrySendError::Full(returned)) => {
+                    packet = returned;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    return get_session_log(&self.store, &self.log_id);
+                }
+            }
+        }
+        match reply_rx.recv() {
+            Ok(res) => res,
+            Err(_) => get_session_log(&self.store, &self.log_id),
+        }
+    }
+}
+
+fn run_recorder_worker(
+    mut recorder: SessionRecorder,
+    mut rx: mpsc::Receiver<RecorderPacket>,
+    dropped: &AtomicU64,
+) {
+    while let Some((pending, cmd)) = rx.blocking_recv() {
+        for event in pending.into_iter().chain(std::iter::once(cmd)) {
+            let result = match event {
+                RecorderCommand::Output { bytes, is_ssh, at } => {
+                    recorder.record_output_at(&bytes, is_ssh, at)
+                }
+                RecorderCommand::Input { bytes, is_ssh, at } => {
+                    recorder.record_input_at(&bytes, false, is_ssh, at)
+                }
+                RecorderCommand::Resize { cols, rows, at } => recorder.record_resize_at(cols, rows, at),
+                RecorderCommand::UpdateCwd { cwd } => {
+                    recorder.update_cwd(&cwd);
+                    continue;
+                }
+                RecorderCommand::CommandMarker { block, at } => recorder.record_command_marker_at(&block, at),
+                RecorderCommand::Finish { exit_code, at, retention, reply } => {
+                    recorder.incomplete |= dropped.load(Ordering::Relaxed) != 0;
+                    let res = recorder.finish_at(exit_code, at);
+                    if res.is_err() {
+                        tracing::error!(log_id = %recorder.log_id, "recording finalization failed");
+                    }
+                    if let Some((store, data_dir)) = retention
+                        && let Ok(cfg) = store.get_settings()
+                    {
+                        let _ = enforce_recording_retention(&store, &data_dir, &cfg.recording);
+                    }
+                    if let Some(reply) = reply {
+                        reply.send(res);
+                    }
+                    return;
+                }
+            };
+            if result.is_err() {
+                recorder.incomplete = true;
+                tracing::warn!(log_id = %recorder.log_id, "recording event failed");
+            }
+        }
+    }
+    recorder.incomplete = true;
+}
+
+pub fn sha256_file(path: &Path) -> FlipResult<String> {
     let mut f = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
@@ -828,6 +1251,38 @@ fn sha256_file(path: &Path) -> FlipResult<String> {
 // Store Queries, Decryption, Random Seek, asciicast v3 Export & Retention
 // =========================================================================
 
+fn session_log_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionLogRecord> {
+    let started_at: String = r.get(9)?;
+    let raw_ms: i64 = r.get::<_, Option<i64>>(15)?.unwrap_or(0);
+    let started_at_ms = if raw_ms > 0 {
+        raw_ms
+    } else {
+        started_at.parse::<i64>().unwrap_or(0).saturating_mul(1000)
+    };
+    Ok(SessionLogRecord {
+        id: r.get(0)?,
+        connection_id: r.get(1)?,
+        host_label: r.get(2)?,
+        file_name: r.get(3)?,
+        size: r.get::<_, i64>(4)?.max(0) as u64,
+        encrypted: r.get::<_, i64>(5)? != 0,
+        checksum: r.get(6)?,
+        command_count: r.get::<_, i64>(7)?.max(0) as u64,
+        status: r.get(8)?,
+        started_at,
+        ended_at: r.get(10)?,
+        session_kind: r
+            .get::<_, Option<String>>(11)?
+            .unwrap_or_else(|| "local".into()),
+        last_cwd: r.get(12)?,
+        command_preview: r.get(13)?,
+        recording_group_id: r.get(14)?,
+        started_at_ms,
+        host_id: r.get(16)?,
+        environment: r.get(17)?,
+    })
+}
+
 pub fn list_session_logs(store: &Store) -> FlipResult<Vec<SessionLogRecord>> {
     let conn = store.conn_lock();
     let mut stmt = conn
@@ -837,37 +1292,7 @@ pub fn list_session_logs(store: &Store) -> FlipResult<Vec<SessionLogRecord>> {
         )
         .map_err(|e| FlipError::Storage(e.to_string()))?;
     let rows = stmt
-        .query_map([], |r| {
-            let started_at: String = r.get(9)?;
-            let raw_ms: i64 = r.get::<_, Option<i64>>(15)?.unwrap_or(0);
-            let started_at_ms = if raw_ms > 0 {
-                raw_ms
-            } else {
-                started_at.parse::<i64>().unwrap_or(0).saturating_mul(1000)
-            };
-            Ok(SessionLogRecord {
-                id: r.get(0)?,
-                connection_id: r.get(1)?,
-                host_label: r.get(2)?,
-                file_name: r.get(3)?,
-                size: r.get::<_, i64>(4)?.max(0) as u64,
-                encrypted: r.get::<_, i64>(5)? != 0,
-                checksum: r.get(6)?,
-                command_count: r.get::<_, i64>(7)?.max(0) as u64,
-                status: r.get(8)?,
-                started_at,
-                ended_at: r.get(10)?,
-                session_kind: r
-                    .get::<_, Option<String>>(11)?
-                    .unwrap_or_else(|| "local".into()),
-                last_cwd: r.get(12)?,
-                command_preview: r.get(13)?,
-                recording_group_id: r.get(14)?,
-                started_at_ms,
-                host_id: r.get(16)?,
-                environment: r.get(17)?,
-            })
-        })
+        .query_map([], session_log_from_row)
         .map_err(|e| FlipError::Storage(e.to_string()))?;
     let mut out = Vec::new();
     for r in rows {
@@ -927,10 +1352,16 @@ pub fn delete_empty_session_logs(store: &Store, data_dir: &Path) -> FlipResult<u
 }
 
 pub fn get_session_log(store: &Store, log_id: &str) -> FlipResult<SessionLogRecord> {
-    list_session_logs(store)?
-        .into_iter()
-        .find(|l| l.id == log_id)
-        .ok_or_else(|| FlipError::NotFound(format!("session log not found: {log_id}")))
+    let conn = store.conn_lock();
+    conn.query_row(
+        "SELECT id, connection_id, host_label, file_name, size, encrypted, checksum, command_count, status, started_at, ended_at, session_kind, last_cwd, command_preview, recording_group_id, started_at_ms, host_id, environment
+         FROM session_logs WHERE id = ?1",
+        params![log_id],
+        session_log_from_row,
+    )
+    .optional()
+    .map_err(|e| FlipError::Storage(e.to_string()))?
+    .ok_or_else(|| FlipError::NotFound(format!("session log not found: {log_id}")))
 }
 
 pub fn load_session_key(store: &Store, log_id: &str) -> FlipResult<Zeroizing<[u8; 32]>> {
@@ -1248,7 +1679,7 @@ pub fn read_session_log_events(
         }
     }
 
-    let incomplete = next_frame_seq.is_none() && !saw_final;
+    let incomplete = meta.status == "incomplete" || (next_frame_seq.is_none() && !saw_final);
     Ok(RecordingPlaybackSlice {
         log_id: log_id.to_string(),
         header,
@@ -1709,10 +2140,69 @@ pub fn list_recording_groups(store: &Store) -> FlipResult<Vec<RecordingGroupReco
 }
 
 pub fn get_recording_group(store: &Store, group_id: &str) -> FlipResult<RecordingGroupRecord> {
-    list_recording_groups(store)?
-        .into_iter()
-        .find(|g| g.id == group_id)
-        .ok_or_else(|| FlipError::NotFound(format!("recording group not found: {group_id}")))
+    let conn = store.conn_lock();
+    let row: Option<(String, String, String, String, i64, Option<String>)> = conn
+        .query_row(
+            "SELECT id, title, layout_json, started_at, started_at_ms, ended_at
+             FROM recording_groups WHERE id = ?1",
+            params![group_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                    r.get::<_, Option<String>>(5)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+
+    let Some((id, title, layout_json, started_at, started_at_ms, ended_at)) = row else {
+        return Err(FlipError::NotFound(format!(
+            "recording group not found: {group_id}"
+        )));
+    };
+
+    let mut panes = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, connection_id, host_label, file_name, size, encrypted, checksum, command_count, status, started_at, ended_at, session_kind, last_cwd, command_preview, recording_group_id, started_at_ms, host_id, environment
+                 FROM session_logs WHERE recording_group_id = ?1
+                 ORDER BY started_at_ms DESC, started_at DESC, id DESC",
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![&id], session_log_from_row)
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        for r in rows {
+            panes.push(r.map_err(|e| FlipError::Storage(e.to_string()))?);
+        }
+    }
+
+    if panes.len() < 2 {
+        let _ = conn.execute(
+            "UPDATE session_logs SET recording_group_id = NULL WHERE recording_group_id = ?1",
+            params![&id],
+        );
+        let _ = conn.execute("DELETE FROM recording_groups WHERE id = ?1", params![&id]);
+        return Err(FlipError::NotFound(format!(
+            "recording group not found: {group_id}"
+        )));
+    }
+
+    Ok(assemble_recording_group(
+        id,
+        title,
+        layout_json,
+        started_at,
+        started_at_ms,
+        ended_at,
+        panes,
+    ))
 }
 
 pub fn rename_recording_group(
@@ -2711,6 +3201,103 @@ mod tests {
         assert_eq!(deleted, 2);
         assert!(list_recording_groups(&store).unwrap().is_empty());
         assert!(list_session_logs(&store).unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn get_recording_group_uses_direct_pk_lookup_and_cleans_orphans() {
+        let dir = std::env::temp_dir().join(format!("flip_rec_pk_test_{}", new_uuid_v7()));
+        let paths = FlipPaths::from_data_dir(dir.clone());
+        let store = Arc::new(Store::open(&paths, Arc::new(InMemoryKeychain::default())).unwrap());
+
+        // Missing ID returns NotFound in 1 query
+        let (q_missing, res_missing) =
+            store.count_sql_queries(|| get_recording_group(&store, "no-such-group"));
+        assert!(matches!(res_missing, Err(FlipError::NotFound(_))));
+        assert_eq!(q_missing, 1);
+
+        // Seed 3 recording groups (6 session logs total)
+        let mut group_ids = Vec::new();
+        for g_idx in 0..3 {
+            let mut m_ids = Vec::new();
+            for p_idx in 0..2 {
+                let mut rec = SessionRecorder::start_with_meta(
+                    Arc::clone(&store),
+                    &dir,
+                    &format!("sess-{g_idx}-{p_idx}"),
+                    &format!("host-{g_idx}-{p_idx}"),
+                    "ssh",
+                    Some("/tmp"),
+                    80,
+                    24,
+                    true,
+                    false,
+                )
+                .unwrap();
+                rec.record_output(b"ok\r\n", true).unwrap();
+                let meta = rec.finish(Some(0)).unwrap();
+                m_ids.push(meta.id);
+            }
+            let layout = serde_json::json!({
+                "kind": "split",
+                "direction": "horizontal",
+                "ratio": 0.5,
+                "first": { "kind": "pane", "logId": m_ids[0], "title": "p0" },
+                "second": { "kind": "pane", "logId": m_ids[1], "title": "p1" }
+            })
+            .to_string();
+            let grp = upsert_recording_group(
+                &store,
+                None,
+                &format!("group-{g_idx}"),
+                &layout,
+                &m_ids,
+            )
+            .unwrap();
+            group_ids.push(grp.id);
+        }
+
+        // Direct lookup executes exactly 2 queries (recording_groups PK + session_logs by recording_group_id)
+        let (q_get, loaded) =
+            store.count_sql_queries(|| get_recording_group(&store, &group_ids[1]).unwrap());
+        assert_eq!(loaded.id, group_ids[1]);
+        assert_eq!(loaded.pane_count, 2);
+        assert_eq!(q_get, 2);
+
+        // Orphan cleanup: unlink one pane directly so group has < 2 panes
+        let orphan_gid = &group_ids[0];
+        let surviving_pane_id = get_recording_group(&store, orphan_gid).unwrap().panes[0].id.clone();
+        {
+            let conn = store.conn_lock();
+            conn.execute(
+                "UPDATE session_logs SET recording_group_id = NULL WHERE id = ?1",
+                params![surviving_pane_id],
+            )
+            .unwrap();
+        }
+        let orphan_res = get_recording_group(&store, orphan_gid);
+        assert!(matches!(orphan_res, Err(FlipError::NotFound(_))));
+        // Verify orphan group row was deleted and remaining pane's recording_group_id was cleared
+        {
+            let conn = store.conn_lock();
+            let group_exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM recording_groups WHERE id = ?1",
+                    params![orphan_gid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(group_exists, 0);
+            let linked_panes: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM session_logs WHERE recording_group_id = ?1",
+                    params![orphan_gid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(linked_panes, 0);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

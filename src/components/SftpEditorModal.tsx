@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Check, Lock, RefreshCw, Save, Shield, Unlock, WrapText, X } from 'lucide-react';
 import type {
   FlipErrorPayload,
@@ -7,6 +7,7 @@ import type {
   TempProtectionUnlockStatus,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import { Dialog } from './ui/Dialog';
 import {
   getSftpTempUnlock,
   grantSftpTempUnlock,
@@ -15,6 +16,11 @@ import {
   sftpReadText,
   sftpWriteText,
 } from '../lib/ipc';
+import {
+  insertTwoSpacesAtSelection,
+  resolveEditorTextareaKeyAction,
+  resolveEditorWindowKeyAction,
+} from './sftpEditorKeyboard';
 
 interface SftpEditorModalProps {
   mode?: 'sftp' | 'session-preview' | 'local-preview';
@@ -101,12 +107,15 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
     detail: string;
   } | null>(null);
   const [wordWrap, setWordWrap] = useState(false);
+  const [tabIndentMode, setTabIndentMode] = useState(false);
   const [confirmDiscard, setConfirmDiscard] = useState<'close' | 'reload' | null>(null);
   const [sftpUnlock, setSftpUnlock] = useState<TempProtectionUnlockStatus | null>(null);
   const [unlocking, setUnlocking] = useState(false);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const gutterRef = useRef<HTMLDivElement | null>(null);
+  const headerToolbarRef = useRef<HTMLDivElement | null>(null);
+  const tabHintId = useId();
 
   // Independently inspect SFTP temporary unlock status keyed strictly by `sftpId` (v0.6.1 P1-04)
   useEffect(() => {
@@ -239,6 +248,7 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
       if (effectiveReadOnly || mode !== 'sftp' || !sftpId) return;
       if (saving || loading || !file) return;
       if (!isDirty && !forceOverwrite && !overrideOpts) return;
+      setConfirmDiscard(null);
       setSaving(true);
       setError(null);
       setRiskPrompt(null);
@@ -337,38 +347,48 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
     void loadFile();
   }, [loading, saving, isDirty, loadFile]);
 
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
-        e.preventDefault();
-        if (!effectiveReadOnly) {
-          void handleSave(false);
-        }
-      } else if (e.key === 'Escape') {
-        e.preventDefault();
-        if (confirmDiscard) {
-          setConfirmDiscard(null);
-        } else {
-          attemptClose();
-        }
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleSave, attemptClose, confirmDiscard, effectiveReadOnly]);
+  const handleEditorKey = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    const action = resolveEditorWindowKeyAction(e, {
+      confirmDiscard: confirmDiscard !== null,
+      isTextareaFocused: e.target === textareaRef.current,
+    });
+    if (action === 'passthrough') return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (action === 'save') {
+      void handleSave(false);
+    } else if (action === 'dismiss-discard') {
+      setConfirmDiscard(null);
+    } else if (action === 'release-editor-focus') {
+      headerToolbarRef.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus();
+    } else {
+      attemptClose();
+    }
+  };
 
   const handleKeyDownInEditor = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (effectiveReadOnly) return;
-    if (e.key === 'Tab') {
+    const action = resolveEditorTextareaKeyAction(e, {
+      effectiveReadOnly,
+      tabIndentMode,
+    });
+    if (action === 'toggle-tab-indent') {
+      e.preventDefault();
+      setTabIndentMode((v) => !v);
+      return;
+    }
+    if (action === 'insert-spaces') {
       e.preventDefault();
       const el = e.currentTarget;
-      const start = el.selectionStart;
-      const end = el.selectionEnd;
-      const next = `${draft.slice(0, start)}  ${draft.slice(end)}`;
-      setDraft(next);
+      const { nextDraft, nextCursor } = insertTwoSpacesAtSelection(
+        draft,
+        el.selectionStart,
+        el.selectionEnd,
+      );
+      setDraft(nextDraft);
       requestAnimationFrame(() => {
-        el.selectionStart = start + 2;
-        el.selectionEnd = start + 2;
+        el.selectionStart = nextCursor;
+        el.selectionEnd = nextCursor;
       });
     }
   };
@@ -384,11 +404,18 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
     !sftpUnlock;
 
   return (
-    <div className="modal-backdrop" onMouseDown={attemptClose}>
-      <div
-        className="modal-card sftp-editor-modal"
-        onMouseDown={(e) => e.stopPropagation()}
-      >
+    <Dialog
+      open
+      onClose={confirmDiscard ? () => setConfirmDiscard(null) : attemptClose}
+      closeOnEscape={false}
+      onKeyDown={handleEditorKey}
+      ariaLabel={fileName}
+      cardClassName="modal-card sftp-editor-modal"
+      allowTabPassThrough={(e) =>
+        e.target === textareaRef.current &&
+        resolveEditorTextareaKeyAction(e, { effectiveReadOnly, tabIndentMode }) === 'insert-spaces'
+      }
+    >
         <div className="modal-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
             <strong className="truncate">{fileName}</strong>
@@ -419,7 +446,7 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
               </span>
             )}
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <div ref={headerToolbarRef} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             <button
               type="button"
               className={`btn-ghost btn-xs ${wordWrap ? 'active' : ''}`}
@@ -428,9 +455,29 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
             >
               <WrapText size={12} />
             </button>
+            {!effectiveReadOnly && (
+              <button
+                type="button"
+                className={`btn-ghost btn-xs ${tabIndentMode ? 'active' : ''}`}
+                aria-pressed={tabIndentMode}
+                title={t('sftp.editorTabIndentTitle')}
+                style={
+                  tabIndentMode
+                    ? {
+                        borderColor: 'var(--ui-accent)',
+                        color: 'var(--ui-accent)',
+                      }
+                    : undefined
+                }
+                onClick={() => setTabIndentMode((v) => !v)}
+              >
+                {t('sftp.editorTabIndentLabel')}
+              </button>
+            )}
             <button
               type="button"
               className="btn-ghost btn-xs"
+              aria-label={t('sftp.refresh')}
               title={t('sftp.refresh')}
               disabled={loading || saving}
               onClick={attemptRefresh}
@@ -449,7 +496,7 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
                 <span>{saving ? 'Saving…' : t('sftp.editorSave')}</span>
               </button>
             )}
-            <button type="button" className="icon-btn" onClick={attemptClose}>
+            <button type="button" className="icon-btn" aria-label={t('pane.close')} onClick={attemptClose}>
               <X size={14} />
             </button>
           </div>
@@ -462,10 +509,17 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
               ? ` → ${t('sftp.editorResolvedLink')}: ${file.resolvedPath}`
               : ''}
           </span>
-          <span style={{ flexShrink: 0 }}>
-            {lineCount} lines · {byteSize} B
-            {file ? ` · ${(file.permissions & 0o7777).toString(8).padStart(4, '0')}` : ''}
-          </span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexShrink: 0 }}>
+            {!effectiveReadOnly && (
+              <span id={tabHintId}>
+                {tabIndentMode ? t('sftp.editorTabHintIndent') : t('sftp.editorTabHintNav')}
+              </span>
+            )}
+            <span>
+              {lineCount} lines · {byteSize} B
+              {file ? ` · ${(file.permissions & 0o7777).toString(8).padStart(4, '0')}` : ''}
+            </span>
+          </div>
         </div>
 
         {needsGuardedSftpUnlock && sftpId && (
@@ -588,9 +642,10 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
               <button
                 type="button"
                 className="btn-secondary btn-xs"
-                onClick={() => void loadFile()}
+                disabled={loading || saving}
+                onClick={attemptRefresh}
               >
-                Reload
+                {t('sftp.refresh')}
               </button>
               <button
                 type="button"
@@ -619,9 +674,7 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
           >
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
               <AlertTriangle size={14} />
-              {confirmDiscard === 'reload'
-                ? `${t('sftp.editorUnsaved')} — discard changes and reload?`
-                : `${t('sftp.editorUnsaved')} — discard changes and close?`}
+              {t(confirmDiscard === 'reload' ? 'sftp.confirmReload' : 'sftp.confirmClose')}
             </span>
             <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
               <button
@@ -637,7 +690,7 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
                   className="btn-danger btn-xs"
                   onClick={() => void loadFile()}
                 >
-                  Discard &amp; Reload
+                  {t('sftp.discardReload')}
                 </button>
               ) : (
                 <button type="button" className="btn-danger btn-xs" onClick={onClose}>
@@ -664,8 +717,8 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
             <button
               type="button"
               className="icon-btn"
-              aria-label="Dismiss error"
-              title="Dismiss"
+              aria-label={t('sftp.dismissError')}
+              title={t('pane.close')}
               onClick={() => setError(null)}
               style={{ flexShrink: 0 }}
             >
@@ -676,7 +729,7 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
 
         <div className="sftp-editor-body">
           {loading ? (
-            <div className="empty-state muted-text">Loading remote file…</div>
+            <div className="empty-state muted-text">{t('media.loadingRemote')}</div>
           ) : !file ? (
             <div className="empty-state muted-text">Unable to open file in built-in editor.</div>
           ) : (
@@ -688,7 +741,9 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
               )}
               <textarea
                 ref={textareaRef}
+                aria-label={fileName}
                 className={`sftp-editor-textarea ${wordWrap ? 'is-wrapped' : ''} ${effectiveReadOnly ? 'is-readonly' : ''}`}
+                aria-describedby={!effectiveReadOnly ? tabHintId : undefined}
                 readOnly={effectiveReadOnly}
                 spellCheck={false}
                 autoCorrect="off"
@@ -709,7 +764,6 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
             </div>
           )}
         </div>
-      </div>
-    </div>
+    </Dialog>
   );
 };

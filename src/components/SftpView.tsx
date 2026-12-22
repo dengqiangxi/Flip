@@ -33,6 +33,7 @@ import type {
   TempProtectionUnlockStatus,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import { Dialog } from './ui/Dialog';
 import {
   getSftpTempUnlock,
   grantSftpTempUnlock,
@@ -64,6 +65,7 @@ import {
   sftpUploadPath,
 } from '../lib/ipc';
 import { SftpEditorModal } from './SftpEditorModal';
+import { IconButton } from './ui/Controls';
 
 interface SftpViewProps {
   hosts: HostRecord[];
@@ -189,25 +191,6 @@ export const SftpView: React.FC<SftpViewProps> = ({
       window.removeEventListener('keydown', onKey);
     };
   }, [remoteRowMenu]);
-
-  useEffect(() => {
-    if (!actionDialog && !pendingConflictTransfer && !riskConfirm && !conflictEdit) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
-      e.preventDefault();
-      if (conflictEdit) {
-        setConflictEdit(null);
-      } else if (riskConfirm) {
-        setRiskConfirm(null);
-      } else if (pendingConflictTransfer) {
-        setPendingConflictTransfer(null);
-      } else if (actionDialog) {
-        setActionDialog(null);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [actionDialog, pendingConflictTransfer, riskConfirm, conflictEdit]);
 
   const activeSftp = sftpSessions.find((s) => s.sftpId === activeSftpId) ?? null;
   const activeSftpHost = activeSftp?.hostId
@@ -1077,6 +1060,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
         <div className="entity-toolbar">
           <select
             className="inline-select"
+            aria-label={t('sftp.connectHost')}
             value={selectedHostId}
             onChange={(e) => setSelectedHostId(e.target.value)}
           >
@@ -1119,15 +1103,16 @@ export const SftpView: React.FC<SftpViewProps> = ({
               >
                 <span>{s.label}</span>
                 {s.usedIndependentFallback && <span className="pill-badge">fallback</span>}
-                <button
+                <IconButton
                   className="btn-ghost btn-xs"
+                  label={`${t('tab.close')}: ${s.label}`}
                   onClick={(e) => {
                     e.stopPropagation();
                     void handleCloseSftp(s.sftpId);
                   }}
                 >
                   <X size={12} />
-                </button>
+                </IconButton>
               </div>
             ))}
           </div>
@@ -1152,8 +1137,8 @@ export const SftpView: React.FC<SftpViewProps> = ({
           <button
             type="button"
             className="icon-btn"
-            aria-label="Dismiss error"
-            title="Dismiss"
+            aria-label={t('sftp.dismissError')}
+            title={t('pane.close')}
             onClick={() => setErrorMsg(null)}
             style={{ flexShrink: 0 }}
           >
@@ -1171,8 +1156,8 @@ export const SftpView: React.FC<SftpViewProps> = ({
           <button
             type="button"
             className="icon-btn"
-            aria-label="Dismiss notice"
-            title="Dismiss"
+            aria-label={t('sftp.dismissNotice')}
+            title={t('pane.close')}
             onClick={() => setInfoMsg(null)}
             style={{ flexShrink: 0 }}
           >
@@ -1226,49 +1211,50 @@ export const SftpView: React.FC<SftpViewProps> = ({
               )}
             </div>
             <div className="sftp-path-bar">
-              <button
-                type="button"
+              <IconButton
                 className="icon-btn sftp-bar-icon"
+                label={t('sftp.up')}
                 title={t('sftp.up')}
                 onClick={() => void refreshLocal(parentDir(localPath))}
               >
                 <ArrowUp size={13} />
-              </button>
+              </IconButton>
               <input
                 className="sftp-path-input"
+                aria-label={t('sftp.localPane')}
                 value={localPath}
                 onChange={(e) => setLocalPath(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') void refreshLocal(localPath);
                 }}
               />
-              <button
-                type="button"
+              <IconButton
                 className="icon-btn sftp-bar-icon"
+                label={t('common.browse')}
                 title={t('common.browse')}
                 onClick={() => void handlePickLocalDir()}
               >
                 <FolderOpen size={13} />
-              </button>
-              <button
-                type="button"
+              </IconButton>
+              <IconButton
                 className="icon-btn sftp-bar-icon"
+                label={t('sftp.refresh')}
                 title={t('sftp.refresh')}
                 disabled={localLoading}
                 onClick={() => void refreshLocal(localPath)}
               >
                 <RefreshCw size={12} />
-              </button>
+              </IconButton>
             </div>
           </div>
 
           <div className="sftp-file-list" aria-busy={localLoading}>
             {localLoading && localEntries.length === 0 ? (
               <div className="empty-state muted-text" role="status">
-                Loading…
+                {t('sftp.loading')}
               </div>
             ) : !localLoading && localEntries.length === 0 ? (
-              <div className="empty-state muted-text">Empty directory</div>
+              <div className="empty-state muted-text">{t('sftp.emptyDir')}</div>
             ) : (
               <>
                 {localLoading && (
@@ -1281,7 +1267,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
                       borderBottom: '1px solid var(--ui-border)',
                     }}
                   >
-                    Loading…
+                    {t('sftp.loading')}
                   </div>
                 )}
                 {localEntries.map((entry) => {
@@ -1300,9 +1286,11 @@ export const SftpView: React.FC<SftpViewProps> = ({
                   >
                     <input
                       type="checkbox"
+                      aria-label={entry.name}
                       checked={checked}
                       onChange={() => toggleLocalSelect(entry.path)}
                     />
+                    <span className="sr-only">{entry.name}</span>
                   </label>
                   <span className="sftp-name">
                     {entry.isDir ? '📁' : entry.isSymlink ? '🔗' : '📄'} {entry.name}
@@ -1311,15 +1299,15 @@ export const SftpView: React.FC<SftpViewProps> = ({
                   <span className="sftp-meta mono">{formatMode(entry.permissions)}</span>
                   <div className="sftp-row-actions">
                     {activeSftp && (
-                      <button
-                        type="button"
+                      <IconButton
                         className="icon-btn sftp-act-btn"
+                        label={`${t('sftp.upload')}: ${entry.name}`}
                         title={t('sftp.upload')}
                         disabled={busy}
                         onClick={() => void handleUpload(entry)}
                       >
                         <Upload size={12} />
-                      </button>
+                      </IconButton>
                     )}
                   </div>
                 </div>
@@ -1427,16 +1415,17 @@ export const SftpView: React.FC<SftpViewProps> = ({
             </div>
             {activeSftp && (
               <div className="sftp-path-bar">
-                <button
-                  type="button"
+                <IconButton
                   className="icon-btn sftp-bar-icon"
+                  label={t('sftp.up')}
                   title={t('sftp.up')}
                   onClick={() => void refreshRemote(activeSftp.sftpId, parentDir(remotePath))}
                 >
                   <ArrowUp size={13} />
-                </button>
+                </IconButton>
                 <input
                   className="sftp-path-input"
+                  aria-label={t('sftp.remotePane')}
                   value={remotePath}
                   onChange={(e) => setRemotePath(e.target.value)}
                   onKeyDown={(e) => {
@@ -1450,26 +1439,26 @@ export const SftpView: React.FC<SftpViewProps> = ({
                   disabled={busy}
                   onClick={() => void handlePickUpload()}
                 >
-                  <Upload size={11} />
+                  <Upload size={11} aria-hidden="true" />
                   <span>{t('sftp.upload')}</span>
                 </button>
-                <button
-                  type="button"
+                <IconButton
                   className="icon-btn sftp-bar-icon"
+                  label={t('sftp.mkdir')}
                   title={t('sftp.mkdir')}
                   onClick={() => void handleMkdir()}
                 >
                   <FolderPlus size={13} />
-                </button>
-                <button
-                  type="button"
+                </IconButton>
+                <IconButton
                   className="icon-btn sftp-bar-icon"
+                  label={t('sftp.refresh')}
                   title={t('sftp.refresh')}
                   disabled={remoteLoading}
                   onClick={() => void refreshRemote(activeSftp.sftpId, remotePath)}
                 >
                   <RefreshCw size={12} />
-                </button>
+                </IconButton>
               </div>
             )}
           </div>
@@ -1480,10 +1469,10 @@ export const SftpView: React.FC<SftpViewProps> = ({
             <div className="sftp-file-list" aria-busy={remoteLoading}>
               {remoteLoading && remoteEntries.length === 0 ? (
                 <div className="empty-state muted-text" role="status">
-                  Loading…
+                  {t('sftp.loading')}
                 </div>
               ) : !remoteLoading && remoteEntries.length === 0 ? (
-                <div className="empty-state muted-text">Empty directory</div>
+                <div className="empty-state muted-text">{t('sftp.emptyDir')}</div>
               ) : (
                 <>
                   {remoteLoading && (
@@ -1496,7 +1485,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
                         borderBottom: '1px solid var(--ui-border)',
                       }}
                     >
-                      Loading…
+                      {t('sftp.loading')}
                     </div>
                   )}
                   {remoteEntries.map((entry) => {
@@ -1527,9 +1516,11 @@ export const SftpView: React.FC<SftpViewProps> = ({
                     >
                       <input
                         type="checkbox"
+                        aria-label={entry.name}
                         checked={checked}
                         onChange={() => toggleRemoteSelect(entry.path)}
                       />
+                      <span className="sr-only">{entry.name}</span>
                     </label>
                     <span className="sftp-name" title={entry.name}>
                       {entry.isDir ? '📁' : entry.isSymlink ? '🔗' : '📄'} {entry.name}
@@ -1539,30 +1530,30 @@ export const SftpView: React.FC<SftpViewProps> = ({
                     </span>
                     <span className="sftp-meta mono tabular-nums">{formatMode(entry.permissions)}</span>
                     <div className="sftp-row-actions">
-                      <button
-                        type="button"
+                      <IconButton
                         className="icon-btn sftp-act-btn"
+                        label={`${t('sftp.download')}: ${entry.name}`}
                         title={t('sftp.download')}
                         disabled={busy}
                         onClick={() => void handleDownload(entry)}
                       >
                         <Download size={12} />
-                      </button>
+                      </IconButton>
                       {!entry.isDir && (
-                        <button
-                          type="button"
+                        <IconButton
                           className="icon-btn sftp-act-btn"
+                          label={`${t('sftp.inlineEdit')}: ${entry.name}`}
                           title={t('sftp.inlineEdit')}
                           onClick={() =>
                             setEditorTarget({ sftpId: activeSftp.sftpId, remotePath: entry.path })
                           }
                         >
                           <FileEdit size={12} />
-                        </button>
+                        </IconButton>
                       )}
-                      <button
-                        type="button"
+                      <IconButton
                         className="icon-btn sftp-act-btn"
+                        label={`${t('sftp.moreActions')}: ${entry.name}`}
                         title={t('sftp.moreActions')}
                         onClick={(e) => {
                           e.stopPropagation();
@@ -1575,7 +1566,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
                         }}
                       >
                         <MoreHorizontal size={13} />
-                      </button>
+                      </IconButton>
                     </div>
                   </div>
                 );
@@ -1923,11 +1914,16 @@ export const SftpView: React.FC<SftpViewProps> = ({
 
       {/* In-app SFTP Action Modal (mkdir / rename / chmod / delete / batchDelete) */}
       {actionDialog && (
-        <div className="modal-backdrop" onMouseDown={() => setActionDialog(null)}>
-          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          role={actionDialog.kind === 'delete' || actionDialog.kind === 'batchDelete' ? 'alertdialog' : 'dialog'}
+          onClose={() => setActionDialog(null)}
+          ariaLabelledBy="sftp-action-modal-title"
+          cardClassName="modal-card modal-sm"
+        >
             <form onSubmit={(e) => void handleConfirmActionDialog(e)}>
               <div className="modal-header">
-                <h3>
+                <h3 id="sftp-action-modal-title">
                   {actionDialog.kind === 'mkdir'
                     ? t('sftp.mkdir')
                     : actionDialog.kind === 'rename'
@@ -1938,13 +1934,12 @@ export const SftpView: React.FC<SftpViewProps> = ({
                           ? `${t('sftp.deleteSelected')} (${actionDialog.entries.length})`
                           : t('sftp.delete')}
                 </h3>
-                <button
-                  type="button"
-                  className="icon-btn"
+                <IconButton
+                  label={t('auth.cancel')}
                   onClick={() => setActionDialog(null)}
                 >
                   <X size={14} />
-                </button>
+                </IconButton>
               </div>
               <div className="modal-body form-grid">
                 {actionDialog.kind === 'delete' ? (
@@ -2000,26 +1995,25 @@ export const SftpView: React.FC<SftpViewProps> = ({
                 </button>
               </div>
             </form>
-          </div>
-        </div>
+        </Dialog>
       )}
 
       {/* Pre-Transfer Conflict Resolution Modal */}
       {pendingConflictTransfer && (
-        <div
-          className="modal-backdrop"
-          onMouseDown={() => setPendingConflictTransfer(null)}
+        <Dialog
+          open
+          onClose={() => setPendingConflictTransfer(null)}
+          ariaLabelledBy="sftp-conflict-transfer-title"
+          cardClassName="modal-card"
         >
-          <div className="modal-card" onMouseDown={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <h3>{t('sftp.conflictModalTitle')}</h3>
-              <button
-                type="button"
-                className="icon-btn"
+              <h3 id="sftp-conflict-transfer-title">{t('sftp.conflictModalTitle')}</h3>
+              <IconButton
+                label={t('auth.cancel')}
                 onClick={() => setPendingConflictTransfer(null)}
               >
                 <X size={14} />
-              </button>
+              </IconButton>
             </div>
             <div className="modal-body form-grid">
               <p style={{ margin: 0, fontSize: 12.5 }}>{t('sftp.conflictModalDesc')}</p>
@@ -2101,16 +2095,20 @@ export const SftpView: React.FC<SftpViewProps> = ({
                 {t('sftp.conflictOverwrite')}
               </button>
             </div>
-          </div>
-        </div>
+        </Dialog>
       )}
 
       {/* Explicit Risk Confirmation Modal (Dev/Staging non-atomic fallback or non-Prod ownership change) */}
       {riskConfirm && (
-        <div className="modal-backdrop" onMouseDown={() => setRiskConfirm(null)}>
-          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          role="alertdialog"
+          onClose={() => setRiskConfirm(null)}
+          ariaLabelledBy="sftp-risk-confirm-title"
+          cardClassName="modal-card modal-sm"
+        >
             <div className="modal-header">
-              <h3 className="text-danger">
+              <h3 id="sftp-risk-confirm-title" className="text-danger">
                 {riskConfirm.kind === 'fallback'
                   ? t('sftp.riskFallbackTitle')
                   : t('sftp.riskOwnershipTitle')}
@@ -2149,16 +2147,20 @@ export const SftpView: React.FC<SftpViewProps> = ({
                 {t('sftp.riskProceed')}
               </button>
             </div>
-          </div>
-        </div>
+        </Dialog>
       )}
 
       {/* External Editor Conflict Modal */}
       {conflictEdit && (
-        <div className="modal-backdrop" onMouseDown={() => setConflictEdit(null)}>
-          <div className="modal-card" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          role="alertdialog"
+          onClose={() => setConflictEdit(null)}
+          ariaLabelledBy="sftp-conflict-edit-title"
+          cardClassName="modal-card"
+        >
             <div className="modal-header">
-              <h3>{t('sftp.conflictTitle')}</h3>
+              <h3 id="sftp-conflict-edit-title">{t('sftp.conflictTitle')}</h3>
             </div>
             <div className="modal-body">
               <p>{t('sftp.conflictDesc')}</p>
@@ -2178,8 +2180,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
                 {t('sftp.forceOverwrite')}
               </button>
             </div>
-          </div>
-        </div>
+        </Dialog>
       )}
     </div>
   );

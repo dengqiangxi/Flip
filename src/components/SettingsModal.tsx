@@ -48,8 +48,13 @@ import type {
 import type { I18nKey } from '../lib/i18n';
 import { resolveAutocompleteMode } from '../lib/autocomplete';
 import { DEFAULT_HIGHLIGHT_SETTINGS } from '../lib/highlighter';
-import { DEFAULT_APPEARANCE, isLightTheme, UI_STYLE_PRESETS } from '../lib/theme';
-import { Segmented, Switch } from './ui/Controls';
+import {
+  DEFAULT_APPEARANCE,
+  isLightTheme,
+  solveThemeTokens,
+  UI_STYLE_PRESETS,
+} from '../lib/theme';
+import { FormField, IconButton, Segmented, SettingRow, Switch } from './ui/Controls';
 import {
   applyPuttyImport,
   applyTermiusCsvImport,
@@ -93,6 +98,7 @@ import { DEFAULT_MCP_SETTINGS, McpSettingsPanel } from './McpSettingsPanel';
 import { AiSettingsPanel } from './AiSettingsPanel';
 import { CustomLensesSettingsPanel } from './CustomLensesSettingsPanel';
 import { useAnimatedPresence } from '../lib/useAnimatedPresence';
+import { Dialog } from './ui/Dialog';
 
 export type SettingsTab =
   | 'terminal'
@@ -314,35 +320,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   }, [open, tab]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || !recordingAction) return;
     const onKey = (e: KeyboardEvent) => {
-      if (recordingAction) {
-        e.preventDefault();
-        e.stopPropagation();
-        if (e.key === 'Escape') {
-          setRecordingAction(null);
-          return;
-        }
-        const captured = captureShortcutFromEvent(e);
-        if (captured) {
-          const nextShortcuts = {
-            ...DEFAULT_SHORTCUTS,
-            ...(draft.shortcuts ?? {}),
-            [recordingAction]: captured,
-          };
-          setRecordingAction(null);
-          void commit({ ...draft, shortcuts: nextShortcuts });
-        }
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === 'Escape') {
+        setRecordingAction(null);
         return;
       }
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onClose();
+      const captured = captureShortcutFromEvent(e);
+      if (captured) {
+        const nextShortcuts = {
+          ...DEFAULT_SHORTCUTS,
+          ...(draft.shortcuts ?? {}),
+          [recordingAction]: captured,
+        };
+        setRecordingAction(null);
+        void commit({ ...draft, shortcuts: nextShortcuts });
       }
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [open, onClose, recordingAction, draft]);
+  }, [open, recordingAction, draft]);
 
   const shortcutConflicts = useMemo(
     () => findShortcutConflicts({ ...DEFAULT_SHORTCUTS, ...(draft.shortcuts ?? {}) }),
@@ -506,37 +505,33 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     : navTabs;
 
   return (
-    <div
-      className={`modal-backdrop anim-modal-backdrop is-${presence.phase}`}
-      aria-hidden={isExiting ? 'true' : undefined}
-      style={{ pointerEvents: isExiting ? 'none' : undefined }}
-      onMouseDown={() => {
-        if (!isExiting) onClose();
-      }}
+    <Dialog
+      open={open}
+      externalPhase={presence.phase}
+      onClose={onClose}
+      closeOnEscape={!recordingAction}
+      ariaLabelledBy="settings-modal-title"
+      cardClassName="modal-card modal-settings-2col"
     >
-      <div
-        className={`modal-card modal-settings-2col anim-modal-card is-${presence.phase}`}
-        onMouseDown={(e) => e.stopPropagation()}
-      >
         <div className="modal-header">
-          <h3>{t('settings.title')}</h3>
-          <button
-            type="button"
-            className="icon-btn"
+          <h3 id="settings-modal-title">{t('settings.title')}</h3>
+          <IconButton
+            label={t('auth.cancel')}
             disabled={isExiting}
             onClick={() => {
               if (!isExiting) onClose();
             }}
           >
             <X size={15} />
-          </button>
+          </IconButton>
         </div>
 
         <div className="settings-2col-shell">
           <aside className="settings-2col-nav">
             <div className="settings-search-box">
-              <Search size={13} strokeWidth={1.7} />
+              <Search size={13} strokeWidth={1.7} aria-hidden="true" />
               <input
+                aria-label={draft.appearance.language === 'zh-CN' ? '筛选设置项' : 'Filter settings'}
                 value={settingsSearch}
                 placeholder={draft.appearance.language === 'zh-CN' ? '筛选设置项…' : 'Filter settings…'}
                 onChange={(e) => {
@@ -596,43 +591,49 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </select>
               </label>
 
-              <div className="form-row">
-                <span>{t('settings.fontFamily')}</span>
-                <input
-                  type="text"
-                  value={draft.terminal.fontFamily}
-                  onChange={(e) =>
-                    setDraft({
-                      ...draft,
-                      terminal: { ...draft.terminal, fontFamily: e.target.value },
-                    })
-                  }
-                  onBlur={() => void commit(draft)}
-                />
-                <div className="tag-filter-row">
-                  {[
-                    { label: 'SF Mono', val: 'SF Mono, Menlo, Monaco, monospace' },
-                    { label: 'JetBrains Mono', val: '"JetBrains Mono", SF Mono, monospace' },
-                    { label: 'Fira Code', val: '"Fira Code", SF Mono, monospace' },
-                    { label: 'Maple Mono', val: '"Maple Mono", SF Mono, monospace' },
-                    { label: 'Menlo', val: 'Menlo, Monaco, monospace' },
-                  ].map((fp) => (
-                    <button
-                      key={fp.label}
-                      type="button"
-                      className={`tag-chip ${draft.terminal.fontFamily.startsWith(fp.val.slice(0, 8)) ? 'active' : ''}`}
-                      onClick={() =>
-                        void commit({
-                          ...draft,
-                          terminal: { ...draft.terminal, fontFamily: fp.val },
-                        })
-                      }
-                    >
-                      {fp.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
+              <FormField
+                label={t('settings.fontFamily')}
+                footer={
+                  <div className="tag-filter-row">
+                    {[
+                      { label: 'SF Mono', val: 'SF Mono, Menlo, Monaco, monospace' },
+                      { label: 'JetBrains Mono', val: '"JetBrains Mono", SF Mono, monospace' },
+                      { label: 'Fira Code', val: '"Fira Code", SF Mono, monospace' },
+                      { label: 'Maple Mono', val: '"Maple Mono", SF Mono, monospace' },
+                      { label: 'Menlo', val: 'Menlo, Monaco, monospace' },
+                    ].map((fp) => (
+                      <button
+                        key={fp.label}
+                        type="button"
+                        className={`tag-chip ${draft.terminal.fontFamily.startsWith(fp.val.slice(0, 8)) ? 'active' : ''}`}
+                        onClick={() =>
+                          void commit({
+                            ...draft,
+                            terminal: { ...draft.terminal, fontFamily: fp.val },
+                          })
+                        }
+                      >
+                        {fp.label}
+                      </button>
+                    ))}
+                  </div>
+                }
+              >
+                {(fieldId) => (
+                  <input
+                    id={fieldId}
+                    type="text"
+                    value={draft.terminal.fontFamily}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        terminal: { ...draft.terminal, fontFamily: e.target.value },
+                      })
+                    }
+                    onBlur={() => void commit(draft)}
+                  />
+                )}
+              </FormField>
 
               <div className="form-split-2">
                 <label className="form-row">
@@ -697,88 +698,98 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <small className="muted-text">{t('settings.scrollbackHint')}</small>
                 </label>
 
-                <div className="form-row">
-                  <span>{t('settings.termPadding')}</span>
-                  <input
-                    type="number"
-                    min={4}
-                    max={28}
-                    value={draft.terminal.paddingPx ?? 12}
-                    onChange={(e) => {
-                      const raw = Number(e.target.value);
-                      if (Number.isNaN(raw)) return;
-                      const nextDraft = {
-                        ...draft,
-                        terminal: { ...draft.terminal, paddingPx: raw },
-                      };
-                      setDraft(nextDraft);
-                      if (raw >= 4 && raw <= 28) {
-                        void commit(nextDraft);
-                      }
-                    }}
-                    onBlur={() => {
-                      const clamped = Math.min(28, Math.max(4, draft.terminal.paddingPx ?? 12));
-                      void commit({
-                        ...draft,
-                        terminal: { ...draft.terminal, paddingPx: clamped },
-                      });
-                    }}
-                  />
-                  <div className="tag-filter-row">
-                    {[6, 12, 16, 20].map((px) => (
-                      <button
-                        key={px}
-                        type="button"
-                        className={`tag-chip ${(draft.terminal.paddingPx ?? 12) === px ? 'active' : ''}`}
-                        onClick={() =>
-                          void commit({
-                            ...draft,
-                            terminal: { ...draft.terminal, paddingPx: px },
-                          })
+                <FormField
+                  label={t('settings.termPadding')}
+                  footer={
+                    <div className="tag-filter-row">
+                      {[6, 12, 16, 20].map((px) => (
+                        <button
+                          key={px}
+                          type="button"
+                          className={`tag-chip ${(draft.terminal.paddingPx ?? 12) === px ? 'active' : ''}`}
+                          onClick={() =>
+                            void commit({
+                              ...draft,
+                              terminal: { ...draft.terminal, paddingPx: px },
+                            })
+                          }
+                        >
+                          {px}px
+                        </button>
+                      ))}
+                    </div>
+                  }
+                >
+                  {(fieldId) => (
+                    <input
+                      id={fieldId}
+                      type="number"
+                      min={4}
+                      max={28}
+                      value={draft.terminal.paddingPx ?? 12}
+                      onChange={(e) => {
+                        const raw = Number(e.target.value);
+                        if (Number.isNaN(raw)) return;
+                        const nextDraft = {
+                          ...draft,
+                          terminal: { ...draft.terminal, paddingPx: raw },
+                        };
+                        setDraft(nextDraft);
+                        if (raw >= 4 && raw <= 28) {
+                          void commit(nextDraft);
                         }
-                      >
-                        {px}px
-                      </button>
-                    ))}
-                  </div>
-                </div>
+                      }}
+                      onBlur={() => {
+                        const clamped = Math.min(28, Math.max(4, draft.terminal.paddingPx ?? 12));
+                        void commit({
+                          ...draft,
+                          terminal: { ...draft.terminal, paddingPx: clamped },
+                        });
+                      }}
+                    />
+                  )}
+                </FormField>
               </div>
 
               <div className="info-card form-grid">
-                <div className="info-kv">
-                  <span>{t('settings.cursorStyle')}</span>
-                  <Segmented<'bar' | 'block' | 'underline'>
-                    value={draft.terminal.cursorStyle}
-                    options={[
-                      { value: 'bar', label: 'Bar' },
-                      { value: 'block', label: 'Block' },
-                      { value: 'underline', label: 'Underline' },
-                    ]}
-                    onChange={(cursorStyle) =>
-                      void commit({
-                        ...draft,
-                        terminal: { ...draft.terminal, cursorStyle },
-                      })
-                    }
-                  />
-                </div>
+                <SettingRow label={t('settings.cursorStyle')}>
+                  {(labelId) => (
+                    <Segmented<'bar' | 'block' | 'underline'>
+                      ariaLabelledBy={labelId}
+                      value={draft.terminal.cursorStyle}
+                      options={[
+                        { value: 'bar', label: 'Bar' },
+                        { value: 'block', label: 'Block' },
+                        { value: 'underline', label: 'Underline' },
+                      ]}
+                      onChange={(cursorStyle) =>
+                        void commit({
+                          ...draft,
+                          terminal: { ...draft.terminal, cursorStyle },
+                        })
+                      }
+                    />
+                  )}
+                </SettingRow>
 
-                <div className="info-kv">
-                  <span>{t('settings.renderer')}</span>
-                  <Segmented<'webgl' | 'dom'>
-                    value={draft.terminal.renderer}
-                    options={[
-                      { value: 'webgl', label: t('settings.rendererWebgl') },
-                      { value: 'dom', label: t('settings.rendererDom') },
-                    ]}
-                    onChange={(renderer) =>
-                      void commit({
-                        ...draft,
-                        terminal: { ...draft.terminal, renderer },
-                      })
-                    }
-                  />
-                </div>
+                <SettingRow label={t('settings.renderer')}>
+                  {(labelId) => (
+                    <Segmented<'webgl' | 'dom'>
+                      ariaLabelledBy={labelId}
+                      value={draft.terminal.renderer}
+                      options={[
+                        { value: 'webgl', label: t('settings.rendererWebgl') },
+                        { value: 'dom', label: t('settings.rendererDom') },
+                      ]}
+                      onChange={(renderer) =>
+                        void commit({
+                          ...draft,
+                          terminal: { ...draft.terminal, renderer },
+                        })
+                      }
+                    />
+                  )}
+                </SettingRow>
               </div>
 
               <label className="form-row">
@@ -802,160 +813,186 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </label>
 
               <div className="info-card form-grid">
-                <div className="info-kv">
-                  <span>{t('settings.cursorBlink')}</span>
-                  <Switch
-                    checked={draft.terminal.cursorBlink}
-                    onChange={(cursorBlink) =>
-                      void commit({ ...draft, terminal: { ...draft.terminal, cursorBlink } })
-                    }
-                  />
-                </div>
-                <div className="info-kv">
-                  <span>{t('settings.macOptionIsMeta')}</span>
-                  <Switch
-                    checked={draft.terminal.macOptionIsMeta}
-                    onChange={(macOptionIsMeta) =>
-                      void commit({ ...draft, terminal: { ...draft.terminal, macOptionIsMeta } })
-                    }
-                  />
-                </div>
-                <div className="info-kv">
-                  <span>{t('settings.rightClickPaste')}</span>
-                  <Switch
-                    checked={draft.terminal.rightClickPaste}
-                    onChange={(rightClickPaste) =>
-                      void commit({ ...draft, terminal: { ...draft.terminal, rightClickPaste } })
-                    }
-                  />
-                </div>
-                <div className="info-kv">
-                  <span>{t('settings.copyOnSelect')}</span>
-                  <Switch
-                    checked={Boolean(draft.terminal.copyOnSelect)}
-                    onChange={(copyOnSelect) =>
-                      void commit({ ...draft, terminal: { ...draft.terminal, copyOnSelect } })
-                    }
-                  />
-                </div>
-                <div className="info-kv">
-                  <span>{t('settings.confirmOnClose')}</span>
-                  <Switch
-                    checked={draft.terminal.confirmOnClose !== false}
-                    onChange={(confirmOnClose) =>
-                      void commit({ ...draft, terminal: { ...draft.terminal, confirmOnClose } })
-                    }
-                  />
-                </div>
-                <div className="info-kv">
-                  <span>{t('settings.keepAliveInTray')}</span>
-                  <Switch
-                    checked={Boolean(draft.terminal.keepAliveInTray)}
-                    onChange={(keepAliveInTray) =>
-                      void commit({ ...draft, terminal: { ...draft.terminal, keepAliveInTray } })
-                    }
-                  />
-                </div>
-                {Boolean(draft.terminal.keepAliveInTray) && (
-                  <div className="info-kv" style={{ paddingLeft: 12 }}>
-                    <span>{t('settings.closePrivateOnHide')}</span>
+                <SettingRow label={t('settings.cursorBlink')}>
+                  {(labelId) => (
                     <Switch
-                      checked={draft.terminal.closePrivateOnHide !== false}
-                      onChange={(closePrivateOnHide) =>
+                      checked={draft.terminal.cursorBlink}
+                      ariaLabelledBy={labelId}
+                      onChange={(cursorBlink) =>
+                        void commit({ ...draft, terminal: { ...draft.terminal, cursorBlink } })
+                      }
+                    />
+                  )}
+                </SettingRow>
+                <SettingRow label={t('settings.macOptionIsMeta')}>
+                  {(labelId) => (
+                    <Switch
+                      checked={draft.terminal.macOptionIsMeta}
+                      ariaLabelledBy={labelId}
+                      onChange={(macOptionIsMeta) =>
+                        void commit({ ...draft, terminal: { ...draft.terminal, macOptionIsMeta } })
+                      }
+                    />
+                  )}
+                </SettingRow>
+                <SettingRow label={t('settings.rightClickPaste')}>
+                  {(labelId) => (
+                    <Switch
+                      checked={draft.terminal.rightClickPaste}
+                      ariaLabelledBy={labelId}
+                      onChange={(rightClickPaste) =>
+                        void commit({ ...draft, terminal: { ...draft.terminal, rightClickPaste } })
+                      }
+                    />
+                  )}
+                </SettingRow>
+                <SettingRow label={t('settings.copyOnSelect')}>
+                  {(labelId) => (
+                    <Switch
+                      checked={Boolean(draft.terminal.copyOnSelect)}
+                      ariaLabelledBy={labelId}
+                      onChange={(copyOnSelect) =>
+                        void commit({ ...draft, terminal: { ...draft.terminal, copyOnSelect } })
+                      }
+                    />
+                  )}
+                </SettingRow>
+                <SettingRow label={t('settings.confirmOnClose')}>
+                  {(labelId) => (
+                    <Switch
+                      checked={draft.terminal.confirmOnClose !== false}
+                      ariaLabelledBy={labelId}
+                      onChange={(confirmOnClose) =>
+                        void commit({ ...draft, terminal: { ...draft.terminal, confirmOnClose } })
+                      }
+                    />
+                  )}
+                </SettingRow>
+                <SettingRow label={t('settings.keepAliveInTray')}>
+                  {(labelId) => (
+                    <Switch
+                      checked={Boolean(draft.terminal.keepAliveInTray)}
+                      ariaLabelledBy={labelId}
+                      onChange={(keepAliveInTray) =>
+                        void commit({ ...draft, terminal: { ...draft.terminal, keepAliveInTray } })
+                      }
+                    />
+                  )}
+                </SettingRow>
+                {Boolean(draft.terminal.keepAliveInTray) && (
+                  <SettingRow label={t('settings.closePrivateOnHide')} style={{ paddingLeft: 12 }}>
+                    {(labelId) => (
+                      <Switch
+                        checked={draft.terminal.closePrivateOnHide !== false}
+                        ariaLabelledBy={labelId}
+                        onChange={(closePrivateOnHide) =>
+                          void commit({
+                            ...draft,
+                            terminal: { ...draft.terminal, closePrivateOnHide },
+                          })
+                        }
+                      />
+                    )}
+                  </SettingRow>
+                )}
+                <SettingRow label={t('settings.notifyBgCmd')}>
+                  {(labelId) => (
+                    <Switch
+                      checked={draft.terminal.notifyBackgroundCommand !== false}
+                      ariaLabelledBy={labelId}
+                      onChange={(notifyBackgroundCommand) =>
                         void commit({
                           ...draft,
-                          terminal: { ...draft.terminal, closePrivateOnHide },
+                          terminal: { ...draft.terminal, notifyBackgroundCommand },
                         })
                       }
                     />
-                  </div>
-                )}
-                <div className="info-kv">
-                  <span>{t('settings.notifyBgCmd')}</span>
-                  <Switch
-                    checked={draft.terminal.notifyBackgroundCommand !== false}
-                    onChange={(notifyBackgroundCommand) =>
-                      void commit({
-                        ...draft,
-                        terminal: { ...draft.terminal, notifyBackgroundCommand },
-                      })
-                    }
-                  />
-                </div>
-                <div className="info-kv">
-                  <span>{t('settings.oscNotifications')}</span>
-                  <Switch
-                    checked={draft.terminal.oscNotificationsEnabled !== false}
-                    onChange={(oscNotificationsEnabled) =>
-                      void commit({
-                        ...draft,
-                        terminal: { ...draft.terminal, oscNotificationsEnabled },
-                      })
-                    }
-                  />
-                </div>
-                <div className="info-kv">
-                  <span>{t('settings.shellIntegration')}</span>
-                  <Switch
-                    checked={draft.terminal.shellIntegrationEnabled}
-                    onChange={(shellIntegrationEnabled) =>
-                      void commit({
-                        ...draft,
-                        terminal: { ...draft.terminal, shellIntegrationEnabled },
-                      })
-                    }
-                  />
-                </div>
-                <div className="info-kv">
-                  <span>{t('settings.skipRuntimeShells')}</span>
-                  <Switch
-                    checked={draft.terminal.skipRuntimeShells}
-                    onChange={(skipRuntimeShells) =>
-                      void commit({
-                        ...draft,
-                        terminal: { ...draft.terminal, skipRuntimeShells },
-                      })
-                    }
-                  />
-                </div>
-                <div className="info-kv">
-                  <span>{t('settings.autocompleteEnabled')}</span>
-                  <Segmented<AutocompleteMode>
-                    value={resolveAutocompleteMode(draft.terminal)}
-                    options={[
-                      { value: 'ghost', label: t('settings.autocompleteModeGhost') },
-                      { value: 'manual', label: t('settings.autocompleteModeManual') },
-                      { value: 'off', label: t('settings.autocompleteModeOff') },
-                    ]}
-                    onChange={(autocompleteMode) =>
-                      void commit({
-                        ...draft,
-                        terminal: {
-                          ...draft.terminal,
-                          autocompleteMode,
-                          autocompleteEnabled: autocompleteMode !== 'off',
-                        },
-                      })
-                    }
-                  />
-                </div>
-                <div className="info-kv">
-                  <span>{t('settings.osc52Clipboard')}</span>
-                  <Switch
-                    checked={draft.terminal.osc52Clipboard}
-                    onChange={(nextVal) => {
-                      if (nextVal && !draft.terminal.osc52Clipboard) {
-                        setOsc52ConfirmOpen(true);
-                      } else {
-                        setOsc52ConfirmOpen(false);
+                  )}
+                </SettingRow>
+                <SettingRow label={t('settings.oscNotifications')}>
+                  {(labelId) => (
+                    <Switch
+                      checked={draft.terminal.oscNotificationsEnabled !== false}
+                      ariaLabelledBy={labelId}
+                      onChange={(oscNotificationsEnabled) =>
                         void commit({
                           ...draft,
-                          terminal: { ...draft.terminal, osc52Clipboard: false },
-                        });
+                          terminal: { ...draft.terminal, oscNotificationsEnabled },
+                        })
                       }
-                    }}
-                  />
-                </div>
+                    />
+                  )}
+                </SettingRow>
+                <SettingRow label={t('settings.shellIntegration')}>
+                  {(labelId) => (
+                    <Switch
+                      checked={draft.terminal.shellIntegrationEnabled}
+                      ariaLabelledBy={labelId}
+                      onChange={(shellIntegrationEnabled) =>
+                        void commit({
+                          ...draft,
+                          terminal: { ...draft.terminal, shellIntegrationEnabled },
+                        })
+                      }
+                    />
+                  )}
+                </SettingRow>
+                <SettingRow label={t('settings.skipRuntimeShells')}>
+                  {(labelId) => (
+                    <Switch
+                      checked={draft.terminal.skipRuntimeShells}
+                      ariaLabelledBy={labelId}
+                      onChange={(skipRuntimeShells) =>
+                        void commit({
+                          ...draft,
+                          terminal: { ...draft.terminal, skipRuntimeShells },
+                        })
+                      }
+                    />
+                  )}
+                </SettingRow>
+                <SettingRow label={t('settings.autocompleteEnabled')}>
+                  {(labelId) => (
+                    <Segmented<AutocompleteMode>
+                      ariaLabelledBy={labelId}
+                      value={resolveAutocompleteMode(draft.terminal)}
+                      options={[
+                        { value: 'ghost', label: t('settings.autocompleteModeGhost') },
+                        { value: 'manual', label: t('settings.autocompleteModeManual') },
+                        { value: 'off', label: t('settings.autocompleteModeOff') },
+                      ]}
+                      onChange={(autocompleteMode) =>
+                        void commit({
+                          ...draft,
+                          terminal: {
+                            ...draft.terminal,
+                            autocompleteMode,
+                            autocompleteEnabled: autocompleteMode !== 'off',
+                          },
+                        })
+                      }
+                    />
+                  )}
+                </SettingRow>
+                <SettingRow label={t('settings.osc52Clipboard')}>
+                  {(labelId) => (
+                    <Switch
+                      checked={draft.terminal.osc52Clipboard}
+                      ariaLabelledBy={labelId}
+                      onChange={(nextVal) => {
+                        if (nextVal && !draft.terminal.osc52Clipboard) {
+                          setOsc52ConfirmOpen(true);
+                        } else {
+                          setOsc52ConfirmOpen(false);
+                          void commit({
+                            ...draft,
+                            terminal: { ...draft.terminal, osc52Clipboard: false },
+                          });
+                        }
+                      }}
+                    />
+                  )}
+                </SettingRow>
                 {osc52ConfirmOpen && !draft.terminal.osc52Clipboard && (
                   <div className="warn-box form-grid" style={{ fontSize: 12 }}>
                     <div>⚠ {t('settings.osc52ConfirmText')}</div>
@@ -1088,18 +1125,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
 
               <div className="info-card">
-                <div className="info-kv">
-                  <span>{t('settings.sftpFollowCwd')}</span>
-                  <Switch
-                    checked={draft.sftp.followCwd}
-                    onChange={(followCwd) =>
-                      void commit({
-                        ...draft,
-                        sftp: { ...draft.sftp, followCwd },
-                      })
-                    }
-                  />
-                </div>
+                <SettingRow label={t('settings.sftpFollowCwd')}>
+                  {(labelId) => (
+                    <Switch
+                      checked={draft.sftp.followCwd}
+                      ariaLabelledBy={labelId}
+                      onChange={(followCwd) =>
+                        void commit({
+                          ...draft,
+                          sftp: { ...draft.sftp, followCwd },
+                        })
+                      }
+                    />
+                  )}
+                </SettingRow>
               </div>
             </div>
           )}
@@ -1107,51 +1146,61 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           {tab === 'logs' && (
             <div className="form-grid">
               <div className="info-card">
-                <div className="info-kv">
-                  <span>{t('settings.recEnabled')}</span>
-                  <Switch
-                    checked={draft.recording.enabled}
-                    onChange={(enabled) =>
-                      void commit({
-                        ...draft,
-                        recording: {
-                          ...draft.recording,
-                          enabled,
-                          confirmedFirstEnable:
-                            draft.recording.confirmedFirstEnable || enabled,
-                        },
-                      })
-                    }
-                  />
-                </div>
+                <SettingRow label={t('settings.recEnabled')}>
+                  {(labelId) => (
+                    <Switch
+                      checked={draft.recording.enabled}
+                      ariaLabelledBy={labelId}
+                      onChange={(enabled) =>
+                        void commit({
+                          ...draft,
+                          recording: {
+                            ...draft.recording,
+                            enabled,
+                            confirmedFirstEnable:
+                              draft.recording.confirmedFirstEnable || enabled,
+                          },
+                        })
+                      }
+                    />
+                  )}
+                </SettingRow>
 
-                <div className="info-kv">
-                  <span>{t('settings.recEncrypt')}</span>
-                  <Switch
-                    checked={draft.recording.encrypt}
-                    onChange={(encrypt) =>
-                      void commit({
-                        ...draft,
-                        recording: { ...draft.recording, encrypt },
-                      })
-                    }
-                  />
-                </div>
+                <SettingRow label={t('settings.recEncrypt')}>
+                  {(labelId) => (
+                    <Switch
+                      checked={draft.recording.encrypt}
+                      ariaLabelledBy={labelId}
+                      onChange={(encrypt) =>
+                        void commit({
+                          ...draft,
+                          recording: { ...draft.recording, encrypt },
+                        })
+                      }
+                    />
+                  )}
+                </SettingRow>
 
-                <div className="info-kv">
-                  <span className={draft.recording.recordInput ? 'text-danger' : ''}>
-                    {t('settings.recInput')}
-                  </span>
-                  <Switch
-                    checked={draft.recording.recordInput}
-                    onChange={(recordInput) =>
-                      void commit({
-                        ...draft,
-                        recording: { ...draft.recording, recordInput },
-                      })
-                    }
-                  />
-                </div>
+                <SettingRow
+                  label={
+                    <span className={draft.recording.recordInput ? 'text-danger' : ''}>
+                      {t('settings.recInput')}
+                    </span>
+                  }
+                >
+                  {(labelId) => (
+                    <Switch
+                      checked={draft.recording.recordInput}
+                      ariaLabelledBy={labelId}
+                      onChange={(recordInput) =>
+                        void commit({
+                          ...draft,
+                          recording: { ...draft.recording, recordInput },
+                        })
+                      }
+                    />
+                  )}
+                </SettingRow>
               </div>
 
               <div className="form-split-2">
@@ -1236,54 +1285,62 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </label>
               </div>
               <div className="info-card">
-                <div className="info-kv">
-                  <span>{t('settings.sshStrictKh')}</span>
-                  <Switch
-                    checked={draft.ssh.strictHostKeyChecking}
-                    onChange={(strictHostKeyChecking) =>
-                      void commit({
-                        ...draft,
-                        ssh: { ...draft.ssh, strictHostKeyChecking },
-                      })
-                    }
-                  />
-                </div>
-                <div className="info-kv">
-                  <span>{t('settings.sshSyncKh')}</span>
-                  <Switch
-                    checked={draft.ssh.syncSystemKnownHosts}
-                    onChange={(syncSystemKnownHosts) =>
-                      void commit({
-                        ...draft,
-                        ssh: { ...draft.ssh, syncSystemKnownHosts },
-                      })
-                    }
-                  />
-                </div>
-                <div className="info-kv">
-                  <span>{t('settings.sshAutoReconnect')}</span>
-                  <Switch
-                    checked={draft.ssh.autoReconnect}
-                    onChange={(autoReconnect) =>
-                      void commit({
-                        ...draft,
-                        ssh: { ...draft.ssh, autoReconnect },
-                      })
-                    }
-                  />
-                </div>
-                <div className="info-kv">
-                  <span>{t('settings.sshRemoteShellIntegration')}</span>
-                  <Switch
-                    checked={draft.ssh.remoteShellIntegration !== false}
-                    onChange={(remoteShellIntegration) =>
-                      void commit({
-                        ...draft,
-                        ssh: { ...draft.ssh, remoteShellIntegration },
-                      })
-                    }
-                  />
-                </div>
+                <SettingRow label={t('settings.sshStrictKh')}>
+                  {(labelId) => (
+                    <Switch
+                      checked={draft.ssh.strictHostKeyChecking}
+                      ariaLabelledBy={labelId}
+                      onChange={(strictHostKeyChecking) =>
+                        void commit({
+                          ...draft,
+                          ssh: { ...draft.ssh, strictHostKeyChecking },
+                        })
+                      }
+                    />
+                  )}
+                </SettingRow>
+                <SettingRow label={t('settings.sshSyncKh')}>
+                  {(labelId) => (
+                    <Switch
+                      checked={draft.ssh.syncSystemKnownHosts}
+                      ariaLabelledBy={labelId}
+                      onChange={(syncSystemKnownHosts) =>
+                        void commit({
+                          ...draft,
+                          ssh: { ...draft.ssh, syncSystemKnownHosts },
+                        })
+                      }
+                    />
+                  )}
+                </SettingRow>
+                <SettingRow label={t('settings.sshAutoReconnect')}>
+                  {(labelId) => (
+                    <Switch
+                      checked={draft.ssh.autoReconnect}
+                      ariaLabelledBy={labelId}
+                      onChange={(autoReconnect) =>
+                        void commit({
+                          ...draft,
+                          ssh: { ...draft.ssh, autoReconnect },
+                        })
+                      }
+                    />
+                  )}
+                </SettingRow>
+                <SettingRow label={t('settings.sshRemoteShellIntegration')}>
+                  {(labelId) => (
+                    <Switch
+                      checked={draft.ssh.remoteShellIntegration !== false}
+                      ariaLabelledBy={labelId}
+                      onChange={(remoteShellIntegration) =>
+                        void commit({
+                          ...draft,
+                          ssh: { ...draft.ssh, remoteShellIntegration },
+                        })
+                      }
+                    />
+                  )}
+                </SettingRow>
               </div>
             </div>
           )}
@@ -1409,7 +1466,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <span className="muted-text">
                       {draft.appearance.language === 'zh-CN' ? '联动推荐配色' : 'Sync palette'}
                     </span>
-                    <Switch checked={syncStyleTheme} onChange={setSyncStyleTheme} />
+                    <Switch
+                      checked={syncStyleTheme}
+                      ariaLabel={draft.appearance.language === 'zh-CN' ? '联动推荐配色' : 'Sync palette'}
+                      onChange={setSyncStyleTheme}
+                    />
                   </span>
                 </div>
                 <div className="style-preset-grid">
@@ -1457,81 +1518,109 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
 
               <div className="info-card form-grid">
-                <div className="info-kv">
-                  <span>{t('appearance.uiDensity')}</span>
-                  <Segmented<UiDensity>
-                    value={(draft.appearance.uiDensity as UiDensity) ?? 'comfortable'}
-                    options={[
-                      { value: 'compact', label: t('appearance.densityCompact') },
-                      { value: 'comfortable', label: t('appearance.densityComfortable') },
-                      { value: 'spacious', label: t('appearance.densitySpacious') },
-                    ]}
-                    onChange={(uiDensity) =>
-                      void commit({
-                        ...draft,
-                        appearance: { ...draft.appearance, uiDensity },
-                      })
-                    }
-                  />
-                </div>
-                <div className="info-kv">
-                  <span>{t('appearance.tabStyle')}</span>
-                  <Segmented<TabChromeStyle>
-                    value={(draft.appearance.tabStyle as TabChromeStyle) ?? 'auto'}
-                    options={[
-                      { value: 'auto', label: t('appearance.tabAuto') },
-                      { value: 'pill', label: t('appearance.tabPill') },
-                      { value: 'underline', label: t('appearance.tabUnderline') },
-                      { value: 'machined', label: t('appearance.tabMachined') },
-                    ]}
-                    onChange={(tabStyle) =>
-                      void commit({
-                        ...draft,
-                        appearance: { ...draft.appearance, tabStyle },
-                      })
-                    }
-                  />
-                </div>
-                <div className="form-split-2">
-                  <div className="form-row">
-                    <span>{t('appearance.uiFont')}</span>
-                    <input
-                      type="text"
-                      value={draft.appearance.uiFontFamily ?? 'system'}
-                      placeholder="system | mono | Inter"
-                      onChange={(e) =>
-                        setDraft({
+                <SettingRow
+                  label={t('appearance.highContrast')}
+                  description={<span className="muted-text">{t('appearance.highContrastDesc')}</span>}
+                >
+                  {(labelId) => (
+                    <Switch
+                      ariaLabelledBy={labelId}
+                      checked={Boolean(draft.appearance.highContrast)}
+                      onChange={(highContrast) =>
+                        void commit({
                           ...draft,
-                          appearance: { ...draft.appearance, uiFontFamily: e.target.value },
+                          appearance: { ...draft.appearance, highContrast },
                         })
                       }
-                      onBlur={() => void commit(draft)}
                     />
-                    <div className="tag-filter-row">
-                      {[
-                        { label: t('appearance.uiFontSystem'), val: 'system' },
-                        { label: t('appearance.uiFontMono'), val: 'mono' },
-                        { label: 'Inter', val: 'Inter' },
-                      ].map((uf) => (
-                        <button
-                          key={uf.val}
-                          type="button"
-                          className={`tag-chip ${(draft.appearance.uiFontFamily ?? 'system') === uf.val ? 'active' : ''}`}
-                          onClick={() =>
-                            void commit({
-                              ...draft,
-                              appearance: { ...draft.appearance, uiFontFamily: uf.val },
-                            })
-                          }
-                        >
-                          {uf.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
+                  )}
+                </SettingRow>
+                <SettingRow label={t('appearance.uiDensity')}>
+                  {(labelId) => (
+                    <Segmented<UiDensity>
+                      ariaLabelledBy={labelId}
+                      value={(draft.appearance.uiDensity as UiDensity) ?? 'comfortable'}
+                      options={[
+                        { value: 'compact', label: t('appearance.densityCompact') },
+                        { value: 'comfortable', label: t('appearance.densityComfortable') },
+                        { value: 'spacious', label: t('appearance.densitySpacious') },
+                      ]}
+                      onChange={(uiDensity) =>
+                        void commit({
+                          ...draft,
+                          appearance: { ...draft.appearance, uiDensity },
+                        })
+                      }
+                    />
+                  )}
+                </SettingRow>
+                <SettingRow label={t('appearance.tabStyle')}>
+                  {(labelId) => (
+                    <Segmented<TabChromeStyle>
+                      ariaLabelledBy={labelId}
+                      value={(draft.appearance.tabStyle as TabChromeStyle) ?? 'auto'}
+                      options={[
+                        { value: 'auto', label: t('appearance.tabAuto') },
+                        { value: 'pill', label: t('appearance.tabPill') },
+                        { value: 'underline', label: t('appearance.tabUnderline') },
+                        { value: 'machined', label: t('appearance.tabMachined') },
+                      ]}
+                      onChange={(tabStyle) =>
+                        void commit({
+                          ...draft,
+                          appearance: { ...draft.appearance, tabStyle },
+                        })
+                      }
+                    />
+                  )}
+                </SettingRow>
+                <div className="form-split-2">
+                  <FormField
+                    label={t('appearance.uiFont')}
+                    footer={
+                      <div className="tag-filter-row">
+                        {[
+                          { label: t('appearance.uiFontSystem'), val: 'system' },
+                          { label: t('appearance.uiFontMono'), val: 'mono' },
+                          { label: 'Inter', val: 'Inter' },
+                        ].map((uf) => (
+                          <button
+                            key={uf.val}
+                            type="button"
+                            className={`tag-chip ${(draft.appearance.uiFontFamily ?? 'system') === uf.val ? 'active' : ''}`}
+                            onClick={() =>
+                              void commit({
+                                ...draft,
+                                appearance: { ...draft.appearance, uiFontFamily: uf.val },
+                              })
+                            }
+                          >
+                            {uf.label}
+                          </button>
+                        ))}
+                      </div>
+                    }
+                  >
+                    {(fieldId) => (
+                      <input
+                        id={fieldId}
+                        type="text"
+                        value={draft.appearance.uiFontFamily ?? 'system'}
+                        placeholder="system | mono | Inter"
+                        onChange={(e) =>
+                          setDraft({
+                            ...draft,
+                            appearance: { ...draft.appearance, uiFontFamily: e.target.value },
+                          })
+                        }
+                        onBlur={() => void commit(draft)}
+                      />
+                    )}
+                  </FormField>
                   <div className="form-row">
                     <span>{t('appearance.uiFontSize')}</span>
                     <Segmented<'12' | '13' | '14' | '15' | '16'>
+                      ariaLabel={t('appearance.uiFontSize')}
                       value={
                         String(
                           Math.min(16, Math.max(12, draft.appearance.uiFontSize ?? 13)),
@@ -1553,42 +1642,48 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     />
                   </div>
                 </div>
-                <div className="info-kv">
-                  <span>{t('appearance.sidebarDefault')}</span>
-                  <Switch
-                    checked={draft.appearance.sidebarCollapsed}
-                    onChange={(sidebarCollapsed) =>
-                      void commit({
-                        ...draft,
-                        appearance: { ...draft.appearance, sidebarCollapsed },
-                      })
-                    }
-                  />
-                </div>
-                <div className="info-kv">
-                  <span>{t('appearance.showStatusBar')}</span>
-                  <Switch
-                    checked={draft.appearance.showStatusBar !== false}
-                    onChange={(showStatusBar) =>
-                      void commit({
-                        ...draft,
-                        appearance: { ...draft.appearance, showStatusBar },
-                      })
-                    }
-                  />
-                </div>
-                <div className="info-kv">
-                  <span>{t('appearance.reduceMotion')}</span>
-                  <Switch
-                    checked={Boolean(draft.appearance.reduceMotion)}
-                    onChange={(reduceMotion) =>
-                      void commit({
-                        ...draft,
-                        appearance: { ...draft.appearance, reduceMotion },
-                      })
-                    }
-                  />
-                </div>
+                <SettingRow label={t('appearance.sidebarDefault')}>
+                  {(labelId) => (
+                    <Switch
+                      checked={draft.appearance.sidebarCollapsed}
+                      ariaLabelledBy={labelId}
+                      onChange={(sidebarCollapsed) =>
+                        void commit({
+                          ...draft,
+                          appearance: { ...draft.appearance, sidebarCollapsed },
+                        })
+                      }
+                    />
+                  )}
+                </SettingRow>
+                <SettingRow label={t('appearance.showStatusBar')}>
+                  {(labelId) => (
+                    <Switch
+                      checked={draft.appearance.showStatusBar !== false}
+                      ariaLabelledBy={labelId}
+                      onChange={(showStatusBar) =>
+                        void commit({
+                          ...draft,
+                          appearance: { ...draft.appearance, showStatusBar },
+                        })
+                      }
+                    />
+                  )}
+                </SettingRow>
+                <SettingRow label={t('appearance.reduceMotion')}>
+                  {(labelId) => (
+                    <Switch
+                      checked={Boolean(draft.appearance.reduceMotion)}
+                      ariaLabelledBy={labelId}
+                      onChange={(reduceMotion) =>
+                        void commit({
+                          ...draft,
+                          appearance: { ...draft.appearance, reduceMotion },
+                        })
+                      }
+                    />
+                  )}
+                </SettingRow>
               </div>
 
               <div className="form-row">
@@ -1657,27 +1752,35 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 {(() => {
                   const sel = themes.find((x) => x.id === draft.appearance.themeId);
                   if (!sel || sel.isBuiltin) return null;
+                  const solved = solveThemeTokens(sel, draft.appearance);
                   return (
-                    <button
-                      type="button"
-                      className="btn-ghost btn-xs text-danger"
-                      onClick={() => {
-                        void deleteCustomTheme(sel.id)
-                          .then(async () => {
-                            await onThemesReloaded();
-                            await commit({
-                              ...draft,
-                              appearance: { ...draft.appearance, themeId: 'flip-dark' },
-                            });
-                            setThemeMsg(`Deleted custom theme '${sel.name}'`);
-                          })
-                          .catch((err) =>
-                            setThemeErr((err as FlipErrorPayload)?.detail || String(err)),
-                          );
-                      }}
-                    >
-                      {t('themes.deleteCustom')}
-                    </button>
+                    <>
+                      {solved.wasAdjusted && (
+                        <span className="tag-pill" title={solved.adjustedKeys.join(', ')}>
+                          {t('appearance.autoAdjusted')}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        className="btn-ghost btn-xs text-danger"
+                        onClick={() => {
+                          void deleteCustomTheme(sel.id)
+                            .then(async () => {
+                              await onThemesReloaded();
+                              await commit({
+                                ...draft,
+                                appearance: { ...draft.appearance, themeId: 'flip-dark' },
+                              });
+                              setThemeMsg(`Deleted custom theme '${sel.name}'`);
+                            })
+                            .catch((err) =>
+                              setThemeErr((err as FlipErrorPayload)?.detail || String(err)),
+                            );
+                        }}
+                      >
+                        {t('themes.deleteCustom')}
+                      </button>
+                    </>
                   );
                 })()}
               </div>
@@ -1733,22 +1836,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               {themeErr && <div className="err-box">{themeErr}</div>}
 
               <div className="info-card">
-                <div className="info-kv">
-                  <span>{t('settings.language')}</span>
-                  <Segmented<'zh-CN' | 'en'>
-                    value={draft.appearance.language}
-                    options={[
-                      { value: 'zh-CN', label: '简体中文' },
-                      { value: 'en', label: 'English' },
-                    ]}
-                    onChange={(language) =>
-                      void commit({
-                        ...draft,
-                        appearance: { ...draft.appearance, language },
-                      })
-                    }
-                  />
-                </div>
+                <SettingRow label={t('settings.language')}>
+                  {(labelId) => (
+                    <Segmented<'zh-CN' | 'en'>
+                      ariaLabelledBy={labelId}
+                      value={draft.appearance.language}
+                      options={[
+                        { value: 'zh-CN', label: '简体中文' },
+                        { value: 'en', label: 'English' },
+                      ]}
+                      onChange={(language) =>
+                        void commit({
+                          ...draft,
+                          appearance: { ...draft.appearance, language },
+                        })
+                      }
+                    />
+                  )}
+                </SettingRow>
               </div>
             </div>
           )}
@@ -1768,57 +1873,65 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     onChange={(e) => setExportPath(e.target.value)}
                   />
                 </label>
-                <div className="info-kv">
-                  <span>{t('data.plaintextJson')}</span>
-                  <Switch
-                    checked={exportPlaintext}
-                    onChange={(checked) => {
-                      setExportPlaintext(checked);
-                      if (checked) {
-                        setExportWithSecrets(false);
-                        if (/\.flip$/i.test(exportPath)) {
-                          setExportPath(exportPath.replace(/\.flip$/i, '.json'));
+                <SettingRow label={t('data.plaintextJson')}>
+                  {(labelId) => (
+                    <Switch
+                      checked={exportPlaintext}
+                      ariaLabelledBy={labelId}
+                      onChange={(checked) => {
+                        setExportPlaintext(checked);
+                        if (checked) {
+                          setExportWithSecrets(false);
+                          if (/\.flip$/i.test(exportPath)) {
+                            setExportPath(exportPath.replace(/\.flip$/i, '.json'));
+                          }
+                        } else if (/\.json$/i.test(exportPath)) {
+                          setExportPath(exportPath.replace(/\.json$/i, '.flip'));
                         }
-                      } else if (/\.json$/i.test(exportPath)) {
-                        setExportPath(exportPath.replace(/\.json$/i, '.flip'));
-                      }
-                      setExportSummary(null);
-                    }}
-                  />
-                </div>
-                <div className="info-kv">
-                  <span>{t('data.withSecrets')}</span>
-                  <Switch
-                    disabled={exportPlaintext}
-                    checked={exportWithSecrets}
-                    onChange={(checked) => {
-                      setExportWithSecrets(checked);
-                      setExportSummary(null);
-                    }}
-                  />
-                </div>
-                <div className="info-kv">
-                  <span>{t('data.includeHistory')}</span>
-                  <Switch
-                    disabled={exportPlaintext}
-                    checked={exportIncludeHistory}
-                    onChange={(checked) => {
-                      setExportIncludeHistory(checked);
-                      setExportSummary(null);
-                    }}
-                  />
-                </div>
-                <div className="info-kv">
-                  <span>{t('data.includeLogs')}</span>
-                  <Switch
-                    disabled={exportPlaintext}
-                    checked={exportIncludeLogs}
-                    onChange={(checked) => {
-                      setExportIncludeLogs(checked);
-                      setExportSummary(null);
-                    }}
-                  />
-                </div>
+                        setExportSummary(null);
+                      }}
+                    />
+                  )}
+                </SettingRow>
+                <SettingRow label={t('data.withSecrets')}>
+                  {(labelId) => (
+                    <Switch
+                      disabled={exportPlaintext}
+                      checked={exportWithSecrets}
+                      ariaLabelledBy={labelId}
+                      onChange={(checked) => {
+                        setExportWithSecrets(checked);
+                        setExportSummary(null);
+                      }}
+                    />
+                  )}
+                </SettingRow>
+                <SettingRow label={t('data.includeHistory')}>
+                  {(labelId) => (
+                    <Switch
+                      disabled={exportPlaintext}
+                      checked={exportIncludeHistory}
+                      ariaLabelledBy={labelId}
+                      onChange={(checked) => {
+                        setExportIncludeHistory(checked);
+                        setExportSummary(null);
+                      }}
+                    />
+                  )}
+                </SettingRow>
+                <SettingRow label={t('data.includeLogs')}>
+                  {(labelId) => (
+                    <Switch
+                      disabled={exportPlaintext}
+                      checked={exportIncludeLogs}
+                      ariaLabelledBy={labelId}
+                      onChange={(checked) => {
+                        setExportIncludeLogs(checked);
+                        setExportSummary(null);
+                      }}
+                    />
+                  )}
+                </SettingRow>
 
                 {!exportPlaintext && (exportWithSecrets || exportIncludeLogs) && (
                   <div className="form-split-2">
@@ -2484,16 +2597,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           {tab === 'highlights' && (
             <div className="form-grid">
               <div className="info-card">
-                <div className="info-kv">
-                  <span>{t('highlight.enable')}</span>
-                  <Switch
-                    checked={Boolean(draft.highlight?.enabled)}
-                    onChange={(enabled) => {
-                      const cur = draft.highlight ?? DEFAULT_HIGHLIGHT_SETTINGS;
-                      void commit({ ...draft, highlight: { ...cur, enabled } });
-                    }}
-                  />
-                </div>
+                <SettingRow label={t('highlight.enable')}>
+                  {(labelId) => (
+                    <Switch
+                      checked={Boolean(draft.highlight?.enabled)}
+                      ariaLabelledBy={labelId}
+                      onChange={(enabled) => {
+                        const cur = draft.highlight ?? DEFAULT_HIGHLIGHT_SETTINGS;
+                        void commit({ ...draft, highlight: { ...cur, enabled } });
+                      }}
+                    />
+                  )}
+                </SettingRow>
               </div>
 
               <div className="entity-grid">
@@ -2503,6 +2618,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <div className="entity-card-title">
                         <input
                           type="color"
+                          aria-label={`${rule.name} color`}
                           value={rule.color}
                           style={{ width: 22, height: 22, padding: 0, border: 'none', background: 'transparent', cursor: 'pointer' }}
                           onChange={(e) => {
@@ -2527,6 +2643,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <div className="entity-card-actions">
                       <Switch
                         checked={rule.enabled}
+                        ariaLabel={rule.name}
                         onChange={(enabled) => {
                           const cur = draft.highlight ?? DEFAULT_HIGHLIGHT_SETTINGS;
                           const nextRules = cur.rules.map((r) =>
@@ -2535,9 +2652,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           void commit({ ...draft, highlight: { ...cur, rules: nextRules } });
                         }}
                       />
-                      <button
-                        type="button"
+                      <IconButton
                         className="btn-ghost btn-xs text-danger"
+                        label={`${t('hosts.delete')}: ${rule.name}`}
                         onClick={() => {
                           const cur = draft.highlight ?? DEFAULT_HIGHLIGHT_SETTINGS;
                           const nextRules = cur.rules.filter((r) => r.id !== rule.id);
@@ -2545,7 +2662,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         }}
                       >
                         <Trash2 size={12} />
-                      </button>
+                      </IconButton>
                     </div>
                   </div>
                 ))}
@@ -2588,11 +2705,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
                       <input
                         type="color"
+                        aria-label="Highlight color"
                         value={newHlColor}
                         style={{ width: 34, height: 30, padding: 2 }}
                         onChange={(e) => setNewHlColor(e.target.value)}
                       />
-                      <Switch checked={newHlBold} onChange={setNewHlBold} />
+                      <Switch checked={newHlBold} ariaLabel="Bold" onChange={setNewHlBold} />
                       <span className="muted-text" style={{ fontSize: 11.5 }}>Bold</span>
                     </div>
                   </div>
@@ -2669,13 +2787,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="info-card form-grid">
                 <div className="info-kv">
                   <strong>{t('sync.title')}</strong>
-                  <button
-                    type="button"
+                  <IconButton
                     className="btn-ghost btn-xs"
+                    label={t('sftp.refresh')}
                     onClick={() => void refreshSyncStatus()}
                   >
                     <RefreshCw size={12} />
-                  </button>
+                  </IconButton>
                 </div>
                 {syncInfo && (
                   <>
@@ -2772,102 +2890,110 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </button>
                   </div>
                 </label>
-                <div className="info-kv">
-                  <span>{t('sync.enable')}</span>
-                  <Switch
-                    checked={Boolean(draft.icloudSync?.enabled)}
-                    onChange={(enabled) =>
-                      void commit({
-                        ...draft,
-                        icloudSync: {
-                          ...(draft.icloudSync ?? {
-                            enabled: false,
-                            folderPath: '~/Library/Mobile Documents/com~apple~CloudDocs/FlipSync',
-                            autoSync: false,
-                            includeSecrets: true,
-                            includeHistory: false,
-                            lastSyncAt: null,
-                            lastSyncStatus: null,
-                            lastBundleSha256: null,
-                          }),
-                          enabled,
-                        },
-                      }).then(refreshSyncStatus)
-                    }
-                  />
-                </div>
-                <div className="info-kv">
-                  <span>{t('sync.autoSync')}</span>
-                  <Switch
-                    checked={Boolean(draft.icloudSync?.autoSync)}
-                    onChange={(autoSync) =>
-                      void commit({
-                        ...draft,
-                        icloudSync: {
-                          ...(draft.icloudSync ?? {
-                            enabled: false,
-                            folderPath: '~/Library/Mobile Documents/com~apple~CloudDocs/FlipSync',
-                            autoSync: false,
-                            includeSecrets: true,
-                            includeHistory: false,
-                            lastSyncAt: null,
-                            lastSyncStatus: null,
-                            lastBundleSha256: null,
-                          }),
-                          autoSync,
-                        },
-                      })
-                    }
-                  />
-                </div>
-                <div className="info-kv">
-                  <span>{t('data.withSecrets')}</span>
-                  <Switch
-                    checked={draft.icloudSync?.includeSecrets !== false}
-                    onChange={(includeSecrets) =>
-                      void commit({
-                        ...draft,
-                        icloudSync: {
-                          ...(draft.icloudSync ?? {
-                            enabled: false,
-                            folderPath: '~/Library/Mobile Documents/com~apple~CloudDocs/FlipSync',
-                            autoSync: false,
-                            includeSecrets: true,
-                            includeHistory: false,
-                            lastSyncAt: null,
-                            lastSyncStatus: null,
-                            lastBundleSha256: null,
-                          }),
-                          includeSecrets,
-                        },
-                      })
-                    }
-                  />
-                </div>
-                <div className="info-kv">
-                  <span>{t('data.includeHistory')}</span>
-                  <Switch
-                    checked={Boolean(draft.icloudSync?.includeHistory)}
-                    onChange={(includeHistory) =>
-                      void commit({
-                        ...draft,
-                        icloudSync: {
-                          ...(draft.icloudSync ?? {
-                            enabled: false,
-                            folderPath: '~/Library/Mobile Documents/com~apple~CloudDocs/FlipSync',
-                            autoSync: false,
-                            includeSecrets: true,
-                            includeHistory: false,
-                            lastSyncAt: null,
-                            lastSyncStatus: null,
-                            lastBundleSha256: null,
-                          }),
-                          includeHistory,
-                        },
-                      })
-                    }
-                  />
-                </div>
+                <SettingRow label={t('sync.enable')}>
+                  {(labelId) => (
+                    <Switch
+                      checked={Boolean(draft.icloudSync?.enabled)}
+                      ariaLabelledBy={labelId}
+                      onChange={(enabled) =>
+                        void commit({
+                          ...draft,
+                          icloudSync: {
+                            ...(draft.icloudSync ?? {
+                              enabled: false,
+                              folderPath: '~/Library/Mobile Documents/com~apple~CloudDocs/FlipSync',
+                              autoSync: false,
+                              includeSecrets: true,
+                              includeHistory: false,
+                              lastSyncAt: null,
+                              lastSyncStatus: null,
+                              lastBundleSha256: null,
+                            }),
+                            enabled,
+                          },
+                        }).then(refreshSyncStatus)
+                      }
+                    />
+                  )}
+                </SettingRow>
+                <SettingRow label={t('sync.autoSync')}>
+                  {(labelId) => (
+                    <Switch
+                      checked={Boolean(draft.icloudSync?.autoSync)}
+                      ariaLabelledBy={labelId}
+                      onChange={(autoSync) =>
+                        void commit({
+                          ...draft,
+                          icloudSync: {
+                            ...(draft.icloudSync ?? {
+                              enabled: false,
+                              folderPath: '~/Library/Mobile Documents/com~apple~CloudDocs/FlipSync',
+                              autoSync: false,
+                              includeSecrets: true,
+                              includeHistory: false,
+                              lastSyncAt: null,
+                              lastSyncStatus: null,
+                              lastBundleSha256: null,
+                            }),
+                            autoSync,
+                          },
+                        })
+                      }
+                    />
+                  )}
+                </SettingRow>
+                <SettingRow label={t('data.withSecrets')}>
+                  {(labelId) => (
+                    <Switch
+                      checked={draft.icloudSync?.includeSecrets !== false}
+                      ariaLabelledBy={labelId}
+                      onChange={(includeSecrets) =>
+                        void commit({
+                          ...draft,
+                          icloudSync: {
+                            ...(draft.icloudSync ?? {
+                              enabled: false,
+                              folderPath: '~/Library/Mobile Documents/com~apple~CloudDocs/FlipSync',
+                              autoSync: false,
+                              includeSecrets: true,
+                              includeHistory: false,
+                              lastSyncAt: null,
+                              lastSyncStatus: null,
+                              lastBundleSha256: null,
+                            }),
+                            includeSecrets,
+                          },
+                        })
+                      }
+                    />
+                  )}
+                </SettingRow>
+                <SettingRow label={t('data.includeHistory')}>
+                  {(labelId) => (
+                    <Switch
+                      checked={Boolean(draft.icloudSync?.includeHistory)}
+                      ariaLabelledBy={labelId}
+                      onChange={(includeHistory) =>
+                        void commit({
+                          ...draft,
+                          icloudSync: {
+                            ...(draft.icloudSync ?? {
+                              enabled: false,
+                              folderPath: '~/Library/Mobile Documents/com~apple~CloudDocs/FlipSync',
+                              autoSync: false,
+                              includeSecrets: true,
+                              includeHistory: false,
+                              lastSyncAt: null,
+                              lastSyncStatus: null,
+                              lastBundleSha256: null,
+                            }),
+                            includeHistory,
+                          },
+                        })
+                      }
+                    />
+                  )}
+                </SettingRow>
               </div>
 
               <div className="info-card form-grid">
@@ -3069,13 +3195,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <h4>{t('app.signingTitle')}</h4>
                     <div className="row-actions">
                       <span className="pill">v{appVersion}</span>
-                      <button
-                        type="button"
+                      <IconButton
                         className="btn-ghost btn-xs"
+                        label={t('sftp.refresh')}
                         onClick={() => void refreshCliStatus()}
                       >
                         <RefreshCw size={12} />
-                      </button>
+                      </IconButton>
                     </div>
                   </div>
                   {cliStatus && (
@@ -3210,6 +3336,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <label className="check-row" style={{ marginTop: 8 }}>
                     <Switch
                       checked={upd.enabled}
+                      ariaLabel={t('app.updateEnabled')}
                       onChange={(checked) =>
                         void commit({
                           ...draft,
@@ -3223,6 +3350,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <label className="check-row">
                     <Switch
                       checked={upd.autoCheckOnLaunch}
+                      ariaLabel={t('app.updateAutoCheck')}
                       disabled={!upd.enabled}
                       onChange={(checked) =>
                         void commit({
@@ -3234,24 +3362,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <span>{t('app.updateAutoCheck')}</span>
                   </label>
 
-                  <div className="form-field" style={{ marginTop: 8 }}>
-                    <label>{t('app.updateEndpoint')}</label>
-                    <input
-                      value={upd.endpointUrl}
-                      placeholder="https://github.com/dengqiangxi/Flip/releases/latest/download/latest.json"
-                      onChange={(e) =>
-                        setDraft({
-                          ...draft,
-                          updates: { ...upd, endpointUrl: e.target.value },
-                        })
-                      }
-                      onBlur={() => void commit({ ...draft, updates: upd })}
-                    />
-                  </div>
+                  <FormField label={t('app.updateEndpoint')} className="form-field" style={{ marginTop: 8 }}>
+                    {(fieldId) => (
+                      <input
+                        id={fieldId}
+                        value={upd.endpointUrl}
+                        placeholder="https://github.com/dengqiangxi/Flip/releases/latest/download/latest.json"
+                        onChange={(e) =>
+                          setDraft({
+                            ...draft,
+                            updates: { ...upd, endpointUrl: e.target.value },
+                          })
+                        }
+                        onBlur={() => void commit({ ...draft, updates: upd })}
+                      />
+                    )}
+                  </FormField>
 
                   <div className="form-field">
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                      <label>{t('app.updatePublicKey')}</label>
+                      <label htmlFor="settings-update-pubkey">{t('app.updatePublicKey')}</label>
                       {!upd.publicKey.trim() && (
                         <span className="pill pill-ok" style={{ fontSize: 11 }}>
                           Built-in Ed25519 Key
@@ -3259,6 +3389,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       )}
                     </div>
                     <input
+                      id="settings-update-pubkey"
                       value={upd.publicKey}
                       placeholder="Leave empty to use built-in official Ed25519 release key"
                       onChange={(e) =>
@@ -3378,7 +3509,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             {t('settings.close')}
           </button>
         </div>
-      </div>
-    </div>
+    </Dialog>
   );
 };

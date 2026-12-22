@@ -24,6 +24,7 @@ import type {
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import type { AnimationPhase } from '../lib/useAnimatedPresence';
+import { Drawer } from './ui/Dialog';
 import {
   onSftpEditSync,
   onSftpReconnected,
@@ -494,11 +495,13 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
 
   const isExiting = phase === 'exiting';
   return (
-    <div
+    <Drawer
+      open={!isExiting && phase !== 'closed'}
+      externalPhase={phase}
+      onClose={onClose}
+      modal={false}
+      ariaLabel={t('sftp.inlineTitle')}
       className={`pane-blocks-drawer inline-sftp-drawer anim-drawer is-${phase}`}
-      aria-hidden={isExiting ? 'true' : undefined}
-      style={{ pointerEvents: isExiting ? 'none' : undefined }}
-      onMouseDown={(e) => e.stopPropagation()}
     >
       <div className="conn-log-header">
         <strong>{t('sftp.inlineTitle')}</strong>
@@ -779,8 +782,8 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
           <button
             type="button"
             className="icon-btn"
-            aria-label="Dismiss error"
-            title="Dismiss"
+            aria-label={t('sftp.dismissError')}
+            title={t('pane.close')}
             onClick={() => setActionError(null)}
             style={{ flexShrink: 0 }}
           >
@@ -806,8 +809,8 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
           <button
             type="button"
             className="icon-btn"
-            aria-label="Dismiss error"
-            title="Dismiss"
+            aria-label={t('sftp.dismissError')}
+            title={t('pane.close')}
             onClick={() => setListError(null)}
             style={{ flexShrink: 0 }}
           >
@@ -819,7 +822,7 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
       <div className="conn-log-list" ref={listContainerRef} style={{ padding: 0 }}>
         {loading ? (
           <div className="muted-text" style={{ padding: 12, fontSize: 12 }}>
-            Loading…
+            {t('sftp.loading')}
           </div>
         ) : entries.length === 0 ? (
           <div className="muted-text" style={{ padding: 12, fontSize: 12 }}>
@@ -946,6 +949,6 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
           }}
         />
       )}
-    </div>
+    </Drawer>
   );
 };
