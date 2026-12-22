@@ -62,6 +62,7 @@ import type {
   TmuxWorkspaceRestoreRef,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import { Dialog } from './ui/Dialog';
 import {
   ackTerminalOutput,
   buildFaultHandoff,
@@ -4873,18 +4874,13 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       )}
 
       {comparePair && (
-        <div
-          className="modal-backdrop"
-          onMouseDown={(e) => {
-            e.stopPropagation();
-            setCompareBlockIds([]);
-          }}
+        <Dialog
+          open
+          onClose={() => setCompareBlockIds([])}
+          ariaLabel={t('block.compareDiffTitle')}
+          cardClassName="modal-card"
+          cardStyle={{ width: 'min(860px, 92vw)', maxHeight: '82vh', display: 'flex', flexDirection: 'column' }}
         >
-          <div
-            className="modal-card"
-            style={{ width: 'min(860px, 92vw)', maxHeight: '82vh', display: 'flex', flexDirection: 'column' }}
-            onMouseDown={(e) => e.stopPropagation()}
-          >
             <div className="modal-header">
               <strong>{t('block.compareDiffTitle')}</strong>
               <button
@@ -4983,21 +4979,18 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                 )}
               </div>
             </div>
-          </div>
-        </div>
+        </Dialog>
       )}
 
       {saveSnippetDraft && (
-        <div
-          className="modal-backdrop"
-          onMouseDown={(e) => {
-            e.stopPropagation();
-            setSaveSnippetDraft(null);
-          }}
+        <Dialog
+          open
+          onClose={() => setSaveSnippetDraft(null)}
+          ariaLabel={t('block.saveSnippetTitle')}
+          cardClassName="modal-card modal-sm"
         >
           <form
-            className="modal-card modal-sm"
-            onMouseDown={(e) => e.stopPropagation()}
+            style={{ display: 'contents' }}
             onSubmit={(e) => void handleConfirmSaveBlockSnippet(e)}
           >
             <div className="modal-header">
@@ -5069,7 +5062,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               </button>
             </div>
           </form>
-        </div>
+        </Dialog>
       )}
 
       {logsDrawerPresence.mounted && isSsh && (

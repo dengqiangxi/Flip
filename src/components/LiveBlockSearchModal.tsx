@@ -11,6 +11,8 @@ import {
 } from 'lucide-react';
 import type { ClusterLensKind, LiveBlockSearchHit } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import { Dialog } from './ui/Dialog';
+import { IconButton } from './ui/Controls';
 import { getLensDisplayTitle, getLensShortLabel } from '../lib/commandBlocks';
 import { searchLiveCommandBlocks } from '../lib/ipc';
 
@@ -120,31 +122,31 @@ export const LiveBlockSearchModal: React.FC<LiveBlockSearchModalProps> = ({
   };
 
   return (
-    <div className="modal-backdrop" onMouseDown={onClose}>
-      <div
-        className="modal-card live-search-modal"
-        onMouseDown={(e) => e.stopPropagation()}
-        onKeyDown={(e) => {
-          if (e.key === 'Escape') {
-            e.preventDefault();
-            onClose();
-          } else if (e.key === 'ArrowDown') {
-            e.preventDefault();
-            setSelectedIdx((i) => (hits.length === 0 ? 0 : (i + 1) % hits.length));
-          } else if (e.key === 'ArrowUp') {
-            e.preventDefault();
-            setSelectedIdx((i) => (hits.length === 0 ? 0 : (i - 1 + hits.length) % hits.length));
-          } else if (e.key === 'Enter' && hits[selectedIdx]) {
-            e.preventDefault();
-            choose(hits[selectedIdx]);
-          }
-        }}
-      >
+    <Dialog
+      open={open}
+      onClose={onClose}
+      ariaLabel={t('liveSearch.placeholder')}
+      cardClassName="modal-card live-search-modal"
+      initialFocusRef={inputRef}
+      onKeyDown={(e) => {
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          setSelectedIdx((i) => (hits.length === 0 ? 0 : (i + 1) % hits.length));
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          setSelectedIdx((i) => (hits.length === 0 ? 0 : (i - 1 + hits.length) % hits.length));
+        } else if (e.key === 'Enter' && hits[selectedIdx]) {
+          e.preventDefault();
+          choose(hits[selectedIdx]);
+        }
+      }}
+    >
         <div className="modal-header" style={{ padding: '10px 14px' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 1, minWidth: 0 }}>
-            <Search size={15} style={{ color: 'var(--ui-accent)', flexShrink: 0 }} />
+            <Search size={15} aria-hidden="true" style={{ color: 'var(--ui-accent)', flexShrink: 0 }} />
             <input
               ref={inputRef}
+              aria-label={t('liveSearch.placeholder')}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder={t('liveSearch.placeholder')}
@@ -160,9 +162,9 @@ export const LiveBlockSearchModal: React.FC<LiveBlockSearchModalProps> = ({
             />
           </div>
           <span className="shortcut-kbd">⇧⌘F</span>
-          <button type="button" className="btn-ghost btn-xs" onClick={onClose}>
+          <IconButton className="btn-ghost btn-xs" label={t('auth.cancel')} onClick={onClose}>
             <X size={14} />
-          </button>
+          </IconButton>
         </div>
 
         <div className="live-search-filters">
@@ -178,11 +180,12 @@ export const LiveBlockSearchModal: React.FC<LiveBlockSearchModalProps> = ({
             className={onlyAnomalies ? 'btn-primary btn-xs' : 'btn-ghost btn-xs'}
             onClick={() => setOnlyAnomalies((v) => !v)}
           >
-            <AlertTriangle size={11} />
+            <AlertTriangle size={11} aria-hidden="true" />
             {t('liveSearch.onlyAnomalies')}
           </button>
           <select
             className="input"
+            aria-label={t('liveSearch.allLenses')}
             style={{ width: 'auto', height: 24, padding: '0 8px', fontSize: 11.5 }}
             value={lensFilter}
             onChange={(e) => setLensFilter(e.target.value as ClusterLensKind | '')}
@@ -311,7 +314,6 @@ export const LiveBlockSearchModal: React.FC<LiveBlockSearchModalProps> = ({
             })
           )}
         </div>
-      </div>
-    </div>
+    </Dialog>
   );
 };

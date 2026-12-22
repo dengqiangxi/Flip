@@ -1,5 +1,6 @@
-import React, { useEffect, useId, useRef } from 'react';
+import React, { useId, useRef } from 'react';
 import { AlertTriangle } from 'lucide-react';
+import { Dialog } from './ui/Dialog';
 
 export interface ConfirmActionCheckbox {
   label: string;
@@ -37,98 +38,67 @@ export const ConfirmActionModal: React.FC<ConfirmActionModalProps> = ({
   const titleId = useId();
   const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
 
-  // Place focus on the safe Cancel action by default when the modal opens
-  useEffect(() => {
-    if (!open) return;
-    const raf = window.requestAnimationFrame(() => {
-      cancelBtnRef.current?.focus();
-    });
-    return () => window.cancelAnimationFrame(raf);
-  }, [open]);
-
-  // Escape always maps to Cancel (unless an async confirmation is in flight)
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        if (!busy) {
-          onCancel();
-        }
-      }
-    };
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [open, busy, onCancel]);
-
-  if (!open) return null;
-
   return (
-    <div
-      className="modal-backdrop"
-      onMouseDown={() => {
-        if (!busy) onCancel();
-      }}
+    <Dialog
+      open={open}
+      role="alertdialog"
+      onClose={busy ? undefined : onCancel}
+      closeOnBackdrop={!busy}
+      closeOnEscape={!busy}
+      ariaLabelledBy={titleId}
+      initialFocusRef={cancelBtnRef}
+      cardClassName="modal-card modal-sm"
     >
-      <div
-        className="modal-card modal-sm"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={titleId}
-        onMouseDown={(e) => e.stopPropagation()}
-      >
-        <div className="modal-header">
-          <h3 id={titleId}>{title}</h3>
-        </div>
-        <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-          {description && (
-            <p className="muted-text" style={{ margin: 0, fontSize: 12.5 }}>
-              {description}
-            </p>
-          )}
-          {items && items.length > 0 && (
-            <div className="warn-box mono-xs confirm-warn-list">
-              {items.map((item, idx) => (
-                <div key={`${idx}-${item}`} className="confirm-warn-item">
-                  <AlertTriangle size={13} className="confirm-warn-icon" aria-hidden="true" />
-                  <span>{item}</span>
-                </div>
-              ))}
-            </div>
-          )}
-          {checkbox && (
-            <label className="check-row" style={{ fontSize: 12 }}>
-              <input
-                type="checkbox"
-                checked={checkbox.checked}
-                disabled={busy}
-                onChange={(e) => checkbox.onChange(e.target.checked)}
-              />
-              <span>{checkbox.label}</span>
-            </label>
-          )}
-        </div>
-        <div className="modal-footer" style={{ justifyContent: 'space-between' }}>
-          <button
-            ref={cancelBtnRef}
-            type="button"
-            className="btn-secondary"
-            disabled={busy}
-            onClick={onCancel}
-          >
-            {cancelLabel}
-          </button>
-          <button
-            type="button"
-            className={tone === 'danger' ? 'btn-danger' : 'btn-primary'}
-            disabled={busy}
-            onClick={() => void onConfirm()}
-          >
-            {confirmLabel}
-          </button>
-        </div>
+      <div className="modal-header">
+        <h3 id={titleId}>{title}</h3>
       </div>
-    </div>
+      <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+        {description && (
+          <p className="muted-text" style={{ margin: 0, fontSize: 12.5 }}>
+            {description}
+          </p>
+        )}
+        {items && items.length > 0 && (
+          <div className="warn-box mono-xs confirm-warn-list">
+            {items.map((item, idx) => (
+              <div key={`${idx}-${item}`} className="confirm-warn-item">
+                <AlertTriangle size={13} className="confirm-warn-icon" aria-hidden="true" />
+                <span>{item}</span>
+              </div>
+            ))}
+          </div>
+        )}
+        {checkbox && (
+          <label className="check-row" style={{ fontSize: 12 }}>
+            <input
+              type="checkbox"
+              checked={checkbox.checked}
+              disabled={busy}
+              onChange={(e) => checkbox.onChange(e.target.checked)}
+            />
+            <span>{checkbox.label}</span>
+          </label>
+        )}
+      </div>
+      <div className="modal-footer" style={{ justifyContent: 'space-between' }}>
+        <button
+          ref={cancelBtnRef}
+          type="button"
+          className="btn-secondary"
+          disabled={busy}
+          onClick={onCancel}
+        >
+          {cancelLabel}
+        </button>
+        <button
+          type="button"
+          className={tone === 'danger' ? 'btn-danger' : 'btn-primary'}
+          disabled={busy}
+          onClick={() => void onConfirm()}
+        >
+          {confirmLabel}
+        </button>
+      </div>
+    </Dialog>
   );
 };

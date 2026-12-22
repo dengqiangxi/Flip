@@ -41,3 +41,6 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3.7"
+
+[dev-dependencies]
+rusqlite = { version = "0.44", features = ["bundled", "trace"] }

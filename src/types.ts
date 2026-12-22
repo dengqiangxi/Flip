@@ -51,6 +51,7 @@ export interface AppearanceSettings {
   tabStyle?: TabChromeStyle;
   showStatusBar?: boolean;
   reduceMotion?: boolean;
+  highContrast?: boolean;
 }
 
 export interface SshGlobalSettings {

@@ -18,6 +18,9 @@ import type {
 interface RecoveryStatusBarProps {
   event: RecoveryProgressEvent | null;
   t: (key: I18nKey) => string;
+  retryingAll?: boolean;
+  pendingHosts?: Record<string, boolean>;
+  hostErrors?: Record<string, string>;
   onRetryFailed: () => Promise<void> | void;
   onAuthHost: (groupKey: string) => Promise<void> | void;
   onDismiss: () => Promise<void> | void;
@@ -63,39 +66,15 @@ function stageTone(status: RecoveryStageStatus): string {
 export const RecoveryStatusBar: React.FC<RecoveryStatusBarProps> = ({
   event,
   t,
+  retryingAll = false,
+  pendingHosts = {},
+  hostErrors = {},
   onRetryFailed,
   onAuthHost,
   onDismiss,
 }) => {
   const [expanded, setExpanded] = useState(false);
-  const [retryingAll, setRetryingAll] = useState(false);
-  const [pendingHosts, setPendingHosts] = useState<Record<string, boolean>>({});
   const [dismissing, setDismissing] = useState(false);
-
-  const handleRetryFailedClick = async () => {
-    if (retryingAll || dismissing || event?.inProgress) return;
-    setRetryingAll(true);
-    try {
-      await onRetryFailed();
-    } finally {
-      setRetryingAll(false);
-    }
-  };
-
-  const handleAuthHostClick = async (groupKey: string) => {
-    if (retryingAll || dismissing || event?.inProgress || pendingHosts[groupKey]) return;
-    setPendingHosts((prev) => ({ ...prev, [groupKey]: true }));
-    try {
-      await onAuthHost(groupKey);
-    } finally {
-      setPendingHosts((prev) => {
-        if (!prev[groupKey]) return prev;
-        const next = { ...prev };
-        delete next[groupKey];
-        return next;
-      });
-    }
-  };
 
   const handleDismissClick = async () => {
     if (dismissing) return;
@@ -228,10 +207,10 @@ export const RecoveryStatusBar: React.FC<RecoveryStatusBarProps> = ({
               type="button"
               className="btn-secondary btn-xs"
               disabled={retryingAll || dismissing}
-              onClick={() => void handleRetryFailedClick()}
+              onClick={onRetryFailed}
             >
               <RefreshCw size={11} className={retryingAll ? 'spin' : undefined} />
-              {retryingAll ? t('recovery.retrying') : t('recovery.retryFailed')}
+              {retryingAll ? t('recovery.connecting') : t('recovery.retryFailed')}
             </button>
           )}
           {actionableHosts.length > 0 && (
@@ -269,7 +248,12 @@ export const RecoveryStatusBar: React.FC<RecoveryStatusBarProps> = ({
             overflowY: 'auto',
           }}
         >
-          {actionableHosts.map((h: HostRecoveryItem) => (
+          {actionableHosts.map((h: HostRecoveryItem) => {
+            const hostBusy = Boolean(pendingHosts[h.groupKey] || retryingAll);
+            const inlineIpcError = hostErrors[h.groupKey];
+            const displayError = inlineIpcError || h.error;
+            const errorIsDanger = Boolean(inlineIpcError) || h.overall !== 'needs_manual_auth';
+            return (
             <div
               key={h.groupKey}
               style={{
@@ -293,20 +277,17 @@ export const RecoveryStatusBar: React.FC<RecoveryStatusBarProps> = ({
                   ({t('recovery.cwdFallbackHint')})
                 </span>
               )}
-              {h.error && (
+              {displayError && (
                 <span
                   className="mono-xs truncate"
                   style={{
-                    color:
-                      h.overall === 'needs_manual_auth'
-                        ? 'var(--ui-warn)'
-                        : 'var(--ui-danger)',
+                    color: errorIsDanger ? 'var(--ui-danger)' : 'var(--ui-warn)',
                     maxWidth: 340,
                     fontSize: 11,
                   }}
-                  title={h.error}
+                  title={displayError}
                 >
-                  {h.error.replace(/^RECOVERY_NEEDS_MANUAL_AUTH:\s*/i, '')}
+                  {displayError.replace(/^RECOVERY_NEEDS_MANUAL_AUTH:\s*/i, '')}
                 </span>
               )}
               <div style={{ marginLeft: 'auto', display: 'flex', gap: 4 }}>
@@ -314,31 +295,28 @@ export const RecoveryStatusBar: React.FC<RecoveryStatusBarProps> = ({
                   <button
                     type="button"
                     className="btn-primary btn-xs"
-                    disabled={event.inProgress || retryingAll || dismissing || Boolean(pendingHosts[h.groupKey])}
-                    onClick={() => void handleAuthHostClick(h.groupKey)}
+                    disabled={event.inProgress || hostBusy || dismissing}
+                    onClick={() => onAuthHost(h.groupKey)}
                   >
-                    {pendingHosts[h.groupKey] ? (
-                      <RefreshCw size={11} className="spin" />
-                    ) : (
-                      <KeyRound size={11} />
-                    )}
-                    {pendingHosts[h.groupKey] ? t('recovery.retrying') : t('recovery.authAndReconnect')}
+                    {hostBusy ? <RefreshCw size={11} className="spin" /> : <KeyRound size={11} />}
+                    {hostBusy ? t('recovery.connecting') : t('recovery.authAndReconnect')}
                   </button>
                 )}
                 {h.overall === 'failed' && (
                   <button
                     type="button"
                     className="btn-secondary btn-xs"
-                    disabled={event.inProgress || retryingAll || dismissing || Boolean(pendingHosts[h.groupKey])}
-                    onClick={() => void handleAuthHostClick(h.groupKey)}
+                    disabled={event.inProgress || hostBusy || dismissing}
+                    onClick={() => onAuthHost(h.groupKey)}
                   >
-                    <RefreshCw size={11} className={pendingHosts[h.groupKey] ? 'spin' : undefined} />
-                    {pendingHosts[h.groupKey] ? t('recovery.retrying') : t('recovery.retryFailed')}
+                    <RefreshCw size={11} className={hostBusy ? 'spin' : undefined} />
+                    {hostBusy ? t('recovery.connecting') : t('recovery.retryFailed')}
                   </button>
                 )}
               </div>
             </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </div>

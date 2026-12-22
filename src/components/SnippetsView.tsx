@@ -2,8 +2,9 @@ import React, { useMemo, useState } from 'react';
 import { Folder, ShieldAlert, X } from 'lucide-react';
 import type { SnippetExpandPreview, SnippetRecord } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import { Dialog } from './ui/Dialog';
 import { deleteSnippet, expandSnippetPreview, saveSnippet } from '../lib/ipc';
-import { Switch } from './ui/Controls';
+import { IconButton, SettingRow, Switch } from './ui/Controls';
 import { extractSnippetCustomVars, isDangerousSnippet } from '../lib/highlighter';
 
 export interface SnippetContext {
@@ -228,11 +229,15 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({
 
       {/* Create / Edit Snippet Modal */}
       {modalOpen && (
-        <div className="modal-backdrop" onMouseDown={() => setModalOpen(false)}>
-          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          onClose={() => setModalOpen(false)}
+          ariaLabelledBy="snippet-edit-modal-title"
+          cardClassName="modal-card modal-sm"
+        >
             <form onSubmit={(e) => void handleSave(e)}>
               <div className="modal-header">
-                <h3>{editingId ? t('hosts.edit') : t('snippets.new')}</h3>
+                <h3 id="snippet-edit-modal-title">{editingId ? t('hosts.edit') : t('snippets.new')}</h3>
               </div>
               <div className="modal-body form-grid">
                 <div className="form-split-2">
@@ -275,10 +280,15 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({
                     onChange={(e) => setTags(e.target.value)}
                   />
                 </label>
-                <div className="info-kv">
-                  <span>{t('snippet.confirmBeforeRun')}</span>
-                  <Switch checked={confirmBeforeRun} onChange={setConfirmBeforeRun} />
-                </div>
+                <SettingRow label={t('snippet.confirmBeforeRun')}>
+                  {(labelId) => (
+                    <Switch
+                      checked={confirmBeforeRun}
+                      ariaLabelledBy={labelId}
+                      onChange={setConfirmBeforeRun}
+                    />
+                  )}
+                </SettingRow>
               </div>
               <div className="modal-footer">
                 <button
@@ -293,21 +303,24 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({
                 </button>
               </div>
             </form>
-          </div>
-        </div>
+        </Dialog>
       )}
 
       {/* Variable Expansion Preview Modal (Safe Paste Default vs Explicit Run) */}
       {previewTarget && (
-        <div className="modal-backdrop" onMouseDown={() => setPreviewTarget(null)}>
-          <div className="modal-card modal-lg" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          onClose={() => setPreviewTarget(null)}
+          ariaLabelledBy="snippet-preview-modal-title"
+          cardClassName="modal-card modal-lg"
+        >
             <div className="modal-header">
-              <h3>
+              <h3 id="snippet-preview-modal-title">
                 {t('snippets.previewTitle')} — {previewTarget.snippet.label}
               </h3>
-              <button className="icon-btn" onClick={() => setPreviewTarget(null)}>
+              <IconButton label={t('auth.cancel')} onClick={() => setPreviewTarget(null)}>
                 <X size={14} />
-              </button>
+              </IconButton>
             </div>
             <div className="modal-body form-grid">
               <pre className="snippet-preview snippet-preview-lg">
@@ -351,8 +364,7 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({
                 {t('snippets.runEnter')}
               </button>
             </div>
-          </div>
-        </div>
+        </Dialog>
       )}
     </div>
   );

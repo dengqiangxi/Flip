@@ -15,6 +15,7 @@ import {
   computeApprovalRemainingSecs,
 } from '../lib/mcpApproval';
 import { useAnimatedPresence, useRetainedValue } from '../lib/useAnimatedPresence';
+import { Dialog } from './ui/Dialog';
 
 interface McpApprovalModalProps {
   request: McpApprovalRequest | null;
@@ -89,30 +90,19 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
     };
   }, [request, onDismissExpired]);
 
-  // Global keyboard shortcut bound strictly to logical `request` (NEVER `mounted`, per M3)
-  useEffect(() => {
-    if (!request) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        if (!submitting) {
-          if (computeApprovalRemainingSecs(request) <= 0) {
-            onDismissExpired(request.requestId);
-            return;
-          }
-          onMinimizeToQueue?.(request.requestId);
-        }
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [request, submitting, onMinimizeToQueue, onDismissExpired]);
-
   if (!presence.mounted || !activeReq) return null;
 
   const isExpired = remainingSecs <= 0;
   const actionsDisabled = submitting || isExiting;
+
+  const handleDismiss = () => {
+    if (actionsDisabled || !request) return;
+    if (computeApprovalRemainingSecs(request) <= 0) {
+      onDismissExpired(request.requestId);
+    } else {
+      onMinimizeToQueue?.(request.requestId);
+    }
+  };
 
   const handleDeny = () => {
     if (actionsDisabled || !request) return;
@@ -159,18 +149,18 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
     };
 
     return (
-      <div
-        className={`modal-backdrop anim-modal-backdrop is-${presence.phase}`}
-        aria-hidden={isExiting ? 'true' : undefined}
-        style={{ pointerEvents: isExiting ? 'none' : undefined }}
+      <Dialog
+        open={Boolean(request)}
+        externalPhase={presence.phase}
+        role="alertdialog"
+        onClose={handleDismiss}
+        closeOnBackdrop={false}
+        ariaLabelledBy="mcp-approve-client-title"
+        cardClassName="modal-card"
       >
-        <div
-          className={`modal-card anim-modal-card is-${presence.phase}`}
-          onMouseDown={(e) => e.stopPropagation()}
-        >
           <div key={activeReq.requestId} className="anim-content-swap">
           <div className="modal-header">
-            <h3>
+            <h3 id="mcp-approve-client-title">
               {t('mcp.approveClientTitle')}{' '}
               {queueLength > 1 && <span className="mini-tag">+{queueLength - 1}</span>}
             </h3>
@@ -409,8 +399,7 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
             </button>
           </div>
           </div>
-        </div>
-      </div>
+      </Dialog>
     );
   }
 
@@ -434,18 +423,18 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
   };
 
   return (
-    <div
-      className={`modal-backdrop anim-modal-backdrop is-${presence.phase}`}
-      aria-hidden={isExiting ? 'true' : undefined}
-      style={{ pointerEvents: isExiting ? 'none' : undefined }}
+    <Dialog
+      open={Boolean(request)}
+      externalPhase={presence.phase}
+      role="alertdialog"
+      onClose={handleDismiss}
+      closeOnBackdrop={false}
+      ariaLabelledBy="mcp-approve-tool-title"
+      cardClassName="modal-card"
     >
-      <div
-        className={`modal-card anim-modal-card is-${presence.phase}`}
-        onMouseDown={(e) => e.stopPropagation()}
-      >
         <div key={activeReq.requestId} className="anim-content-swap">
         <div className="modal-header">
-          <h3>
+          <h3 id="mcp-approve-tool-title">
             {t('mcp.approveToolTitle')}{' '}
             {queueLength > 1 && <span className="mini-tag">+{queueLength - 1}</span>}
           </h3>
@@ -592,7 +581,6 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
           </button>
         </div>
         </div>
-      </div>
-    </div>
+    </Dialog>
   );
 };
