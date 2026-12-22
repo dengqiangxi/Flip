@@ -1,7 +1,9 @@
+// @vitest-environment jsdom
+import { act, renderHook } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import {
   extractIpcErrorMessage,
-  isArmedKeyActive,
+  useArmedAction,
   runGuardedAction,
 } from './actionGuard';
 
@@ -48,10 +50,20 @@ describe('actionGuard helpers', () => {
     expect(inFlight.size).toBe(0);
   });
 
-  it('validates armed key expiration and mismatch', () => {
-    const snap = { key: 'clear-audit', expiresAt: 5000 };
-    expect(isArmedKeyActive(snap, 'clear-audit', 4999)).toBe(true);
-    expect(isArmedKeyActive(snap, 'clear-audit', 5000)).toBe(false);
-    expect(isArmedKeyActive(snap, 'other-key', 1000)).toBe(false);
+  it('requires a fresh confirmation when a timer is delayed by sleep', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1000);
+    const confirm = vi.fn();
+    const { result, unmount } = renderHook(() => useArmedAction({ onConfirm: confirm }));
+    try {
+      await act(() => result.current.trigger());
+      clock.mockReturnValue(6000);
+      await act(() => result.current.trigger());
+      expect(confirm).not.toHaveBeenCalled();
+      await act(() => result.current.trigger());
+      expect(confirm).toHaveBeenCalledTimes(1);
+    } finally {
+      unmount();
+      clock.mockRestore();
+    }
   });
 });

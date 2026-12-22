@@ -20,6 +20,7 @@ import type {
   RuntimeDiffRecord,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import { Dialog } from './ui/Dialog';
 import {
   clusterListMcpPendingVerifies,
   clusterListMcpRollbacks,
@@ -492,13 +493,13 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
       {tab === 'timeline' && (
         <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', gap: 10 }}>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
-            <select className="input" style={{ width: 'auto' }} value={actorFilter} onChange={(e) => setActorFilter(e.target.value)}>
+            <select className="input" aria-label={t('aiOps.filterActor')} style={{ width: 'auto' }} value={actorFilter} onChange={(e) => setActorFilter(e.target.value)}>
               <option value="all">{t('aiOps.filterActor')}: All</option>
               <option value="mcp">MCP Agent</option>
               <option value="builtin_ai">Built-in AI</option>
               <option value="human_takeover">Human Takeover</option>
             </select>
-            <select className="input" style={{ width: 'auto' }} value={outcomeFilter} onChange={(e) => setOutcomeFilter(e.target.value)}>
+            <select className="input" aria-label={t('aiOps.filterOutcome')} style={{ width: 'auto' }} value={outcomeFilter} onChange={(e) => setOutcomeFilter(e.target.value)}>
               <option value="all">{t('aiOps.filterOutcome')}: All</option>
               <option value="succeeded">succeeded</option>
               <option value="partial_failure">partial_failure</option>
@@ -509,7 +510,7 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
               <option value="denied">denied</option>
               <option value="timed_out">timed_out</option>
             </select>
-            <select className="input" style={{ width: 'auto' }} value={envFilter} onChange={(e) => setEnvFilter(e.target.value)}>
+            <select className="input" aria-label={t('aiOps.filterEnv')} style={{ width: 'auto' }} value={envFilter} onChange={(e) => setEnvFilter(e.target.value)}>
               <option value="all">{t('aiOps.filterEnv')}: All</option>
               <option value="prod">PROD</option>
               <option value="staging">STAGING</option>
@@ -518,6 +519,7 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
             </select>
             <input
               className="input"
+              aria-label={t('aiOps.searchPlaceholder')}
               style={{ flex: 1, minWidth: 180 }}
               placeholder={t('aiOps.searchPlaceholder')}
               value={searchText}
@@ -741,11 +743,15 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
 
       {/* Runtime Redacted Diff Modal */}
       {activeDiff && (
-        <div className="modal-backdrop" onMouseDown={() => setActiveDiff(null)}>
-          <div className="modal-card modal-card-lg" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          onClose={() => setActiveDiff(null)}
+          ariaLabelledBy="ai-ops-diff-title"
+          cardClassName="modal-card modal-card-lg"
+        >
             <div className="modal-header">
               <div>
-                <h3 style={{ margin: 0 }}>{t('aiOps.diffTitle')}</h3>
+                <h3 id="ai-ops-diff-title" style={{ margin: 0 }}>{t('aiOps.diffTitle')}</h3>
                 <div className="muted-text" style={{ fontSize: 12, marginTop: 2 }}>
                   {activeDiff.targetLabel} · <code>{activeDiff.remotePath}</code> (+{activeDiff.addedLines} / -{activeDiff.removedLines})
                 </div>
@@ -758,16 +764,22 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
               <div className="muted-text" style={{ fontSize: 11.5 }}>{t('aiOps.diffMemoryNotice')}</div>
               <RichDiffViewer diffText={activeDiff.diffText} t={t} maxHeight={460} />
             </div>
-          </div>
-        </div>
+        </Dialog>
       )}
 
       {/* Explicit 2-step Human Takeover MCP Rollback Modal (P1-6) */}
       {takeoverTarget && (
-        <div className="modal-backdrop" onMouseDown={() => !takeoverBusy && setTakeoverTarget(null)}>
-          <div className="modal-card" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          role="alertdialog"
+          onClose={() => !takeoverBusy && setTakeoverTarget(null)}
+          closeOnBackdrop={!takeoverBusy}
+          closeOnEscape={!takeoverBusy}
+          ariaLabelledBy="ai-ops-takeover-title"
+          cardClassName="modal-card"
+        >
             <div className="modal-header">
-              <h3 style={{ margin: 0 }}>{t('aiOps.takeoverTitle')}</h3>
+              <h3 id="ai-ops-takeover-title" style={{ margin: 0 }}>{t('aiOps.takeoverTitle')}</h3>
             </div>
             <div className="modal-body form-grid">
               <div className="err-box">{t('aiOps.takeoverWarn')}</div>
@@ -839,8 +851,7 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
                 {takeoverBusy ? '...' : t('aiOps.takeoverConfirm')}
               </button>
             </div>
-          </div>
-        </div>
+        </Dialog>
       )}
     </div>
   );

@@ -42,19 +42,6 @@ export async function runGuardedAction<T>(
   }
 }
 
-export interface ArmedSnapshot {
-  key: string | null;
-  expiresAt: number;
-}
-
-export function isArmedKeyActive(
-  snapshot: ArmedSnapshot,
-  key: string,
-  nowMs: number = Date.now(),
-): boolean {
-  return snapshot.key !== null && snapshot.key === key && nowMs < snapshot.expiresAt;
-}
-
 export interface UseArmedActionOptions {
   timeoutMs?: number;
   onConfirm: () => Promise<void> | void;
@@ -68,14 +55,14 @@ export function useArmedAction({
   const [busy, setBusy] = useState(false);
   const timerRef = useRef<number | null>(null);
   const busyRef = useRef(false);
-  const armedRef = useRef(false);
+  const expiresAt = useRef(0);
 
   const disarm = useCallback(() => {
     if (timerRef.current !== null) {
       window.clearTimeout(timerRef.current);
       timerRef.current = null;
     }
-    armedRef.current = false;
+    expiresAt.current = 0;
     setArmed(false);
   }, []);
 
@@ -89,17 +76,14 @@ export function useArmedAction({
 
   const trigger = useCallback(async () => {
     if (busyRef.current) return;
-    if (!armedRef.current) {
-      armedRef.current = true;
+    const now = Date.now();
+    if (now >= expiresAt.current) {
+      expiresAt.current = now + timeoutMs;
       setArmed(true);
       if (timerRef.current !== null) {
         window.clearTimeout(timerRef.current);
       }
-      timerRef.current = window.setTimeout(() => {
-        timerRef.current = null;
-        armedRef.current = false;
-        setArmed(false);
-      }, timeoutMs);
+      timerRef.current = window.setTimeout(disarm, timeoutMs);
       return;
     }
 

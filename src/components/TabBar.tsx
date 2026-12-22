@@ -748,7 +748,6 @@ export const TabBar: React.FC<TabBarProps> = ({
             }}
           >
             <span>{t('tab.close')}</span>
-            <kbd>⌘W</kbd>
           </button>
         </div>
       )}
@@ -762,7 +761,7 @@ export const TabBar: React.FC<TabBarProps> = ({
           onClick={(e) => e.stopPropagation()}
         >
           <AlertTriangle size={14} className="tab-close-confirm-icon" />
-          <span className="tab-close-confirm-msg">{armedClose.message}</span>
+          <span className="tab-close-confirm-msg" title={armedClose.message}>{armedClose.message}</span>
           <div className="tab-close-confirm-actions">
             <button
               type="button"

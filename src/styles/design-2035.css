@@ -97,7 +97,43 @@
   --radius-lg: 12px;
   --canvas-inset: 0px;
   --canvas-radius: 0px;
-  --chrome-idle-opacity: 0.62;
+  --chrome-idle-opacity: 0.92;
+}
+
+/* High Contrast mode (explicit toggle or OS prefers-contrast: more) */
+[data-high-contrast='true'],
+[data-high-contrast='true'][data-ui-style='zen'] {
+  --chrome-idle-opacity: 1;
+}
+
+@media (prefers-contrast: more) {
+  [data-ui-style='zen'] {
+    --chrome-idle-opacity: 1;
+  }
+}
+
+[data-high-contrast='true'] .sidebar {
+  opacity: 1;
+  border-right-color: var(--ui-control-border);
+}
+
+[data-high-contrast='true'] .info-card,
+[data-high-contrast='true'] .entity-card,
+[data-high-contrast='true'] .modal-card,
+[data-high-contrast='true'] .palette-card,
+[data-high-contrast='true'] .style-preset-card,
+[data-high-contrast='true'] .theme-card {
+  border-color: var(--ui-control-border);
+}
+
+[data-high-contrast='true'] .style-preset-card.active,
+[data-high-contrast='true'] .theme-card.active {
+  border-width: 2px;
+  border-color: var(--ui-text);
+}
+
+[data-high-contrast='true'] .ui-seg-opt.active {
+  border: 1px solid var(--ui-control-border);
 }
 
 /* Reduced motion */
@@ -339,9 +375,18 @@ body,
   font-size: 10px;
 }
 
+.sr-only,
 .sidebar.is-minimal .sidebar-group-title,
 .sidebar.is-minimal .hide-when-minimal {
-  display: none !important;
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  padding: 0 !important;
+  margin: -1px !important;
+  overflow: hidden !important;
+  clip: rect(0, 0, 0, 0) !important;
+  white-space: nowrap !important;
+  border: 0 !important;
 }
 
 .nav-item {
@@ -1182,7 +1227,7 @@ kbd {
   padding: 0;
   border-radius: 99px;
   background: var(--ui-surface-alt);
-  border: 1px solid var(--ui-border-strong);
+  border: 1px solid var(--ui-control-border);
   position: relative;
   cursor: pointer;
   flex-shrink: 0;
@@ -1220,7 +1265,7 @@ kbd {
 
 .ui-switch.is-on::after {
   transform: translateX(16px);
-  background: #ffffff;
+  background: var(--ui-switch-thumb);
 }
 
 .ui-switch:disabled {
@@ -1233,7 +1278,7 @@ kbd {
   padding: 2px;
   border-radius: var(--radius-sm);
   background: var(--ui-bg);
-  border: 1px solid var(--ui-border);
+  border: 1px solid var(--ui-control-border);
   gap: 2px;
   flex-shrink: 0;
 }
@@ -1373,7 +1418,7 @@ kbd {
 
 .btn-secondary {
   border-radius: var(--radius-sm);
-  border: 1px solid var(--ui-border-strong);
+  border: 1px solid var(--ui-control-border);
   background: var(--ui-surface);
   box-shadow: var(--ui-specular);
   color: var(--ui-text);
@@ -1399,6 +1444,7 @@ kbd {
 
 .btn-danger {
   border-radius: var(--radius-sm);
+  color: var(--ui-danger-fg);
 }
 
 .modal-backdrop {
@@ -1434,7 +1480,7 @@ kbd {
 .quick-connect-input,
 .pane-search-input {
   border-radius: var(--radius-sm);
-  border: 1px solid var(--ui-border);
+  border: 1px solid var(--ui-control-border);
   background: var(--ui-bg);
   transition: border-color 0.14s var(--ease);
 }
@@ -1444,7 +1490,7 @@ kbd {
 .form-row textarea:focus,
 .quick-connect-input:focus,
 .pane-search-input:focus {
-  border-color: var(--ui-border-strong);
+  border-color: var(--ui-accent);
 }
 
 /* Style Preset Cards (used in Settings -> Appearance) */
@@ -2128,12 +2174,6 @@ kbd {
   color: var(--ui-accent);
 }
 
-.exit-ok,
-.pane-si-badge.si-active {
-  background: color-mix(in srgb, var(--ui-ok) 15%, transparent);
-  color: var(--ui-ok);
-}
-
 .exit-err {
   background: color-mix(in srgb, var(--ui-danger) 15%, transparent);
   color: var(--ui-danger);
@@ -2142,11 +2182,6 @@ kbd {
 .exit-running {
   background: color-mix(in srgb, var(--ui-accent) 15%, transparent);
   color: var(--ui-accent);
-}
-
-.pane-si-badge.si-injecting {
-  background: color-mix(in srgb, var(--ui-warn) 16%, transparent);
-  color: var(--ui-warn);
 }
 
 .dot-running {
@@ -3694,7 +3729,7 @@ textarea:focus-visible {
   border: 1px solid var(--ui-border-strong);
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55), var(--ui-specular);
   white-space: nowrap;
-  max-width: calc(100vw - 24px);
+  max-width: min(408px, calc(100vw - 24px));
 }
 
 .tab-close-confirm-icon {
@@ -3703,6 +3738,8 @@ textarea:focus-visible {
 }
 
 .tab-close-confirm-msg {
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: 11.5px;
   font-weight: 500;
   color: var(--ui-text);
@@ -3725,23 +3762,23 @@ textarea:focus-visible {
 }
 
 .tab-close-confirm-btn.is-confirm {
-  background: color-mix(in srgb, var(--ui-danger) 24%, transparent);
-  border: 1px solid color-mix(in srgb, var(--ui-danger) 48%, transparent);
-  color: var(--ui-danger);
+  background: var(--ui-danger);
+  border: 1px solid var(--ui-danger);
+  color: var(--ui-danger-fg);
 }
 
 .tab-close-confirm-btn.is-confirm:hover {
-  background: color-mix(in srgb, var(--ui-danger) 36%, transparent);
+  text-decoration: underline;
 }
 
 .tab-close-confirm-btn.is-cancel {
   background: var(--ui-bg);
-  border: 1px solid var(--ui-border-strong);
+  border: 1px solid var(--ui-control-border);
   color: var(--ui-text-muted);
 }
 
 .tab-close-confirm-btn.is-cancel:hover {
-  background: var(--ui-hover);
+  background: var(--ui-surface-alt);
   color: var(--ui-text);
 }
 
@@ -3855,7 +3892,6 @@ textarea:focus-visible {
 .notif-filter-count {
   font-family: var(--font-mono);
   font-size: 10.5px;
-  opacity: 0.8;
 }
 
 .notif-drawer-list {
@@ -3948,7 +3984,7 @@ textarea:focus-visible {
   font-size: 10.5px;
   padding: 1px 6px;
   border-radius: var(--radius-xs);
-  background: var(--ui-hover);
+  background: var(--ui-surface-alt);
   color: var(--ui-text-muted);
   white-space: nowrap;
   overflow: hidden;
@@ -4057,20 +4093,17 @@ textarea:focus-visible {
 }
 
 .status-notif-badge.tone-danger {
-  background: color-mix(in srgb, var(--ui-danger) 28%, var(--ui-bg));
-  color: var(--ui-danger);
-  border: 1px solid color-mix(in srgb, var(--ui-danger) 45%, transparent);
+  background: var(--ui-danger);
+  color: var(--ui-danger-fg);
 }
 
 .status-notif-badge.tone-warn {
-  background: color-mix(in srgb, var(--ui-warn) 24%, var(--ui-bg));
-  color: var(--ui-warn);
-  border: 1px solid color-mix(in srgb, var(--ui-warn) 42%, transparent);
+  background: var(--ui-warn);
+  color: var(--ui-warn-fg);
 }
 
 .status-notif-badge.tone-idle {
-  background: var(--ui-hover);
+  background: var(--ui-bg);
   color: var(--ui-text-muted);
-  opacity: 0.7;
 }
 

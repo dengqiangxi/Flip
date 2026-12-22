@@ -1,3 +1,4 @@
+import type { ToastMessage } from '../components/ui/Controls';
 import { clipboardWriteText } from './ipc';
 
 export type NotificationTone = 'ok' | 'info' | 'warn' | 'danger';
@@ -13,6 +14,14 @@ export interface NotificationEntry {
 }
 
 export const NOTIFICATION_HISTORY_LIMIT = 200;
+
+export const MAX_VISIBLE_TOASTS = 5;
+
+export function enqueueToast(current: ToastMessage[], next: ToastMessage): ToastMessage[] {
+  if (current.length < MAX_VISIBLE_TOASTS) return [...current, next];
+  const oldest = current.findIndex((item) => item.tone !== 'danger');
+  return [...current.filter((_, i) => i !== Math.max(0, oldest)), next];
+}
 
 export function getToastDurationMs(tone: NotificationTone = 'info'): number | null {
   if (tone === 'danger') return null;

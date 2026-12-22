@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import type { AuthPromptRequest, AuthPromptResponse } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import { Dialog } from './ui/Dialog';
 
 interface AuthPromptModalProps {
   prompt: AuthPromptRequest | null;
@@ -39,30 +40,24 @@ export const AuthPromptModal: React.FC<AuthPromptModalProps> = ({
     }
   }, [prompt]);
 
-  useEffect(() => {
-    if (!prompt) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onRespond(prompt.requestId, { action: 'cancel' });
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [prompt, onRespond]);
-
   if (!prompt) return null;
 
   const k = prompt.kind;
   const cancel = () => onRespond(prompt.requestId, { action: 'cancel' });
 
   return (
-    <div className="modal-backdrop">
-      <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+    <Dialog
+      open
+      onClose={cancel}
+      closeOnBackdrop={false}
+      role={k.step === 'fingerprintChanged' ? 'alertdialog' : 'dialog'}
+      ariaLabelledBy="auth-prompt-title"
+      cardClassName="modal-card modal-sm"
+    >
         {k.step === 'fingerprint' && (
           <>
             <div className="modal-header">
-              <h3>{t('auth.fingerprintTitle')}</h3>
+              <h3 id="auth-prompt-title">{t('auth.fingerprintTitle')}</h3>
             </div>
             <div className="modal-body form-grid">
               <p className="muted-text">{t('auth.fingerprintDesc')}</p>
@@ -111,7 +106,7 @@ export const AuthPromptModal: React.FC<AuthPromptModalProps> = ({
         {k.step === 'fingerprintChanged' && (
           <>
             <div className="modal-header">
-              <h3 className="text-danger">{t('auth.changedTitle')}</h3>
+              <h3 id="auth-prompt-title" className="text-danger">{t('auth.changedTitle')}</h3>
             </div>
             <div className="modal-body form-grid">
               <div className="err-box">{t('auth.changedDesc')}</div>
@@ -173,7 +168,7 @@ export const AuthPromptModal: React.FC<AuthPromptModalProps> = ({
             }}
           >
             <div className="modal-header">
-              <h3>{t('auth.identityTitle')}</h3>
+              <h3 id="auth-prompt-title">{t('auth.identityTitle')}</h3>
             </div>
             <div className="modal-body form-grid">
               <label className="form-row">
@@ -228,7 +223,7 @@ export const AuthPromptModal: React.FC<AuthPromptModalProps> = ({
             }}
           >
             <div className="modal-header">
-              <h3>{t('auth.chooseKeyTitle')}</h3>
+              <h3 id="auth-prompt-title">{t('auth.chooseKeyTitle')}</h3>
             </div>
             <div className="modal-body form-grid">
               {k.lastError && <div className="warn-box">{k.lastError}</div>}
@@ -274,7 +269,7 @@ export const AuthPromptModal: React.FC<AuthPromptModalProps> = ({
             }}
           >
             <div className="modal-header">
-              <h3>{t('auth.passphraseTitle')}</h3>
+              <h3 id="auth-prompt-title">{t('auth.passphraseTitle')}</h3>
             </div>
             <div className="modal-body form-grid">
               <div className="info-card">
@@ -332,7 +327,7 @@ export const AuthPromptModal: React.FC<AuthPromptModalProps> = ({
             }}
           >
             <div className="modal-header">
-              <h3>{k.name || t('auth.kbdIntTitle')}</h3>
+              <h3 id="auth-prompt-title">{k.name || t('auth.kbdIntTitle')}</h3>
             </div>
             <div className="modal-body form-grid">
               {k.instructions && <p className="muted-text">{k.instructions}</p>}
@@ -371,7 +366,7 @@ export const AuthPromptModal: React.FC<AuthPromptModalProps> = ({
             }}
           >
             <div className="modal-header">
-              <h3>{t('auth.passwordTitle')}</h3>
+              <h3 id="auth-prompt-title">{t('auth.passwordTitle')}</h3>
             </div>
             <div className="modal-body form-grid">
               <div className="muted-text">
@@ -402,7 +397,7 @@ export const AuthPromptModal: React.FC<AuthPromptModalProps> = ({
         {k.step === 'authInteractive' && (
           <>
             <div className="modal-header">
-              <h3>{t('auth.methodTitle')}</h3>
+              <h3 id="auth-prompt-title">{t('auth.methodTitle')}</h3>
             </div>
             <div className="modal-body form-grid">
               <div className="muted-text">
@@ -433,7 +428,6 @@ export const AuthPromptModal: React.FC<AuthPromptModalProps> = ({
             </div>
           </>
         )}
-      </div>
-    </div>
+    </Dialog>
   );
 };

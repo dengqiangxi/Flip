@@ -45,6 +45,7 @@ import type {
   WorkspacePresetRecord,
 } from './types';
 import { createTranslator } from './lib/i18n';
+import { Dialog } from './components/ui/Dialog';
 import {
   applyApprovalSnapshot,
   enqueueMcpApproval,
@@ -56,6 +57,7 @@ import {
   derivePaneAttention,
   selectNextWaitingTarget,
 } from './lib/parkedPanes';
+import { mergePortForwardStates } from './lib/portForwardState';
 import {
   buildFaultHandoff,
   cancelTrzsz,
@@ -156,6 +158,7 @@ import {
   appendNotification,
   countUnreadErrors,
   countUnreadNotifications,
+  enqueueToast,
   getToastDurationMs,
   markAllNotificationsRead,
   shouldLogToNotificationCenter,
@@ -164,8 +167,10 @@ import {
 import { runGuardedAction } from './lib/actionGuard';
 import {
   CLOSE_CONFIRM_TIMEOUT_MS,
+  closeTargetKey,
   isArmedCloseMatch,
   isArmedCloseTargetAlive,
+  resolveCloseShortcutPane,
   shouldGuardBulkClose,
   shouldGuardPaneClose,
   shouldGuardTabClose,
@@ -343,6 +348,9 @@ export const App: React.FC = () => {
   const pendingBlockCardRef = useRef<{ sessionId: string; blockId: string } | null>(null);
   const [sftpTransfers, setSftpTransfers] = useState<Record<string, SftpTransferProgress>>({});
   const [pfStates, setPfStates] = useState<Record<string, PortForwardState>>({});
+  const handlePfStatesLoaded = useCallback((list: PortForwardState[]) => {
+    setPfStates((prev) => mergePortForwardStates(prev, list));
+  }, []);
   const [pendingSftpOpen, setPendingSftpOpen] = useState<{
     hostId?: string;
     reuseSessionId?: string;
@@ -504,6 +512,14 @@ export const App: React.FC = () => {
     };
   }, []);
 
+  useEffect(() => {
+    for (const [id, entry] of toastTimersRef.current) {
+      if (toasts.some((toast) => toast.id === id)) continue;
+      if (entry.timerId !== null) window.clearTimeout(entry.timerId);
+      toastTimersRef.current.delete(id);
+    }
+  }, [toasts]);
+
   const pushToast = useCallback(
     (text: string, tone: ToastMessage['tone'] = 'info', source?: string) => {
       const id = nextUiId('toast');
@@ -519,17 +535,7 @@ export const App: React.FC = () => {
                 ? 'Terminal'
                 : 'System');
 
-      setToasts((prev) => {
-        const next = [...prev, { id, text, tone, source: resolvedSource }];
-        if (next.length <= 5) return next;
-        // Preserve persistent danger toasts while capping total stack size
-        const dangerItems = next.filter((item) => item.tone === 'danger');
-        const otherItems = next.filter((item) => item.tone !== 'danger');
-        const maxOthers = Math.max(1, 5 - dangerItems.length);
-        const keptOtherIds = new Set(otherItems.slice(-maxOthers).map((i) => i.id));
-        const keptDangerIds = new Set(dangerItems.slice(-4).map((i) => i.id));
-        return next.filter((i) => keptDangerIds.has(i.id) || keptOtherIds.has(i.id));
-      });
+      setToasts((prev) => enqueueToast(prev, { id, text, tone, source: resolvedSource }));
 
       const durationMs = getToastDurationMs(tone);
       if (durationMs !== null) {
@@ -631,9 +637,17 @@ export const App: React.FC = () => {
   }, [pushToast]);
 
   useEffect(() => {
-    if (activeTheme) {
+    if (!activeTheme) return;
+    applyThemeCssVars(activeTheme, settings?.appearance, settings?.terminal);
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(prefers-contrast: more)');
+    const onContrastChange = () => {
       applyThemeCssVars(activeTheme, settings?.appearance, settings?.terminal);
-    }
+    };
+    mq.addEventListener('change', onContrastChange);
+    return () => {
+      mq.removeEventListener('change', onContrastChange);
+    };
   }, [activeTheme, settings?.appearance, settings?.terminal]);
 
   const refreshEntities = useCallback(async () => {
@@ -2526,17 +2540,18 @@ export const App: React.FC = () => {
         notifyBlockedPinnedTab(target);
         return;
       }
-      const confirmOnClose = Boolean(settingsRef.current?.terminal.confirmOnClose);
+      const confirmOnClose = settingsRef.current?.terminal.confirmOnClose !== false;
       if (shouldGuardTabClose(target, sessionsRef.current, confirmOnClose)) {
-        if (isArmedCloseMatch(armedCloseRef.current, 'tab', tabId)) {
+        if (isArmedCloseMatch(armedCloseRef.current, tabs, 'tab', tabId)) {
           setArmedClose(null);
           executeCloseTab(tabId);
           return;
         }
         setArmedClose({
           kind: 'tab',
+          targetKey: closeTargetKey(tabs, 'tab', tabId),
           tabId,
-          message: t('tab.confirmCloseActiveSsh'),
+          message: t('tab.confirmCloseTab').replace('{name}', () => target.customTitle || target.title),
           expiresAt: Date.now() + CLOSE_CONFIRM_TIMEOUT_MS,
         });
         return;
@@ -2684,18 +2699,19 @@ export const App: React.FC = () => {
         notifyBlockedPinnedTab(ownerTab);
         return;
       }
-      const confirmOnClose = Boolean(settingsRef.current?.terminal.confirmOnClose);
+      const confirmOnClose = settingsRef.current?.terminal.confirmOnClose !== false;
       if (shouldGuardPaneClose(ownerTab, paneId, sessionsRef.current, confirmOnClose)) {
-        if (isArmedCloseMatch(armedCloseRef.current, 'pane', ownerTab.id, paneId)) {
+        if (isArmedCloseMatch(armedCloseRef.current, tabs, 'pane', ownerTab.id, paneId)) {
           setArmedClose(null);
           executeClosePane(paneId);
           return;
         }
         setArmedClose({
           kind: 'pane',
+          targetKey: closeTargetKey(tabs, 'pane', ownerTab.id, paneId),
           tabId: ownerTab.id,
           paneId,
-          message: t('tab.confirmCloseActiveSsh'),
+          message: t('tab.confirmClosePane').replace('{name}', () => findPane(ownerTab.root, paneId)?.title || ownerTab.title),
           expiresAt: Date.now() + CLOSE_CONFIRM_TIMEOUT_MS,
         });
         return;
@@ -2704,6 +2720,11 @@ export const App: React.FC = () => {
     },
     [tabs, notifyBlockedPinnedTab, executeClosePane, t],
   );
+
+  const handleCloseActivePane = useCallback((repeat = false) => {
+    const paneId = resolveCloseShortcutPane(tabsRef.current, activeTabIdRef.current, armedCloseRef.current, repeat);
+    if (paneId) handleClosePane(paneId);
+  }, [handleClosePane]);
 
   const handleReopenPane = useCallback(
     async (paneId: string) => {
@@ -3020,15 +3041,16 @@ export const App: React.FC = () => {
     (keepTabId: string) => {
       const toClose = tabs.filter((tb) => tb.id !== keepTabId && !tb.pinned);
       if (toClose.length === 0) return;
-      const confirmOnClose = Boolean(settingsRef.current?.terminal.confirmOnClose);
+      const confirmOnClose = settingsRef.current?.terminal.confirmOnClose !== false;
       if (shouldGuardBulkClose(toClose, sessionsRef.current, confirmOnClose)) {
-        if (isArmedCloseMatch(armedCloseRef.current, 'close_others', keepTabId)) {
+        if (isArmedCloseMatch(armedCloseRef.current, tabs, 'close_others', keepTabId)) {
           setArmedClose(null);
           executeCloseOtherTabs(keepTabId);
           return;
         }
         setArmedClose({
           kind: 'close_others',
+          targetKey: closeTargetKey(tabs, 'close_others', keepTabId),
           tabId: keepTabId,
           message: t('tab.confirmCloseActiveBulk'),
           expiresAt: Date.now() + CLOSE_CONFIRM_TIMEOUT_MS,
@@ -3083,15 +3105,16 @@ export const App: React.FC = () => {
       if (idx < 0) return;
       const toClose = tabs.slice(idx + 1).filter((tb) => !tb.pinned);
       if (toClose.length === 0) return;
-      const confirmOnClose = Boolean(settingsRef.current?.terminal.confirmOnClose);
+      const confirmOnClose = settingsRef.current?.terminal.confirmOnClose !== false;
       if (shouldGuardBulkClose(toClose, sessionsRef.current, confirmOnClose)) {
-        if (isArmedCloseMatch(armedCloseRef.current, 'close_right', tabId)) {
+        if (isArmedCloseMatch(armedCloseRef.current, tabs, 'close_right', tabId)) {
           setArmedClose(null);
           executeCloseTabsToRight(tabId);
           return;
         }
         setArmedClose({
           kind: 'close_right',
+          targetKey: closeTargetKey(tabs, 'close_right', tabId),
           tabId,
           message: t('tab.confirmCloseActiveBulk'),
           expiresAt: Date.now() + CLOSE_CONFIRM_TIMEOUT_MS,
@@ -3363,11 +3386,9 @@ export const App: React.FC = () => {
           case 'split_down':
             void handleSplitActivePane('vertical');
             break;
-          case 'close_pane': {
-            const cur = tabsRef.current.find((tb) => tb.id === activeTabIdRef.current);
-            if (cur) handleClosePane(cur.activePaneId);
+          case 'close_pane':
+            handleCloseActivePane();
             break;
-          }
           case 'find':
             setActiveSection('terminals');
             setSearchOpen(true);
@@ -3455,7 +3476,7 @@ export const App: React.FC = () => {
     handleNewTab,
     handleReopenClosedTab,
     handleSplitActivePane,
-    handleClosePane,
+    handleCloseActivePane,
     handleClearActiveBuffer,
     handleToggleSidebar,
     handleZoomTerminalFont,
@@ -4742,8 +4763,7 @@ export const App: React.FC = () => {
         void handleNewTab();
       } else if (matchesShortcut(e, sc.closeTab)) {
         e.preventDefault();
-        const cur = tabs.find((tb) => tb.id === activeTabId);
-        if (cur) handleClosePane(cur.activePaneId);
+        if (!e.isComposing) handleCloseActivePane(e.repeat);
       } else if (matchesShortcut(e, sc.splitHorizontal)) {
         e.preventDefault();
         void handleSplitActivePane('vertical');
@@ -4960,7 +4980,7 @@ export const App: React.FC = () => {
     sessions,
     activeTabId,
     handleNewTab,
-    handleClosePane,
+    handleCloseActivePane,
     handleSplitActivePane,
     handleSwitchTabDelta,
     handleToggleSidebar,
@@ -5056,10 +5076,7 @@ export const App: React.FC = () => {
         label: t('palette.closePane'),
         shortcut: formatShortcutDisplay(sc.closeTab),
         keywords: 'close pane tab exit',
-        run: () => {
-          const cur = tabs.find((tb) => tb.id === activeTabId);
-          if (cur) handleClosePane(cur.activePaneId);
-        },
+        run: () => handleCloseActivePane(),
       },
       {
         id: 'find',
@@ -5516,7 +5533,7 @@ export const App: React.FC = () => {
     openSshTab,
     handleSendSnippet,
     handleSplitActivePane,
-    handleClosePane,
+    handleCloseActivePane,
     handleSwitchTabDelta,
     activeTheme,
     pushToast,
@@ -5827,13 +5844,7 @@ export const App: React.FC = () => {
                 hosts={hosts}
                 pfStates={pfStates}
                 t={t}
-                onStatesLoaded={(list) =>
-                  setPfStates((prev) => {
-                    const next = { ...prev };
-                    for (const item of list) next[item.ruleId] = item;
-                    return next;
-                  })
-                }
+                onStatesLoaded={handlePfStatesLoaded}
               />
             </div>
           )}
@@ -6143,13 +6154,8 @@ export const App: React.FC = () => {
               drawerOpen={notifDrawerOpen}
               t={t}
               onToggleDrawer={() => {
-                setNotifDrawerOpen((prev) => {
-                  const next = !prev;
-                  if (next) {
-                    setNotifications((items) => markAllNotificationsRead(items));
-                  }
-                  return next;
-                });
+                if (!notifDrawerOpen) setNotifications(markAllNotificationsRead);
+                setNotifDrawerOpen(!notifDrawerOpen);
               }}
             />
           );
@@ -6463,10 +6469,15 @@ export const App: React.FC = () => {
       })()}
 
       {privateStopRecSessionId && (
-        <div className="modal-backdrop" onMouseDown={() => setPrivateStopRecSessionId(null)}>
-          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          role="alertdialog"
+          onClose={() => setPrivateStopRecSessionId(null)}
+          ariaLabelledBy="private-stop-rec-title"
+          cardClassName="modal-card modal-sm"
+        >
             <div className="modal-header">
-              <h3>{t('pane.privateModeStopRecTitle')}</h3>
+              <h3 id="private-stop-rec-title">{t('pane.privateModeStopRecTitle')}</h3>
             </div>
             <div className="modal-body">
               <div className="warn-box">{t('pane.privateModeStopRecBody')}</div>
@@ -6502,15 +6513,19 @@ export const App: React.FC = () => {
                 {t('pane.privateModeDeletePrior')}
               </button>
             </div>
-          </div>
-        </div>
+        </Dialog>
       )}
 
       {broadcastProdConfirmTabId && (
-        <div className="modal-backdrop" onMouseDown={() => setBroadcastProdConfirmTabId(null)}>
-          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          role="alertdialog"
+          onClose={() => setBroadcastProdConfirmTabId(null)}
+          ariaLabelledBy="broadcast-prod-confirm-title"
+          cardClassName="modal-card modal-sm"
+        >
             <div className="modal-header">
-              <h3 className="text-danger">{t('broadcast.prodWarnTitle')}</h3>
+              <h3 id="broadcast-prod-confirm-title" className="text-danger">{t('broadcast.prodWarnTitle')}</h3>
             </div>
             <div className="modal-body">
               <div className="warn-box">{t('broadcast.prodWarnBody')}</div>
@@ -6536,13 +6551,16 @@ export const App: React.FC = () => {
                 {t('broadcast.confirmEnable')}
               </button>
             </div>
-          </div>
-        </div>
+        </Dialog>
       )}
 
       {savePresetOpen && (
-        <div className="modal-backdrop" onMouseDown={() => setSavePresetOpen(false)}>
-          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          onClose={() => setSavePresetOpen(false)}
+          ariaLabelledBy="save-preset-modal-title"
+          cardClassName="modal-card modal-sm"
+        >
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -6550,7 +6568,7 @@ export const App: React.FC = () => {
               }}
             >
               <div className="modal-header">
-                <h3>{t('presets.saveCurrent')}</h3>
+                <h3 id="save-preset-modal-title">{t('presets.saveCurrent')}</h3>
               </div>
               <div className="modal-body form-grid">
                 <label className="form-row">
@@ -6581,15 +6599,19 @@ export const App: React.FC = () => {
                 </button>
               </div>
             </form>
-          </div>
-        </div>
+        </Dialog>
       )}
 
       {confirmCloseReq && (
-        <div className="modal-backdrop" onMouseDown={() => setConfirmCloseReq(null)}>
-          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          role="alertdialog"
+          onClose={() => setConfirmCloseReq(null)}
+          ariaLabelledBy="confirm-close-modal-title"
+          cardClassName="modal-card modal-sm"
+        >
             <div className="modal-header">
-              <h3>{t('closeGuard.title')}</h3>
+              <h3 id="confirm-close-modal-title">{t('closeGuard.title')}</h3>
             </div>
             <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
               <p className="muted-text" style={{ margin: 0, fontSize: 12.5 }}>
@@ -6647,8 +6669,7 @@ export const App: React.FC = () => {
                 {confirmCloseReq.isQuit ? t('closeGuard.confirmQuit') : t('closeGuard.confirm')}
               </button>
             </div>
-          </div>
-        </div>
+        </Dialog>
       )}
 
       {trzszProgress && (

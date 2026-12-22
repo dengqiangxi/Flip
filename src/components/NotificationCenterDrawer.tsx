@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { Drawer } from './ui/Dialog';
 import { AlertCircle, AlertTriangle, Check, Copy, X } from 'lucide-react';
 import type { I18nKey } from '../lib/i18n';
 import {
@@ -28,19 +29,6 @@ export const NotificationCenterDrawer: React.FC<NotificationCenterDrawerProps> =
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [open, onClose]);
-
-  useEffect(() => {
     if (!copiedId) return;
     const timer = window.setTimeout(() => setCopiedId(null), 1200);
     return () => window.clearTimeout(timer);
@@ -60,11 +48,7 @@ export const NotificationCenterDrawer: React.FC<NotificationCenterDrawerProps> =
   };
 
   return (
-    <aside
-      className="notif-drawer"
-      role="region"
-      aria-label={t('notif.title')}
-    >
+    <Drawer open={open} className="notif-drawer" onClose={onClose} ariaLabel={t('notif.title')}>
       <div className="notif-drawer-header">
         <div className="notif-drawer-title-row">
           <span className="notif-drawer-title">{t('notif.title')}</span>
@@ -162,6 +146,6 @@ export const NotificationCenterDrawer: React.FC<NotificationCenterDrawerProps> =
           })
         )}
       </div>
-    </aside>
+    </Drawer>
   );
 };
