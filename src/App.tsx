@@ -436,9 +436,17 @@ export const App: React.FC = () => {
   );
 
   useEffect(() => {
-    if (activeTheme) {
+    if (!activeTheme) return;
+    applyThemeCssVars(activeTheme, settings?.appearance, settings?.terminal);
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(prefers-contrast: more)');
+    const onContrastChange = () => {
       applyThemeCssVars(activeTheme, settings?.appearance, settings?.terminal);
-    }
+    };
+    mq.addEventListener('change', onContrastChange);
+    return () => {
+      mq.removeEventListener('change', onContrastChange);
+    };
   }, [activeTheme, settings?.appearance, settings?.terminal]);
 
   const refreshEntities = useCallback(async () => {

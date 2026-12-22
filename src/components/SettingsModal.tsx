@@ -48,7 +48,12 @@ import type {
 import type { I18nKey } from '../lib/i18n';
 import { resolveAutocompleteMode } from '../lib/autocomplete';
 import { DEFAULT_HIGHLIGHT_SETTINGS } from '../lib/highlighter';
-import { DEFAULT_APPEARANCE, isLightTheme, UI_STYLE_PRESETS } from '../lib/theme';
+import {
+  DEFAULT_APPEARANCE,
+  isLightTheme,
+  solveThemeTokens,
+  UI_STYLE_PRESETS,
+} from '../lib/theme';
 import { Segmented, Switch } from './ui/Controls';
 import {
   applyPuttyImport,
@@ -1458,6 +1463,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
               <div className="info-card form-grid">
                 <div className="info-kv">
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                    <span>{t('appearance.highContrast')}</span>
+                    <span className="muted-text" style={{ fontSize: 11.5 }}>
+                      {t('appearance.highContrastDesc')}
+                    </span>
+                  </div>
+                  <Switch
+                    checked={Boolean(draft.appearance.highContrast)}
+                    onChange={(highContrast) =>
+                      void commit({
+                        ...draft,
+                        appearance: { ...draft.appearance, highContrast },
+                      })
+                    }
+                  />
+                </div>
+                <div className="info-kv">
                   <span>{t('appearance.uiDensity')}</span>
                   <Segmented<UiDensity>
                     value={(draft.appearance.uiDensity as UiDensity) ?? 'comfortable'}
@@ -1657,27 +1679,35 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 {(() => {
                   const sel = themes.find((x) => x.id === draft.appearance.themeId);
                   if (!sel || sel.isBuiltin) return null;
+                  const solved = solveThemeTokens(sel, draft.appearance);
                   return (
-                    <button
-                      type="button"
-                      className="btn-ghost btn-xs text-danger"
-                      onClick={() => {
-                        void deleteCustomTheme(sel.id)
-                          .then(async () => {
-                            await onThemesReloaded();
-                            await commit({
-                              ...draft,
-                              appearance: { ...draft.appearance, themeId: 'flip-dark' },
-                            });
-                            setThemeMsg(`Deleted custom theme '${sel.name}'`);
-                          })
-                          .catch((err) =>
-                            setThemeErr((err as FlipErrorPayload)?.detail || String(err)),
-                          );
-                      }}
-                    >
-                      {t('themes.deleteCustom')}
-                    </button>
+                    <>
+                      {solved.wasAdjusted && (
+                        <span className="tag-pill" title={solved.adjustedKeys.join(', ')}>
+                          {t('appearance.autoAdjusted')}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        className="btn-ghost btn-xs text-danger"
+                        onClick={() => {
+                          void deleteCustomTheme(sel.id)
+                            .then(async () => {
+                              await onThemesReloaded();
+                              await commit({
+                                ...draft,
+                                appearance: { ...draft.appearance, themeId: 'flip-dark' },
+                              });
+                              setThemeMsg(`Deleted custom theme '${sel.name}'`);
+                            })
+                            .catch((err) =>
+                              setThemeErr((err as FlipErrorPayload)?.detail || String(err)),
+                            );
+                        }}
+                      >
+                        {t('themes.deleteCustom')}
+                      </button>
+                    </>
                   );
                 })()}
               </div>

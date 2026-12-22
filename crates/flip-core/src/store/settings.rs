@@ -132,6 +132,9 @@ pub struct AppearanceSettings {
     /// Explicit reduced motion override (in addition to OS prefers-reduced-motion)
     #[serde(default)]
     pub reduce_motion: bool,
+    /// Explicit high-contrast mode (enforces stronger borders and disables idle sidebar dimming)
+    #[serde(default)]
+    pub high_contrast: bool,
 }
 
 fn default_ui_style() -> String {
@@ -163,6 +166,7 @@ impl Default for AppearanceSettings {
             tab_style: default_tab_style(),
             show_status_bar: true,
             reduce_motion: false,
+            high_contrast: false,
         }
     }
 }
@@ -888,7 +892,7 @@ pub fn builtin_themes() -> Vec<ThemeDefinition> {
                 ui_surface_alt: "#24283b".into(),
                 ui_border: "#2f354d".into(),
                 ui_text: "#c0caf5".into(),
-                ui_text_muted: "#7aa2f7".into(),
+                ui_text_muted: "#9aa5ce".into(),
                 ui_accent: "#7aa2f7".into(),
                 ui_danger: "#f7768e".into(),
                 term_background: "#1a1b26".into(),
@@ -1164,6 +1168,7 @@ mod tests {
         assert_eq!(def.appearance.ui_font_size, 13);
         assert_eq!(def.appearance.tab_style, "auto");
         assert!(def.appearance.show_status_bar);
+        assert!(!def.appearance.high_contrast);
         assert_eq!(def.terminal.padding_px, 12);
         assert_eq!(def.terminal.autocomplete_mode.as_deref(), Some("ghost"));
 
@@ -1175,6 +1180,14 @@ mod tests {
         assert_eq!(parsed.ui_density, "comfortable");
         assert_eq!(parsed.ui_font_size, 13);
         assert!(parsed.show_status_bar);
+        assert!(!parsed.high_contrast);
+
+        // Explicit highContrast round-trips via camelCase serde
+        let hc_json = r#"{"themeId":"flip-light","language":"en","sidebarCollapsed":true,"highContrast":true}"#;
+        let parsed_hc: AppearanceSettings = serde_json::from_str(hc_json).unwrap();
+        assert!(parsed_hc.high_contrast);
+        let serialized = serde_json::to_value(&parsed_hc).unwrap();
+        assert_eq!(serialized["highContrast"], serde_json::Value::Bool(true));
 
         // Legacy TerminalSettings JSON without autocompleteMode keeps autocompleteEnabled intact
         let mut legacy_term_val = serde_json::to_value(TerminalSettings::default()).unwrap();
@@ -1186,6 +1199,19 @@ mod tests {
         let parsed_term: TerminalSettings = serde_json::from_value(legacy_term_val).unwrap();
         assert!(!parsed_term.autocomplete_enabled);
         assert_eq!(parsed_term.autocomplete_mode, None);
+    }
+
+    #[test]
+    fn tokyo_night_muted_text_differs_from_accent() {
+        let tokyo = builtin_themes()
+            .into_iter()
+            .find(|t| t.id == "tokyo-night")
+            .expect("tokyo-night builtin theme must exist");
+        assert_ne!(
+            tokyo.colors.ui_text_muted.to_lowercase(),
+            tokyo.colors.ui_accent.to_lowercase(),
+            "tokyo-night ui_text_muted must not duplicate ui_accent"
+        );
     }
 
     #[test]
