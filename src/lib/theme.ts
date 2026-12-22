@@ -143,6 +143,53 @@ function resolveUiFontStack(pref?: string): string {
   return `${safe}, -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif`;
 }
 
+export interface DerivedThemeTokens {
+  uiBorder: string;
+  uiBorderStrong: string;
+  uiSpecular: string;
+  uiHover: string;
+  uiActive: string;
+  uiOk: string;
+  uiWarn: string;
+  uiMcp: string;
+  uiPrimaryBg: string;
+  uiPrimaryFg: string;
+}
+
+export function deriveThemeTokens(
+  theme: ThemeDefinition,
+  uiStyle: UiStyle = 'obsidian',
+): DerivedThemeTokens {
+  const c = theme.colors;
+  const light = isLightTheme(theme);
+
+  let uiPrimaryBg: string;
+  let uiPrimaryFg: string;
+  if (uiStyle === 'braun') {
+    const accentLum = hexToLuminance(c.uiAccent);
+    uiPrimaryBg = c.uiAccent;
+    uiPrimaryFg = accentLum > 0.28 ? '#0f0f0d' : '#ffffff';
+  } else {
+    uiPrimaryBg = light ? '#141413' : '#f4f4f6';
+    uiPrimaryFg = light ? '#ffffff' : '#09090b';
+  }
+
+  return {
+    uiBorder: light ? 'rgba(0, 0, 0, 0.08)' : 'rgba(255, 255, 255, 0.072)',
+    uiBorderStrong: light ? 'rgba(0, 0, 0, 0.48)' : 'rgba(255, 255, 255, 0.42)',
+    uiSpecular: light
+      ? 'inset 0 1px 0 rgba(255, 255, 255, 0.85)'
+      : 'inset 0 1px 0 rgba(255, 255, 255, 0.055)',
+    uiHover: light ? 'rgba(0, 0, 0, 0.048)' : 'rgba(255, 255, 255, 0.062)',
+    uiActive: light ? 'rgba(0, 0, 0, 0.082)' : 'rgba(255, 255, 255, 0.10)',
+    uiOk: light ? '#047857' : '#34d399',
+    uiWarn: light ? '#92400e' : '#f59e0b',
+    uiMcp: uiStyle === 'braun' ? c.uiAccent : light ? '#6d28d9' : '#a78bfa',
+    uiPrimaryBg,
+    uiPrimaryFg,
+  };
+}
+
 export function applyThemeCssVars(
   theme: ThemeDefinition,
   appearance?: AppearanceSettings,
@@ -178,38 +225,19 @@ export function applyThemeCssVars(
   root.setProperty('--term-fg', c.termForeground);
 
   // Derived semantic & hairline tokens that automatically adapt to any built-in or custom theme
-  root.setProperty('--ui-border', light ? 'rgba(0, 0, 0, 0.08)' : 'rgba(255, 255, 255, 0.072)');
-  root.setProperty(
-    '--ui-border-strong',
-    light ? 'rgba(0, 0, 0, 0.16)' : 'rgba(255, 255, 255, 0.14)',
-  );
-  root.setProperty(
-    '--ui-specular',
-    light
-      ? 'inset 0 1px 0 rgba(255, 255, 255, 0.85)'
-      : 'inset 0 1px 0 rgba(255, 255, 255, 0.055)',
-  );
-  root.setProperty(
-    '--ui-hover',
-    light ? 'rgba(0, 0, 0, 0.048)' : 'rgba(255, 255, 255, 0.062)',
-  );
-  root.setProperty(
-    '--ui-active',
-    light ? 'rgba(0, 0, 0, 0.082)' : 'rgba(255, 255, 255, 0.10)',
-  );
-  root.setProperty('--ui-ok', light ? '#059669' : '#34d399');
-  root.setProperty('--ui-warn', light ? '#d97706' : '#f59e0b');
-  root.setProperty('--ui-mcp', uiStyle === 'braun' ? c.uiAccent : light ? '#7c3aed' : '#a78bfa');
+  const derived = deriveThemeTokens(theme, uiStyle);
+  root.setProperty('--ui-border', derived.uiBorder);
+  root.setProperty('--ui-border-strong', derived.uiBorderStrong);
+  root.setProperty('--ui-specular', derived.uiSpecular);
+  root.setProperty('--ui-hover', derived.uiHover);
+  root.setProperty('--ui-active', derived.uiActive);
+  root.setProperty('--ui-ok', derived.uiOk);
+  root.setProperty('--ui-warn', derived.uiWarn);
+  root.setProperty('--ui-mcp', derived.uiMcp);
 
   // High-contrast monochrome primary button for Obsidian/Quartz/Zen; accent-luminance-aware contrast for Braun
-  if (uiStyle === 'braun') {
-    const accentLum = hexToLuminance(c.uiAccent);
-    root.setProperty('--ui-primary-bg', c.uiAccent);
-    root.setProperty('--ui-primary-fg', accentLum > 0.28 ? '#0f0f0d' : '#ffffff');
-  } else {
-    root.setProperty('--ui-primary-bg', light ? '#141413' : '#f4f4f6');
-    root.setProperty('--ui-primary-fg', light ? '#ffffff' : '#09090b');
-  }
+  root.setProperty('--ui-primary-bg', derived.uiPrimaryBg);
+  root.setProperty('--ui-primary-fg', derived.uiPrimaryFg);
 
   // Typography & spacing preferences
   root.setProperty('--ui-font-sans', resolveUiFontStack(appearance?.uiFontFamily));

@@ -312,11 +312,11 @@ select {
 }
 
 .status-running {
-  background: #3fb950;
+  background: var(--ui-ok);
 }
 
 .status-starting {
-  background: #d29922;
+  background: var(--ui-warn);
 }
 
 .status-exited,
@@ -494,8 +494,8 @@ kbd {
 }
 
 .pane-banner-warn {
-  background: rgba(210, 153, 34, 0.15);
-  color: #e3b341;
+  background: color-mix(in srgb, var(--ui-warn) 15%, transparent);
+  color: var(--ui-warn);
 }
 
 .pane-banner-btn {
@@ -542,7 +542,7 @@ kbd {
   min-width: 26px;
   padding: 0 6px;
   border-radius: 5px;
-  border: 1px solid var(--ui-border);
+  border: 1px solid var(--ui-border-strong);
   background: var(--ui-bg);
   color: var(--ui-text-muted);
   cursor: pointer;
@@ -851,7 +851,7 @@ kbd {
 }
 
 .text-ok {
-  color: #3fb950;
+  color: var(--ui-ok);
 }
 
 .text-danger {
@@ -861,16 +861,16 @@ kbd {
 .warn-box {
   padding: 8px 10px;
   border-radius: 6px;
-  background: rgba(210, 153, 34, 0.14);
-  color: #e3b341;
+  background: color-mix(in srgb, var(--ui-warn) 14%, transparent);
+  color: var(--ui-warn);
   font-size: 12px;
 }
 
 .ok-box {
   padding: 8px 10px;
   border-radius: 6px;
-  background: rgba(63, 185, 80, 0.14);
-  color: #3fb950;
+  background: color-mix(in srgb, var(--ui-ok) 14%, transparent);
+  color: var(--ui-ok);
   font-size: 12px;
 }
 
@@ -912,8 +912,8 @@ kbd {
 .tag-pill {
   padding: 2px 7px;
   border-radius: 99px;
-  background: rgba(63, 185, 80, 0.15);
-  color: #3fb950;
+  background: color-mix(in srgb, var(--ui-ok) 15%, transparent);
+  color: var(--ui-ok);
   font-size: 11px;
 }
 
@@ -997,8 +997,8 @@ button:disabled {
 .pane-kex-badge {
   padding: 1px 5px;
   border-radius: 4px;
-  background: rgba(63, 185, 80, 0.18);
-  color: #3fb950;
+  background: color-mix(in srgb, var(--ui-ok) 18%, transparent);
+  color: var(--ui-ok);
   font-weight: 600;
 }
 
@@ -1058,7 +1058,7 @@ button:disabled {
 }
 
 .conn-log-row.level-warn .conn-log-msg {
-  color: #e3b341;
+  color: var(--ui-warn);
 }
 
 .conn-log-row.level-error .conn-log-msg {
@@ -1444,7 +1444,7 @@ button:disabled {
 .inline-select {
   padding: 6px 10px;
   border-radius: 6px;
-  border: 1px solid var(--ui-border);
+  border: 1px solid var(--ui-border-strong);
   background: var(--ui-surface);
   color: var(--ui-text);
 }
@@ -1659,7 +1659,7 @@ button:disabled {
 }
 
 .dot-running {
-  background: #3fb950;
+  background: var(--ui-ok);
 }
 
 .dot-stopped {
@@ -1675,7 +1675,7 @@ button:disabled {
 .pf-socks-auth-row input {
   padding: 4px 8px;
   border-radius: 5px;
-  border: 1px solid var(--ui-border);
+  border: 1px solid var(--ui-border-strong);
   background: var(--ui-bg);
   color: var(--ui-text);
   font-size: 12px;
@@ -1723,13 +1723,13 @@ button:disabled {
 }
 
 .pane-si-badge.si-active {
-  background: rgba(63, 185, 80, 0.18);
-  color: #3fb950;
+  background: color-mix(in srgb, var(--ui-ok) 18%, transparent);
+  color: var(--ui-ok);
 }
 
 .pane-si-badge.si-injecting {
-  background: rgba(227, 179, 65, 0.18);
-  color: #e3b341;
+  background: color-mix(in srgb, var(--ui-warn) 18%, transparent);
+  color: var(--ui-warn);
 }
 
 .pane-si-badge.si-unsupported,
@@ -1770,8 +1770,8 @@ button:disabled {
 }
 
 .exit-ok {
-  background: rgba(63, 185, 80, 0.18);
-  color: #3fb950;
+  background: color-mix(in srgb, var(--ui-ok) 18%, transparent);
+  color: var(--ui-ok);
 }
 
 .exit-err {
@@ -2833,7 +2833,7 @@ button:disabled {
 .cluster-num-input {
   padding: 4px 8px;
   border-radius: 6px;
-  border: 1px solid var(--ui-border);
+  border: 1px solid var(--ui-border-strong);
   background: var(--ui-surface-alt);
   color: var(--ui-text);
   font-size: 12px;
@@ -2880,7 +2880,7 @@ button:disabled {
   gap: 5px;
   padding: 4px 8px;
   border-radius: 6px;
-  border: 1px solid var(--ui-border);
+  border: 1px solid var(--ui-border-strong);
   background: var(--ui-surface-alt);
   color: var(--ui-text-muted);
 }
@@ -2909,7 +2909,7 @@ button:disabled {
   gap: 5px;
   padding: 4px 9px;
   border-radius: 999px;
-  border: 1px solid var(--ui-border);
+  border: 1px solid var(--ui-border-strong);
   background: var(--ui-surface-alt);
   color: var(--ui-text-muted);
   font-size: 11.5px;
@@ -2936,7 +2936,6 @@ button:disabled {
 
 .cluster-target-chip .chip-env {
   font-size: 10px;
-  opacity: 0.78;
 }
 
 .cluster-body {
@@ -2963,25 +2962,25 @@ button:disabled {
 .cluster-pill.tone-ok {
   color: var(--ui-ok, #34d399);
   border-color: color-mix(in srgb, var(--ui-ok, #34d399) 35%, transparent);
-  background: color-mix(in srgb, var(--ui-ok, #34d399) 12%, transparent);
+  background: color-mix(in srgb, var(--ui-ok, #34d399) 5%, var(--ui-surface));
 }
 
 .cluster-pill.tone-warn {
   color: var(--ui-warn, #f59e0b);
   border-color: color-mix(in srgb, var(--ui-warn, #f59e0b) 35%, transparent);
-  background: color-mix(in srgb, var(--ui-warn, #f59e0b) 12%, transparent);
+  background: color-mix(in srgb, var(--ui-warn, #f59e0b) 5%, var(--ui-surface));
 }
 
 .cluster-pill.tone-danger {
   color: var(--ui-danger);
   border-color: color-mix(in srgb, var(--ui-danger) 35%, transparent);
-  background: color-mix(in srgb, var(--ui-danger) 12%, transparent);
+  background: color-mix(in srgb, var(--ui-danger) 5%, var(--ui-surface));
 }
 
 .cluster-pill.tone-info {
   color: var(--ui-accent);
   border-color: color-mix(in srgb, var(--ui-accent) 35%, transparent);
-  background: color-mix(in srgb, var(--ui-accent) 12%, transparent);
+  background: color-mix(in srgb, var(--ui-accent) 5%, var(--ui-surface));
 }
 
 .cluster-kpi-strip {
@@ -3161,7 +3160,7 @@ button:disabled {
   min-height: 46px;
   padding: 8px 10px;
   border-radius: 7px;
-  border: 1px solid var(--ui-border);
+  border: 1px solid var(--ui-border-strong);
   background: var(--term-bg);
   color: var(--term-fg);
   font-family: 'SF Mono', Menlo, monospace;

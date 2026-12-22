@@ -48,7 +48,12 @@ import type {
 import type { I18nKey } from '../lib/i18n';
 import { resolveAutocompleteMode } from '../lib/autocomplete';
 import { DEFAULT_HIGHLIGHT_SETTINGS } from '../lib/highlighter';
-import { DEFAULT_APPEARANCE, isLightTheme, UI_STYLE_PRESETS } from '../lib/theme';
+import {
+  DEFAULT_APPEARANCE,
+  deriveThemeTokens,
+  isLightTheme,
+  UI_STYLE_PRESETS,
+} from '../lib/theme';
 import { Segmented, Switch } from './ui/Controls';
 import {
   applyPuttyImport,
@@ -1615,7 +1620,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           borderColor: th.colors.uiBorder,
                         }}
                       >
-                        <span style={{ color: th.colors.ansi[2] }}>user@flip</span>
+                        <span style={{ color: deriveThemeTokens(th).uiOk }}>user@flip</span>
                         <span style={{ color: th.colors.uiAccent }}> ~ $</span>
                       </div>
                       <div className="theme-card-name">

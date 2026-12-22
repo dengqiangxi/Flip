@@ -19,7 +19,7 @@
   --dur-normal: 190ms;
 
   --ui-border: rgba(255, 255, 255, 0.072);
-  --ui-border-strong: rgba(255, 255, 255, 0.14);
+  --ui-border-strong: rgba(255, 255, 255, 0.42);
   --ui-specular: inset 0 1px 0 rgba(255, 255, 255, 0.055);
   --ui-hover: rgba(255, 255, 255, 0.062);
   --ui-active: rgba(255, 255, 255, 0.1);
@@ -97,7 +97,7 @@
   --radius-lg: 12px;
   --canvas-inset: 0px;
   --canvas-radius: 0px;
-  --chrome-idle-opacity: 0.62;
+  --chrome-idle-opacity: 1;
 }
 
 /* Reduced motion */
@@ -256,7 +256,7 @@ body,
   height: 30px;
   padding: 0 8px;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--ui-border);
+  border: 1px solid var(--ui-border-strong);
   background: var(--ui-surface);
   box-shadow: var(--ui-specular);
   color: var(--ui-text-muted);
@@ -327,7 +327,6 @@ body,
   font-size: 10.5px;
   font-weight: 600;
   color: var(--ui-text-muted);
-  opacity: 0.65;
   padding: 10px 9px 4px;
   letter-spacing: 0.05em;
   text-transform: uppercase;
@@ -410,7 +409,6 @@ body,
   font-family: var(--font-mono);
   font-size: 10.5px;
   color: var(--ui-text-muted);
-  opacity: 0.72;
 }
 
 .sidebar-quick-host {
@@ -738,7 +736,8 @@ body,
   letter-spacing: 0.04em;
   padding: 1px 4px;
   border-radius: 3px;
-  background: color-mix(in srgb, var(--ui-danger) 16%, transparent);
+  background: color-mix(in srgb, var(--ui-danger) 8%, var(--ui-surface));
+  border: 1px solid color-mix(in srgb, var(--ui-danger) 36%, transparent);
   color: var(--ui-danger);
   flex-shrink: 0;
 }
@@ -772,7 +771,7 @@ body,
 
 .palette-trigger {
   border-radius: var(--radius-sm);
-  border: 1px solid var(--ui-border);
+  border: 1px solid var(--ui-border-strong);
   background: var(--ui-surface);
   box-shadow: var(--ui-specular);
   transition: border-color 0.14s var(--ease), color 0.14s var(--ease);
@@ -905,7 +904,6 @@ kbd {
   flex: 1 2 0;
   min-width: 0;
   color: var(--ui-text-muted);
-  opacity: 0.7;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1067,7 +1065,6 @@ kbd {
 }
 
 .statusbar-meta {
-  opacity: 0.72;
   white-space: nowrap;
 }
 
@@ -1233,7 +1230,7 @@ kbd {
   padding: 2px;
   border-radius: var(--radius-sm);
   background: var(--ui-bg);
-  border: 1px solid var(--ui-border);
+  border: 1px solid var(--ui-border-strong);
   gap: 2px;
   flex-shrink: 0;
 }
@@ -1382,6 +1379,7 @@ kbd {
   background: var(--term-bg);
 }
 
+.input,
 .form-row input,
 .form-row select,
 .form-row textarea,
@@ -1389,8 +1387,9 @@ kbd {
 .quick-connect-input,
 .pane-search-input {
   border-radius: var(--radius-sm);
-  border: 1px solid var(--ui-border);
+  border: 1px solid var(--ui-border-strong);
   background: var(--ui-bg);
+  color: var(--ui-text);
   transition: border-color 0.14s var(--ease);
 }
 
@@ -1415,7 +1414,7 @@ kbd {
   gap: 6px;
   padding: 11px 12px;
   border-radius: var(--radius-md);
-  border: 1px solid var(--ui-border);
+  border: 1px solid var(--ui-border-strong);
   background: var(--ui-bg);
   color: var(--ui-text);
   text-align: left;
@@ -1488,7 +1487,6 @@ kbd {
   letter-spacing: 0.05em;
   text-transform: uppercase;
   color: var(--ui-text-muted);
-  opacity: 0.65;
   padding: 5px 10px 3px;
 }
 
@@ -1529,7 +1527,6 @@ kbd {
 
 .palette-row-sub {
   color: var(--ui-text-muted);
-  opacity: 0.72;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1575,7 +1572,7 @@ kbd {
   height: 30px;
   padding: 0 9px;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--ui-border);
+  border: 1px solid var(--ui-border-strong);
   background: var(--ui-bg);
   color: var(--ui-text-muted);
   display: flex;
@@ -1648,7 +1645,6 @@ kbd {
   letter-spacing: 0.06em;
   text-transform: uppercase;
   color: var(--ui-text-muted);
-  opacity: 0.72;
   flex-shrink: 0;
 }
 
@@ -1873,7 +1869,7 @@ kbd {
 
 .filter-input {
   border-radius: var(--radius-sm);
-  border: 1px solid var(--ui-border);
+  border: 1px solid var(--ui-border-strong);
   background: var(--ui-bg);
   transition: border-color 0.14s var(--ease);
 }
@@ -1933,7 +1929,7 @@ kbd {
 /* SFTP Dual-Pane Workbench */
 .sftp-session-pill {
   border-radius: var(--radius-sm);
-  border: 1px solid var(--ui-border);
+  border: 1px solid var(--ui-border-strong);
   background: var(--ui-surface);
   transition: background 0.12s var(--ease), border-color 0.12s var(--ease);
 }
@@ -1961,7 +1957,7 @@ kbd {
 
 .sftp-path-input {
   border-radius: var(--radius-xs);
-  border: 1px solid var(--ui-border);
+  border: 1px solid var(--ui-border-strong);
   background: var(--ui-bg);
 }
 
@@ -2231,7 +2227,7 @@ button:focus-visible,
 input:focus-visible,
 select:focus-visible,
 textarea:focus-visible {
-  outline: 1.5px solid color-mix(in srgb, var(--ui-accent) 75%, transparent);
+  outline: 2px solid var(--ui-accent);
   outline-offset: 1px;
 }
 
@@ -2337,7 +2333,6 @@ textarea:focus-visible {
   font-family: var(--font-mono);
   font-size: 10px;
   color: var(--ui-text-muted);
-  opacity: 0.75;
 }
 
 .ui-ctx-item:disabled {
@@ -2882,7 +2877,7 @@ textarea:focus-visible {
   gap: 6px;
   padding: 4px 8px;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--ui-border);
+  border: 1px solid var(--ui-border-strong);
   background: var(--ui-bg);
 }
 
@@ -3200,7 +3195,7 @@ textarea:focus-visible {
   padding: 2px;
   border-radius: var(--radius-sm);
   background: var(--ui-bg);
-  border: 1px solid var(--ui-border);
+  border: 1px solid var(--ui-border-strong);
   gap: 2px;
 }
 
@@ -3321,7 +3316,7 @@ textarea:focus-visible {
   padding: 3px 8px;
   border-radius: 999px;
   font-size: 11px;
-  border: 1px solid var(--ui-border);
+  border: 1px solid var(--ui-border-strong);
   background: var(--ui-surface);
   color: var(--ui-text-muted);
   cursor: pointer;
