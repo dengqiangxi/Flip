@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Trash2, X } from 'lucide-react';
 import type { CommandHistoryRecord } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import { Dialog } from './ui/Dialog';
 import {
   clearCommandHistory,
   clipboardWriteText,
@@ -43,18 +44,6 @@ export const HistoryModal: React.FC<HistoryModalProps> = ({
     return () => window.clearTimeout(timer);
   }, [open, query]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [open, onClose]);
-
   if (!open) return null;
 
   const handleDelete = async (id: string) => {
@@ -73,10 +62,15 @@ export const HistoryModal: React.FC<HistoryModalProps> = ({
   };
 
   return (
-    <div className="modal-backdrop" onMouseDown={onClose}>
-      <div className="modal-card modal-lg" onMouseDown={(e) => e.stopPropagation()}>
+    <Dialog
+      open={open}
+      onClose={onClose}
+      ariaLabelledBy="history-modal-title"
+      cardClassName="modal-card modal-lg"
+      initialFocusRef={inputRef}
+    >
         <div className="modal-header">
-          <h3>{t('history.title')}</h3>
+          <h3 id="history-modal-title">{t('history.title')}</h3>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             {items.length > 0 && !confirmClearAll && (
               <button
@@ -165,7 +159,6 @@ export const HistoryModal: React.FC<HistoryModalProps> = ({
             )}
           </div>
         </div>
-      </div>
-    </div>
+    </Dialog>
   );
 };

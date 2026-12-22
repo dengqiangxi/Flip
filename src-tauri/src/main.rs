@@ -1154,11 +1154,12 @@ fn main() {
                 let state = app_handle.state::<AppState>();
                 state.media_previews.clear();
                 state.mcp.stop_control_server();
-                state.sessions.close_all();
-                state.sftp.close_all();
-                let pf = Arc::clone(&state.pf);
-                tauri::async_runtime::block_on(async move {
-                    pf.stop_all().await;
+                tauri::async_runtime::block_on(async {
+                    if state.sessions.shutdown().await.is_err() {
+                        tracing::error!("failed to drain command history on exit");
+                    }
+                    state.sftp.close_all();
+                    state.pf.stop_all().await;
                 });
             }
             _ => {}

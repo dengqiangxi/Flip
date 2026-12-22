@@ -26,6 +26,7 @@ import type {
   TmuxSessionInfo,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import { Dialog, Drawer } from './ui/Dialog';
 import {
   clipboardWriteText,
   tmuxCreateSession,
@@ -1011,32 +1012,34 @@ export const TmuxDrawer: React.FC<TmuxDrawerProps> = ({
 
   if (mode === 'modal') {
     return (
-      <div className="modal-backdrop" onClick={onClose}>
-        <div
-          className="modal-card"
-          style={{ width: 640, maxWidth: '92vw', maxHeight: '82vh', display: 'flex', flexDirection: 'column', padding: 16 }}
-          onClick={(e) => e.stopPropagation()}
-        >
-          {body}
-        </div>
-      </div>
+      <Dialog
+        open
+        onClose={onClose}
+        ariaLabel={t('tmux.title')}
+        cardStyle={{ width: 640, maxWidth: '92vw', maxHeight: '82vh', display: 'flex', flexDirection: 'column', padding: 16 }}
+      >
+        {body}
+      </Dialog>
     );
   }
 
   const isExiting = phase === 'exiting';
   return (
-    <div
+    <Drawer
+      open={!isExiting && phase !== 'closed'}
+      externalPhase={phase}
+      onClose={onClose}
+      modal={false}
+      ariaLabel={t('tmux.title')}
       className={`pane-blocks-drawer inline-sftp-drawer anim-drawer is-${phase}`}
-      aria-hidden={isExiting ? 'true' : undefined}
       style={{
         width: 390,
         maxWidth: '50%',
         display: 'flex',
         flexDirection: 'column',
-        pointerEvents: isExiting ? 'none' : undefined,
       }}
     >
       {body}
-    </div>
+    </Drawer>
   );
 };

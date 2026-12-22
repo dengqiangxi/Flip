@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, EyeOff, Play, Terminal, Trash2, X } from 'lucide-react';
 import type { EnvTag, SnippetRecord } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import { Dialog } from './ui/Dialog';
 import {
   expandSnippetVariables,
   extractSnippetCustomVars,
@@ -98,18 +99,6 @@ export const SnippetRunModal: React.FC<SnippetRunModalProps> = ({
     setValues(init);
   }, [snippet, vars, isPrivateTarget]);
 
-  useEffect(() => {
-    if (!snippet) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [snippet, onClose]);
-
   if (!snippet) return null;
 
   const expanded = expandSnippetVariables(snippet.script, context, values);
@@ -124,10 +113,14 @@ export const SnippetRunModal: React.FC<SnippetRunModalProps> = ({
   };
 
   return (
-    <div className="modal-backdrop" onMouseDown={onClose}>
-      <div className="modal-card modal-md" onMouseDown={(e) => e.stopPropagation()}>
+    <Dialog
+      open
+      onClose={onClose}
+      ariaLabelledBy="snippet-run-modal-title"
+      cardClassName="modal-card modal-md"
+    >
         <div className="modal-header">
-          <h3 style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+          <h3 id="snippet-run-modal-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
             <Terminal size={15} />
             <span>
               {t('snippet.runModalTitle')}: {snippet.label}
@@ -242,7 +235,6 @@ export const SnippetRunModal: React.FC<SnippetRunModalProps> = ({
             </button>
           </div>
         </form>
-      </div>
-    </div>
+    </Dialog>
   );
 };
