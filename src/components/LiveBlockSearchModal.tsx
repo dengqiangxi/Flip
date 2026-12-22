@@ -113,8 +113,6 @@ export const LiveBlockSearchModal: React.FC<LiveBlockSearchModalProps> = ({
     [t],
   );
 
-  if (!open) return null;
-
   const choose = (hit: LiveBlockSearchHit | undefined) => {
     if (!hit) return;
     onClose();

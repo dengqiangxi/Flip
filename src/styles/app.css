@@ -3426,6 +3426,18 @@ button:disabled {
   animation: flip-spin 0.9s linear infinite;
 }
 
+[data-reduce-motion='true'] .spin {
+  animation: none !important;
+  opacity: 0.82;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spin {
+    animation: none !important;
+    opacity: 0.82;
+  }
+}
+
 @keyframes flip-spin {
   from {
     transform: rotate(0deg);
@@ -4824,6 +4836,22 @@ button:disabled {
   border: 2.5px solid color-mix(in srgb, var(--ui-text-muted) 25%, transparent);
   border-top-color: var(--ui-accent);
   animation: mediaPreviewSpin 0.75s linear infinite;
+}
+
+[data-reduce-motion='true'] .media-preview-spinner {
+  animation: none !important;
+  border-color: color-mix(in srgb, var(--ui-accent) 45%, transparent);
+  border-top-color: var(--ui-accent);
+  opacity: 0.85;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .media-preview-spinner {
+    animation: none !important;
+    border-color: color-mix(in srgb, var(--ui-accent) 45%, transparent);
+    border-top-color: var(--ui-accent);
+    opacity: 0.85;
+  }
 }
 
 @keyframes mediaPreviewSpin {

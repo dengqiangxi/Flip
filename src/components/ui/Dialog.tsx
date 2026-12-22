@@ -54,7 +54,7 @@ export interface DialogProps {
   closeOnBackdrop?: boolean;
   /** Whether pressing Escape dismisses the dialog (default: true when onClose is provided). */
   closeOnEscape?: boolean;
-  /** Use built-in useAnimatedPresence enter/exit transitions (default: false). */
+  /** Use built-in useAnimatedPresence enter/exit transitions (default: true). */
   animated?: boolean;
   /** Exit animation duration in ms when animated=true (default: 140). */
   exitMs?: number;
@@ -99,7 +99,7 @@ export const Dialog: React.FC<DialogProps> = ({
   ariaDescribedBy,
   closeOnBackdrop = true,
   closeOnEscape = true,
-  animated = false,
+  animated = true,
   exitMs = 140,
   externalPhase,
   backdropClassName = '',
@@ -119,7 +119,10 @@ export const Dialog: React.FC<DialogProps> = ({
   const allowTabRef = useRef(allowTabPassThrough);
   allowTabRef.current = allowTabPassThrough;
 
-  const internalPresence = useAnimatedPresence(animated ? open : false, { exitMs });
+  const internalPresence = useAnimatedPresence(
+    externalPhase === undefined && animated ? open : false,
+    { exitMs },
+  );
 
   const hasAnimation = externalPhase !== undefined || animated;
   const phase: AnimationPhase =
@@ -234,7 +237,7 @@ export interface DrawerProps {
   closeOnEscape?: boolean;
   /** Whether clicking outside the drawer dismisses it (default: false; useful for popovers). */
   closeOnClickOutside?: boolean;
-  /** Use built-in useAnimatedPresence enter/exit transitions (default: false). */
+  /** Use built-in useAnimatedPresence enter/exit transitions (default: true). */
   animated?: boolean;
   /** Exit animation duration in ms when animated=true (default: 140). */
   exitMs?: number;
@@ -269,7 +272,7 @@ export const Drawer: React.FC<DrawerProps> = ({
   modal = false,
   closeOnEscape = true,
   closeOnClickOutside = false,
-  animated = false,
+  animated = true,
   exitMs = 140,
   externalPhase,
   className = '',
@@ -285,7 +288,10 @@ export const Drawer: React.FC<DrawerProps> = ({
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
-  const internalPresence = useAnimatedPresence(animated ? open : false, { exitMs });
+  const internalPresence = useAnimatedPresence(
+    externalPhase === undefined && animated ? open : false,
+    { exitMs },
+  );
 
   const hasAnimation = externalPhase !== undefined || animated;
   const phase: AnimationPhase =

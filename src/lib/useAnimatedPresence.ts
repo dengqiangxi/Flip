@@ -52,6 +52,66 @@ export function computeNextPresencePhase(
 }
 
 /**
+ * Reactive hook tracking explicit reduceMotion prop, `[data-reduce-motion="true"]`,
+ * and live OS `prefers-reduced-motion: reduce` media query changes without reload.
+ */
+export function useReducedMotion(explicit?: boolean): boolean {
+  const [, setVersion] = useState(0);
+
+  useEffect(() => {
+    if (explicit === true) return;
+
+    const triggerUpdate = () => {
+      setVersion((v) => v + 1);
+    };
+
+    let mql: MediaQueryList | null = null;
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      try {
+        mql = window.matchMedia('(prefers-reduced-motion: reduce)');
+        if (typeof mql.addEventListener === 'function') {
+          mql.addEventListener('change', triggerUpdate);
+        } else if (typeof mql.addListener === 'function') {
+          mql.addListener(triggerUpdate);
+        }
+      } catch {
+        mql = null;
+      }
+    }
+
+    let observer: MutationObserver | null = null;
+    if (
+      typeof MutationObserver === 'function' &&
+      typeof document !== 'undefined' &&
+      document.documentElement
+    ) {
+      observer = new MutationObserver(triggerUpdate);
+      observer.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['data-reduce-motion'],
+      });
+    }
+
+    return () => {
+      if (mql) {
+        try {
+          if (typeof mql.removeEventListener === 'function') {
+            mql.removeEventListener('change', triggerUpdate);
+          } else if (typeof mql.removeListener === 'function') {
+            mql.removeListener(triggerUpdate);
+          }
+        } catch {
+          // Ignore cleanup errors in synthetic environments
+        }
+      }
+      observer?.disconnect();
+    };
+  }, [explicit]);
+
+  return isReducedMotionActive(explicit);
+}
+
+/**
  * Zero-dependency presence hook enabling enter/exit transitions without unmounting
  * before exit animation completes, with synchronous bypass when reduceMotion is active (v0.6.1 M3).
  */
@@ -60,7 +120,7 @@ export function useAnimatedPresence(
   options?: AnimatedPresenceOptions,
 ): AnimatedPresenceState {
   const exitMs = options?.exitMs ?? 140;
-  const reduced = isReducedMotionActive(options?.reduceMotion);
+  const reduced = useReducedMotion(options?.reduceMotion);
 
   const [phase, setPhase] = useState<AnimationPhase>(() =>
     open ? (reduced ? 'open' : 'entering') : 'closed',

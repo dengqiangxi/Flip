@@ -43,6 +43,7 @@ export const ApprovalDrawer: React.FC<ApprovalDrawerProps> = ({
       onClose={onClose}
       modal
       ariaLabel={t('aiOps.drawerTitle')}
+      className="anim-drawer"
       style={{
         position: 'fixed',
         top: 42,

@@ -62,7 +62,7 @@ import type {
   TmuxWorkspaceRestoreRef,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
-import { Dialog } from './ui/Dialog';
+import { Dialog, Drawer } from './ui/Dialog';
 import {
   ackTerminalOutput,
   buildFaultHandoff,
@@ -1466,26 +1466,6 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     },
   );
 
-  // Dismiss ephemeral PF popover on Escape or outside click (bound strictly to logical open state)
-  useEffect(() => {
-    if (!ephemeralPfOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        setEphemeralPfOpen(false);
-      }
-    };
-    const onMouseDown = () => {
-      setEphemeralPfOpen(false);
-    };
-    window.addEventListener('keydown', onKey, true);
-    window.addEventListener('mousedown', onMouseDown);
-    return () => {
-      window.removeEventListener('keydown', onKey, true);
-      window.removeEventListener('mousedown', onMouseDown);
-    };
-  }, [ephemeralPfOpen]);
-
   const inlineSftpPresence = useAnimatedPresence(
     Boolean(inlineSftpOpen && sessionInfo?.kind === 'ssh' && sessionInfo?.hostId),
     { exitMs: 160, reduceMotion: settings.appearance.reduceMotion },
@@ -1540,6 +1520,12 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   const [lensCardBlockId, setLensCardBlockId] = useState<string | null>(null);
   const [lensCardDetail, setLensCardDetail] = useState<CommandBlockDetail | null>(null);
   const [lensCardLoading, setLensCardLoading] = useState(false);
+  const lensCardPresence = useAnimatedPresence(Boolean(lensCardBlockId), {
+    exitMs: 160,
+    reduceMotion: settings.appearance.reduceMotion,
+  });
+  const retainedLensCardBlockId = useRetainedValue(lensCardBlockId, lensCardPresence.mounted);
+  const retainedLensCardDetail = useRetainedValue(lensCardDetail, lensCardPresence.mounted);
   const lensReqSeqRef = useRef(0);
   const blockDetailCacheRef = useRef<Map<string, CommandBlockDetail>>(new Map());
   const [resolvedBlockOutputs, setResolvedBlockOutputs] = useState<
@@ -2789,16 +2775,9 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   useEffect(() => {
     if (!termCtxMenu) return;
     const close = () => setTermCtxMenu(null);
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') close();
-    };
-    window.addEventListener('click', close);
     window.addEventListener('blur', close);
-    window.addEventListener('keydown', onKey);
     return () => {
-      window.removeEventListener('click', close);
       window.removeEventListener('blur', close);
-      window.removeEventListener('keydown', onKey);
     };
   }, [termCtxMenu]);
 
@@ -3723,17 +3702,21 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       )}
 
       {termCtxMenuPresence.mounted && retainedTermCtxMenu && (
-        <div
-          className={`ui-ctx-menu anim-popover is-${termCtxMenuPresence.phase}`}
-          aria-hidden={termCtxMenuPresence.phase === 'exiting' ? 'true' : undefined}
+        <Drawer
+          open={Boolean(termCtxMenu)}
+          externalPhase={termCtxMenuPresence.phase}
+          onClose={() => setTermCtxMenu(null)}
+          modal={false}
+          closeOnClickOutside
+          autoFocus={false}
+          restoreFocus={false}
+          ariaLabel={sessionInfo?.title || 'Terminal'}
+          className="ui-ctx-menu anim-popover"
           style={{
             left: retainedTermCtxMenu.x,
             top: retainedTermCtxMenu.y,
             minWidth: 204,
-            pointerEvents: termCtxMenuPresence.phase === 'exiting' ? 'none' : undefined,
           }}
-          onMouseDown={(e) => e.stopPropagation()}
-          onClick={(e) => e.stopPropagation()}
         >
           <button
             type="button"
@@ -3977,7 +3960,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               <span className="ctx-item-label"><Unlink size={12} /> {t('tmux.detach')}</span>
             </button>
           )}
-        </div>
+        </Drawer>
       )}
 
       {promptJumpFlash && isTabActive && (
@@ -4359,11 +4342,17 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       )}
 
       {timelinePresence.mounted && (
-        <div
-          className={`pane-blocks-drawer anim-drawer is-${timelinePresence.phase}`}
-          aria-hidden={timelinePresence.phase === 'exiting' ? 'true' : undefined}
-          style={{ pointerEvents: timelinePresence.phase === 'exiting' ? 'none' : undefined }}
-          onMouseDown={(e) => e.stopPropagation()}
+        <Drawer
+          open={timelineOpen}
+          externalPhase={timelinePresence.phase}
+          onClose={() => {
+            setTimelineOpen(false);
+            setCompareMode(false);
+            setCompareBlockIds([]);
+          }}
+          modal={false}
+          ariaLabel={t('pane.timeline')}
+          className="pane-blocks-drawer anim-drawer"
         >
           <div className="conn-log-header" style={{ gap: 6, flexWrap: 'wrap' }}>
             <strong>
@@ -4720,20 +4709,22 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               })
             )}
           </div>
-        </div>
+        </Drawer>
       )}
 
-      {lensCardBlockId && (
+      {lensCardPresence.mounted && retainedLensCardBlockId && (
         <CommandLensCard
+          open={Boolean(lensCardBlockId)}
+          phase={lensCardPresence.phase}
           sessionId={sessionId}
-          detail={lensCardDetail}
+          detail={retainedLensCardDetail}
           loading={lensCardLoading}
-          fallbackRawText={extractBlockOutputWithMeta(lensCardBlockId).text}
+          fallbackRawText={extractBlockOutputWithMeta(retainedLensCardBlockId).text}
           t={t}
           onNotify={onNotify}
           onFaultHandoff={
             onFaultHandoff || onExplainError
-              ? (blockId) => void handleBlockFaultHandoff(blockId, lensCardDetail?.block)
+              ? (blockId) => void handleBlockFaultHandoff(blockId, retainedLensCardDetail?.block)
               : undefined
           }
           onCopyFaultContext={(blockId) => void handleCopyBlockFaultContext(blockId)}
@@ -5066,11 +5057,13 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       )}
 
       {logsDrawerPresence.mounted && isSsh && (
-        <div
-          className={`pane-blocks-drawer anim-drawer is-${logsDrawerPresence.phase}`}
-          aria-hidden={logsDrawerPresence.phase === 'exiting' ? 'true' : undefined}
-          style={{ pointerEvents: logsDrawerPresence.phase === 'exiting' ? 'none' : undefined }}
-          onMouseDown={(e) => e.stopPropagation()}
+        <Drawer
+          open={logsOpen && isSsh}
+          externalPhase={logsDrawerPresence.phase}
+          onClose={() => setLogsOpen(false)}
+          modal={false}
+          ariaLabel={t('pane.logs')}
+          className="pane-blocks-drawer anim-drawer"
         >
           <div className="conn-log-header">
             <strong>
@@ -5097,7 +5090,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               </div>
             ))}
           </div>
-        </div>
+        </Drawer>
       )}
 
       {isEnded && (
@@ -5290,13 +5283,15 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                   </span>
                 </button>
                 {ephemeralPfPresence.mounted && (
-                  <div
-                    className={`ephemeral-pf-popover anim-popover is-above is-${ephemeralPfPresence.phase}`}
-                    aria-hidden={ephemeralPfPresence.phase === 'exiting' ? 'true' : undefined}
-                    style={{
-                      pointerEvents: ephemeralPfPresence.phase === 'exiting' ? 'none' : undefined,
-                    }}
-                    onMouseDown={(e) => e.stopPropagation()}
+                  <Drawer
+                    open={ephemeralPfOpen}
+                    externalPhase={ephemeralPfPresence.phase}
+                    onClose={() => setEphemeralPfOpen(false)}
+                    modal={false}
+                    closeOnClickOutside
+                    autoFocus={false}
+                    ariaLabel={t('pf.ephemeralTitle')}
+                    className="ephemeral-pf-popover anim-popover is-above"
                   >
                     <div className="ephemeral-pf-popover-hdr">
                       <strong>{t('pf.ephemeralTitle')}</strong>
@@ -5368,7 +5363,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                         );
                       })}
                     </div>
-                  </div>
+                  </Drawer>
                 )}
               </div>
             )}

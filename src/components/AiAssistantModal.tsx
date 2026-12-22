@@ -250,8 +250,6 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
     };
   }, [open, aiEnabled, activeHandoff, selection, question, contextPayload]);
 
-  if (!open) return null;
-
   const buildAttachedToolResults = (
     outputs?: ExternalMcpToolCallResult[],
   ): AiToolResultInput[] =>

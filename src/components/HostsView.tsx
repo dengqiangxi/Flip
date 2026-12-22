@@ -60,7 +60,8 @@ import {
   validateClientTmuxSocketName,
 } from '../lib/tmuxHelpers';
 import type { I18nKey } from '../lib/i18n';
-import { Dialog } from './ui/Dialog';
+import { Dialog, Drawer } from './ui/Dialog';
+import { useAnimatedPresence, useRetainedValue } from '../lib/useAnimatedPresence';
 import {
   applyGroupDefaultsToMembers,
   applySshConfigImport,
@@ -1020,18 +1021,16 @@ export const HostsView: React.FC<HostsViewProps> = ({
     }
   };
 
-  // Close floating host context menu on outside click / Escape
+  const hostCtxMenuPresence = useAnimatedPresence(Boolean(contextMenu), { exitMs: 140 });
+  const retainedContextMenu = useRetainedValue(contextMenu, hostCtxMenuPresence.mounted);
+
+  // Close floating host context menu on window blur (Escape and click-outside handled by overlayStack)
   useEffect(() => {
     if (!contextMenu) return;
-    const onClose = () => setContextMenu(null);
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setContextMenu(null);
-    };
-    window.addEventListener('mousedown', onClose);
-    window.addEventListener('keydown', onKey);
+    const onBlur = () => setContextMenu(null);
+    window.addEventListener('blur', onBlur);
     return () => {
-      window.removeEventListener('mousedown', onClose);
-      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('blur', onBlur);
     };
   }, [contextMenu]);
 
@@ -4173,17 +4172,24 @@ export const HostsView: React.FC<HostsViewProps> = ({
       )}
 
       {/* Floating Right-Click Context Menu on Host Rows */}
-      {contextMenu && (
-        <div
-          className="context-menu-popover"
-          style={{ left: contextMenu.x, top: contextMenu.y }}
-          onMouseDown={(e) => e.stopPropagation()}
+      {hostCtxMenuPresence.mounted && retainedContextMenu && (
+        <Drawer
+          open={Boolean(contextMenu)}
+          externalPhase={hostCtxMenuPresence.phase}
+          onClose={() => setContextMenu(null)}
+          modal={false}
+          closeOnClickOutside
+          autoFocus={false}
+          restoreFocus={false}
+          ariaLabel={retainedContextMenu.host.label}
+          className="context-menu-popover anim-popover"
+          style={{ left: retainedContextMenu.x, top: retainedContextMenu.y }}
         >
           <button
             type="button"
             className="context-menu-item"
             onClick={() => {
-              const target = contextMenu.host;
+              const target = retainedContextMenu.host;
               setContextMenu(null);
               onConnectHost(target);
             }}
@@ -4195,7 +4201,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
             type="button"
             className="context-menu-item"
             onClick={() => {
-              const target = contextMenu.host;
+              const target = retainedContextMenu.host;
               setContextMenu(null);
               onOpenSftpHost(target);
             }}
@@ -4208,7 +4214,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
               type="button"
               className="context-menu-item"
               onClick={() => {
-                const target = contextMenu.host;
+                const target = retainedContextMenu.host;
                 setContextMenu(null);
                 onOpenTmuxHost(target);
               }}
@@ -4222,7 +4228,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
             type="button"
             className="context-menu-item"
             onClick={() => {
-              const target = contextMenu.host;
+              const target = retainedContextMenu.host;
               setContextMenu(null);
               void openEditHostModal(target);
             }}
@@ -4234,7 +4240,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
             type="button"
             className="context-menu-item"
             onClick={() => {
-              const target = contextMenu.host;
+              const target = retainedContextMenu.host;
               setContextMenu(null);
               void openEditHostModal(target, true);
             }}
@@ -4250,8 +4256,8 @@ export const HostsView: React.FC<HostsViewProps> = ({
           <div className="context-menu-group-scroll">
             <button
               type="button"
-              className={`context-menu-item ${!contextMenu.host.groupId ? 'is-current' : ''}`}
-              onClick={() => void handleMoveHostsToGroup([contextMenu.host.id], null)}
+              className={`context-menu-item ${!retainedContextMenu.host.groupId ? 'is-current' : ''}`}
+              onClick={() => void handleMoveHostsToGroup([retainedContextMenu.host.id], null)}
             >
               <span>{t('hosts.ungrouped')}</span>
             </button>
@@ -4259,9 +4265,9 @@ export const HostsView: React.FC<HostsViewProps> = ({
               <button
                 key={g.id}
                 type="button"
-                className={`context-menu-item ${contextMenu.host.groupId === g.id ? 'is-current' : ''}`}
+                className={`context-menu-item ${retainedContextMenu.host.groupId === g.id ? 'is-current' : ''}`}
                 style={{ paddingLeft: 12 + depth * 10 }}
-                onClick={() => void handleMoveHostsToGroup([contextMenu.host.id], g.id)}
+                onClick={() => void handleMoveHostsToGroup([retainedContextMenu.host.id], g.id)}
               >
                 <span className="truncate">
                   {depth > 0 ? '↳ ' : ''}
@@ -4275,7 +4281,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
             type="button"
             className="context-menu-item is-danger"
             onClick={() => {
-              const id = contextMenu.host.id;
+              const id = retainedContextMenu.host.id;
               setContextMenu(null);
               void handleDeleteHost(id);
             }}
@@ -4283,7 +4289,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
             <Trash2 size={13} />
             <span>{t('hosts.delete')}</span>
           </button>
-        </div>
+        </Drawer>
       )}
       <OpsKnowledgeModal
         target={knowledgeTarget}

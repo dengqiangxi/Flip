@@ -33,7 +33,8 @@ import type {
   TempProtectionUnlockStatus,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
-import { Dialog } from './ui/Dialog';
+import { Dialog, Drawer } from './ui/Dialog';
+import { useAnimatedPresence, useRetainedValue } from '../lib/useAnimatedPresence';
 import {
   getSftpTempUnlock,
   grantSftpTempUnlock,
@@ -179,20 +180,17 @@ export const SftpView: React.FC<SftpViewProps> = ({
   useEffect(() => {
     if (!remoteRowMenu) return;
     const close = () => setRemoteRowMenu(null);
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') close();
-    };
-    window.addEventListener('click', close);
     window.addEventListener('blur', close);
-    window.addEventListener('keydown', onKey);
     return () => {
-      window.removeEventListener('click', close);
       window.removeEventListener('blur', close);
-      window.removeEventListener('keydown', onKey);
     };
   }, [remoteRowMenu]);
 
   const activeSftp = sftpSessions.find((s) => s.sftpId === activeSftpId) ?? null;
+  const remoteRowMenuPresence = useAnimatedPresence(Boolean(remoteRowMenu && activeSftp), {
+    exitMs: 140,
+  });
+  const retainedRemoteRowMenu = useRetainedValue(remoteRowMenu, remoteRowMenuPresence.mounted);
   const activeSftpHost = activeSftp?.hostId
     ? (hosts.find((h) => h.id === activeSftp.hostId) ?? null)
     : null;
@@ -1586,31 +1584,38 @@ export const SftpView: React.FC<SftpViewProps> = ({
         </section>
       </div>
 
-      {remoteRowMenu && activeSftp && (
-        <div
-          className="ui-ctx-menu"
-          style={{ left: remoteRowMenu.x, top: remoteRowMenu.y, minWidth: 184 }}
-          onClick={(e) => e.stopPropagation()}
+      {remoteRowMenuPresence.mounted && retainedRemoteRowMenu && activeSftp && (
+        <Drawer
+          open={Boolean(remoteRowMenu && activeSftp)}
+          externalPhase={remoteRowMenuPresence.phase}
+          onClose={() => setRemoteRowMenu(null)}
+          modal={false}
+          closeOnClickOutside
+          autoFocus={false}
+          restoreFocus={false}
+          ariaLabel={retainedRemoteRowMenu.entry.name}
+          className="ui-ctx-menu anim-popover"
+          style={{ left: retainedRemoteRowMenu.x, top: retainedRemoteRowMenu.y, minWidth: 184 }}
         >
           <button
             type="button"
             className="ui-ctx-item"
             disabled={busy}
             onClick={() => {
-              const target = remoteRowMenu.entry;
+              const target = retainedRemoteRowMenu.entry;
               setRemoteRowMenu(null);
               void handleDownload(target);
             }}
           >
             <span className="ctx-item-label"><Download size={12} /> {t('sftp.download')}</span>
           </button>
-          {!remoteRowMenu.entry.isDir && (
+          {!retainedRemoteRowMenu.entry.isDir && (
             <>
               <button
                 type="button"
                 className="ui-ctx-item"
                 onClick={() => {
-                  const target = remoteRowMenu.entry;
+                  const target = retainedRemoteRowMenu.entry;
                   setRemoteRowMenu(null);
                   setEditorTarget({ sftpId: activeSftp.sftpId, remotePath: target.path });
                 }}
@@ -1621,7 +1626,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
                 type="button"
                 className="ui-ctx-item"
                 onClick={() => {
-                  const target = remoteRowMenu.entry;
+                  const target = retainedRemoteRowMenu.entry;
                   setRemoteRowMenu(null);
                   void handlePrepareEdit(target);
                 }}
@@ -1635,7 +1640,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
             type="button"
             className="ui-ctx-item"
             onClick={() => {
-              const target = remoteRowMenu.entry;
+              const target = retainedRemoteRowMenu.entry;
               setRemoteRowMenu(null);
               void handleRename(target);
             }}
@@ -1646,7 +1651,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
             type="button"
             className="ui-ctx-item"
             onClick={() => {
-              const target = remoteRowMenu.entry;
+              const target = retainedRemoteRowMenu.entry;
               setRemoteRowMenu(null);
               void handleChmod(target);
             }}
@@ -1658,14 +1663,14 @@ export const SftpView: React.FC<SftpViewProps> = ({
             type="button"
             className="ui-ctx-item is-danger"
             onClick={() => {
-              const target = remoteRowMenu.entry;
+              const target = retainedRemoteRowMenu.entry;
               setRemoteRowMenu(null);
               void handleDelete(target);
             }}
           >
             <span className="ctx-item-label"><Trash2 size={12} /> {t('sftp.delete')}</span>
           </button>
-        </div>
+        </Drawer>
       )}
 
       {/* Active External Editor Handles (with live Auto-Sync watch toggle) */}

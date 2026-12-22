@@ -44,8 +44,6 @@ export const HistoryModal: React.FC<HistoryModalProps> = ({
     return () => window.clearTimeout(timer);
   }, [open, query]);
 
-  if (!open) return null;
-
   const handleDelete = async (id: string) => {
     await deleteCommandHistoryEntry(id);
     setItems((prev) => prev.filter((x) => x.id !== id));
