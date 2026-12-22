@@ -30,6 +30,9 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Lint accessibility (jsx-a11y)
+        run: npm run lint
+
       - name: Typecheck
         run: npm run typecheck
 
@@ -63,3 +66,6 @@ jobs:
 
       - name: Run workspace unit & integration tests
         run: cargo test --workspace
+
+      - name: Verify macOS packaging strips fresh and cached binaries
+        run: bash scripts/test-macos-release.sh
