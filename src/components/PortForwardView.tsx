@@ -7,6 +7,7 @@ import type {
   PortForwardState,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import { Dialog } from './ui/Dialog';
 import {
   clipboardWriteText,
   deletePfRule,
@@ -367,10 +368,14 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
       )}
 
       {modalOpen && (
-        <div className="modal-backdrop" onMouseDown={() => setModalOpen(false)}>
-          <div className="modal-card" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          onClose={() => setModalOpen(false)}
+          ariaLabelledBy="pf-new-rule-modal-title"
+          cardClassName="modal-card"
+        >
             <div className="modal-header">
-              <h3>{t('pf.newRule')}</h3>
+              <h3 id="pf-new-rule-modal-title">{t('pf.newRule')}</h3>
               <button className="icon-btn" onClick={() => setModalOpen(false)}>
                 <X size={14} />
               </button>
@@ -467,8 +472,7 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
                 </button>
               </div>
             </form>
-          </div>
-        </div>
+        </Dialog>
       )}
     </div>
   );

@@ -7,6 +7,7 @@ import type {
   TempProtectionUnlockStatus,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import { Dialog } from './ui/Dialog';
 import {
   getSftpTempUnlock,
   grantSftpTempUnlock,
@@ -335,18 +336,11 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
         if (!effectiveReadOnly) {
           void handleSave(false);
         }
-      } else if (e.key === 'Escape') {
-        e.preventDefault();
-        if (confirmDiscard) {
-          setConfirmDiscard(false);
-        } else {
-          attemptClose();
-        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleSave, attemptClose, confirmDiscard, effectiveReadOnly]);
+  }, [handleSave, effectiveReadOnly]);
 
   const handleKeyDownInEditor = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (effectiveReadOnly) return;
@@ -375,11 +369,19 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
     !sftpUnlock;
 
   return (
-    <div className="modal-backdrop" onMouseDown={attemptClose}>
-      <div
-        className="modal-card sftp-editor-modal"
-        onMouseDown={(e) => e.stopPropagation()}
-      >
+    <Dialog
+      open
+      onClose={() => {
+        if (confirmDiscard) {
+          setConfirmDiscard(false);
+        } else {
+          attemptClose();
+        }
+      }}
+      ariaLabel={fileName}
+      cardClassName="modal-card sftp-editor-modal"
+      allowTabPassThrough={!effectiveReadOnly}
+    >
         <div className="modal-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
             <strong className="truncate">{fileName}</strong>
@@ -664,7 +666,6 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
             </div>
           )}
         </div>
-      </div>
-    </div>
+    </Dialog>
   );
 };

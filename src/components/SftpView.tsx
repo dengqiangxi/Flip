@@ -33,6 +33,7 @@ import type {
   TempProtectionUnlockStatus,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import { Dialog } from './ui/Dialog';
 import {
   getSftpTempUnlock,
   grantSftpTempUnlock,
@@ -1758,11 +1759,16 @@ export const SftpView: React.FC<SftpViewProps> = ({
 
       {/* In-app SFTP Action Modal (mkdir / rename / chmod / delete / batchDelete) */}
       {actionDialog && (
-        <div className="modal-backdrop" onMouseDown={() => setActionDialog(null)}>
-          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          role={actionDialog.kind === 'delete' || actionDialog.kind === 'batchDelete' ? 'alertdialog' : 'dialog'}
+          onClose={() => setActionDialog(null)}
+          ariaLabelledBy="sftp-action-modal-title"
+          cardClassName="modal-card modal-sm"
+        >
             <form onSubmit={(e) => void handleConfirmActionDialog(e)}>
               <div className="modal-header">
-                <h3>
+                <h3 id="sftp-action-modal-title">
                   {actionDialog.kind === 'mkdir'
                     ? t('sftp.mkdir')
                     : actionDialog.kind === 'rename'
@@ -1835,19 +1841,19 @@ export const SftpView: React.FC<SftpViewProps> = ({
                 </button>
               </div>
             </form>
-          </div>
-        </div>
+        </Dialog>
       )}
 
       {/* Pre-Transfer Conflict Resolution Modal */}
       {pendingConflictTransfer && (
-        <div
-          className="modal-backdrop"
-          onMouseDown={() => setPendingConflictTransfer(null)}
+        <Dialog
+          open
+          onClose={() => setPendingConflictTransfer(null)}
+          ariaLabelledBy="sftp-conflict-transfer-title"
+          cardClassName="modal-card"
         >
-          <div className="modal-card" onMouseDown={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <h3>{t('sftp.conflictModalTitle')}</h3>
+              <h3 id="sftp-conflict-transfer-title">{t('sftp.conflictModalTitle')}</h3>
               <button
                 type="button"
                 className="icon-btn"
@@ -1936,16 +1942,20 @@ export const SftpView: React.FC<SftpViewProps> = ({
                 {t('sftp.conflictOverwrite')}
               </button>
             </div>
-          </div>
-        </div>
+        </Dialog>
       )}
 
       {/* Explicit Risk Confirmation Modal (Dev/Staging non-atomic fallback or non-Prod ownership change) */}
       {riskConfirm && (
-        <div className="modal-backdrop" onMouseDown={() => setRiskConfirm(null)}>
-          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          role="alertdialog"
+          onClose={() => setRiskConfirm(null)}
+          ariaLabelledBy="sftp-risk-confirm-title"
+          cardClassName="modal-card modal-sm"
+        >
             <div className="modal-header">
-              <h3 className="text-danger">
+              <h3 id="sftp-risk-confirm-title" className="text-danger">
                 {riskConfirm.kind === 'fallback'
                   ? t('sftp.riskFallbackTitle')
                   : t('sftp.riskOwnershipTitle')}
@@ -1984,16 +1994,20 @@ export const SftpView: React.FC<SftpViewProps> = ({
                 {t('sftp.riskProceed')}
               </button>
             </div>
-          </div>
-        </div>
+        </Dialog>
       )}
 
       {/* External Editor Conflict Modal */}
       {conflictEdit && (
-        <div className="modal-backdrop" onMouseDown={() => setConflictEdit(null)}>
-          <div className="modal-card" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          role="alertdialog"
+          onClose={() => setConflictEdit(null)}
+          ariaLabelledBy="sftp-conflict-edit-title"
+          cardClassName="modal-card"
+        >
             <div className="modal-header">
-              <h3>{t('sftp.conflictTitle')}</h3>
+              <h3 id="sftp-conflict-edit-title">{t('sftp.conflictTitle')}</h3>
             </div>
             <div className="modal-body">
               <p>{t('sftp.conflictDesc')}</p>
@@ -2013,8 +2027,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
                 {t('sftp.forceOverwrite')}
               </button>
             </div>
-          </div>
-        </div>
+        </Dialog>
       )}
     </div>
   );

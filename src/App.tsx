@@ -45,6 +45,7 @@ import type {
   WorkspacePresetRecord,
 } from './types';
 import { createTranslator } from './lib/i18n';
+import { Dialog } from './components/ui/Dialog';
 import {
   applyApprovalSnapshot,
   enqueueMcpApproval,
@@ -6062,10 +6063,15 @@ export const App: React.FC = () => {
       })()}
 
       {privateStopRecSessionId && (
-        <div className="modal-backdrop" onMouseDown={() => setPrivateStopRecSessionId(null)}>
-          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          role="alertdialog"
+          onClose={() => setPrivateStopRecSessionId(null)}
+          ariaLabelledBy="private-stop-rec-title"
+          cardClassName="modal-card modal-sm"
+        >
             <div className="modal-header">
-              <h3>{t('pane.privateModeStopRecTitle')}</h3>
+              <h3 id="private-stop-rec-title">{t('pane.privateModeStopRecTitle')}</h3>
             </div>
             <div className="modal-body">
               <div className="warn-box">{t('pane.privateModeStopRecBody')}</div>
@@ -6101,15 +6107,19 @@ export const App: React.FC = () => {
                 {t('pane.privateModeDeletePrior')}
               </button>
             </div>
-          </div>
-        </div>
+        </Dialog>
       )}
 
       {broadcastProdConfirmTabId && (
-        <div className="modal-backdrop" onMouseDown={() => setBroadcastProdConfirmTabId(null)}>
-          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          role="alertdialog"
+          onClose={() => setBroadcastProdConfirmTabId(null)}
+          ariaLabelledBy="broadcast-prod-confirm-title"
+          cardClassName="modal-card modal-sm"
+        >
             <div className="modal-header">
-              <h3 className="text-danger">{t('broadcast.prodWarnTitle')}</h3>
+              <h3 id="broadcast-prod-confirm-title" className="text-danger">{t('broadcast.prodWarnTitle')}</h3>
             </div>
             <div className="modal-body">
               <div className="warn-box">{t('broadcast.prodWarnBody')}</div>
@@ -6135,13 +6145,16 @@ export const App: React.FC = () => {
                 {t('broadcast.confirmEnable')}
               </button>
             </div>
-          </div>
-        </div>
+        </Dialog>
       )}
 
       {savePresetOpen && (
-        <div className="modal-backdrop" onMouseDown={() => setSavePresetOpen(false)}>
-          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          onClose={() => setSavePresetOpen(false)}
+          ariaLabelledBy="save-preset-modal-title"
+          cardClassName="modal-card modal-sm"
+        >
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -6149,7 +6162,7 @@ export const App: React.FC = () => {
               }}
             >
               <div className="modal-header">
-                <h3>{t('presets.saveCurrent')}</h3>
+                <h3 id="save-preset-modal-title">{t('presets.saveCurrent')}</h3>
               </div>
               <div className="modal-body form-grid">
                 <label className="form-row">
@@ -6180,15 +6193,19 @@ export const App: React.FC = () => {
                 </button>
               </div>
             </form>
-          </div>
-        </div>
+        </Dialog>
       )}
 
       {confirmCloseReq && (
-        <div className="modal-backdrop" onMouseDown={() => setConfirmCloseReq(null)}>
-          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          role="alertdialog"
+          onClose={() => setConfirmCloseReq(null)}
+          ariaLabelledBy="confirm-close-modal-title"
+          cardClassName="modal-card modal-sm"
+        >
             <div className="modal-header">
-              <h3>{t('closeGuard.title')}</h3>
+              <h3 id="confirm-close-modal-title">{t('closeGuard.title')}</h3>
             </div>
             <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
               <p className="muted-text" style={{ margin: 0, fontSize: 12.5 }}>
@@ -6246,8 +6263,7 @@ export const App: React.FC = () => {
                 {confirmCloseReq.isQuit ? t('closeGuard.confirmQuit') : t('closeGuard.confirm')}
               </button>
             </div>
-          </div>
-        </div>
+        </Dialog>
       )}
 
       {trzszProgress && (

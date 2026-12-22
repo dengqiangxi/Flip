@@ -30,6 +30,7 @@ import type {
   ThemeDefinition,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import { Dialog } from './ui/Dialog';
 import {
   deleteEmptySessionLogs,
   deleteRecordingGroup,
@@ -1449,11 +1450,15 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
       </div>
 
       {renameModal && (
-        <div className="modal-backdrop" onMouseDown={() => setRenameModal(null)}>
-          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          onClose={() => setRenameModal(null)}
+          ariaLabelledBy="logs-rename-modal-title"
+          cardClassName="modal-card modal-sm"
+        >
             <form onSubmit={(e) => void handleRename(e)}>
               <div className="modal-header">
-                <h3>
+                <h3 id="logs-rename-modal-title">
                   {renameModal.kind === 'group' ? t('logs.renameGroupTitle') : t('logs.renameTitle')}
                 </h3>
                 <button type="button" className="icon-btn" onClick={() => setRenameModal(null)}>
@@ -1480,16 +1485,19 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
                 </button>
               </div>
             </form>
-          </div>
-        </div>
+        </Dialog>
       )}
 
       {exportModal && (
-        <div className="modal-backdrop" onMouseDown={() => setExportModal(null)}>
-          <div className="modal-card" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          onClose={() => setExportModal(null)}
+          ariaLabelledBy="logs-export-modal-title"
+          cardClassName="modal-card"
+        >
             <form onSubmit={(e) => void handleExport(e)}>
               <div className="modal-header">
-                <h3>
+                <h3 id="logs-export-modal-title">
                   {exportModal.kind === 'group' ? t('logs.exportHtml') : t('logs.exportCast')}
                 </h3>
                 <button type="button" className="icon-btn" onClick={() => setExportModal(null)}>
@@ -1522,15 +1530,19 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
                 </button>
               </div>
             </form>
-          </div>
-        </div>
+        </Dialog>
       )}
 
       {deleteTarget && (
-        <div className="modal-backdrop" onMouseDown={() => setDeleteTarget(null)}>
-          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          role="alertdialog"
+          onClose={() => setDeleteTarget(null)}
+          ariaLabelledBy="logs-delete-modal-title"
+          cardClassName="modal-card modal-sm"
+        >
             <div className="modal-header">
-              <h3>{t('hosts.delete')}</h3>
+              <h3 id="logs-delete-modal-title">{t('hosts.delete')}</h3>
             </div>
             <div className="modal-body">
               {deleteTarget.kind === 'group' ? (
@@ -1557,15 +1569,19 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
                 {t('hosts.delete')}
               </button>
             </div>
-          </div>
-        </div>
+        </Dialog>
       )}
 
       {cleanEmptyOpen && (
-        <div className="modal-backdrop" onMouseDown={() => setCleanEmptyOpen(false)}>
-          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          role="alertdialog"
+          onClose={() => setCleanEmptyOpen(false)}
+          ariaLabelledBy="logs-clean-empty-modal-title"
+          cardClassName="modal-card modal-sm"
+        >
             <div className="modal-header">
-              <h3>{t('logs.cleanEmpty')}</h3>
+              <h3 id="logs-clean-empty-modal-title">{t('logs.cleanEmpty')}</h3>
             </div>
             <div className="modal-body">
               <p className="muted-text" style={{ margin: 0, fontSize: 12.5 }}>
@@ -1580,8 +1596,7 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
                 {t('logs.cleanEmpty')}
               </button>
             </div>
-          </div>
-        </div>
+        </Dialog>
       )}
     </div>
   );

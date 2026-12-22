@@ -20,6 +20,7 @@ import type {
   RuntimeDiffRecord,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import { Dialog } from './ui/Dialog';
 import {
   clusterListMcpPendingVerifies,
   clusterListMcpRollbacks,
@@ -689,11 +690,15 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
 
       {/* Runtime Redacted Diff Modal */}
       {activeDiff && (
-        <div className="modal-backdrop" onMouseDown={() => setActiveDiff(null)}>
-          <div className="modal-card modal-card-lg" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          onClose={() => setActiveDiff(null)}
+          ariaLabelledBy="ai-ops-diff-title"
+          cardClassName="modal-card modal-card-lg"
+        >
             <div className="modal-header">
               <div>
-                <h3 style={{ margin: 0 }}>{t('aiOps.diffTitle')}</h3>
+                <h3 id="ai-ops-diff-title" style={{ margin: 0 }}>{t('aiOps.diffTitle')}</h3>
                 <div className="muted-text" style={{ fontSize: 12, marginTop: 2 }}>
                   {activeDiff.targetLabel} · <code>{activeDiff.remotePath}</code> (+{activeDiff.addedLines} / -{activeDiff.removedLines})
                 </div>
@@ -706,16 +711,22 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
               <div className="muted-text" style={{ fontSize: 11.5 }}>{t('aiOps.diffMemoryNotice')}</div>
               <RichDiffViewer diffText={activeDiff.diffText} t={t} maxHeight={460} />
             </div>
-          </div>
-        </div>
+        </Dialog>
       )}
 
       {/* Explicit 2-step Human Takeover MCP Rollback Modal (P1-6) */}
       {takeoverTarget && (
-        <div className="modal-backdrop" onMouseDown={() => !takeoverBusy && setTakeoverTarget(null)}>
-          <div className="modal-card" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          role="alertdialog"
+          onClose={() => !takeoverBusy && setTakeoverTarget(null)}
+          closeOnBackdrop={!takeoverBusy}
+          closeOnEscape={!takeoverBusy}
+          ariaLabelledBy="ai-ops-takeover-title"
+          cardClassName="modal-card"
+        >
             <div className="modal-header">
-              <h3 style={{ margin: 0 }}>{t('aiOps.takeoverTitle')}</h3>
+              <h3 id="ai-ops-takeover-title" style={{ margin: 0 }}>{t('aiOps.takeoverTitle')}</h3>
             </div>
             <div className="modal-body form-grid">
               <div className="err-box">{t('aiOps.takeoverWarn')}</div>
@@ -787,8 +798,7 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
                 {takeoverBusy ? '...' : t('aiOps.takeoverConfirm')}
               </button>
             </div>
-          </div>
-        </div>
+        </Dialog>
       )}
     </div>
   );

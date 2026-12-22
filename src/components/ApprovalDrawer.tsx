@@ -3,6 +3,7 @@ import { ShieldAlert, X } from 'lucide-react';
 import type { McpApprovalDecision, McpApprovalRequest } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import { computeApprovalRemainingSecs } from '../lib/mcpApproval';
+import { Drawer } from './ui/Dialog';
 
 interface ApprovalDrawerProps {
   open: boolean;
@@ -35,10 +36,12 @@ export const ApprovalDrawer: React.FC<ApprovalDrawerProps> = ({
     return () => window.clearInterval(id);
   }, [open, queue.length]);
 
-  if (!open) return null;
-
   return (
-    <div
+    <Drawer
+      open={open}
+      onClose={onClose}
+      modal
+      ariaLabel={t('aiOps.drawerTitle')}
       style={{
         position: 'fixed',
         top: 42,
@@ -55,8 +58,6 @@ export const ApprovalDrawer: React.FC<ApprovalDrawerProps> = ({
         flexDirection: 'column',
         overflow: 'hidden',
       }}
-      role="dialog"
-      aria-label={t('aiOps.drawerTitle')}
     >
       <div
         style={{
@@ -205,6 +206,6 @@ export const ApprovalDrawer: React.FC<ApprovalDrawerProps> = ({
           })
         )}
       </div>
-    </div>
+    </Drawer>
   );
 };
