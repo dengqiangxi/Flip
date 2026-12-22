@@ -11,7 +11,7 @@ import type {
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import { listCustomLensTemplates, testCustomLens } from '../lib/ipc';
-import { Switch } from './ui/Controls';
+import { IconButton, SettingRow, Switch } from './ui/Controls';
 
 interface CustomLensesSettingsPanelProps {
   rules: CustomLensRule[];
@@ -372,6 +372,7 @@ export const CustomLensesSettingsPanel: React.FC<CustomLensesSettingsPanelProps>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <Switch
                   checked={r.enabled}
+                  ariaLabel={`${r.name || r.id}`}
                   onChange={(v) => void handleToggleRule(r.id, v)}
                 />
                 <button
@@ -381,13 +382,13 @@ export const CustomLensesSettingsPanel: React.FC<CustomLensesSettingsPanelProps>
                 >
                   Edit
                 </button>
-                <button
-                  type="button"
+                <IconButton
                   className="btn-ghost btn-xs text-danger"
+                  label={`${t('hosts.delete')}: ${r.name || r.id}`}
                   onClick={() => void handleDeleteRule(r.id)}
                 >
                   <Trash2 size={12} />
-                </button>
+                </IconButton>
               </div>
             </div>
           ))
@@ -432,13 +433,15 @@ export const CustomLensesSettingsPanel: React.FC<CustomLensesSettingsPanelProps>
                 <option value="json_array">json_array</option>
               </select>
             </label>
-            <div className="info-kv" style={{ alignSelf: 'end', paddingBottom: 4 }}>
-              <span>{t('lenses.overrideBuiltin')}</span>
-              <Switch
-                checked={Boolean(editing.overrideBuiltin)}
-                onChange={(overrideBuiltin) => setEditing({ ...editing, overrideBuiltin })}
-              />
-            </div>
+            <SettingRow label={t('lenses.overrideBuiltin')} style={{ alignSelf: 'end', paddingBottom: 4 }}>
+              {(labelId) => (
+                <Switch
+                  checked={Boolean(editing.overrideBuiltin)}
+                  ariaLabelledBy={labelId}
+                  onChange={(overrideBuiltin) => setEditing({ ...editing, overrideBuiltin })}
+                />
+              )}
+            </SettingRow>
           </div>
 
           {editing.parserKind === 'regex_rows' && (
@@ -474,11 +477,13 @@ export const CustomLensesSettingsPanel: React.FC<CustomLensesSettingsPanelProps>
               <div style={{ display: 'flex', alignItems: 'center', gap: 10, paddingTop: 18 }}>
                 <Switch
                   checked={Boolean(editing.hasHeader)}
+                  ariaLabel="First line is header"
                   onChange={(hasHeader) => setEditing({ ...editing, hasHeader })}
                 />
                 <span style={{ fontSize: 12 }}>First line is header</span>
                 {editing.delimiter === 'custom' && (
                   <input
+                    aria-label="Custom delimiter"
                     style={{ width: 64 }}
                     value={editing.customDelimiter ?? '|'}
                     onChange={(e) => setEditing({ ...editing, customDelimiter: e.target.value })}

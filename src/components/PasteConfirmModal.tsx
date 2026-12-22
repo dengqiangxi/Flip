@@ -1,6 +1,7 @@
-import React, { useEffect } from 'react';
+import React from 'react';
 import type { PasteConfirmation } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import { Dialog } from './ui/Dialog';
 
 interface PasteConfirmModalProps {
   request: PasteConfirmation | null;
@@ -15,31 +16,21 @@ export const PasteConfirmModal: React.FC<PasteConfirmModalProps> = ({
   onCancel,
   onConfirm,
 }) => {
-  useEffect(() => {
-    if (!request) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onCancel();
-      } else if (e.key === 'Enter') {
-        e.preventDefault();
-        onConfirm();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [request, onCancel, onConfirm]);
-
   if (!request) return null;
 
   const preview =
     request.text.length > 600 ? `${request.text.slice(0, 600)}\n…` : request.text;
 
   return (
-    <div className="modal-backdrop" onMouseDown={onCancel}>
-      <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+    <Dialog
+      open
+      role="alertdialog"
+      onClose={onCancel}
+      ariaLabelledBy="paste-confirm-title"
+      cardClassName="modal-card modal-sm"
+    >
         <div className="modal-header">
-          <h3>{t('paste.title')}</h3>
+          <h3 id="paste-confirm-title">{t('paste.title')}</h3>
         </div>
         <div className="modal-body">
           <p className="muted-text">{t('paste.desc')}</p>
@@ -57,14 +48,13 @@ export const PasteConfirmModal: React.FC<PasteConfirmModalProps> = ({
           <pre className="paste-preview">{preview}</pre>
         </div>
         <div className="modal-footer">
-          <button className="btn-ghost" onClick={onCancel}>
+          <button type="button" className="btn-ghost" onClick={onCancel}>
             {t('paste.cancel')}
           </button>
-          <button className="btn-primary" onClick={onConfirm}>
+          <button type="button" className="btn-primary" onClick={onConfirm}>
             {t('paste.confirm')}
           </button>
         </div>
-      </div>
-    </div>
+    </Dialog>
   );
 };
