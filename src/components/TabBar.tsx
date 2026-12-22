@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { IconButton } from './ui/Controls';
 import {
   AlertTriangle,
   Bell,
@@ -238,14 +239,13 @@ export const TabBar: React.FC<TabBarProps> = ({
     >
       <div className="tabbar-left" data-tauri-drag-region>
         {sidebarCollapsed && (
-          <button
-            type="button"
-            className="icon-btn"
+          <IconButton
+            label={t('nav.expandSidebar')}
             title={t('nav.expandSidebar')}
             onClick={onToggleSidebar}
           >
             <PanelLeft size={15} strokeWidth={1.65} />
-          </button>
+          </IconButton>
         )}
         <div
           ref={stripRef}
@@ -438,14 +438,14 @@ export const TabBar: React.FC<TabBarProps> = ({
               </div>
             );
           })}
-          <button
-            type="button"
+          <IconButton
+            label={t('tab.new')}
             className="icon-btn tab-new-btn"
             title={t('tab.new')}
             onClick={onNewTab}
           >
             <Plus size={14} strokeWidth={1.8} />
-          </button>
+          </IconButton>
         </div>
       </div>
 
@@ -467,24 +467,24 @@ export const TabBar: React.FC<TabBarProps> = ({
             <Rows2 size={14} strokeWidth={1.65} />
           </button>
         {(isActiveTabSplit || broadcastMode !== 'off') && onCycleBroadcast && (
-          <button
-            type="button"
+          <IconButton
+            label={`${t('broadcast.title')} (${broadcastMode === 'all' ? t('broadcast.all') : broadcastMode === 'selected' ? t('broadcast.selected') : t('broadcast.off')})`}
             className={`icon-btn ${broadcastMode !== 'off' ? 'is-broadcast-active' : ''}`}
             title={`${t('broadcast.title')} (${broadcastMode === 'all' ? t('broadcast.all') : broadcastMode === 'selected' ? t('broadcast.selected') : t('broadcast.off')})`}
             onClick={onCycleBroadcast}
           >
             <Radio size={14} strokeWidth={1.7} />
-          </button>
+          </IconButton>
         )}
         {onToggleBatchBar && (
-          <button
-            type="button"
+          <IconButton
+            label={t('batch.shortcutHint')}
             className={`icon-btn ${batchBarOpen ? 'is-active' : ''}`}
             title={t('batch.shortcutHint')}
             onClick={onToggleBatchBar}
           >
             <Send size={13} strokeWidth={1.7} />
-          </button>
+          </IconButton>
         )}
         {(isActiveTabSplit || isActivePaneZoomed) && (
           <button
@@ -534,27 +534,33 @@ export const TabBar: React.FC<TabBarProps> = ({
           </button>
         )}
         {onTogglePipActive && (
-          <button
-            type="button"
+          <IconButton
+            label={`${t('pip.toggle')} (⌃⌘P)`}
             className={`icon-btn ${hasPip ? 'is-active' : ''}`}
             title={`${t('pip.toggle')} (⌃⌘P)`}
             onClick={onTogglePipActive}
           >
             <PictureInPicture2 size={13} strokeWidth={1.7} />
-          </button>
+          </IconButton>
         )}
         {onOpenAiAssistant && (
-          <button
-            type="button"
+          <IconButton
+            label={`${t('palette.aiAssistant')} (⌘I)`}
             className={`icon-btn ${aiEnabled ? 'is-active' : ''}`}
             title={`${t('palette.aiAssistant')} (⌘I)`}
             onClick={onOpenAiAssistant}
           >
             <Sparkles size={13} strokeWidth={1.7} />
-          </button>
+          </IconButton>
         )}
-        <button type="button" className="palette-trigger" onClick={onOpenPalette}>
-          <Search size={12} strokeWidth={1.8} />
+        <button
+          type="button"
+          className="palette-trigger"
+          aria-label={t('tab.commandPalette')}
+          title={t('tab.commandPalette')}
+          onClick={onOpenPalette}
+        >
+          <Search size={12} strokeWidth={1.8} aria-hidden="true" />
           <kbd>⌘K</kbd>
         </button>
       </div>

@@ -25,6 +25,7 @@ import type {
 import type { I18nKey } from '../lib/i18n';
 import type { AnimationPhase } from '../lib/useAnimatedPresence';
 import { Drawer } from './ui/Dialog';
+import { IconButton, InlineBanner } from './ui/Controls';
 import {
   onSftpEditSync,
   onSftpReconnected,
@@ -524,17 +525,22 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
           >
             <FolderPlus size={12} />
           </button>
-          <button
-            type="button"
+          <IconButton
+            label={t('sftp.popOut')}
             className="btn-ghost btn-xs"
             title={t('sftp.popOut')}
             onClick={onPopOutFull}
           >
             <ExternalLink size={12} />
-          </button>
-          <button type="button" className="btn-ghost btn-xs" onClick={onClose}>
+          </IconButton>
+          <IconButton
+            label={t('pane.close')}
+            title={t('pane.close')}
+            className="btn-ghost btn-xs"
+            onClick={onClose}
+          >
             <X size={13} />
-          </button>
+          </IconButton>
         </div>
       </div>
 
@@ -602,9 +608,15 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
           >
             <Folder size={11} />
           </button>
-          <button type="submit" className="btn-primary btn-xs" disabled={actionBusy || !uploadPath.trim()}>
+          <IconButton
+            type="submit"
+            label={t('sftp.uploadFile')}
+            title={t('sftp.uploadFile')}
+            className="btn-primary btn-xs"
+            disabled={actionBusy || !uploadPath.trim()}
+          >
             <Upload size={11} />
-          </button>
+          </IconButton>
         </form>
       )}
 
@@ -628,7 +640,8 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
       )}
 
       {pendingConflict && (
-        <div
+        <InlineBanner
+          tone="warn"
           className="warn-box"
           style={{
             margin: '6px 8px',
@@ -680,11 +693,12 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
               {t('sftp.cancel')}
             </button>
           </div>
-        </div>
+        </InlineBanner>
       )}
 
       {activeEdit && (
-        <div
+        <InlineBanner
+          tone="warn"
           className="warn-box"
           style={{
             margin: '6px 8px',
@@ -723,7 +737,7 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
               disabled={editBusy}
               onClick={() => void handleSaveEdit(editConflict)}
             >
-              <Save size={11} />
+              <Save size={11} aria-hidden="true" />
               <span>{editConflict ? 'Force Overwrite' : 'Save to Remote'}</span>
             </button>
             <button
@@ -735,11 +749,12 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
               Discard
             </button>
           </div>
-        </div>
+        </InlineBanner>
       )}
 
       {needsIndependentConfirm && (
-        <div
+        <InlineBanner
+          tone="warn"
           className="warn-box"
           style={{
             margin: 8,
@@ -762,7 +777,7 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
               {t('link.maxSessionsFallbackConfirm')}
             </button>
           </div>
-        </div>
+        </InlineBanner>
       )}
 
       {actionError && (

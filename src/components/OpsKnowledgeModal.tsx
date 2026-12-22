@@ -11,6 +11,7 @@ import type {
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import { Dialog } from './ui/Dialog';
+import { IconButton } from './ui/Controls';
 import {
   deleteOpsKnowledge,
   getOpsKnowledge,
@@ -145,9 +146,9 @@ export const OpsKnowledgeModal: React.FC<OpsKnowledgeModalProps> = ({ target, t,
               </div>
             </div>
           </div>
-          <button type="button" className="icon-btn" onClick={onClose}>
+          <IconButton label={t('pane.close')} title={t('pane.close')} onClick={onClose}>
             <X size={15} />
-          </button>
+          </IconButton>
         </div>
 
         <div className="modal-body form-grid" style={{ overflowY: 'auto', flex: 1 }}>

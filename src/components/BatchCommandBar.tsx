@@ -23,6 +23,7 @@ import type {
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import { clearCommandHistory, listBatchCommandHistory } from '../lib/ipc';
+import { IconButton, InlineBanner } from './ui/Controls';
 import { collectPanes } from '../state/workspace';
 import { isDangerousSnippet } from '../lib/highlighter';
 import { inferEnvFromText, inferHostEnv } from './Sidebar';
@@ -398,9 +399,11 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
             <span>{t('batch.title')}</span>
           </span>
 
-          <div className="batch-scope-seg" role="tablist">
+          <div className="batch-scope-seg" role="tablist" aria-label={t('batch.scopeLabel')}>
             <button
               type="button"
+              role="tab"
+              aria-selected={scope === 'currentSplit'}
               className={`batch-scope-btn ${scope === 'currentSplit' ? 'active' : ''}`}
               onClick={() => setScope('currentSplit')}
             >
@@ -408,6 +411,8 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={scope === 'allSsh'}
               className={`batch-scope-btn ${scope === 'allSsh' ? 'active' : ''}`}
               onClick={() => setScope('allSsh')}
             >
@@ -415,6 +420,8 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={scope === 'allTabs'}
               className={`batch-scope-btn ${scope === 'allTabs' ? 'active' : ''}`}
               onClick={() => setScope('allTabs')}
             >
@@ -422,6 +429,8 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={scope === 'custom'}
               className={`batch-scope-btn ${scope === 'custom' ? 'active' : ''}`}
               onClick={() => setScope('custom')}
             >
@@ -512,15 +521,14 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
             </button>
           )}
 
-          <button
-            type="button"
-            className="icon-btn"
+          <IconButton
+            label={t('pane.close')}
             style={{ width: 24, height: 24 }}
             title={`${t('auth.cancel')} (Esc)`}
             onClick={onClose}
           >
             <X size={13} />
-          </button>
+          </IconButton>
         </div>
       </div>
 
@@ -595,15 +603,13 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
       )}
 
       {hasMixedPrivacy && (
-        <div className="batch-warn-bar">
-          <EyeOff size={13} />
+        <InlineBanner tone="warn" className="batch-warn-bar" icon={<EyeOff size={13} />}>
           <span>{t('batch.mixedPrivateWarn')}</span>
-        </div>
+        </InlineBanner>
       )}
 
       {!hasMixedPrivacy && awaitingConfirm && (
-        <div className="batch-warn-bar">
-          <AlertTriangle size={13} />
+        <InlineBanner tone="warn" className="batch-warn-bar" icon={<AlertTriangle size={13} />}>
           <span>
             {dangerousCmd
               ? t('batch.dangerConfirmMsg')
@@ -611,7 +617,7 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
                 ? `${t('batch.prodConfirmMsg')} (${prodTargets.length} PROD / ${resolvedTargets.length})`
                 : `${t('batch.unknownConfirmMsg')} (${unknownTargets.length} UNKNOWN / ${resolvedTargets.length})`}
           </span>
-        </div>
+        </InlineBanner>
       )}
 
       <div className="batch-compose-input-row">

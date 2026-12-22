@@ -107,7 +107,7 @@ function parseEnvLines(raw: string): Array<[string, string]> {
   }
   return out;
 }
-import { Segmented, SettingRow, Switch } from './ui/Controls';
+import { InlineBanner, Segmented, SettingRow, Switch } from './ui/Controls';
 
 interface HostsViewProps {
   hosts: HostRecord[];
@@ -1300,9 +1300,9 @@ export const HostsView: React.FC<HostsViewProps> = ({
             />
           </div>
           {containers?.warnings.map((w, i) => (
-            <div key={i} className="warn-box mono-xs">
+            <InlineBanner key={i} tone="warn" className="warn-box mono-xs">
               {w}
-            </div>
+            </InlineBanner>
           ))}
           {containersBusy ? (
             <div className="empty-state muted-text">Discovering Docker containers & Kubernetes pods…</div>
@@ -1408,9 +1408,9 @@ export const HostsView: React.FC<HostsViewProps> = ({
           </div>
 
           {tailscale?.warnings.map((w, i) => (
-            <div key={i} className="warn-box mono-xs">
+            <InlineBanner key={i} tone="warn" className="warn-box mono-xs">
               {w}
-            </div>
+            </InlineBanner>
           ))}
 
           {tailscaleBusy ? (
@@ -2864,7 +2864,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 {pendingKeyPick?.target === 'host' && (
                   <div className="info-card form-grid">
                     <div className="mono-xs muted-text">{pendingKeyPick.path}</div>
-                    {keyPickErr && <div className="warn-box">{keyPickErr}</div>}
+                    {keyPickErr && <InlineBanner tone="error" className="warn-box">{keyPickErr}</InlineBanner>}
                     <div className="vault-form-row">
                       <input
                         type="password"
@@ -3103,7 +3103,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   {hMoshEnabled && (
                     <>
                       {moshAvail && !moshAvail.available && (
-                        <div className="warn-box mono-xs">{t('mosh.notInstalled')}</div>
+                        <InlineBanner tone="warn" className="warn-box mono-xs">{t('mosh.notInstalled')}</InlineBanner>
                       )}
                       <div className="form-split-2">
                         <label className="form-row">
@@ -3384,7 +3384,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 {pendingKeyPick?.target === 'group' && (
                   <div className="info-card form-grid">
                     <div className="mono-xs muted-text">{pendingKeyPick.path}</div>
-                    {keyPickErr && <div className="warn-box">{keyPickErr}</div>}
+                    {keyPickErr && <InlineBanner tone="error" className="warn-box">{keyPickErr}</InlineBanner>}
                     <div className="vault-form-row">
                       <input
                         type="password"
@@ -3812,7 +3812,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   <div className="muted-text mono-xs">{importPreview.sourcePath}</div>
 
                   {importPreview.warnings.length > 0 && (
-                    <div className="warn-box">
+                    <InlineBanner tone="warn" className="warn-box">
                       <strong>
                         {t('import.warnings')} ({importPreview.warnings.length})
                       </strong>
@@ -3824,7 +3824,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                           </li>
                         ))}
                       </ul>
-                    </div>
+                    </InlineBanner>
                   )}
 
                   {importPreview.detectedKeyPaths.length > 0 && (
@@ -4140,7 +4140,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
               </button>
             </div>
             <div className="modal-body form-grid">
-              <div className="warn-box">{t('hosts.batchDeleteConfirm')}</div>
+              <InlineBanner tone="warn" className="warn-box">{t('hosts.batchDeleteConfirm')}</InlineBanner>
               <div className="diff-list" style={{ maxHeight: 160 }}>
                 {Array.from(checkedHostIds).map((id) => {
                   const h = hostMap.get(id);

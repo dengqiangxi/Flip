@@ -44,7 +44,7 @@ import type {
   VaultStatus,
   WorkspacePresetRecord,
 } from './types';
-import { createTranslator } from './lib/i18n';
+import { createTranslator, syncDocumentLanguage } from './lib/i18n';
 import { Dialog } from './components/ui/Dialog';
 import {
   applyApprovalSnapshot,
@@ -153,7 +153,7 @@ import { applyThemeCssVars, isLightTheme, UI_STYLE_PRESETS } from './lib/theme';
 import { sanitizeAiCommandForInsert } from './lib/aiHelpers';
 import { planPaletteHistoryInsert } from './lib/paletteSearch';
 import { runLegacyPrivacyStorageCleanup } from './lib/privacy';
-import { ToastStack, type ToastMessage } from './components/ui/Controls';
+import { InlineBanner, ToastStack, type ToastMessage } from './components/ui/Controls';
 import {
   appendNotification,
   countUnreadErrors,
@@ -462,9 +462,15 @@ export const App: React.FC = () => {
     return themes.find((th) => th.id === id) ?? themes[0];
   }, [themes, settings?.appearance.themeId]);
 
+  const activeLocale = settings?.appearance.language ?? 'zh-CN';
+
+  useEffect(() => {
+    syncDocumentLanguage(activeLocale);
+  }, [activeLocale]);
+
   const t = useMemo(
-    () => createTranslator(settings?.appearance.language ?? 'zh-CN'),
-    [settings?.appearance.language],
+    () => createTranslator(activeLocale),
+    [activeLocale],
   );
 
   const dismissToast = useCallback((id: string) => {
@@ -5585,10 +5591,10 @@ export const App: React.FC = () => {
 
   if (bootError) {
     return (
-      <div className="boot-error">
+      <InlineBanner tone="error" className="boot-error">
         <h2>flip failed to initialize</h2>
         <pre>{bootError}</pre>
-      </div>
+      </InlineBanner>
     );
   }
 
@@ -6480,7 +6486,7 @@ export const App: React.FC = () => {
               <h3 id="private-stop-rec-title">{t('pane.privateModeStopRecTitle')}</h3>
             </div>
             <div className="modal-body">
-              <div className="warn-box">{t('pane.privateModeStopRecBody')}</div>
+              <InlineBanner tone="warn" className="warn-box">{t('pane.privateModeStopRecBody')}</InlineBanner>
             </div>
             <div className="modal-footer">
               <button
@@ -6528,7 +6534,7 @@ export const App: React.FC = () => {
               <h3 id="broadcast-prod-confirm-title" className="text-danger">{t('broadcast.prodWarnTitle')}</h3>
             </div>
             <div className="modal-body">
-              <div className="warn-box">{t('broadcast.prodWarnBody')}</div>
+              <InlineBanner tone="warn" className="warn-box">{t('broadcast.prodWarnBody')}</InlineBanner>
             </div>
             <div className="modal-footer">
               <button
@@ -6617,14 +6623,14 @@ export const App: React.FC = () => {
               <p className="muted-text" style={{ margin: 0, fontSize: 12.5 }}>
                 {t('closeGuard.desc')}
               </p>
-              <div className="warn-box mono-xs">
+              <InlineBanner tone="warn" className="warn-box mono-xs">
                 {confirmCloseReq.activeSshCount > 0 && (
                   <div>• {t('closeGuard.activeSsh')}: {confirmCloseReq.activeSshCount}</div>
                 )}
                 {confirmCloseReq.activeTunnelCount > 0 && (
                   <div>• {t('closeGuard.activeTunnels')}: {confirmCloseReq.activeTunnelCount}</div>
                 )}
-              </div>
+              </InlineBanner>
               <label className="check-row" style={{ fontSize: 12 }}>
                 <input
                   type="checkbox"

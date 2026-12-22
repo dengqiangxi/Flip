@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -145,11 +145,12 @@ import {
   getLensDisplayTitle,
   getLensShortLabel,
 } from '../lib/commandBlocks';
-import { AutocompletePopup } from './AutocompletePopup';
+import { AutocompletePopup, getAutocompleteOptionId } from './AutocompletePopup';
 import { CommandLensCard } from './CommandLensCard';
 import { InlineSftpDrawer } from './InlineSftpDrawer';
 import { MediaPreviewModal } from './MediaPreviewModal';
-import { PathCompletionPopup } from './PathCompletionPopup';
+import { PathCompletionPopup, getPathCompletionOptionId } from './PathCompletionPopup';
+import { IconButton } from './ui/Controls';
 import { SftpEditorModal } from './SftpEditorModal';
 import {
   TerminalLinkHoverCapsule,
@@ -1159,6 +1160,68 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     reduceMotion: settings.appearance.reduceMotion,
   });
   const retainedAc = useRetainedValue(acState, acPresence.mounted);
+
+  const completionIdBase = useId();
+  const acIdPrefix = `${completionIdBase}-ac`;
+  const acListboxId = `${acIdPrefix}-listbox`;
+  const pathAcIdPrefix = `${completionIdBase}-path`;
+  const pathAcListboxId = `${pathAcIdPrefix}-listbox`;
+
+  const retainedPathAcFilteredEntries = useMemo(() => {
+    if (!pathAcPresence.mounted || !retainedPathAc) return [];
+    return filterPathPopupEntries(
+      retainedPathAc.baseEntries,
+      retainedPathAc.snapshot.rawBasePrefix,
+      retainedPathAc.filterInput,
+    );
+  }, [pathAcPresence.mounted, retainedPathAc]);
+
+  const activeCompletionA11y = useMemo(() => {
+    if (
+      acPresence.mounted &&
+      acPresence.phase !== 'exiting' &&
+      retainedAc &&
+      retainedAc.items.length > 0
+    ) {
+      const idx = Math.min(Math.max(retainedAc.selectedIndex, 0), retainedAc.items.length - 1);
+      const item = retainedAc.items[idx];
+      return {
+        listboxId: acListboxId,
+        optionId: getAutocompleteOptionId(acIdPrefix, idx),
+        announcement: item ? `${item.label}${item.description ? `, ${item.description}` : ''}` : '',
+      };
+    }
+    if (
+      pathAcPresence.mounted &&
+      pathAcPresence.phase !== 'exiting' &&
+      retainedPathAc &&
+      retainedPathAcFilteredEntries.length > 0
+    ) {
+      const idx = Math.min(
+        Math.max(retainedPathAc.selectedIndex, 0),
+        retainedPathAcFilteredEntries.length - 1,
+      );
+      const entry = retainedPathAcFilteredEntries[idx];
+      return {
+        listboxId: pathAcListboxId,
+        optionId: getPathCompletionOptionId(pathAcIdPrefix, idx),
+        announcement: entry ? `${entry.name}${entry.isDir ? '/' : ''}` : '',
+      };
+    }
+    return null;
+  }, [
+    acIdPrefix,
+    acListboxId,
+    acPresence.mounted,
+    acPresence.phase,
+    pathAcIdPrefix,
+    pathAcListboxId,
+    pathAcPresence.mounted,
+    pathAcPresence.phase,
+    retainedAc,
+    retainedPathAc,
+    retainedPathAcFilteredEntries,
+  ]);
 
   const invalidatePathTabRef = useRef(invalidatePathTab);
   invalidatePathTabRef.current = invalidatePathTab;
@@ -3605,14 +3668,14 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           >
             ↓
           </button>
-          <button
-            type="button"
+          <IconButton
+            label={t('pane.close')}
             className="search-nav-btn"
             title={t('pane.close')}
             onClick={handleCloseSearch}
           >
             <X size={12} />
-          </button>
+          </IconButton>
         </div>
       )}
 
@@ -3695,6 +3758,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         <div
           className="terminal-host"
           ref={containerRef}
+          aria-controls={activeCompletionA11y?.listboxId}
+          aria-activedescendant={activeCompletionA11y?.optionId}
           onMouseDown={handleHostMouseDown}
           onMouseUp={handleHostMouseUp}
           onPaste={(e) => {
@@ -4023,6 +4088,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           top={retainedAc.top}
           placeAbove={retainedAc.placeAbove}
           phase={acPresence.phase}
+          idPrefix={acIdPrefix}
+          listboxId={acListboxId}
           t={t}
           onSelect={acceptAutocomplete}
           onHover={(idx) =>
@@ -4036,41 +4103,40 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         />
       )}
 
-      {pathAcPresence.mounted && retainedPathAc && (() => {
-        const filteredEntries = filterPathPopupEntries(
-          retainedPathAc.baseEntries,
-          retainedPathAc.snapshot.rawBasePrefix,
-          retainedPathAc.filterInput,
-        );
-        return (
-          <PathCompletionPopup
-            entries={filteredEntries}
-            totalMatchedCount={retainedPathAc.baseEntries.length}
-            selectedIndex={Math.min(
-              retainedPathAc.selectedIndex,
-              Math.max(0, filteredEntries.length - 1),
-            )}
-            rawToken={retainedPathAc.snapshot.rawToken}
-            rawBasePrefix={retainedPathAc.snapshot.rawBasePrefix}
-            filterInput={retainedPathAc.filterInput}
-            truncated={retainedPathAc.truncated}
-            left={retainedPathAc.left}
-            top={retainedPathAc.top}
-            placeAbove={retainedPathAc.placeAbove}
-            phase={pathAcPresence.phase}
-            t={t}
-            onSelect={acceptPathCompletion}
-            onHover={(idx) =>
-              setPathAcState((prev) => {
-                if (!prev) return null;
-                const next = { ...prev, selectedIndex: idx };
-                pathAcStateRef.current = next;
-                return next;
-              })
-            }
-          />
-        );
-      })()}
+      {pathAcPresence.mounted && retainedPathAc && (
+        <PathCompletionPopup
+          entries={retainedPathAcFilteredEntries}
+          totalMatchedCount={retainedPathAc.baseEntries.length}
+          selectedIndex={Math.min(
+            retainedPathAc.selectedIndex,
+            Math.max(0, retainedPathAcFilteredEntries.length - 1),
+          )}
+          rawToken={retainedPathAc.snapshot.rawToken}
+          rawBasePrefix={retainedPathAc.snapshot.rawBasePrefix}
+          filterInput={retainedPathAc.filterInput}
+          truncated={retainedPathAc.truncated}
+          left={retainedPathAc.left}
+          top={retainedPathAc.top}
+          placeAbove={retainedPathAc.placeAbove}
+          phase={pathAcPresence.phase}
+          idPrefix={pathAcIdPrefix}
+          listboxId={pathAcListboxId}
+          t={t}
+          onSelect={acceptPathCompletion}
+          onHover={(idx) =>
+            setPathAcState((prev) => {
+              if (!prev) return null;
+              const next = { ...prev, selectedIndex: idx };
+              pathAcStateRef.current = next;
+              return next;
+            })
+          }
+        />
+      )}
+
+      <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+        {activeCompletionA11y?.announcement ?? ''}
+      </div>
 
       {isDragOver && !draggingTabId && (
         <div className="pane-drop-overlay">

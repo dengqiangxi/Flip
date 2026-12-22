@@ -54,7 +54,7 @@ import {
   solveThemeTokens,
   UI_STYLE_PRESETS,
 } from '../lib/theme';
-import { FormField, IconButton, Segmented, SettingRow, Switch } from './ui/Controls';
+import { FormField, IconButton, InlineBanner, Segmented, SettingRow, Switch } from './ui/Controls';
 import {
   applyPuttyImport,
   applyTermiusCsvImport,
@@ -994,7 +994,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   )}
                 </SettingRow>
                 {osc52ConfirmOpen && !draft.terminal.osc52Clipboard && (
-                  <div className="warn-box form-grid" style={{ fontSize: 12 }}>
+                  <InlineBanner tone="warn" className="warn-box form-grid" style={{ fontSize: 12 }}>
                     <div>⚠ {t('settings.osc52ConfirmText')}</div>
                     <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
                       <button
@@ -1018,7 +1018,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         {t('settings.save')}
                       </button>
                     </div>
-                  </div>
+                  </InlineBanner>
                 )}
               </div>
             </div>
@@ -2013,7 +2013,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
 
                 {exportSummary && (
-                  <div className="warn-box form-grid">
+                  <InlineBanner tone="warn" className="warn-box form-grid">
                     <div>
                       Entities: {exportSummary.hostsCount} hosts, {exportSummary.groupsCount} groups,{' '}
                       {exportSummary.sshKeysCount} keys, {exportSummary.identitiesCount} identities,{' '}
@@ -2079,7 +2079,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         {t('data.confirmExportBtn')}
                       </button>
                     </div>
-                  </div>
+                  </InlineBanner>
                 )}
               </div>
 
@@ -2173,7 +2173,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
 
                 {validationReport && (
-                  <div className={validationReport.authenticated ? 'ok-box' : 'warn-box'}>
+                  <InlineBanner
+                    tone={validationReport.authenticated ? 'info' : 'warn'}
+                    className={validationReport.authenticated ? 'ok-box' : 'warn-box'}
+                  >
                     <div>
                       <strong>VALID</strong> v{validationReport.formatVersion} (app{' '}
                       {validationReport.appVersion}, {validationReport.fileCount} files) —{' '}
@@ -2181,16 +2184,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         ? t('data.hmacVerified')
                         : t('data.hmacUnverified')}
                     </div>
-                  </div>
+                  </InlineBanner>
                 )}
 
                 {importPreview && (
                   <div className="form-grid">
-                    <div className={importPreview.authenticated ? 'ok-box' : 'warn-box'}>
+                    <InlineBanner
+                      tone={importPreview.authenticated ? 'info' : 'warn'}
+                      className={importPreview.authenticated ? 'ok-box' : 'warn-box'}
+                    >
                       {importPreview.authenticated
                         ? t('data.hmacVerified')
                         : t('data.hmacUnverified')}
-                    </div>
+                    </InlineBanner>
                     <div className="info-kv">
                       <span>Preview Totals ({importPreview.strategy})</span>
                       <strong>
@@ -2201,18 +2207,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </strong>
                     </div>
                     {importPreview.fileRefMissingWarnings.length > 0 && (
-                      <div className="warn-box">
+                      <InlineBanner tone="warn" className="warn-box">
                         {importPreview.fileRefMissingWarnings.map((w, i) => (
                           <div key={i}>⚠ {w}</div>
                         ))}
-                      </div>
+                      </InlineBanner>
                     )}
                     {importPreview.warnings.length > 0 && (
-                      <div className="warn-box">
+                      <InlineBanner tone="warn" className="warn-box">
                         {importPreview.warnings.map((w, i) => (
                           <div key={i}>{w}</div>
                         ))}
-                      </div>
+                      </InlineBanner>
                     )}
                     {importPreview.diffs.length > 0 && (
                       <div className="diff-list">
@@ -2364,11 +2370,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       ))}
                     </div>
                     {puttyPreview.sessions.some((s) => s.warnings.length > 0) && (
-                      <div className="warn-box">
+                      <InlineBanner tone="warn" className="warn-box">
                         {puttyPreview.sessions.flatMap((s) => s.warnings).map((w, i) => (
                           <div key={i}>⚠ {w}</div>
                         ))}
-                      </div>
+                      </InlineBanner>
                     )}
                     <div>
                       <button
@@ -2553,7 +2559,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <span>{t('settings.dataDir')}</span>
                   <code>{dataDir}</code>
                 </div>
-                {vault.warning && <div className="warn-box">{vault.warning}</div>}
+                {vault.warning && <InlineBanner tone="warn" className="warn-box">{vault.warning}</InlineBanner>}
               </div>
 
               {vault.unlocked && vault.keychainAvailable && (
@@ -3259,8 +3265,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     )}
                   </div>
                   <p className="hint-text" style={{ marginTop: 4 }}>{t('app.cliDesc')}</p>
-                  {cliErr && <div className="error-banner">{cliErr}</div>}
-                  {cliMsg && <div className="info-banner">{cliMsg}</div>}
+                  {cliErr && <InlineBanner tone="error" className="error-banner">{cliErr}</InlineBanner>}
+                  {cliMsg && <InlineBanner tone="info" className="info-banner">{cliMsg}</InlineBanner>}
 
                   {cliStatus && (
                     <div className="info-card mono-xs" style={{ marginTop: 8 }}>
@@ -3427,7 +3433,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     )}
                   </div>
 
-                  {updateErr && <div className="error-banner" style={{ marginTop: 8 }}>{updateErr}</div>}
+                  {updateErr && <InlineBanner tone="error" className="error-banner" style={{ marginTop: 8 }}>{updateErr}</InlineBanner>}
 
                   {updateResult && (
                     <div className="info-card" style={{ marginTop: 8 }}>
@@ -3485,7 +3491,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   )}
 
                   {updateDownload && (
-                    <div className="info-banner" style={{ marginTop: 8 }}>
+                    <InlineBanner tone="info" className="info-banner" style={{ marginTop: 8 }}>
                       <div>已下载并通过 SHA-256 + Ed25519 校验：{updateDownload.savedPath}</div>
                       <button
                         type="button"
@@ -3495,7 +3501,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       >
                         {t('app.updateReveal')}
                       </button>
-                    </div>
+                    </InlineBanner>
                   )}
                 </div>
               </div>

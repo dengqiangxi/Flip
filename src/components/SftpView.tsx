@@ -65,7 +65,7 @@ import {
   sftpUploadPath,
 } from '../lib/ipc';
 import { SftpEditorModal } from './SftpEditorModal';
-import { IconButton } from './ui/Controls';
+import { IconButton, InlineBanner } from './ui/Controls';
 
 interface SftpViewProps {
   hosts: HostRecord[];
@@ -2115,11 +2115,11 @@ export const SftpView: React.FC<SftpViewProps> = ({
               </h3>
             </div>
             <div className="modal-body form-grid">
-              <div className="warn-box">
+              <InlineBanner tone="warn" className="warn-box">
                 {riskConfirm.kind === 'fallback'
                   ? t('sftp.riskFallbackBody')
                   : t('sftp.riskOwnershipBody')}
-              </div>
+              </InlineBanner>
               <div className="muted-text mono-xs" style={{ wordBreak: 'break-all' }}>
                 {riskConfirm.detail}
               </div>

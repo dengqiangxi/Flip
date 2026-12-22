@@ -1,8 +1,12 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useId, useRef } from 'react';
 import { FileText, Folder, Link2, Search, Terminal as TerminalIcon } from 'lucide-react';
 import type { PathCompletionEntry } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import { unescapePosixSegment } from '../lib/pathCompletion';
+
+export function getPathCompletionOptionId(idPrefix: string, index: number): string {
+  return `${idPrefix}-opt-${index}`;
+}
 
 interface PathCompletionPopupProps {
   entries: PathCompletionEntry[];
@@ -16,6 +20,8 @@ interface PathCompletionPopupProps {
   top: number;
   placeAbove: boolean;
   phase?: 'entering' | 'open' | 'exiting' | 'closed';
+  idPrefix?: string;
+  listboxId?: string;
   t: (key: I18nKey) => string;
   onSelect: (entry: PathCompletionEntry) => void;
   onHover: (idx: number) => void;
@@ -40,10 +46,15 @@ export const PathCompletionPopup: React.FC<PathCompletionPopupProps> = ({
   top,
   placeAbove,
   phase = 'open',
+  idPrefix,
+  listboxId,
   t,
   onSelect,
   onHover,
 }) => {
+  const generatedId = useId();
+  const resolvedPrefix = idPrefix ?? `path-ac-${generatedId}`;
+  const resolvedListboxId = listboxId ?? `${resolvedPrefix}-listbox`;
   const listRef = useRef<HTMLDivElement | null>(null);
   const unescapedBaseLen = unescapePosixSegment(rawBasePrefix).length;
   const isExiting = phase === 'exiting';
@@ -69,7 +80,7 @@ export const PathCompletionPopup: React.FC<PathCompletionPopupProps> = ({
       }}
     >
       <div className="path-ac-header">
-        <Search size={12} className="path-ac-search-icon" />
+        <Search size={12} className="path-ac-search-icon" aria-hidden="true" />
         <div className="path-ac-query truncate">
           <span className="path-ac-token-base">{rawToken}</span>
           {filterInput && <span className="path-ac-token-filter">{filterInput}</span>}
@@ -79,14 +90,22 @@ export const PathCompletionPopup: React.FC<PathCompletionPopupProps> = ({
       </div>
 
       {truncated && (
-        <div className="path-ac-truncated-banner">
+        <div className="path-ac-truncated-banner" role="status" aria-live="polite">
           {t('pathAc.truncatedBanner')}
         </div>
       )}
 
-      <div className="path-ac-list" ref={listRef}>
+      <div
+        id={resolvedListboxId}
+        className="path-ac-list"
+        role={entries.length > 0 ? 'listbox' : undefined}
+        aria-label={entries.length > 0 ? t('pathAc.suggestions') : undefined}
+        ref={listRef}
+      >
         {entries.length === 0 ? (
-          <div className="path-ac-empty">{t('pathAc.noFilterMatch')}</div>
+          <div className="path-ac-empty" role="status" aria-live="polite">
+            {t('pathAc.noFilterMatch')}
+          </div>
         ) : (
           entries.map((entry, idx) => {
             const matchedPrefix = entry.name.slice(0, unescapedBaseLen);
@@ -94,7 +113,11 @@ export const PathCompletionPopup: React.FC<PathCompletionPopupProps> = ({
             return (
               <button
                 key={`${entry.name}:${entry.isDir ? 'd' : 'f'}`}
+                id={getPathCompletionOptionId(resolvedPrefix, idx)}
                 type="button"
+                role="option"
+                aria-selected={idx === selectedIndex}
+                tabIndex={-1}
                 disabled={isExiting}
                 className={`path-ac-item ${idx === selectedIndex ? 'is-active' : ''}`}
                 onMouseEnter={() => {
@@ -105,6 +128,7 @@ export const PathCompletionPopup: React.FC<PathCompletionPopupProps> = ({
                 }}
               >
                 <span
+                  aria-hidden="true"
                   className={`path-ac-icon ${
                     entry.isDir
                       ? 'is-dir'
@@ -116,13 +140,13 @@ export const PathCompletionPopup: React.FC<PathCompletionPopupProps> = ({
                   }`}
                 >
                   {entry.isDir ? (
-                    <Folder size={13} />
+                    <Folder size={13} aria-hidden="true" />
                   ) : entry.isSymlink ? (
-                    <Link2 size={13} />
+                    <Link2 size={13} aria-hidden="true" />
                   ) : entry.isExecutable ? (
-                    <TerminalIcon size={13} />
+                    <TerminalIcon size={13} aria-hidden="true" />
                   ) : (
-                    <FileText size={13} />
+                    <FileText size={13} aria-hidden="true" />
                   )}
                 </span>
                 <code className="path-ac-name truncate">

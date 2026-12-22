@@ -4,7 +4,7 @@ import type { SnippetExpandPreview, SnippetRecord } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import { Dialog } from './ui/Dialog';
 import { deleteSnippet, expandSnippetPreview, saveSnippet } from '../lib/ipc';
-import { IconButton, SettingRow, Switch } from './ui/Controls';
+import { IconButton, InlineBanner, SettingRow, Switch } from './ui/Controls';
 import { extractSnippetCustomVars, isDangerousSnippet } from '../lib/highlighter';
 
 export interface SnippetContext {
@@ -327,10 +327,10 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({
                 {previewTarget.preview.resolved}
               </pre>
               {previewTarget.preview.unresolvedVars.length > 0 && (
-                <div className="warn-box">
+                <InlineBanner tone="warn" className="warn-box">
                   Unresolved variables kept verbatim:{' '}
                   <code>{previewTarget.preview.unresolvedVars.join(', ')}</code>
-                </div>
+                </InlineBanner>
               )}
             </div>
             <div className="modal-footer">

@@ -64,6 +64,7 @@ import {
 } from '../lib/clusterHelpers';
 import { isDangerousSnippet } from '../lib/highlighter';
 import { ClusterPatchTab } from './ClusterPatchTab';
+import { InlineBanner } from './ui/Controls';
 import { inferHostEnv } from './Sidebar';
 
 export interface ClusterWorkbenchInitialDraft {
@@ -877,7 +878,7 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
         )}
 
         {hasMixedPrivacySessions && (
-          <div className="error-banner">{t('cluster.privateMixedError')}</div>
+          <InlineBanner tone="error" className="error-banner">{t('cluster.privateMixedError')}</InlineBanner>
         )}
       </div>
 
@@ -930,7 +931,7 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
             </button>
           </div>
 
-          {healthError && <div className="error-banner">{healthError}</div>}
+          {healthError && <InlineBanner tone="error" className="error-banner">{healthError}</InlineBanner>}
 
           {!healthReport ? (
             <div className="cluster-empty-state">
@@ -1125,7 +1126,7 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
                             ) : row.status === 'unconnected' ? (
                               <span className="cell-sub">{t('cluster.unconnectedHint')}</span>
                             ) : row.error ? (
-                              <div className="cell-error">{row.error}</div>
+                              <InlineBanner tone="error" className="cell-error">{row.error}</InlineBanner>
                             ) : (
                               <span className="cell-sub">OK ({formatDurationMs(row.durationMs)})</span>
                             )}
@@ -1382,7 +1383,7 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
             </div>
           )}
 
-          {taskError && <div className="error-banner">{taskError}</div>}
+          {taskError && <InlineBanner tone="error" className="error-banner">{taskError}</InlineBanner>}
 
           {/* Results Area: Four-Layer Status + Three-View Switcher */}
           {!activeReport ? (
@@ -1553,7 +1554,7 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
                               )}
                           </div>
                         </div>
-                        {r.error && <div className="cell-error">{r.error}</div>}
+                        {r.error && <InlineBanner tone="error" className="cell-error">{r.error}</InlineBanner>}
                         {r.stdout && <pre className="cluster-pre">{r.stdout}</pre>}
                         {r.stderr && (
                           <pre className="cluster-pre cluster-pre-stderr">{r.stderr}</pre>
@@ -1596,39 +1597,56 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
                       </div>
 
                       {activeReport.structured.skippedIncompleteHosts.length > 0 && (
-                        <div className="cluster-warn-banner">
-                          <AlertTriangle size={13} />
+                        <InlineBanner tone="warn" className="cluster-warn-banner" icon={<AlertTriangle size={13} />}>
                           <span>
                             {t('cluster.skippedIncompleteNotice')}:{' '}
                             {activeReport.structured.skippedIncompleteHosts.join(', ')}
                           </span>
-                        </div>
+                        </InlineBanner>
                       )}
 
                       <div className="cluster-table-wrap">
                         <table className="cluster-table">
                           <thead>
                             <tr>
-                              <th>
+                              <th
+                                aria-sort={
+                                  sortCol === 'host'
+                                    ? sortDir === 'asc'
+                                      ? 'ascending'
+                                      : 'descending'
+                                    : 'none'
+                                }
+                              >
                                 <button
                                   type="button"
                                   className="th-sort-btn"
                                   onClick={() => handleHeaderSort('host')}
                                 >
                                   <span>Host</span>
-                                  <ArrowUpDown size={11} />
+                                  <ArrowUpDown size={11} aria-hidden="true" />
                                 </button>
                               </th>
                               <th>Status</th>
                               {activeReport.structured.columns.map((c, idx) => (
-                                <th key={c.key} className={c.numeric ? 'num' : ''}>
+                                <th
+                                  key={c.key}
+                                  className={c.numeric ? 'num' : ''}
+                                  aria-sort={
+                                    sortCol === idx
+                                      ? sortDir === 'asc'
+                                        ? 'ascending'
+                                        : 'descending'
+                                      : 'none'
+                                  }
+                                >
                                   <button
                                     type="button"
                                     className="th-sort-btn"
                                     onClick={() => handleHeaderSort(idx)}
                                   >
                                     <span>{c.label}</span>
-                                    <ArrowUpDown size={11} />
+                                    <ArrowUpDown size={11} aria-hidden="true" />
                                   </button>
                                 </th>
                               ))}
@@ -1697,10 +1715,9 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
                     <div className="cluster-groups-section">
                       <h4>Output Clusters ({activeReport.outputGroups.length})</h4>
                       {activeReport.summary.consensus === 'split' && (
-                        <div className="cluster-warn-banner">
-                          <AlertTriangle size={13} />
+                        <InlineBanner tone="warn" className="cluster-warn-banner" icon={<AlertTriangle size={13} />}>
                           <span>{t('cluster.splitNotice')}</span>
-                        </div>
+                        </InlineBanner>
                       )}
                       <div className="cluster-groups-list">
                         {activeReport.outputGroups.map((g, idx) => (
@@ -1745,10 +1762,9 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
               {resultView === 'anomaly' && (
                 <div className="cluster-anomaly-view">
                   {activeReport.summary.consensus === 'split' && (
-                    <div className="cluster-warn-banner">
-                      <AlertTriangle size={13} />
+                    <InlineBanner tone="warn" className="cluster-warn-banner" icon={<AlertTriangle size={13} />}>
                       <span>{t('cluster.splitNotice')}</span>
-                    </div>
+                    </InlineBanner>
                   )}
 
                   {anomalyResults.length === 0 ? (
@@ -1781,7 +1797,7 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
                                 Diff vs A
                               </button>
                             </div>
-                            {r.error && <div className="cell-error">{r.error}</div>}
+                            {r.error && <InlineBanner tone="error" className="cell-error">{r.error}</InlineBanner>}
                             {r.stdout && <pre className="cluster-pre">{r.stdout}</pre>}
                             {r.stderr && (
                               <pre className="cluster-pre cluster-pre-stderr">{r.stderr}</pre>

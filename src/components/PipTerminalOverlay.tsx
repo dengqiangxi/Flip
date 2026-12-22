@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { IconButton } from './ui/Controls';
 import {
   ArrowUpRight,
   ChevronDown,
@@ -232,30 +233,30 @@ export const PipTerminalOverlay: React.FC<PipTerminalOverlayProps> = ({
           >
             {collapsed ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
           </button>
-          <button
-            type="button"
+          <IconButton
+            label={t('pip.restoreTab')}
             className="micro-action-btn"
             title={t('pip.restoreTab')}
             onClick={onRestoreToTab}
           >
             <ArrowUpRight size={12} />
-          </button>
-          <button
-            type="button"
+          </IconButton>
+          <IconButton
+            label={t('pip.park')}
             className="micro-action-btn"
             title={t('pip.park')}
             onClick={onPark}
           >
             <Inbox size={12} />
-          </button>
-          <button
-            type="button"
+          </IconButton>
+          <IconButton
+            label={t('park.closeSession')}
             className="micro-action-btn text-danger"
             title={t('park.closeSession')}
             onClick={onCloseSession}
           >
             <X size={12} />
-          </button>
+          </IconButton>
         </div>
       </div>
 

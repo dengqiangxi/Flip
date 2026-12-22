@@ -11,6 +11,7 @@ import type {
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import { Dialog } from './ui/Dialog';
+import { InlineBanner } from './ui/Controls';
 import {
   clipboardWriteText,
   deleteIdentity,
@@ -787,9 +788,9 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 </button>
               </div>
               <div className="modal-body form-grid">
-                <div className="warn-box" style={{ fontSize: 12 }}>
+                <InlineBanner tone="warn" className="warn-box" style={{ fontSize: 12 }}>
                   ⚠ {t('keychain.exportWarn')}
-                </div>
+                </InlineBanner>
                 {errorMsg && <div className="err-box">{errorMsg}</div>}
                 <label className="form-row">
                   <span>{t('keychain.exportDest')}</span>

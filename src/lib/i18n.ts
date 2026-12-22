@@ -1352,6 +1352,10 @@ const zhCN = {
   'notif.copied': '已复制',
   'notif.dismiss': '关闭通知',
   'notif.toggleDrawer': '切换通知中心',
+  'notif.toggleDrawerUnread': '切换通知中心（{count} 条未读）',
+  'batch.scopeLabel': '批量目标范围',
+  'ac.suggestions': '命令补全建议',
+  'pathAc.suggestions': '路径补全建议',
   'recovery.connecting': '连接中…',
   'aiOps.confirmClearAudit': '确认清空',
   'aiOps.clearingAudit': '正在清空…',
@@ -2719,6 +2723,10 @@ const en: Record<I18nKey, string> = {
   'notif.copied': 'Copied',
   'notif.dismiss': 'Dismiss notification',
   'notif.toggleDrawer': 'Toggle Notifications',
+  'notif.toggleDrawerUnread': 'Toggle Notifications ({count} unread)',
+  'batch.scopeLabel': 'Batch target scope',
+  'ac.suggestions': 'Command suggestions',
+  'pathAc.suggestions': 'Path completion suggestions',
   'recovery.connecting': 'Connecting...',
   'aiOps.confirmClearAudit': 'Confirm Clear',
   'aiOps.clearingAudit': 'Clearing...',
@@ -2740,4 +2748,10 @@ const dict: Record<Locale, Record<I18nKey, string>> = {
 export function createTranslator(locale: Locale) {
   const table = dict[locale] ?? zhCN;
   return (key: I18nKey): string => table[key] ?? key;
+}
+
+export function syncDocumentLanguage(locale: Locale): void {
+  if (typeof document !== 'undefined' && document.documentElement) {
+    document.documentElement.lang = locale;
+  }
 }
