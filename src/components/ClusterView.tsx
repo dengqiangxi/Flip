@@ -726,6 +726,7 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
             <div className="cluster-group-controls">
               <select
                 className="cluster-select"
+                aria-label={t('cluster.allGroups')}
                 value={selectedGroupId}
                 onChange={(e) => setSelectedGroupId(e.target.value)}
               >
@@ -1017,7 +1018,7 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
                       <th className="num">Memory</th>
                       <th>Disk Mounts</th>
                       <th>Alerts / Error</th>
-                      <th />
+                      <th aria-label="Actions" />
                     </tr>
                   </thead>
                   <tbody>
@@ -1198,6 +1199,7 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
                 }
               }}
               placeholder={t('cluster.commandPlaceholder')}
+              aria-label={t('cluster.commandPlaceholder')}
             />
             <div className="cluster-composer-controls">
               <label className="cluster-field">

@@ -494,7 +494,8 @@ kbd {
 }
 
 .pane-banner-warn {
-  background: rgba(210, 153, 34, 0.15);
+  background: var(--ui-surface-alt);
+  border-bottom-color: var(--ui-warn);
   color: var(--ui-warn);
 }
 
@@ -861,7 +862,7 @@ kbd {
 .warn-box {
   padding: 8px 10px;
   border-radius: 6px;
-  background: rgba(210, 153, 34, 0.14);
+  background: color-mix(in srgb, var(--ui-warn) 14%, transparent);
   color: var(--ui-warn);
   font-size: 12px;
 }
@@ -869,7 +870,7 @@ kbd {
 .ok-box {
   padding: 8px 10px;
   border-radius: 6px;
-  background: rgba(63, 185, 80, 0.14);
+  background: color-mix(in srgb, var(--ui-ok) 14%, transparent);
   color: var(--ui-ok);
   font-size: 12px;
 }
@@ -912,7 +913,7 @@ kbd {
 .tag-pill {
   padding: 2px 7px;
   border-radius: 99px;
-  background: rgba(63, 185, 80, 0.15);
+  background: var(--ui-surface-alt);
   color: var(--ui-ok);
   font-size: 11px;
 }
@@ -997,7 +998,7 @@ button:disabled {
 .pane-kex-badge {
   padding: 1px 5px;
   border-radius: 4px;
-  background: rgba(63, 185, 80, 0.18);
+  background: var(--ui-surface-alt);
   color: var(--ui-ok);
   font-weight: 600;
 }
@@ -1723,12 +1724,12 @@ button:disabled {
 }
 
 .pane-si-badge.si-active {
-  background: rgba(63, 185, 80, 0.18);
+  background: var(--ui-surface-alt);
   color: var(--ui-ok);
 }
 
 .pane-si-badge.si-injecting {
-  background: rgba(227, 179, 65, 0.18);
+  background: var(--ui-surface-alt);
   color: var(--ui-warn);
 }
 
@@ -1770,7 +1771,7 @@ button:disabled {
 }
 
 .exit-ok {
-  background: rgba(63, 185, 80, 0.18);
+  background: var(--ui-surface-alt);
   color: var(--ui-ok);
 }
 

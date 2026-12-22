@@ -30,6 +30,8 @@ import type {
   ThemeDefinition,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import { Dialog } from './ui/Dialog';
+import { IconButton } from './ui/Controls';
 import {
   deleteEmptySessionLogs,
   deleteRecordingGroup,
@@ -986,22 +988,22 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
         <section className="logs-list-pane">
           <div className="logs-list-toolbar">
             <div className="logs-search-wrap">
-              <Search size={12} className="muted-text" />
+              <Search size={12} aria-hidden="true" className="muted-text" />
               <input
                 className="logs-search-input"
+                aria-label={t('logs.searchPlaceholder')}
                 value={searchQuery}
                 placeholder={t('logs.searchPlaceholder')}
                 onChange={(e) => setSearchQuery(e.target.value)}
               />
               {searchQuery && (
-                <button
-                  type="button"
-                  className="icon-btn"
+                <IconButton
+                  label={t('auth.cancel')}
                   style={{ width: 20, height: 20 }}
                   onClick={() => setSearchQuery('')}
                 >
                   <X size={11} />
-                </button>
+                </IconButton>
               )}
             </div>
             <div className="logs-filter-pills">
@@ -1105,9 +1107,8 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
                           <span>{expanded ? t('logs.collapsePanes') : t('logs.expandPanes')}</span>
                         </button>
                         <div className="logs-item-actions">
-                          <button
-                            type="button"
-                            className="icon-btn"
+                          <IconButton
+                            label={t('logs.renameGroupTitle')}
                             title={t('logs.renameGroupTitle')}
                             onClick={(e) => {
                               e.stopPropagation();
@@ -1115,10 +1116,9 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
                             }}
                           >
                             <Pencil size={12} />
-                          </button>
-                          <button
-                            type="button"
-                            className="icon-btn"
+                          </IconButton>
+                          <IconButton
+                            label={t('logs.exportHtml')}
                             title={t('logs.exportHtml')}
                             onClick={(e) => {
                               e.stopPropagation();
@@ -1133,10 +1133,10 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
                             }}
                           >
                             <Download size={12} />
-                          </button>
-                          <button
-                            type="button"
+                          </IconButton>
+                          <IconButton
                             className="icon-btn text-danger"
+                            label={t('hosts.delete')}
                             title={t('hosts.delete')}
                             onClick={(e) => {
                               e.stopPropagation();
@@ -1144,7 +1144,7 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
                             }}
                           >
                             <Trash2 size={12} />
-                          </button>
+                          </IconButton>
                         </div>
                       </div>
 
@@ -1160,10 +1160,9 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
                               <span className="muted-text mono-xs tabular-nums">
                                 {formatBytes(pane.size)} · {pane.commandCount} cmds
                               </span>
-                              <button
-                                type="button"
-                                className="icon-btn"
+                              <IconButton
                                 style={{ width: 20, height: 20 }}
+                                label={t('logs.exportCast')}
                                 title={t('logs.exportCast')}
                                 onClick={(e) => {
                                   e.stopPropagation();
@@ -1175,7 +1174,7 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
                                 }}
                               >
                                 <Download size={10} />
-                              </button>
+                              </IconButton>
                             </div>
                           ))}
                         </div>
@@ -1244,9 +1243,8 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
                         {fullTime}
                       </span>
                       <div className="logs-item-actions">
-                        <button
-                          type="button"
-                          className="icon-btn"
+                        <IconButton
+                          label={t('logs.renameTitle')}
                           title={t('logs.renameTitle')}
                           onClick={(e) => {
                             e.stopPropagation();
@@ -1254,10 +1252,9 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
                           }}
                         >
                           <Pencil size={12} />
-                        </button>
-                        <button
-                          type="button"
-                          className="icon-btn"
+                        </IconButton>
+                        <IconButton
+                          label={t('logs.exportCast')}
                           title={t('logs.exportCast')}
                           onClick={(e) => {
                             e.stopPropagation();
@@ -1269,10 +1266,10 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
                           }}
                         >
                           <Download size={12} />
-                        </button>
-                        <button
-                          type="button"
+                        </IconButton>
+                        <IconButton
                           className="icon-btn text-danger"
+                          label={t('hosts.delete')}
                           title={t('hosts.delete')}
                           onClick={(e) => {
                             e.stopPropagation();
@@ -1280,7 +1277,7 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
                           }}
                         >
                           <Trash2 size={12} />
-                        </button>
+                        </IconButton>
                       </div>
                     </div>
                   </div>
@@ -1331,6 +1328,7 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
             </button>
             <select
               className="inline-select"
+              aria-label={`${t('logs.play')} (${speed}x)`}
               value={speed}
               onChange={(e) => setSpeed(Number(e.target.value))}
             >
@@ -1344,6 +1342,8 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
               <>
                 <input
                   type="range"
+                  aria-label={t('logs.replay')}
+                  aria-valuetext={`${formatElapsedMs(groupMasterMs)} / ${formatElapsedMs(activeGroup.totalDurationMs)}`}
                   min={0}
                   max={activeGroup.totalDurationMs}
                   value={groupMasterMs}
@@ -1361,6 +1361,8 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
               <>
                 <input
                   type="range"
+                  aria-label={t('logs.replay')}
+                  aria-valuetext={`${cursorIdx} / ${events.length}`}
                   min={0}
                   max={events.length}
                   value={cursorIdx}
@@ -1396,6 +1398,7 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
               <div className="sftp-bottom-title">{t('logs.markers')}</div>
               <input
                 className="sftp-path-input"
+                aria-label={t('logs.filterMarkers')}
                 placeholder={t('logs.filterMarkers')}
                 value={markerFilter}
                 onChange={(e) => setMarkerFilter(e.target.value)}
@@ -1449,16 +1452,20 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
       </div>
 
       {renameModal && (
-        <div className="modal-backdrop" onMouseDown={() => setRenameModal(null)}>
-          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          onClose={() => setRenameModal(null)}
+          ariaLabelledBy="logs-rename-modal-title"
+          cardClassName="modal-card modal-sm"
+        >
             <form onSubmit={(e) => void handleRename(e)}>
               <div className="modal-header">
-                <h3>
+                <h3 id="logs-rename-modal-title">
                   {renameModal.kind === 'group' ? t('logs.renameGroupTitle') : t('logs.renameTitle')}
                 </h3>
-                <button type="button" className="icon-btn" onClick={() => setRenameModal(null)}>
+                <IconButton label={t('auth.cancel')} onClick={() => setRenameModal(null)}>
                   <X size={14} />
-                </button>
+                </IconButton>
               </div>
               <div className="modal-body form-grid">
                 <label className="form-row">
@@ -1480,21 +1487,24 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
                 </button>
               </div>
             </form>
-          </div>
-        </div>
+        </Dialog>
       )}
 
       {exportModal && (
-        <div className="modal-backdrop" onMouseDown={() => setExportModal(null)}>
-          <div className="modal-card" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          onClose={() => setExportModal(null)}
+          ariaLabelledBy="logs-export-modal-title"
+          cardClassName="modal-card"
+        >
             <form onSubmit={(e) => void handleExport(e)}>
               <div className="modal-header">
-                <h3>
+                <h3 id="logs-export-modal-title">
                   {exportModal.kind === 'group' ? t('logs.exportHtml') : t('logs.exportCast')}
                 </h3>
-                <button type="button" className="icon-btn" onClick={() => setExportModal(null)}>
+                <IconButton label={t('auth.cancel')} onClick={() => setExportModal(null)}>
                   <X size={14} />
-                </button>
+                </IconButton>
               </div>
               <div className="modal-body form-grid">
                 <label className="form-row">
@@ -1522,15 +1532,19 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
                 </button>
               </div>
             </form>
-          </div>
-        </div>
+        </Dialog>
       )}
 
       {deleteTarget && (
-        <div className="modal-backdrop" onMouseDown={() => setDeleteTarget(null)}>
-          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          role="alertdialog"
+          onClose={() => setDeleteTarget(null)}
+          ariaLabelledBy="logs-delete-modal-title"
+          cardClassName="modal-card modal-sm"
+        >
             <div className="modal-header">
-              <h3>{t('hosts.delete')}</h3>
+              <h3 id="logs-delete-modal-title">{t('hosts.delete')}</h3>
             </div>
             <div className="modal-body">
               {deleteTarget.kind === 'group' ? (
@@ -1557,15 +1571,19 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
                 {t('hosts.delete')}
               </button>
             </div>
-          </div>
-        </div>
+        </Dialog>
       )}
 
       {cleanEmptyOpen && (
-        <div className="modal-backdrop" onMouseDown={() => setCleanEmptyOpen(false)}>
-          <div className="modal-card modal-sm" onMouseDown={(e) => e.stopPropagation()}>
+        <Dialog
+          open
+          role="alertdialog"
+          onClose={() => setCleanEmptyOpen(false)}
+          ariaLabelledBy="logs-clean-empty-modal-title"
+          cardClassName="modal-card modal-sm"
+        >
             <div className="modal-header">
-              <h3>{t('logs.cleanEmpty')}</h3>
+              <h3 id="logs-clean-empty-modal-title">{t('logs.cleanEmpty')}</h3>
             </div>
             <div className="modal-body">
               <p className="muted-text" style={{ margin: 0, fontSize: 12.5 }}>
@@ -1580,8 +1598,7 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
                 {t('logs.cleanEmpty')}
               </button>
             </div>
-          </div>
-        </div>
+        </Dialog>
       )}
     </div>
   );

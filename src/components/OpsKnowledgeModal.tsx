@@ -10,6 +10,7 @@ import type {
   ResolvedHostOpsKnowledge,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import { Dialog } from './ui/Dialog';
 import {
   deleteOpsKnowledge,
   getOpsKnowledge,
@@ -70,19 +71,6 @@ export const OpsKnowledgeModal: React.FC<OpsKnowledgeModalProps> = ({ target, t,
     void load();
   }, [load]);
 
-  useEffect(() => {
-    if (!target) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !saving) {
-        e.preventDefault();
-        e.stopPropagation();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [target, saving, onClose]);
-
   if (!target) return null;
 
   const handleSave = async () => {
@@ -136,17 +124,20 @@ export const OpsKnowledgeModal: React.FC<OpsKnowledgeModalProps> = ({ target, t,
   };
 
   return (
-    <div className="modal-backdrop" onMouseDown={() => !saving && onClose()}>
-      <div
-        className="modal-card modal-card-lg"
-        style={{ maxWidth: 780, maxHeight: '88vh', display: 'flex', flexDirection: 'column' }}
-        onMouseDown={(e) => e.stopPropagation()}
-      >
+    <Dialog
+      open
+      onClose={onClose}
+      closeOnBackdrop={!saving}
+      closeOnEscape={!saving}
+      ariaLabelledBy="ops-knowledge-modal-title"
+      cardClassName="modal-card modal-card-lg"
+      cardStyle={{ maxWidth: 780, maxHeight: '88vh', display: 'flex', flexDirection: 'column' }}
+    >
         <div className="modal-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <BookOpen size={16} />
             <div>
-              <h3 style={{ margin: 0 }}>
+              <h3 id="ops-knowledge-modal-title" style={{ margin: 0 }}>
                 {target.scopeType === 'host' ? t('knowledge.titleHost') : t('knowledge.titleGroup')}
               </h3>
               <div className="muted-text" style={{ fontSize: 12 }}>
@@ -459,7 +450,6 @@ export const OpsKnowledgeModal: React.FC<OpsKnowledgeModalProps> = ({ target, t,
             {saving ? '...' : 'Save'}
           </button>
         </div>
-      </div>
-    </div>
+    </Dialog>
   );
 };

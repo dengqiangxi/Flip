@@ -132,6 +132,9 @@ pub struct AppearanceSettings {
     /// Explicit reduced motion override (in addition to OS prefers-reduced-motion)
     #[serde(default)]
     pub reduce_motion: bool,
+    /// Explicit high-contrast mode (enforces stronger borders and disables idle sidebar dimming)
+    #[serde(default)]
+    pub high_contrast: bool,
 }
 
 fn default_ui_style() -> String {
@@ -163,6 +166,7 @@ impl Default for AppearanceSettings {
             tab_style: default_tab_style(),
             show_status_bar: true,
             reduce_motion: false,
+            high_contrast: false,
         }
     }
 }
@@ -765,7 +769,7 @@ pub fn builtin_themes() -> Vec<ThemeDefinition> {
                 ui_text: "#ededf0".into(),
                 ui_text_muted: "#989aa6".into(),
                 ui_accent: "#38bdf8".into(),
-                ui_danger: "#f43f5e".into(),
+                ui_danger: "#fb7185".into(),
                 term_background: "#09090b".into(),
                 term_foreground: "#ededf0".into(),
                 term_cursor: "#38bdf8".into(),
@@ -914,11 +918,11 @@ pub fn builtin_themes() -> Vec<ThemeDefinition> {
                 ui_border: "#164652".into(),
                 ui_text: "#eee8d5".into(),
                 ui_text_muted: "#93a1a1".into(),
-                ui_accent: "#2fb8ad".into(),
-                ui_danger: "#f47774".into(),
+                ui_accent: "#32bfb5".into(),
+                ui_danger: "#f87171".into(),
                 term_background: "#002b36".into(),
                 term_foreground: "#93a1a1".into(),
-                term_cursor: "#2fb8ad".into(),
+                term_cursor: "#32bfb5".into(),
                 term_selection: "rgba(42, 161, 152, 0.28)".into(),
                 ansi: [
                     "#073642".into(), "#dc322f".into(), "#859900".into(), "#b58900".into(),
@@ -1164,6 +1168,7 @@ mod tests {
         assert_eq!(def.appearance.ui_font_size, 13);
         assert_eq!(def.appearance.tab_style, "auto");
         assert!(def.appearance.show_status_bar);
+        assert!(!def.appearance.high_contrast);
         assert_eq!(def.terminal.padding_px, 12);
         assert_eq!(def.terminal.autocomplete_mode.as_deref(), Some("ghost"));
 
@@ -1175,6 +1180,14 @@ mod tests {
         assert_eq!(parsed.ui_density, "comfortable");
         assert_eq!(parsed.ui_font_size, 13);
         assert!(parsed.show_status_bar);
+        assert!(!parsed.high_contrast);
+
+        // Explicit highContrast round-trips via camelCase serde
+        let hc_json = r#"{"themeId":"flip-light","language":"en","sidebarCollapsed":true,"highContrast":true}"#;
+        let parsed_hc: AppearanceSettings = serde_json::from_str(hc_json).unwrap();
+        assert!(parsed_hc.high_contrast);
+        let serialized = serde_json::to_value(&parsed_hc).unwrap();
+        assert_eq!(serialized["highContrast"], serde_json::Value::Bool(true));
 
         // Legacy TerminalSettings JSON without autocompleteMode keeps autocompleteEnabled intact
         let mut legacy_term_val = serde_json::to_value(TerminalSettings::default()).unwrap();
@@ -1246,15 +1259,15 @@ mod tests {
     }
 
     #[test]
-    fn tokyo_night_separates_muted_text_from_accent() {
+    fn tokyo_night_muted_text_differs_from_accent() {
         let tokyo = builtin_themes()
             .into_iter()
             .find(|t| t.id == "tokyo-night")
-            .expect("tokyo-night theme must exist");
+            .expect("tokyo-night builtin theme must exist");
         assert_ne!(
-            tokyo.colors.ui_text_muted.to_ascii_lowercase(),
-            tokyo.colors.ui_accent.to_ascii_lowercase(),
-            "tokyo-night ui_text_muted must stay distinct from ui_accent"
+            tokyo.colors.ui_text_muted.to_lowercase(),
+            tokyo.colors.ui_accent.to_lowercase(),
+            "tokyo-night ui_text_muted must not duplicate ui_accent"
         );
     }
 
