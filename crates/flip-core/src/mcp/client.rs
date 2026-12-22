@@ -216,53 +216,101 @@ async fn health_check_stdio(
     Ok((rname, rver, tools))
 }
 
+fn validate_http_request_path(path: &str) -> FlipResult<()> {
+    if !path.starts_with('/')
+        || path
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(FlipError::InvalidArgument(
+            "invalid HTTP request path: contains whitespace or control characters".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_http_header_value(field_name: &str, value: &str) -> FlipResult<()> {
+    if value.chars().any(char::is_control) {
+        return Err(FlipError::InvalidArgument(format!(
+            "invalid HTTP {field_name} header value: contains control characters or line breaks"
+        )));
+    }
+    Ok(())
+}
+
+fn parse_loopback_streamable_http_url(url: &str) -> FlipResult<(&str, &'static str, u16, &str)> {
+    if !crate::mcp::is_strict_loopback_http_url(url) {
+        return Err(FlipError::InvalidArgument(
+            "streamable_http MCP tool calls require loopback http://127.0.0.1 / localhost / [::1] URLs"
+                .into(),
+        ));
+    }
+    let trimmed = url.trim();
+    let rest = &trimmed["http://".len()..];
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    validate_http_header_value("Host", authority)?;
+    validate_http_request_path(path)?;
+    let (connect_host, port) = if let Some(after_v6) = authority.strip_prefix("[::1]") {
+        let p = if let Some(ps) = after_v6.strip_prefix(':') {
+            ps.parse::<u16>().map_err(|_| {
+                FlipError::InvalidArgument(format!("invalid port in loopback URL '{trimmed}'"))
+            })?
+        } else {
+            80u16
+        };
+        ("::1", p)
+    } else if let Some((_, ps)) = authority.split_once(':') {
+        let p = ps.parse::<u16>().map_err(|_| {
+            FlipError::InvalidArgument(format!("invalid port in loopback URL '{trimmed}'"))
+        })?;
+        ("127.0.0.1", p)
+    } else {
+        ("127.0.0.1", 80u16)
+    };
+    Ok((authority, connect_host, port, path))
+}
+
 async fn health_check_streamable_http(
     store: &Store,
     server: &McpServerRecord,
 ) -> FlipResult<(Option<String>, Option<String>, Vec<ExternalMcpToolSummary>)> {
-    let url = server
+    let raw_url = server
         .url
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| FlipError::InvalidArgument("streamable_http server missing url".into()))?;
+    if raw_url.chars().any(char::is_control) {
+        return Err(FlipError::InvalidArgument(
+            "streamable_http server url must not contain control characters or line breaks".into(),
+        ));
+    }
+    let url = raw_url.trim();
 
     let auth_header = if let Some(ref aref) = server.auth_ref {
-        Some(resolve_secret_placeholders(store, aref)?)
+        let resolved = resolve_secret_placeholders(store, aref)?;
+        validate_http_header_value("Authorization", resolved.as_str())?;
+        Some(resolved)
     } else {
         None
     };
 
     // Strictly validate loopback http://127.0.0.1[:port][/...], http://localhost[:port][/...], or http://[::1][:port][/...]
     if crate::mcp::is_strict_loopback_http_url(url) {
-        let rest = &url["http://".len()..];
-        let (authority, path) = match rest.find('/') {
-            Some(idx) => (&rest[..idx], &rest[idx..]),
-            None => (rest, "/"),
-        };
-        let (connect_host, port) = if let Some(after_v6) = authority.strip_prefix("[::1]") {
-            let p = if let Some(ps) = after_v6.strip_prefix(':') {
-                ps.parse::<u16>().map_err(|_| {
-                    FlipError::InvalidArgument(format!("invalid port in loopback URL '{url}'"))
-                })?
-            } else {
-                80u16
-            };
-            ("::1", p)
-        } else if let Some((_, ps)) = authority.split_once(':') {
-            let p = ps.parse::<u16>().map_err(|_| {
-                FlipError::InvalidArgument(format!("invalid port in loopback URL '{url}'"))
-            })?;
-            ("127.0.0.1", p)
-        } else {
-            ("127.0.0.1", 80u16)
-        };
+        let (authority, connect_host, port, path) = parse_loopback_streamable_http_url(url)?;
 
         let post_rpc = |payload: serde_json::Value| {
             let auth_c = auth_header.as_ref().map(|z| z.as_str().to_string());
             let path_owned = path.to_string();
             let host_hdr = authority.to_string();
             async move {
+                validate_http_request_path(&path_owned)?;
+                validate_http_header_value("Host", &host_hdr)?;
+                if let Some(ref ah) = auth_c {
+                    validate_http_header_value("Authorization", ah)?;
+                }
                 let mut stream = tokio::time::timeout(
                     Duration::from_secs(5),
                     TcpStream::connect((connect_host, port)),
@@ -552,34 +600,10 @@ async fn post_loopback_streamable_http_rpc(
     payload: serde_json::Value,
     timeout_secs: u64,
 ) -> FlipResult<(serde_json::Value, Option<String>)> {
-    if !crate::mcp::is_strict_loopback_http_url(url) {
-        return Err(FlipError::InvalidArgument(
-            "streamable_http MCP tool calls require loopback http://127.0.0.1 / localhost / [::1] URLs"
-                .into(),
-        ));
+    let (authority, connect_host, port, path) = parse_loopback_streamable_http_url(url)?;
+    if let Some(ah) = auth_header {
+        validate_http_header_value("Authorization", ah.as_str())?;
     }
-    let rest = &url["http://".len()..];
-    let (authority, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
-    };
-    let (connect_host, port) = if let Some(after_v6) = authority.strip_prefix("[::1]") {
-        let p = if let Some(ps) = after_v6.strip_prefix(':') {
-            ps.parse::<u16>().map_err(|_| {
-                FlipError::InvalidArgument(format!("invalid port in loopback URL '{url}'"))
-            })?
-        } else {
-            80u16
-        };
-        ("::1", p)
-    } else if let Some((_, ps)) = authority.split_once(':') {
-        let p = ps.parse::<u16>().map_err(|_| {
-            FlipError::InvalidArgument(format!("invalid port in loopback URL '{url}'"))
-        })?;
-        ("127.0.0.1", p)
-    } else {
-        ("127.0.0.1", 80u16)
-    };
 
     let mut stream = tokio::time::timeout(
         Duration::from_secs(5),
@@ -595,7 +619,7 @@ async fn post_loopback_streamable_http_rpc(
     );
     if let Some(sid) = session_id
         && !sid.trim().is_empty()
-        && !sid.chars().any(|c| c == '\r' || c == '\n' || c == '\0')
+        && validate_http_header_value("Mcp-Session-Id", sid).is_ok()
     {
         req.push_str(&format!("Mcp-Session-Id: {}\r\n", sid.trim()));
     }
@@ -995,4 +1019,235 @@ pub async fn call_external_mcp_tool(
         redacted: redaction.had_secrets,
         latency_ms: started.elapsed().as_millis() as u64,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    fn test_store() -> (Store, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("flip-mcp-client-test-{}", uuid::Uuid::now_v7()));
+        let paths = crate::paths::FlipPaths::from_data_dir(dir.clone());
+        let store = Store::open(
+            &paths,
+            Arc::new(crate::keychain::InMemoryKeychain::default()),
+        )
+        .expect("open temp store");
+        (store, dir)
+    }
+
+    fn make_record(url: Option<String>, auth_ref: Option<String>) -> McpServerRecord {
+        McpServerRecord {
+            id: "srv-test".into(),
+            name: "test-http".into(),
+            transport: "streamable_http".into(),
+            command: None,
+            args_json: None,
+            env_refs_json: None,
+            url,
+            auth_ref,
+            enabled: true,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn save_mcp_server_rejects_crlf_in_urls_and_auth_ref() {
+        let (store, dir) = test_store();
+
+        let bad_loopback = McpServerInput {
+            id: None,
+            name: "bad-loopback".into(),
+            transport: "streamable_http".into(),
+            command: None,
+            args: vec![],
+            env_refs: BTreeMap::new(),
+            url: Some(
+                "http://127.0.0.1:9999/mcp HTTP/1.1\r\nX-Injected-Marker: flip-crlf-mcp-url\r\nX-Trail: "
+                    .into(),
+            ),
+            auth_ref: None,
+            enabled: true,
+        };
+        assert!(matches!(
+            store.save_mcp_server(&bad_loopback),
+            Err(FlipError::InvalidArgument(_))
+        ));
+
+        let bad_https = McpServerInput {
+            id: None,
+            name: "bad-https".into(),
+            transport: "streamable_http".into(),
+            command: None,
+            args: vec![],
+            env_refs: BTreeMap::new(),
+            url: Some("https://mcp.example.com/rpc\r\n".into()),
+            auth_ref: None,
+            enabled: true,
+        };
+        assert!(matches!(
+            store.save_mcp_server(&bad_https),
+            Err(FlipError::InvalidArgument(_))
+        ));
+
+        let bad_auth = McpServerInput {
+            id: None,
+            name: "bad-auth".into(),
+            transport: "streamable_http".into(),
+            command: None,
+            args: vec![],
+            env_refs: BTreeMap::new(),
+            url: Some("http://127.0.0.1:9999/mcp".into()),
+            auth_ref: Some("tok\r\nX-Injected-Marker: flip-crlf-mcp-auth".into()),
+            enabled: true,
+        };
+        assert!(matches!(
+            store.save_mcp_server(&bad_auth),
+            Err(FlipError::InvalidArgument(_))
+        ));
+
+        // Valid loopback URL (percent-encoded path) and valid Bearer auth_ref succeed
+        let good = McpServerInput {
+            id: None,
+            name: "good-loopback".into(),
+            transport: "streamable_http".into(),
+            command: None,
+            args: vec![],
+            env_refs: BTreeMap::new(),
+            url: Some("http://[::1]:9999/mcp%20v1?mode=rpc".into()),
+            auth_ref: Some("Bearer ${secret:MY_TOKEN}".into()),
+            enabled: true,
+        };
+        assert!(store.save_mcp_server(&good).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn streamable_http_rejects_crlf_url_and_auth_before_connecting() {
+        let (store, dir) = test_store();
+        store
+            .set_secret("NEWLINE_TOKEN", b"secret-token\r\nX-Injected-Marker: from-vault")
+            .expect("store secret");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_bg = Arc::clone(&accepted);
+        let server_task = tokio::spawn(async move {
+            while let Ok((_sock, _)) = listener.accept().await {
+                accepted_bg.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let bad_url = format!(
+            "http://127.0.0.1:{port}/mcp HTTP/1.1\r\nX-Injected-Marker: flip-crlf-mcp-url\r\nX-Trail: "
+        );
+        let good_url = format!("http://127.0.0.1:{port}/mcp");
+
+        // 1. health_check_streamable_http rejects CRLF URL path
+        let rec_bad_url = make_record(Some(bad_url.clone()), None);
+        assert!(matches!(
+            health_check_streamable_http(&store, &rec_bad_url).await,
+            Err(FlipError::InvalidArgument(_))
+        ));
+
+        // 2. health_check_streamable_http rejects CRLF auth_ref
+        let rec_bad_auth = make_record(
+            Some(good_url.clone()),
+            Some("tok\r\nX-Injected-Marker: flip-crlf-mcp-auth".into()),
+        );
+        assert!(matches!(
+            health_check_streamable_http(&store, &rec_bad_auth).await,
+            Err(FlipError::InvalidArgument(_))
+        ));
+
+        // 3. health_check_streamable_http rejects resolved vault secret with CRLF
+        let rec_bad_vault = make_record(
+            Some(good_url.clone()),
+            Some("Bearer ${secret:NEWLINE_TOKEN}".into()),
+        );
+        assert!(matches!(
+            health_check_streamable_http(&store, &rec_bad_vault).await,
+            Err(FlipError::InvalidArgument(_))
+        ));
+
+        // 4. post_loopback_streamable_http_rpc rejects CRLF URL path and CRLF auth header
+        let payload = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "ping"});
+        assert!(matches!(
+            post_loopback_streamable_http_rpc(&bad_url, None, None, payload.clone(), 5).await,
+            Err(FlipError::InvalidArgument(_))
+        ));
+        let bad_auth_val = Zeroizing::new("tok\r\nX-Injected-Marker: flip-crlf-mcp-auth".into());
+        assert!(matches!(
+            post_loopback_streamable_http_rpc(
+                &good_url,
+                Some(&bad_auth_val),
+                None,
+                payload,
+                5,
+            )
+            .await,
+            Err(FlipError::InvalidArgument(_))
+        ));
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            0,
+            "malicious requests must fail closed before opening any TCP connection"
+        );
+    }
+
+    #[tokio::test]
+    async fn streamable_http_allows_valid_percent_encoded_path_and_bearer_token() {
+        let (store, dir) = test_store();
+        store
+            .set_secret("GOOD_TOKEN", b"valid-token-123")
+            .expect("store secret");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let req = crate::mcp::control::read_http_request(&mut sock).await.unwrap();
+                assert_eq!(req.method, "POST");
+                assert_eq!(req.path, "/mcp%20v1?mode=rpc");
+                assert!(req.headers["authorization"] == "Bearer valid-token-123");
+                let payload: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let body = if payload["method"] == "initialize" {
+                    r#"{"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"mock","version":"1.0"}}}"#
+                } else {
+                    r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"ping","description":"ok"}]}}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let rec = make_record(
+            Some(format!("http://127.0.0.1:{port}/mcp%20v1?mode=rpc")),
+            Some("Bearer ${secret:GOOD_TOKEN}".into()),
+        );
+        let (name, ver, tools) = health_check_streamable_http(&store, &rec)
+            .await
+            .expect("valid loopback MCP health check should succeed");
+        assert_eq!(name.as_deref(), Some("mock"));
+        assert_eq!(ver.as_deref(), Some("1.0"));
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "ping");
+
+        server_task.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

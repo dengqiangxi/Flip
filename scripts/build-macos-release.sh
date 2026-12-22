@@ -80,7 +80,8 @@ fi
 
 if [[ "$SKIP_CARGO" -eq 0 ]]; then
   echo "[flip] 2/5 Building optimized Rust binary..."
-  cargo build --release -p flip
+  # Cargo only warns if rust-objcopy cannot load libLLVM. Strip with Xcode before signing instead.
+  CARGO_PROFILE_RELEASE_STRIP=none cargo build --release -p flip
 fi
 
 BIN_PATH="${ROOT_DIR}/target/release/flip"
@@ -127,7 +128,7 @@ fi
 rm -rf "$APP_DIR"
 mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
 
-cp "$BIN_PATH" "${APP_DIR}/Contents/MacOS/${PRODUCT_NAME}"
+xcrun strip -o "${APP_DIR}/Contents/MacOS/${PRODUCT_NAME}" "$BIN_PATH"
 chmod 755 "${APP_DIR}/Contents/MacOS/${PRODUCT_NAME}"
 
 if [[ -f "$ICON_PATH" ]]; then

@@ -51,6 +51,10 @@ npm run package:macos        # Builds dist-release/Flip.app and .dmg
 npm run package:install      # Builds and installs to /Applications/Flip.app
 ```
 
+Both commands use `xcrun strip` before signing, including with `--skip-cargo`. Measure `dist-release/Flip.app/Contents/MacOS/Flip` for the shipped size. The intermediate `target/release/flip` can still contain local symbols.
+
+If `rust-objcopy` cannot load `@rpath/libLLVM.dylib` during a standalone Cargo build on Apple silicon, run Cargo through rustup or install the matching library with `rustup component add llvm-tools`.
+
 ## Running Tests & Checks
 
 Before opening a pull request, please verify:

@@ -406,63 +406,62 @@ const SHELL_PERSISTENCE_QUEUE_CAPACITY: usize = 512;
 enum ShellPersistenceJob {
     CommandFinished {
         store: Arc<Store>,
-        kind: SessionKind,
-        host_id: Option<String>,
-        title: String,
+        environment: String,
         block: CommandBlock,
     },
-    Flush(std::sync::mpsc::SyncSender<()>),
+    Clear {
+        store: Arc<Store>,
+        scope: String,
+        reply: oneshot::Sender<FlipResult<usize>>,
+    },
+    Flush(oneshot::Sender<()>),
+    #[cfg(test)]
+    Pause(std::sync::mpsc::Receiver<()>),
 }
 
-/// Bounded background worker for offloading shell-event SQLite persistence
-/// (`resolve_host_governance` + `record_command_block_with_env`) off Tokio worker threads.
+/// History inserts and clears share a FIFO. Only the producer knows the event's environment.
 #[derive(Clone)]
 struct ShellPersistenceHandle {
-    tx: std::sync::mpsc::SyncSender<ShellPersistenceJob>,
-    dropped_jobs: Arc<AtomicU64>,
+    tx: mpsc::Sender<ShellPersistenceJob>,
+    // Clear and shutdown wait for in-flight batches, including pending environment lookups.
+    closed: Arc<tokio::sync::RwLock<bool>>,
 }
 
 impl ShellPersistenceHandle {
     fn new() -> Self {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<ShellPersistenceJob>(
-            SHELL_PERSISTENCE_QUEUE_CAPACITY,
-        );
-        let _ = std::thread::Builder::new()
+        let (tx, mut rx) = mpsc::channel::<ShellPersistenceJob>(SHELL_PERSISTENCE_QUEUE_CAPACITY);
+        std::thread::Builder::new()
             .name("flip-shell-persist".into())
             .spawn(move || {
-                while let Ok(job) = rx.recv() {
+                while let Some(job) = rx.blocking_recv() {
                     match job {
                         ShellPersistenceJob::CommandFinished {
                             store,
-                            kind,
-                            host_id,
-                            title,
+                            environment,
                             block,
                         } => {
-                            let env_snap = resolve_session_env_snapshot(
-                                Some(&store),
-                                kind,
-                                host_id.as_deref(),
-                                &title,
-                            );
-                            let _ = store.record_command_block_with_env(
-                                &block,
-                                Some(env_snap.as_str()),
-                            );
+                            if store.record_command_block_with_env(&block, Some(&environment)).is_err() {
+                                tracing::warn!("failed to persist command history");
+                            }
+                        }
+                        ShellPersistenceJob::Clear { store, scope, reply } => {
+                            let _ = reply.send(store.clear_command_history(&scope));
                         }
                         ShellPersistenceJob::Flush(reply) => {
                             let _ = reply.send(());
                         }
+                        #[cfg(test)]
+                        ShellPersistenceJob::Pause(release) => {
+                            let _ = release.recv();
+                        }
                     }
                 }
-            });
-        Self {
-            tx,
-            dropped_jobs: Arc::new(AtomicU64::new(0)),
-        }
+            })
+            .expect("spawn shell persistence worker");
+        Self { tx, closed: Arc::new(tokio::sync::RwLock::new(false)) }
     }
 
-    fn enqueue_command_finished(
+    async fn enqueue_command_finished(
         &self,
         store: Arc<Store>,
         kind: SessionKind,
@@ -470,38 +469,25 @@ impl ShellPersistenceHandle {
         title: String,
         block: CommandBlock,
     ) {
-        let job = ShellPersistenceJob::CommandFinished {
-            store,
-            kind,
-            host_id,
-            title,
-            block,
-        };
-        if let Err(std::sync::mpsc::TrySendError::Full(_)) = self.tx.try_send(job) {
-            let dropped = self.dropped_jobs.fetch_add(1, Ordering::Relaxed) + 1;
-            if dropped == 1 || dropped.is_multiple_of(64) {
-                tracing::warn!(
-                    dropped_jobs = dropped,
-                    "shell persistence queue full; dropped command history event to avoid stalling Tokio worker"
-                );
-            }
-        }
-    }
-
-    fn flush_sync(&self) {
-        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
-        let mut job = ShellPersistenceJob::Flush(reply_tx);
-        loop {
-            match self.tx.try_send(job) {
-                Ok(()) => break,
-                Err(std::sync::mpsc::TrySendError::Full(returned)) => {
-                    job = returned;
-                    std::thread::sleep(Duration::from_millis(1));
+        // Resolve before queuing or publishing CommandFinished. A later host/group edit
+        // must not relax the historical visibility of this command.
+        let environment = if let Some(id) = host_id {
+            let db = Arc::clone(&store);
+            match tokio::task::spawn_blocking(move || db.resolve_host_governance(&id)).await {
+                Ok(Ok(gov)) => gov.environment.as_str().to_owned(),
+                _ => {
+                    tracing::warn!("could not snapshot command environment, restricting history");
+                    HostEnvironment::Prod.as_str().to_owned()
                 }
-                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return,
             }
+        } else {
+            resolve_session_env_snapshot(None, kind, None, &title)
+        };
+        let job = ShellPersistenceJob::CommandFinished { store, environment, block };
+        // Backpressure keeps command history intact during bursts without blocking Tokio.
+        if self.tx.send(job).await.is_err() {
+            tracing::warn!("shell persistence worker stopped");
         }
-        let _ = reply_rx.recv();
     }
 }
 
@@ -799,6 +785,8 @@ pub struct SessionManager {
     live_window_layouts: Mutex<HashMap<String, LiveWindowLayoutEntry>>,
     custom_lenses: Arc<Mutex<Vec<CustomLensRule>>>,
     shell_persistence: ShellPersistenceHandle,
+    // Each worker owns one receiver until finalization, even after its session is removed.
+    recording_workers: tokio::sync::watch::Sender<bool>,
 }
 
 impl Default for SessionManager {
@@ -829,12 +817,31 @@ impl SessionManager {
             live_window_layouts: Mutex::new(HashMap::new()),
             custom_lenses: Arc::new(Mutex::new(Vec::new())),
             shell_persistence: ShellPersistenceHandle::new(),
+            recording_workers: tokio::sync::watch::channel(false).0,
         }
     }
 
-    /// Block until all previously queued background shell-event SQLite writes have completed.
-    pub fn flush_shell_persistence(&self) {
-        self.shell_persistence.flush_sync();
+    /// Wait for earlier shell events to reach SQLite.
+    pub async fn flush_shell_persistence(&self) -> FlipResult<()> {
+        let (tx, rx) = oneshot::channel();
+        let stopped = || FlipError::Storage("shell persistence worker stopped".into());
+        self.shell_persistence.tx.send(ShellPersistenceJob::Flush(tx)).await.map_err(|_| stopped())?;
+        rx.await.map_err(|_| stopped())
+    }
+
+    pub async fn clear_command_history(&self, store: Arc<Store>, scope: &str) -> FlipResult<usize> {
+        let (reply, result) = oneshot::channel();
+        let stopped = || FlipError::Storage("shell persistence worker stopped".into());
+        {
+            let closed = self.shell_persistence.closed.write().await;
+            if *closed {
+                return Err(stopped());
+            }
+            self.shell_persistence.tx.send(ShellPersistenceJob::Clear {
+                store, scope: scope.to_owned(), reply,
+            }).await.map_err(|_| stopped())?;
+        }
+        result.await.map_err(|_| stopped())?
     }
 
     /// Grant a time-bounded (`30..=3600` secs, default `900s` = 15 min) human-GUI-only
@@ -1044,6 +1051,13 @@ impl SessionManager {
         record_input_override: Option<bool>,
     ) -> FlipResult<String> {
         let rt = self.get_runtime(session_id)?;
+        let mut slot = rt.recorder.lock().unwrap();
+        // Closing removes the session before taking this slot.
+        self.get_runtime(session_id)?;
+        let worker = self.recording_workers.subscribe();
+        if *worker.borrow() {
+            return Err(FlipError::Storage("session manager is shutting down".into()));
+        }
         {
             let info = rt.info.lock().unwrap();
             if info.private_mode {
@@ -1119,7 +1133,7 @@ impl SessionManager {
             record_input,
         )?;
         let log_id = recorder.log_id.clone();
-        *rt.recorder.lock().unwrap() = Some(AsyncSessionRecorder::new(recorder));
+        *slot = Some(AsyncSessionRecorder::tracked(recorder, worker));
         rt.info.lock().unwrap().recording_log_id = Some(log_id.clone());
         Ok(log_id)
     }
@@ -1175,48 +1189,20 @@ impl SessionManager {
         Ok(rt.info.lock().unwrap().clone())
     }
 
-    /// Async variant of `set_session_private_mode` that awaits recording finalization via a
-    /// `oneshot` reply channel before optional deletion of the prior recording.
+    /// Keep the private-mode transition and prior recording cleanup on the same code path.
     pub async fn set_session_private_mode_async(
-        &self,
+        self: &Arc<Self>,
         session_id: &str,
         enabled: bool,
         delete_prior_recording: bool,
     ) -> FlipResult<SessionInfo> {
-        let rt = self.get_runtime(session_id)?;
-        {
-            let mut info = rt.info.lock().unwrap();
-            info.private_mode = enabled;
-            if enabled {
-                info.program_status_message = None;
-            }
-        }
-        lock_osc_tracker(&rt).set_private_mode(enabled);
-        if let SessionTransport::Ssh { request, .. } = &rt.transport {
-            request.lock().unwrap().private_mode = enabled;
-        }
-        if enabled {
-            let stopped = self.stop_recording_async(session_id).await?;
-            if delete_prior_recording
-                && let Some(meta) = stopped
-                && let (Some(store), Some(data_dir)) = (
-                    rt.store
-                        .clone()
-                        .or_else(|| self.store.lock().unwrap().clone()),
-                    self.data_dir.lock().unwrap().clone(),
-                )
-            {
-                let log_id = meta.id;
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = delete_session_log(&store, &data_dir, &log_id);
-                })
-                .await;
-            }
-            lock_osc_tracker(&rt).clear_blocks();
-            rt.logs.lock().unwrap().clear();
-            rt.status_notify.notify_waiters();
-        }
-        Ok(rt.info.lock().unwrap().clone())
+        let sessions = Arc::clone(self);
+        let session_id = session_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            sessions.set_session_private_mode(&session_id, enabled, delete_prior_recording)
+        })
+        .await
+        .map_err(|e| FlipError::Storage(format!("private mode update failed: {e}")))?
     }
 
     pub fn stop_recording(&self, session_id: &str) -> FlipResult<Option<SessionLogRecord>> {
@@ -4377,7 +4363,7 @@ impl SessionManager {
                                                 let overflowed = suppress_bootstrap_overflowed;
                                                 suppress_bootstrap_overflowed = false;
                                                 if !buffered.is_empty() {
-                                                    ingest_osc_only(&rt, &shell_events_tx, &buffered);
+                                                    ingest_osc_only(&rt, &shell_events_tx, &buffered).await;
                                                 }
                                                 if !buffered.is_empty()
                                                     && !overflowed
@@ -4623,7 +4609,7 @@ impl SessionManager {
                                                             &rt,
                                                             &shell_events_tx,
                                                             &prefix,
-                                                        );
+                                                        ).await;
                                                         let mut clean =
                                                             Vec::with_capacity(5 + rest.len());
                                                         // Overwrite the initial pre-bootstrap prompt cleanly in place
@@ -5884,9 +5870,8 @@ impl SessionManager {
                 SessionTransport::Serial { .. } => (false, false),
                 SessionTransport::Ssh { .. } => (false, true),
             };
-            let maybe_rec = rt.recorder.lock().unwrap().clone();
-            if let Some(rec) = maybe_rec {
-                rec.try_record_input(data.clone(), local_pw, is_ssh);
+            if let Some(rec) = rt.recorder.lock().unwrap().as_ref() {
+                rec.try_record_input(&data, local_pw, is_ssh);
             }
         }
 
@@ -5927,8 +5912,7 @@ impl SessionManager {
             info.cols = c;
             info.rows = r;
         }
-        let maybe_rec = rt.recorder.lock().unwrap().clone();
-        if let Some(rec) = maybe_rec {
+        if let Some(rec) = rt.recorder.lock().unwrap().as_ref() {
             rec.try_record_resize(c, r);
         }
         Ok(())
@@ -6044,6 +6028,18 @@ impl SessionManager {
         }
     }
 
+    /// Terminal shutdown only. Normal tab closes may finalize in the background.
+    pub async fn shutdown(&self) -> FlipResult<()> {
+        *self.shell_persistence.closed.write().await = true;
+        self.recording_workers.send_replace(true);
+        self.close_all();
+        let (history, ()) = tokio::join!(
+            self.flush_shell_persistence(),
+            self.recording_workers.closed(),
+        );
+        history
+    }
+
     fn get_runtime(&self, session_id: &str) -> FlipResult<Arc<SessionRuntime>> {
         self.sessions
             .lock()
@@ -6141,11 +6137,15 @@ fn feed_osc_tracker_safely(rt: &SessionRuntime, slice: &[u8]) -> (Vec<ShellEvent
     }
 }
 
-fn ingest_osc_only(
+async fn ingest_osc_only(
     rt: &SessionRuntime,
     shell_events_tx: &broadcast::Sender<SessionShellEvent>,
     slice: &[u8],
 ) {
+    let closed = rt.shell_persistence.closed.read().await;
+    if *closed {
+        return;
+    }
     let (shell_events, _starts_block, idle_changed) = feed_osc_tracker_safely(rt, slice);
     let mut should_notify = idle_changed;
     for ev in shell_events {
@@ -6171,7 +6171,7 @@ fn ingest_osc_only(
                         host_id,
                         title,
                         block.clone(),
-                    );
+                    ).await;
                 }
                 should_notify = true;
             }
@@ -6347,6 +6347,10 @@ async fn push_batched_output(
     shell_events_tx: &broadcast::Sender<SessionShellEvent>,
     batch: &[u8],
 ) {
+    let closed = rt.shell_persistence.closed.read().await;
+    if *closed {
+        return;
+    }
     // v0.6.0 CR P1-06: disable automatic trzsz trigger detection & framing on all tmux-attached
     // sessions so neither normal attach nor `-r` read-only observer ever injects trzsz bytes.
     let is_tmux = rt.info.lock().unwrap().tmux_binding.is_some();
@@ -6413,7 +6417,7 @@ async fn push_batched_output(
                             host_id,
                             title,
                             block.clone(),
-                        );
+                        ).await;
                     }
                     let maybe_rec = rt.recorder.lock().unwrap().clone();
                     if let Some(rec) = maybe_rec {
@@ -7087,6 +7091,77 @@ fn emit_state_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn queued_history_freezes_inherited_prod_and_orders_clear() {
+        use crate::keychain::InMemoryKeychain;
+        use crate::mcp::policy::is_history_record_visible_to_deny;
+        use crate::paths::FlipPaths;
+        use crate::store::entities::{GroupInput, HostInput};
+        let dir = std::env::temp_dir().join(format!("flip-queued-history-{}", new_uuid_v7()));
+        let paths = FlipPaths::from_data_dir(dir.clone());
+        let store = Arc::new(Store::open(&paths, Arc::new(InMemoryKeychain::default())).unwrap());
+        let mgr = SessionManager::new();
+        mgr.configure_shell_integration(Arc::clone(&store), &dir).unwrap();
+        let group = store.save_group(&GroupInput {
+            label: "servers".into(), environment: Some(HostEnvironment::Prod), ..Default::default()
+        }).unwrap();
+        let host = store.save_host(&HostInput {
+            label: "server".into(), address: "localhost".into(), port: 22,
+            group_id: Some(group.id.clone()), ..Default::default()
+        }).unwrap();
+        let enqueue = |command: &str| mgr.shell_persistence.enqueue_command_finished(
+            Arc::clone(&store), SessionKind::Ssh, Some(host.id.clone()), host.label.clone(),
+            CommandBlock {
+                command: command.to_string(), host_id: Some(host.id.clone()), ..Default::default()
+            },
+        );
+        let pause = || async {
+            let (tx, rx) = std::sync::mpsc::channel();
+            mgr.shell_persistence.tx.send(ShellPersistenceJob::Pause(rx)).await.unwrap();
+            tx
+        };
+        let release = pause().await;
+        enqueue("echo historic").await;
+        store.save_group(&GroupInput {
+            id: Some(group.id), label: group.label, environment: Some(HostEnvironment::Dev), ..Default::default()
+        }).unwrap();
+        release.send(()).unwrap();
+        mgr.flush_shell_persistence().await.unwrap();
+        let rows = store.search_command_history(None, None, 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        let current = store.resolve_host_governance(&host.id).unwrap();
+        assert_eq!(current.environment, HostEnvironment::Dev);
+        assert_eq!(rows[0].environment.as_deref(), Some("prod"));
+        assert!(!is_history_record_visible_to_deny(&rows[0], &HashMap::from([(host.id.clone(), current)])));
+
+        let release = pause().await;
+        enqueue("echo pending").await;
+        let mut clearing = std::pin::pin!(mgr.clear_command_history(Arc::clone(&store), "all"));
+        tokio::select! {
+            biased;
+            _ = &mut clearing => panic!("clear overtook a queued insert"),
+            _ = std::future::ready(()) => {}
+        }
+        release.send(()).unwrap();
+        let deleted = clearing.await.unwrap();
+        assert_eq!(deleted, 2);
+        assert!(store.search_command_history(Some("pending"), None, 10).unwrap().is_empty());
+        let release = pause().await;
+        enqueue("echo newer").await;
+        let mut shutdown = std::pin::pin!(mgr.shutdown());
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => panic!("shutdown overtook a queued insert"),
+            _ = std::future::ready(()) => {}
+        }
+        release.send(()).unwrap();
+        shutdown.await.unwrap();
+        let rows = store.search_command_history(None, None, 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].environment.as_deref(), Some("dev"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[tokio::test]
     async fn session_lifecycle_10mib_throughput_and_bounded_input_queue() {

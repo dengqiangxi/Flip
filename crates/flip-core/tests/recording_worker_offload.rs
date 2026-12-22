@@ -152,7 +152,7 @@ async fn async_encrypted_recording_preserves_fifo_integrity_random_seek_and_sha2
 
     // 2. Input, resize, CWD update, and command marker in strict FIFO order
     tokio::time::sleep(Duration::from_millis(5)).await;
-    async_rec.try_record_input(b"echo hello\r".to_vec(), false, false);
+    async_rec.try_record_input(b"echo hello\r", false, false);
     async_rec.try_record_resize(132, 43);
     async_rec
         .update_cwd("/srv/app".to_string(), None)
@@ -301,11 +301,11 @@ async fn async_recorder_preserves_ssh_secret_prompt_suppression() {
     async_rec
         .record_output(b"[sudo] password for alice:".to_vec(), true, None)
         .await;
-    async_rec.try_record_input(b"TopSecretPass123\r".to_vec(), false, true);
+    async_rec.try_record_input(b"TopSecretPass123\r", false, true);
     async_rec
         .record_output(b"\r\nalice@bastion:~$ ".to_vec(), true, None)
         .await;
-    async_rec.try_record_input(b"whoami\r".to_vec(), false, true);
+    async_rec.try_record_input(b"whoami\r", false, true);
 
     let meta = async_rec.finish_async(Some(0), None).await.unwrap();
     let decoded = read_session_log_events(&store, &paths.data_dir, &meta.id, None, None, None).unwrap();
@@ -339,7 +339,7 @@ async fn stop_recording_and_private_mode_delete_leave_no_orphans_after_output_bu
     cfg.recording.encrypt = true;
     store.save_settings(&cfg).unwrap();
 
-    let mgr = SessionManager::new();
+    let mgr = Arc::new(SessionManager::new());
     mgr.configure_shell_integration(Arc::clone(&store), &paths.data_dir)
         .unwrap();
 
@@ -427,9 +427,83 @@ async fn stop_recording_and_private_mode_delete_leave_no_orphans_after_output_bu
     let _ = mgr.close_session(&s3.session_id);
 }
 
+#[test]
+fn recorder_backlog_preserves_short_bursts_and_reports_overflow() {
+    let tmp = TempDirGuard::new("fl-rec-backlog");
+    let paths = FlipPaths::from_data_dir(tmp.0.clone());
+    let store = Arc::new(Store::open(&paths, Arc::new(InMemoryKeychain::default())).unwrap());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        for overflow in [true, false] {
+            // Make saturation deterministic without relying on disk speed.
+            let (release, held) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || held.recv().ok());
+            let rec = SessionRecorder::start(
+                Arc::clone(&store), &paths.data_dir, "burst", "burst", 80, 24, true, true,
+            ).unwrap();
+            let worker = AsyncSessionRecorder::with_capacity(rec, 1);
+            worker.record_output(b"ready".to_vec(), false, None).await;
+            worker.try_record_input(b"first", false, false);
+            worker.try_record_resize(100, 32);
+            worker.try_record_resize(132, 40);
+            worker.try_record_input(b"second", false, false);
+            if overflow {
+                for _ in 0..512 {
+                    worker.try_record_input(b"x", false, false);
+                }
+            }
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            let meta = worker.finish_async(None, None).await.unwrap();
+            assert_eq!(worker.dropped_events() > 0, overflow);
+            assert_eq!(meta.status, if overflow { "incomplete" } else { "completed" });
+            let replay = read_session_log_events(
+                &store, &paths.data_dir, &meta.id, None, None, None,
+            ).unwrap();
+            assert_eq!(replay.incomplete, overflow);
+            assert_eq!(read_session_log_index(&store, &paths.data_dir, &meta.id).unwrap().incomplete, overflow);
+            let events: Vec<_> = replay.events.iter().take(4)
+                .map(|e| (e.kind.as_str(), e.data.as_str())).collect();
+            assert_eq!(events, [("o", "ready"), ("i", "first"), ("r", "132x40"), ("i", "second")]);
+        }
+    });
+}
+
+#[tokio::test]
+async fn shutdown_drains_active_and_previously_closed_recordings() {
+    let tmp = TempDirGuard::new("fl-rec-shutdown");
+    let paths = FlipPaths::from_data_dir(tmp.0.clone());
+    let store = Arc::new(Store::open(&paths, Arc::new(InMemoryKeychain::default())).unwrap());
+    let mgr = SessionManager::new();
+    mgr.configure_shell_integration(Arc::clone(&store), &paths.data_dir).unwrap();
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let info = mgr.create_local_session(LocalPtyOptions {
+            shell: Some("/bin/sh".into()), cols: 80, rows: 24, ..Default::default()
+        }).unwrap();
+        mgr.start_recording(&info.session_id, Some(true), Some(true)).unwrap();
+        mgr.send_input(&info.session_id, b"echo tail\n".to_vec()).unwrap();
+        ids.push(info.session_id);
+    }
+    mgr.close_session(&ids[0]).unwrap();
+    mgr.shutdown().await.unwrap();
+    let logs = list_session_logs(&store).unwrap();
+    assert_eq!(logs.len(), 2);
+    for log in logs {
+        assert_eq!(log.status, "completed");
+        assert!(log.checksum.is_some());
+        let replay = read_session_log_events(&store, &paths.data_dir, &log.id, None, None, None).unwrap();
+        assert!(!replay.incomplete);
+        assert!(replay.events.iter().any(|event| event.kind == "i" && event.data.contains("echo tail")));
+    }
+}
+
 /// Regression test: verifies that `ShellEvent::CommandFinished` SQLite persistence
-/// (`resolve_host_governance` + `record_command_block_with_env`) runs on the background
-/// shell-persistence worker for normal sessions and is suppressed for private sessions.
+/// runs off Tokio workers for normal sessions and is suppressed for private sessions.
 #[tokio::test]
 async fn shell_persistence_worker_records_command_history_off_tokio_and_skips_private() {
     let tmp = TempDirGuard::new("fl-shell-persist");
@@ -518,7 +592,7 @@ async fn shell_persistence_worker_records_command_history_off_tokio_and_skips_pr
     tokio::time::sleep(Duration::from_millis(120)).await;
 
     // Flush the bounded background persistence worker deterministically
-    mgr.flush_shell_persistence();
+    mgr.flush_shell_persistence().await.unwrap();
 
     let found_normal = store
         .search_command_history(Some(&marker_normal), None, 10)
