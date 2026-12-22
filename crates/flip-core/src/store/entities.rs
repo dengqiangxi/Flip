@@ -1,9 +1,10 @@
-use std::collections::{BTreeMap, HashSet};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use ssh_key::{HashAlg, PrivateKey, PublicKey};
 use zeroize::Zeroizing;
@@ -11,6 +12,7 @@ use zeroize::Zeroizing;
 use crate::crypto::{decrypt_db_field, encrypt_db_field};
 use crate::error::{FlipError, FlipResult};
 use crate::paths::set_mode_0700;
+use crate::store::cache::IndexedCache;
 use crate::store::{Store, new_uuid_v7, now_iso_utc};
 
 pub const MAX_GROUP_DEPTH: usize = 16;
@@ -772,92 +774,492 @@ fn parse_key_metadata(
     Ok((key_type, pub_openssh, is_encrypted))
 }
 
+fn cmp_host_records(a: &HostRecord, b: &HostRecord) -> Ordering {
+    b.is_favorite
+        .cmp(&a.is_favorite)
+        .then_with(|| {
+            b.last_used_at
+                .as_deref()
+                .unwrap_or("")
+                .cmp(a.last_used_at.as_deref().unwrap_or(""))
+        })
+        .then_with(|| a.label.cmp(&b.label))
+}
+
+fn cmp_identity_records(a: &IdentityRecord, b: &IdentityRecord) -> Ordering {
+    a.label.cmp(&b.label)
+}
+
+fn cmp_host_chain_records(a: &HostChainRecord, b: &HostChainRecord) -> Ordering {
+    a.label.cmp(&b.label)
+}
+
+fn cmp_snippet_records(a: &SnippetRecord, b: &SnippetRecord) -> Ordering {
+    a.folder
+        .as_deref()
+        .unwrap_or("")
+        .cmp(b.folder.as_deref().unwrap_or(""))
+        .then_with(|| a.label.cmp(&b.label))
+}
+
+fn map_host_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<HostRecord> {
+    let env_raw: Option<String> = r.get(5)?;
+    let prot_raw: Option<String> = r.get(6)?;
+    let cfg_str: String = r.get(9)?;
+    let ssh_config: SshConfigData = serde_json::from_str(&cfg_str).unwrap_or_default();
+    let environment = HostEnvironment::from_db_str(env_raw.as_deref());
+    let protection_mode = HostProtectionMode::from_db_str(prot_raw.as_deref());
+    Ok(HostRecord {
+        id: r.get(0)?,
+        label: r.get(1)?,
+        address: r.get(2)?,
+        port: r.get::<_, i64>(3)? as u16,
+        group_id: r.get(4)?,
+        environment,
+        protection_mode,
+        effective_environment: environment.unwrap_or(HostEnvironment::Unknown),
+        effective_protection_mode: protection_mode.unwrap_or(HostProtectionMode::Standard),
+        ip_version: r.get(7)?,
+        os_name: r.get(8)?,
+        is_favorite: r.get::<_, i64>(15).unwrap_or(0) != 0,
+        notes: r.get(16)?,
+        owner: r.get(17)?,
+        purpose: r.get(18)?,
+        ssh_config,
+        has_password: r.get::<_, i64>(10)? != 0,
+        has_proxy_password: r.get::<_, i64>(11)? != 0,
+        tags: Vec::new(),
+        created_at: r.get(12)?,
+        updated_at: r.get(13)?,
+        last_used_at: r.get(14)?,
+    })
+}
+
+fn load_groups_with_conn(conn: &Connection) -> FlipResult<Vec<GroupRecord>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, label, parent_group_id, environment, protection_mode, ssh_config_json,
+                    password_enc IS NOT NULL, proxy_password_enc IS NOT NULL, created_at, updated_at
+             FROM groups ORDER BY label ASC",
+        )
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+    let rows = stmt
+        .query_map([], |r| {
+            let env_raw: Option<String> = r.get(3)?;
+            let prot_raw: Option<String> = r.get(4)?;
+            let cfg_str: String = r.get(5)?;
+            let ssh_config: SshConfigData = serde_json::from_str(&cfg_str).unwrap_or_default();
+            let environment = HostEnvironment::from_db_str(env_raw.as_deref());
+            let protection_mode = HostProtectionMode::from_db_str(prot_raw.as_deref());
+            Ok(GroupRecord {
+                id: r.get(0)?,
+                label: r.get(1)?,
+                parent_group_id: r.get(2)?,
+                environment,
+                protection_mode,
+                effective_environment: environment.unwrap_or(HostEnvironment::Unknown),
+                effective_protection_mode: protection_mode
+                    .unwrap_or(HostProtectionMode::Standard),
+                ssh_config,
+                has_password: r.get::<_, i64>(6)? != 0,
+                has_proxy_password: r.get::<_, i64>(7)? != 0,
+                created_at: r.get(8)?,
+                updated_at: r.get(9)?,
+            })
+        })
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| FlipError::Storage(e.to_string()))?);
+    }
+
+    // Compute inherited effective_environment & effective_protection_mode for each group
+    let by_id: BTreeMap<
+        String,
+        (
+            Option<String>,
+            Option<HostEnvironment>,
+            Option<HostProtectionMode>,
+        ),
+    > = out
+        .iter()
+        .map(|g| {
+            (
+                g.id.clone(),
+                (g.parent_group_id.clone(), g.environment, g.protection_mode),
+            )
+        })
+        .collect();
+    for g in &mut out {
+        let mut env = g.environment;
+        let mut prot = g.protection_mode;
+        let mut cur = g.parent_group_id.clone();
+        let mut seen = HashSet::new();
+        seen.insert(g.id.clone());
+        while let Some(pid) = cur {
+            if !seen.insert(pid.clone()) || seen.len() > MAX_GROUP_DEPTH + 1 {
+                break;
+            }
+            if let Some((next_p, p_env, p_prot)) = by_id.get(&pid) {
+                if env.is_none() && p_env.is_some() {
+                    env = *p_env;
+                }
+                if prot.is_none() && p_prot.is_some() {
+                    prot = *p_prot;
+                }
+                if env.is_some() && prot.is_some() {
+                    break;
+                }
+                cur = next_p.clone();
+            } else {
+                break;
+            }
+        }
+        g.effective_environment = env.unwrap_or(HostEnvironment::Unknown);
+        g.effective_protection_mode = prot.unwrap_or(HostProtectionMode::Standard);
+    }
+    Ok(out)
+}
+
+fn load_hosts_with_conn(conn: &Connection, groups: &[GroupRecord]) -> FlipResult<Vec<HostRecord>> {
+    let groups_by_id: BTreeMap<String, GroupRecord> =
+        groups.iter().map(|g| (g.id.clone(), g.clone())).collect();
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, label, address, port, group_id, environment, protection_mode, ip_version, os_name, ssh_config_json,
+                    password_enc IS NOT NULL, proxy_password_enc IS NOT NULL, created_at, updated_at, last_used_at,
+                    is_favorite, notes, owner, purpose
+             FROM hosts ORDER BY is_favorite DESC, COALESCE(last_used_at, '') DESC, label ASC",
+        )
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+
+    let mut hosts = Vec::new();
+    let rows = stmt
+        .query_map([], map_host_row)
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+    for row in rows {
+        hosts.push(row.map_err(|e| FlipError::Storage(e.to_string()))?);
+    }
+
+    // Single batched query for all host tags (eliminates N+1 tag queries)
+    let mut tags_by_host: HashMap<String, Vec<String>> = HashMap::new();
+    let mut tag_stmt = conn
+        .prepare(
+            "SELECT ht.host_id, t.name FROM host_tags ht
+             INNER JOIN tags t ON t.id = ht.tag_id
+             ORDER BY ht.host_id ASC, t.name ASC",
+        )
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+    let trows = tag_stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+    for tr in trows {
+        let (hid, tname) = tr.map_err(|e| FlipError::Storage(e.to_string()))?;
+        tags_by_host.entry(hid).or_default().push(tname);
+    }
+
+    for host in &mut hosts {
+        if let Some(tags) = tags_by_host.remove(&host.id) {
+            host.tags = tags;
+        }
+        let resolved = resolve_governance_from_groups(
+            host.environment,
+            host.protection_mode,
+            host.group_id.as_deref(),
+            &groups_by_id,
+        );
+        host.effective_environment = resolved.environment;
+        host.effective_protection_mode = resolved.protection_mode;
+    }
+    Ok(hosts)
+}
+
+fn load_single_host_with_conn(
+    conn: &Connection,
+    host_id: &str,
+    cached_groups: Option<&[GroupRecord]>,
+) -> FlipResult<HostRecord> {
+    let mut host = conn
+        .query_row(
+            "SELECT id, label, address, port, group_id, environment, protection_mode, ip_version, os_name, ssh_config_json,
+                    password_enc IS NOT NULL, proxy_password_enc IS NOT NULL, created_at, updated_at, last_used_at,
+                    is_favorite, notes, owner, purpose
+             FROM hosts WHERE id = ?1",
+            params![host_id],
+            map_host_row,
+        )
+        .optional()
+        .map_err(|e| FlipError::Storage(e.to_string()))?
+        .ok_or_else(|| FlipError::NotFound(format!("host not found: {host_id}")))?;
+
+    let mut tag_stmt = conn
+        .prepare(
+            "SELECT t.name FROM tags t
+             INNER JOIN host_tags ht ON ht.tag_id = t.id
+             WHERE ht.host_id = ?1 ORDER BY t.name ASC",
+        )
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+    let trows = tag_stmt
+        .query_map(params![host_id], |r| r.get::<_, String>(0))
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+    for tr in trows {
+        host.tags
+            .push(tr.map_err(|e| FlipError::Storage(e.to_string()))?);
+    }
+
+    if host.group_id.is_some() {
+        let loaded_groups;
+        let group_slice: &[GroupRecord] = match cached_groups {
+            Some(g) => g,
+            None => {
+                loaded_groups = load_groups_with_conn(conn)?;
+                &loaded_groups
+            }
+        };
+        let groups_by_id: BTreeMap<String, GroupRecord> = group_slice
+            .iter()
+            .map(|g| (g.id.clone(), g.clone()))
+            .collect();
+        let resolved = resolve_governance_from_groups(
+            host.environment,
+            host.protection_mode,
+            host.group_id.as_deref(),
+            &groups_by_id,
+        );
+        host.effective_environment = resolved.environment;
+        host.effective_protection_mode = resolved.protection_mode;
+    }
+
+    Ok(host)
+}
+
+fn load_identities_with_conn(conn: &Connection) -> FlipResult<Vec<IdentityRecord>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, label, username, password_enc IS NOT NULL, ssh_key_id, hardware_key_id, created_at, updated_at
+             FROM identities ORDER BY label ASC",
+        )
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(IdentityRecord {
+                id: r.get(0)?,
+                label: r.get(1)?,
+                username: r.get(2)?,
+                has_password: r.get::<_, i64>(3)? != 0,
+                ssh_key_id: r.get(4)?,
+                hardware_key_id: r.get(5)?,
+                created_at: r.get(6)?,
+                updated_at: r.get(7)?,
+            })
+        })
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| FlipError::Storage(e.to_string()))?);
+    }
+    Ok(out)
+}
+
+fn load_single_identity_with_conn(conn: &Connection, id: &str) -> FlipResult<IdentityRecord> {
+    conn.query_row(
+        "SELECT id, label, username, password_enc IS NOT NULL, ssh_key_id, hardware_key_id, created_at, updated_at
+         FROM identities WHERE id = ?1",
+        params![id],
+        |r| {
+            Ok(IdentityRecord {
+                id: r.get(0)?,
+                label: r.get(1)?,
+                username: r.get(2)?,
+                has_password: r.get::<_, i64>(3)? != 0,
+                ssh_key_id: r.get(4)?,
+                hardware_key_id: r.get(5)?,
+                created_at: r.get(6)?,
+                updated_at: r.get(7)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|e| FlipError::Storage(e.to_string()))?
+    .ok_or_else(|| FlipError::NotFound(format!("identity not found: {id}")))
+}
+
+fn load_host_chains_with_conn(conn: &Connection) -> FlipResult<Vec<HostChainRecord>> {
+    let mut stmt = conn
+        .prepare("SELECT id, label, created_at, updated_at FROM host_chains ORDER BY label ASC")
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+    let mut chains: Vec<HostChainRecord> = stmt
+        .query_map([], |r| {
+            Ok(HostChainRecord {
+                id: r.get(0)?,
+                label: r.get(1)?,
+                hop_host_ids: Vec::new(),
+                created_at: r.get(2)?,
+                updated_at: r.get(3)?,
+            })
+        })
+        .map_err(|e| FlipError::Storage(e.to_string()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+
+    // Single batched query for all chain hops (eliminates N+1 hop queries)
+    let mut hops_by_chain: HashMap<String, Vec<String>> = HashMap::new();
+    let mut hop_stmt = conn
+        .prepare("SELECT chain_id, host_id FROM host_chain_hops ORDER BY chain_id ASC, seq ASC")
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+    let hrows = hop_stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+    for hr in hrows {
+        let (cid, hid) = hr.map_err(|e| FlipError::Storage(e.to_string()))?;
+        hops_by_chain.entry(cid).or_default().push(hid);
+    }
+
+    for c in &mut chains {
+        if let Some(hops) = hops_by_chain.remove(&c.id) {
+            c.hop_host_ids = hops;
+        }
+    }
+    Ok(chains)
+}
+
+fn load_single_host_chain_with_conn(conn: &Connection, id: &str) -> FlipResult<HostChainRecord> {
+    let mut chain = conn
+        .query_row(
+            "SELECT id, label, created_at, updated_at FROM host_chains WHERE id = ?1",
+            params![id],
+            |r| {
+                Ok(HostChainRecord {
+                    id: r.get(0)?,
+                    label: r.get(1)?,
+                    hop_host_ids: Vec::new(),
+                    created_at: r.get(2)?,
+                    updated_at: r.get(3)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| FlipError::Storage(e.to_string()))?
+        .ok_or_else(|| FlipError::NotFound(format!("host chain not found: {id}")))?;
+
+    let mut hop_stmt = conn
+        .prepare("SELECT host_id FROM host_chain_hops WHERE chain_id = ?1 ORDER BY seq ASC")
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+    chain.hop_host_ids = hop_stmt
+        .query_map(params![id], |r| r.get(0))
+        .map_err(|e| FlipError::Storage(e.to_string()))?
+        .collect::<Result<Vec<String>, _>>()
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+
+    Ok(chain)
+}
+
+fn load_snippets_with_conn(conn: &Connection) -> FlipResult<Vec<SnippetRecord>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, label, script, folder, confirm_before_run, created_at, updated_at
+             FROM snippets ORDER BY COALESCE(folder, '') ASC, label ASC",
+        )
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+    let mut out: Vec<SnippetRecord> = stmt
+        .query_map([], |r| {
+            Ok(SnippetRecord {
+                id: r.get(0)?,
+                label: r.get(1)?,
+                script: r.get(2)?,
+                folder: r.get(3)?,
+                confirm_before_run: r.get::<_, i64>(4).unwrap_or(0) != 0,
+                tags: Vec::new(),
+                created_at: r.get(5)?,
+                updated_at: r.get(6)?,
+            })
+        })
+        .map_err(|e| FlipError::Storage(e.to_string()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+
+    // Single batched query for all snippet tags (eliminates N+1 tag queries)
+    let mut tags_by_snippet: HashMap<String, Vec<String>> = HashMap::new();
+    let mut tag_stmt = conn
+        .prepare(
+            "SELECT st.snippet_id, t.name FROM snippet_tags st
+             INNER JOIN tags t ON t.id = st.tag_id
+             ORDER BY st.snippet_id ASC, t.name ASC",
+        )
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+    let trows = tag_stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+    for tr in trows {
+        let (sid, tname) = tr.map_err(|e| FlipError::Storage(e.to_string()))?;
+        tags_by_snippet.entry(sid).or_default().push(tname);
+    }
+
+    for snip in &mut out {
+        if let Some(tags) = tags_by_snippet.remove(&snip.id) {
+            snip.tags = tags;
+        }
+    }
+    Ok(out)
+}
+
+fn load_single_snippet_with_conn(conn: &Connection, id: &str) -> FlipResult<SnippetRecord> {
+    let mut snip = conn
+        .query_row(
+            "SELECT id, label, script, folder, confirm_before_run, created_at, updated_at
+             FROM snippets WHERE id = ?1",
+            params![id],
+            |r| {
+                Ok(SnippetRecord {
+                    id: r.get(0)?,
+                    label: r.get(1)?,
+                    script: r.get(2)?,
+                    folder: r.get(3)?,
+                    confirm_before_run: r.get::<_, i64>(4).unwrap_or(0) != 0,
+                    tags: Vec::new(),
+                    created_at: r.get(5)?,
+                    updated_at: r.get(6)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| FlipError::Storage(e.to_string()))?
+        .ok_or_else(|| FlipError::NotFound(format!("snippet not found: {id}")))?;
+
+    let mut tag_stmt = conn
+        .prepare(
+            "SELECT t.name FROM tags t
+             INNER JOIN snippet_tags st ON st.tag_id = t.id
+             WHERE st.snippet_id = ?1 ORDER BY t.name ASC",
+        )
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+    snip.tags = tag_stmt
+        .query_map(params![id], |r| r.get(0))
+        .map_err(|e| FlipError::Storage(e.to_string()))?
+        .collect::<Result<Vec<String>, _>>()
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+
+    Ok(snip)
+}
+
 impl Store {
     // =========================================================================
     // Groups (with cycle detection & depth <= 16, §7.5)
     // =========================================================================
 
     pub fn list_groups(&self) -> FlipResult<Vec<GroupRecord>> {
+        if let Some(ref cached) = self.entity_cache.read().unwrap().groups {
+            return Ok(cached.list().to_vec());
+        }
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, label, parent_group_id, environment, protection_mode, ssh_config_json,
-                        password_enc IS NOT NULL, proxy_password_enc IS NOT NULL, created_at, updated_at
-                 FROM groups ORDER BY label ASC",
-            )
-            .map_err(|e| FlipError::Storage(e.to_string()))?;
-        let rows = stmt
-            .query_map([], |r| {
-                let env_raw: Option<String> = r.get(3)?;
-                let prot_raw: Option<String> = r.get(4)?;
-                let cfg_str: String = r.get(5)?;
-                let ssh_config: SshConfigData =
-                    serde_json::from_str(&cfg_str).unwrap_or_default();
-                let environment = HostEnvironment::from_db_str(env_raw.as_deref());
-                let protection_mode = HostProtectionMode::from_db_str(prot_raw.as_deref());
-                Ok(GroupRecord {
-                    id: r.get(0)?,
-                    label: r.get(1)?,
-                    parent_group_id: r.get(2)?,
-                    environment,
-                    protection_mode,
-                    effective_environment: environment.unwrap_or(HostEnvironment::Unknown),
-                    effective_protection_mode: protection_mode
-                        .unwrap_or(HostProtectionMode::Standard),
-                    ssh_config,
-                    has_password: r.get::<_, i64>(6)? != 0,
-                    has_proxy_password: r.get::<_, i64>(7)? != 0,
-                    created_at: r.get(8)?,
-                    updated_at: r.get(9)?,
-                })
-            })
-            .map_err(|e| FlipError::Storage(e.to_string()))?;
-
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row.map_err(|e| FlipError::Storage(e.to_string()))?);
+        if let Some(ref cached) = self.entity_cache.read().unwrap().groups {
+            return Ok(cached.list().to_vec());
         }
-        drop(stmt);
-        drop(conn);
-
-        // Compute inherited effective_environment & effective_protection_mode for each group
-        let by_id: BTreeMap<String, (Option<String>, Option<HostEnvironment>, Option<HostProtectionMode>)> = out
-            .iter()
-            .map(|g| {
-                (
-                    g.id.clone(),
-                    (g.parent_group_id.clone(), g.environment, g.protection_mode),
-                )
-            })
-            .collect();
-        for g in &mut out {
-            let mut env = g.environment;
-            let mut prot = g.protection_mode;
-            let mut cur = g.parent_group_id.clone();
-            let mut seen = HashSet::new();
-            seen.insert(g.id.clone());
-            while let Some(pid) = cur {
-                if !seen.insert(pid.clone()) || seen.len() > MAX_GROUP_DEPTH + 1 {
-                    break;
-                }
-                if let Some((next_p, p_env, p_prot)) = by_id.get(&pid) {
-                    if env.is_none() && p_env.is_some() {
-                        env = *p_env;
-                    }
-                    if prot.is_none() && p_prot.is_some() {
-                        prot = *p_prot;
-                    }
-                    if env.is_some() && prot.is_some() {
-                        break;
-                    }
-                    cur = next_p.clone();
-                } else {
-                    break;
-                }
-            }
-            g.effective_environment = env.unwrap_or(HostEnvironment::Unknown);
-            g.effective_protection_mode = prot.unwrap_or(HostProtectionMode::Standard);
-        }
+        let out = load_groups_with_conn(&conn)?;
+        let indexed = IndexedCache::from_ordered(out.clone(), |g| g.id.as_str());
+        self.entity_cache.write().unwrap().groups = Some(indexed);
         Ok(out)
     }
 
@@ -998,12 +1400,19 @@ impl Store {
                 )
                 .map_err(|e| FlipError::Storage(e.to_string()))?;
             }
+            // Atomically invalidate groups & hosts (inherited governance may have changed)
+            // and reload groups while still holding `conn`.
+            let groups = load_groups_with_conn(&conn)?;
+            let indexed = IndexedCache::from_ordered(groups, |g| g.id.as_str());
+            let saved = indexed
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| FlipError::Storage("failed to reload saved group".into()))?;
+            let mut cache = self.entity_cache.write().unwrap();
+            cache.invalidate_groups_and_hosts();
+            cache.groups = Some(indexed);
+            return Ok(saved);
         }
-
-        self.list_groups()?
-            .into_iter()
-            .find(|g| g.id == id)
-            .ok_or_else(|| FlipError::Storage("failed to reload saved group".into()))
     }
 
     pub fn delete_group(&self, group_id: &str) -> FlipResult<()> {
@@ -1020,6 +1429,7 @@ impl Store {
             .map_err(|e| FlipError::Storage(e.to_string()))?;
         tx.commit()
             .map_err(|e| FlipError::Storage(e.to_string()))?;
+        self.entity_cache.write().unwrap().invalidate_groups_and_hosts();
         Ok(())
     }
 
@@ -1100,6 +1510,9 @@ impl Store {
                 updated += 1;
             }
         }
+        if updated > 0 {
+            self.entity_cache.write().unwrap().invalidate_hosts();
+        }
         Ok(updated)
     }
 
@@ -1107,94 +1520,62 @@ impl Store {
     // Hosts + Tags + Inheritance Merge (Host -> Group -> Global Defaults)
     // =========================================================================
 
+    fn ensure_hosts_loaded_with_conn(&self, conn: &Connection) -> FlipResult<()> {
+        if self.entity_cache.read().unwrap().hosts.is_some() {
+            return Ok(());
+        }
+        let cached_groups = self
+            .entity_cache
+            .read()
+            .unwrap()
+            .groups
+            .as_ref()
+            .map(|g| g.list().to_vec());
+        let (groups_vec, loaded_groups_fresh) = match cached_groups {
+            Some(g) => (g, false),
+            None => (load_groups_with_conn(conn)?, true),
+        };
+        let hosts = load_hosts_with_conn(conn, &groups_vec)?;
+        let indexed_hosts = IndexedCache::from_ordered(hosts, |h| h.id.as_str());
+        let mut cache = self.entity_cache.write().unwrap();
+        if loaded_groups_fresh && cache.groups.is_none() {
+            cache.groups = Some(IndexedCache::from_ordered(groups_vec, |g| g.id.as_str()));
+        }
+        cache.hosts = Some(indexed_hosts);
+        Ok(())
+    }
+
     pub fn list_hosts(&self) -> FlipResult<Vec<HostRecord>> {
-        let groups_by_id: BTreeMap<String, GroupRecord> = self
-            .list_groups()?
-            .into_iter()
-            .map(|g| (g.id.clone(), g))
-            .collect();
+        if let Some(ref cached) = self.entity_cache.read().unwrap().hosts {
+            return Ok(cached.list().to_vec());
+        }
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, label, address, port, group_id, environment, protection_mode, ip_version, os_name, ssh_config_json,
-                        password_enc IS NOT NULL, proxy_password_enc IS NOT NULL, created_at, updated_at, last_used_at,
-                        is_favorite, notes, owner, purpose
-                 FROM hosts ORDER BY is_favorite DESC, COALESCE(last_used_at, '') DESC, label ASC",
-            )
-            .map_err(|e| FlipError::Storage(e.to_string()))?;
-
-        let mut hosts = Vec::new();
-        let rows = stmt
-            .query_map([], |r| {
-                let env_raw: Option<String> = r.get(5)?;
-                let prot_raw: Option<String> = r.get(6)?;
-                let cfg_str: String = r.get(9)?;
-                let ssh_config: SshConfigData =
-                    serde_json::from_str(&cfg_str).unwrap_or_default();
-                let environment = HostEnvironment::from_db_str(env_raw.as_deref());
-                let protection_mode = HostProtectionMode::from_db_str(prot_raw.as_deref());
-                Ok(HostRecord {
-                    id: r.get(0)?,
-                    label: r.get(1)?,
-                    address: r.get(2)?,
-                    port: r.get::<_, i64>(3)? as u16,
-                    group_id: r.get(4)?,
-                    environment,
-                    protection_mode,
-                    effective_environment: environment.unwrap_or(HostEnvironment::Unknown),
-                    effective_protection_mode: protection_mode
-                        .unwrap_or(HostProtectionMode::Standard),
-                    ip_version: r.get(7)?,
-                    os_name: r.get(8)?,
-                    is_favorite: r.get::<_, i64>(15).unwrap_or(0) != 0,
-                    notes: r.get(16)?,
-                    owner: r.get(17)?,
-                    purpose: r.get(18)?,
-                    ssh_config,
-                    has_password: r.get::<_, i64>(10)? != 0,
-                    has_proxy_password: r.get::<_, i64>(11)? != 0,
-                    tags: Vec::new(),
-                    created_at: r.get(12)?,
-                    updated_at: r.get(13)?,
-                    last_used_at: r.get(14)?,
-                })
-            })
-            .map_err(|e| FlipError::Storage(e.to_string()))?;
-
-        for row in rows {
-            hosts.push(row.map_err(|e| FlipError::Storage(e.to_string()))?);
-        }
-
-        let mut tag_stmt = conn
-            .prepare(
-                "SELECT t.name FROM tags t
-                 INNER JOIN host_tags ht ON ht.tag_id = t.id
-                 WHERE ht.host_id = ?1 ORDER BY t.name ASC",
-            )
-            .map_err(|e| FlipError::Storage(e.to_string()))?;
-        for host in &mut hosts {
-            let trows = tag_stmt
-                .query_map(params![host.id], |r| r.get::<_, String>(0))
-                .map_err(|e| FlipError::Storage(e.to_string()))?;
-            for tr in trows {
-                host.tags.push(tr.map_err(|e| FlipError::Storage(e.to_string()))?);
-            }
-            let resolved = resolve_governance_from_groups(
-                host.environment,
-                host.protection_mode,
-                host.group_id.as_deref(),
-                &groups_by_id,
-            );
-            host.effective_environment = resolved.environment;
-            host.effective_protection_mode = resolved.protection_mode;
-        }
-        Ok(hosts)
+        self.ensure_hosts_loaded_with_conn(&conn)?;
+        Ok(self
+            .entity_cache
+            .read()
+            .unwrap()
+            .hosts
+            .as_ref()
+            .map(|c| c.list().to_vec())
+            .unwrap_or_default())
     }
 
     pub fn get_host(&self, host_id: &str) -> FlipResult<HostRecord> {
-        self.list_hosts()?
-            .into_iter()
-            .find(|h| h.id == host_id)
+        if let Some(ref cached) = self.entity_cache.read().unwrap().hosts {
+            return cached
+                .get(host_id)
+                .cloned()
+                .ok_or_else(|| FlipError::NotFound(format!("host not found: {host_id}")));
+        }
+        let conn = self.conn.lock().unwrap();
+        self.ensure_hosts_loaded_with_conn(&conn)?;
+        self.entity_cache
+            .read()
+            .unwrap()
+            .hosts
+            .as_ref()
+            .and_then(|c| c.get(host_id).cloned())
             .ok_or_else(|| FlipError::NotFound(format!("host not found: {host_id}")))
     }
 
@@ -1265,8 +1646,11 @@ impl Store {
         let purpose = clean_opt(input.purpose.as_deref(), 256);
 
         {
-            let conn = self.conn.lock().unwrap();
-            let exists: bool = conn
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn
+                .transaction()
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            let exists: bool = tx
                 .query_row("SELECT 1 FROM hosts WHERE id = ?1", params![id], |_| Ok(true))
                 .optional()
                 .map_err(|e| FlipError::Storage(e.to_string()))?
@@ -1275,7 +1659,7 @@ impl Store {
             if exists {
                 match new_pw_enc {
                     Some(pw_opt) => {
-                        conn.execute(
+                        tx.execute(
                             "UPDATE hosts SET label = ?1, address = ?2, port = ?3, group_id = ?4, environment = ?5, protection_mode = ?6, ip_version = ?7,
                                     os_name = ?8, ssh_config_json = ?9, proxy_password_enc = ?10, updated_at = ?11,
                                     is_favorite = ?12, notes = ?13, owner = ?14, purpose = ?15
@@ -1302,7 +1686,7 @@ impl Store {
                         .map_err(|e| FlipError::Storage(e.to_string()))?;
                     }
                     None => {
-                        conn.execute(
+                        tx.execute(
                             "UPDATE hosts SET label = ?1, address = ?2, port = ?3, group_id = ?4, environment = ?5, protection_mode = ?6, ip_version = ?7,
                                     os_name = ?8, ssh_config_json = ?9, updated_at = ?10,
                                     is_favorite = ?11, notes = ?12, owner = ?13, purpose = ?14
@@ -1329,7 +1713,7 @@ impl Store {
                     }
                 }
                 if let Some(login_pw_opt) = new_login_pw_enc {
-                    conn.execute(
+                    tx.execute(
                         "UPDATE hosts SET password_enc = ?1, updated_at = ?2 WHERE id = ?3",
                         params![login_pw_opt, now, id],
                     )
@@ -1338,7 +1722,7 @@ impl Store {
             } else {
                 let pw_opt = new_pw_enc.flatten();
                 let login_pw_opt = new_login_pw_enc.flatten();
-                conn.execute(
+                tx.execute(
                     "INSERT INTO hosts (id, label, address, port, group_id, environment, protection_mode, ip_version, os_name, ssh_config_json, password_enc, proxy_password_enc, created_at, updated_at, is_favorite, notes, owner, purpose)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, ?14, ?15, ?16, ?17)",
                     params![
@@ -1365,14 +1749,14 @@ impl Store {
             }
 
             // Replace host tags cleanly
-            conn.execute("DELETE FROM host_tags WHERE host_id = ?1", params![id])
+            tx.execute("DELETE FROM host_tags WHERE host_id = ?1", params![id])
                 .map_err(|e| FlipError::Storage(e.to_string()))?;
             for raw_tag in &input.tags {
                 let tag_name = raw_tag.trim();
                 if tag_name.is_empty() {
                     continue;
                 }
-                let tag_id: String = match conn
+                let tag_id: String = match tx
                     .query_row(
                         "SELECT id FROM tags WHERE name = ?1",
                         params![tag_name],
@@ -1384,7 +1768,7 @@ impl Store {
                     Some(tid) => tid,
                     None => {
                         let tid = new_uuid_v7();
-                        conn.execute(
+                        tx.execute(
                             "INSERT INTO tags (id, name) VALUES (?1, ?2)",
                             params![tid, tag_name],
                         )
@@ -1392,24 +1776,59 @@ impl Store {
                         tid
                     }
                 };
-                conn.execute(
+                tx.execute(
                     "INSERT OR IGNORE INTO host_tags (host_id, tag_id) VALUES (?1, ?2)",
                     params![id, tag_id],
                 )
                 .map_err(|e| FlipError::Storage(e.to_string()))?;
             }
-        }
+            tx.commit()
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
 
-        self.get_host(&id)
+            let cached_groups = self
+                .entity_cache
+                .read()
+                .unwrap()
+                .groups
+                .as_ref()
+                .map(|g| g.list().to_vec());
+            let saved = load_single_host_with_conn(&conn, &id, cached_groups.as_deref())?;
+            let mut cache = self.entity_cache.write().unwrap();
+            if let Some(ref mut hosts_cache) = cache.hosts {
+                hosts_cache.upsert(
+                    saved.id.clone(),
+                    saved.clone(),
+                    |h| h.id.as_str(),
+                    cmp_host_records,
+                );
+            }
+            return Ok(saved);
+        }
     }
 
     pub fn touch_host_last_used(&self, host_id: &str) -> FlipResult<()> {
+        let now = now_iso_utc();
         let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE hosts SET last_used_at = ?1 WHERE id = ?2",
-            params![now_iso_utc(), host_id],
-        )
-        .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let changed = conn
+            .execute(
+                "UPDATE hosts SET last_used_at = ?1 WHERE id = ?2",
+                params![now, host_id],
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        if changed > 0 {
+            let mut cache = self.entity_cache.write().unwrap();
+            if let Some(ref mut hosts_cache) = cache.hosts
+                && let Some(mut host) = hosts_cache.get(host_id).cloned()
+            {
+                host.last_used_at = Some(now);
+                hosts_cache.upsert(
+                    host.id.clone(),
+                    host,
+                    |h| h.id.as_str(),
+                    cmp_host_records,
+                );
+            }
+        }
         Ok(())
     }
 
@@ -1446,6 +1865,9 @@ impl Store {
             .map_err(|e| FlipError::Storage(e.to_string()))?;
         tx.commit()
             .map_err(|e| FlipError::Storage(e.to_string()))?;
+        if let Some(ref mut hosts_cache) = self.entity_cache.write().unwrap().hosts {
+            hosts_cache.remove(host_id);
+        }
         Ok(())
     }
 
@@ -1823,25 +2245,49 @@ impl Store {
         }
         tx.commit()
             .map_err(|e| FlipError::Storage(e.to_string()))?;
+        if updated > 0 {
+            self.entity_cache.write().unwrap().invalidate_hosts();
+        }
         Ok(updated)
     }
 
     pub fn toggle_host_favorite(&self, host_id: &str, is_favorite: bool) -> FlipResult<HostRecord> {
         let now = now_iso_utc();
         let fav_val: i64 = if is_favorite { 1 } else { 0 };
+        let conn = self.conn.lock().unwrap();
+        let changed = conn
+            .execute(
+                "UPDATE hosts SET is_favorite = ?1, updated_at = ?2 WHERE id = ?3",
+                params![fav_val, now, host_id],
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        if changed == 0 {
+            return Err(FlipError::NotFound(format!("host not found: {host_id}")));
+        }
         {
-            let conn = self.conn.lock().unwrap();
-            let changed = conn
-                .execute(
-                    "UPDATE hosts SET is_favorite = ?1, updated_at = ?2 WHERE id = ?3",
-                    params![fav_val, now, host_id],
-                )
-                .map_err(|e| FlipError::Storage(e.to_string()))?;
-            if changed == 0 {
-                return Err(FlipError::NotFound(format!("host not found: {host_id}")));
+            let mut cache = self.entity_cache.write().unwrap();
+            if let Some(ref mut hosts_cache) = cache.hosts
+                && let Some(mut host) = hosts_cache.get(host_id).cloned()
+            {
+                host.is_favorite = is_favorite;
+                host.updated_at = now;
+                hosts_cache.upsert(
+                    host.id.clone(),
+                    host.clone(),
+                    |h| h.id.as_str(),
+                    cmp_host_records,
+                );
+                return Ok(host);
             }
         }
-        self.get_host(host_id)
+        let cached_groups = self
+            .entity_cache
+            .read()
+            .unwrap()
+            .groups
+            .as_ref()
+            .map(|g| g.list().to_vec());
+        load_single_host_with_conn(&conn, host_id, cached_groups.as_deref())
     }
 
     pub fn batch_update_host_tags(
@@ -1952,6 +2398,9 @@ impl Store {
 
         tx.commit()
             .map_err(|e| FlipError::Storage(e.to_string()))?;
+        if touched_hosts > 0 {
+            self.entity_cache.write().unwrap().invalidate_hosts();
+        }
         Ok(touched_hosts)
     }
 
@@ -2012,38 +2461,38 @@ impl Store {
     // =========================================================================
 
     pub fn list_identities(&self) -> FlipResult<Vec<IdentityRecord>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, label, username, password_enc IS NOT NULL, ssh_key_id, hardware_key_id, created_at, updated_at
-                 FROM identities ORDER BY label ASC",
-            )
-            .map_err(|e| FlipError::Storage(e.to_string()))?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok(IdentityRecord {
-                    id: r.get(0)?,
-                    label: r.get(1)?,
-                    username: r.get(2)?,
-                    has_password: r.get::<_, i64>(3)? != 0,
-                    ssh_key_id: r.get(4)?,
-                    hardware_key_id: r.get(5)?,
-                    created_at: r.get(6)?,
-                    updated_at: r.get(7)?,
-                })
-            })
-            .map_err(|e| FlipError::Storage(e.to_string()))?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row.map_err(|e| FlipError::Storage(e.to_string()))?);
+        if let Some(ref cached) = self.entity_cache.read().unwrap().identities {
+            return Ok(cached.list().to_vec());
         }
+        let conn = self.conn.lock().unwrap();
+        if let Some(ref cached) = self.entity_cache.read().unwrap().identities {
+            return Ok(cached.list().to_vec());
+        }
+        let out = load_identities_with_conn(&conn)?;
+        let indexed = IndexedCache::from_ordered(out.clone(), |i| i.id.as_str());
+        self.entity_cache.write().unwrap().identities = Some(indexed);
         Ok(out)
     }
 
     pub fn get_identity(&self, id: &str) -> FlipResult<IdentityRecord> {
-        self.list_identities()?
-            .into_iter()
-            .find(|i| i.id == id)
+        if let Some(ref cached) = self.entity_cache.read().unwrap().identities {
+            return cached
+                .get(id)
+                .cloned()
+                .ok_or_else(|| FlipError::NotFound(format!("identity not found: {id}")));
+        }
+        let conn = self.conn.lock().unwrap();
+        if self.entity_cache.read().unwrap().identities.is_none() {
+            let out = load_identities_with_conn(&conn)?;
+            let indexed = IndexedCache::from_ordered(out, |i| i.id.as_str());
+            self.entity_cache.write().unwrap().identities = Some(indexed);
+        }
+        self.entity_cache
+            .read()
+            .unwrap()
+            .identities
+            .as_ref()
+            .and_then(|c| c.get(id).cloned())
             .ok_or_else(|| FlipError::NotFound(format!("identity not found: {id}")))
     }
 
@@ -2112,14 +2561,26 @@ impl Store {
                 )
                 .map_err(|e| FlipError::Storage(e.to_string()))?;
             }
+            let saved = load_single_identity_with_conn(&conn, &id)?;
+            if let Some(ref mut ids_cache) = self.entity_cache.write().unwrap().identities {
+                ids_cache.upsert(
+                    saved.id.clone(),
+                    saved.clone(),
+                    |i| i.id.as_str(),
+                    cmp_identity_records,
+                );
+            }
+            return Ok(saved);
         }
-        self.get_identity(&id)
     }
 
     pub fn delete_identity(&self, id: &str) -> FlipResult<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM identities WHERE id = ?1", params![id])
             .map_err(|e| FlipError::Storage(e.to_string()))?;
+        if let Some(ref mut ids_cache) = self.entity_cache.write().unwrap().identities {
+            ids_cache.remove(id);
+        }
         Ok(())
     }
 
@@ -2375,6 +2836,8 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM ssh_keys WHERE id = ?1", params![id])
             .map_err(|e| FlipError::Storage(e.to_string()))?;
+        // identities.ssh_key_id has ON DELETE SET NULL
+        self.entity_cache.write().unwrap().invalidate_identities();
         Ok(())
     }
 
@@ -2507,6 +2970,9 @@ impl Store {
             moved += n;
         }
         tx.commit().map_err(|e| FlipError::Storage(e.to_string()))?;
+        if moved > 0 {
+            self.entity_cache.write().unwrap().invalidate_hosts();
+        }
         Ok(moved)
     }
 
@@ -2527,6 +2993,9 @@ impl Store {
             deleted += n;
         }
         tx.commit().map_err(|e| FlipError::Storage(e.to_string()))?;
+        if deleted > 0 {
+            self.entity_cache.write().unwrap().invalidate_hosts();
+        }
         Ok(deleted)
     }
 
@@ -2776,34 +3245,16 @@ impl Store {
     // =========================================================================
 
     pub fn list_host_chains(&self) -> FlipResult<Vec<HostChainRecord>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn
-            .prepare("SELECT id, label, created_at, updated_at FROM host_chains ORDER BY label ASC")
-            .map_err(|e| FlipError::Storage(e.to_string()))?;
-        let mut chains: Vec<HostChainRecord> = stmt
-            .query_map([], |r| {
-                Ok(HostChainRecord {
-                    id: r.get(0)?,
-                    label: r.get(1)?,
-                    hop_host_ids: Vec::new(),
-                    created_at: r.get(2)?,
-                    updated_at: r.get(3)?,
-                })
-            })
-            .map_err(|e| FlipError::Storage(e.to_string()))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| FlipError::Storage(e.to_string()))?;
-
-        let mut hop_stmt = conn
-            .prepare("SELECT host_id FROM host_chain_hops WHERE chain_id = ?1 ORDER BY seq ASC")
-            .map_err(|e| FlipError::Storage(e.to_string()))?;
-        for c in &mut chains {
-            c.hop_host_ids = hop_stmt
-                .query_map(params![c.id], |r| r.get(0))
-                .map_err(|e| FlipError::Storage(e.to_string()))?
-                .collect::<Result<Vec<String>, _>>()
-                .map_err(|e| FlipError::Storage(e.to_string()))?;
+        if let Some(ref cached) = self.entity_cache.read().unwrap().host_chains {
+            return Ok(cached.list().to_vec());
         }
+        let conn = self.conn.lock().unwrap();
+        if let Some(ref cached) = self.entity_cache.read().unwrap().host_chains {
+            return Ok(cached.list().to_vec());
+        }
+        let chains = load_host_chains_with_conn(&conn)?;
+        let indexed = IndexedCache::from_ordered(chains.clone(), |c| c.id.as_str());
+        self.entity_cache.write().unwrap().host_chains = Some(indexed);
         Ok(chains)
     }
 
@@ -2835,42 +3286,61 @@ impl Store {
 
         let chain_id = id.unwrap_or_else(new_uuid_v7);
         let now = now_iso_utc();
-        {
-            let mut conn = self.conn.lock().unwrap();
-            let tx = conn
-                .transaction()
-                .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction()
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        tx.execute(
+            "INSERT INTO host_chains (id, label, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)
+             ON CONFLICT(id) DO UPDATE SET label = excluded.label, updated_at = excluded.updated_at",
+            params![chain_id, label, now],
+        )
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM host_chain_hops WHERE chain_id = ?1",
+            params![chain_id],
+        )
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+        for (idx, hid) in hop_host_ids.iter().enumerate() {
             tx.execute(
-                "INSERT INTO host_chains (id, label, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)
-                 ON CONFLICT(id) DO UPDATE SET label = excluded.label, updated_at = excluded.updated_at",
-                params![chain_id, label, now],
+                "INSERT INTO host_chain_hops (chain_id, seq, host_id) VALUES (?1, ?2, ?3)",
+                params![chain_id, idx as i64, hid],
             )
             .map_err(|e| FlipError::Storage(e.to_string()))?;
-            tx.execute(
-                "DELETE FROM host_chain_hops WHERE chain_id = ?1",
-                params![chain_id],
-            )
-            .map_err(|e| FlipError::Storage(e.to_string()))?;
-            for (idx, hid) in hop_host_ids.iter().enumerate() {
-                tx.execute(
-                    "INSERT INTO host_chain_hops (chain_id, seq, host_id) VALUES (?1, ?2, ?3)",
-                    params![chain_id, idx as i64, hid],
-                )
-                .map_err(|e| FlipError::Storage(e.to_string()))?;
-            }
-            tx.commit()
-                .map_err(|e| FlipError::Storage(e.to_string()))?;
         }
-        self.list_host_chains()?
-            .into_iter()
-            .find(|c| c.id == chain_id)
-            .ok_or_else(|| FlipError::Storage("failed to reload host chain".into()))
+        tx.commit()
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let saved = load_single_host_chain_with_conn(&conn, &chain_id)?;
+        if let Some(ref mut chains_cache) = self.entity_cache.write().unwrap().host_chains {
+            chains_cache.upsert(
+                saved.id.clone(),
+                saved.clone(),
+                |c| c.id.as_str(),
+                cmp_host_chain_records,
+            );
+        }
+        Ok(saved)
     }
 
     pub fn get_host_chain(&self, id: &str) -> FlipResult<HostChainRecord> {
-        self.list_host_chains()?
-            .into_iter()
-            .find(|c| c.id == id)
+        if let Some(ref cached) = self.entity_cache.read().unwrap().host_chains {
+            return cached
+                .get(id)
+                .cloned()
+                .ok_or_else(|| FlipError::NotFound(format!("host chain not found: {id}")));
+        }
+        let conn = self.conn.lock().unwrap();
+        if self.entity_cache.read().unwrap().host_chains.is_none() {
+            let chains = load_host_chains_with_conn(&conn)?;
+            let indexed = IndexedCache::from_ordered(chains, |c| c.id.as_str());
+            self.entity_cache.write().unwrap().host_chains = Some(indexed);
+        }
+        self.entity_cache
+            .read()
+            .unwrap()
+            .host_chains
+            .as_ref()
+            .and_then(|c| c.get(id).cloned())
             .ok_or_else(|| FlipError::NotFound(format!("host chain not found: {id}")))
     }
 
@@ -2895,6 +3365,9 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM host_chains WHERE id = ?1", params![id])
             .map_err(|e| FlipError::Storage(e.to_string()))?;
+        if let Some(ref mut chains_cache) = self.entity_cache.write().unwrap().host_chains {
+            chains_cache.remove(id);
+        }
         Ok(())
     }
 
@@ -2973,48 +3446,35 @@ impl Store {
     // =========================================================================
 
     pub fn get_snippet(&self, id: &str) -> FlipResult<Option<SnippetRecord>> {
-        Ok(self.list_snippets()?.into_iter().find(|s| s.id == id))
+        if let Some(ref cached) = self.entity_cache.read().unwrap().snippets {
+            return Ok(cached.get(id).cloned());
+        }
+        let conn = self.conn.lock().unwrap();
+        if self.entity_cache.read().unwrap().snippets.is_none() {
+            let out = load_snippets_with_conn(&conn)?;
+            let indexed = IndexedCache::from_ordered(out, |s| s.id.as_str());
+            self.entity_cache.write().unwrap().snippets = Some(indexed);
+        }
+        Ok(self
+            .entity_cache
+            .read()
+            .unwrap()
+            .snippets
+            .as_ref()
+            .and_then(|c| c.get(id).cloned()))
     }
 
     pub fn list_snippets(&self) -> FlipResult<Vec<SnippetRecord>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, label, script, folder, confirm_before_run, created_at, updated_at
-                 FROM snippets ORDER BY COALESCE(folder, '') ASC, label ASC",
-            )
-            .map_err(|e| FlipError::Storage(e.to_string()))?;
-        let mut out: Vec<SnippetRecord> = stmt
-            .query_map([], |r| {
-                Ok(SnippetRecord {
-                    id: r.get(0)?,
-                    label: r.get(1)?,
-                    script: r.get(2)?,
-                    folder: r.get(3)?,
-                    confirm_before_run: r.get::<_, i64>(4).unwrap_or(0) != 0,
-                    tags: Vec::new(),
-                    created_at: r.get(5)?,
-                    updated_at: r.get(6)?,
-                })
-            })
-            .map_err(|e| FlipError::Storage(e.to_string()))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| FlipError::Storage(e.to_string()))?;
-
-        let mut tag_stmt = conn
-            .prepare(
-                "SELECT t.name FROM tags t
-                 INNER JOIN snippet_tags st ON st.tag_id = t.id
-                 WHERE st.snippet_id = ?1 ORDER BY t.name ASC",
-            )
-            .map_err(|e| FlipError::Storage(e.to_string()))?;
-        for snip in &mut out {
-            snip.tags = tag_stmt
-                .query_map(params![snip.id], |r| r.get(0))
-                .map_err(|e| FlipError::Storage(e.to_string()))?
-                .collect::<Result<Vec<String>, _>>()
-                .map_err(|e| FlipError::Storage(e.to_string()))?;
+        if let Some(ref cached) = self.entity_cache.read().unwrap().snippets {
+            return Ok(cached.list().to_vec());
         }
+        let conn = self.conn.lock().unwrap();
+        if let Some(ref cached) = self.entity_cache.read().unwrap().snippets {
+            return Ok(cached.list().to_vec());
+        }
+        let out = load_snippets_with_conn(&conn)?;
+        let indexed = IndexedCache::from_ordered(out.clone(), |s| s.id.as_str());
+        self.entity_cache.write().unwrap().snippets = Some(indexed);
         Ok(out)
     }
 
@@ -3033,60 +3493,72 @@ impl Store {
             .map(|s| s.to_string());
         let id = input.id.clone().unwrap_or_else(new_uuid_v7);
         let now = now_iso_utc();
-        {
-            let conn = self.conn.lock().unwrap();
-            conn.execute(
-                "INSERT INTO snippets (id, label, script, folder, confirm_before_run, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
-                 ON CONFLICT(id) DO UPDATE SET
-                   label = excluded.label,
-                   script = excluded.script,
-                   folder = excluded.folder,
-                   confirm_before_run = excluded.confirm_before_run,
-                   updated_at = excluded.updated_at",
-                params![id, label, input.script, folder, if input.confirm_before_run { 1i64 } else { 0i64 }, now],
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction()
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        tx.execute(
+            "INSERT INTO snippets (id, label, script, folder, confirm_before_run, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+               label = excluded.label,
+               script = excluded.script,
+               folder = excluded.folder,
+               confirm_before_run = excluded.confirm_before_run,
+               updated_at = excluded.updated_at",
+            params![id, label, input.script, folder, if input.confirm_before_run { 1i64 } else { 0i64 }, now],
+        )
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+        tx.execute("DELETE FROM snippet_tags WHERE snippet_id = ?1", params![id])
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        for raw_tag in &input.tags {
+            let tag_name = raw_tag.trim();
+            if tag_name.is_empty() {
+                continue;
+            }
+            let tag_id: String = match tx
+                .query_row("SELECT id FROM tags WHERE name = ?1", params![tag_name], |r| r.get(0))
+                .optional()
+                .map_err(|e| FlipError::Storage(e.to_string()))?
+            {
+                Some(tid) => tid,
+                None => {
+                    let tid = new_uuid_v7();
+                    tx.execute(
+                        "INSERT INTO tags (id, name) VALUES (?1, ?2)",
+                        params![tid, tag_name],
+                    )
+                    .map_err(|e| FlipError::Storage(e.to_string()))?;
+                    tid
+                }
+            };
+            tx.execute(
+                "INSERT OR IGNORE INTO snippet_tags (snippet_id, tag_id) VALUES (?1, ?2)",
+                params![id, tag_id],
             )
             .map_err(|e| FlipError::Storage(e.to_string()))?;
-            conn.execute("DELETE FROM snippet_tags WHERE snippet_id = ?1", params![id])
-                .map_err(|e| FlipError::Storage(e.to_string()))?;
-            for raw_tag in &input.tags {
-                let tag_name = raw_tag.trim();
-                if tag_name.is_empty() {
-                    continue;
-                }
-                let tag_id: String = match conn
-                    .query_row("SELECT id FROM tags WHERE name = ?1", params![tag_name], |r| r.get(0))
-                    .optional()
-                    .map_err(|e| FlipError::Storage(e.to_string()))?
-                {
-                    Some(tid) => tid,
-                    None => {
-                        let tid = new_uuid_v7();
-                        conn.execute(
-                            "INSERT INTO tags (id, name) VALUES (?1, ?2)",
-                            params![tid, tag_name],
-                        )
-                        .map_err(|e| FlipError::Storage(e.to_string()))?;
-                        tid
-                    }
-                };
-                conn.execute(
-                    "INSERT OR IGNORE INTO snippet_tags (snippet_id, tag_id) VALUES (?1, ?2)",
-                    params![id, tag_id],
-                )
-                .map_err(|e| FlipError::Storage(e.to_string()))?;
-            }
         }
-        self.list_snippets()?
-            .into_iter()
-            .find(|s| s.id == id)
-            .ok_or_else(|| FlipError::Storage("failed to reload saved snippet".into()))
+        tx.commit()
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let saved = load_single_snippet_with_conn(&conn, &id)?;
+        if let Some(ref mut snips_cache) = self.entity_cache.write().unwrap().snippets {
+            snips_cache.upsert(
+                saved.id.clone(),
+                saved.clone(),
+                |s| s.id.as_str(),
+                cmp_snippet_records,
+            );
+        }
+        Ok(saved)
     }
 
     pub fn delete_snippet(&self, id: &str) -> FlipResult<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM snippets WHERE id = ?1", params![id])
             .map_err(|e| FlipError::Storage(e.to_string()))?;
+        if let Some(ref mut snips_cache) = self.entity_cache.write().unwrap().snippets {
+            snips_cache.remove(id);
+        }
         Ok(())
     }
 
@@ -3792,6 +4264,482 @@ mod tests {
             store.get_host(&h_legacy_cn.id).unwrap().effective_protection_mode,
             HostProtectionMode::Guarded
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn entity_cache_query_counts_constant_cold_and_zero_warm() {
+        use std::ffi::c_void;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        unsafe extern "C" fn trace_stmt_cb(
+            _mask: u32,
+            ctx: *mut c_void,
+            _p: *mut c_void,
+            _x: *mut c_void,
+        ) -> i32 {
+            if !ctx.is_null() {
+                let counter = unsafe { &*(ctx as *const AtomicUsize) };
+                counter.fetch_add(1, AtomicOrdering::SeqCst);
+            }
+            0
+        }
+
+        let (store, dir) = temp_store();
+
+        // Seed 5 groups, 100 hosts, 50 snippets, 20 jump chains, 10 identities
+        let mut group_ids = Vec::new();
+        for g in 0..5 {
+            let grp = store
+                .save_group(&GroupInput {
+                    id: None,
+                    label: format!("grp-{g:02}"),
+                    parent_group_id: None,
+                    environment: Some(HostEnvironment::Prod),
+                    protection_mode: Some(HostProtectionMode::Guarded),
+                    ssh_config: SshConfigData::default(),
+                    password: None,
+                    clear_password: false,
+                    proxy_password: None,
+                    clear_proxy_password: false,
+                })
+                .unwrap();
+            group_ids.push(grp.id);
+        }
+
+        let mut host_ids = Vec::new();
+        for i in 0..100 {
+            let h = store
+                .save_host(&HostInput {
+                    label: format!("host-{i:03}"),
+                    address: format!("10.1.0.{}", i + 1),
+                    port: 22,
+                    group_id: Some(group_ids[i % group_ids.len()].clone()),
+                    tags: vec![format!("t{}", i % 4), format!("env{}", i % 2)],
+                    ..Default::default()
+                })
+                .unwrap();
+            host_ids.push(h.id);
+        }
+
+        let mut snippet_ids = Vec::new();
+        for i in 0..50 {
+            let s = store
+                .save_snippet(&SnippetInput {
+                    id: None,
+                    label: format!("snip-{i:03}"),
+                    script: format!("echo {i}"),
+                    folder: Some(format!("folder-{}", i % 3)),
+                    confirm_before_run: false,
+                    tags: vec![format!("st{}", i % 3)],
+                })
+                .unwrap();
+            snippet_ids.push(s.id);
+        }
+
+        let mut chain_ids = Vec::new();
+        for i in 0..20 {
+            let c = store
+                .save_host_chain(
+                    None,
+                    &format!("chain-{i:02}"),
+                    &[host_ids[i].clone(), host_ids[i + 20].clone()],
+                )
+                .unwrap();
+            chain_ids.push(c.id);
+        }
+
+        let mut identity_ids = Vec::new();
+        for i in 0..10 {
+            let id = store
+                .save_identity(&IdentityInput {
+                    id: None,
+                    label: format!("ident-{i:02}"),
+                    username: format!("user{i}"),
+                    password: None,
+                    clear_password: false,
+                    ssh_key_id: None,
+                })
+                .unwrap();
+            identity_ids.push(id.id);
+        }
+
+        // Seed 10 recording groups with 2 panes each to verify direct PK query in get_recording_group
+        let mut rec_group_ids = Vec::new();
+        {
+            let conn = store.conn_lock();
+            let now = now_iso_utc();
+            for i in 0..10 {
+                let rg_id = new_uuid_v7();
+                conn.execute(
+                    "INSERT INTO recording_groups (id, title, layout_json, started_at, started_at_ms, ended_at, updated_at)
+                     VALUES (?1, ?2, '{}', ?3, ?4, ?3, ?3)",
+                    params![rg_id, format!("rec-group-{i}"), now, 1_700_000_000_000i64 + i as i64],
+                )
+                .unwrap();
+                for p in 0..2 {
+                    let lid = new_uuid_v7();
+                    conn.execute(
+                        "INSERT INTO session_logs (id, connection_id, host_label, file_name, size, encrypted, command_count, status, started_at, ended_at, session_kind, recording_group_id, started_at_ms)
+                         VALUES (?1, ?2, ?3, ?4, 64, 0, 1, 'completed', ?5, ?5, 'local', ?6, ?7)",
+                        params![
+                            lid,
+                            format!("conn-{i}-{p}"),
+                            format!("pane-{p}"),
+                            format!("{lid}.cast"),
+                            now,
+                            rg_id,
+                            1_700_000_000_000i64 + p as i64
+                        ],
+                    )
+                    .unwrap();
+                }
+                rec_group_ids.push(rg_id);
+            }
+        }
+
+        // Attach SQLite statement counter via sqlite3_trace_v2
+        let counter = Box::new(AtomicUsize::new(0));
+        let counter_ptr = (&*counter as *const AtomicUsize) as *mut c_void;
+        {
+            let conn = store.conn_lock();
+            unsafe {
+                rusqlite::ffi::sqlite3_trace_v2(
+                    conn.handle(),
+                    rusqlite::ffi::SQLITE_TRACE_STMT,
+                    Some(trace_stmt_cb),
+                    counter_ptr,
+                );
+            }
+        }
+
+        // 1. Cold fill for hosts (with groups also cold): constant 3 queries (groups + hosts + batched host_tags)
+        store.invalidate_entity_cache();
+        counter.store(0, AtomicOrdering::SeqCst);
+        let hosts = store.list_hosts().unwrap();
+        let cold_hosts_queries = counter.load(AtomicOrdering::SeqCst);
+        assert_eq!(hosts.len(), 100);
+        assert!(
+            cold_hosts_queries <= 3,
+            "expected <= 3 SQLite queries for cold list_hosts on 100 hosts, got {cold_hosts_queries}"
+        );
+
+        // Warm reads for hosts and groups: ZERO SQLite queries
+        counter.store(0, AtomicOrdering::SeqCst);
+        for _ in 0..5 {
+            assert_eq!(store.list_hosts().unwrap().len(), 100);
+            assert_eq!(store.list_groups().unwrap().len(), 5);
+        }
+        for hid in &host_ids[..20] {
+            assert_eq!(store.get_host(hid).unwrap().id, *hid);
+        }
+        assert_eq!(
+            counter.load(AtomicOrdering::SeqCst),
+            0,
+            "warm list_hosts/get_host/list_groups must execute 0 SQLite queries"
+        );
+
+        // 2. Cold fill for snippets: constant 2 queries (snippets + batched snippet_tags)
+        counter.store(0, AtomicOrdering::SeqCst);
+        let snippets = store.list_snippets().unwrap();
+        let cold_snips_queries = counter.load(AtomicOrdering::SeqCst);
+        assert_eq!(snippets.len(), 50);
+        assert_eq!(
+            cold_snips_queries, 2,
+            "expected 2 SQLite queries for cold list_snippets on 50 snippets, got {cold_snips_queries}"
+        );
+
+        // Warm reads for snippets: ZERO SQLite queries
+        counter.store(0, AtomicOrdering::SeqCst);
+        for _ in 0..5 {
+            assert_eq!(store.list_snippets().unwrap().len(), 50);
+        }
+        for sid in &snippet_ids[..20] {
+            assert!(store.get_snippet(sid).unwrap().is_some());
+        }
+        assert_eq!(
+            counter.load(AtomicOrdering::SeqCst),
+            0,
+            "warm list_snippets/get_snippet must execute 0 SQLite queries"
+        );
+
+        // 3. Cold fill for host chains: constant 2 queries (host_chains + batched host_chain_hops)
+        counter.store(0, AtomicOrdering::SeqCst);
+        let chains = store.list_host_chains().unwrap();
+        let cold_chains_queries = counter.load(AtomicOrdering::SeqCst);
+        assert_eq!(chains.len(), 20);
+        assert_eq!(
+            cold_chains_queries, 2,
+            "expected 2 SQLite queries for cold list_host_chains on 20 chains, got {cold_chains_queries}"
+        );
+
+        // Warm reads for host chains: ZERO SQLite queries
+        counter.store(0, AtomicOrdering::SeqCst);
+        for _ in 0..5 {
+            assert_eq!(store.list_host_chains().unwrap().len(), 20);
+        }
+        for cid in &chain_ids {
+            assert_eq!(store.get_host_chain(cid).unwrap().hop_host_ids.len(), 2);
+        }
+        assert_eq!(
+            counter.load(AtomicOrdering::SeqCst),
+            0,
+            "warm list_host_chains/get_host_chain must execute 0 SQLite queries"
+        );
+
+        // 4. Cold fill for identities: constant 1 query; warm reads: 0 queries
+        counter.store(0, AtomicOrdering::SeqCst);
+        let idents = store.list_identities().unwrap();
+        assert_eq!(idents.len(), 10);
+        assert_eq!(counter.load(AtomicOrdering::SeqCst), 1);
+
+        counter.store(0, AtomicOrdering::SeqCst);
+        for _ in 0..5 {
+            assert_eq!(store.list_identities().unwrap().len(), 10);
+        }
+        for iid in &identity_ids {
+            assert_eq!(store.get_identity(iid).unwrap().id, *iid);
+        }
+        assert_eq!(
+            counter.load(AtomicOrdering::SeqCst),
+            0,
+            "warm list_identities/get_identity must execute 0 SQLite queries"
+        );
+
+        // 5. Direct primary-key lookup in recording::get_recording_group (2 indexed queries)
+        counter.store(0, AtomicOrdering::SeqCst);
+        let rg = crate::recording::get_recording_group(&store, &rec_group_ids[5]).unwrap();
+        let rg_queries = counter.load(AtomicOrdering::SeqCst);
+        assert_eq!(rg.id, rec_group_ids[5]);
+        assert_eq!(rg.panes.len(), 2);
+        assert_eq!(
+            rg_queries, 2,
+            "expected 2 direct SQLite queries in get_recording_group, got {rg_queries}"
+        );
+
+        // Detach trace callback before dropping `counter`
+        {
+            let conn = store.conn_lock();
+            unsafe {
+                rusqlite::ffi::sqlite3_trace_v2(
+                    conn.handle(),
+                    0,
+                    None,
+                    std::ptr::null_mut(),
+                );
+            }
+        }
+        drop(counter);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn entity_cache_coherence_across_mutations_and_mcp_policy() {
+        let (store, dir) = temp_store();
+
+        let grp = store
+            .save_group(&GroupInput {
+                id: None,
+                label: "Prod Cluster".into(),
+                parent_group_id: None,
+                environment: Some(HostEnvironment::Staging),
+                protection_mode: Some(HostProtectionMode::Standard),
+                ssh_config: SshConfigData {
+                    username: Some("groupuser".into()),
+                    ..Default::default()
+                },
+                password: None,
+                clear_password: false,
+                proxy_password: None,
+                clear_proxy_password: false,
+            })
+            .unwrap();
+
+        let host_a = store
+            .save_host(&HostInput {
+                label: "alpha-01".into(),
+                address: "10.2.0.1".into(),
+                port: 22,
+                group_id: Some(grp.id.clone()),
+                ssh_config: SshConfigData {
+                    username: Some("override-user".into()),
+                    ..Default::default()
+                },
+                tags: vec!["initial".into()],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let host_b = store
+            .save_host(&HostInput {
+                label: "beta-02".into(),
+                address: "10.2.0.2".into(),
+                port: 22,
+                group_id: Some(grp.id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Warm all caches
+        assert_eq!(store.list_hosts().unwrap().len(), 2);
+        assert_eq!(store.list_groups().unwrap().len(), 1);
+        let ctx_before = crate::mcp::policy::McpVisibilityContext::build(&store);
+        assert_eq!(
+            ctx_before.host_gov[&host_a.id].protection_mode,
+            HostProtectionMode::Standard
+        );
+        assert_eq!(
+            ctx_before.host_gov[&host_a.id].environment,
+            HostEnvironment::Staging
+        );
+
+        // 1. Mutate group protection_mode & environment -> host cache + MCP policy must update immediately
+        store
+            .save_group(&GroupInput {
+                id: Some(grp.id.clone()),
+                label: "Prod Cluster".into(),
+                parent_group_id: None,
+                environment: Some(HostEnvironment::Prod),
+                protection_mode: Some(HostProtectionMode::StrictReadonly),
+                ssh_config: SshConfigData {
+                    username: Some("groupuser".into()),
+                    ..Default::default()
+                },
+                password: None,
+                clear_password: false,
+                proxy_password: None,
+                clear_proxy_password: false,
+            })
+            .unwrap();
+        let h_after_grp = store.get_host(&host_a.id).unwrap();
+        assert_eq!(h_after_grp.effective_environment, HostEnvironment::Prod);
+        assert_eq!(
+            h_after_grp.effective_protection_mode,
+            HostProtectionMode::StrictReadonly
+        );
+        let ctx_after_grp = crate::mcp::policy::McpVisibilityContext::build(&store);
+        assert_eq!(
+            ctx_after_grp.host_gov[&host_a.id].environment,
+            HostEnvironment::Prod
+        );
+        assert_eq!(
+            ctx_after_grp.host_gov[&host_a.id].protection_mode,
+            HostProtectionMode::StrictReadonly
+        );
+
+        // 2. Toggle favorite on host_b -> reflected in get_host, list_hosts ordering, and MCP context
+        let fav_b = store.toggle_host_favorite(&host_b.id, true).unwrap();
+        assert!(fav_b.is_favorite);
+        assert!(store.get_host(&host_b.id).unwrap().is_favorite);
+        let ordered = store.list_hosts().unwrap();
+        assert_eq!(ordered[0].id, host_b.id, "favorited host must sort first");
+        assert!(
+            crate::mcp::policy::McpVisibilityContext::build(&store).hosts_by_id[&host_b.id]
+                .is_favorite
+        );
+
+        // 3. Touch last_used_at -> reflected in get_host
+        store.touch_host_last_used(&host_a.id).unwrap();
+        assert!(store.get_host(&host_a.id).unwrap().last_used_at.is_some());
+
+        // 4. Batch update host tags -> reflected in get_host & list_hosts
+        store
+            .batch_update_host_tags(
+                &[host_a.id.clone()],
+                &["canary".into()],
+                &["initial".into()],
+            )
+            .unwrap();
+        let h_tags = store.get_host(&host_a.id).unwrap();
+        assert_eq!(h_tags.tags, vec!["canary".to_string()]);
+
+        // 5. apply_group_defaults_to_members -> clears username override in cache
+        let cleared = store
+            .apply_group_defaults_to_members(&grp.id, false, true, false, false, false)
+            .unwrap();
+        assert_eq!(cleared, 1);
+        assert_eq!(store.get_host(&host_a.id).unwrap().ssh_config.username, None);
+
+        // 6. Delete host_a -> removed from get_host, list_hosts, and MCP context
+        store.delete_host(&host_a.id).unwrap();
+        assert!(store.get_host(&host_a.id).is_err());
+        assert_eq!(store.list_hosts().unwrap().len(), 1);
+        assert!(
+            !crate::mcp::policy::McpVisibilityContext::build(&store)
+                .hosts_by_id
+                .contains_key(&host_a.id)
+        );
+
+        // 7. Snippet, host chain, and identity coherence
+        let snip = store
+            .save_snippet(&SnippetInput {
+                id: None,
+                label: "deploy".into(),
+                script: "echo v1".into(),
+                folder: None,
+                confirm_before_run: false,
+                tags: vec!["ops".into()],
+            })
+            .unwrap();
+        assert_eq!(store.list_snippets().unwrap().len(), 1);
+        store
+            .save_snippet(&SnippetInput {
+                id: Some(snip.id.clone()),
+                label: "deploy".into(),
+                script: "echo v2".into(),
+                folder: None,
+                confirm_before_run: true,
+                tags: vec!["ops".into(), "prod".into()],
+            })
+            .unwrap();
+        let snip_updated = store.get_snippet(&snip.id).unwrap().unwrap();
+        assert_eq!(snip_updated.script, "echo v2");
+        assert!(snip_updated.confirm_before_run);
+        assert_eq!(snip_updated.tags, vec!["ops".to_string(), "prod".to_string()]);
+        store.delete_snippet(&snip.id).unwrap();
+        assert!(store.get_snippet(&snip.id).unwrap().is_none());
+
+        let chain = store
+            .save_host_chain(None, "jump-1", &[host_b.id.clone()])
+            .unwrap();
+        assert_eq!(store.list_host_chains().unwrap().len(), 1);
+        store
+            .save_host_chain(Some(chain.id.clone()), "jump-1-renamed", &[host_b.id.clone()])
+            .unwrap();
+        assert_eq!(
+            store.get_host_chain(&chain.id).unwrap().label,
+            "jump-1-renamed"
+        );
+        store.delete_host_chain(&chain.id).unwrap();
+        assert!(store.get_host_chain(&chain.id).is_err());
+
+        let key = store
+            .generate_ssh_key(&SshKeyGenerateInput {
+                label: "temp-key".into(),
+                key_type: "ed25519".into(),
+                passphrase: None,
+            })
+            .unwrap();
+        let ident = store
+            .save_identity(&IdentityInput {
+                id: None,
+                label: "ops-id".into(),
+                username: "ops".into(),
+                password: None,
+                clear_password: false,
+                ssh_key_id: Some(key.id.clone()),
+            })
+            .unwrap();
+        assert_eq!(
+            store.get_identity(&ident.id).unwrap().ssh_key_id.as_deref(),
+            Some(key.id.as_str())
+        );
+        // Deleting referenced SSH key triggers ON DELETE SET NULL on identities.ssh_key_id
+        store.delete_ssh_key(&key.id).unwrap();
+        assert_eq!(store.get_identity(&ident.id).unwrap().ssh_key_id, None);
+        store.delete_identity(&ident.id).unwrap();
+        assert!(store.get_identity(&ident.id).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

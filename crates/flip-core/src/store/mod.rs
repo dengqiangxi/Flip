@@ -1,10 +1,13 @@
+mod cache;
 pub mod entities;
 pub mod history;
 pub mod knowledge;
 pub mod settings;
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use cache::EntityCache;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -315,6 +318,10 @@ pub fn new_uuid_v7() -> String {
 
 pub struct Store {
     conn: Mutex<Connection>,
+    /// Read-through cache for core entity tables (groups, hosts, identities, snippets, host_chains).
+    /// Lock ordering: ALWAYS acquire `conn` before `entity_cache`. Never acquire `conn` while
+    /// holding any read or write guard on `entity_cache`.
+    entity_cache: RwLock<EntityCache>,
     keychain: Arc<dyn KeychainBackend>,
     dek: Mutex<Option<Zeroizing<[u8; 32]>>>,
     vault_meta: Mutex<Option<VaultMetaRecord>>,
@@ -336,6 +343,7 @@ impl Store {
 
         let store = Self {
             conn: Mutex::new(conn),
+            entity_cache: RwLock::new(EntityCache::default()),
             keychain,
             dek: Mutex::new(None),
             vault_meta: Mutex::new(None),
@@ -857,6 +865,7 @@ impl Store {
                 .map_err(|e| FlipError::Storage(format!("schema v8 commit failed: {e}")))?;
         }
 
+        self.entity_cache.write().unwrap().clear_all();
         Ok(fresh_install)
     }
 
@@ -942,6 +951,7 @@ impl Store {
                 let dek = unwrap_dek(&kek, meta.key_version, &meta.dek_wrapped)?;
                 *self.dek.lock().unwrap() = Some(dek);
             }
+            self.entity_cache.write().unwrap().clear_all();
             return Ok(());
         }
 
@@ -973,6 +983,7 @@ impl Store {
             self.save_vault_meta(&meta)?;
             *self.dek.lock().unwrap() = Some(dek);
         }
+        self.entity_cache.write().unwrap().clear_all();
         Ok(())
     }
 
@@ -1059,6 +1070,7 @@ impl Store {
                 ));
             }
         }
+        self.entity_cache.write().unwrap().clear_all();
         Ok(self.vault_status())
     }
 
@@ -1085,7 +1097,14 @@ impl Store {
             kdf_p_cost: None,
         };
         self.save_vault_meta(&meta)?;
+        self.entity_cache.write().unwrap().clear_all();
         Ok(self.vault_status())
+    }
+
+    /// Clear all cached in-memory entity partitions (used on vault lifecycle transitions,
+    /// bulk bundle restores/imports, or external table mutations).
+    pub fn invalidate_entity_cache(&self) {
+        self.entity_cache.write().unwrap().clear_all();
     }
 
     pub fn require_dek(&self) -> FlipResult<Zeroizing<[u8; 32]>> {

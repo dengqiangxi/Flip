@@ -828,6 +828,38 @@ fn sha256_file(path: &Path) -> FlipResult<String> {
 // Store Queries, Decryption, Random Seek, asciicast v3 Export & Retention
 // =========================================================================
 
+fn map_session_log_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionLogRecord> {
+    let started_at: String = r.get(9)?;
+    let raw_ms: i64 = r.get::<_, Option<i64>>(15)?.unwrap_or(0);
+    let started_at_ms = if raw_ms > 0 {
+        raw_ms
+    } else {
+        started_at.parse::<i64>().unwrap_or(0).saturating_mul(1000)
+    };
+    Ok(SessionLogRecord {
+        id: r.get(0)?,
+        connection_id: r.get(1)?,
+        host_label: r.get(2)?,
+        file_name: r.get(3)?,
+        size: r.get::<_, i64>(4)?.max(0) as u64,
+        encrypted: r.get::<_, i64>(5)? != 0,
+        checksum: r.get(6)?,
+        command_count: r.get::<_, i64>(7)?.max(0) as u64,
+        status: r.get(8)?,
+        started_at,
+        ended_at: r.get(10)?,
+        session_kind: r
+            .get::<_, Option<String>>(11)?
+            .unwrap_or_else(|| "local".into()),
+        last_cwd: r.get(12)?,
+        command_preview: r.get(13)?,
+        recording_group_id: r.get(14)?,
+        started_at_ms,
+        host_id: r.get(16)?,
+        environment: r.get(17)?,
+    })
+}
+
 pub fn list_session_logs(store: &Store) -> FlipResult<Vec<SessionLogRecord>> {
     let conn = store.conn_lock();
     let mut stmt = conn
@@ -837,37 +869,7 @@ pub fn list_session_logs(store: &Store) -> FlipResult<Vec<SessionLogRecord>> {
         )
         .map_err(|e| FlipError::Storage(e.to_string()))?;
     let rows = stmt
-        .query_map([], |r| {
-            let started_at: String = r.get(9)?;
-            let raw_ms: i64 = r.get::<_, Option<i64>>(15)?.unwrap_or(0);
-            let started_at_ms = if raw_ms > 0 {
-                raw_ms
-            } else {
-                started_at.parse::<i64>().unwrap_or(0).saturating_mul(1000)
-            };
-            Ok(SessionLogRecord {
-                id: r.get(0)?,
-                connection_id: r.get(1)?,
-                host_label: r.get(2)?,
-                file_name: r.get(3)?,
-                size: r.get::<_, i64>(4)?.max(0) as u64,
-                encrypted: r.get::<_, i64>(5)? != 0,
-                checksum: r.get(6)?,
-                command_count: r.get::<_, i64>(7)?.max(0) as u64,
-                status: r.get(8)?,
-                started_at,
-                ended_at: r.get(10)?,
-                session_kind: r
-                    .get::<_, Option<String>>(11)?
-                    .unwrap_or_else(|| "local".into()),
-                last_cwd: r.get(12)?,
-                command_preview: r.get(13)?,
-                recording_group_id: r.get(14)?,
-                started_at_ms,
-                host_id: r.get(16)?,
-                environment: r.get(17)?,
-            })
-        })
+        .query_map([], map_session_log_row)
         .map_err(|e| FlipError::Storage(e.to_string()))?;
     let mut out = Vec::new();
     for r in rows {
@@ -1709,10 +1711,71 @@ pub fn list_recording_groups(store: &Store) -> FlipResult<Vec<RecordingGroupReco
 }
 
 pub fn get_recording_group(store: &Store, group_id: &str) -> FlipResult<RecordingGroupRecord> {
-    list_recording_groups(store)?
-        .into_iter()
-        .find(|g| g.id == group_id)
-        .ok_or_else(|| FlipError::NotFound(format!("recording group not found: {group_id}")))
+    let conn = store.conn_lock();
+    let row: Option<(String, String, String, String, i64, Option<String>)> = conn
+        .query_row(
+            "SELECT id, title, layout_json, started_at, started_at_ms, ended_at
+             FROM recording_groups WHERE id = ?1",
+            params![group_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                    r.get::<_, Option<String>>(5)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+
+    let Some((id, title, layout_json, started_at, started_at_ms, ended_at)) = row else {
+        return Err(FlipError::NotFound(format!(
+            "recording group not found: {group_id}"
+        )));
+    };
+
+    let mut pane_stmt = conn
+        .prepare(
+            "SELECT id, connection_id, host_label, file_name, size, encrypted, checksum, command_count, status, started_at, ended_at, session_kind, last_cwd, command_preview, recording_group_id, started_at_ms, host_id, environment
+             FROM session_logs WHERE recording_group_id = ?1
+             ORDER BY started_at_ms DESC, started_at DESC, id DESC",
+        )
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+    let mapped = pane_stmt
+        .query_map(params![group_id], map_session_log_row)
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+    let mut panes = Vec::new();
+    for item in mapped {
+        panes.push(item.map_err(|e| FlipError::Storage(e.to_string()))?);
+    }
+    drop(pane_stmt);
+
+    if panes.len() < 2 {
+        let _ = conn.execute(
+            "UPDATE session_logs SET recording_group_id = NULL WHERE recording_group_id = ?1",
+            params![group_id],
+        );
+        let _ = conn.execute(
+            "DELETE FROM recording_groups WHERE id = ?1",
+            params![group_id],
+        );
+        return Err(FlipError::NotFound(format!(
+            "recording group not found: {group_id}"
+        )));
+    }
+
+    Ok(assemble_recording_group(
+        id,
+        title,
+        layout_json,
+        started_at,
+        started_at_ms,
+        ended_at,
+        panes,
+    ))
 }
 
 pub fn rename_recording_group(

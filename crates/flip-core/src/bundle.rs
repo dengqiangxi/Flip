@@ -3966,6 +3966,7 @@ fn import_bundle_internal(
 
         tx.commit()
             .map_err(|e| FlipError::Storage(format!("import transaction commit failed: {e}")))?;
+        store.invalidate_entity_cache();
         Ok(())
     })();
 
