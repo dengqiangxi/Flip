@@ -152,6 +152,27 @@ import { sanitizeAiCommandForInsert } from './lib/aiHelpers';
 import { planPaletteHistoryInsert } from './lib/paletteSearch';
 import { runLegacyPrivacyStorageCleanup } from './lib/privacy';
 import { ToastStack, type ToastMessage } from './components/ui/Controls';
+import {
+  appendNotification,
+  countUnreadErrors,
+  countUnreadNotifications,
+  getToastDurationMs,
+  markAllNotificationsRead,
+  shouldLogToNotificationCenter,
+  type NotificationEntry,
+} from './lib/notificationCenter';
+import { runGuardedAction } from './lib/actionGuard';
+import {
+  CLOSE_CONFIRM_TIMEOUT_MS,
+  isArmedCloseMatch,
+  isArmedCloseTargetAlive,
+  shouldGuardBulkClose,
+  shouldGuardPaneClose,
+  shouldGuardTabClose,
+  type ArmedCloseState,
+} from './lib/closeGuard';
+import { NotificationCenterDrawer } from './components/NotificationCenterDrawer';
+import { StatusBar } from './components/StatusBar';
 import { SnippetRunModal } from './components/SnippetRunModal';
 import {
   DEFAULT_SHORTCUTS,
@@ -356,7 +377,21 @@ export const App: React.FC = () => {
   const [tabDragOutsideWindow, setTabDragOutsideWindow] = useState(false);
   const nativeFileDragRef = useRef(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [notifications, setNotifications] = useState<NotificationEntry[]>([]);
+  const [notifDrawerOpen, setNotifDrawerOpen] = useState(false);
+  const notifDrawerOpenRef = useRef(false);
+  notifDrawerOpenRef.current = notifDrawerOpen;
+  const toastTimersRef = useRef<
+    Map<string, { timerId: number | null; remainingMs: number; startedAt: number; paused: boolean }>
+  >(new Map());
   const [recoveryEvent, setRecoveryEvent] = useState<RecoveryProgressEvent | null>(null);
+  const [recoveryRetryBusy, setRecoveryRetryBusy] = useState(false);
+  const [recoveryHostBusy, setRecoveryHostBusy] = useState<Record<string, boolean>>({});
+  const [recoveryHostErrors, setRecoveryHostErrors] = useState<Record<string, string>>({});
+  const recoveryInFlightRef = useRef<Set<string>>(new Set());
+  const [armedClose, setArmedClose] = useState<ArmedCloseState | null>(null);
+  const armedCloseRef = useRef<ArmedCloseState | null>(null);
+  armedCloseRef.current = armedClose;
   const [trzszProgress, setTrzszProgress] = useState<TrzszProgressEvent | null>(null);
   const [fontZoomHud, setFontZoomHud] = useState<string | null>(null);
   const [confirmCloseReq, setConfirmCloseReq] = useState<ConfirmCloseRequest | null>(null);
@@ -424,16 +459,176 @@ export const App: React.FC = () => {
     [settings?.appearance.language],
   );
 
-  const pushToast = useCallback(
-    (text: string, tone: ToastMessage['tone'] = 'info') => {
-      const id = nextUiId('toast');
-      setToasts((prev) => [...prev.slice(-3), { id, text, tone }]);
-      window.setTimeout(() => {
-        setToasts((prev) => prev.filter((item) => item.id !== id));
-      }, 2400);
+  const dismissToast = useCallback((id: string) => {
+    const entry = toastTimersRef.current.get(id);
+    if (entry?.timerId !== null && entry?.timerId !== undefined) {
+      window.clearTimeout(entry.timerId);
+    }
+    toastTimersRef.current.delete(id);
+    setToasts((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  const pauseToast = useCallback((id: string) => {
+    const entry = toastTimersRef.current.get(id);
+    if (!entry || entry.paused) return;
+    if (entry.timerId !== null) {
+      window.clearTimeout(entry.timerId);
+      entry.timerId = null;
+    }
+    const elapsed = Date.now() - entry.startedAt;
+    entry.remainingMs = Math.max(250, entry.remainingMs - elapsed);
+    entry.paused = true;
+  }, []);
+
+  const resumeToast = useCallback(
+    (id: string) => {
+      const entry = toastTimersRef.current.get(id);
+      if (!entry || !entry.paused) return;
+      entry.paused = false;
+      entry.startedAt = Date.now();
+      entry.timerId = window.setTimeout(() => {
+        dismissToast(id);
+      }, entry.remainingMs);
     },
-    [],
+    [dismissToast],
   );
+
+  useEffect(() => {
+    return () => {
+      for (const entry of toastTimersRef.current.values()) {
+        if (entry.timerId !== null) {
+          window.clearTimeout(entry.timerId);
+        }
+      }
+      toastTimersRef.current.clear();
+    };
+  }, []);
+
+  const pushToast = useCallback(
+    (text: string, tone: ToastMessage['tone'] = 'info', source?: string) => {
+      const id = nextUiId('toast');
+      const resolvedSource =
+        source ??
+        (activeSectionRef.current === 'aiOps'
+          ? 'AI Ops'
+          : activeSectionRef.current === 'cluster'
+            ? 'Cluster'
+            : activeSectionRef.current === 'sftp'
+              ? 'SFTP'
+              : activeSectionRef.current === 'terminals'
+                ? 'Terminal'
+                : 'System');
+
+      setToasts((prev) => {
+        const next = [...prev, { id, text, tone, source: resolvedSource }];
+        if (next.length <= 5) return next;
+        // Preserve persistent danger toasts while capping total stack size
+        const dangerItems = next.filter((item) => item.tone === 'danger');
+        const otherItems = next.filter((item) => item.tone !== 'danger');
+        const maxOthers = Math.max(1, 5 - dangerItems.length);
+        const keptOtherIds = new Set(otherItems.slice(-maxOthers).map((i) => i.id));
+        const keptDangerIds = new Set(dangerItems.slice(-4).map((i) => i.id));
+        return next.filter((i) => keptDangerIds.has(i.id) || keptOtherIds.has(i.id));
+      });
+
+      const durationMs = getToastDurationMs(tone);
+      if (durationMs !== null) {
+        const timerId = window.setTimeout(() => {
+          dismissToast(id);
+        }, durationMs);
+        toastTimersRef.current.set(id, {
+          timerId,
+          remainingMs: durationMs,
+          startedAt: Date.now(),
+          paused: false,
+        });
+      }
+
+      if (shouldLogToNotificationCenter(tone)) {
+        setNotifications((prev) =>
+          appendNotification(prev, {
+            id: nextUiId('notif'),
+            text,
+            tone: tone ?? 'info',
+            timestamp: Date.now(),
+            source: resolvedSource,
+            read: notifDrawerOpenRef.current,
+          }),
+        );
+      }
+    },
+    [dismissToast],
+  );
+
+  useEffect(() => {
+    if (!recoveryEvent) return;
+    setRecoveryHostErrors((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const h of recoveryEvent.hosts) {
+        if ((h.overall === 'healthy' || h.overall === 'recovered') && h.groupKey in next) {
+          delete next[h.groupKey];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [recoveryEvent]);
+
+  const handleRetryFailedRecovery = useCallback(() => {
+    setRecoveryHostErrors({});
+    void runGuardedAction({
+      key: 'recovery:retry_all',
+      inFlightKeys: recoveryInFlightRef.current,
+      onPendingChange: (_k, pending) => setRecoveryRetryBusy(pending),
+      action: () => triggerNetworkRecovery('manual_retry'),
+      onError: (msg) => {
+        pushToast(msg, 'danger', 'Recovery');
+      },
+    });
+  }, [pushToast]);
+
+  const handleAuthRecoveryHost = useCallback(
+    (groupKey: string) => {
+      setRecoveryHostErrors((prev) => {
+        if (!(groupKey in prev)) return prev;
+        const next = { ...prev };
+        delete next[groupKey];
+        return next;
+      });
+      void runGuardedAction({
+        key: `recovery:host:${groupKey}`,
+        inFlightKeys: recoveryInFlightRef.current,
+        onPendingChange: (_k, pending) =>
+          setRecoveryHostBusy((prev) => {
+            if (pending) return { ...prev, [groupKey]: true };
+            if (!(groupKey in prev)) return prev;
+            const next = { ...prev };
+            delete next[groupKey];
+            return next;
+          }),
+        action: () => recoverHostInteractive(groupKey),
+        onError: (msg) => {
+          setRecoveryHostErrors((prev) => ({ ...prev, [groupKey]: msg }));
+          pushToast(msg, 'danger', 'Recovery');
+        },
+      });
+    },
+    [pushToast],
+  );
+
+  const handleDismissRecovery = useCallback(() => {
+    setRecoveryEvent(null);
+    setRecoveryHostErrors({});
+    void runGuardedAction({
+      key: 'recovery:dismiss',
+      inFlightKeys: recoveryInFlightRef.current,
+      action: () => dismissRecoveryStatus(),
+      onError: (msg) => {
+        pushToast(msg, 'danger', 'Recovery');
+      },
+    });
+  }, [pushToast]);
 
   useEffect(() => {
     if (activeTheme) {
@@ -2275,9 +2470,21 @@ export const App: React.FC = () => {
     [handleNewTab, pushToast],
   );
 
-  const handleCloseTab = useCallback(
+  const notifyBlockedPinnedTab = useCallback(
+    (tab: TabState) => {
+      const title = tab.customTitle || tab.title;
+      const msg =
+        settingsRef.current?.appearance.language === 'en'
+          ? `Unpin ${title} before closing`
+          : `${t('tab.pinnedCloseBlocked')}：${title}`;
+      pushToast(msg, 'warn', 'Tabs');
+    },
+    [pushToast, t],
+  );
+
+  const executeCloseTab = useCallback(
     (tabId: string) => {
-      const target = tabs.find((tb) => tb.id === tabId);
+      const target = tabsRef.current.find((tb) => tb.id === tabId);
       if (target) {
         recordClosedTab(target);
         for (const p of collectPanes(target.root)) {
@@ -2300,7 +2507,7 @@ export const App: React.FC = () => {
       });
       setTabs((prev) => {
         const next = prev.filter((tb) => tb.id !== tabId);
-        if (activeTabId === tabId) {
+        if (activeTabIdRef.current === tabId) {
           const idx = prev.findIndex((tb) => tb.id === tabId);
           const fallback = next[Math.max(0, idx - 1)] ?? next[0];
           setActiveTabId(fallback?.id ?? '');
@@ -2308,7 +2515,35 @@ export const App: React.FC = () => {
         return next;
       });
     },
-    [tabs, activeTabId, recordClosedTab],
+    [recordClosedTab],
+  );
+
+  const handleCloseTab = useCallback(
+    (tabId: string) => {
+      const target = tabs.find((tb) => tb.id === tabId);
+      if (!target) return;
+      if (target.pinned) {
+        notifyBlockedPinnedTab(target);
+        return;
+      }
+      const confirmOnClose = Boolean(settingsRef.current?.terminal.confirmOnClose);
+      if (shouldGuardTabClose(target, sessionsRef.current, confirmOnClose)) {
+        if (isArmedCloseMatch(armedCloseRef.current, 'tab', tabId)) {
+          setArmedClose(null);
+          executeCloseTab(tabId);
+          return;
+        }
+        setArmedClose({
+          kind: 'tab',
+          tabId,
+          message: t('tab.confirmCloseActiveSsh'),
+          expiresAt: Date.now() + CLOSE_CONFIRM_TIMEOUT_MS,
+        });
+        return;
+      }
+      executeCloseTab(tabId);
+    },
+    [tabs, notifyBlockedPinnedTab, executeCloseTab, t],
   );
 
   const handleSplitActivePane = useCallback(
@@ -2358,89 +2593,116 @@ export const App: React.FC = () => {
     [tabs, activeTabId, handleNewTab, spawnLocalPane, estimateViewportGrid],
   );
 
+  const executeClosePane = useCallback((paneId: string) => {
+    const ownerTab = tabsRef.current.find((tb) => findPane(tb.root, paneId));
+    if (ownerTab) {
+      const remaining = collectPanes(ownerTab.root).filter((p) => p.id !== paneId);
+      setZoomedPaneByTab((prev) => {
+        if (remaining.length <= 1 || prev[ownerTab.id] === paneId) {
+          if (!(ownerTab.id in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[ownerTab.id];
+          return copy;
+        }
+        return prev;
+      });
+      setBroadcastByTab((prev) => {
+        const cur = prev[ownerTab.id];
+        if (!cur) return prev;
+        if (remaining.length <= 1) {
+          const copy = { ...prev };
+          delete copy[ownerTab.id];
+          return copy;
+        }
+        return {
+          ...prev,
+          [ownerTab.id]: {
+            ...cur,
+            selectedPaneIds: cur.selectedPaneIds.filter((id) => id !== paneId),
+          },
+        };
+      });
+    }
+    setTabs((prev) => {
+      const out: TabState[] = [];
+      let nextActive = activeTabIdRef.current;
+
+      for (const tb of prev) {
+        const found = findPane(tb.root, paneId);
+        if (!found) {
+          out.push(tb);
+          continue;
+        }
+        if (!found.sessionId.startsWith('pending-tmux-')) {
+          void closeSession(found.sessionId);
+        }
+        if (sessionsRef.current[found.sessionId]?.privateMode) {
+          setCommandBlocks((prev) => {
+            if (!(found.sessionId in prev)) return prev;
+            const next = { ...prev };
+            delete next[found.sessionId];
+            return next;
+          });
+          setConnectionLogs((prev) => {
+            if (!(found.sessionId in prev)) return prev;
+            const next = { ...prev };
+            delete next[found.sessionId];
+            return next;
+          });
+        }
+        const nextRoot = removePane(tb.root, paneId);
+        if (!nextRoot) {
+          if (activeTabIdRef.current === tb.id) nextActive = '';
+          continue;
+        }
+        const sibling =
+          tb.activePaneId === paneId
+            ? findSiblingPaneId(tb.root, paneId) ?? collectPanes(nextRoot)[0].id
+            : tb.activePaneId;
+        out.push({
+          ...tb,
+          root: nextRoot,
+          activePaneId: sibling,
+        });
+      }
+
+      if (!nextActive && out.length > 0) {
+        setActiveTabId(out[out.length - 1].id);
+      } else if (out.length === 0) {
+        setActiveTabId('');
+      }
+      return out;
+    });
+  }, []);
+
   const handleClosePane = useCallback(
     (paneId: string) => {
       const ownerTab = tabs.find((tb) => findPane(tb.root, paneId));
-      if (ownerTab) {
-        const remaining = collectPanes(ownerTab.root).filter((p) => p.id !== paneId);
-        setZoomedPaneByTab((prev) => {
-          if (remaining.length <= 1 || prev[ownerTab.id] === paneId) {
-            if (!(ownerTab.id in prev)) return prev;
-            const copy = { ...prev };
-            delete copy[ownerTab.id];
-            return copy;
-          }
-          return prev;
-        });
-        setBroadcastByTab((prev) => {
-          const cur = prev[ownerTab.id];
-          if (!cur) return prev;
-          if (remaining.length <= 1) {
-            const copy = { ...prev };
-            delete copy[ownerTab.id];
-            return copy;
-          }
-          return {
-            ...prev,
-            [ownerTab.id]: {
-              ...cur,
-              selectedPaneIds: cur.selectedPaneIds.filter((id) => id !== paneId),
-            },
-          };
-        });
+      if (!ownerTab) return;
+      const panesInTab = collectPanes(ownerTab.root);
+      if (panesInTab.length <= 1 && ownerTab.pinned) {
+        notifyBlockedPinnedTab(ownerTab);
+        return;
       }
-      setTabs((prev) => {
-        const out: TabState[] = [];
-        let nextActive = activeTabId;
-
-        for (const tb of prev) {
-          const found = findPane(tb.root, paneId);
-          if (!found) {
-            out.push(tb);
-            continue;
-          }
-          if (!found.sessionId.startsWith('pending-tmux-')) {
-            void closeSession(found.sessionId);
-          }
-          if (sessionsRef.current[found.sessionId]?.privateMode) {
-            setCommandBlocks((prev) => {
-              if (!(found.sessionId in prev)) return prev;
-              const next = { ...prev };
-              delete next[found.sessionId];
-              return next;
-            });
-            setConnectionLogs((prev) => {
-              if (!(found.sessionId in prev)) return prev;
-              const next = { ...prev };
-              delete next[found.sessionId];
-              return next;
-            });
-          }
-          const nextRoot = removePane(tb.root, paneId);
-          if (!nextRoot) {
-            if (activeTabId === tb.id) nextActive = '';
-            continue;
-          }
-          const sibling =
-            tb.activePaneId === paneId
-              ? findSiblingPaneId(tb.root, paneId) ?? collectPanes(nextRoot)[0].id
-              : tb.activePaneId;
-          out.push({
-            ...tb,
-            root: nextRoot,
-            activePaneId: sibling,
-          });
+      const confirmOnClose = Boolean(settingsRef.current?.terminal.confirmOnClose);
+      if (shouldGuardPaneClose(ownerTab, paneId, sessionsRef.current, confirmOnClose)) {
+        if (isArmedCloseMatch(armedCloseRef.current, 'pane', ownerTab.id, paneId)) {
+          setArmedClose(null);
+          executeClosePane(paneId);
+          return;
         }
-
-        if (!nextActive && out.length > 0) {
-          setActiveTabId(out[out.length - 1].id);
-        } else if (out.length === 0) {
-          setActiveTabId('');
-        }
-        return out;
-      });
+        setArmedClose({
+          kind: 'pane',
+          tabId: ownerTab.id,
+          paneId,
+          message: t('tab.confirmCloseActiveSsh'),
+          expiresAt: Date.now() + CLOSE_CONFIRM_TIMEOUT_MS,
+        });
+        return;
+      }
+      executeClosePane(paneId);
     },
-    [tabs, activeTabId],
+    [tabs, notifyBlockedPinnedTab, executeClosePane, t],
   );
 
   const handleReopenPane = useCallback(
@@ -2722,9 +2984,9 @@ export const App: React.FC = () => {
     );
   }, []);
 
-  const handleCloseOtherTabs = useCallback(
+  const executeCloseOtherTabs = useCallback(
     (keepTabId: string) => {
-      const toClose = tabs.filter((tb) => tb.id !== keepTabId && !tb.pinned);
+      const toClose = tabsRef.current.filter((tb) => tb.id !== keepTabId && !tb.pinned);
       for (const tb of toClose) {
         recordClosedTab(tb);
         for (const pane of collectPanes(tb.root)) {
@@ -2751,14 +3013,38 @@ export const App: React.FC = () => {
       setTabs((prev) => prev.filter((tb) => !closedIds.has(tb.id)));
       setActiveTabId(keepTabId);
     },
-    [tabs, recordClosedTab],
+    [recordClosedTab],
   );
 
-  const handleCloseTabsToRight = useCallback(
+  const handleCloseOtherTabs = useCallback(
+    (keepTabId: string) => {
+      const toClose = tabs.filter((tb) => tb.id !== keepTabId && !tb.pinned);
+      if (toClose.length === 0) return;
+      const confirmOnClose = Boolean(settingsRef.current?.terminal.confirmOnClose);
+      if (shouldGuardBulkClose(toClose, sessionsRef.current, confirmOnClose)) {
+        if (isArmedCloseMatch(armedCloseRef.current, 'close_others', keepTabId)) {
+          setArmedClose(null);
+          executeCloseOtherTabs(keepTabId);
+          return;
+        }
+        setArmedClose({
+          kind: 'close_others',
+          tabId: keepTabId,
+          message: t('tab.confirmCloseActiveBulk'),
+          expiresAt: Date.now() + CLOSE_CONFIRM_TIMEOUT_MS,
+        });
+        return;
+      }
+      executeCloseOtherTabs(keepTabId);
+    },
+    [tabs, executeCloseOtherTabs, t],
+  );
+
+  const executeCloseTabsToRight = useCallback(
     (tabId: string) => {
-      const idx = tabs.findIndex((tb) => tb.id === tabId);
+      const idx = tabsRef.current.findIndex((tb) => tb.id === tabId);
       if (idx < 0) return;
-      const toClose = tabs.slice(idx + 1).filter((tb) => !tb.pinned);
+      const toClose = tabsRef.current.slice(idx + 1).filter((tb) => !tb.pinned);
       if (toClose.length === 0) return;
       for (const tb of toClose) {
         recordClosedTab(tb);
@@ -2784,12 +3070,76 @@ export const App: React.FC = () => {
         return next;
       });
       setTabs((prev) => prev.filter((tb) => !closedIds.has(tb.id)));
-      if (closedIds.has(activeTabId)) {
+      if (closedIds.has(activeTabIdRef.current)) {
         setActiveTabId(tabId);
       }
     },
-    [tabs, activeTabId, recordClosedTab],
+    [recordClosedTab],
   );
+
+  const handleCloseTabsToRight = useCallback(
+    (tabId: string) => {
+      const idx = tabs.findIndex((tb) => tb.id === tabId);
+      if (idx < 0) return;
+      const toClose = tabs.slice(idx + 1).filter((tb) => !tb.pinned);
+      if (toClose.length === 0) return;
+      const confirmOnClose = Boolean(settingsRef.current?.terminal.confirmOnClose);
+      if (shouldGuardBulkClose(toClose, sessionsRef.current, confirmOnClose)) {
+        if (isArmedCloseMatch(armedCloseRef.current, 'close_right', tabId)) {
+          setArmedClose(null);
+          executeCloseTabsToRight(tabId);
+          return;
+        }
+        setArmedClose({
+          kind: 'close_right',
+          tabId,
+          message: t('tab.confirmCloseActiveBulk'),
+          expiresAt: Date.now() + CLOSE_CONFIRM_TIMEOUT_MS,
+        });
+        return;
+      }
+      executeCloseTabsToRight(tabId);
+    },
+    [tabs, executeCloseTabsToRight, t],
+  );
+
+  useEffect(() => {
+    if (!armedClose) return;
+    if (!isArmedCloseTargetAlive(armedClose, tabs)) {
+      setArmedClose(null);
+      return;
+    }
+    const remaining = Math.max(0, armedClose.expiresAt - Date.now());
+    const timer = window.setTimeout(() => {
+      setArmedClose((cur) => (cur === armedClose ? null : cur));
+    }, remaining);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setArmedClose(null);
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('keydown', onKey, true);
+    };
+  }, [armedClose, tabs]);
+
+  const handleConfirmArmedClose = useCallback(() => {
+    const armed = armedCloseRef.current;
+    setArmedClose(null);
+    if (!armed || Date.now() >= armed.expiresAt) return;
+    if (!isArmedCloseTargetAlive(armed, tabsRef.current)) return;
+    if (armed.kind === 'tab') {
+      executeCloseTab(armed.tabId);
+    } else if (armed.kind === 'pane' && armed.paneId) {
+      executeClosePane(armed.paneId);
+    } else if (armed.kind === 'close_others') {
+      executeCloseOtherTabs(armed.tabId);
+    } else if (armed.kind === 'close_right') {
+      executeCloseTabsToRight(armed.tabId);
+    }
+  }, [executeCloseTab, executeClosePane, executeCloseOtherTabs, executeCloseTabsToRight]);
 
   const handleTogglePinTab = useCallback((tabId: string) => {
     setTabs((prev) => {
@@ -3269,15 +3619,19 @@ export const App: React.FC = () => {
     });
   }, []);
 
-  const handleMinimizeMcpApproval = useCallback((requestId: string) => {
-    setMinimizedApprovalIds((prev) => {
-      const next = new Set(prev);
-      next.add(requestId);
-      return next;
-    });
-    setInspectedApprovalId((cur) => (cur === requestId ? null : cur));
-    setApprovalDrawerOpen(true);
-  }, []);
+  const handleMinimizeMcpApproval = useCallback(
+    (requestId: string) => {
+      setMinimizedApprovalIds((prev) => {
+        const next = new Set(prev);
+        next.add(requestId);
+        return next;
+      });
+      setInspectedApprovalId((cur) => (cur === requestId ? null : cur));
+      setApprovalDrawerOpen(true);
+      pushToast(t('aiOps.minimizedToQueue'), 'info', 'AI Ops');
+    },
+    [pushToast, t],
+  );
 
   const handleInspectMcpApproval = useCallback((requestId: string) => {
     setMinimizedApprovalIds((prev) => {
@@ -5352,23 +5706,24 @@ export const App: React.FC = () => {
               })
               .catch(() => {});
           }}
+          armedClose={armedClose}
+          onConfirmArmedClose={handleConfirmArmedClose}
+          onCancelArmedClose={() => setArmedClose(null)}
+          onBlockedPinnedClose={notifyBlockedPinnedTab}
         />
 
         <div className="workspace-stage">
           <RecoveryStatusBar
             event={recoveryEvent}
             t={t}
-            onRetryFailed={() => {
-              void triggerNetworkRecovery('manual_retry').catch(() => {});
-            }}
-            onAuthHost={(groupKey) => {
-              void recoverHostInteractive(groupKey).catch(() => {});
-            }}
-            onDismiss={() => {
-              setRecoveryEvent(null);
-              void dismissRecoveryStatus().catch(() => {});
-            }}
+            retryingAll={recoveryRetryBusy}
+            pendingHosts={recoveryHostBusy}
+            hostErrors={recoveryHostErrors}
+            onRetryFailed={handleRetryFailedRecovery}
+            onAuthHost={handleAuthRecoveryHost}
+            onDismiss={handleDismissRecovery}
           />
+          <div className="workspace-stage-row">
           <div className="viewport-frame">
           <Suspense fallback={<div className="page-shell" />}>
           {activeSection === 'hosts' && (
@@ -5752,7 +6107,53 @@ export const App: React.FC = () => {
               onRegisterHandle={registerHandle}
             />
           )}
+          <NotificationCenterDrawer
+            open={notifDrawerOpen}
+            entries={notifications}
+            t={t}
+            onClose={() => setNotifDrawerOpen(false)}
+            onClearAll={() => setNotifications([])}
+          />
+          </div>
         </div>
+        {(() => {
+          const activeSess = activeSessionId ? sessions[activeSessionId] : undefined;
+          const activeHost = activeSess?.hostId
+            ? hosts.find((h) => h.id === activeSess.hostId)
+            : undefined;
+          const connLabel = activeSess
+            ? activeSess.kind === 'ssh'
+              ? `SSH | ${activeHost ? `${activeHost.sshConfig?.username ? `${activeHost.sshConfig.username}@` : ''}${activeHost.address}:${activeHost.port}` : activeSess.title}`
+              : `${activeSess.title}${activeSess.cwd ? ` | ${activeSess.cwd}` : ''}`
+            : activeTabObj?.customTitle || activeTabObj?.title || t('app.name');
+          const connOnline = Boolean(
+            activeSess && activeSess.state !== 'exited' && activeSess.state !== 'closed' && activeSess.state !== 'failed',
+          );
+          const dims = activeSessionId
+            ? paneHandlesRef.current.get(activeSessionId)?.getDimensions()
+            : undefined;
+          const dimsLabel = dims ? `UTF-8 | ${dims.cols}×${dims.rows}` : 'UTF-8';
+          return (
+            <StatusBar
+              connectionLabel={connLabel}
+              connectionOnline={connOnline}
+              dimensionsLabel={dimsLabel}
+              unreadCount={countUnreadNotifications(notifications)}
+              unreadErrorCount={countUnreadErrors(notifications)}
+              drawerOpen={notifDrawerOpen}
+              t={t}
+              onToggleDrawer={() => {
+                setNotifDrawerOpen((prev) => {
+                  const next = !prev;
+                  if (next) {
+                    setNotifications((items) => markAllNotificationsRead(items));
+                  }
+                  return next;
+                });
+              }}
+            />
+          );
+        })()}
       </main>
 
       <CommandPalette
@@ -6335,7 +6736,15 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      <ToastStack toasts={toasts} />
+      <ToastStack
+        toasts={toasts}
+        onDismiss={dismissToast}
+        onPause={pauseToast}
+        onResume={resumeToast}
+        copyLabel={t('notif.copy')}
+        copiedLabel={t('notif.copied')}
+        dismissLabel={t('notif.dismiss')}
+      />
     </div>
   );
 };

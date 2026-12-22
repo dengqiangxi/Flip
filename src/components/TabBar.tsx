@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Bell,
   Columns2,
   Inbox,
@@ -20,6 +21,7 @@ import {
 } from 'lucide-react';
 import type { SessionInfo, TabState, WorkspacePresetRecord } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import type { ArmedCloseState } from '../lib/closeGuard';
 import { collectPanes } from '../state/workspace';
 
 interface TabBarProps {
@@ -66,6 +68,10 @@ interface TabBarProps {
   onOpenPalette: () => void;
   onTabDragStart?: (tabId: string) => void;
   onTabDragEnd?: (tabId: string, handledInternally: boolean) => void;
+  armedClose?: ArmedCloseState | null;
+  onConfirmArmedClose?: () => void;
+  onCancelArmedClose?: () => void;
+  onBlockedPinnedClose?: (tab: TabState) => void;
 }
 
 export const TabBar: React.FC<TabBarProps> = ({
@@ -112,6 +118,10 @@ export const TabBar: React.FC<TabBarProps> = ({
   onOpenPalette,
   onTabDragStart,
   onTabDragEnd,
+  armedClose = null,
+  onConfirmArmedClose,
+  onCancelArmedClose,
+  onBlockedPinnedClose,
 }) => {
   const [dragTabId, setDragTabId] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
@@ -122,6 +132,8 @@ export const TabBar: React.FC<TabBarProps> = ({
   const [fadeLeft, setFadeLeft] = useState(false);
   const [fadeRight, setFadeRight] = useState(false);
   const stripRef = useRef<HTMLDivElement | null>(null);
+  const tabElRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const [pillLeft, setPillLeft] = useState<number>(12);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const renameCancelledRef = useRef(false);
   const dropHandledRef = useRef(false);
@@ -179,6 +191,23 @@ export const TabBar: React.FC<TabBarProps> = ({
       });
     }
   }, [editingTabId]);
+
+  useEffect(() => {
+    if (!armedClose) return;
+    const updateAnchor = () => {
+      const targetEl = tabElRefs.current.get(armedClose.tabId);
+      if (!targetEl) {
+        setPillLeft(12);
+        return;
+      }
+      const rect = targetEl.getBoundingClientRect();
+      const maxLeft = Math.max(12, window.innerWidth - 420);
+      setPillLeft(Math.max(12, Math.min(rect.left, maxLeft)));
+    };
+    updateAnchor();
+    window.addEventListener('resize', updateAnchor);
+    return () => window.removeEventListener('resize', updateAnchor);
+  }, [armedClose, tabs.length]);
 
   const startRename = (tab: TabState) => {
     renameCancelledRef.current = false;
@@ -270,6 +299,10 @@ export const TabBar: React.FC<TabBarProps> = ({
             return (
               <div
                 key={tab.id}
+                ref={(el) => {
+                  if (el) tabElRefs.current.set(tab.id, el);
+                  else tabElRefs.current.delete(tab.id);
+                }}
                 role="tab"
                 aria-selected={isActive}
                 draggable={editingTabId !== tab.id}
@@ -309,10 +342,14 @@ export const TabBar: React.FC<TabBarProps> = ({
                 }}
                 onClick={() => onSelectTab(tab.id)}
                 onMouseDown={(e) => {
-                  // Middle-click closes tab
+                  // Middle-click closes tab (blocked on pinned tabs)
                   if (e.button === 1) {
                     e.preventDefault();
-                    onCloseTab(tab.id);
+                    if (tab.pinned) {
+                      onBlockedPinnedClose?.(tab);
+                    } else {
+                      onCloseTab(tab.id);
+                    }
                   }
                 }}
                 onDoubleClick={(e) => {
@@ -702,13 +739,46 @@ export const TabBar: React.FC<TabBarProps> = ({
             type="button"
             className="ui-ctx-item is-danger"
             onClick={() => {
-              onCloseTab(ctxTab.id);
+              if (ctxTab.pinned) {
+                onBlockedPinnedClose?.(ctxTab);
+              } else {
+                onCloseTab(ctxTab.id);
+              }
               setCtxMenu(null);
             }}
           >
             <span>{t('tab.close')}</span>
             <kbd>⌘W</kbd>
           </button>
+        </div>
+      )}
+
+      {armedClose && (
+        <div
+          className="tab-close-confirm-pill"
+          role="status"
+          aria-live="polite"
+          style={{ left: pillLeft }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <AlertTriangle size={14} className="tab-close-confirm-icon" />
+          <span className="tab-close-confirm-msg">{armedClose.message}</span>
+          <div className="tab-close-confirm-actions">
+            <button
+              type="button"
+              className="tab-close-confirm-btn is-confirm"
+              onClick={() => onConfirmArmedClose?.()}
+            >
+              {t('tab.confirm')}
+            </button>
+            <button
+              type="button"
+              className="tab-close-confirm-btn is-cancel"
+              onClick={() => onCancelArmedClose?.()}
+            >
+              {t('tab.cancel')}
+            </button>
+          </div>
         </div>
       )}
     </header>

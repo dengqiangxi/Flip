@@ -101,18 +101,15 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
             onDismissExpired(request.requestId);
             return;
           }
-          setSubmitting(true);
-          void onRespond(request.requestId, {
-            approved: false,
-            grantedScopes: [],
-            allowSessionPrefix: null,
-          });
+          if (onMinimizeToQueue) {
+            onMinimizeToQueue(request.requestId);
+          }
         }
       }
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [request, submitting, onRespond, onDismissExpired]);
+  }, [request, submitting, onDismissExpired, onMinimizeToQueue]);
 
   if (!presence.mounted || !activeReq) return null;
 
