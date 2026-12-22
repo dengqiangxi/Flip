@@ -23,6 +23,7 @@ import type {
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import { clearCommandHistory, listBatchCommandHistory } from '../lib/ipc';
+import { useArmedAction } from '../lib/actionGuard';
 import { IconButton, InlineBanner } from './ui/Controls';
 import { collectPanes } from '../state/workspace';
 import { isDangerousSnippet } from '../lib/highlighter';
@@ -64,7 +65,19 @@ interface BatchCommandBarProps {
     rawCommand?: string | null,
   ) => Promise<{ ok: number; failed: number }>;
   onOpenClusterWorkbench?: (draft: { command: string; sessionIds: string[] }) => void;
+  onNotify?: (message: string, tone?: 'info' | 'ok' | 'warn' | 'danger') => void;
   onClose: () => void;
+}
+
+function extractErrorMessage(err: unknown): string {
+  if (typeof err === 'string') return err;
+  if (err && typeof err === 'object') {
+    const e = err as { code?: string; detail?: string; message?: string; title?: string };
+    const msg = e.detail || e.message || e.title;
+    if (e.code && msg) return `[${e.code}] ${msg}`;
+    if (msg) return msg;
+  }
+  return String(err);
 }
 
 function buildGroupPathMap(groups: GroupRecord[]): Map<string, string> {
@@ -99,6 +112,7 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
   t,
   onSendBatch,
   onOpenClusterWorkbench,
+  onNotify,
   onClose,
 }) => {
   const [scope, setScope] = useState<BatchTargetScope>('currentSplit');
@@ -336,10 +350,26 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
   };
 
   const handleClearBatchHistory = async () => {
-    await clearCommandHistory('batch').catch(() => {});
-    setHistory([]);
-    setHistoryIdx(-1);
+    try {
+      await clearCommandHistory('batch');
+      setHistory([]);
+      setHistoryIdx(-1);
+    } catch (err) {
+      onNotify?.(extractErrorMessage(err), 'danger');
+    }
   };
+
+  const clearHistoryGuard = useArmedAction({
+    timeoutMs: 4000,
+    onConfirm: handleClearBatchHistory,
+  });
+  const { disarm: disarmClearHistory } = clearHistoryGuard;
+
+  useEffect(() => {
+    if (history.length === 0) {
+      disarmClearHistory();
+    }
+  }, [history.length, disarmClearHistory]);
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'e') {
@@ -399,11 +429,10 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
             <span>{t('batch.title')}</span>
           </span>
 
-          <div className="batch-scope-seg" role="tablist" aria-label={t('batch.scopeLabel')}>
+          <div className="batch-scope-seg" role="group" aria-label={t('batch.scopeLabel')}>
             <button
               type="button"
-              role="tab"
-              aria-selected={scope === 'currentSplit'}
+              aria-pressed={scope === 'currentSplit'}
               className={`batch-scope-btn ${scope === 'currentSplit' ? 'active' : ''}`}
               onClick={() => setScope('currentSplit')}
             >
@@ -411,8 +440,7 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
             </button>
             <button
               type="button"
-              role="tab"
-              aria-selected={scope === 'allSsh'}
+              aria-pressed={scope === 'allSsh'}
               className={`batch-scope-btn ${scope === 'allSsh' ? 'active' : ''}`}
               onClick={() => setScope('allSsh')}
             >
@@ -420,8 +448,7 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
             </button>
             <button
               type="button"
-              role="tab"
-              aria-selected={scope === 'allTabs'}
+              aria-pressed={scope === 'allTabs'}
               className={`batch-scope-btn ${scope === 'allTabs' ? 'active' : ''}`}
               onClick={() => setScope('allTabs')}
             >
@@ -429,8 +456,7 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
             </button>
             <button
               type="button"
-              role="tab"
-              aria-selected={scope === 'custom'}
+              aria-pressed={scope === 'custom'}
               className={`batch-scope-btn ${scope === 'custom' ? 'active' : ''}`}
               onClick={() => setScope('custom')}
             >
@@ -486,11 +512,21 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
           {history.length > 0 && (
             <button
               type="button"
-              className="btn-ghost btn-xs"
-              title={t('batch.clearHistory')}
-              onClick={() => void handleClearBatchHistory()}
+              className={clearHistoryGuard.armed ? 'btn-danger btn-xs' : 'btn-ghost btn-xs'}
+              disabled={clearHistoryGuard.busy}
+              aria-label={
+                clearHistoryGuard.armed ? t('confirm.clearAction') : t('batch.clearHistory')
+              }
+              title={clearHistoryGuard.armed ? t('confirm.clearAction') : t('batch.clearHistory')}
+              onClick={() => void clearHistoryGuard.trigger()}
+              onBlur={() => clearHistoryGuard.disarm()}
             >
               <Trash2 size={11} />
+              {clearHistoryGuard.busy ? (
+                <span>{t('confirm.clearing')}</span>
+              ) : clearHistoryGuard.armed ? (
+                <span>{t('confirm.clearAction')}</span>
+              ) : null}
             </button>
           )}
 

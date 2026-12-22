@@ -44,7 +44,7 @@ import type {
   VaultStatus,
   WorkspacePresetRecord,
 } from './types';
-import { createTranslator, syncDocumentLanguage } from './lib/i18n';
+import { createTranslator, syncDocumentLanguage, type I18nKey } from './lib/i18n';
 import { Dialog } from './components/ui/Dialog';
 import {
   applyApprovalSnapshot,
@@ -193,6 +193,8 @@ import {
   findPane,
   findSiblingPaneId,
   nextUiId,
+  persistWorkspaceSnapshot,
+  type WorkspaceSaveTracker,
   parseWorkspaceLayout,
   recoverLiveWindowLayout,
   removePane,
@@ -213,15 +215,23 @@ import { CommandPalette, type PaletteCommand } from './components/CommandPalette
 import type { SettingsTab } from './components/SettingsModal';
 import { PasteConfirmModal } from './components/PasteConfirmModal';
 import { AuthPromptModal } from './components/AuthPromptModal';
-import { McpApprovalModal } from './components/McpApprovalModal';
-import { ApprovalDrawer } from './components/ApprovalDrawer';
 import { ParkedPanesDock } from './components/ParkedPanesDock';
-import { PipTerminalOverlay } from './components/PipTerminalOverlay';
-import { LiveBlockSearchModal } from './components/LiveBlockSearchModal';
-import { TmuxDrawer } from './components/TmuxDrawer';
 import type { TerminalPaneHandle } from './components/TerminalPane';
 
 // Code-split non-boot views & heavy modals so cold launch only parses the terminal shell
+import { McpApprovalModal } from './components/McpApprovalModal';
+const ApprovalDrawer = lazy(() =>
+  import('./components/ApprovalDrawer').then((m) => ({ default: m.ApprovalDrawer })),
+);
+const PipTerminalOverlay = lazy(() =>
+  import('./components/PipTerminalOverlay').then((m) => ({ default: m.PipTerminalOverlay })),
+);
+const LiveBlockSearchModal = lazy(() =>
+  import('./components/LiveBlockSearchModal').then((m) => ({ default: m.LiveBlockSearchModal })),
+);
+const TmuxDrawer = lazy(() =>
+  import('./components/TmuxDrawer').then((m) => ({ default: m.TmuxDrawer })),
+);
 const SettingsModal = lazy(() =>
   import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal })),
 );
@@ -274,6 +284,215 @@ function percentile(values: number[], p: number): number {
   const idx = Math.min(sorted.length - 1, Math.floor((p / 100) * sorted.length));
   return Number(sorted[idx].toFixed(2));
 }
+
+const EMPTY_PALETTE_COMMANDS: PaletteCommand[] = [];
+const EMPTY_CONNECTION_LOGS: ConnectionLogEntry[] = [];
+const EMPTY_COMMAND_BLOCKS: CommandBlock[] = [];
+
+interface TabSplitViewportProps {
+  tabId: string;
+  node: SplitNode;
+  activePaneId: string;
+  zoomedPaneId: string | null;
+  visible: boolean;
+  searchOpen: boolean;
+  envTag: EnvTag | null;
+  hosts: HostRecord[];
+  mcpClientName: string | null;
+  broadcastState?: BroadcastTabState;
+  isDragOver: boolean;
+  draggingTabId: string | null;
+  onDropTabToSplit: (
+    targetTabId: string,
+    sourceTabId: string,
+    targetPaneId: string,
+    placement: SplitDropPlacement,
+  ) => void;
+  sessions: Record<string, SessionInfo>;
+  connectionLogs: Record<string, ConnectionLogEntry[]>;
+  commandBlocks: Record<string, CommandBlock[]>;
+  settings: AppSettings;
+  theme: ThemeDefinition;
+  t: (key: I18nKey) => string;
+  onFocusPane: (tabId: string, paneId: string) => void;
+  onToggleZoomPane: (tabId: string, paneId: string) => void;
+  onToggleBroadcastPane: (tabId: string, paneId: string) => void;
+  onBroadcastInput: (tabId: string, sourcePaneId: string, data: string | Uint8Array) => void;
+  onResizeSplit: (tabId: string, splitId: string, ratio: number) => void;
+  onCloseSearch: () => void;
+  onRequestPasteConfirm: (req: PasteConfirmation) => void;
+  onReopenPane: (paneId: string) => void;
+  onReconnectSsh: (sessionId: string) => void;
+  onClosePane: (paneId: string) => void;
+  onOpenSftp: (hostId: string, sessionId: string, cwd?: string | null) => void;
+  onConfirmPendingTmuxRestore: (paneId: string, ref: TmuxWorkspaceRestoreRef) => void;
+  onOpenTmuxAttach: (
+    hostId: string,
+    attach: TmuxAttachConfig,
+    opts?: { privateMode?: boolean },
+  ) => void;
+  onFocusExistingSession: (sessionId: string) => void;
+  onToggleRecording: (sessionId: string) => void;
+  onTogglePrivateMode: (sessionId: string) => void;
+  onSplitRight: (tabId: string) => void;
+  onSplitDown: (tabId: string) => void;
+  onParkPane: (paneId: string, tabId: string) => void;
+  onFloatPipPane: (tabId: string, paneId: string) => void;
+  onOpenSearch: () => void;
+  onBell: (sessionId: string) => void;
+  onBackgroundOutput: (sessionId: string) => void;
+  onNotify: (text: string, tone?: 'ok' | 'info' | 'warn' | 'danger') => void;
+  onExplainError: (structuredContext: string) => void;
+  onFaultHandoff: (bundle: FaultHandoffBundle) => void;
+  onSnippetSaved: () => void;
+  onRegisterHandle: (sessionId: string, handle: TerminalPaneHandle | null) => void;
+  onFirstOutput: (sessionId: string) => void;
+}
+
+const TabSplitViewport = React.memo<TabSplitViewportProps>(
+  ({
+    tabId,
+    node,
+    activePaneId,
+    zoomedPaneId,
+    visible,
+    searchOpen,
+    envTag,
+    hosts,
+    mcpClientName,
+    broadcastState,
+    isDragOver,
+    draggingTabId,
+    onDropTabToSplit,
+    sessions,
+    connectionLogs,
+    commandBlocks,
+    settings,
+    theme,
+    t,
+    onFocusPane,
+    onToggleZoomPane,
+    onToggleBroadcastPane,
+    onBroadcastInput,
+    onResizeSplit,
+    onCloseSearch,
+    onRequestPasteConfirm,
+    onReopenPane,
+    onReconnectSsh,
+    onClosePane,
+    onOpenSftp,
+    onConfirmPendingTmuxRestore,
+    onOpenTmuxAttach,
+    onFocusExistingSession,
+    onToggleRecording,
+    onTogglePrivateMode,
+    onSplitRight,
+    onSplitDown,
+    onParkPane,
+    onFloatPipPane,
+    onOpenSearch,
+    onBell,
+    onBackgroundOutput,
+    onNotify,
+    onExplainError,
+    onFaultHandoff,
+    onSnippetSaved,
+    onRegisterHandle,
+    onFirstOutput,
+  }) => {
+    const handleDrop = useCallback(
+      (sourceTabId: string, targetPaneId: string, placement: SplitDropPlacement) =>
+        onDropTabToSplit(tabId, sourceTabId, targetPaneId, placement),
+      [onDropTabToSplit, tabId],
+    );
+    const handleFocus = useCallback(
+      (paneId: string) => onFocusPane(tabId, paneId),
+      [onFocusPane, tabId],
+    );
+    const handleToggleZoom = useCallback(
+      (paneId: string) => onToggleZoomPane(tabId, paneId),
+      [onToggleZoomPane, tabId],
+    );
+    const handleToggleBroadcast = useCallback(
+      (paneId: string) => onToggleBroadcastPane(tabId, paneId),
+      [onToggleBroadcastPane, tabId],
+    );
+    const handleBroadcast = useCallback(
+      (sourcePaneId: string, data: string | Uint8Array) =>
+        onBroadcastInput(tabId, sourcePaneId, data),
+      [onBroadcastInput, tabId],
+    );
+    const handleResize = useCallback(
+      (splitId: string, ratio: number) => onResizeSplit(tabId, splitId, ratio),
+      [onResizeSplit, tabId],
+    );
+    const handleSplitR = useCallback(() => onSplitRight(tabId), [onSplitRight, tabId]);
+    const handleSplitD = useCallback(() => onSplitDown(tabId), [onSplitDown, tabId]);
+    const handlePark = useCallback(
+      (paneId: string) => onParkPane(paneId, tabId),
+      [onParkPane, tabId],
+    );
+    const handleFloatPip = useCallback(
+      (paneId: string) => onFloatPipPane(tabId, paneId),
+      [onFloatPipPane, tabId],
+    );
+
+    return (
+      <div className="tab-viewport" style={{ display: visible ? 'flex' : 'none' }}>
+        <SplitView
+          node={node}
+          activePaneId={activePaneId}
+          zoomedPaneId={zoomedPaneId}
+          isTabActive={visible}
+          searchOpen={searchOpen}
+          envTag={envTag}
+          hosts={hosts}
+          mcpClientName={mcpClientName}
+          broadcastState={broadcastState}
+          isDragOver={isDragOver}
+          draggingTabId={draggingTabId}
+          onDropTabToSplit={handleDrop}
+          sessions={sessions}
+          connectionLogs={connectionLogs}
+          commandBlocks={commandBlocks}
+          settings={settings}
+          theme={theme}
+          t={t}
+          onFocusPane={handleFocus}
+          onToggleZoomPane={handleToggleZoom}
+          onToggleBroadcastPane={handleToggleBroadcast}
+          onBroadcastInput={handleBroadcast}
+          onResizeSplit={handleResize}
+          onCloseSearch={onCloseSearch}
+          onRequestPasteConfirm={onRequestPasteConfirm}
+          onReopenPane={onReopenPane}
+          onReconnectSsh={onReconnectSsh}
+          onClosePane={onClosePane}
+          onOpenSftp={onOpenSftp}
+          onConfirmPendingTmuxRestore={onConfirmPendingTmuxRestore}
+          onOpenTmuxAttach={onOpenTmuxAttach}
+          onFocusExistingSession={onFocusExistingSession}
+          onToggleRecording={onToggleRecording}
+          onTogglePrivateMode={onTogglePrivateMode}
+          onSplitRight={handleSplitR}
+          onSplitDown={handleSplitD}
+          onParkPane={handlePark}
+          onFloatPipPane={handleFloatPip}
+          onOpenSearch={onOpenSearch}
+          onBell={onBell}
+          onBackgroundOutput={onBackgroundOutput}
+          onNotify={onNotify}
+          onExplainError={onExplainError}
+          onFaultHandoff={onFaultHandoff}
+          onSnippetSaved={onSnippetSaved}
+          onRegisterHandle={onRegisterHandle}
+          onFirstOutput={onFirstOutput}
+        />
+      </div>
+    );
+  },
+);
+TabSplitViewport.displayName = 'TabSplitViewport';
 
 export const App: React.FC = () => {
   const [bootstrap, setBootstrap] = useState<BootstrapState | null>(null);
@@ -366,6 +585,10 @@ export const App: React.FC = () => {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const settingsMountedRef = useRef(false);
   if (settingsOpen) settingsMountedRef.current = true;
+  const liveBlockSearchMountedRef = useRef(false);
+  if (liveBlockSearchOpen) liveBlockSearchMountedRef.current = true;
+  const approvalDrawerMountedRef = useRef(false);
+  if (!IS_SECONDARY_WINDOW && approvalDrawerOpen) approvalDrawerMountedRef.current = true;
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('appearance');
   const [pasteRequest, setPasteRequest] = useState<PasteConfirmation | null>(null);
   const [bootError, setBootError] = useState<string | null>(null);
@@ -439,7 +662,10 @@ export const App: React.FC = () => {
   tabsRef.current = tabs;
   const zoomedPaneByTabRef = useRef(zoomedPaneByTab);
   zoomedPaneByTabRef.current = zoomedPaneByTab;
-  const lastSavedWorkspaceJsonRef = useRef<string | null>(null);
+  const workspaceSaveTrackerRef = useRef<WorkspaceSaveTracker>({
+    lastSavedJson: null,
+    lastErrorToastAt: 0,
+  });
   const liveLayoutSeqRef = useRef<number>(0);
   const lastSavedLiveLayoutJsonRef = useRef<string | null>(null);
   const liveLayoutHydratedRef = useRef<boolean>(false);
@@ -1073,22 +1299,32 @@ export const App: React.FC = () => {
   );
 
   const persistWorkspaceNow = useCallback(
-    (
+    async (
       curTabs: TabState[],
       curActiveTabId: string,
       curSessions: Record<string, SessionInfo>,
+      options?: { suppressToast?: boolean },
     ): Promise<void> => {
-      if (IS_SECONDARY_WINDOW || curTabs.length === 0) return Promise.resolve();
+      if (IS_SECONDARY_WINDOW || curTabs.length === 0) return;
       const allPanesKnown = curTabs.every((tb) =>
         collectPanes(tb.root).every((p) => Boolean(curSessions[p.sessionId])),
       );
-      if (!allPanesKnown) return Promise.resolve();
+      if (!allPanesKnown) return;
       const json = serializeWorkspaceLayout(curTabs, curActiveTabId, curSessions);
-      if (json === lastSavedWorkspaceJsonRef.current) return Promise.resolve();
-      lastSavedWorkspaceJsonRef.current = json;
-      return saveWorkspace(json).catch(() => {});
+      await persistWorkspaceSnapshot({
+        tracker: workspaceSaveTrackerRef.current,
+        json,
+        saveWorkspace,
+        suppressToast: options?.suppressToast,
+        onError: (err) => {
+          const detail =
+            (err as { detail?: string; message?: string })?.detail ||
+            (err instanceof Error ? err.message : String(err));
+          pushToast(`${t('workspace.saveFailed')}: ${detail}`, 'warn', 'System');
+        },
+      });
     },
-    [],
+    [pushToast, t],
   );
 
   const persistLiveWindowLayoutNow = useCallback(
@@ -1823,7 +2059,7 @@ export const App: React.FC = () => {
         const persisted = boot.smokeMode
           ? null
           : parseWorkspaceLayout(boot.workspaceLayout);
-        lastSavedWorkspaceJsonRef.current = boot.workspaceLayout ?? null;
+        workspaceSaveTrackerRef.current.lastSavedJson = boot.workspaceLayout ?? null;
 
         if (liveLayoutSnapshot.layoutJson && existingWindowSessions.length > 0 && !cancelled) {
           // Recover exact split tree(s), ratios, active pane/tab, zoomed pane, and append any orphan sessions
@@ -2122,7 +2358,9 @@ export const App: React.FC = () => {
         activeTabIdRef.current,
         zoomedPaneByTabRef.current,
       );
-      void persistWorkspaceNow(tabsRef.current, activeTabIdRef.current, sessionsRef.current);
+      void persistWorkspaceNow(tabsRef.current, activeTabIdRef.current, sessionsRef.current, {
+        suppressToast: true,
+      });
     };
     window.addEventListener('beforeunload', onBeforeUnload);
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
@@ -5003,6 +5241,7 @@ export const App: React.FC = () => {
   ]);
 
   const paletteCommands = useMemo<PaletteCommand[]>(() => {
+    if (!paletteOpen) return EMPTY_PALETTE_COMMANDS;
     const sc = { ...DEFAULT_SHORTCUTS, ...(settings?.shortcuts ?? {}) };
     const cmds: PaletteCommand[] = [
       {
@@ -5524,6 +5763,7 @@ export const App: React.FC = () => {
     }
     return cmds;
   }, [
+    paletteOpen,
     t,
     hosts,
     snippets,
@@ -5562,6 +5802,134 @@ export const App: React.FC = () => {
     handlePeekNextWaiting,
     handleSelectionFaultHandoff,
   ]);
+
+  const hostLabelsById = useMemo(
+    () => Object.fromEntries(hosts.map((h) => [h.id, { label: h.label, envTag: inferHostEnv(h) }])),
+    [hosts],
+  );
+
+  const handleFocusTabPane = useCallback((tabId: string, paneId: string) => {
+    setTabs((prev) =>
+      prev.map((tb) => (tb.id === tabId ? { ...tb, activePaneId: paneId } : tb)),
+    );
+  }, []);
+
+  const handleResizeTabSplit = useCallback((tabId: string, splitId: string, ratio: number) => {
+    setTabs((prev) =>
+      prev.map((tb) =>
+        tb.id === tabId ? { ...tb, root: updateSplitRatio(tb.root, splitId, ratio) } : tb,
+      ),
+    );
+  }, []);
+
+  const handleCloseSearch = useCallback(() => setSearchOpen(false), []);
+  const handleOpenSearch = useCallback(() => setSearchOpen(true), []);
+
+  const handleReopenPaneVoid = useCallback(
+    (paneId: string) => {
+      void handleReopenPane(paneId);
+    },
+    [handleReopenPane],
+  );
+
+  const handleReconnectSshVoid = useCallback(
+    (sid: string) => {
+      void handleReconnectSsh(sid);
+    },
+    [handleReconnectSsh],
+  );
+
+  const handleOpenSftpFromPane = useCallback(
+    (hostId: string, sessionId: string, cwd?: string | null) => {
+      setPendingSftpOpen({
+        hostId,
+        reuseSessionId: sessionId,
+        remotePath: cwd ?? undefined,
+      });
+      setActiveSection('sftp');
+    },
+    [],
+  );
+
+  const handleConfirmPendingTmuxRestoreVoid = useCallback(
+    (paneId: string, ref: TmuxWorkspaceRestoreRef) => {
+      void handleConfirmPendingTmuxRestore(paneId, ref);
+    },
+    [handleConfirmPendingTmuxRestore],
+  );
+
+  const handleOpenTmuxAttachVoid = useCallback(
+    (hid: string, attach: TmuxAttachConfig, opts?: { privateMode?: boolean }) => {
+      void handleAttachTmuxSession(hid, attach, opts);
+    },
+    [handleAttachTmuxSession],
+  );
+
+  const handleFocusExistingSession = useCallback(
+    (sid: string) => {
+      for (const tb of tabsRef.current) {
+        const match = collectPanes(tb.root).find((p) => p.sessionId === sid);
+        if (match) {
+          setActiveSection('terminals');
+          setActiveTabId(tb.id);
+          setTabs((prev) =>
+            prev.map((x) => (x.id === tb.id ? { ...x, activePaneId: match.id } : x)),
+          );
+          return;
+        }
+      }
+      if (parkedPanesRef.current.some((p) => p.sessionId === sid)) {
+        handleRestoreParkedPane(sid);
+      }
+    },
+    [handleRestoreParkedPane],
+  );
+
+  const handleToggleRecordingVoid = useCallback(
+    (sid: string) => {
+      void handleToggleRecording(sid);
+    },
+    [handleToggleRecording],
+  );
+
+  const handleTogglePrivateModeVoid = useCallback(
+    (sid: string) => {
+      void handleTogglePrivateMode(sid);
+    },
+    [handleTogglePrivateMode],
+  );
+
+  const handleSplitRightTab = useCallback(
+    (tabId: string) => {
+      void handleSplitActivePane('horizontal', tabId);
+    },
+    [handleSplitActivePane],
+  );
+
+  const handleSplitDownTab = useCallback(
+    (tabId: string) => {
+      void handleSplitActivePane('vertical', tabId);
+    },
+    [handleSplitActivePane],
+  );
+
+  const handleFloatTabPaneAsPip = useCallback(
+    (tabId: string, paneId: string) => {
+      handleFloatPaneAsPip({ paneId, tabId });
+    },
+    [handleFloatPaneAsPip],
+  );
+
+  const handleExplainErrorFromPane = useCallback(
+    (ctx: string) => {
+      handleOpenAiAssistant(ctx);
+    },
+    [handleOpenAiAssistant],
+  );
+
+  const handleSnippetSavedVoid = useCallback(() => {
+    void refreshEntities();
+  }, [refreshEntities]);
 
   const registerHandle = useCallback(
     (sessionId: string, handle: TerminalPaneHandle | null) => {
@@ -5954,105 +6322,57 @@ export const App: React.FC = () => {
           {tabs.map((tab) => {
             const visible = activeSection === 'terminals' && tab.id === activeTabId;
             return (
-              <div
+              <TabSplitViewport
                 key={tab.id}
-                className="tab-viewport"
-                style={{ display: visible ? 'flex' : 'none' }}
-              >
-                <SplitView
-                  node={tab.root}
-                  activePaneId={tab.activePaneId}
-                  zoomedPaneId={zoomedPaneByTab[tab.id] ?? null}
-                  isTabActive={visible}
-                  searchOpen={searchOpen}
-                  envTag={tab.envTag ?? null}
-                  hosts={hosts}
-                  mcpClientName={tab.mcpClientName ?? null}
-                  broadcastState={broadcastByTab[tab.id]}
-                  isDragOver={visible && isDragOverTerminal && !draggingTabId}
-                  draggingTabId={draggingTabId && draggingTabId !== tab.id ? draggingTabId : null}
-                  onDropTabToSplit={(sourceTabId, targetPaneId, placement) =>
-                    handleDropTabToSplit(tab.id, sourceTabId, targetPaneId, placement)
-                  }
-                  sessions={sessions}
-                  connectionLogs={connectionLogs}
-                  commandBlocks={commandBlocks}
-                  settings={settings}
-                  theme={activeTheme}
-                  t={t}
-                  onFocusPane={(paneId) =>
-                    setTabs((prev) =>
-                      prev.map((tb) =>
-                        tb.id === tab.id ? { ...tb, activePaneId: paneId } : tb,
-                      ),
-                    )
-                  }
-                  onToggleZoomPane={(paneId) => handleToggleZoomPane(tab.id, paneId)}
-                  onToggleBroadcastPane={(paneId) => handleToggleBroadcastPane(tab.id, paneId)}
-                  onBroadcastInput={(sourcePaneId, data) =>
-                    handleBroadcastInput(tab.id, sourcePaneId, data)
-                  }
-                  onResizeSplit={(splitId, ratio) =>
-                    setTabs((prev) =>
-                      prev.map((tb) =>
-                        tb.id === tab.id
-                          ? { ...tb, root: updateSplitRatio(tb.root, splitId, ratio) }
-                          : tb,
-                      ),
-                    )
-                  }
-                  onCloseSearch={() => setSearchOpen(false)}
-                  onRequestPasteConfirm={setPasteRequest}
-                  onReopenPane={(paneId) => void handleReopenPane(paneId)}
-                  onReconnectSsh={(sid) => void handleReconnectSsh(sid)}
-                  onClosePane={handleClosePane}
-                  onOpenSftp={(hostId, sessionId, cwd) => {
-                    setPendingSftpOpen({
-                      hostId,
-                      reuseSessionId: sessionId,
-                      remotePath: cwd ?? undefined,
-                    });
-                    setActiveSection('sftp');
-                  }}
-                  onConfirmPendingTmuxRestore={(paneId, ref) =>
-                    void handleConfirmPendingTmuxRestore(paneId, ref)
-                  }
-                  onOpenTmuxAttach={(hid, attach, opts) =>
-                    void handleAttachTmuxSession(hid, attach, opts)
-                  }
-                  onFocusExistingSession={(sid) => {
-                    for (const tb of tabsRef.current) {
-                      const match = collectPanes(tb.root).find((p) => p.sessionId === sid);
-                      if (match) {
-                        setActiveSection('terminals');
-                        setActiveTabId(tb.id);
-                        setTabs((prev) =>
-                          prev.map((x) => (x.id === tb.id ? { ...x, activePaneId: match.id } : x)),
-                        );
-                        return;
-                      }
-                    }
-                    if (parkedPanesRef.current.some((p) => p.sessionId === sid)) {
-                      handleRestoreParkedPane(sid);
-                    }
-                  }}
-                  onToggleRecording={(sid) => void handleToggleRecording(sid)}
-                  onTogglePrivateMode={(sid) => void handleTogglePrivateMode(sid)}
-                  onSplitRight={() => void handleSplitActivePane('horizontal', tab.id)}
-                  onSplitDown={() => void handleSplitActivePane('vertical', tab.id)}
-                  onParkPane={(paneId) => handleParkPane(paneId, tab.id)}
-                  onFloatPipPane={(paneId) => handleFloatPaneAsPip({ paneId, tabId: tab.id })}
-                  onOpenSearch={() => setSearchOpen(true)}
-                  onBell={handlePaneBell}
-                  onBackgroundOutput={handlePaneBackgroundOutput}
-                  onNotify={pushToast}
-                  onExplainError={(ctx) => handleOpenAiAssistant(ctx)}
-                  onFaultHandoff={handleOpenFaultHandoff}
-                  onSnippetSaved={() => void refreshEntities()}
-                  onRegisterHandle={registerHandle}
-                  onFirstOutput={handleFirstOutput}
-                />
-              </div>
+                tabId={tab.id}
+                node={tab.root}
+                activePaneId={tab.activePaneId}
+                zoomedPaneId={zoomedPaneByTab[tab.id] ?? null}
+                visible={visible}
+                searchOpen={searchOpen}
+                envTag={tab.envTag ?? null}
+                hosts={hosts}
+                mcpClientName={tab.mcpClientName ?? null}
+                broadcastState={broadcastByTab[tab.id]}
+                isDragOver={visible && isDragOverTerminal && !draggingTabId}
+                draggingTabId={draggingTabId && draggingTabId !== tab.id ? draggingTabId : null}
+                onDropTabToSplit={handleDropTabToSplit}
+                sessions={sessions}
+                connectionLogs={connectionLogs}
+                commandBlocks={commandBlocks}
+                settings={settings}
+                theme={activeTheme}
+                t={t}
+                onFocusPane={handleFocusTabPane}
+                onToggleZoomPane={handleToggleZoomPane}
+                onToggleBroadcastPane={handleToggleBroadcastPane}
+                onBroadcastInput={handleBroadcastInput}
+                onResizeSplit={handleResizeTabSplit}
+                onCloseSearch={handleCloseSearch}
+                onRequestPasteConfirm={setPasteRequest}
+                onReopenPane={handleReopenPaneVoid}
+                onReconnectSsh={handleReconnectSshVoid}
+                onClosePane={handleClosePane}
+                onOpenSftp={handleOpenSftpFromPane}
+                onConfirmPendingTmuxRestore={handleConfirmPendingTmuxRestoreVoid}
+                onOpenTmuxAttach={handleOpenTmuxAttachVoid}
+                onFocusExistingSession={handleFocusExistingSession}
+                onToggleRecording={handleToggleRecordingVoid}
+                onTogglePrivateMode={handleTogglePrivateModeVoid}
+                onSplitRight={handleSplitRightTab}
+                onSplitDown={handleSplitDownTab}
+                onParkPane={handleParkPane}
+                onFloatPipPane={handleFloatTabPaneAsPip}
+                onOpenSearch={handleOpenSearch}
+                onBell={handlePaneBell}
+                onBackgroundOutput={handlePaneBackgroundOutput}
+                onNotify={pushToast}
+                onExplainError={handleExplainErrorFromPane}
+                onFaultHandoff={handleOpenFaultHandoff}
+                onSnippetSaved={handleSnippetSavedVoid}
+                onRegisterHandle={registerHandle}
+                onFirstOutput={handleFirstOutput}
+              />
             );
           })}
           <BatchCommandBar
@@ -6071,6 +6391,7 @@ export const App: React.FC = () => {
               setBatchBarOpen(false);
               setActiveSection('cluster');
             }}
+            onNotify={pushToast}
             onClose={() => {
               setBatchBarOpen(false);
               if (activeSessionId) {
@@ -6093,36 +6414,31 @@ export const App: React.FC = () => {
             onPeekNextWaiting={handlePeekNextWaiting}
           />
           {pipPane && (
-            <PipTerminalOverlay
-              pipPane={pipPane}
-              sessionInfo={sessions[pipPane.sessionId]}
-              hosts={hosts}
-              connectionLogs={connectionLogs[pipPane.sessionId] ?? []}
-              commandBlocks={commandBlocks[pipPane.sessionId] ?? []}
-              settings={settings}
-              theme={activeTheme}
-              t={t}
-              onRestoreToTab={handleRestorePipToTab}
-              onPark={handleParkPip}
-              onCloseSession={() => handleCloseParkedOrPipSession(pipPane.sessionId)}
-              onRequestPasteConfirm={setPasteRequest}
-              onReconnectSsh={(sid) => void handleReconnectSsh(sid)}
-              onOpenSftp={(hostId, sessionId, cwd) => {
-                setPendingSftpOpen({
-                  hostId,
-                  reuseSessionId: sessionId,
-                  remotePath: cwd ?? undefined,
-                });
-                setActiveSection('sftp');
-              }}
-              onToggleRecording={(sid) => void handleToggleRecording(sid)}
-              onTogglePrivateMode={(sid) => void handleTogglePrivateMode(sid)}
-              onNotify={pushToast}
-              onExplainError={(ctx) => handleOpenAiAssistant(ctx)}
-              onFaultHandoff={handleOpenFaultHandoff}
-              onSnippetSaved={() => void refreshEntities()}
-              onRegisterHandle={registerHandle}
-            />
+            <Suspense fallback={null}>
+              <PipTerminalOverlay
+                pipPane={pipPane}
+                sessionInfo={sessions[pipPane.sessionId]}
+                hosts={hosts}
+                connectionLogs={connectionLogs[pipPane.sessionId] ?? EMPTY_CONNECTION_LOGS}
+                commandBlocks={commandBlocks[pipPane.sessionId] ?? EMPTY_COMMAND_BLOCKS}
+                settings={settings}
+                theme={activeTheme}
+                t={t}
+                onRestoreToTab={handleRestorePipToTab}
+                onPark={handleParkPip}
+                onCloseSession={() => handleCloseParkedOrPipSession(pipPane.sessionId)}
+                onRequestPasteConfirm={setPasteRequest}
+                onReconnectSsh={handleReconnectSshVoid}
+                onOpenSftp={handleOpenSftpFromPane}
+                onToggleRecording={handleToggleRecordingVoid}
+                onTogglePrivateMode={handleTogglePrivateModeVoid}
+                onNotify={pushToast}
+                onExplainError={handleExplainErrorFromPane}
+                onFaultHandoff={handleOpenFaultHandoff}
+                onSnippetSaved={handleSnippetSavedVoid}
+                onRegisterHandle={registerHandle}
+              />
+            </Suspense>
           )}
           <NotificationCenterDrawer
             open={notifDrawerOpen}
@@ -6171,9 +6487,7 @@ export const App: React.FC = () => {
       <CommandPalette
         open={paletteOpen}
         commands={paletteCommands}
-        hostLabelsById={Object.fromEntries(
-          hosts.map((h) => [h.id, { label: h.label, envTag: inferHostEnv(h) }]),
-        )}
+        hostLabelsById={hostLabelsById}
         t={t}
         onQuickConnect={(raw) => {
           setLastQuickConnect(raw);
@@ -6240,47 +6554,36 @@ export const App: React.FC = () => {
         onClose={() => setPaletteOpen(false)}
       />
 
-      <LiveBlockSearchModal
-        open={liveBlockSearchOpen}
-        parkedSessionIds={new Set(parkedPanes.map((p) => p.sessionId))}
-        pipSessionId={pipPane?.sessionId ?? null}
-        t={t}
-        onJumpToHit={handleJumpToLiveBlock}
-        onClose={() => setLiveBlockSearchOpen(false)}
-      />
+      {(liveBlockSearchOpen || liveBlockSearchMountedRef.current) && (
+        <Suspense fallback={null}>
+          <LiveBlockSearchModal
+            open={liveBlockSearchOpen}
+            parkedSessionIds={new Set(parkedPanes.map((p) => p.sessionId))}
+            pipSessionId={pipPane?.sessionId ?? null}
+            t={t}
+            onJumpToHit={handleJumpToLiveBlock}
+            onClose={() => setLiveBlockSearchOpen(false)}
+          />
+        </Suspense>
+      )}
 
       {tmuxModalTarget && (
-        <TmuxDrawer
-          mode="modal"
-          hostId={tmuxModalTarget.hostId}
-          hostLabel={tmuxModalTarget.hostLabel}
-          sourceSessionId={tmuxModalTarget.sourceSessionId ?? null}
-          sourcePrivateMode={Boolean(tmuxModalTarget.sourcePrivateMode)}
-          initialOpenCreate={Boolean(tmuxModalTarget.initialOpenCreate)}
-          t={t}
-          isZh={settings.appearance.language !== 'en'}
-          onAttachSession={(hid, attach, opts) =>
-            void handleAttachTmuxSession(hid, attach, opts)
-          }
-          onFocusExistingSession={(sid) => {
-            for (const tb of tabsRef.current) {
-              const match = collectPanes(tb.root).find((p) => p.sessionId === sid);
-              if (match) {
-                setActiveSection('terminals');
-                setActiveTabId(tb.id);
-                setTabs((prev) =>
-                  prev.map((x) => (x.id === tb.id ? { ...x, activePaneId: match.id } : x)),
-                );
-                return;
-              }
-            }
-            if (parkedPanesRef.current.some((p) => p.sessionId === sid)) {
-              handleRestoreParkedPane(sid);
-            }
-          }}
-          onNotify={pushToast}
-          onClose={() => setTmuxModalTarget(null)}
-        />
+        <Suspense fallback={null}>
+          <TmuxDrawer
+            mode="modal"
+            hostId={tmuxModalTarget.hostId}
+            hostLabel={tmuxModalTarget.hostLabel}
+            sourceSessionId={tmuxModalTarget.sourceSessionId ?? null}
+            sourcePrivateMode={Boolean(tmuxModalTarget.sourcePrivateMode)}
+            initialOpenCreate={Boolean(tmuxModalTarget.initialOpenCreate)}
+            t={t}
+            isZh={settings.appearance.language !== 'en'}
+            onAttachSession={handleOpenTmuxAttachVoid}
+            onFocusExistingSession={handleFocusExistingSession}
+            onNotify={pushToast}
+            onClose={() => setTmuxModalTarget(null)}
+          />
+        </Suspense>
       )}
 
       {(settingsOpen || settingsMountedRef.current) && (
@@ -6377,16 +6680,20 @@ export const App: React.FC = () => {
         </button>
       )}
 
-      <ApprovalDrawer
-        open={!IS_SECONDARY_WINDOW && approvalDrawerOpen}
-        queue={mcpApprovalQueue}
-        t={t}
-        onClose={() => setApprovalDrawerOpen(false)}
-        onInspect={handleInspectMcpApproval}
-        onRespond={handleRespondMcpApproval}
-        onDenyAll={handleDenyAllMcpApprovals}
-        onOpenAiOpsCenter={() => setActiveSection('aiOps')}
-      />
+      {((!IS_SECONDARY_WINDOW && approvalDrawerOpen) || approvalDrawerMountedRef.current) && (
+        <Suspense fallback={null}>
+          <ApprovalDrawer
+            open={!IS_SECONDARY_WINDOW && approvalDrawerOpen}
+            queue={mcpApprovalQueue}
+            t={t}
+            onClose={() => setApprovalDrawerOpen(false)}
+            onInspect={handleInspectMcpApproval}
+            onRespond={handleRespondMcpApproval}
+            onDenyAll={handleDenyAllMcpApprovals}
+            onOpenAiOpsCenter={() => setActiveSection('aiOps')}
+          />
+        </Suspense>
+      )}
 
       <McpApprovalModal
         request={(() => {
@@ -6659,6 +6966,7 @@ export const App: React.FC = () => {
                       tabsRef.current,
                       activeTabIdRef.current,
                       sessionsRef.current,
+                      { suppressToast: true },
                     ),
                     confirmCloseDontAsk && settings
                       ? handleSaveSettings({

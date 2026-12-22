@@ -2488,14 +2488,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         </div>
                       ))}
                     </div>
-                    <label className="checkbox-row">
-                      <input
-                        type="checkbox"
-                        checked={termiusSkipExisting}
-                        onChange={(e) => setTermiusSkipExisting(e.target.checked)}
-                      />
-                      <span>{t('data.termiusSkipExisting')}</span>
-                    </label>
+                    <SettingRow label={t('data.termiusSkipExisting')}>
+                      {(labelId) => (
+                        <Switch
+                          checked={termiusSkipExisting}
+                          onChange={setTermiusSkipExisting}
+                          ariaLabelledBy={labelId}
+                        />
+                      )}
+                    </SettingRow>
                     <div>
                       <button
                         type="button"

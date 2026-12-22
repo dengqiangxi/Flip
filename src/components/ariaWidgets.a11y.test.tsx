@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, waitFor, within } from '@testing-library/react';
 import axe from 'axe-core';
 import { createTranslator, syncDocumentLanguage } from '../lib/i18n';
 import type {
@@ -220,7 +220,7 @@ describe('ARIA widgets, StatusBar, sortable tables, and locale sync', () => {
     expect(document.documentElement.lang).toBe('zh-CN');
   });
 
-  it('BatchCommandBar exposes tablist label, tab roles, aria-selected state, and zero axe violations', async () => {
+  it('BatchCommandBar exposes a named group of target buttons with one pressed scope', async () => {
     const tabs: TabState[] = [
       {
         id: 'tab-1',
@@ -242,7 +242,7 @@ describe('ARIA widgets, StatusBar, sortable tables, and locale sync', () => {
       } as SessionInfo,
     };
 
-    const { container, getByRole, getAllByRole } = render(
+    const { container, getByRole } = render(
       <BatchCommandBar
         open={true}
         tabs={tabs}
@@ -258,16 +258,12 @@ describe('ARIA widgets, StatusBar, sortable tables, and locale sync', () => {
       />,
     );
 
-    const tablist = getByRole('tablist', { name: 'Batch target scope' });
-    expect(tablist).toBeTruthy();
-    const scopeTabs = getAllByRole('tab');
-    expect(scopeTabs).toHaveLength(4);
-    expect(scopeTabs[0].getAttribute('aria-selected')).toBe('true');
-    expect(scopeTabs[1].getAttribute('aria-selected')).toBe('false');
-
-    fireEvent.click(scopeTabs[3]);
-    expect(scopeTabs[3].getAttribute('aria-selected')).toBe('true');
-    expect(scopeTabs[0].getAttribute('aria-selected')).toBe('false');
+    const group = within(getByRole('group', { name: 'Batch target scope' }));
+    const buttons = group.getAllByRole('button');
+    expect(buttons).toHaveLength(4);
+    expect(group.getByRole('button', { pressed: true })).toBe(buttons[0]);
+    fireEvent.click(buttons[3]);
+    expect(group.getByRole('button', { pressed: true })).toBe(buttons[3]);
 
     expect((await runAriaAxe(container)).violations).toEqual([]);
   });

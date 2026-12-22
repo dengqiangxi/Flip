@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { ignoreRowKey } from '../lib/inputHygiene';
+import React, { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -62,7 +63,7 @@ import type {
   TmuxWorkspaceRestoreRef,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
-import { Dialog } from './ui/Dialog';
+import { Dialog, Drawer } from './ui/Dialog';
 import {
   ackTerminalOutput,
   buildFaultHandoff,
@@ -146,19 +147,37 @@ import {
   getLensShortLabel,
 } from '../lib/commandBlocks';
 import { AutocompletePopup, getAutocompleteOptionId } from './AutocompletePopup';
-import { CommandLensCard } from './CommandLensCard';
-import { InlineSftpDrawer } from './InlineSftpDrawer';
-import { MediaPreviewModal } from './MediaPreviewModal';
 import { PathCompletionPopup, getPathCompletionOptionId } from './PathCompletionPopup';
 import { IconButton } from './ui/Controls';
-import { SftpEditorModal } from './SftpEditorModal';
-import {
-  TerminalLinkHoverCapsule,
-  TerminalLinkPopover,
-  type TerminalLinkHoverState,
-  type TerminalLinkPopoverData,
+import type {
+  TerminalLinkHoverState,
+  TerminalLinkPopoverData,
 } from './TerminalLinkPopover';
-import { TmuxDrawer } from './TmuxDrawer';
+
+const CommandLensCard = lazy(() =>
+  import('./CommandLensCard').then((m) => ({ default: m.CommandLensCard })),
+);
+const InlineSftpDrawer = lazy(() =>
+  import('./InlineSftpDrawer').then((m) => ({ default: m.InlineSftpDrawer })),
+);
+const MediaPreviewModal = lazy(() =>
+  import('./MediaPreviewModal').then((m) => ({ default: m.MediaPreviewModal })),
+);
+const SftpEditorModal = lazy(() =>
+  import('./SftpEditorModal').then((m) => ({ default: m.SftpEditorModal })),
+);
+const TerminalLinkHoverCapsule = lazy(() =>
+  import('./TerminalLinkPopover').then((m) => ({ default: m.TerminalLinkHoverCapsule })),
+);
+const TerminalLinkPopover = lazy(() =>
+  import('./TerminalLinkPopover').then((m) => ({ default: m.TerminalLinkPopover })),
+);
+const TmuxDrawer = lazy(() =>
+  import('./TmuxDrawer').then((m) => ({ default: m.TmuxDrawer })),
+);
+
+const EMPTY_CONNECTION_LOGS: ConnectionLogEntry[] = [];
+const EMPTY_COMMAND_BLOCKS: CommandBlock[] = [];
 
 export interface TerminalPaneHandle {
   focus: () => void;
@@ -270,12 +289,12 @@ function statBarTone(pct: number | null): string {
   return 'ok';
 }
 
-export const TerminalPane: React.FC<TerminalPaneProps> = ({
+const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
   paneId,
   sessionId,
   sessionInfo,
-  connectionLogs = [],
-  commandBlocks = [],
+  connectionLogs = EMPTY_CONNECTION_LOGS,
+  commandBlocks = EMPTY_COMMAND_BLOCKS,
   isTabActive,
   isPaneFocused,
   isSplitPane = false,
@@ -1223,6 +1242,17 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     retainedPathAcFilteredEntries,
   ]);
 
+  useEffect(() => {
+    const input = termRef.current?.textarea;
+    if (!input || !activeCompletionA11y) return;
+    input.setAttribute('aria-controls', activeCompletionA11y.listboxId);
+    input.setAttribute('aria-activedescendant', activeCompletionA11y.optionId);
+    return () => {
+      input.removeAttribute('aria-controls');
+      input.removeAttribute('aria-activedescendant');
+    };
+  }, [activeCompletionA11y]);
+
   const invalidatePathTabRef = useRef(invalidatePathTab);
   invalidatePathTabRef.current = invalidatePathTab;
   const acceptPathCompletionRef = useRef(acceptPathCompletion);
@@ -1529,26 +1559,6 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     },
   );
 
-  // Dismiss ephemeral PF popover on Escape or outside click (bound strictly to logical open state)
-  useEffect(() => {
-    if (!ephemeralPfOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        setEphemeralPfOpen(false);
-      }
-    };
-    const onMouseDown = () => {
-      setEphemeralPfOpen(false);
-    };
-    window.addEventListener('keydown', onKey, true);
-    window.addEventListener('mousedown', onMouseDown);
-    return () => {
-      window.removeEventListener('keydown', onKey, true);
-      window.removeEventListener('mousedown', onMouseDown);
-    };
-  }, [ephemeralPfOpen]);
-
   const inlineSftpPresence = useAnimatedPresence(
     Boolean(inlineSftpOpen && sessionInfo?.kind === 'ssh' && sessionInfo?.hostId),
     { exitMs: 160, reduceMotion: settings.appearance.reduceMotion },
@@ -1566,10 +1576,12 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     { exitMs: 160, reduceMotion: settings.appearance.reduceMotion },
   );
 
-  const highlightRulesRef = useRef(
-    compileHighlightRules(settings.highlight, sessionInfo?.hostId),
+  const compiledHighlightRules = useMemo(
+    () => compileHighlightRules(settings.highlight, sessionInfo?.hostId),
+    [settings.highlight, sessionInfo?.hostId],
   );
-  highlightRulesRef.current = compileHighlightRules(settings.highlight, sessionInfo?.hostId);
+  const highlightRulesRef = useRef(compiledHighlightRules);
+  highlightRulesRef.current = compiledHighlightRules;
 
   const blockLinesRef = useRef<Map<string, { start: number; end?: number }>>(new Map());
 
@@ -1603,6 +1615,12 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   const [lensCardBlockId, setLensCardBlockId] = useState<string | null>(null);
   const [lensCardDetail, setLensCardDetail] = useState<CommandBlockDetail | null>(null);
   const [lensCardLoading, setLensCardLoading] = useState(false);
+  const lensCardPresence = useAnimatedPresence(Boolean(lensCardBlockId), {
+    exitMs: 160,
+    reduceMotion: settings.appearance.reduceMotion,
+  });
+  const retainedLensCardBlockId = useRetainedValue(lensCardBlockId, lensCardPresence.mounted);
+  const retainedLensCardDetail = useRetainedValue(lensCardDetail, lensCardPresence.mounted);
   const lensReqSeqRef = useRef(0);
   const blockDetailCacheRef = useRef<Map<string, CommandBlockDetail>>(new Map());
   const [resolvedBlockOutputs, setResolvedBlockOutputs] = useState<
@@ -2852,16 +2870,9 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   useEffect(() => {
     if (!termCtxMenu) return;
     const close = () => setTermCtxMenu(null);
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') close();
-    };
-    window.addEventListener('click', close);
     window.addEventListener('blur', close);
-    window.addEventListener('keydown', onKey);
     return () => {
-      window.removeEventListener('click', close);
       window.removeEventListener('blur', close);
-      window.removeEventListener('keydown', onKey);
     };
   }, [termCtxMenu]);
 
@@ -3758,8 +3769,6 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         <div
           className="terminal-host"
           ref={containerRef}
-          aria-controls={activeCompletionA11y?.listboxId}
-          aria-activedescendant={activeCompletionA11y?.optionId}
           onMouseDown={handleHostMouseDown}
           onMouseUp={handleHostMouseUp}
           onPaste={(e) => {
@@ -3788,17 +3797,21 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       )}
 
       {termCtxMenuPresence.mounted && retainedTermCtxMenu && (
-        <div
-          className={`ui-ctx-menu anim-popover is-${termCtxMenuPresence.phase}`}
-          aria-hidden={termCtxMenuPresence.phase === 'exiting' ? 'true' : undefined}
+        <Drawer
+          open={Boolean(termCtxMenu)}
+          externalPhase={termCtxMenuPresence.phase}
+          onClose={() => setTermCtxMenu(null)}
+          modal={false}
+          closeOnClickOutside
+          autoFocus={false}
+          restoreFocus={false}
+          ariaLabel={sessionInfo?.title || 'Terminal'}
+          className="ui-ctx-menu anim-popover"
           style={{
             left: retainedTermCtxMenu.x,
             top: retainedTermCtxMenu.y,
             minWidth: 204,
-            pointerEvents: termCtxMenuPresence.phase === 'exiting' ? 'none' : undefined,
           }}
-          onMouseDown={(e) => e.stopPropagation()}
-          onClick={(e) => e.stopPropagation()}
         >
           <button
             type="button"
@@ -4042,7 +4055,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               <span className="ctx-item-label"><Unlink size={12} /> {t('tmux.detach')}</span>
             </button>
           )}
-        </div>
+        </Drawer>
       )}
 
       {promptJumpFlash && isTabActive && (
@@ -4197,239 +4210,257 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       )}
 
       {linkHoverPresence.mounted && retainedLinkHover && (
-        <TerminalLinkHoverCapsule
-          hover={retainedLinkHover}
-          phase={linkHoverPresence.phase}
-          t={t}
-        />
+        <Suspense fallback={null}>
+          <TerminalLinkHoverCapsule
+            hover={retainedLinkHover}
+            phase={linkHoverPresence.phase}
+            t={t}
+          />
+        </Suspense>
       )}
 
       {linkPopoverPresence.mounted && retainedLinkPopover && (
-        <TerminalLinkPopover
-          open={Boolean(linkPopover)}
-          phase={linkPopoverPresence.phase}
-          data={retainedLinkPopover}
-          isSsh={isSsh}
-          privateMode={Boolean(sessionInfo?.privateMode)}
-          protectionMode={protectionMode}
-          canCd={canSafeCdNow()}
-          t={t}
-          onClose={() => {
-            linkStatSeqRef.current += 1;
-            setLinkPopover(null);
-          }}
-          onOpenBrowser={(url) => {
-            void openExternalUrl(url).catch((err) => {
-              onNotifyRef.current?.((err as FlipErrorPayload)?.detail || String(err), 'danger');
-            });
-          }}
-          onForwardAndOpen={handleLinkForwardAndOpen}
-          onCopyText={(text) => {
-            void clipboardWriteText(text);
-            onNotifyRef.current?.(t('link.copied'), 'ok');
-          }}
-          onPreviewReadOnly={(resolvedPath, line, col) => {
-            setLinkPreviewModal({
-              mode: isSsh ? 'session-preview' : 'local-preview',
-              path: resolvedPath,
-              line,
-              col,
-            });
-          }}
-          onPreviewMedia={(resolvedPath, kind, sizeBytes) => {
-            setMediaPreviewModal({
-              path: resolvedPath,
-              kind,
-              expectedSizeBytes: sizeBytes ?? null,
-            });
-          }}
-          onPreviewAndEdit={(resolvedPath, line) => {
-            const clean = resolvedPath.replace(/\/+$/, '');
-            const idx = clean.lastIndexOf('/');
-            const parentDir = idx <= 0 ? '/' : clean.slice(0, idx);
-            const fileName = idx <= 0 ? clean.replace(/^\//, '') : clean.slice(idx + 1);
-            setTimelineOpen(false);
-            setLogsOpen(false);
-            setTmuxDrawerOpen(false);
-            setInlineSftpNav((prev) => ({
-              navSeq: prev.navSeq + 1,
-              targetPath: parentDir,
-              highlightFileName: fileName,
-              initialEditPath: resolvedPath,
-              initialEditLine: line ?? null,
-            }));
-            setInlineSftpOpen(true);
-          }}
-          onLocateInSftp={(targetDir, highlightFileName) => {
-            setTimelineOpen(false);
-            setLogsOpen(false);
-            setTmuxDrawerOpen(false);
-            setInlineSftpNav((prev) => ({
-              navSeq: prev.navSeq + 1,
-              targetPath: targetDir,
-              highlightFileName: highlightFileName ?? null,
-              initialEditPath: null,
-              initialEditLine: null,
-            }));
-            setInlineSftpOpen(true);
-          }}
-          onDownloadRemote={handleLinkDownloadRemote}
-          onCdDirectory={(resolvedPath) => {
-            void sendTerminalCd(sessionId, resolvedPath).catch((err) => {
-              onNotifyRef.current?.((err as FlipErrorPayload)?.detail || String(err), 'warn');
-            });
-            termRef.current?.focus();
-          }}
-          onRevealLocal={(resolvedPath) => {
-            void revealInFinder(resolvedPath).catch((err) => {
-              onNotifyRef.current?.((err as FlipErrorPayload)?.detail || String(err), 'danger');
-            });
-          }}
-          onOpenLocalSafe={(resolvedPath) => {
-            void openLocalFileSafe(resolvedPath).catch((err) => {
-              onNotifyRef.current?.((err as FlipErrorPayload)?.detail || String(err), 'warn');
-            });
-          }}
-        />
+        <Suspense fallback={null}>
+          <TerminalLinkPopover
+            open={Boolean(linkPopover)}
+            phase={linkPopoverPresence.phase}
+            data={retainedLinkPopover}
+            isSsh={isSsh}
+            privateMode={Boolean(sessionInfo?.privateMode)}
+            protectionMode={protectionMode}
+            canCd={canSafeCdNow()}
+            t={t}
+            onClose={() => {
+              linkStatSeqRef.current += 1;
+              setLinkPopover(null);
+            }}
+            onOpenBrowser={(url) => {
+              void openExternalUrl(url).catch((err) => {
+                onNotifyRef.current?.((err as FlipErrorPayload)?.detail || String(err), 'danger');
+              });
+            }}
+            onForwardAndOpen={handleLinkForwardAndOpen}
+            onCopyText={(text) => {
+              void clipboardWriteText(text);
+              onNotifyRef.current?.(t('link.copied'), 'ok');
+            }}
+            onPreviewReadOnly={(resolvedPath, line, col) => {
+              setLinkPreviewModal({
+                mode: isSsh ? 'session-preview' : 'local-preview',
+                path: resolvedPath,
+                line,
+                col,
+              });
+            }}
+            onPreviewMedia={(resolvedPath, kind, sizeBytes) => {
+              setMediaPreviewModal({
+                path: resolvedPath,
+                kind,
+                expectedSizeBytes: sizeBytes ?? null,
+              });
+            }}
+            onPreviewAndEdit={(resolvedPath, line) => {
+              const clean = resolvedPath.replace(/\/+$/, '');
+              const idx = clean.lastIndexOf('/');
+              const parentDir = idx <= 0 ? '/' : clean.slice(0, idx);
+              const fileName = idx <= 0 ? clean.replace(/^\//, '') : clean.slice(idx + 1);
+              setTimelineOpen(false);
+              setLogsOpen(false);
+              setTmuxDrawerOpen(false);
+              setInlineSftpNav((prev) => ({
+                navSeq: prev.navSeq + 1,
+                targetPath: parentDir,
+                highlightFileName: fileName,
+                initialEditPath: resolvedPath,
+                initialEditLine: line ?? null,
+              }));
+              setInlineSftpOpen(true);
+            }}
+            onLocateInSftp={(targetDir, highlightFileName) => {
+              setTimelineOpen(false);
+              setLogsOpen(false);
+              setTmuxDrawerOpen(false);
+              setInlineSftpNav((prev) => ({
+                navSeq: prev.navSeq + 1,
+                targetPath: targetDir,
+                highlightFileName: highlightFileName ?? null,
+                initialEditPath: null,
+                initialEditLine: null,
+              }));
+              setInlineSftpOpen(true);
+            }}
+            onDownloadRemote={handleLinkDownloadRemote}
+            onCdDirectory={(resolvedPath) => {
+              void sendTerminalCd(sessionId, resolvedPath).catch((err) => {
+                onNotifyRef.current?.((err as FlipErrorPayload)?.detail || String(err), 'warn');
+              });
+              termRef.current?.focus();
+            }}
+            onRevealLocal={(resolvedPath) => {
+              void revealInFinder(resolvedPath).catch((err) => {
+                onNotifyRef.current?.((err as FlipErrorPayload)?.detail || String(err), 'danger');
+              });
+            }}
+            onOpenLocalSafe={(resolvedPath) => {
+              void openLocalFileSafe(resolvedPath).catch((err) => {
+                onNotifyRef.current?.((err as FlipErrorPayload)?.detail || String(err), 'warn');
+              });
+            }}
+          />
+        </Suspense>
       )}
 
       {linkPreviewModal && (
-        <SftpEditorModal
-          mode={linkPreviewModal.mode}
-          sessionId={sessionId}
-          remotePath={linkPreviewModal.path}
-          readOnly={true}
-          initialLine={linkPreviewModal.line ?? null}
-          initialCol={linkPreviewModal.col ?? null}
-          protectionMode={protectionMode}
-          t={t}
-          onClose={() => setLinkPreviewModal(null)}
-        />
+        <Suspense fallback={null}>
+          <SftpEditorModal
+            mode={linkPreviewModal.mode}
+            sessionId={sessionId}
+            remotePath={linkPreviewModal.path}
+            readOnly={true}
+            initialLine={linkPreviewModal.line ?? null}
+            initialCol={linkPreviewModal.col ?? null}
+            protectionMode={protectionMode}
+            t={t}
+            onClose={() => setLinkPreviewModal(null)}
+          />
+        </Suspense>
       )}
 
       {mediaPreviewModal && (
-        <MediaPreviewModal
-          sessionId={sessionId}
-          path={mediaPreviewModal.path}
-          initialMediaKind={mediaPreviewModal.kind}
-          isSsh={isSsh}
-          privateMode={Boolean(sessionInfo?.privateMode)}
-          expectedSizeBytes={mediaPreviewModal.expectedSizeBytes ?? null}
-          t={t}
-          onClose={() => {
-            setMediaPreviewModal(null);
-            termRef.current?.focus();
-          }}
-          onCopyPath={(resolvedPath) => {
-            void clipboardWriteText(resolvedPath);
-            onNotifyRef.current?.(t('link.copied'), 'ok');
-          }}
-          onRevealLocal={
-            !isSsh
-              ? (resolvedPath) => {
-                  void revealInFinder(resolvedPath).catch((err) => {
-                    onNotifyRef.current?.((err as FlipErrorPayload)?.detail || String(err), 'danger');
-                  });
-                }
-              : undefined
-          }
-          onOpenLocalSafe={
-            !isSsh
-              ? (resolvedPath) => {
-                  void openLocalFileSafe(resolvedPath).catch((err) => {
-                    onNotifyRef.current?.((err as FlipErrorPayload)?.detail || String(err), 'warn');
-                  });
-                }
-              : undefined
-          }
-          onLocateInSftp={
-            isSsh
-              ? (targetDir, highlightFileName) => {
-                  setTimelineOpen(false);
-                  setLogsOpen(false);
-                  setTmuxDrawerOpen(false);
-                  setInlineSftpNav((prev) => ({
-                    navSeq: prev.navSeq + 1,
-                    targetPath: targetDir,
-                    highlightFileName: highlightFileName ?? null,
-                    initialEditPath: null,
-                    initialEditLine: null,
-                  }));
-                  setInlineSftpOpen(true);
-                }
-              : undefined
-          }
-          onDownloadRemote={isSsh ? handleLinkDownloadRemote : undefined}
-          onViewSvgSource={(resolvedPath) => {
-            setLinkPreviewModal({
-              mode: isSsh ? 'session-preview' : 'local-preview',
-              path: resolvedPath,
-            });
-          }}
-        />
+        <Suspense fallback={null}>
+          <MediaPreviewModal
+            sessionId={sessionId}
+            path={mediaPreviewModal.path}
+            initialMediaKind={mediaPreviewModal.kind}
+            isSsh={isSsh}
+            privateMode={Boolean(sessionInfo?.privateMode)}
+            expectedSizeBytes={mediaPreviewModal.expectedSizeBytes ?? null}
+            t={t}
+            onClose={() => {
+              setMediaPreviewModal(null);
+              termRef.current?.focus();
+            }}
+            onCopyPath={(resolvedPath) => {
+              void clipboardWriteText(resolvedPath);
+              onNotifyRef.current?.(t('link.copied'), 'ok');
+            }}
+            onRevealLocal={
+              !isSsh
+                ? (resolvedPath) => {
+                    void revealInFinder(resolvedPath).catch((err) => {
+                      onNotifyRef.current?.((err as FlipErrorPayload)?.detail || String(err), 'danger');
+                    });
+                  }
+                : undefined
+            }
+            onOpenLocalSafe={
+              !isSsh
+                ? (resolvedPath) => {
+                    void openLocalFileSafe(resolvedPath).catch((err) => {
+                      onNotifyRef.current?.((err as FlipErrorPayload)?.detail || String(err), 'warn');
+                    });
+                  }
+                : undefined
+            }
+            onLocateInSftp={
+              isSsh
+                ? (targetDir, highlightFileName) => {
+                    setTimelineOpen(false);
+                    setLogsOpen(false);
+                    setTmuxDrawerOpen(false);
+                    setInlineSftpNav((prev) => ({
+                      navSeq: prev.navSeq + 1,
+                      targetPath: targetDir,
+                      highlightFileName: highlightFileName ?? null,
+                      initialEditPath: null,
+                      initialEditLine: null,
+                    }));
+                    setInlineSftpOpen(true);
+                  }
+                : undefined
+            }
+            onDownloadRemote={isSsh ? handleLinkDownloadRemote : undefined}
+            onViewSvgSource={(resolvedPath) => {
+              setLinkPreviewModal({
+                mode: isSsh ? 'session-preview' : 'local-preview',
+                path: resolvedPath,
+              });
+            }}
+          />
+        </Suspense>
       )}
 
       {inlineSftpPresence.mounted && isSsh && sessionInfo?.hostId && (
-        <InlineSftpDrawer
-          hostId={sessionInfo.hostId}
-          sessionId={sessionId}
-          remoteCwd={sessionInfo.cwd}
-          targetPath={inlineSftpNav.targetPath}
-          highlightFileName={inlineSftpNav.highlightFileName}
-          initialEditPath={inlineSftpNav.initialEditPath}
-          initialEditLine={inlineSftpNav.initialEditLine}
-          navSeq={inlineSftpNav.navSeq}
-          protectionMode={protectionMode}
-          phase={inlineSftpPresence.phase}
-          t={t}
-          onPopOutFull={() => {
-            setInlineSftpOpen(false);
-            onOpenSftp?.(sessionInfo.hostId!, sessionId, sessionInfo.cwd);
-          }}
-          onNotify={onNotify}
-          onClose={() => {
-            setInlineSftpOpen(false);
-            setInlineSftpNav((prev) => ({
-              navSeq: prev.navSeq,
-              targetPath: null,
-              highlightFileName: null,
-              initialEditPath: null,
-              initialEditLine: null,
-            }));
-          }}
-        />
+        <Suspense fallback={null}>
+          <InlineSftpDrawer
+            hostId={sessionInfo.hostId}
+            sessionId={sessionId}
+            remoteCwd={sessionInfo.cwd}
+            targetPath={inlineSftpNav.targetPath}
+            highlightFileName={inlineSftpNav.highlightFileName}
+            initialEditPath={inlineSftpNav.initialEditPath}
+            initialEditLine={inlineSftpNav.initialEditLine}
+            navSeq={inlineSftpNav.navSeq}
+            protectionMode={protectionMode}
+            phase={inlineSftpPresence.phase}
+            t={t}
+            onPopOutFull={() => {
+              setInlineSftpOpen(false);
+              onOpenSftp?.(sessionInfo.hostId!, sessionId, sessionInfo.cwd);
+            }}
+            onNotify={onNotify}
+            onClose={() => {
+              setInlineSftpOpen(false);
+              setInlineSftpNav((prev) => ({
+                navSeq: prev.navSeq,
+                targetPath: null,
+                highlightFileName: null,
+                initialEditPath: null,
+                initialEditLine: null,
+              }));
+            }}
+          />
+        </Suspense>
       )}
 
       {tmuxDrawerPresence.mounted && (sessionInfo?.hostId || pendingTmuxRestore?.hostId) && (
-        <TmuxDrawer
-          mode="drawer"
-          hostId={(sessionInfo?.hostId ?? pendingTmuxRestore?.hostId)!}
-          hostLabel={sessionInfo?.title ?? pendingTmuxRestore?.hostLabel ?? undefined}
-          sourceSessionId={isSsh && sessionInfo?.hostId && sessionInfo.state === 'running' ? sessionId : null}
-          sourcePrivateMode={Boolean(sessionInfo?.privateMode)}
-          socketName={sessionInfo?.tmuxBinding?.socketName ?? pendingTmuxRestore?.socketName ?? null}
-          phase={tmuxDrawerPresence.phase}
-          t={t}
-          isZh={settings.appearance.language !== 'en'}
-          onAttachSession={(hid, attach, opts) => {
-            setTmuxDrawerOpen(false);
-            onOpenTmuxAttach?.(hid, attach, opts);
-          }}
-          onFocusExistingSession={(sid) => {
-            setTmuxDrawerOpen(false);
-            onFocusExistingSession?.(sid);
-          }}
-          onNotify={onNotify}
-          onClose={() => setTmuxDrawerOpen(false)}
-        />
+        <Suspense fallback={null}>
+          <TmuxDrawer
+            mode="drawer"
+            hostId={(sessionInfo?.hostId ?? pendingTmuxRestore?.hostId)!}
+            hostLabel={sessionInfo?.title ?? pendingTmuxRestore?.hostLabel ?? undefined}
+            sourceSessionId={isSsh && sessionInfo?.hostId && sessionInfo.state === 'running' ? sessionId : null}
+            sourcePrivateMode={Boolean(sessionInfo?.privateMode)}
+            socketName={sessionInfo?.tmuxBinding?.socketName ?? pendingTmuxRestore?.socketName ?? null}
+            phase={tmuxDrawerPresence.phase}
+            t={t}
+            isZh={settings.appearance.language !== 'en'}
+            onAttachSession={(hid, attach, opts) => {
+              setTmuxDrawerOpen(false);
+              onOpenTmuxAttach?.(hid, attach, opts);
+            }}
+            onFocusExistingSession={(sid) => {
+              setTmuxDrawerOpen(false);
+              onFocusExistingSession?.(sid);
+            }}
+            onNotify={onNotify}
+            onClose={() => setTmuxDrawerOpen(false)}
+          />
+        </Suspense>
       )}
 
       {timelinePresence.mounted && (
-        <div
-          className={`pane-blocks-drawer anim-drawer is-${timelinePresence.phase}`}
-          aria-hidden={timelinePresence.phase === 'exiting' ? 'true' : undefined}
-          style={{ pointerEvents: timelinePresence.phase === 'exiting' ? 'none' : undefined }}
-          onMouseDown={(e) => e.stopPropagation()}
+        <Drawer
+          open={timelineOpen}
+          externalPhase={timelinePresence.phase}
+          onClose={() => {
+            setTimelineOpen(false);
+            setCompareMode(false);
+            setCompareBlockIds([]);
+          }}
+          modal={false}
+          ariaLabel={t('pane.timeline')}
+          className="pane-blocks-drawer anim-drawer"
         >
           <div className="conn-log-header" style={{ gap: 6, flexWrap: 'wrap' }}>
             <strong>
@@ -4503,7 +4534,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               </span>
             )}
           </div>
-          <div className="conn-log-list">
+          <div className="conn-log-list" role="list">
             {filteredDrawerBlocks.length === 0 ? (
               <div className="muted-text">{t('pane.timelineEmpty')}</div>
             ) : (
@@ -4519,9 +4550,19 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                   outputMeta && !outputMeta.evicted
                     ? formatFoldedBlockPreview(outputMeta.text)
                     : null;
+                const toggleCompareBlock = () => {
+                  if (!compareMode) return;
+                  setCompareBlockIds((prev) => {
+                    if (prev.includes(blk.id)) return prev.filter((id) => id !== blk.id);
+                    if (prev.length >= 2) return [prev[1], blk.id];
+                    return [...prev, blk.id];
+                  });
+                };
                 return (
                   <div
                     key={blk.id}
+                    role="listitem"
+                    tabIndex={0}
                     className="timeline-row"
                     style={
                       compareIdx >= 0
@@ -4531,13 +4572,14 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                           }
                         : undefined
                     }
-                    onClick={() => {
-                      if (!compareMode) return;
-                      setCompareBlockIds((prev) => {
-                        if (prev.includes(blk.id)) return prev.filter((id) => id !== blk.id);
-                        if (prev.length >= 2) return [prev[1], blk.id];
-                        return [...prev, blk.id];
-                      });
+                    onClick={toggleCompareBlock}
+                    onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget || ignoreRowKey(e.nativeEvent)) return;
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        if (!compareMode) return;
+                        e.preventDefault();
+                        toggleCompareBlock();
+                      }
                     }}
                   >
                     <div className="timeline-top">
@@ -4786,28 +4828,32 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               })
             )}
           </div>
-        </div>
+        </Drawer>
       )}
 
-      {lensCardBlockId && (
-        <CommandLensCard
-          sessionId={sessionId}
-          detail={lensCardDetail}
-          loading={lensCardLoading}
-          fallbackRawText={extractBlockOutputWithMeta(lensCardBlockId).text}
-          t={t}
-          onNotify={onNotify}
-          onFaultHandoff={
-            onFaultHandoff || onExplainError
-              ? (blockId) => void handleBlockFaultHandoff(blockId, lensCardDetail?.block)
-              : undefined
-          }
-          onCopyFaultContext={(blockId) => void handleCopyBlockFaultContext(blockId)}
-          onClose={() => {
-            setLensCardBlockId(null);
-            setLensCardDetail(null);
-          }}
-        />
+      {lensCardPresence.mounted && retainedLensCardBlockId && (
+        <Suspense fallback={null}>
+          <CommandLensCard
+            open={Boolean(lensCardBlockId)}
+            phase={lensCardPresence.phase}
+            sessionId={sessionId}
+            detail={retainedLensCardDetail}
+            loading={lensCardLoading}
+            fallbackRawText={extractBlockOutputWithMeta(retainedLensCardBlockId).text}
+            t={t}
+            onNotify={onNotify}
+            onFaultHandoff={
+              onFaultHandoff || onExplainError
+                ? (blockId) => void handleBlockFaultHandoff(blockId, retainedLensCardDetail?.block)
+                : undefined
+            }
+            onCopyFaultContext={(blockId) => void handleCopyBlockFaultContext(blockId)}
+            onClose={() => {
+              setLensCardBlockId(null);
+              setLensCardDetail(null);
+            }}
+          />
+        </Suspense>
       )}
 
       {latestCompletedLensBlock &&
@@ -4860,8 +4906,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
             </button>
             <button
               type="button"
-              className="icon-btn"
-              style={{ width: 20, height: 20 }}
+              className="icon-btn btn-compact"
               onClick={() => setDismissedLensBlockId(latestCompletedLensBlock.id)}
             >
               <X size={11} />
@@ -4930,8 +4975,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           </button>
           <button
             type="button"
-            className="icon-btn"
-            style={{ width: 20, height: 20 }}
+            className="icon-btn btn-compact"
             onClick={() => setDismissedFailedBlockId(latestCompletedFailedBlock.id)}
           >
             <X size={11} />
@@ -5132,11 +5176,13 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       )}
 
       {logsDrawerPresence.mounted && isSsh && (
-        <div
-          className={`pane-blocks-drawer anim-drawer is-${logsDrawerPresence.phase}`}
-          aria-hidden={logsDrawerPresence.phase === 'exiting' ? 'true' : undefined}
-          style={{ pointerEvents: logsDrawerPresence.phase === 'exiting' ? 'none' : undefined }}
-          onMouseDown={(e) => e.stopPropagation()}
+        <Drawer
+          open={logsOpen && isSsh}
+          externalPhase={logsDrawerPresence.phase}
+          onClose={() => setLogsOpen(false)}
+          modal={false}
+          ariaLabel={t('pane.logs')}
+          className="pane-blocks-drawer anim-drawer"
         >
           <div className="conn-log-header">
             <strong>
@@ -5163,7 +5209,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               </div>
             ))}
           </div>
-        </div>
+        </Drawer>
       )}
 
       {isEnded && (
@@ -5356,20 +5402,21 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                   </span>
                 </button>
                 {ephemeralPfPresence.mounted && (
-                  <div
-                    className={`ephemeral-pf-popover anim-popover is-above is-${ephemeralPfPresence.phase}`}
-                    aria-hidden={ephemeralPfPresence.phase === 'exiting' ? 'true' : undefined}
-                    style={{
-                      pointerEvents: ephemeralPfPresence.phase === 'exiting' ? 'none' : undefined,
-                    }}
-                    onMouseDown={(e) => e.stopPropagation()}
+                  <Drawer
+                    open={ephemeralPfOpen}
+                    externalPhase={ephemeralPfPresence.phase}
+                    onClose={() => setEphemeralPfOpen(false)}
+                    modal={false}
+                    closeOnClickOutside
+                    autoFocus={false}
+                    ariaLabel={t('pf.ephemeralTitle')}
+                    className="ephemeral-pf-popover anim-popover is-above"
                   >
                     <div className="ephemeral-pf-popover-hdr">
                       <strong>{t('pf.ephemeralTitle')}</strong>
                       <button
                         type="button"
-                        className="icon-btn"
-                        style={{ width: 20, height: 20 }}
+                        className="icon-btn btn-compact"
                         onClick={() => setEphemeralPfOpen(false)}
                       >
                         <X size={12} />
@@ -5434,7 +5481,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                         );
                       })}
                     </div>
-                  </div>
+                  </Drawer>
                 )}
               </div>
             )}
@@ -5612,3 +5659,6 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     </div>
   );
 };
+
+export const TerminalPane = React.memo(TerminalPaneInner);
+TerminalPane.displayName = 'TerminalPane';

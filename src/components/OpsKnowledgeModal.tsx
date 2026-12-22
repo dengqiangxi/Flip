@@ -11,6 +11,7 @@ import type {
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import { Dialog } from './ui/Dialog';
+import { useArmedAction } from '../lib/actionGuard';
 import { IconButton } from './ui/Controls';
 import {
   deleteOpsKnowledge,
@@ -41,6 +42,16 @@ export const OpsKnowledgeModal: React.FC<OpsKnowledgeModalProps> = ({ target, t,
   const [saving, setSaving] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
+  const [initialSnapshot, setInitialSnapshot] = useState<string>('');
+
+  const currentSnapshot = JSON.stringify({
+    roleSummary,
+    guardrailsText,
+    services,
+    logPaths,
+    runbooks,
+  });
+  const isDirty = Boolean(target) && !loading && initialSnapshot !== '' && currentSnapshot !== initialSnapshot;
 
   const load = useCallback(async () => {
     if (!target) return;
@@ -49,12 +60,26 @@ export const OpsKnowledgeModal: React.FC<OpsKnowledgeModalProps> = ({ target, t,
     setMsg(null);
     try {
       const rec = await getOpsKnowledge(target.scopeType, target.scopeId);
+      const nextRole = rec?.roleSummary ?? '';
+      const nextGuardrails = rec?.guardrailsText ?? '';
+      const nextServices = rec?.services ?? [];
+      const nextLogs = rec?.logPaths ?? [];
+      const nextRunbooks = rec?.runbooks ?? [];
       setHasExisting(Boolean(rec));
-      setRoleSummary(rec?.roleSummary ?? '');
-      setGuardrailsText(rec?.guardrailsText ?? '');
-      setServices(rec?.services ?? []);
-      setLogPaths(rec?.logPaths ?? []);
-      setRunbooks(rec?.runbooks ?? []);
+      setRoleSummary(nextRole);
+      setGuardrailsText(nextGuardrails);
+      setServices(nextServices);
+      setLogPaths(nextLogs);
+      setRunbooks(nextRunbooks);
+      setInitialSnapshot(
+        JSON.stringify({
+          roleSummary: nextRole,
+          guardrailsText: nextGuardrails,
+          services: nextServices,
+          logPaths: nextLogs,
+          runbooks: nextRunbooks,
+        }),
+      );
       if (target.scopeType === 'host') {
         const merged = await resolveHostOpsKnowledge(target.scopeId);
         setResolved(merged);
@@ -71,6 +96,49 @@ export const OpsKnowledgeModal: React.FC<OpsKnowledgeModalProps> = ({ target, t,
   useEffect(() => {
     void load();
   }, [load]);
+
+  const handleClear = useCallback(async () => {
+    if (!target) return;
+    setSaving(true);
+    setErr(null);
+    setMsg(null);
+    try {
+      await deleteOpsKnowledge(target.scopeType, target.scopeId);
+      setHasExisting(false);
+      setRoleSummary('');
+      setGuardrailsText('');
+      setServices([]);
+      setLogPaths([]);
+      setRunbooks([]);
+      setInitialSnapshot(
+        JSON.stringify({
+          roleSummary: '',
+          guardrailsText: '',
+          services: [],
+          logPaths: [],
+          runbooks: [],
+        }),
+      );
+      setMsg(t('knowledge.cleared'));
+      if (target.scopeType === 'host') {
+        setResolved(await resolveHostOpsKnowledge(target.scopeId));
+      }
+    } catch (ex) {
+      setErr((ex as FlipErrorPayload)?.detail || String(ex));
+    } finally {
+      setSaving(false);
+    }
+  }, [target, t]);
+
+  const clearGuard = useArmedAction({
+    timeoutMs: 4000,
+    onConfirm: handleClear,
+  });
+  const { disarm: disarmClear } = clearGuard;
+
+  useEffect(() => {
+    disarmClear();
+  }, [target?.scopeType, target?.scopeId, disarmClear]);
 
   if (!target) return null;
 
@@ -89,6 +157,15 @@ export const OpsKnowledgeModal: React.FC<OpsKnowledgeModalProps> = ({ target, t,
         runbooks,
       });
       setHasExisting(true);
+      setInitialSnapshot(
+        JSON.stringify({
+          roleSummary,
+          guardrailsText,
+          services,
+          logPaths,
+          runbooks,
+        }),
+      );
       setMsg(t('knowledge.saved'));
       if (target.scopeType === 'host') {
         setResolved(await resolveHostOpsKnowledge(target.scopeId));
@@ -101,39 +178,22 @@ export const OpsKnowledgeModal: React.FC<OpsKnowledgeModalProps> = ({ target, t,
     }
   };
 
-  const handleClear = async () => {
-    setSaving(true);
-    setErr(null);
-    setMsg(null);
-    try {
-      await deleteOpsKnowledge(target.scopeType, target.scopeId);
-      setHasExisting(false);
-      setRoleSummary('');
-      setGuardrailsText('');
-      setServices([]);
-      setLogPaths([]);
-      setRunbooks([]);
-      setMsg(t('knowledge.cleared'));
-      if (target.scopeType === 'host') {
-        setResolved(await resolveHostOpsKnowledge(target.scopeId));
-      }
-    } catch (ex) {
-      setErr((ex as FlipErrorPayload)?.detail || String(ex));
-    } finally {
-      setSaving(false);
-    }
-  };
-
   return (
     <Dialog
       open
+      dirty={isDirty}
       onClose={onClose}
-      closeOnBackdrop={!saving}
-      closeOnEscape={!saving}
+      closeOnBackdrop={!saving && !clearGuard.busy}
+      closeOnEscape={!saving && !clearGuard.busy}
+      confirmDiscardMessage={t('sftp.confirmClose')}
+      confirmDiscardLabel={t('sftp.discard')}
+      keepEditingLabel={t('dialog.keepEditing')}
       ariaLabelledBy="ops-knowledge-modal-title"
       cardClassName="modal-card modal-card-lg"
       cardStyle={{ maxWidth: 780, maxHeight: '88vh', display: 'flex', flexDirection: 'column' }}
     >
+      {(_phase, requestClose) => (
+        <>
         <div className="modal-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <BookOpen size={16} />
@@ -146,7 +206,11 @@ export const OpsKnowledgeModal: React.FC<OpsKnowledgeModalProps> = ({ target, t,
               </div>
             </div>
           </div>
-          <IconButton label={t('pane.close')} title={t('pane.close')} onClick={onClose}>
+          <IconButton
+            label={t('auth.cancel')}
+            disabled={saving || clearGuard.busy}
+            onClick={requestClose}
+          >
             <X size={15} />
           </IconButton>
         </div>
@@ -436,21 +500,39 @@ export const OpsKnowledgeModal: React.FC<OpsKnowledgeModalProps> = ({ target, t,
           {hasExisting && (
             <button
               type="button"
-              className="btn-ghost text-danger"
+              className={clearGuard.armed ? 'btn-danger' : 'btn-ghost text-danger'}
               style={{ marginRight: 'auto' }}
-              disabled={saving}
-              onClick={() => void handleClear()}
+              disabled={saving || clearGuard.busy}
+              onClick={() => void clearGuard.trigger()}
+              onBlur={() => clearGuard.disarm()}
             >
-              <Trash2 size={13} /> Clear
+              <Trash2 size={13} />{' '}
+              {clearGuard.busy
+                ? t('confirm.clearing')
+                : clearGuard.armed
+                  ? t('confirm.clearAction')
+                  : 'Clear'}
             </button>
           )}
-          <button type="button" className="btn-secondary" disabled={saving} onClick={onClose}>
+          <button
+            type="button"
+            className="btn-secondary"
+            disabled={saving || clearGuard.busy}
+            onClick={requestClose}
+          >
             Close
           </button>
-          <button type="button" className="btn-primary" disabled={saving} onClick={() => void handleSave()}>
-            {saving ? '...' : 'Save'}
+          <button
+            type="button"
+            className="btn-primary"
+            disabled={saving || clearGuard.busy}
+            onClick={() => void handleSave()}
+          >
+            {saving ? t('common.saving') : 'Save'}
           </button>
         </div>
+        </>
+      )}
     </Dialog>
   );
 };

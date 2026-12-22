@@ -21,9 +21,13 @@ import { clipboardWriteText, exportCommandBlockCsv, exportTextFile } from '../li
 import { RichDiffViewer } from './RichDiffViewer';
 import { SafeMarkdownView } from './SafeMarkdownView';
 import { MermaidDiagram } from './MermaidDiagram';
+import { Drawer } from './ui/Dialog';
+import type { AnimationPhase } from '../lib/useAnimatedPresence';
 import { IconButton } from './ui/Controls';
 
 interface CommandLensCardProps {
+  open?: boolean;
+  phase?: AnimationPhase;
   sessionId: string;
   detail: CommandBlockDetail | null;
   loading: boolean;
@@ -36,6 +40,8 @@ interface CommandLensCardProps {
 }
 
 export const CommandLensCard: React.FC<CommandLensCardProps> = ({
+  open = true,
+  phase,
   sessionId,
   detail,
   loading,
@@ -153,7 +159,14 @@ export const CommandLensCard: React.FC<CommandLensCardProps> = ({
       : t('block.lensCardTitle');
 
   return (
-    <div className="pane-blocks-drawer pane-lens-drawer" onMouseDown={(e) => e.stopPropagation()}>
+    <Drawer
+      open={open}
+      externalPhase={phase}
+      onClose={onClose}
+      modal={false}
+      ariaLabel={lensTitle}
+      className={`pane-blocks-drawer pane-lens-drawer anim-drawer${phase ? ` is-${phase}` : ''}`}
+    >
       <div
         className="conn-log-header"
         style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}
@@ -475,6 +488,6 @@ export const CommandLensCard: React.FC<CommandLensCardProps> = ({
           </div>
         </>
       )}
-    </div>
+    </Drawer>
   );
 };

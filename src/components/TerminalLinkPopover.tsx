@@ -195,11 +195,11 @@ export const TerminalLinkPopover: React.FC<TerminalLinkPopoverProps> = ({
           {isPath ? link.rawText : link.target}
         </code>
         <IconButton
+          className="icon-btn btn-compact"
           label={t('pane.close')}
           title={t('pane.close')}
           disabled={isExiting}
           onClick={onClose}
-          style={{ width: 20, height: 20 }}
         >
           <X size={12} />
         </IconButton>

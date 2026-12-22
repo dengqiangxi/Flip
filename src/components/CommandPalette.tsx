@@ -15,8 +15,9 @@ import {
 } from 'lucide-react';
 import type { CommandHistoryRecord, EnvTag, LiveBlockSearchHit } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import { ignoreRowKey } from '../lib/inputHygiene';
 import { parsePaletteQuery } from '../lib/paletteSearch';
-import { useAnimatedPresence } from '../lib/useAnimatedPresence';
+import { useAnimatedPresence, useRetainedValue } from '../lib/useAnimatedPresence';
 import { Dialog } from './ui/Dialog';
 
 export type PaletteCategory =
@@ -161,6 +162,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onClose,
 }) => {
   const [query, setQuery] = useState('');
+  const listboxId = useId();
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [historyHits, setHistoryHits] = useState<CommandHistoryRecord[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
@@ -240,6 +242,10 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     return () => window.clearTimeout(timer);
   }, [open, onSearchLiveBlocks, parsed.mode, parsed.term]);
 
+  const presence = useAnimatedPresence(open, { exitMs: 140 });
+  const isExiting = !open || presence.phase === 'exiting';
+  const effectiveCommands = useRetainedValue(open ? commands : null, presence.mounted) ?? commands;
+
   const groupedAndFlat = useMemo(() => {
     const { mode, term } = parsed;
     const ql = term.toLowerCase();
@@ -279,7 +285,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     }
 
     if (mode !== 'history' && mode !== 'live_block') {
-      for (const cmd of commands) {
+      for (const cmd of effectiveCommands) {
         const cat: PaletteCategory =
           cmd.category ??
           (cmd.id.startsWith('pane-')
@@ -397,7 +403,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       sections.push({ category: cat, items: indexed });
     }
     return { sections, flat };
-  }, [commands, hostLabelsById, parsed, historyHits, liveBlockHits, onQuickConnect, onSelectHistory, onSelectLiveBlock, t]);
+  }, [effectiveCommands, hostLabelsById, parsed, historyHits, liveBlockHits, onQuickConnect, onSelectHistory, onSelectLiveBlock, t]);
 
   useEffect(() => {
     if (open) {
@@ -418,9 +424,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   useEffect(() => {
     activeRowRef.current?.scrollIntoView({ block: 'nearest' });
   }, [selectedIdx]);
-
-  const presence = useAnimatedPresence(open, { exitMs: 140 });
-  const isExiting = !open || presence.phase === 'exiting';
 
   if (!presence.mounted) return null;
 
@@ -454,7 +457,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     inputRef.current?.focus();
   };
 
-  const listboxId = useId();
   const hasOptions = groupedAndFlat.flat.length > 0;
   const clampedSelectedIdx = hasOptions
     ? Math.min(Math.max(selectedIdx, 0), groupedAndFlat.flat.length - 1)
@@ -492,7 +494,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
               setSelectedIdx(0);
             }}
             onKeyDown={(e) => {
-              if (isExiting) return;
+              if (isExiting || ignoreRowKey(e.nativeEvent)) return;
               const len = groupedAndFlat.flat.length;
               if (e.key === 'ArrowDown') {
                 e.preventDefault();
@@ -502,7 +504,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                 setSelectedIdx((i) => (len ? (i - 1 + len) % len : 0));
               } else if (e.key === 'Enter') {
                 e.preventDefault();
-                execute(groupedAndFlat.flat[selectedIdx], e.shiftKey);
+                execute(groupedAndFlat.flat[clampedSelectedIdx], e.shiftKey);
               }
             }}
           />
@@ -525,8 +527,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
               <button
                 key={chip.prefix}
                 type="button"
-                className={active ? 'btn-primary btn-xs' : 'btn-ghost btn-xs'}
-                style={{ fontSize: 11, height: 21, padding: '0 7px' }}
+                className={active ? 'btn-primary btn-xs btn-compact' : 'btn-ghost btn-xs btn-compact'}
+                style={{ fontSize: 11, padding: '0 7px' }}
                 onClick={() => applyPrefixChip(chip.prefix)}
               >
                 <span className="mono-xs" style={{ fontWeight: 700, marginRight: 3 }}>

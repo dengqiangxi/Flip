@@ -24,6 +24,8 @@ import type { SessionInfo, TabState, WorkspacePresetRecord } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import type { ArmedCloseState } from '../lib/closeGuard';
 import { collectPanes } from '../state/workspace';
+import { Drawer } from './ui/Dialog';
+import { useAnimatedPresence, useRetainedValue } from '../lib/useAnimatedPresence';
 
 interface TabBarProps {
   tabs: TabState[];
@@ -170,16 +172,9 @@ export const TabBar: React.FC<TabBarProps> = ({
       setCtxMenu(null);
       setPresetsPos(null);
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') close();
-    };
-    window.addEventListener('click', close);
     window.addEventListener('blur', close);
-    window.addEventListener('keydown', onKey);
     return () => {
-      window.removeEventListener('click', close);
       window.removeEventListener('blur', close);
-      window.removeEventListener('keydown', onKey);
     };
   }, [ctxMenu, presetsPos]);
 
@@ -224,10 +219,15 @@ export const TabBar: React.FC<TabBarProps> = ({
   };
 
   const ctxTab = ctxMenu ? tabs.find((tb) => tb.id === ctxMenu.tabId) ?? null : null;
-  const ctxSession = ctxTab
+  const presetsPresence = useAnimatedPresence(Boolean(presetsPos && onSavePreset), { exitMs: 140 });
+  const retainedPresetsPos = useRetainedValue(presetsPos, presetsPresence.mounted);
+  const ctxMenuPresence = useAnimatedPresence(Boolean(ctxMenu && ctxTab), { exitMs: 140 });
+  const retainedCtxMenu = useRetainedValue(ctxMenu, ctxMenuPresence.mounted);
+  const retainedCtxTab = useRetainedValue(ctxTab, ctxMenuPresence.mounted);
+  const ctxSession = retainedCtxTab
     ? (() => {
-        const panes = collectPanes(ctxTab.root);
-        const activePane = panes.find((p) => p.id === ctxTab.activePaneId) ?? panes[0];
+        const panes = collectPanes(retainedCtxTab.root);
+        const activePane = panes.find((p) => p.id === retainedCtxTab.activePaneId) ?? panes[0];
         return activePane ? sessions[activePane.sessionId] : undefined;
       })()
     : undefined;
@@ -277,12 +277,14 @@ export const TabBar: React.FC<TabBarProps> = ({
             }
           }}
         >
-          {tabs.map((tab) => {
+          {tabs.map((tab, tabIdx) => {
             const panes = collectPanes(tab.root);
             const activePane = panes.find((p) => p.id === tab.activePaneId) ?? panes[0];
             const info = activePane ? sessions[activePane.sessionId] : undefined;
             const status = info?.state ?? 'running';
             const isActive = tab.id === activeTabId;
+            const hasActiveTab = tabs.some((tb) => tb.id === activeTabId);
+            const isTabStop = isActive || (!hasActiveTab && tabIdx === 0);
             const displayTitle = tab.customTitle || tab.title;
             const envTag = tab.envTag;
             const dotClass =
@@ -305,6 +307,7 @@ export const TabBar: React.FC<TabBarProps> = ({
                 }}
                 role="tab"
                 aria-selected={isActive}
+                tabIndex={isTabStop ? 0 : -1}
                 draggable={editingTabId !== tab.id}
                 className={`tab-item ${isActive ? 'active' : ''} ${envTag === 'prod' ? 'is-env-prod' : ''} ${tab.pinned ? 'is-pinned' : ''} ${dragOverId === tab.id ? 'drag-over' : ''}`}
                 onDragStart={(e) => {
@@ -326,12 +329,15 @@ export const TabBar: React.FC<TabBarProps> = ({
                   e.preventDefault();
                   e.stopPropagation();
                   dropHandledRef.current = true;
-                  if (dragTabId && dragTabId !== tab.id) {
-                    onReorderTabs(dragTabId, tab.id);
+                  const droppedId = dragTabId;
+                  if (droppedId && droppedId !== tab.id) {
+                    onReorderTabs(droppedId, tab.id);
                   }
                   setDragTabId(null);
                   setDragOverId(null);
-                  onTabDragEnd?.(tab.id, true);
+                  if (droppedId) {
+                    onTabDragEnd?.(droppedId, true);
+                  }
                 }}
                 onDragEnd={() => {
                   const handled = dropHandledRef.current;
@@ -341,6 +347,48 @@ export const TabBar: React.FC<TabBarProps> = ({
                   onTabDragEnd?.(tab.id, handled);
                 }}
                 onClick={() => onSelectTab(tab.id)}
+                onKeyDown={(e) => {
+                  if (editingTabId === tab.id || e.target !== e.currentTarget) return;
+                  if (e.metaKey || e.ctrlKey) return;
+                  if (e.altKey && e.shiftKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+                    e.preventDefault();
+                    const delta = e.key === 'ArrowLeft' ? -1 : 1;
+                    const targetIdx = tabIdx + delta;
+                    if (targetIdx >= 0 && targetIdx < tabs.length) {
+                      onReorderTabs(tab.id, tabs[targetIdx].id);
+                      requestAnimationFrame(() => {
+                        tabElRefs.current.get(tab.id)?.focus();
+                      });
+                    }
+                    return;
+                  }
+                  if (e.altKey || e.shiftKey) return;
+                  if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+                    e.preventDefault();
+                    if (tabs.length <= 1) return;
+                    const delta = e.key === 'ArrowLeft' ? -1 : 1;
+                    const nextTab = tabs[(tabIdx + delta + tabs.length) % tabs.length];
+                    onSelectTab(nextTab.id);
+                    tabElRefs.current.get(nextTab.id)?.focus();
+                  } else if (e.key === 'Home') {
+                    e.preventDefault();
+                    const firstTab = tabs[0];
+                    if (firstTab) {
+                      onSelectTab(firstTab.id);
+                      tabElRefs.current.get(firstTab.id)?.focus();
+                    }
+                  } else if (e.key === 'End') {
+                    e.preventDefault();
+                    const lastTab = tabs[tabs.length - 1];
+                    if (lastTab) {
+                      onSelectTab(lastTab.id);
+                      tabElRefs.current.get(lastTab.id)?.focus();
+                    }
+                  } else if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onSelectTab(tab.id);
+                  }
+                }}
                 onMouseDown={(e) => {
                   // Middle-click closes tab (blocked on pinned tabs)
                   if (e.button === 1) {
@@ -505,6 +553,7 @@ export const TabBar: React.FC<TabBarProps> = ({
             type="button"
             className={`icon-btn ${presetsPos ? 'is-active' : ''}`}
             title={t('presets.title')}
+            onMouseDown={(e) => e.stopPropagation()}
             onClick={(e) => {
               e.stopPropagation();
               setCtxMenu(null);
@@ -565,11 +614,18 @@ export const TabBar: React.FC<TabBarProps> = ({
         </button>
       </div>
 
-      {presetsPos && onSavePreset && (
-        <div
-          className="ui-ctx-menu"
-          style={{ left: presetsPos.x, top: presetsPos.y, minWidth: 236 }}
-          onClick={(e) => e.stopPropagation()}
+      {presetsPresence.mounted && retainedPresetsPos && onSavePreset && (
+        <Drawer
+          open={Boolean(presetsPos && onSavePreset)}
+          externalPhase={presetsPresence.phase}
+          onClose={() => setPresetsPos(null)}
+          modal={false}
+          closeOnClickOutside
+          autoFocus={false}
+          restoreFocus={false}
+          ariaLabel={t('presets.title')}
+          className="ui-ctx-menu anim-popover"
+          style={{ left: retainedPresetsPos.x, top: retainedPresetsPos.y, minWidth: 236 }}
         >
           <button
             type="button"
@@ -612,21 +668,28 @@ export const TabBar: React.FC<TabBarProps> = ({
               </div>
             ))
           )}
-        </div>
+        </Drawer>
       )}
 
-      {ctxMenu && ctxTab && (
-        <div
-          className="ui-ctx-menu"
-          style={{ left: ctxMenu.x, top: ctxMenu.y }}
-          onClick={(e) => e.stopPropagation()}
+      {ctxMenuPresence.mounted && retainedCtxMenu && retainedCtxTab && (
+        <Drawer
+          open={Boolean(ctxMenu && ctxTab)}
+          externalPhase={ctxMenuPresence.phase}
+          onClose={() => setCtxMenu(null)}
+          modal={false}
+          closeOnClickOutside
+          autoFocus={false}
+          restoreFocus={false}
+          ariaLabel={retainedCtxTab.customTitle || retainedCtxTab.title}
+          className="ui-ctx-menu anim-popover"
+          style={{ left: retainedCtxMenu.x, top: retainedCtxMenu.y }}
         >
           <button
             type="button"
             className="ui-ctx-item"
             onClick={() => {
-              onSelectTab(ctxTab.id);
-              onSplitRight(ctxTab.id);
+              onSelectTab(retainedCtxTab.id);
+              onSplitRight(retainedCtxTab.id);
               setCtxMenu(null);
             }}
           >
@@ -637,8 +700,8 @@ export const TabBar: React.FC<TabBarProps> = ({
             type="button"
             className="ui-ctx-item"
             onClick={() => {
-              onSelectTab(ctxTab.id);
-              onSplitDown(ctxTab.id);
+              onSelectTab(retainedCtxTab.id);
+              onSplitDown(retainedCtxTab.id);
               setCtxMenu(null);
             }}
           >
@@ -649,7 +712,7 @@ export const TabBar: React.FC<TabBarProps> = ({
             type="button"
             className="ui-ctx-item"
             onClick={() => {
-              startRename(ctxTab);
+              startRename(retainedCtxTab);
               setCtxMenu(null);
             }}
           >
@@ -660,7 +723,7 @@ export const TabBar: React.FC<TabBarProps> = ({
               type="button"
               className="ui-ctx-item"
               onClick={() => {
-                onDuplicateTab(ctxTab.id);
+                onDuplicateTab(retainedCtxTab.id);
                 setCtxMenu(null);
               }}
             >
@@ -672,7 +735,7 @@ export const TabBar: React.FC<TabBarProps> = ({
               type="button"
               className="ui-ctx-item"
               onClick={() => {
-                onDetachTabToWindow(ctxTab.id);
+                onDetachTabToWindow(retainedCtxTab.id);
                 setCtxMenu(null);
               }}
             >
@@ -684,11 +747,11 @@ export const TabBar: React.FC<TabBarProps> = ({
               type="button"
               className="ui-ctx-item"
               onClick={() => {
-                onTogglePinTab(ctxTab.id);
+                onTogglePinTab(retainedCtxTab.id);
                 setCtxMenu(null);
               }}
             >
-              <span>{ctxTab.pinned ? t('tab.unpin') : t('tab.pin')}</span>
+              <span>{retainedCtxTab.pinned ? t('tab.unpin') : t('tab.pin')}</span>
             </button>
           )}
           {ctxSession?.kind === 'ssh' && ctxSession.hostId && onOpenSftpForTab && (
@@ -696,7 +759,7 @@ export const TabBar: React.FC<TabBarProps> = ({
               type="button"
               className="ui-ctx-item"
               onClick={() => {
-                onOpenSftpForTab(ctxTab.id);
+                onOpenSftpForTab(retainedCtxTab.id);
                 setCtxMenu(null);
               }}
             >
@@ -722,19 +785,19 @@ export const TabBar: React.FC<TabBarProps> = ({
               type="button"
               className="ui-ctx-item"
               onClick={() => {
-                onCloseOtherTabs(ctxTab.id);
+                onCloseOtherTabs(retainedCtxTab.id);
                 setCtxMenu(null);
               }}
             >
               <span>{t('tab.closeOthers')}</span>
             </button>
           )}
-          {onCloseTabsToRight && tabs.findIndex((tb) => tb.id === ctxTab.id) < tabs.length - 1 && (
+          {onCloseTabsToRight && tabs.findIndex((tb) => tb.id === retainedCtxTab.id) < tabs.length - 1 && (
             <button
               type="button"
               className="ui-ctx-item"
               onClick={() => {
-                onCloseTabsToRight(ctxTab.id);
+                onCloseTabsToRight(retainedCtxTab.id);
                 setCtxMenu(null);
               }}
             >
@@ -745,17 +808,17 @@ export const TabBar: React.FC<TabBarProps> = ({
             type="button"
             className="ui-ctx-item is-danger"
             onClick={() => {
-              if (ctxTab.pinned) {
-                onBlockedPinnedClose?.(ctxTab);
+              if (retainedCtxTab.pinned) {
+                onBlockedPinnedClose?.(retainedCtxTab);
               } else {
-                onCloseTab(ctxTab.id);
+                onCloseTab(retainedCtxTab.id);
               }
               setCtxMenu(null);
             }}
           >
             <span>{t('tab.close')}</span>
           </button>
-        </div>
+        </Drawer>
       )}
 
       {armedClose && (
