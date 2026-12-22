@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -146,18 +146,36 @@ import {
   getLensShortLabel,
 } from '../lib/commandBlocks';
 import { AutocompletePopup } from './AutocompletePopup';
-import { CommandLensCard } from './CommandLensCard';
-import { InlineSftpDrawer } from './InlineSftpDrawer';
-import { MediaPreviewModal } from './MediaPreviewModal';
 import { PathCompletionPopup } from './PathCompletionPopup';
-import { SftpEditorModal } from './SftpEditorModal';
-import {
-  TerminalLinkHoverCapsule,
-  TerminalLinkPopover,
-  type TerminalLinkHoverState,
-  type TerminalLinkPopoverData,
+import type {
+  TerminalLinkHoverState,
+  TerminalLinkPopoverData,
 } from './TerminalLinkPopover';
-import { TmuxDrawer } from './TmuxDrawer';
+
+const CommandLensCard = lazy(() =>
+  import('./CommandLensCard').then((m) => ({ default: m.CommandLensCard })),
+);
+const InlineSftpDrawer = lazy(() =>
+  import('./InlineSftpDrawer').then((m) => ({ default: m.InlineSftpDrawer })),
+);
+const MediaPreviewModal = lazy(() =>
+  import('./MediaPreviewModal').then((m) => ({ default: m.MediaPreviewModal })),
+);
+const SftpEditorModal = lazy(() =>
+  import('./SftpEditorModal').then((m) => ({ default: m.SftpEditorModal })),
+);
+const TerminalLinkHoverCapsule = lazy(() =>
+  import('./TerminalLinkPopover').then((m) => ({ default: m.TerminalLinkHoverCapsule })),
+);
+const TerminalLinkPopover = lazy(() =>
+  import('./TerminalLinkPopover').then((m) => ({ default: m.TerminalLinkPopover })),
+);
+const TmuxDrawer = lazy(() =>
+  import('./TmuxDrawer').then((m) => ({ default: m.TmuxDrawer })),
+);
+
+const EMPTY_CONNECTION_LOGS: ConnectionLogEntry[] = [];
+const EMPTY_COMMAND_BLOCKS: CommandBlock[] = [];
 
 export interface TerminalPaneHandle {
   focus: () => void;
@@ -269,12 +287,12 @@ function statBarTone(pct: number | null): string {
   return 'ok';
 }
 
-export const TerminalPane: React.FC<TerminalPaneProps> = ({
+const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
   paneId,
   sessionId,
   sessionInfo,
-  connectionLogs = [],
-  commandBlocks = [],
+  connectionLogs = EMPTY_CONNECTION_LOGS,
+  commandBlocks = EMPTY_COMMAND_BLOCKS,
   isTabActive,
   isPaneFocused,
   isSplitPane = false,
@@ -1503,10 +1521,12 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     { exitMs: 160, reduceMotion: settings.appearance.reduceMotion },
   );
 
-  const highlightRulesRef = useRef(
-    compileHighlightRules(settings.highlight, sessionInfo?.hostId),
+  const compiledHighlightRules = useMemo(
+    () => compileHighlightRules(settings.highlight, sessionInfo?.hostId),
+    [settings.highlight, sessionInfo?.hostId],
   );
-  highlightRulesRef.current = compileHighlightRules(settings.highlight, sessionInfo?.hostId);
+  const highlightRulesRef = useRef(compiledHighlightRules);
+  highlightRulesRef.current = compiledHighlightRules;
 
   const blockLinesRef = useRef<Map<string, { start: number; end?: number }>>(new Map());
 
@@ -4131,231 +4151,243 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       )}
 
       {linkHoverPresence.mounted && retainedLinkHover && (
-        <TerminalLinkHoverCapsule
-          hover={retainedLinkHover}
-          phase={linkHoverPresence.phase}
-          t={t}
-        />
+        <Suspense fallback={null}>
+          <TerminalLinkHoverCapsule
+            hover={retainedLinkHover}
+            phase={linkHoverPresence.phase}
+            t={t}
+          />
+        </Suspense>
       )}
 
       {linkPopoverPresence.mounted && retainedLinkPopover && (
-        <TerminalLinkPopover
-          open={Boolean(linkPopover)}
-          phase={linkPopoverPresence.phase}
-          data={retainedLinkPopover}
-          isSsh={isSsh}
-          privateMode={Boolean(sessionInfo?.privateMode)}
-          protectionMode={protectionMode}
-          canCd={canSafeCdNow()}
-          t={t}
-          onClose={() => {
-            linkStatSeqRef.current += 1;
-            setLinkPopover(null);
-          }}
-          onOpenBrowser={(url) => {
-            void openExternalUrl(url).catch((err) => {
-              onNotifyRef.current?.((err as FlipErrorPayload)?.detail || String(err), 'danger');
-            });
-          }}
-          onForwardAndOpen={handleLinkForwardAndOpen}
-          onCopyText={(text) => {
-            void clipboardWriteText(text);
-            onNotifyRef.current?.(t('link.copied'), 'ok');
-          }}
-          onPreviewReadOnly={(resolvedPath, line, col) => {
-            setLinkPreviewModal({
-              mode: isSsh ? 'session-preview' : 'local-preview',
-              path: resolvedPath,
-              line,
-              col,
-            });
-          }}
-          onPreviewMedia={(resolvedPath, kind, sizeBytes) => {
-            setMediaPreviewModal({
-              path: resolvedPath,
-              kind,
-              expectedSizeBytes: sizeBytes ?? null,
-            });
-          }}
-          onPreviewAndEdit={(resolvedPath, line) => {
-            const clean = resolvedPath.replace(/\/+$/, '');
-            const idx = clean.lastIndexOf('/');
-            const parentDir = idx <= 0 ? '/' : clean.slice(0, idx);
-            const fileName = idx <= 0 ? clean.replace(/^\//, '') : clean.slice(idx + 1);
-            setTimelineOpen(false);
-            setLogsOpen(false);
-            setTmuxDrawerOpen(false);
-            setInlineSftpNav((prev) => ({
-              navSeq: prev.navSeq + 1,
-              targetPath: parentDir,
-              highlightFileName: fileName,
-              initialEditPath: resolvedPath,
-              initialEditLine: line ?? null,
-            }));
-            setInlineSftpOpen(true);
-          }}
-          onLocateInSftp={(targetDir, highlightFileName) => {
-            setTimelineOpen(false);
-            setLogsOpen(false);
-            setTmuxDrawerOpen(false);
-            setInlineSftpNav((prev) => ({
-              navSeq: prev.navSeq + 1,
-              targetPath: targetDir,
-              highlightFileName: highlightFileName ?? null,
-              initialEditPath: null,
-              initialEditLine: null,
-            }));
-            setInlineSftpOpen(true);
-          }}
-          onDownloadRemote={handleLinkDownloadRemote}
-          onCdDirectory={(resolvedPath) => {
-            void sendTerminalCd(sessionId, resolvedPath).catch((err) => {
-              onNotifyRef.current?.((err as FlipErrorPayload)?.detail || String(err), 'warn');
-            });
-            termRef.current?.focus();
-          }}
-          onRevealLocal={(resolvedPath) => {
-            void revealInFinder(resolvedPath).catch((err) => {
-              onNotifyRef.current?.((err as FlipErrorPayload)?.detail || String(err), 'danger');
-            });
-          }}
-          onOpenLocalSafe={(resolvedPath) => {
-            void openLocalFileSafe(resolvedPath).catch((err) => {
-              onNotifyRef.current?.((err as FlipErrorPayload)?.detail || String(err), 'warn');
-            });
-          }}
-        />
+        <Suspense fallback={null}>
+          <TerminalLinkPopover
+            open={Boolean(linkPopover)}
+            phase={linkPopoverPresence.phase}
+            data={retainedLinkPopover}
+            isSsh={isSsh}
+            privateMode={Boolean(sessionInfo?.privateMode)}
+            protectionMode={protectionMode}
+            canCd={canSafeCdNow()}
+            t={t}
+            onClose={() => {
+              linkStatSeqRef.current += 1;
+              setLinkPopover(null);
+            }}
+            onOpenBrowser={(url) => {
+              void openExternalUrl(url).catch((err) => {
+                onNotifyRef.current?.((err as FlipErrorPayload)?.detail || String(err), 'danger');
+              });
+            }}
+            onForwardAndOpen={handleLinkForwardAndOpen}
+            onCopyText={(text) => {
+              void clipboardWriteText(text);
+              onNotifyRef.current?.(t('link.copied'), 'ok');
+            }}
+            onPreviewReadOnly={(resolvedPath, line, col) => {
+              setLinkPreviewModal({
+                mode: isSsh ? 'session-preview' : 'local-preview',
+                path: resolvedPath,
+                line,
+                col,
+              });
+            }}
+            onPreviewMedia={(resolvedPath, kind, sizeBytes) => {
+              setMediaPreviewModal({
+                path: resolvedPath,
+                kind,
+                expectedSizeBytes: sizeBytes ?? null,
+              });
+            }}
+            onPreviewAndEdit={(resolvedPath, line) => {
+              const clean = resolvedPath.replace(/\/+$/, '');
+              const idx = clean.lastIndexOf('/');
+              const parentDir = idx <= 0 ? '/' : clean.slice(0, idx);
+              const fileName = idx <= 0 ? clean.replace(/^\//, '') : clean.slice(idx + 1);
+              setTimelineOpen(false);
+              setLogsOpen(false);
+              setTmuxDrawerOpen(false);
+              setInlineSftpNav((prev) => ({
+                navSeq: prev.navSeq + 1,
+                targetPath: parentDir,
+                highlightFileName: fileName,
+                initialEditPath: resolvedPath,
+                initialEditLine: line ?? null,
+              }));
+              setInlineSftpOpen(true);
+            }}
+            onLocateInSftp={(targetDir, highlightFileName) => {
+              setTimelineOpen(false);
+              setLogsOpen(false);
+              setTmuxDrawerOpen(false);
+              setInlineSftpNav((prev) => ({
+                navSeq: prev.navSeq + 1,
+                targetPath: targetDir,
+                highlightFileName: highlightFileName ?? null,
+                initialEditPath: null,
+                initialEditLine: null,
+              }));
+              setInlineSftpOpen(true);
+            }}
+            onDownloadRemote={handleLinkDownloadRemote}
+            onCdDirectory={(resolvedPath) => {
+              void sendTerminalCd(sessionId, resolvedPath).catch((err) => {
+                onNotifyRef.current?.((err as FlipErrorPayload)?.detail || String(err), 'warn');
+              });
+              termRef.current?.focus();
+            }}
+            onRevealLocal={(resolvedPath) => {
+              void revealInFinder(resolvedPath).catch((err) => {
+                onNotifyRef.current?.((err as FlipErrorPayload)?.detail || String(err), 'danger');
+              });
+            }}
+            onOpenLocalSafe={(resolvedPath) => {
+              void openLocalFileSafe(resolvedPath).catch((err) => {
+                onNotifyRef.current?.((err as FlipErrorPayload)?.detail || String(err), 'warn');
+              });
+            }}
+          />
+        </Suspense>
       )}
 
       {linkPreviewModal && (
-        <SftpEditorModal
-          mode={linkPreviewModal.mode}
-          sessionId={sessionId}
-          remotePath={linkPreviewModal.path}
-          readOnly={true}
-          initialLine={linkPreviewModal.line ?? null}
-          initialCol={linkPreviewModal.col ?? null}
-          protectionMode={protectionMode}
-          t={t}
-          onClose={() => setLinkPreviewModal(null)}
-        />
+        <Suspense fallback={null}>
+          <SftpEditorModal
+            mode={linkPreviewModal.mode}
+            sessionId={sessionId}
+            remotePath={linkPreviewModal.path}
+            readOnly={true}
+            initialLine={linkPreviewModal.line ?? null}
+            initialCol={linkPreviewModal.col ?? null}
+            protectionMode={protectionMode}
+            t={t}
+            onClose={() => setLinkPreviewModal(null)}
+          />
+        </Suspense>
       )}
 
       {mediaPreviewModal && (
-        <MediaPreviewModal
-          sessionId={sessionId}
-          path={mediaPreviewModal.path}
-          initialMediaKind={mediaPreviewModal.kind}
-          isSsh={isSsh}
-          privateMode={Boolean(sessionInfo?.privateMode)}
-          expectedSizeBytes={mediaPreviewModal.expectedSizeBytes ?? null}
-          t={t}
-          onClose={() => {
-            setMediaPreviewModal(null);
-            termRef.current?.focus();
-          }}
-          onCopyPath={(resolvedPath) => {
-            void clipboardWriteText(resolvedPath);
-            onNotifyRef.current?.(t('link.copied'), 'ok');
-          }}
-          onRevealLocal={
-            !isSsh
-              ? (resolvedPath) => {
-                  void revealInFinder(resolvedPath).catch((err) => {
-                    onNotifyRef.current?.((err as FlipErrorPayload)?.detail || String(err), 'danger');
-                  });
-                }
-              : undefined
-          }
-          onOpenLocalSafe={
-            !isSsh
-              ? (resolvedPath) => {
-                  void openLocalFileSafe(resolvedPath).catch((err) => {
-                    onNotifyRef.current?.((err as FlipErrorPayload)?.detail || String(err), 'warn');
-                  });
-                }
-              : undefined
-          }
-          onLocateInSftp={
-            isSsh
-              ? (targetDir, highlightFileName) => {
-                  setTimelineOpen(false);
-                  setLogsOpen(false);
-                  setTmuxDrawerOpen(false);
-                  setInlineSftpNav((prev) => ({
-                    navSeq: prev.navSeq + 1,
-                    targetPath: targetDir,
-                    highlightFileName: highlightFileName ?? null,
-                    initialEditPath: null,
-                    initialEditLine: null,
-                  }));
-                  setInlineSftpOpen(true);
-                }
-              : undefined
-          }
-          onDownloadRemote={isSsh ? handleLinkDownloadRemote : undefined}
-          onViewSvgSource={(resolvedPath) => {
-            setLinkPreviewModal({
-              mode: isSsh ? 'session-preview' : 'local-preview',
-              path: resolvedPath,
-            });
-          }}
-        />
+        <Suspense fallback={null}>
+          <MediaPreviewModal
+            sessionId={sessionId}
+            path={mediaPreviewModal.path}
+            initialMediaKind={mediaPreviewModal.kind}
+            isSsh={isSsh}
+            privateMode={Boolean(sessionInfo?.privateMode)}
+            expectedSizeBytes={mediaPreviewModal.expectedSizeBytes ?? null}
+            t={t}
+            onClose={() => {
+              setMediaPreviewModal(null);
+              termRef.current?.focus();
+            }}
+            onCopyPath={(resolvedPath) => {
+              void clipboardWriteText(resolvedPath);
+              onNotifyRef.current?.(t('link.copied'), 'ok');
+            }}
+            onRevealLocal={
+              !isSsh
+                ? (resolvedPath) => {
+                    void revealInFinder(resolvedPath).catch((err) => {
+                      onNotifyRef.current?.((err as FlipErrorPayload)?.detail || String(err), 'danger');
+                    });
+                  }
+                : undefined
+            }
+            onOpenLocalSafe={
+              !isSsh
+                ? (resolvedPath) => {
+                    void openLocalFileSafe(resolvedPath).catch((err) => {
+                      onNotifyRef.current?.((err as FlipErrorPayload)?.detail || String(err), 'warn');
+                    });
+                  }
+                : undefined
+            }
+            onLocateInSftp={
+              isSsh
+                ? (targetDir, highlightFileName) => {
+                    setTimelineOpen(false);
+                    setLogsOpen(false);
+                    setTmuxDrawerOpen(false);
+                    setInlineSftpNav((prev) => ({
+                      navSeq: prev.navSeq + 1,
+                      targetPath: targetDir,
+                      highlightFileName: highlightFileName ?? null,
+                      initialEditPath: null,
+                      initialEditLine: null,
+                    }));
+                    setInlineSftpOpen(true);
+                  }
+                : undefined
+            }
+            onDownloadRemote={isSsh ? handleLinkDownloadRemote : undefined}
+            onViewSvgSource={(resolvedPath) => {
+              setLinkPreviewModal({
+                mode: isSsh ? 'session-preview' : 'local-preview',
+                path: resolvedPath,
+              });
+            }}
+          />
+        </Suspense>
       )}
 
       {inlineSftpPresence.mounted && isSsh && sessionInfo?.hostId && (
-        <InlineSftpDrawer
-          hostId={sessionInfo.hostId}
-          sessionId={sessionId}
-          remoteCwd={sessionInfo.cwd}
-          targetPath={inlineSftpNav.targetPath}
-          highlightFileName={inlineSftpNav.highlightFileName}
-          initialEditPath={inlineSftpNav.initialEditPath}
-          initialEditLine={inlineSftpNav.initialEditLine}
-          navSeq={inlineSftpNav.navSeq}
-          protectionMode={protectionMode}
-          phase={inlineSftpPresence.phase}
-          t={t}
-          onPopOutFull={() => {
-            setInlineSftpOpen(false);
-            onOpenSftp?.(sessionInfo.hostId!, sessionId, sessionInfo.cwd);
-          }}
-          onNotify={onNotify}
-          onClose={() => {
-            setInlineSftpOpen(false);
-            setInlineSftpNav((prev) => ({
-              navSeq: prev.navSeq,
-              targetPath: null,
-              highlightFileName: null,
-              initialEditPath: null,
-              initialEditLine: null,
-            }));
-          }}
-        />
+        <Suspense fallback={null}>
+          <InlineSftpDrawer
+            hostId={sessionInfo.hostId}
+            sessionId={sessionId}
+            remoteCwd={sessionInfo.cwd}
+            targetPath={inlineSftpNav.targetPath}
+            highlightFileName={inlineSftpNav.highlightFileName}
+            initialEditPath={inlineSftpNav.initialEditPath}
+            initialEditLine={inlineSftpNav.initialEditLine}
+            navSeq={inlineSftpNav.navSeq}
+            protectionMode={protectionMode}
+            phase={inlineSftpPresence.phase}
+            t={t}
+            onPopOutFull={() => {
+              setInlineSftpOpen(false);
+              onOpenSftp?.(sessionInfo.hostId!, sessionId, sessionInfo.cwd);
+            }}
+            onNotify={onNotify}
+            onClose={() => {
+              setInlineSftpOpen(false);
+              setInlineSftpNav((prev) => ({
+                navSeq: prev.navSeq,
+                targetPath: null,
+                highlightFileName: null,
+                initialEditPath: null,
+                initialEditLine: null,
+              }));
+            }}
+          />
+        </Suspense>
       )}
 
       {tmuxDrawerPresence.mounted && (sessionInfo?.hostId || pendingTmuxRestore?.hostId) && (
-        <TmuxDrawer
-          mode="drawer"
-          hostId={(sessionInfo?.hostId ?? pendingTmuxRestore?.hostId)!}
-          hostLabel={sessionInfo?.title ?? pendingTmuxRestore?.hostLabel ?? undefined}
-          sourceSessionId={isSsh && sessionInfo?.hostId && sessionInfo.state === 'running' ? sessionId : null}
-          sourcePrivateMode={Boolean(sessionInfo?.privateMode)}
-          socketName={sessionInfo?.tmuxBinding?.socketName ?? pendingTmuxRestore?.socketName ?? null}
-          phase={tmuxDrawerPresence.phase}
-          t={t}
-          isZh={settings.appearance.language !== 'en'}
-          onAttachSession={(hid, attach, opts) => {
-            setTmuxDrawerOpen(false);
-            onOpenTmuxAttach?.(hid, attach, opts);
-          }}
-          onFocusExistingSession={(sid) => {
-            setTmuxDrawerOpen(false);
-            onFocusExistingSession?.(sid);
-          }}
-          onNotify={onNotify}
-          onClose={() => setTmuxDrawerOpen(false)}
-        />
+        <Suspense fallback={null}>
+          <TmuxDrawer
+            mode="drawer"
+            hostId={(sessionInfo?.hostId ?? pendingTmuxRestore?.hostId)!}
+            hostLabel={sessionInfo?.title ?? pendingTmuxRestore?.hostLabel ?? undefined}
+            sourceSessionId={isSsh && sessionInfo?.hostId && sessionInfo.state === 'running' ? sessionId : null}
+            sourcePrivateMode={Boolean(sessionInfo?.privateMode)}
+            socketName={sessionInfo?.tmuxBinding?.socketName ?? pendingTmuxRestore?.socketName ?? null}
+            phase={tmuxDrawerPresence.phase}
+            t={t}
+            isZh={settings.appearance.language !== 'en'}
+            onAttachSession={(hid, attach, opts) => {
+              setTmuxDrawerOpen(false);
+              onOpenTmuxAttach?.(hid, attach, opts);
+            }}
+            onFocusExistingSession={(sid) => {
+              setTmuxDrawerOpen(false);
+              onFocusExistingSession?.(sid);
+            }}
+            onNotify={onNotify}
+            onClose={() => setTmuxDrawerOpen(false)}
+          />
+        </Suspense>
       )}
 
       {timelinePresence.mounted && (
@@ -4724,24 +4756,26 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       )}
 
       {lensCardBlockId && (
-        <CommandLensCard
-          sessionId={sessionId}
-          detail={lensCardDetail}
-          loading={lensCardLoading}
-          fallbackRawText={extractBlockOutputWithMeta(lensCardBlockId).text}
-          t={t}
-          onNotify={onNotify}
-          onFaultHandoff={
-            onFaultHandoff || onExplainError
-              ? (blockId) => void handleBlockFaultHandoff(blockId, lensCardDetail?.block)
-              : undefined
-          }
-          onCopyFaultContext={(blockId) => void handleCopyBlockFaultContext(blockId)}
-          onClose={() => {
-            setLensCardBlockId(null);
-            setLensCardDetail(null);
-          }}
-        />
+        <Suspense fallback={null}>
+          <CommandLensCard
+            sessionId={sessionId}
+            detail={lensCardDetail}
+            loading={lensCardLoading}
+            fallbackRawText={extractBlockOutputWithMeta(lensCardBlockId).text}
+            t={t}
+            onNotify={onNotify}
+            onFaultHandoff={
+              onFaultHandoff || onExplainError
+                ? (blockId) => void handleBlockFaultHandoff(blockId, lensCardDetail?.block)
+                : undefined
+            }
+            onCopyFaultContext={(blockId) => void handleCopyBlockFaultContext(blockId)}
+            onClose={() => {
+              setLensCardBlockId(null);
+              setLensCardDetail(null);
+            }}
+          />
+        </Suspense>
       )}
 
       {latestCompletedLensBlock &&
@@ -5546,3 +5580,6 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     </div>
   );
 };
+
+export const TerminalPane = React.memo(TerminalPaneInner);
+TerminalPane.displayName = 'TerminalPane';

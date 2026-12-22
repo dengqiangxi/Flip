@@ -16,7 +16,7 @@ import {
 import type { CommandHistoryRecord, EnvTag, LiveBlockSearchHit } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import { parsePaletteQuery } from '../lib/paletteSearch';
-import { useAnimatedPresence } from '../lib/useAnimatedPresence';
+import { useAnimatedPresence, useRetainedValue } from '../lib/useAnimatedPresence';
 import { Dialog } from './ui/Dialog';
 
 export type PaletteCategory =
@@ -240,6 +240,10 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     return () => window.clearTimeout(timer);
   }, [open, onSearchLiveBlocks, parsed.mode, parsed.term]);
 
+  const presence = useAnimatedPresence(open, { exitMs: 140 });
+  const isExiting = !open || presence.phase === 'exiting';
+  const effectiveCommands = useRetainedValue(open ? commands : null, presence.mounted) ?? commands;
+
   const groupedAndFlat = useMemo(() => {
     const { mode, term } = parsed;
     const ql = term.toLowerCase();
@@ -279,7 +283,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     }
 
     if (mode !== 'history' && mode !== 'live_block') {
-      for (const cmd of commands) {
+      for (const cmd of effectiveCommands) {
         const cat: PaletteCategory =
           cmd.category ??
           (cmd.id.startsWith('pane-')
@@ -397,7 +401,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       sections.push({ category: cat, items: indexed });
     }
     return { sections, flat };
-  }, [commands, hostLabelsById, parsed, historyHits, liveBlockHits, onQuickConnect, onSelectHistory, onSelectLiveBlock, t]);
+  }, [effectiveCommands, hostLabelsById, parsed, historyHits, liveBlockHits, onQuickConnect, onSelectHistory, onSelectLiveBlock, t]);
 
   useEffect(() => {
     if (open) {
@@ -418,9 +422,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   useEffect(() => {
     activeRowRef.current?.scrollIntoView({ block: 'nearest' });
   }, [selectedIdx]);
-
-  const presence = useAnimatedPresence(open, { exitMs: 140 });
-  const isExiting = !open || presence.phase === 'exiting';
 
   if (!presence.mounted) return null;
 
