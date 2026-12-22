@@ -210,6 +210,57 @@ export const IconButton: React.FC<IconButtonProps> = ({
   </button>
 );
 
+export type InlineBannerTone = 'error' | 'warn' | 'info';
+
+export interface InlineBannerProps extends React.HTMLAttributes<HTMLDivElement> {
+  tone?: InlineBannerTone;
+  /** Optional decorative icon rendered with aria-hidden="true". */
+  icon?: React.ReactNode;
+  /**
+   * Suppresses live-region semantics when the same event is already announced
+   * by a ToastStack alert.
+   */
+  silent?: boolean;
+  children: React.ReactNode;
+}
+
+const DEFAULT_BANNER_CLASS: Record<InlineBannerTone, string> = {
+  error: 'error-banner',
+  warn: 'warn-box',
+  info: 'info-banner',
+};
+
+export const InlineBanner: React.FC<InlineBannerProps> = ({
+  tone = 'warn',
+  icon,
+  silent = false,
+  className,
+  children,
+  role,
+  'aria-live': ariaLive,
+  'aria-atomic': ariaAtomic,
+  ...rest
+}) => {
+  const resolvedRole = silent ? role : (role ?? (tone === 'error' ? 'alert' : 'status'));
+  const resolvedLive = silent
+    ? ariaLive
+    : (ariaLive ?? (tone === 'error' ? 'assertive' : 'polite'));
+  const resolvedAtomic = silent ? ariaAtomic : (ariaAtomic ?? 'true');
+
+  return (
+    <div
+      role={resolvedRole}
+      aria-live={resolvedLive}
+      aria-atomic={resolvedAtomic}
+      className={className ?? DEFAULT_BANNER_CLASS[tone]}
+      {...rest}
+    >
+      {icon ? markDecorativeIcons(icon) : null}
+      {children}
+    </div>
+  );
+};
+
 export interface ToastMessage {
   id: string;
   text: string;

@@ -1,3 +1,4 @@
+import { ignoreRowKey } from '../lib/inputHygiene';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
@@ -1105,7 +1106,7 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
                       onFocus={() => setFocusedRowKey(rowKey)}
                       onClick={() => void loadGroup(g)}
                       onKeyDown={(e) => {
-                        if (e.target !== e.currentTarget) return;
+                        if (e.target !== e.currentTarget || ignoreRowKey(e.nativeEvent)) return;
                         if (e.key === 'Enter' || e.key === ' ') {
                           e.preventDefault();
                           void loadGroup(g);
@@ -1250,7 +1251,7 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
                                 onFocus={() => setFocusedRowKey(subKey)}
                                 onClick={() => void loadLog(pane)}
                                 onKeyDown={(e) => {
-                                  if (e.target !== e.currentTarget) return;
+                                  if (e.target !== e.currentTarget || ignoreRowKey(e.nativeEvent)) return;
                                   if (e.key === 'Enter' || e.key === ' ') {
                                     e.preventDefault();
                                     void loadLog(pane);
@@ -1324,7 +1325,7 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
                     onFocus={() => setFocusedRowKey(rowKey)}
                     onClick={() => void loadLog(log)}
                     onKeyDown={(e) => {
-                      if (e.target !== e.currentTarget) return;
+                      if (e.target !== e.currentTarget || ignoreRowKey(e.nativeEvent)) return;
                       if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault();
                         void loadLog(log);
@@ -1476,7 +1477,7 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
               <span>{t('logs.replay')}</span>
             </button>
             <select
-              className="inline-select"
+              className="ui-select"
               aria-label={`${t('logs.play')} (${speed}x)`}
               value={speed}
               onChange={(e) => setSpeed(Number(e.target.value))}

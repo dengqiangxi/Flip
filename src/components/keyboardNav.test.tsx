@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import React, { useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, waitFor, within } from '@testing-library/react';
 import { createTranslator } from '../lib/i18n';
 import * as ipc from '../lib/ipc';
 import type {
@@ -681,11 +681,46 @@ describe('Keyboard navigation standardization', () => {
     });
   });
 
+  it('keeps the host delete dialog open for retry after a failed request', async () => {
+    vi.spyOn(ipc, 'resolveHostConfig').mockRejectedValue(new Error('No inspector preview'));
+    const remove = vi.spyOn(ipc, 'deleteHost')
+      .mockRejectedValueOnce({ detail: 'Host is busy' })
+      .mockResolvedValueOnce(undefined);
+    const hosts = [makeHost('h1', 'Alpha Server')];
+    const { getByRole, queryByRole, container } = render(
+      <HostsView
+        hosts={hosts}
+        groups={[]}
+        sshKeys={[]}
+        identities={[]}
+        hostChains={[]}
+        snippets={[]}
+        lastQuickConnect={null}
+        t={t}
+        onConnectHost={vi.fn()}
+        onOpenSftpHost={vi.fn()}
+        onQuickConnect={vi.fn()}
+        onDismissQuickBanner={vi.fn()}
+        onRefresh={vi.fn()}
+      />,
+    );
+    fireEvent.click(container.querySelector('.host-row-item')!);
+    fireEvent.click(getByRole('button', { name: t('hosts.delete') }));
+    const dialog = within(getByRole('alertdialog'));
+    const confirm = dialog.getByRole('button', { name: t('hosts.delete') });
+    fireEvent.click(confirm);
+    await waitFor(() => expect(dialog.getByRole('alert').textContent).toBe('Host is busy'));
+    fireEvent.click(confirm);
+    await waitFor(() => expect(queryByRole('alertdialog')).toBeNull());
+    expect(remove).toHaveBeenCalledTimes(2);
+    expect(remove).toHaveBeenLastCalledWith('h1');
+  });
+
   it('HostsView supports host row keyboard navigation, scrollIntoView, and suppresses keys when modals open', async () => {
     const hosts = [makeHost('h1', 'Alpha Server'), makeHost('h2', 'Beta Server')];
     const onConnectHost = vi.fn();
 
-    const { container } = render(
+    const { container, getByRole, getByLabelText, getByText, queryByRole } = render(
       <HostsView
         hosts={hosts}
         groups={[]}
@@ -717,11 +752,27 @@ describe('Keyboard navigation standardization', () => {
     // Enter on focused host row connects
     fireEvent.keyDown(rows[1], { key: 'Enter' });
     expect(onConnectHost).toHaveBeenCalledWith(hosts[1]);
+    fireEvent.keyDown(rows[1], { key: 'Enter', repeat: true });
+    fireEvent.keyDown(rows[1], { key: 'Enter', isComposing: true });
+    fireEvent.keyDown(rows[1], { key: 'Enter', metaKey: true });
+    expect(onConnectHost).toHaveBeenCalledTimes(1);
 
     // Window keydown also scrolls into view
     scrollIntoViewSpy.mockClear();
     fireEvent.keyDown(window, { key: 'ArrowUp' });
     expect(scrollIntoViewSpy).toHaveBeenCalledWith({ block: 'nearest' });
+
+    fireEvent.click(getByRole('button', { name: '+ ' + t('hosts.newHost') }));
+    const address = getByLabelText(t('hosts.address')) as HTMLInputElement;
+    fireEvent.change(address, { target: { value: 'example.test' } });
+    fireEvent.keyDown(window, { key: 'Enter' });
+    expect(onConnectHost).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(window, { key: 'Escape' });
+    fireEvent.click(getByText(t('dialog.keepEditing')));
+    expect(address.value).toBe('example.test');
+    fireEvent.change(address, { target: { value: '' } });
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(queryByRole('dialog')).toBeNull();
   });
 
   it('InlineSftpDrawer supports arrow navigation, Enter, Backspace, and keyboard-activatable directory name', async () => {

@@ -3,7 +3,7 @@ import { afterEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { cleanup, fireEvent, render } from '@testing-library/react';
 import axe from 'axe-core';
 import type { IconButtonProps, SwitchProps } from './Controls';
-import { FormField, IconButton, Segmented, SettingRow, Switch } from './Controls';
+import { FormField, IconButton, InlineBanner, Segmented, SettingRow, Switch } from './Controls';
 
 afterEach(() => {
   cleanup();
@@ -116,6 +116,42 @@ describe('Shared UI primitives accessibility', () => {
 
     const results = await runA11yRules(container);
     expect(results.violations).toEqual([]);
+  });
+
+  it('InlineBanner sets alert/status roles, aria-live, hides decorative icons, and supports silent mode', async () => {
+    const { container, getByRole, queryByRole, rerender } = render(
+      <InlineBanner
+        tone="error"
+        className="error-banner"
+        icon={<svg data-testid="banner-icon" viewBox="0 0 16 16" />}
+      >
+        <span>Connection failed</span>
+      </InlineBanner>,
+    );
+
+    const alertEl = getByRole('alert');
+    expect(alertEl.getAttribute('aria-live')).toBe('assertive');
+    expect(alertEl.getAttribute('aria-atomic')).toBe('true');
+    expect(alertEl.className).toBe('error-banner');
+    expect(alertEl.querySelector('svg')?.getAttribute('aria-hidden')).toBe('true');
+    expect((await runA11yRules(container)).violations).toEqual([]);
+
+    rerender(
+      <InlineBanner tone="warn" className="warn-box">
+        <span>Careful on PROD</span>
+      </InlineBanner>,
+    );
+    const statusEl = getByRole('status');
+    expect(statusEl.getAttribute('aria-live')).toBe('polite');
+    expect(statusEl.className).toBe('warn-box');
+
+    rerender(
+      <InlineBanner tone="error" silent={true} className="error-banner">
+        <span>Already announced via toast</span>
+      </InlineBanner>,
+    );
+    expect(queryByRole('alert')).toBeNull();
+    expect(queryByRole('status')).toBeNull();
   });
 
   it('enforces accessible name props at compile time', () => {

@@ -1,3 +1,4 @@
+import { ignoreRowKey } from '../lib/inputHygiene';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowUp,
@@ -33,7 +34,8 @@ import type {
   TempProtectionUnlockStatus,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
-import { Dialog } from './ui/Dialog';
+import { Dialog, Drawer } from './ui/Dialog';
+import { useAnimatedPresence, useRetainedValue } from '../lib/useAnimatedPresence';
 import {
   getSftpTempUnlock,
   grantSftpTempUnlock,
@@ -65,7 +67,7 @@ import {
   sftpUploadPath,
 } from '../lib/ipc';
 import { SftpEditorModal } from './SftpEditorModal';
-import { IconButton } from './ui/Controls';
+import { IconButton, InlineBanner } from './ui/Controls';
 
 interface SftpViewProps {
   hosts: HostRecord[];
@@ -179,16 +181,9 @@ export const SftpView: React.FC<SftpViewProps> = ({
   useEffect(() => {
     if (!remoteRowMenu) return;
     const close = () => setRemoteRowMenu(null);
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') close();
-    };
-    window.addEventListener('click', close);
     window.addEventListener('blur', close);
-    window.addEventListener('keydown', onKey);
     return () => {
-      window.removeEventListener('click', close);
       window.removeEventListener('blur', close);
-      window.removeEventListener('keydown', onKey);
     };
   }, [remoteRowMenu]);
 
@@ -198,6 +193,10 @@ export const SftpView: React.FC<SftpViewProps> = ({
   const [remoteFocusedIdx, setRemoteFocusedIdx] = useState(0);
   const remoteRowRefs = useRef<Array<HTMLDivElement | null>>([]);
   const activeSftp = sftpSessions.find((s) => s.sftpId === activeSftpId) ?? null;
+  const remoteRowMenuPresence = useAnimatedPresence(Boolean(remoteRowMenu && activeSftp), {
+    exitMs: 140,
+  });
+  const retainedRemoteRowMenu = useRetainedValue(remoteRowMenu, remoteRowMenuPresence.mounted);
   const activeSftpHost = activeSftp?.hostId
     ? (hosts.find((h) => h.id === activeSftp.hostId) ?? null)
     : null;
@@ -1064,7 +1063,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
         </div>
         <div className="entity-toolbar">
           <select
-            className="inline-select"
+            className="ui-select"
             aria-label={t('sftp.connectHost')}
             value={selectedHostId}
             onChange={(e) => setSelectedHostId(e.target.value)}
@@ -1116,7 +1115,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
                     void refreshRemote(s.sftpId, s.cwd);
                   }}
                   onKeyDown={(e) => {
-                    if (e.target !== e.currentTarget) return;
+                    if (e.target !== e.currentTarget || ignoreRowKey(e.nativeEvent)) return;
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
                       setActiveSftpId(s.sftpId);
@@ -1329,7 +1328,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
                     if (entry.isDir) void refreshLocal(entry.path);
                   }}
                   onKeyDown={(e) => {
-                    if (e.target !== e.currentTarget) return;
+                    if (e.target !== e.currentTarget || ignoreRowKey(e.nativeEvent)) return;
                     if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
                       e.preventDefault();
                       if (localEntries.length === 0) return;
@@ -1591,7 +1590,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
                       }
                     }}
                     onKeyDown={(e) => {
-                      if (e.target !== e.currentTarget) return;
+                      if (e.target !== e.currentTarget || ignoreRowKey(e.nativeEvent)) return;
                       if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
                         e.preventDefault();
                         if (remoteEntries.length === 0) return;
@@ -1696,31 +1695,38 @@ export const SftpView: React.FC<SftpViewProps> = ({
         </section>
       </div>
 
-      {remoteRowMenu && activeSftp && (
-        <div
-          className="ui-ctx-menu"
-          style={{ left: remoteRowMenu.x, top: remoteRowMenu.y, minWidth: 184 }}
-          onClick={(e) => e.stopPropagation()}
+      {remoteRowMenuPresence.mounted && retainedRemoteRowMenu && activeSftp && (
+        <Drawer
+          open={Boolean(remoteRowMenu && activeSftp)}
+          externalPhase={remoteRowMenuPresence.phase}
+          onClose={() => setRemoteRowMenu(null)}
+          modal={false}
+          closeOnClickOutside
+          autoFocus={false}
+          restoreFocus={false}
+          ariaLabel={retainedRemoteRowMenu.entry.name}
+          className="ui-ctx-menu anim-popover"
+          style={{ left: retainedRemoteRowMenu.x, top: retainedRemoteRowMenu.y, minWidth: 184 }}
         >
           <button
             type="button"
             className="ui-ctx-item"
             disabled={busy}
             onClick={() => {
-              const target = remoteRowMenu.entry;
+              const target = retainedRemoteRowMenu.entry;
               setRemoteRowMenu(null);
               void handleDownload(target);
             }}
           >
             <span className="ctx-item-label"><Download size={12} /> {t('sftp.download')}</span>
           </button>
-          {!remoteRowMenu.entry.isDir && (
+          {!retainedRemoteRowMenu.entry.isDir && (
             <>
               <button
                 type="button"
                 className="ui-ctx-item"
                 onClick={() => {
-                  const target = remoteRowMenu.entry;
+                  const target = retainedRemoteRowMenu.entry;
                   setRemoteRowMenu(null);
                   setEditorTarget({ sftpId: activeSftp.sftpId, remotePath: target.path });
                 }}
@@ -1731,7 +1737,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
                 type="button"
                 className="ui-ctx-item"
                 onClick={() => {
-                  const target = remoteRowMenu.entry;
+                  const target = retainedRemoteRowMenu.entry;
                   setRemoteRowMenu(null);
                   void handlePrepareEdit(target);
                 }}
@@ -1745,7 +1751,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
             type="button"
             className="ui-ctx-item"
             onClick={() => {
-              const target = remoteRowMenu.entry;
+              const target = retainedRemoteRowMenu.entry;
               setRemoteRowMenu(null);
               void handleRename(target);
             }}
@@ -1756,7 +1762,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
             type="button"
             className="ui-ctx-item"
             onClick={() => {
-              const target = remoteRowMenu.entry;
+              const target = retainedRemoteRowMenu.entry;
               setRemoteRowMenu(null);
               void handleChmod(target);
             }}
@@ -1768,14 +1774,14 @@ export const SftpView: React.FC<SftpViewProps> = ({
             type="button"
             className="ui-ctx-item is-danger"
             onClick={() => {
-              const target = remoteRowMenu.entry;
+              const target = retainedRemoteRowMenu.entry;
               setRemoteRowMenu(null);
               void handleDelete(target);
             }}
           >
             <span className="ctx-item-label"><Trash2 size={12} /> {t('sftp.delete')}</span>
           </button>
-        </div>
+        </Drawer>
       )}
 
       {/* Active External Editor Handles (with live Auto-Sync watch toggle) */}
@@ -2225,11 +2231,11 @@ export const SftpView: React.FC<SftpViewProps> = ({
               </h3>
             </div>
             <div className="modal-body form-grid">
-              <div className="warn-box">
+              <InlineBanner tone="warn" className="warn-box">
                 {riskConfirm.kind === 'fallback'
                   ? t('sftp.riskFallbackBody')
                   : t('sftp.riskOwnershipBody')}
-              </div>
+              </InlineBanner>
               <div className="muted-text mono-xs" style={{ wordBreak: 'break-all' }}>
                 {riskConfirm.detail}
               </div>

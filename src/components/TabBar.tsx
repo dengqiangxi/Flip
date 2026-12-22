@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { IconButton } from './ui/Controls';
 import {
   AlertTriangle,
   Bell,
@@ -23,6 +24,8 @@ import type { SessionInfo, TabState, WorkspacePresetRecord } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import type { ArmedCloseState } from '../lib/closeGuard';
 import { collectPanes } from '../state/workspace';
+import { Drawer } from './ui/Dialog';
+import { useAnimatedPresence, useRetainedValue } from '../lib/useAnimatedPresence';
 
 interface TabBarProps {
   tabs: TabState[];
@@ -169,16 +172,9 @@ export const TabBar: React.FC<TabBarProps> = ({
       setCtxMenu(null);
       setPresetsPos(null);
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') close();
-    };
-    window.addEventListener('click', close);
     window.addEventListener('blur', close);
-    window.addEventListener('keydown', onKey);
     return () => {
-      window.removeEventListener('click', close);
       window.removeEventListener('blur', close);
-      window.removeEventListener('keydown', onKey);
     };
   }, [ctxMenu, presetsPos]);
 
@@ -223,10 +219,15 @@ export const TabBar: React.FC<TabBarProps> = ({
   };
 
   const ctxTab = ctxMenu ? tabs.find((tb) => tb.id === ctxMenu.tabId) ?? null : null;
-  const ctxSession = ctxTab
+  const presetsPresence = useAnimatedPresence(Boolean(presetsPos && onSavePreset), { exitMs: 140 });
+  const retainedPresetsPos = useRetainedValue(presetsPos, presetsPresence.mounted);
+  const ctxMenuPresence = useAnimatedPresence(Boolean(ctxMenu && ctxTab), { exitMs: 140 });
+  const retainedCtxMenu = useRetainedValue(ctxMenu, ctxMenuPresence.mounted);
+  const retainedCtxTab = useRetainedValue(ctxTab, ctxMenuPresence.mounted);
+  const ctxSession = retainedCtxTab
     ? (() => {
-        const panes = collectPanes(ctxTab.root);
-        const activePane = panes.find((p) => p.id === ctxTab.activePaneId) ?? panes[0];
+        const panes = collectPanes(retainedCtxTab.root);
+        const activePane = panes.find((p) => p.id === retainedCtxTab.activePaneId) ?? panes[0];
         return activePane ? sessions[activePane.sessionId] : undefined;
       })()
     : undefined;
@@ -238,14 +239,13 @@ export const TabBar: React.FC<TabBarProps> = ({
     >
       <div className="tabbar-left" data-tauri-drag-region>
         {sidebarCollapsed && (
-          <button
-            type="button"
-            className="icon-btn"
+          <IconButton
+            label={t('nav.expandSidebar')}
             title={t('nav.expandSidebar')}
             onClick={onToggleSidebar}
           >
             <PanelLeft size={15} strokeWidth={1.65} />
-          </button>
+          </IconButton>
         )}
         <div
           ref={stripRef}
@@ -486,14 +486,14 @@ export const TabBar: React.FC<TabBarProps> = ({
               </div>
             );
           })}
-          <button
-            type="button"
+          <IconButton
+            label={t('tab.new')}
             className="icon-btn tab-new-btn"
             title={t('tab.new')}
             onClick={onNewTab}
           >
             <Plus size={14} strokeWidth={1.8} />
-          </button>
+          </IconButton>
         </div>
       </div>
 
@@ -515,24 +515,24 @@ export const TabBar: React.FC<TabBarProps> = ({
             <Rows2 size={14} strokeWidth={1.65} />
           </button>
         {(isActiveTabSplit || broadcastMode !== 'off') && onCycleBroadcast && (
-          <button
-            type="button"
+          <IconButton
+            label={`${t('broadcast.title')} (${broadcastMode === 'all' ? t('broadcast.all') : broadcastMode === 'selected' ? t('broadcast.selected') : t('broadcast.off')})`}
             className={`icon-btn ${broadcastMode !== 'off' ? 'is-broadcast-active' : ''}`}
             title={`${t('broadcast.title')} (${broadcastMode === 'all' ? t('broadcast.all') : broadcastMode === 'selected' ? t('broadcast.selected') : t('broadcast.off')})`}
             onClick={onCycleBroadcast}
           >
             <Radio size={14} strokeWidth={1.7} />
-          </button>
+          </IconButton>
         )}
         {onToggleBatchBar && (
-          <button
-            type="button"
+          <IconButton
+            label={t('batch.shortcutHint')}
             className={`icon-btn ${batchBarOpen ? 'is-active' : ''}`}
             title={t('batch.shortcutHint')}
             onClick={onToggleBatchBar}
           >
             <Send size={13} strokeWidth={1.7} />
-          </button>
+          </IconButton>
         )}
         {(isActiveTabSplit || isActivePaneZoomed) && (
           <button
@@ -553,6 +553,7 @@ export const TabBar: React.FC<TabBarProps> = ({
             type="button"
             className={`icon-btn ${presetsPos ? 'is-active' : ''}`}
             title={t('presets.title')}
+            onMouseDown={(e) => e.stopPropagation()}
             onClick={(e) => {
               e.stopPropagation();
               setCtxMenu(null);
@@ -582,36 +583,49 @@ export const TabBar: React.FC<TabBarProps> = ({
           </button>
         )}
         {onTogglePipActive && (
-          <button
-            type="button"
+          <IconButton
+            label={`${t('pip.toggle')} (⌃⌘P)`}
             className={`icon-btn ${hasPip ? 'is-active' : ''}`}
             title={`${t('pip.toggle')} (⌃⌘P)`}
             onClick={onTogglePipActive}
           >
             <PictureInPicture2 size={13} strokeWidth={1.7} />
-          </button>
+          </IconButton>
         )}
         {onOpenAiAssistant && (
-          <button
-            type="button"
+          <IconButton
+            label={`${t('palette.aiAssistant')} (⌘I)`}
             className={`icon-btn ${aiEnabled ? 'is-active' : ''}`}
             title={`${t('palette.aiAssistant')} (⌘I)`}
             onClick={onOpenAiAssistant}
           >
             <Sparkles size={13} strokeWidth={1.7} />
-          </button>
+          </IconButton>
         )}
-        <button type="button" className="palette-trigger" onClick={onOpenPalette}>
-          <Search size={12} strokeWidth={1.8} />
+        <button
+          type="button"
+          className="palette-trigger"
+          aria-label={t('tab.commandPalette')}
+          title={t('tab.commandPalette')}
+          onClick={onOpenPalette}
+        >
+          <Search size={12} strokeWidth={1.8} aria-hidden="true" />
           <kbd>⌘K</kbd>
         </button>
       </div>
 
-      {presetsPos && onSavePreset && (
-        <div
-          className="ui-ctx-menu"
-          style={{ left: presetsPos.x, top: presetsPos.y, minWidth: 236 }}
-          onClick={(e) => e.stopPropagation()}
+      {presetsPresence.mounted && retainedPresetsPos && onSavePreset && (
+        <Drawer
+          open={Boolean(presetsPos && onSavePreset)}
+          externalPhase={presetsPresence.phase}
+          onClose={() => setPresetsPos(null)}
+          modal={false}
+          closeOnClickOutside
+          autoFocus={false}
+          restoreFocus={false}
+          ariaLabel={t('presets.title')}
+          className="ui-ctx-menu anim-popover"
+          style={{ left: retainedPresetsPos.x, top: retainedPresetsPos.y, minWidth: 236 }}
         >
           <button
             type="button"
@@ -654,21 +668,28 @@ export const TabBar: React.FC<TabBarProps> = ({
               </div>
             ))
           )}
-        </div>
+        </Drawer>
       )}
 
-      {ctxMenu && ctxTab && (
-        <div
-          className="ui-ctx-menu"
-          style={{ left: ctxMenu.x, top: ctxMenu.y }}
-          onClick={(e) => e.stopPropagation()}
+      {ctxMenuPresence.mounted && retainedCtxMenu && retainedCtxTab && (
+        <Drawer
+          open={Boolean(ctxMenu && ctxTab)}
+          externalPhase={ctxMenuPresence.phase}
+          onClose={() => setCtxMenu(null)}
+          modal={false}
+          closeOnClickOutside
+          autoFocus={false}
+          restoreFocus={false}
+          ariaLabel={retainedCtxTab.customTitle || retainedCtxTab.title}
+          className="ui-ctx-menu anim-popover"
+          style={{ left: retainedCtxMenu.x, top: retainedCtxMenu.y }}
         >
           <button
             type="button"
             className="ui-ctx-item"
             onClick={() => {
-              onSelectTab(ctxTab.id);
-              onSplitRight(ctxTab.id);
+              onSelectTab(retainedCtxTab.id);
+              onSplitRight(retainedCtxTab.id);
               setCtxMenu(null);
             }}
           >
@@ -679,8 +700,8 @@ export const TabBar: React.FC<TabBarProps> = ({
             type="button"
             className="ui-ctx-item"
             onClick={() => {
-              onSelectTab(ctxTab.id);
-              onSplitDown(ctxTab.id);
+              onSelectTab(retainedCtxTab.id);
+              onSplitDown(retainedCtxTab.id);
               setCtxMenu(null);
             }}
           >
@@ -691,7 +712,7 @@ export const TabBar: React.FC<TabBarProps> = ({
             type="button"
             className="ui-ctx-item"
             onClick={() => {
-              startRename(ctxTab);
+              startRename(retainedCtxTab);
               setCtxMenu(null);
             }}
           >
@@ -702,7 +723,7 @@ export const TabBar: React.FC<TabBarProps> = ({
               type="button"
               className="ui-ctx-item"
               onClick={() => {
-                onDuplicateTab(ctxTab.id);
+                onDuplicateTab(retainedCtxTab.id);
                 setCtxMenu(null);
               }}
             >
@@ -714,7 +735,7 @@ export const TabBar: React.FC<TabBarProps> = ({
               type="button"
               className="ui-ctx-item"
               onClick={() => {
-                onDetachTabToWindow(ctxTab.id);
+                onDetachTabToWindow(retainedCtxTab.id);
                 setCtxMenu(null);
               }}
             >
@@ -726,11 +747,11 @@ export const TabBar: React.FC<TabBarProps> = ({
               type="button"
               className="ui-ctx-item"
               onClick={() => {
-                onTogglePinTab(ctxTab.id);
+                onTogglePinTab(retainedCtxTab.id);
                 setCtxMenu(null);
               }}
             >
-              <span>{ctxTab.pinned ? t('tab.unpin') : t('tab.pin')}</span>
+              <span>{retainedCtxTab.pinned ? t('tab.unpin') : t('tab.pin')}</span>
             </button>
           )}
           {ctxSession?.kind === 'ssh' && ctxSession.hostId && onOpenSftpForTab && (
@@ -738,7 +759,7 @@ export const TabBar: React.FC<TabBarProps> = ({
               type="button"
               className="ui-ctx-item"
               onClick={() => {
-                onOpenSftpForTab(ctxTab.id);
+                onOpenSftpForTab(retainedCtxTab.id);
                 setCtxMenu(null);
               }}
             >
@@ -764,19 +785,19 @@ export const TabBar: React.FC<TabBarProps> = ({
               type="button"
               className="ui-ctx-item"
               onClick={() => {
-                onCloseOtherTabs(ctxTab.id);
+                onCloseOtherTabs(retainedCtxTab.id);
                 setCtxMenu(null);
               }}
             >
               <span>{t('tab.closeOthers')}</span>
             </button>
           )}
-          {onCloseTabsToRight && tabs.findIndex((tb) => tb.id === ctxTab.id) < tabs.length - 1 && (
+          {onCloseTabsToRight && tabs.findIndex((tb) => tb.id === retainedCtxTab.id) < tabs.length - 1 && (
             <button
               type="button"
               className="ui-ctx-item"
               onClick={() => {
-                onCloseTabsToRight(ctxTab.id);
+                onCloseTabsToRight(retainedCtxTab.id);
                 setCtxMenu(null);
               }}
             >
@@ -787,17 +808,17 @@ export const TabBar: React.FC<TabBarProps> = ({
             type="button"
             className="ui-ctx-item is-danger"
             onClick={() => {
-              if (ctxTab.pinned) {
-                onBlockedPinnedClose?.(ctxTab);
+              if (retainedCtxTab.pinned) {
+                onBlockedPinnedClose?.(retainedCtxTab);
               } else {
-                onCloseTab(ctxTab.id);
+                onCloseTab(retainedCtxTab.id);
               }
               setCtxMenu(null);
             }}
           >
             <span>{t('tab.close')}</span>
           </button>
-        </div>
+        </Drawer>
       )}
 
       {armedClose && (

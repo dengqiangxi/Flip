@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 
 export const DEFAULT_ARMED_TIMEOUT_MS = 4000;
 
@@ -40,6 +40,77 @@ export async function runGuardedAction<T>(
     opts.inFlightKeys.delete(opts.key);
     opts.onPendingChange?.(opts.key, false);
   }
+}
+
+type FormValue = string | number | boolean | null | undefined;
+
+// Capture the populated fields once per opening, including prefilled edit forms.
+export function useDirtyFields(open: boolean, fields: readonly FormValue[]): boolean {
+  const initial = useRef<readonly FormValue[] | null>(null);
+  useLayoutEffect(() => {
+    if (!open) initial.current = null;
+    else initial.current ??= fields;
+  }, [open, fields]);
+  const baseline = initial.current;
+  return open && baseline !== null &&
+    (baseline.length !== fields.length || fields.some((value, i) => value !== baseline[i]));
+}
+
+export interface UseAsyncActionOptions {
+  key?: string;
+}
+
+export interface AsyncActionRunOptions {
+  onError?: (message: string, err: unknown) => void;
+}
+
+export function useAsyncAction(options: UseAsyncActionOptions = {}) {
+  const actionKey = options.key ?? 'default';
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const inFlightKeysRef = useRef<Set<string>>(new Set());
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const clearError = useCallback(() => {
+    if (mountedRef.current) setError(null);
+  }, []);
+
+  const run = useCallback(
+    async <T,>(
+      action: () => Promise<T>,
+      runOpts?: AsyncActionRunOptions,
+    ): Promise<{ ok: true; value: T } | { ok: false; skipped?: boolean; error?: string }> => {
+      return runGuardedAction({
+        key: actionKey,
+        inFlightKeys: inFlightKeysRef.current,
+        onPendingChange: (_k, isPending) => {
+          if (!mountedRef.current) return;
+          if (isPending) setError(null);
+          setPending(isPending);
+        },
+        action,
+        onError: (message, err) => {
+          if (mountedRef.current) setError(message);
+          runOpts?.onError?.(message, err);
+        },
+      });
+    },
+    [actionKey],
+  );
+
+  return {
+    pending,
+    error,
+    clearError,
+    run,
+  };
 }
 
 export interface UseArmedActionOptions {
