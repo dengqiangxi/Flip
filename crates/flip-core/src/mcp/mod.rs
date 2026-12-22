@@ -130,7 +130,7 @@ pub fn has_shell_metacharacters(cmd: &str) -> bool {
         || cmd.contains('>')
         || cmd.contains('<')
         || cmd.contains('\\')
-        || cmd.chars().any(|c| c.is_control())
+        || cmd.chars().any(char::is_control)
 }
 
 /// Binaries (shells, interpreters, privilege escalators, destructive tools, network exfil)
@@ -286,6 +286,8 @@ pub fn is_safe_readonly_command(cmd: &str) -> bool {
                     return false;
                 }
             }
+            // An expanded argument may change which options the program receives.
+            '$' if !in_single => return false,
             '<' | '(' | ')' if !in_single && !in_double => {
                 // Reject unquoted input redirections, heredocs/here-strings, and subshell parentheses
                 return false;
@@ -645,13 +647,13 @@ fn is_safe_readonly_segment(seg: &str) -> bool {
         return false;
     }
     let args = &tokens[idx + 1..];
-    let base = Path::new(raw_cmd)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(raw_cmd)
-        .to_ascii_lowercase();
+    // Do not trust arbitrary executables solely because they share a basename.
+    let base = ["/bin/", "/usr/bin/", "/sbin/", "/usr/sbin/"]
+        .iter()
+        .find_map(|prefix| raw_cmd.strip_prefix(prefix))
+        .unwrap_or(raw_cmd);
 
-    match base.as_str() {
+    match base {
         "ls" | "ll" | "la" | "pwd" | "cd" | "cat" | "head" | "tail" | "wc" | "grep" | "egrep"
         | "fgrep" | "rg" | "ag" | "cut" | "uniq" | "tr" | "diff" | "comm"
         | "stat" | "file" | "readlink" | "realpath" | "du" | "df" | "free" | "uptime" | "uname"
@@ -678,9 +680,12 @@ fn is_safe_readonly_segment(seg: &str) -> bool {
         }),
         "top" => args.iter().any(|a| a == "-b" || a == "-n" || a == "-l" || a.starts_with("-n") || a.starts_with("-l")),
         "ping" => args.iter().any(|a| a == "-c" || a.starts_with("-c")),
-        "ip" => args.first().map(String::as_str).is_some_and(|sub| {
-            matches!(sub, "a" | "addr" | "address" | "r" | "route" | "l" | "link" | "n" | "neigh" | "-br" | "-4" | "-6")
-        }),
+        "ip" => {
+            let mut words = args.iter().map(String::as_str)
+                .skip_while(|a| matches!(*a, "-br" | "-4" | "-6"));
+            matches!(words.next(), Some("a" | "addr" | "address" | "r" | "route" | "l" | "link" | "n" | "neigh"))
+                && matches!(words.next(), None | Some("show" | "list" | "get"))
+        }
         "sysctl" => !args.iter().any(|a| a == "-w" || a == "--write" || a.contains('=')),
         "systemctl" => args.first().map(String::as_str).is_some_and(|sub| {
             matches!(
@@ -1239,9 +1244,12 @@ pub fn is_strict_loopback_origin(origin: &str) -> bool {
 }
 
 /// Strictly verify a URL is `http://127.0.0.1[:port][/...]`, `http://localhost[:port][/...]`, or `http://[::1][:port][/...]`.
+/// Rejects any whitespace, CR, LF, NUL, or other ASCII/Unicode control characters anywhere in the URL.
 pub fn is_strict_loopback_http_url(url: &str) -> bool {
-    let u = url.trim();
-    let lower = u.to_ascii_lowercase();
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let lower = url.to_ascii_lowercase();
     let Some(rest) = lower.strip_prefix("http://") else {
         return false;
     };
@@ -2133,6 +2141,16 @@ mod tests {
     }
 
     #[test]
+    fn smart_readonly_requires_known_command_names_and_static_arguments() {
+        for command in ["./ls", "/opt/custom/ls", "LS", "sort $OPTIONS", "ip link set eth0 up"] {
+            assert!(!is_safe_readonly_command(command), "{command}");
+        }
+        for command in ["/bin/ls -la", "/usr/bin/id", "ip -br addr show", "ip route"] {
+            assert!(is_safe_readonly_command(command), "{command}");
+        }
+    }
+
+    #[test]
     fn smart_readonly_classifier_rejects_bypass_vectors_and_preserves_safe_pipelines() {
         // 1. Process substitution, input redirection, and unquoted subshells
         assert!(!is_safe_readonly_command("cat <(touch /tmp/canary)"));
@@ -2357,5 +2375,27 @@ mod tests {
         assert_eq!(g4.len(), 1);
         assert!(o4.is_empty());
         assert!(th4.is_empty());
+    }
+
+    #[test]
+    fn strict_loopback_http_url_rejects_crlf_whitespace_and_control_chars() {
+        // Valid loopback URLs (IPv4, localhost, bracketed IPv6, percent-encoded path & query)
+        assert!(is_strict_loopback_http_url("http://127.0.0.1:8080/mcp"));
+        assert!(is_strict_loopback_http_url("http://127.0.0.1/mcp%20v1?foo=bar#frag"));
+        assert!(is_strict_loopback_http_url("http://localhost:3000/rpc"));
+        assert!(is_strict_loopback_http_url("http://[::1]:8080/mcp"));
+        assert!(is_strict_loopback_http_url("http://[::1]/"));
+
+        // Must reject CRLF, spaces, NUL, tabs, and control chars in path/query/fragment or trailing
+        assert!(!is_strict_loopback_http_url(
+            "http://127.0.0.1:8080/mcp HTTP/1.1\r\nX-Injected-Marker: flip-crlf-mcp-url\r\nX-Trail: "
+        ));
+        assert!(!is_strict_loopback_http_url("http://127.0.0.1:8080/mcp\r\n"));
+        assert!(!is_strict_loopback_http_url("http://127.0.0.1:8080/mcp\n"));
+        assert!(!is_strict_loopback_http_url("http://127.0.0.1:8080/mcp\0"));
+        assert!(!is_strict_loopback_http_url("http://127.0.0.1:8080/mcp v1"));
+        assert!(!is_strict_loopback_http_url("http://localhost:3000/mcp?a=1\t2"));
+        assert!(!is_strict_loopback_http_url("http://[::1]:8080/mcp\x7f"));
+        assert!(!is_strict_loopback_http_url("http://127.0.0.1.evil.com/mcp"));
     }
 }

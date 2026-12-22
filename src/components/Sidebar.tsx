@@ -20,6 +20,7 @@ import {
 import type { EnvTag, HostRecord, NavSection, VaultStatus } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import type { SettingsTab } from './SettingsModal';
+import { IconButton } from './ui/Controls';
 
 interface SidebarProps {
   collapsed: boolean;
@@ -172,14 +173,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
               />
               <span>{t('app.name')}</span>
             </div>
-            <button
-              type="button"
-              className="icon-btn"
+            <IconButton
+              label={t('nav.collapseSidebar')}
               title={t('nav.collapseSidebar')}
               onClick={onToggleCollapsed}
             >
               <PanelLeft size={15} strokeWidth={1.65} />
-            </button>
+            </IconButton>
           </>
         )}
       </div>
@@ -188,6 +188,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <button
           type="button"
           className="sidebar-search-trigger"
+          aria-label={`${t('tab.commandPalette')} (⌘K)`}
           title={collapsed ? undefined : t('tab.commandPalette')}
           onMouseEnter={(e) => showRailTip(e.currentTarget, t('tab.commandPalette'), '⌘K')}
           onMouseLeave={hideRailTip}
@@ -197,14 +198,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
           }}
         >
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            <Search size={13} strokeWidth={1.7} />
-            <span className="hide-when-minimal">{t('nav.quickJump')}</span>
+            <Search size={13} strokeWidth={1.7} aria-hidden="true" />
+            <span className="hide-when-minimal" aria-hidden={collapsed ? 'true' : undefined}>
+              {t('nav.quickJump')}
+            </span>
           </span>
-          <kbd className="hide-when-minimal">⌘K</kbd>
+          <kbd className="hide-when-minimal" aria-hidden={collapsed ? 'true' : undefined}>
+            ⌘K
+          </kbd>
         </button>
-        <button
-          type="button"
+        <IconButton
           className="sidebar-new-btn"
+          label={`${t('nav.newLocal')} (⌘T)`}
           title={collapsed ? undefined : `${t('nav.newLocal')} (⌘T)`}
           onMouseEnter={(e) => showRailTip(e.currentTarget, t('nav.newLocal'), '⌘T')}
           onMouseLeave={hideRailTip}
@@ -214,42 +219,54 @@ export const Sidebar: React.FC<SidebarProps> = ({
           }}
         >
           <Plus size={15} strokeWidth={2} />
-        </button>
+        </IconButton>
       </div>
 
-      <nav className="sidebar-nav">
+      <nav className="sidebar-nav" aria-label={t('nav.workspace')}>
         <div className="sidebar-group-title">{t('nav.workspace')}</div>
-        {navItems.map((item) => (
-          <button
-            key={item.id}
-            type="button"
-            className={`nav-item ${activeSection === item.id ? 'active' : ''}`}
-            title={collapsed ? undefined : t(item.labelKey)}
-            onMouseEnter={(e) =>
-              showRailTip(
-                e.currentTarget,
-                t(item.labelKey),
-                item.count && item.count > 0 ? String(item.count) : undefined,
-              )
-            }
-            onMouseLeave={hideRailTip}
-            onClick={() => {
-              hideRailTip();
-              onSelectSection(item.id);
-            }}
-          >
-            <span className="nav-icon">{item.icon}</span>
-            <span className="nav-label hide-when-minimal">{t(item.labelKey)}</span>
-            {item.count !== undefined && item.count > 0 && (
-              <span
-                className="nav-count hide-when-minimal"
-                style={item.countHighlight ? { color: 'var(--ui-ok)', opacity: 1 } : undefined}
-              >
-                {item.count}
+        {navItems.map((item) => {
+          const itemLabel =
+            item.count !== undefined && item.count > 0
+              ? `${t(item.labelKey)} (${item.count})`
+              : t(item.labelKey);
+          return (
+            <button
+              key={item.id}
+              type="button"
+              className={`nav-item ${activeSection === item.id ? 'active' : ''}`}
+              aria-label={itemLabel}
+              title={collapsed ? undefined : t(item.labelKey)}
+              onMouseEnter={(e) =>
+                showRailTip(
+                  e.currentTarget,
+                  t(item.labelKey),
+                  item.count && item.count > 0 ? String(item.count) : undefined,
+                )
+              }
+              onMouseLeave={hideRailTip}
+              onClick={() => {
+                hideRailTip();
+                onSelectSection(item.id);
+              }}
+            >
+              <span className="nav-icon" aria-hidden="true">
+                {item.icon}
               </span>
-            )}
-          </button>
-        ))}
+              <span className="nav-label hide-when-minimal" aria-hidden={collapsed ? 'true' : undefined}>
+                {t(item.labelKey)}
+              </span>
+              {item.count !== undefined && item.count > 0 && (
+                <span
+                  className="nav-count hide-when-minimal"
+                  aria-hidden={collapsed ? 'true' : undefined}
+                  style={item.countHighlight ? { color: 'var(--ui-ok)', opacity: 1 } : undefined}
+                >
+                  {item.count}
+                </span>
+              )}
+            </button>
+          );
+        })}
 
         {!collapsed && favoriteHosts.length > 0 && (
           <>
@@ -326,6 +343,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <button
             type="button"
             className={`vault-pill ${vault.unlocked ? 'unlocked' : 'locked'}`}
+            aria-label={
+              vault.warning ?? (vault.unlocked ? t('nav.vaultUnlocked') : t('nav.vaultLocked'))
+            }
             onClick={() => {
               hideRailTip();
               onOpenSettings('security');
@@ -344,14 +364,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   (vault.unlocked ? t('nav.vaultUnlocked') : t('nav.vaultLocked')))
             }
           >
-            <span className="vault-dot" />
-            <span className="hide-when-minimal">
+            <span className="vault-dot" aria-hidden="true" />
+            <span className="hide-when-minimal" aria-hidden={collapsed ? 'true' : undefined}>
               {vault.unlocked ? 'Vault' : t('nav.vaultLocked')}
             </span>
           </button>
           <button
             type="button"
             className="vault-pill"
+            aria-label={mcpEnabled ? 'MCP Server: ON' : 'MCP Server: OFF'}
             onClick={() => {
               hideRailTip();
               onOpenSettings('mcp');
@@ -365,15 +386,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <Cpu
               size={12}
               strokeWidth={1.7}
+              aria-hidden="true"
               style={{ color: mcpEnabled ? 'var(--ui-mcp)' : 'var(--ui-text-muted)' }}
             />
-            <span className="hide-when-minimal">MCP</span>
+            <span className="hide-when-minimal" aria-hidden={collapsed ? 'true' : undefined}>
+              MCP
+            </span>
           </button>
         </div>
 
         <button
           type="button"
           className="nav-item"
+          aria-label={`${t('nav.settings')} (⌘,)`}
           title={collapsed ? undefined : `${t('nav.settings')} (⌘,)`}
           onMouseEnter={(e) => showRailTip(e.currentTarget, t('nav.settings'), '⌘,')}
           onMouseLeave={hideRailTip}
@@ -382,11 +407,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
             onOpenSettings('appearance');
           }}
         >
-          <span className="nav-icon">
+          <span className="nav-icon" aria-hidden="true">
             <Settings size={15} strokeWidth={1.65} />
           </span>
-          <span className="nav-label hide-when-minimal">{t('nav.settings')}</span>
-          <span className="nav-count hide-when-minimal">⌘,</span>
+          <span className="nav-label hide-when-minimal" aria-hidden={collapsed ? 'true' : undefined}>
+            {t('nav.settings')}
+          </span>
+          <span className="nav-count hide-when-minimal" aria-hidden={collapsed ? 'true' : undefined}>
+            ⌘,
+          </span>
         </button>
       </div>
 
