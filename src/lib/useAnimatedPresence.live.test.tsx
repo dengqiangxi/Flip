@@ -60,6 +60,14 @@ const PresenceProbe: React.FC<{ open: boolean; exitMs?: number }> = ({ open, exi
 };
 
 describe('useAnimatedPresence live reduced-motion reactivity', () => {
+  it('shares one motion subscription across mounted terminal panes', () => {
+    const { listenerCount } = createMockMatchMedia(false);
+    const { unmount } = render(<><PresenceProbe open /><PresenceProbe open={false} /></>);
+    expect(listenerCount()).toBe(1);
+    unmount();
+    expect(listenerCount()).toBe(0);
+  });
+
   it('responds live to window.matchMedia prefers-reduced-motion changes without reload', () => {
     vi.useFakeTimers();
     const { setMatches, listenerCount } = createMockMatchMedia(false);

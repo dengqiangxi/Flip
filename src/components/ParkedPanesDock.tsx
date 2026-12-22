@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { IconButton } from './ui/Controls';
 import {
   ArrowUpRight,
   EyeOff,
@@ -84,14 +85,13 @@ export const ParkedPanesDock: React.FC<ParkedPanesDockProps> = ({
           >
             <kbd>⇧⌘U</kbd>
           </button>
-          <button
-            type="button"
-            className="icon-btn"
+          <IconButton
+            label={t('pane.close')}
             title={t('pane.close')}
             onClick={onClose}
           >
             <X size={13} />
-          </button>
+          </IconButton>
         </div>
       </div>
 

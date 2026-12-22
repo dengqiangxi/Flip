@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { IconButton } from './ui/Controls';
 import {
   ArrowUpRight,
   ChevronDown,
@@ -185,6 +186,46 @@ export const PipTerminalOverlay: React.FC<PipTerminalOverlayProps> = ({
     target.addEventListener('pointercancel', onUp);
   };
 
+  const handleHeaderKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.target !== e.currentTarget) return;
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const step = e.shiftKey ? 60 : 20;
+    let dRight = 0;
+    let dBottom = 0;
+    if (e.key === 'ArrowLeft') dRight = step;
+    else if (e.key === 'ArrowRight') dRight = -step;
+    else if (e.key === 'ArrowUp') dBottom = step;
+    else if (e.key === 'ArrowDown') dBottom = -step;
+    else return;
+    e.preventDefault();
+    const maxRight = Math.max(12, window.innerWidth - 260);
+    const maxBottom = Math.max(12, window.innerHeight - 90);
+    setOffset((o) => ({
+      right: Math.max(8, Math.min(maxRight, o.right + dRight)),
+      bottom: Math.max(8, Math.min(maxBottom, o.bottom + dBottom)),
+    }));
+  };
+
+  const handleResizeKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.target !== e.currentTarget) return;
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const step = e.shiftKey ? 60 : 20;
+    let dW = 0;
+    let dH = 0;
+    if (e.key === 'ArrowLeft') dW = step;
+    else if (e.key === 'ArrowRight') dW = -step;
+    else if (e.key === 'ArrowUp') dH = step;
+    else if (e.key === 'ArrowDown') dH = -step;
+    else return;
+    e.preventDefault();
+    const maxW = Math.max(420, Math.floor(window.innerWidth * 0.85));
+    const maxH = Math.max(260, Math.floor(window.innerHeight * 0.78));
+    setSize((s) => ({
+      width: Math.max(360, Math.min(maxW, s.width + dW)),
+      height: Math.max(210, Math.min(maxH, s.height + dH)),
+    }));
+  };
+
   return (
     <div
       className={`pip-overlay ${collapsed ? 'is-collapsed' : ''} ${envTag === 'prod' ? 'is-env-prod' : ''}`}
@@ -198,11 +239,22 @@ export const PipTerminalOverlay: React.FC<PipTerminalOverlayProps> = ({
       {!collapsed && (
         <div
           className="pip-resize-handle"
-          title="Drag to resize"
+          role="separator"
+          tabIndex={0}
+          aria-label={`Resize floating terminal ${title}`}
+          title="Drag or use arrow keys to resize"
           onPointerDown={startResize}
+          onKeyDown={handleResizeKeyDown}
         />
       )}
-      <div className="pip-header" onPointerDown={startDrag}>
+      <div
+        className="pip-header"
+        role="group"
+        tabIndex={0}
+        aria-label={`Move floating terminal ${title}`}
+        onPointerDown={startDrag}
+        onKeyDown={handleHeaderKeyDown}
+      >
         <div className="pip-header-left">
           <PictureInPicture2 size={12} strokeWidth={1.9} />
           <span
@@ -232,30 +284,30 @@ export const PipTerminalOverlay: React.FC<PipTerminalOverlayProps> = ({
           >
             {collapsed ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
           </button>
-          <button
-            type="button"
+          <IconButton
+            label={t('pip.restoreTab')}
             className="micro-action-btn"
             title={t('pip.restoreTab')}
             onClick={onRestoreToTab}
           >
             <ArrowUpRight size={12} />
-          </button>
-          <button
-            type="button"
+          </IconButton>
+          <IconButton
+            label={t('pip.park')}
             className="micro-action-btn"
             title={t('pip.park')}
             onClick={onPark}
           >
             <Inbox size={12} />
-          </button>
-          <button
-            type="button"
+          </IconButton>
+          <IconButton
+            label={t('park.closeSession')}
             className="micro-action-btn text-danger"
             title={t('park.closeSession')}
             onClick={onCloseSession}
           >
             <X size={12} />
-          </button>
+          </IconButton>
         </div>
       </div>
 

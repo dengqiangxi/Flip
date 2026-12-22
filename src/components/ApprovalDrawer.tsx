@@ -4,6 +4,7 @@ import type { McpApprovalDecision, McpApprovalRequest } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import { computeApprovalRemainingSecs } from '../lib/mcpApproval';
 import { Drawer } from './ui/Dialog';
+import { IconButton } from './ui/Controls';
 
 interface ApprovalDrawerProps {
   open: boolean;
@@ -104,9 +105,9 @@ export const ApprovalDrawer: React.FC<ApprovalDrawerProps> = ({
               {t('aiOps.denyAll')}
             </button>
           )}
-          <button type="button" className="icon-btn" onClick={onClose} title="Close">
+          <IconButton label={t('pane.close')} title={t('pane.close')} onClick={onClose}>
             <X size={14} />
-          </button>
+          </IconButton>
         </div>
       </div>
 

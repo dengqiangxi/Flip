@@ -25,6 +25,10 @@ export const StatusBar: React.FC<StatusBarProps> = ({
 }) => {
   const badgeTone =
     unreadErrorCount > 0 ? 'tone-danger' : unreadCount > 0 ? 'tone-warn' : 'tone-idle';
+  const notifLabel =
+    unreadCount > 0
+      ? t('notif.toggleDrawerUnread').replace('{count}', String(unreadCount))
+      : t('notif.toggleDrawer');
 
   return (
     <footer className="app-status-bar">
@@ -38,15 +42,12 @@ export const StatusBar: React.FC<StatusBarProps> = ({
           type="button"
           className={`status-notif-btn ${drawerOpen ? 'is-active' : ''}`}
           onClick={onToggleDrawer}
-          title={t('notif.toggleDrawer')}
-          aria-label={t('notif.toggleDrawer')}
+          title={notifLabel}
+          aria-label={notifLabel}
           aria-expanded={drawerOpen}
         >
-          <Bell size={13} strokeWidth={1.8} />
-          <span
-            className={`status-notif-badge ${badgeTone}`}
-            aria-label={`${unreadCount} unread`}
-          >
+          <Bell size={13} strokeWidth={1.8} aria-hidden="true" />
+          <span className={`status-notif-badge ${badgeTone}`} aria-hidden="true">
             {unreadCount}
           </span>
         </button>

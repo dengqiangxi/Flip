@@ -3,6 +3,7 @@ import { Trash2, X } from 'lucide-react';
 import type { CommandHistoryRecord } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import { Dialog } from './ui/Dialog';
+import { IconButton } from './ui/Controls';
 import {
   clearCommandHistory,
   clipboardWriteText,
@@ -100,9 +101,9 @@ export const HistoryModal: React.FC<HistoryModalProps> = ({
                 </button>
               </div>
             )}
-            <button className="icon-btn" onClick={onClose}>
+            <IconButton label={t('pane.close')} title={t('pane.close')} onClick={onClose}>
               <X size={14} />
-            </button>
+            </IconButton>
           </div>
         </div>
         <div className="modal-body">

@@ -1,4 +1,5 @@
-import React, { useEffect, useId, useRef } from 'react';
+import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { AlertTriangle } from 'lucide-react';
 import {
   focusInitialElement,
   overlayStack,
@@ -80,10 +81,18 @@ export interface DialogProps {
   allowTabPassThrough?: OverlayEntry['allowTabPassThrough'];
   /** Whether to restore focus to the trigger element on close (default: true). */
   restoreFocus?: boolean;
+  /** Whether the dialog contains unsaved edits that require discard confirmation before closing. */
+  dirty?: boolean;
+  /** Message shown in the inline discard confirmation banner when dirty is true. */
+  confirmDiscardMessage?: string;
+  /** Label for the discard confirmation button (default: 'Discard'). */
+  confirmDiscardLabel?: string;
+  /** Label for the keep-editing button (default: 'Keep Editing'). */
+  keepEditingLabel?: string;
   /** Optional onKeyDown handler on the dialog card. */
   onKeyDown?: React.KeyboardEventHandler<HTMLDivElement>;
-  /** Children or render-prop receiving the current AnimationPhase. */
-  children: React.ReactNode | ((phase: AnimationPhase) => React.ReactNode);
+  /** Children or render-prop receiving the current AnimationPhase and guarded requestClose helper. */
+  children: React.ReactNode | ((phase: AnimationPhase, requestClose: () => void) => React.ReactNode);
 }
 
 /**
@@ -109,15 +118,32 @@ export const Dialog: React.FC<DialogProps> = ({
   initialFocusRef,
   allowTabPassThrough,
   restoreFocus = true,
+  dirty = false,
+  confirmDiscardMessage = 'Discard unsaved changes and close?',
+  confirmDiscardLabel = 'Discard',
+  keepEditingLabel = 'Keep Editing',
   onKeyDown,
   children,
 }) => {
   const id = useId();
   const cardRef = useRef<HTMLDivElement | null>(null);
+  const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const closeOnEscapeRef = useRef(closeOnEscape);
+  closeOnEscapeRef.current = closeOnEscape;
   const allowTabRef = useRef(allowTabPassThrough);
   allowTabRef.current = allowTabPassThrough;
+  const dirtyRef = useRef(dirty);
+  dirtyRef.current = dirty;
+  const confirmDiscardOpenRef = useRef(confirmDiscardOpen);
+  confirmDiscardOpenRef.current = confirmDiscardOpen;
+
+  useEffect(() => {
+    if (!open || !dirty) {
+      setConfirmDiscardOpen(false);
+    }
+  }, [open, dirty]);
 
   const internalPresence = useAnimatedPresence(
     externalPhase === undefined && animated ? open : false,
@@ -143,6 +169,28 @@ export const Dialog: React.FC<DialogProps> = ({
   const isExiting = phase === 'exiting';
   const isActive = open && mounted && !isExiting;
 
+  const requestClose = useCallback(() => {
+    if (isExiting) return;
+    if (dirtyRef.current) {
+      setConfirmDiscardOpen(true);
+      return;
+    }
+    onCloseRef.current?.();
+  }, [isExiting]);
+
+  const handleEscapeRef = useRef<() => void>(() => {});
+  handleEscapeRef.current = () => {
+    if (confirmDiscardOpenRef.current) {
+      setConfirmDiscardOpen(false);
+      return;
+    }
+    if (dirtyRef.current) {
+      setConfirmDiscardOpen(true);
+      return;
+    }
+    onCloseRef.current?.();
+  };
+
   useEffect(() => {
     if (!isActive) return;
 
@@ -150,13 +198,15 @@ export const Dialog: React.FC<DialogProps> = ({
       id: `dialog-${id}`,
       getContainer: () => cardRef.current,
       modal: true,
-      closeOnEscape: closeOnEscape && Boolean(onCloseRef.current),
-      onEscape: () => onCloseRef.current?.(),
+      get closeOnEscape() {
+        return closeOnEscapeRef.current && Boolean(onCloseRef.current);
+      },
+      onEscape: () => handleEscapeRef.current(),
       get allowTabPassThrough() {
         return allowTabRef.current;
       },
     }, true, restoreFocus, initialFocusRef);
-  }, [id, isActive, closeOnEscape, restoreFocus, initialFocusRef]);
+  }, [id, isActive, restoreFocus, initialFocusRef]);
 
   if (!mounted) return null;
 
@@ -194,7 +244,7 @@ export const Dialog: React.FC<DialogProps> = ({
           !isExiting && closeOnBackdrop && onClose && e.target === e.currentTarget &&
           overlayStack.isTop(`dialog-${id}`)
         ) {
-          onClose();
+          requestClose();
         }
       }}
     >
@@ -211,7 +261,45 @@ export const Dialog: React.FC<DialogProps> = ({
         onMouseDown={(e) => e.stopPropagation()}
         onKeyDown={onKeyDown}
       >
-        {typeof children === 'function' ? children(phase) : children}
+        {confirmDiscardOpen && dirty && (closeOnBackdrop || closeOnEscape) && (
+          <div
+            className="warn-box"
+            role="alert"
+            style={{
+              margin: '10px 14px 0',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              fontSize: 12,
+            }}
+          >
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <AlertTriangle size={14} />
+              <span>{confirmDiscardMessage}</span>
+            </span>
+            <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+              <button
+                type="button"
+                className="btn-ghost btn-xs"
+                onClick={() => setConfirmDiscardOpen(false)}
+              >
+                {keepEditingLabel}
+              </button>
+              <button
+                type="button"
+                className="btn-danger btn-xs"
+                onClick={() => {
+                  setConfirmDiscardOpen(false);
+                  onCloseRef.current?.();
+                }}
+              >
+                {confirmDiscardLabel}
+              </button>
+            </div>
+          </div>
+        )}
+        {typeof children === 'function' ? children(phase, requestClose) : children}
       </div>
     </div>
   );
@@ -287,6 +375,8 @@ export const Drawer: React.FC<DrawerProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const closeOnEscapeRef = useRef(closeOnEscape);
+  closeOnEscapeRef.current = closeOnEscape;
 
   const internalPresence = useAnimatedPresence(
     externalPhase === undefined && animated ? open : false,
@@ -319,14 +409,16 @@ export const Drawer: React.FC<DrawerProps> = ({
       id: `drawer-${id}`,
       getContainer: () => containerRef.current,
       modal,
-      closeOnEscape: closeOnEscape && Boolean(onCloseRef.current),
+      get closeOnEscape() {
+        return closeOnEscapeRef.current && Boolean(onCloseRef.current);
+      },
       onEscape: () => onCloseRef.current?.(),
       onClickOutside:
         closeOnClickOutside && onCloseRef.current
           ? () => onCloseRef.current?.()
           : undefined,
     }, autoFocus, restoreFocus, initialFocusRef);
-  }, [id, isActive, modal, closeOnEscape, closeOnClickOutside, autoFocus, restoreFocus, initialFocusRef]);
+  }, [id, isActive, modal, closeOnClickOutside, autoFocus, restoreFocus, initialFocusRef]);
 
   if (!mounted) return null;
 

@@ -22,7 +22,7 @@ export function isReducedMotionActive(explicit?: boolean): boolean {
   }
   if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
     try {
-      if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      if ((motionQuery ?? window.matchMedia('(prefers-reduced-motion: reduce)')).matches) {
         return true;
       }
     } catch {
@@ -51,64 +51,39 @@ export function computeNextPresencePhase(
   return 'exiting';
 }
 
-/**
- * Reactive hook tracking explicit reduceMotion prop, `[data-reduce-motion="true"]`,
- * and live OS `prefers-reduced-motion: reduce` media query changes without reload.
- */
+// One subscription per window, even when each split pane owns several overlays.
+const motionListeners = new Set<() => void>();
+let motionQuery: MediaQueryList | undefined;
+let motionObserver: MutationObserver | undefined;
+
+function notifyMotionChange() {
+  motionListeners.forEach(listener => listener());
+}
+
+function subscribeToMotion(listener: () => void) {
+  motionListeners.add(listener);
+  if (motionListeners.size === 1) {
+    motionQuery = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+    motionQuery?.addEventListener('change', notifyMotionChange);
+    motionObserver = new MutationObserver(notifyMotionChange);
+    motionObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-reduce-motion'],
+    });
+  }
+  return () => {
+    motionListeners.delete(listener);
+    if (motionListeners.size !== 0) return;
+    motionQuery?.removeEventListener('change', notifyMotionChange);
+    motionQuery = undefined;
+    motionObserver?.disconnect();
+    motionObserver = undefined;
+  };
+}
+
 export function useReducedMotion(explicit?: boolean): boolean {
-  const [, setVersion] = useState(0);
-
-  useEffect(() => {
-    if (explicit === true) return;
-
-    const triggerUpdate = () => {
-      setVersion((v) => v + 1);
-    };
-
-    let mql: MediaQueryList | null = null;
-    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
-      try {
-        mql = window.matchMedia('(prefers-reduced-motion: reduce)');
-        if (typeof mql.addEventListener === 'function') {
-          mql.addEventListener('change', triggerUpdate);
-        } else if (typeof mql.addListener === 'function') {
-          mql.addListener(triggerUpdate);
-        }
-      } catch {
-        mql = null;
-      }
-    }
-
-    let observer: MutationObserver | null = null;
-    if (
-      typeof MutationObserver === 'function' &&
-      typeof document !== 'undefined' &&
-      document.documentElement
-    ) {
-      observer = new MutationObserver(triggerUpdate);
-      observer.observe(document.documentElement, {
-        attributes: true,
-        attributeFilter: ['data-reduce-motion'],
-      });
-    }
-
-    return () => {
-      if (mql) {
-        try {
-          if (typeof mql.removeEventListener === 'function') {
-            mql.removeEventListener('change', triggerUpdate);
-          } else if (typeof mql.removeListener === 'function') {
-            mql.removeListener(triggerUpdate);
-          }
-        } catch {
-          // Ignore cleanup errors in synthetic environments
-        }
-      }
-      observer?.disconnect();
-    };
-  }, [explicit]);
-
-  return isReducedMotionActive(explicit);
+  const reduced = React.useSyncExternalStore(subscribeToMotion, isReducedMotionActive, isReducedMotionActive);
+  return explicit === true || reduced;
 }
 
 /**

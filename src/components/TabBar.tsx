@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { IconButton } from './ui/Controls';
 import {
   AlertTriangle,
   Bell,
@@ -238,14 +239,13 @@ export const TabBar: React.FC<TabBarProps> = ({
     >
       <div className="tabbar-left" data-tauri-drag-region>
         {sidebarCollapsed && (
-          <button
-            type="button"
-            className="icon-btn"
+          <IconButton
+            label={t('nav.expandSidebar')}
             title={t('nav.expandSidebar')}
             onClick={onToggleSidebar}
           >
             <PanelLeft size={15} strokeWidth={1.65} />
-          </button>
+          </IconButton>
         )}
         <div
           ref={stripRef}
@@ -277,12 +277,14 @@ export const TabBar: React.FC<TabBarProps> = ({
             }
           }}
         >
-          {tabs.map((tab) => {
+          {tabs.map((tab, tabIdx) => {
             const panes = collectPanes(tab.root);
             const activePane = panes.find((p) => p.id === tab.activePaneId) ?? panes[0];
             const info = activePane ? sessions[activePane.sessionId] : undefined;
             const status = info?.state ?? 'running';
             const isActive = tab.id === activeTabId;
+            const hasActiveTab = tabs.some((tb) => tb.id === activeTabId);
+            const isTabStop = isActive || (!hasActiveTab && tabIdx === 0);
             const displayTitle = tab.customTitle || tab.title;
             const envTag = tab.envTag;
             const dotClass =
@@ -305,6 +307,7 @@ export const TabBar: React.FC<TabBarProps> = ({
                 }}
                 role="tab"
                 aria-selected={isActive}
+                tabIndex={isTabStop ? 0 : -1}
                 draggable={editingTabId !== tab.id}
                 className={`tab-item ${isActive ? 'active' : ''} ${envTag === 'prod' ? 'is-env-prod' : ''} ${tab.pinned ? 'is-pinned' : ''} ${dragOverId === tab.id ? 'drag-over' : ''}`}
                 onDragStart={(e) => {
@@ -326,12 +329,15 @@ export const TabBar: React.FC<TabBarProps> = ({
                   e.preventDefault();
                   e.stopPropagation();
                   dropHandledRef.current = true;
-                  if (dragTabId && dragTabId !== tab.id) {
-                    onReorderTabs(dragTabId, tab.id);
+                  const droppedId = dragTabId;
+                  if (droppedId && droppedId !== tab.id) {
+                    onReorderTabs(droppedId, tab.id);
                   }
                   setDragTabId(null);
                   setDragOverId(null);
-                  onTabDragEnd?.(tab.id, true);
+                  if (droppedId) {
+                    onTabDragEnd?.(droppedId, true);
+                  }
                 }}
                 onDragEnd={() => {
                   const handled = dropHandledRef.current;
@@ -341,6 +347,48 @@ export const TabBar: React.FC<TabBarProps> = ({
                   onTabDragEnd?.(tab.id, handled);
                 }}
                 onClick={() => onSelectTab(tab.id)}
+                onKeyDown={(e) => {
+                  if (editingTabId === tab.id || e.target !== e.currentTarget) return;
+                  if (e.metaKey || e.ctrlKey) return;
+                  if (e.altKey && e.shiftKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+                    e.preventDefault();
+                    const delta = e.key === 'ArrowLeft' ? -1 : 1;
+                    const targetIdx = tabIdx + delta;
+                    if (targetIdx >= 0 && targetIdx < tabs.length) {
+                      onReorderTabs(tab.id, tabs[targetIdx].id);
+                      requestAnimationFrame(() => {
+                        tabElRefs.current.get(tab.id)?.focus();
+                      });
+                    }
+                    return;
+                  }
+                  if (e.altKey || e.shiftKey) return;
+                  if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+                    e.preventDefault();
+                    if (tabs.length <= 1) return;
+                    const delta = e.key === 'ArrowLeft' ? -1 : 1;
+                    const nextTab = tabs[(tabIdx + delta + tabs.length) % tabs.length];
+                    onSelectTab(nextTab.id);
+                    tabElRefs.current.get(nextTab.id)?.focus();
+                  } else if (e.key === 'Home') {
+                    e.preventDefault();
+                    const firstTab = tabs[0];
+                    if (firstTab) {
+                      onSelectTab(firstTab.id);
+                      tabElRefs.current.get(firstTab.id)?.focus();
+                    }
+                  } else if (e.key === 'End') {
+                    e.preventDefault();
+                    const lastTab = tabs[tabs.length - 1];
+                    if (lastTab) {
+                      onSelectTab(lastTab.id);
+                      tabElRefs.current.get(lastTab.id)?.focus();
+                    }
+                  } else if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onSelectTab(tab.id);
+                  }
+                }}
                 onMouseDown={(e) => {
                   // Middle-click closes tab (blocked on pinned tabs)
                   if (e.button === 1) {
@@ -438,14 +486,14 @@ export const TabBar: React.FC<TabBarProps> = ({
               </div>
             );
           })}
-          <button
-            type="button"
+          <IconButton
+            label={t('tab.new')}
             className="icon-btn tab-new-btn"
             title={t('tab.new')}
             onClick={onNewTab}
           >
             <Plus size={14} strokeWidth={1.8} />
-          </button>
+          </IconButton>
         </div>
       </div>
 
@@ -467,24 +515,24 @@ export const TabBar: React.FC<TabBarProps> = ({
             <Rows2 size={14} strokeWidth={1.65} />
           </button>
         {(isActiveTabSplit || broadcastMode !== 'off') && onCycleBroadcast && (
-          <button
-            type="button"
+          <IconButton
+            label={`${t('broadcast.title')} (${broadcastMode === 'all' ? t('broadcast.all') : broadcastMode === 'selected' ? t('broadcast.selected') : t('broadcast.off')})`}
             className={`icon-btn ${broadcastMode !== 'off' ? 'is-broadcast-active' : ''}`}
             title={`${t('broadcast.title')} (${broadcastMode === 'all' ? t('broadcast.all') : broadcastMode === 'selected' ? t('broadcast.selected') : t('broadcast.off')})`}
             onClick={onCycleBroadcast}
           >
             <Radio size={14} strokeWidth={1.7} />
-          </button>
+          </IconButton>
         )}
         {onToggleBatchBar && (
-          <button
-            type="button"
+          <IconButton
+            label={t('batch.shortcutHint')}
             className={`icon-btn ${batchBarOpen ? 'is-active' : ''}`}
             title={t('batch.shortcutHint')}
             onClick={onToggleBatchBar}
           >
             <Send size={13} strokeWidth={1.7} />
-          </button>
+          </IconButton>
         )}
         {(isActiveTabSplit || isActivePaneZoomed) && (
           <button
@@ -535,27 +583,33 @@ export const TabBar: React.FC<TabBarProps> = ({
           </button>
         )}
         {onTogglePipActive && (
-          <button
-            type="button"
+          <IconButton
+            label={`${t('pip.toggle')} (⌃⌘P)`}
             className={`icon-btn ${hasPip ? 'is-active' : ''}`}
             title={`${t('pip.toggle')} (⌃⌘P)`}
             onClick={onTogglePipActive}
           >
             <PictureInPicture2 size={13} strokeWidth={1.7} />
-          </button>
+          </IconButton>
         )}
         {onOpenAiAssistant && (
-          <button
-            type="button"
+          <IconButton
+            label={`${t('palette.aiAssistant')} (⌘I)`}
             className={`icon-btn ${aiEnabled ? 'is-active' : ''}`}
             title={`${t('palette.aiAssistant')} (⌘I)`}
             onClick={onOpenAiAssistant}
           >
             <Sparkles size={13} strokeWidth={1.7} />
-          </button>
+          </IconButton>
         )}
-        <button type="button" className="palette-trigger" onClick={onOpenPalette}>
-          <Search size={12} strokeWidth={1.8} />
+        <button
+          type="button"
+          className="palette-trigger"
+          aria-label={t('tab.commandPalette')}
+          title={t('tab.commandPalette')}
+          onClick={onOpenPalette}
+        >
+          <Search size={12} strokeWidth={1.8} aria-hidden="true" />
           <kbd>⌘K</kbd>
         </button>
       </div>
