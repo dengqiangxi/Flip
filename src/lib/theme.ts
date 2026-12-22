@@ -78,7 +78,9 @@ export const DEFAULT_APPEARANCE: Required<AppearanceSettings> = {
   reduceMotion: false,
 };
 
-function hexToLuminance(hex: string): number {
+export type RgbTuple = [number, number, number];
+
+export function parseHexRgb(hex: string): RgbTuple | null {
   const cleaned = hex.trim().replace(/^#/, '');
   const full =
     cleaned.length === 3
@@ -87,12 +89,83 @@ function hexToLuminance(hex: string): number {
           .map((c) => c + c)
           .join('')
       : cleaned;
-  if (!/^[0-9a-fA-F]{6}$/.test(full)) return 0.1;
-  const toLinear = (v: number) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
-  const r = toLinear(parseInt(full.slice(0, 2), 16) / 255);
-  const g = toLinear(parseInt(full.slice(2, 4), 16) / 255);
-  const b = toLinear(parseInt(full.slice(4, 6), 16) / 255);
-  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  if (!/^[0-9a-fA-F]{6}$/.test(full)) return null;
+  return [
+    parseInt(full.slice(0, 2), 16),
+    parseInt(full.slice(2, 4), 16),
+    parseInt(full.slice(4, 6), 16),
+  ];
+}
+
+export function rgbLuminance([r, g, b]: RgbTuple): number {
+  const toLinear = (channel: number) => {
+    const v = channel / 255;
+    return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
+}
+
+function hexToLuminance(hex: string): number {
+  const rgb = parseHexRgb(hex);
+  return rgb ? rgbLuminance(rgb) : 0.1;
+}
+
+export function contrastRatioRgb(a: RgbTuple, b: RgbTuple): number {
+  const l1 = rgbLuminance(a);
+  const l2 = rgbLuminance(b);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
+export function contrastRatio(fgHex: string, bgHex: string): number {
+  const fg = parseHexRgb(fgHex);
+  const bg = parseHexRgb(bgHex);
+  if (!fg || !bg) return 1;
+  return contrastRatioRgb(fg, bg);
+}
+
+export function blendRgb(fg: RgbTuple, bg: RgbTuple, alpha: number): RgbTuple {
+  const a = Math.min(1, Math.max(0, alpha));
+  return [
+    fg[0] * a + bg[0] * (1 - a),
+    fg[1] * a + bg[1] * (1 - a),
+    fg[2] * a + bg[2] * (1 - a),
+  ];
+}
+
+export function pickContrastingForeground(
+  bgHex: string,
+  darkFg = '#09090b',
+  lightFg = '#ffffff',
+): string {
+  return contrastRatio(darkFg, bgHex) >= contrastRatio(lightFg, bgHex) ? darkFg : lightFg;
+}
+
+export function deriveControlBorder(
+  surfaceHexes: string[],
+  light: boolean,
+  minContrast = 3.1,
+): string {
+  const ink: RgbTuple = light ? [0, 0, 0] : [255, 255, 255];
+  const parsed = surfaceHexes
+    .map((hex) => parseHexRgb(hex))
+    .filter((rgb): rgb is RgbTuple => rgb !== null);
+  if (parsed.length === 0) {
+    return light ? 'rgba(0, 0, 0, 0.46)' : 'rgba(255, 255, 255, 0.42)';
+  }
+  let chosenAlpha = light ? 0.46 : 0.42;
+  for (let step = 30; step <= 85; step += 1) {
+    const alpha = step / 100;
+    const passesAll = parsed.every(
+      (bg) => contrastRatioRgb(blendRgb(ink, bg, alpha), bg) >= minContrast,
+    );
+    if (passesAll) {
+      chosenAlpha = alpha;
+      break;
+    }
+  }
+  return light
+    ? `rgba(0, 0, 0, ${chosenAlpha.toFixed(2)})`
+    : `rgba(255, 255, 255, ${chosenAlpha.toFixed(2)})`;
 }
 
 export function isLightTheme(theme: ThemeDefinition): boolean {
@@ -159,7 +232,9 @@ export function applyThemeCssVars(
   const fontSize = Math.min(16, Math.max(12, appearance?.uiFontSize ?? 13));
   const termPadding = Math.min(28, Math.max(4, terminal?.paddingPx ?? 12));
 
-  doc.dataset.colorScheme = light ? 'light' : 'dark';
+  const colorScheme = light ? 'light' : 'dark';
+  doc.dataset.colorScheme = colorScheme;
+  doc.style.colorScheme = colorScheme;
   doc.dataset.uiStyle = uiStyle;
   doc.dataset.uiDensity = uiDensity;
   doc.dataset.tabStyle = tabStyle;
@@ -184,6 +259,10 @@ export function applyThemeCssVars(
     light ? 'rgba(0, 0, 0, 0.16)' : 'rgba(255, 255, 255, 0.14)',
   );
   root.setProperty(
+    '--ui-control-border',
+    deriveControlBorder([c.uiBg, c.uiSurface, c.uiSurfaceAlt], light),
+  );
+  root.setProperty(
     '--ui-specular',
     light
       ? 'inset 0 1px 0 rgba(255, 255, 255, 0.85)'
@@ -197,19 +276,26 @@ export function applyThemeCssVars(
     '--ui-active',
     light ? 'rgba(0, 0, 0, 0.082)' : 'rgba(255, 255, 255, 0.10)',
   );
-  root.setProperty('--ui-ok', light ? '#059669' : '#34d399');
-  root.setProperty('--ui-warn', light ? '#d97706' : '#f59e0b');
+  const uiOk = light ? '#00694b' : '#34d399';
+  const uiWarn = light ? '#9a4a00' : '#f59e0b';
+  root.setProperty('--ui-ok', uiOk);
+  root.setProperty('--ui-warn', uiWarn);
   root.setProperty('--ui-mcp', uiStyle === 'braun' ? c.uiAccent : light ? '#7c3aed' : '#a78bfa');
 
-  // High-contrast monochrome primary button for Obsidian/Quartz/Zen; accent-luminance-aware contrast for Braun
+  // High-contrast monochrome primary button for Obsidian/Quartz/Zen; exact WCAG contrast selection for Braun
   if (uiStyle === 'braun') {
-    const accentLum = hexToLuminance(c.uiAccent);
     root.setProperty('--ui-primary-bg', c.uiAccent);
-    root.setProperty('--ui-primary-fg', accentLum > 0.28 ? '#0f0f0d' : '#ffffff');
+    root.setProperty('--ui-primary-fg', pickContrastingForeground(c.uiAccent, '#0f0f0d', '#ffffff'));
   } else {
     root.setProperty('--ui-primary-bg', light ? '#141413' : '#f4f4f6');
     root.setProperty('--ui-primary-fg', light ? '#ffffff' : '#09090b');
   }
+  root.setProperty('--ui-danger-fg', pickContrastingForeground(c.uiDanger, '#09090b', '#ffffff'));
+  const switchTrackBg = uiStyle === 'braun' ? c.uiAccent : uiOk;
+  root.setProperty(
+    '--ui-switch-thumb',
+    pickContrastingForeground(switchTrackBg, '#09090b', '#ffffff'),
+  );
 
   // Typography & spacing preferences
   root.setProperty('--ui-font-sans', resolveUiFontStack(appearance?.uiFontFamily));

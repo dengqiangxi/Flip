@@ -204,7 +204,7 @@ select {
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: #3fb950;
+  background: var(--ui-ok);
 }
 
 .vault-pill.locked .vault-dot {
@@ -312,11 +312,11 @@ select {
 }
 
 .status-running {
-  background: #3fb950;
+  background: var(--ui-ok);
 }
 
 .status-starting {
-  background: #d29922;
+  background: var(--ui-warn);
 }
 
 .status-exited,
@@ -495,7 +495,7 @@ kbd {
 
 .pane-banner-warn {
   background: rgba(210, 153, 34, 0.15);
-  color: #e3b341;
+  color: var(--ui-warn);
 }
 
 .pane-banner-btn {
@@ -851,7 +851,7 @@ kbd {
 }
 
 .text-ok {
-  color: #3fb950;
+  color: var(--ui-ok);
 }
 
 .text-danger {
@@ -862,7 +862,7 @@ kbd {
   padding: 8px 10px;
   border-radius: 6px;
   background: rgba(210, 153, 34, 0.14);
-  color: #e3b341;
+  color: var(--ui-warn);
   font-size: 12px;
 }
 
@@ -870,7 +870,7 @@ kbd {
   padding: 8px 10px;
   border-radius: 6px;
   background: rgba(63, 185, 80, 0.14);
-  color: #3fb950;
+  color: var(--ui-ok);
   font-size: 12px;
 }
 
@@ -913,7 +913,7 @@ kbd {
   padding: 2px 7px;
   border-radius: 99px;
   background: rgba(63, 185, 80, 0.15);
-  color: #3fb950;
+  color: var(--ui-ok);
   font-size: 11px;
 }
 
@@ -944,7 +944,7 @@ kbd {
 .btn-primary {
   border: 1px solid transparent;
   background: var(--ui-accent);
-  color: #ffffff;
+  color: var(--ui-primary-fg);
 }
 
 .btn-secondary {
@@ -998,7 +998,7 @@ button:disabled {
   padding: 1px 5px;
   border-radius: 4px;
   background: rgba(63, 185, 80, 0.18);
-  color: #3fb950;
+  color: var(--ui-ok);
   font-weight: 600;
 }
 
@@ -1058,7 +1058,7 @@ button:disabled {
 }
 
 .conn-log-row.level-warn .conn-log-msg {
-  color: #e3b341;
+  color: var(--ui-warn);
 }
 
 .conn-log-row.level-error .conn-log-msg {
@@ -1576,7 +1576,7 @@ button:disabled {
   gap: 10px;
   padding: 5px 12px;
   font-size: 12px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.03);
+  border-bottom: 1px solid var(--ui-border);
 }
 
 .sftp-row:hover {
@@ -1659,7 +1659,7 @@ button:disabled {
 }
 
 .dot-running {
-  background: #3fb950;
+  background: var(--ui-ok);
 }
 
 .dot-stopped {
@@ -1686,7 +1686,7 @@ button:disabled {
   border-radius: 6px;
   border: 1px solid transparent;
   background: var(--ui-danger);
-  color: #ffffff;
+  color: var(--ui-danger-fg);
   cursor: pointer;
   font-weight: 500;
 }
@@ -1724,12 +1724,12 @@ button:disabled {
 
 .pane-si-badge.si-active {
   background: rgba(63, 185, 80, 0.18);
-  color: #3fb950;
+  color: var(--ui-ok);
 }
 
 .pane-si-badge.si-injecting {
   background: rgba(227, 179, 65, 0.18);
-  color: #e3b341;
+  color: var(--ui-warn);
 }
 
 .pane-si-badge.si-unsupported,
@@ -1745,7 +1745,7 @@ button:disabled {
   align-items: center;
   gap: 8px;
   padding: 4px 2px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+  border-bottom: 1px solid var(--ui-border);
 }
 
 .timeline-cmd {
@@ -1771,7 +1771,7 @@ button:disabled {
 
 .exit-ok {
   background: rgba(63, 185, 80, 0.18);
-  color: #3fb950;
+  color: var(--ui-ok);
 }
 
 .exit-err {
@@ -2211,7 +2211,7 @@ button:disabled {
   border-radius: 6px;
   border: 1px solid var(--ui-danger);
   background: var(--ui-danger);
-  color: #ffffff;
+  color: var(--ui-danger-fg);
   font-weight: 600;
   cursor: pointer;
 }
