@@ -4333,6 +4333,7 @@ impl SessionManager {
                             let mut saw_eof = false;
                             let mut eof_grace_deadline: Option<tokio::time::Instant> = None;
                             let mut unexpected_drop = false;
+                            let mut out_coalescer = SshOutputCoalescer::new();
 
                             loop {
                                 let next_timer = [
@@ -4341,6 +4342,7 @@ impl SessionManager {
                                     bootstrap_verify_deadline,
                                     startup_snippet_at,
                                     eof_grace_deadline,
+                                    out_coalescer.deadline(),
                                 ]
                                 .into_iter()
                                 .flatten()
@@ -4393,6 +4395,9 @@ impl SessionManager {
                                         }
                                     } => {
                                         let now = tokio::time::Instant::now();
+                                        out_coalescer
+                                            .flush_if_due(&rt, &shell_events_tx, now)
+                                            .await;
                                         if bootstrap_inject_at.is_some_and(|t| now >= t) {
                                             bootstrap_inject_at = None;
                                             if let Some((sh, payload)) = pending_bootstrap.take() {
@@ -4494,12 +4499,13 @@ impl SessionManager {
                                                     && !overflowed
                                                     && !looks_like_bootstrap_echo(&buffered)
                                                 {
-                                                    push_batched_output(
-                                                        &rt,
-                                                        &shell_events_tx,
-                                                        &buffered,
-                                                    )
-                                                    .await;
+                                                    out_coalescer
+                                                        .push_now(
+                                                            &rt,
+                                                            &shell_events_tx,
+                                                            &buffered,
+                                                        )
+                                                        .await;
                                                 }
                                             }
                                         }
@@ -4745,12 +4751,9 @@ impl SessionManager {
                                                         suppress_bootstrap_buf.clear();
                                                         suppress_bootstrap_tail.clear();
                                                         suppress_bootstrap_overflowed = false;
-                                                        push_batched_output(
-                                                            &rt,
-                                                            &shell_events_tx,
-                                                            &clean,
-                                                        )
-                                                        .await;
+                                                        out_coalescer
+                                                            .push_now(&rt, &shell_events_tx, &clean)
+                                                            .await;
                                                     } else if !suppress_bootstrap_overflowed {
                                                         suppress_bootstrap_tail.clear();
                                                         let keep = suppress_bootstrap_buf
@@ -4762,13 +4765,20 @@ impl SessionManager {
                                                                     - keep..],
                                                         );
                                                     }
+                                                } else if pending_bootstrap.is_none()
+                                                    && bootstrap_verify_deadline.is_none()
+                                                {
+                                                    // Steady state: batch bursts into ~8ms frames
+                                                    // (first packet after idle still goes out immediately).
+                                                    out_coalescer
+                                                        .push(&rt, &shell_events_tx, bytes)
+                                                        .await;
                                                 } else {
-                                                    push_batched_output(
-                                                        &rt,
-                                                        &shell_events_tx,
-                                                        bytes,
-                                                    )
-                                                    .await;
+                                                    // Bootstrap / OSC 133 verification phase: deliver unbatched so the
+                                                    // tracker checks below observe these bytes immediately.
+                                                    out_coalescer
+                                                        .push_now(&rt, &shell_events_tx, bytes)
+                                                        .await;
                                                     if pending_bootstrap.is_some()
                                                         && lock_osc_tracker(&rt).is_active()
                                                     {
@@ -4800,12 +4810,19 @@ impl SessionManager {
                                                 if wait_for_backpressure(&rt).await {
                                                     return;
                                                 }
-                                                push_batched_output(
-                                                    &rt,
-                                                    &shell_events_tx,
-                                                    data.as_ref(),
-                                                )
-                                                .await;
+                                                // Same coalescer as stdout so stdout/stderr ordering is preserved.
+                                                if pending_bootstrap.is_none()
+                                                    && !suppress_bootstrap_echo
+                                                    && bootstrap_verify_deadline.is_none()
+                                                {
+                                                    out_coalescer
+                                                        .push(&rt, &shell_events_tx, data.as_ref())
+                                                        .await;
+                                                } else {
+                                                    out_coalescer
+                                                        .push_now(&rt, &shell_events_tx, data.as_ref())
+                                                        .await;
+                                                }
                                             }
                                             Some(ChannelMsg::ExitStatus { exit_status }) => {
                                                 remote_exit_code = Some(exit_status as i32);
@@ -4866,6 +4883,9 @@ impl SessionManager {
                                 .await;
                                 return;
                             }
+
+                            // Deliver the tail of any coalesced output before teardown / reset sequence.
+                            out_coalescer.flush(&rt, &shell_events_tx).await;
 
                             if let SessionTransport::Ssh {
                                 ssh_handle,
@@ -6628,6 +6648,135 @@ fn start_trzsz_transfer_task(
     }
 }
 
+/// What [`SshOutputCoalescer::admit`] decided to do with an incoming SSH data packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoalesceDecision {
+    /// Nothing pending and the stream was idle for a full frame interval: deliver this packet
+    /// right away (keystroke echo must never wait for a batch window).
+    Immediate,
+    /// Packet was appended to the pending batch; a flush deadline is armed.
+    Buffered,
+    /// Packet was appended and the batch reached `MAX_FRAME_BYTES`: flush now.
+    FlushNow,
+}
+
+/// Coalesces bursts of SSH channel packets into frames, mirroring the local PTY batcher
+/// (`FRAME_FLUSH_INTERVAL_MS` window). Without this, every ~32 KiB (or smaller) SSH packet becomes
+/// its own ring-buffer chunk + IPC message + `term.write`, which makes heavy output (`cat`, `top`,
+/// builds) noticeably choppier than the local shell. Interactive echo is unaffected: the first
+/// packet after an idle interval is always delivered immediately.
+struct SshOutputCoalescer {
+    pending: Vec<u8>,
+    flush_at: Option<tokio::time::Instant>,
+    last_flush: Option<tokio::time::Instant>,
+}
+
+impl SshOutputCoalescer {
+    fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+            flush_at: None,
+            last_flush: None,
+        }
+    }
+
+    fn interval() -> Duration {
+        Duration::from_millis(FRAME_FLUSH_INTERVAL_MS)
+    }
+
+    /// Deadline at which buffered bytes must be flushed (feed into the select loop timer).
+    fn deadline(&self) -> Option<tokio::time::Instant> {
+        self.flush_at
+    }
+
+    /// Pure batching decision (unit-tested); does not perform any I/O.
+    fn admit(&mut self, bytes: &[u8], now: tokio::time::Instant) -> CoalesceDecision {
+        let idle = self
+            .last_flush
+            .is_none_or(|t| now.saturating_duration_since(t) >= Self::interval());
+        if self.pending.is_empty() && idle {
+            return CoalesceDecision::Immediate;
+        }
+        self.pending.extend_from_slice(bytes);
+        if self.pending.len() >= MAX_FRAME_BYTES {
+            return CoalesceDecision::FlushNow;
+        }
+        if self.flush_at.is_none() {
+            let base = self.last_flush.unwrap_or(now);
+            self.flush_at = Some((base + Self::interval()).max(now));
+        }
+        CoalesceDecision::Buffered
+    }
+
+    fn mark_flushed(&mut self) {
+        self.flush_at = None;
+        self.last_flush = Some(tokio::time::Instant::now());
+    }
+
+    /// Batched delivery path for regular channel data.
+    async fn push(
+        &mut self,
+        rt: &Arc<SessionRuntime>,
+        shell_events_tx: &broadcast::Sender<SessionShellEvent>,
+        bytes: &[u8],
+    ) {
+        if bytes.is_empty() {
+            return;
+        }
+        match self.admit(bytes, tokio::time::Instant::now()) {
+            CoalesceDecision::Immediate => {
+                push_batched_output(rt, shell_events_tx, bytes).await;
+                self.mark_flushed();
+            }
+            CoalesceDecision::Buffered => {}
+            CoalesceDecision::FlushNow => self.flush(rt, shell_events_tx).await,
+        }
+    }
+
+    /// Unbatched delivery (bootstrap/probe phases): flush anything pending first to keep order.
+    async fn push_now(
+        &mut self,
+        rt: &Arc<SessionRuntime>,
+        shell_events_tx: &broadcast::Sender<SessionShellEvent>,
+        bytes: &[u8],
+    ) {
+        self.flush(rt, shell_events_tx).await;
+        if bytes.is_empty() {
+            return;
+        }
+        push_batched_output(rt, shell_events_tx, bytes).await;
+        self.mark_flushed();
+    }
+
+    async fn flush(
+        &mut self,
+        rt: &Arc<SessionRuntime>,
+        shell_events_tx: &broadcast::Sender<SessionShellEvent>,
+    ) {
+        self.flush_at = None;
+        if self.pending.is_empty() {
+            return;
+        }
+        push_batched_output(rt, shell_events_tx, &self.pending).await;
+        self.pending.clear();
+        if self.pending.capacity() > MAX_FRAME_BYTES * 2 {
+            self.pending.shrink_to(MAX_FRAME_BYTES);
+        }
+        self.mark_flushed();
+    }
+
+    async fn flush_if_due(
+        &mut self,
+        rt: &Arc<SessionRuntime>,
+        shell_events_tx: &broadcast::Sender<SessionShellEvent>,
+        now: tokio::time::Instant,
+    ) {
+        if self.flush_at.is_some_and(|t| now >= t) {
+            self.flush(rt, shell_events_tx).await;
+        }
+    }
+}
+
 async fn push_batched_output(
     rt: &Arc<SessionRuntime>,
     shell_events_tx: &broadcast::Sender<SessionShellEvent>,
@@ -7377,6 +7526,50 @@ fn emit_state_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssh_coalescer_first_packet_after_idle_is_immediate() {
+        let mut c = SshOutputCoalescer::new();
+        let t0 = tokio::time::Instant::now();
+        assert_eq!(c.admit(b"a", t0), CoalesceDecision::Immediate);
+        assert!(c.pending.is_empty());
+        assert!(c.deadline().is_none());
+        // Caller delivered it; a full interval later the next echo is immediate again.
+        c.last_flush = Some(t0);
+        let later = t0 + Duration::from_millis(FRAME_FLUSH_INTERVAL_MS);
+        assert_eq!(c.admit(b"b", later), CoalesceDecision::Immediate);
+    }
+
+    #[test]
+    fn ssh_coalescer_batches_bursts_within_window() {
+        let mut c = SshOutputCoalescer::new();
+        let t0 = tokio::time::Instant::now();
+        c.last_flush = Some(t0);
+        let t1 = t0 + Duration::from_millis(1);
+        assert_eq!(c.admit(b"hello ", t1), CoalesceDecision::Buffered);
+        assert_eq!(c.admit(b"world", t1 + Duration::from_millis(2)), CoalesceDecision::Buffered);
+        assert_eq!(c.pending, b"hello world");
+        // Deadline anchored to the last flush, not pushed back by later packets.
+        assert_eq!(
+            c.deadline(),
+            Some(t0 + Duration::from_millis(FRAME_FLUSH_INTERVAL_MS))
+        );
+        // Non-empty pending never takes the immediate path, even after the window (keeps order).
+        let late = t0 + Duration::from_millis(50);
+        assert_eq!(c.admit(b"!", late), CoalesceDecision::Buffered);
+        assert_eq!(c.pending, b"hello world!");
+    }
+
+    #[test]
+    fn ssh_coalescer_flushes_when_frame_full() {
+        let mut c = SshOutputCoalescer::new();
+        let t0 = tokio::time::Instant::now();
+        c.last_flush = Some(t0);
+        let big = vec![b'x'; MAX_FRAME_BYTES / 2];
+        assert_eq!(c.admit(&big, t0), CoalesceDecision::Buffered);
+        assert_eq!(c.admit(&big, t0), CoalesceDecision::FlushNow);
+        assert_eq!(c.pending.len(), MAX_FRAME_BYTES);
+    }
 
     #[tokio::test]
     async fn queued_history_freezes_inherited_prod_and_orders_clear() {
