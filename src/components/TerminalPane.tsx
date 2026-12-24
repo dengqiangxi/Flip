@@ -134,6 +134,13 @@ import {
 } from '../lib/terminalKeymap';
 import { useAnimatedPresence, useRetainedValue } from '../lib/useAnimatedPresence';
 import {
+  appendRecentText,
+  createRecentTextBuffer,
+  readRecentText,
+  resetRecentText,
+  type RecentTextBuffer,
+} from '../lib/recentText';
+import {
   applyAnsiHighlight,
   compileHighlightRules,
   normalizeStaleZshPromptSp,
@@ -147,6 +154,9 @@ import {
   getLensShortLabel,
 } from '../lib/commandBlocks';
 import { AutocompletePopup, getAutocompleteOptionId } from './AutocompletePopup';
+import { GhostOverlay } from './GhostOverlay';
+import { ghostOverlayStatesEqual, type GhostOverlayState } from '../lib/ghostOverlay';
+import { createValueStore } from '../lib/valueStore';
 import { PathCompletionPopup, getPathCompletionOptionId } from './PathCompletionPopup';
 import { IconButton } from './ui/Controls';
 import type {
@@ -467,16 +477,19 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
   const acStateRef = useRef(acState);
   acStateRef.current = acState;
 
-  const [ghostState, setGhostState] = useState<{
-    insertText: string;
-    fullText: string;
-    left: number;
-    top: number;
-    maxWidth: number;
-    cellHeight: number;
-  } | null>(null);
-  const ghostStateRef = useRef(ghostState);
-  ghostStateRef.current = ghostState;
+  // Ghost suggestion state lives in an external store rendered by <GhostOverlay>, so the
+  // per-keystroke / per-echo updates never re-render this (very large) component.
+  const [ghostStore] = useState(() =>
+    createValueStore<GhostOverlayState | null>(null, ghostOverlayStatesEqual),
+  );
+  const ghostStateRef = useRef<GhostOverlayState | null>(null);
+  const publishGhost = useCallback(
+    (next: GhostOverlayState | null) => {
+      ghostStateRef.current = next;
+      ghostStore.set(next);
+    },
+    [ghostStore],
+  );
 
   const [promptJumpFlash, setPromptJumpFlash] = useState<{
     id: number;
@@ -502,18 +515,41 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
   const acSuppressedRef = useRef(false);
   const lastUserInputAtRef = useRef(0);
   const acTimerRef = useRef<number | null>(null);
+  const acRafRef = useRef<number | null>(null);
 
-  const measureCursorGrid = useCallback(() => {
+  type CursorGrid = {
+    originX: number;
+    originY: number;
+    screenWidth: number;
+    screenHeight: number;
+    cellW: number;
+    cellH: number;
+    paneWidth: number;
+    paneHeight: number;
+  };
+  // Layout reads (querySelector + 2x getBoundingClientRect) used to run on every keystroke and
+  // every echo while ghost autocomplete is on. Cache them; invalidated by the host
+  // ResizeObserver, by any grid/font/DPR change (cache key) and by a short TTL as a safety net.
+  const gridCacheRef = useRef<{ key: string; at: number; grid: CursorGrid } | null>(null);
+
+  const measureCursorGrid = useCallback((): CursorGrid | null => {
     const term = termRef.current;
     const hostEl = containerRef.current;
     if (!term || !hostEl) return null;
+    const ts = settingsRef.current.terminal;
+    const cacheKey = `${term.cols}x${term.rows}|${window.devicePixelRatio}|${ts.fontFamily}|${ts.fontSize}|${ts.lineHeight}|${ts.paddingPx}`;
+    const cached = gridCacheRef.current;
+    const now = performance.now();
+    if (cached && cached.key === cacheKey && now - cached.at < 1000) {
+      return cached.grid;
+    }
     const screenEl = hostEl.querySelector('.xterm-screen') as HTMLElement | null;
     const paneEl = hostEl.offsetParent as HTMLElement | null;
     if (screenEl && paneEl) {
       const paneRect = paneEl.getBoundingClientRect();
       const screenRect = screenEl.getBoundingClientRect();
       if (screenRect.width > 0 && screenRect.height > 0) {
-        return {
+        const grid: CursorGrid = {
           originX: screenRect.left - paneRect.left,
           originY: screenRect.top - paneRect.top,
           screenWidth: screenRect.width,
@@ -523,8 +559,11 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
           paneWidth: paneRect.width,
           paneHeight: paneRect.height,
         };
+        gridCacheRef.current = { key: cacheKey, at: now, grid };
+        return grid;
       }
     }
+    gridCacheRef.current = null;
     const hostRect = hostEl.getBoundingClientRect();
     const pad = settingsRef.current.terminal.paddingPx ?? 12;
     const innerW = Math.max(1, hostRect.width - pad * 2);
@@ -543,10 +582,9 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
 
   const dismissGhost = useCallback(() => {
     if (ghostStateRef.current !== null) {
-      ghostStateRef.current = null;
-      setGhostState(null);
+      publishGhost(null);
     }
-  }, []);
+  }, [publishGhost]);
 
   const dismissPopupOnly = useCallback(() => {
     if (acStateRef.current !== null) {
@@ -559,6 +597,10 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
     if (acTimerRef.current !== null) {
       window.clearTimeout(acTimerRef.current);
       acTimerRef.current = null;
+    }
+    if (acRafRef.current !== null) {
+      cancelAnimationFrame(acRafRef.current);
+      acRafRef.current = null;
     }
     dismissPopupOnly();
     dismissGhost();
@@ -621,8 +663,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
               left: nextLeft,
               maxWidth: nextMax,
             };
-            ghostStateRef.current = nextGhost;
-            setGhostState(nextGhost);
+            publishGhost(nextGhost);
           } else {
             dismissGhost();
           }
@@ -637,7 +678,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
       }
       sendCompletionText(text);
     },
-    [dismissGhost, measureCursorGrid, sendCompletionText],
+    [dismissGhost, measureCursorGrid, publishGhost, sendCompletionText],
   );
 
   const dismissGhostRef = useRef(dismissGhost);
@@ -754,7 +795,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
         return;
       }
 
-      const nextGhost = {
+      const nextGhost: GhostOverlayState = {
         insertText: ghost.insertText,
         fullText: ghost.fullText,
         left,
@@ -762,16 +803,20 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
         maxWidth,
         cellHeight: grid.cellH,
       };
-      ghostStateRef.current = nextGhost;
-      setGhostState(nextGhost);
+      // Store skips identical states, so an unchanged suggestion causes no re-render at all.
+      publishGhost(nextGhost);
     },
-    [dismissAutocomplete, dismissGhost, dismissPopupOnly, measureCursorGrid],
+    [dismissAutocomplete, dismissGhost, dismissPopupOnly, measureCursorGrid, publishGhost],
   );
 
   const scheduleAutocompleteRefresh = useCallback(
     (manual = false, delayMs = 45) => {
       if (acTimerRef.current !== null) {
         window.clearTimeout(acTimerRef.current);
+      }
+      if (acRafRef.current !== null) {
+        cancelAnimationFrame(acRafRef.current);
+        acRafRef.current = null;
       }
       acTimerRef.current = window.setTimeout(() => {
         acTimerRef.current = null;
@@ -780,6 +825,20 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
     },
     [evaluateAutocompleteNow],
   );
+
+  // Echo-driven refresh: run once on the next animation frame (coalescing all echo chunks that
+  // land before it), so the ghost text is repositioned in the same frame xterm paints the echo.
+  const scheduleAutocompleteRefreshOnFrame = useCallback(() => {
+    if (acTimerRef.current !== null) {
+      window.clearTimeout(acTimerRef.current);
+      acTimerRef.current = null;
+    }
+    if (acRafRef.current !== null) return;
+    acRafRef.current = requestAnimationFrame(() => {
+      acRafRef.current = null;
+      evaluateAutocompleteNow(false);
+    });
+  }, [evaluateAutocompleteNow]);
 
   const effectiveAcMode = resolveAutocompleteMode(settings.terminal);
 
@@ -1745,7 +1804,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
   const scrolledUpRef = useRef(false);
   const lastSentDimsRef = useRef<{ cols: number; rows: number }>({ cols: 0, rows: 0 });
   const receivedBytesRef = useRef(0);
-  const recentTextRef = useRef('');
+  const recentTextRef = useRef<RecentTextBuffer>(createRecentTextBuffer());
   const firstOutputFiredRef = useRef(false);
   const osc52BlockedNotifiedRef = useRef(false);
   const chunkListenersRef = useRef<Set<(text: string) => void>>(new Set());
@@ -1832,7 +1891,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
     lastSentDimsRef.current = { cols: 0, rows: 0 };
     const decoder = new TextDecoder('utf-8', { fatal: false });
     receivedBytesRef.current = 0;
-    recentTextRef.current = '';
+    resetRecentText(recentTextRef.current);
     firstOutputFiredRef.current = false;
 
     const curSettings = settingsRef.current;
@@ -2596,6 +2655,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
 
     const resizeObserver = new ResizeObserver(() => {
       if (resizeRaf) cancelAnimationFrame(resizeRaf);
+      gridCacheRef.current = null;
       resizeRaf = requestAnimationFrame(() => syncFit(false));
     });
     resizeObserver.observe(host);
@@ -2613,8 +2673,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
 
       const decoded = decoder.decode(chunk, { stream: true });
       if (decoded) {
-        const next = recentTextRef.current + decoded;
-        recentTextRef.current = next.length > 16384 ? next.slice(next.length - 16384) : next;
+        appendRecentText(recentTextRef.current, decoded);
         for (const listener of chunkListenersRef.current) {
           listener(decoded);
         }
@@ -2634,13 +2693,15 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
         if (fixed !== decoded) normalizedText = fixed;
       }
 
-      let writePayload: Uint8Array | string;
+      // The chunk is already decoded (streaming decoder keeps split multi-byte sequences
+      // across chunks), so hand xterm the string instead of re-decoding the raw bytes
+      // in its JS UTF-8 decoder. An empty string (chunk was only a partial sequence) is
+      // still written so the write callback (ack accounting) fires in order.
+      let writePayload: string;
       if (activeRules.length > 0 && decoded && len <= 65536) {
         writePayload = applyAnsiHighlight(normalizedText ?? decoded, activeRules);
-      } else if (normalizedText !== null) {
-        writePayload = normalizedText;
       } else {
-        writePayload = chunk;
+        writePayload = normalizedText ?? decoded;
       }
 
       const seenInputSeq = userInputSeqRef.current;
@@ -2669,7 +2730,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
           (acStateRef.current !== null ||
             resolveAutocompleteMode(settingsRef.current.terminal) === 'ghost')
         ) {
-          scheduleAutocompleteRefresh(false, 20);
+          scheduleAutocompleteRefreshOnFrame();
         }
       });
     })
@@ -2730,7 +2791,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
         return out.join('\n').trim();
       },
       getTotalReceivedBytes: () => receivedBytesRef.current,
-      getRecentText: () => recentTextRef.current,
+      getRecentText: () => readRecentText(recentTextRef.current),
       getSelectedText: () => term.getSelection(),
       getSelectionWithRange: () => {
         const text = term.getSelection();
@@ -4075,24 +4136,12 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
         </div>
       )}
 
-      {ghostState && !acOpen && !pathAcOpen && isPaneFocused && isTabActive && (
-        <div
-          className="term-ghost-overlay"
-          aria-hidden="true"
-          style={{
-            left: ghostState.left,
-            top: ghostState.top,
-            maxWidth: ghostState.maxWidth,
-            height: ghostState.cellHeight,
-            lineHeight: `${ghostState.cellHeight}px`,
-            fontFamily: settings.terminal.fontFamily,
-            fontSize: settings.terminal.fontSize,
-          }}
-        >
-          <span className="term-ghost-text">{ghostState.insertText}</span>
-          <span className="term-ghost-hint">→</span>
-        </div>
-      )}
+      <GhostOverlay
+        store={ghostStore}
+        visible={!acOpen && !pathAcOpen && isPaneFocused && isTabActive}
+        fontFamily={settings.terminal.fontFamily}
+        fontSize={settings.terminal.fontSize}
+      />
 
       {acPresence.mounted && retainedAc && retainedAc.items.length > 0 && (
         <AutocompletePopup
