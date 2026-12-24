@@ -528,13 +528,11 @@ impl BoundedMarkerCollector {
             return None;
         }
 
-        // Always update bounded rolling tail for end-marker detection, even after body_buf is full
+        // Always update rolling tail for end-marker detection, even after body_buf is full
         // or if a ring-buffer gap evicted `start_marker`.
+        // Scan BEFORE draining so a marker followed immediately by a wide-terminal prompt
+        // or large trailing output within the same poll chunk is never evicted undetected.
         self.tail_scan.extend_from_slice(chunk);
-        if self.tail_scan.len() > self.tail_keep.saturating_mul(2) {
-            let drop_n = self.tail_scan.len().saturating_sub(self.tail_keep);
-            self.tail_scan.drain(..drop_n);
-        }
 
         if !self.seen_start {
             self.pre_start.extend_from_slice(chunk);
@@ -551,7 +549,12 @@ impl BoundedMarkerCollector {
             self.append_body(chunk);
         }
 
-        self.detect_exit_code()
+        let detected = self.detect_exit_code();
+        if detected.is_none() && self.tail_scan.len() > self.tail_keep.saturating_mul(2) {
+            let drop_n = self.tail_scan.len().saturating_sub(self.tail_keep);
+            self.tail_scan.drain(..drop_n);
+        }
+        detected
     }
 
     fn append_body(&mut self, bytes: &[u8]) {
@@ -927,6 +930,30 @@ mod tests {
         assert!(truncated);
         assert!(out.starts_with("visible-head"));
         assert!(!out.contains("__FE_"), "partial end marker leaked: {out:?}");
+    }
+
+    #[test]
+    fn bounded_marker_collector_detects_end_marker_followed_by_wide_prompt_in_same_chunk() {
+        let start = "__FS_a1d03687f10fcd29__";
+        let end = "__FE_a1d03687f10fcd29__";
+        let mut collector = BoundedMarkerCollector::new(start.into(), end.into(), 4096);
+
+        // Reproduce wide-terminal (175 cols) zsh/oh-my-zsh chunk where prompt + OSC sequences
+        // exceed `tail_keep` (256 bytes) right after `__FE_<id>__:0\r\n` inside one poll chunk.
+        let wide_spaces = " ".repeat(174);
+        let chunk = format!(
+            " \x08 printf '\\n__FS_%s__\\n' 'a1d03687f10fcd29'; echo ok_fast; printf '\\n__FE_%s__:%d\\n' 'a1d03687f10fcd29' $?\r\r\n\
+             \x1b]133;C\x07\r\n{start}\r\nok_fast\r\n\r\n{end}:0\r\n\
+             \x1b[1m\x1b[7m%\x1b[27m\x1b[1m\x1b[0m{wide_spaces}\r \r\
+             \x1b]2;user@Mac:~\x07\x1b]1;~\x07\x1b]133;D;0\x07\x1b]7;file://Mac/Users/user\x07\x1b]133;A\x07\
+             \r\x1b[0m\x1b[27m\x1b[24m\x1b[J(base) \x1b[01;32m➜  \x1b[36m~\x1b[00m \x1b[K\x1b[?1h\x1b=\x1b[?2004h"
+        );
+        assert!(chunk.len() > 512);
+        let code = collector.push_chunk(chunk.as_bytes(), false);
+        assert_eq!(code, Some(0), "end marker must be detected before tail_scan drain");
+        let (out, truncated) = collector.finish(true);
+        assert!(!truncated);
+        assert_eq!(out, "ok_fast");
     }
 }
 

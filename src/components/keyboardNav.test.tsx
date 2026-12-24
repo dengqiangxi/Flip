@@ -403,6 +403,47 @@ describe('Keyboard navigation standardization', () => {
     expect(onTabDragEnd).toHaveBeenCalledWith('t1', true);
   });
 
+  it('TabBar renders pending approval pill inside tabbar-actions and toggles drawer cleanly', () => {
+    const onToggleApprovalDrawer = vi.fn();
+    const { container, getByRole } = render(
+      <TabBar
+        tabs={[makeTab('t1', 'One')]}
+        activeTabId="t1"
+        sessions={{}}
+        sidebarCollapsed={false}
+        isActiveTabSplit={false}
+        isActivePaneZoomed={false}
+        pendingApprovalCount={3}
+        pendingApprovalUrgent
+        approvalDrawerOpen={false}
+        onToggleApprovalDrawer={onToggleApprovalDrawer}
+        t={t}
+        onSelectTab={vi.fn()}
+        onCloseTab={vi.fn()}
+        onCloseOtherTabs={vi.fn()}
+        onReorderTabs={vi.fn()}
+        onRenameTab={vi.fn()}
+        onNewTab={vi.fn()}
+        onSplitRight={vi.fn()}
+        onSplitDown={vi.fn()}
+        onToggleSidebar={vi.fn()}
+        onToggleZoom={vi.fn()}
+        onOpenPalette={vi.fn()}
+      />,
+    );
+
+    const header = container.querySelector('header.tabbar');
+    expect(header?.className).toContain('has-pending-approvals');
+    const actions = container.querySelector('.tabbar-actions');
+    const pill = actions?.querySelector('button.tabbar-approval-pill') as HTMLButtonElement | null;
+    expect(pill).not.toBeNull();
+    expect(pill?.className).toContain('has-urgent');
+    expect(pill?.getAttribute('aria-expanded')).toBe('false');
+    expect(getByRole('button', { name: /Pending 3/ })).toBe(pill);
+    fireEvent.click(pill!);
+    expect(onToggleApprovalDrawer).toHaveBeenCalledTimes(1);
+  });
+
   it('Segmented supports roving tabIndex and Arrow/Home/End selection with focus movement', () => {
     const Wrapper: React.FC = () => {
       const [val, setVal] = useState<'a' | 'b' | 'c'>('b');

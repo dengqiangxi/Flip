@@ -332,6 +332,7 @@ select {
   display: flex;
   align-items: center;
   gap: 4px;
+  flex-shrink: 0;
 }
 
 .icon-btn {
@@ -3600,6 +3601,102 @@ button:disabled {
   border-color: color-mix(in srgb, var(--ui-warn) 65%, var(--ui-border));
   background: color-mix(in srgb, var(--ui-warn) 14%, var(--ui-surface));
   color: var(--ui-warn);
+}
+
+.tabbar-approval-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--ui-accent) 55%, var(--ui-border));
+  background: color-mix(in srgb, var(--ui-accent) 14%, var(--ui-surface));
+  color: var(--ui-text);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+.tabbar-approval-pill:hover,
+.tabbar-approval-pill.is-active {
+  border-color: var(--ui-accent);
+  background: color-mix(in srgb, var(--ui-accent) 22%, var(--ui-surface));
+}
+.tabbar-approval-pill.has-urgent {
+  border-color: color-mix(in srgb, var(--ui-danger) 65%, var(--ui-border));
+  background: color-mix(in srgb, var(--ui-danger) 14%, var(--ui-surface));
+  color: var(--ui-danger);
+}
+.tabbar-approval-pill.has-urgent:hover,
+.tabbar-approval-pill.has-urgent.is-active {
+  border-color: var(--ui-danger);
+  background: color-mix(in srgb, var(--ui-danger) 22%, var(--ui-surface));
+}
+.tabbar-approval-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  background: var(--ui-primary-bg, var(--ui-accent));
+  color: var(--ui-primary-fg, #fff);
+}
+.tabbar-approval-pill.has-urgent .tabbar-approval-count {
+  background: var(--ui-danger);
+  color: #fff;
+}
+
+.approval-drawer {
+  position: fixed;
+  top: calc(var(--topbar-h, 38px) + 6px);
+  right: 12px;
+  bottom: 16px;
+  width: 440px;
+  max-width: calc(100vw - 24px);
+  background: var(--ui-surface);
+  border: 1px solid var(--ui-border);
+  border-radius: 12px;
+  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.36);
+  z-index: 850;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.approval-drawer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--ui-border);
+  gap: 8px;
+}
+.approval-drawer-batchbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 12px;
+  background: var(--ui-surface-alt);
+  border-bottom: 1px solid var(--ui-border);
+}
+.approval-preview {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--ui-surface-alt);
+  border: 1px solid var(--ui-border);
+  max-height: 120px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
 }
 
 .parked-dock {

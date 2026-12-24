@@ -85,11 +85,13 @@ import type {
   KnownHostsImportResult,
   LiveWindowLayoutSaveResult,
   LiveWindowLayoutSnapshot,
+  InteractiveSessionLease,
   McpApprovalDecision,
   McpApprovalRequest,
   McpApprovalResolvedEvent,
   McpAuditLogRecord,
   McpAuditQueryFilter,
+  McpBatchApproveResult,
   McpClientConfigSnippet,
   McpClientPolicyPatch,
   McpClientRecord,
@@ -1222,6 +1224,21 @@ export function mcpListPendingApprovals(): Promise<PendingApprovalSnapshot> {
 
 export function mcpDenyAllPendingApprovals(): Promise<number> {
   return invoke<number>('mcp_deny_all_pending_approvals_cmd');
+}
+
+export function mcpApprovePendingBatch(requestIds: string[]): Promise<McpBatchApproveResult> {
+  return invoke<McpBatchApproveResult>('mcp_approve_pending_batch_cmd', { requestIds });
+}
+
+export function mcpListInteractiveLeases(): Promise<InteractiveSessionLease[]> {
+  return invoke<InteractiveSessionLease[]>('mcp_list_interactive_leases_cmd');
+}
+
+export function mcpRevokeInteractiveLease(
+  clientId: string,
+  sessionId: string,
+): Promise<boolean> {
+  return invoke<boolean>('mcp_revoke_interactive_lease_cmd', { clientId, sessionId });
 }
 
 export function mcpListClients(): Promise<McpClientRecord[]> {

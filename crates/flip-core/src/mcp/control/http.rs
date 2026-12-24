@@ -457,6 +457,7 @@ mod tests {
             target_environment: Some("dev".into()),
             affected_hosts: vec!["ts/gateway [DEV]".into()],
             allow_trust_client: true,
+            can_grant_interactive_lease: false,
         };
         let cv = serde_json::to_value(&confirm_ev).unwrap();
         assert_eq!(cv["kind"], "toolConfirm");

@@ -116,6 +116,7 @@ pub fn classify_mcp_tool(tool: &str) -> McpToolAccessClass {
         "run_command"
         | "broadcast_command"
         | "send_input"
+        | "send_and_expect"
         | "sftp_write_file"
         | "sftp_patch_file"
         | "broadcast_sftp_patch"
@@ -918,6 +919,7 @@ pub fn resolve_mcp_targets(
         | "close_session"
         | "resize_session"
         | "send_input"
+        | "send_and_expect"
         | "run_command" => {
             let Some(sid) = args
                 .get("sessionId")
@@ -1653,4 +1655,79 @@ pub fn recheck_policy_after_approval(
     }
 
     Ok(())
+}
+
+/// Returns `true` ONLY when:
+/// - `client.policy_corrupted` is false,
+/// - `client` has at least one entry in `auto_approve_host_ids` or `auto_approve_group_ids`,
+/// - `resolved.targets` is non-empty, AND
+/// - EVERY target is a non-local saved host explicitly matched by `auto_approve_host_ids` or
+///   an ancestor group in `auto_approve_group_ids` (and not explicitly denied).
+///
+/// When this returns `true`, `confirm_write_op` skips ALL command approval prompts for this
+/// client (including PROD, UNKNOWN, dangerous, and catastrophic commands). Explicit `Deny`/
+/// `Readonly` policies and host protection modes remain enforced by `evaluate_mcp_policy`.
+pub fn targets_all_auto_approved(
+    store: &Store,
+    client: &McpClientRecord,
+    resolved: &ResolvedMcpTargets,
+) -> bool {
+    if client.policy_corrupted || client.revoked_at.is_some() {
+        return false;
+    }
+    if client.policy.auto_approve_host_ids.is_empty()
+        && client.policy.auto_approve_group_ids.is_empty()
+    {
+        return false;
+    }
+    if resolved.targets.is_empty() {
+        return false;
+    }
+
+    let ctx = McpVisibilityContext::build(store);
+    for t in &resolved.targets {
+        if t.is_local {
+            return false;
+        }
+        let Some(hid) = t.host_id.as_deref() else {
+            return false;
+        };
+        let group_id_owned = resolved
+            .host_records
+            .iter()
+            .find(|h| h.id == hid)
+            .and_then(|h| h.group_id.clone())
+            .or_else(|| store.get_host(hid).ok().and_then(|h| h.group_id));
+        let ancestors: &[String] = group_id_owned
+            .as_deref()
+            .and_then(|gid| ctx.group_ancestors.get(gid))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        let explicitly_denied = client.policy.denied_host_ids.iter().any(|id| id == hid)
+            || ancestors
+                .iter()
+                .any(|gid| client.policy.denied_group_ids.iter().any(|d| d == gid));
+        if explicitly_denied {
+            return false;
+        }
+
+        let matched = client
+            .policy
+            .auto_approve_host_ids
+            .iter()
+            .any(|id| id == hid)
+            || ancestors.iter().any(|gid| {
+                client
+                    .policy
+                    .auto_approve_group_ids
+                    .iter()
+                    .any(|ag| ag == gid)
+            });
+        if !matched {
+            return false;
+        }
+    }
+
+    true
 }

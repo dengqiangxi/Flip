@@ -26,6 +26,7 @@ use crate::mcp::policy::{
     is_history_record_visible_to_client, is_history_record_visible_to_deny,
     is_host_visible_to_client, is_pf_rule_visible_to_client, is_session_visible_to_client,
     is_sftp_visible_to_client, recheck_policy_after_approval, resolve_mcp_targets,
+    targets_all_auto_approved,
 };
 use crate::mcp::runtime_diff::{PendingRuntimeDiff, RuntimeDiffStore};
 use crate::mcp::store::{
@@ -164,6 +165,8 @@ pub enum McpApprovalKind {
         affected_hosts: Vec<String>,
         #[serde(default)]
         allow_trust_client: bool,
+        #[serde(default)]
+        can_grant_interactive_lease: bool,
     },
 }
 
@@ -222,6 +225,31 @@ pub struct McpApprovalRequest {
 pub struct PendingApprovalSnapshot {
     pub snapshot_version: u64,
     pub items: Vec<McpApprovalRequest>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchApproveResult {
+    pub approved_count: usize,
+    pub approved_ids: Vec<String>,
+    pub skipped_ids: Vec<String>,
+}
+
+/// Only routine, non-PROD, non-dangerous `ToolConfirm` requests are eligible for batch/quick approval.
+/// `ClientAuthorize`, PROD targets, dangerous commands, and high-priority unknown-env batch mutations
+/// must always be reviewed individually in the full approval modal.
+pub fn is_batch_approvable_request(req: &McpApprovalRequest) -> bool {
+    if req.priority != McpApprovalPriority::Normal {
+        return false;
+    }
+    matches!(
+        &req.detail,
+        McpApprovalKind::ToolConfirm {
+            is_prod_target: false,
+            dangerous: false,
+            ..
+        }
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -284,6 +312,23 @@ pub struct McpApprovalDecision {
     /// Trust this MCP client for the remainder of the current flip run (auto-approve non-catastrophic ops).
     #[serde(default)]
     pub trust_client_for_run: bool,
+    /// Optional duration (seconds, clamped 60..=3600) to grant a time-limited single-session
+    /// interactive input lease (`send_input` / `send_and_expect`) for ALL environments.
+    #[serde(default)]
+    pub grant_interactive_lease_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InteractiveSessionLease {
+    pub client_id: String,
+    pub client_name: String,
+    pub session_id: String,
+    pub session_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_environment: Option<String>,
+    pub granted_at_ms: u64,
+    pub expires_at_ms: u64,
 }
 
 fn default_true_mcp() -> bool {
@@ -366,6 +411,8 @@ pub struct McpRuntime {
     session_write_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     /// `(client_id, session_id) -> allowed command prefixes` (strictly ONLY for clean `run_command`!)
     session_prefix_allowlist: Mutex<HashMap<(String, String), Vec<String>>>,
+    /// `(client_id, session_id) -> time-limited interactive input lease` (`send_input` / `send_and_expect`, ALL environments).
+    interactive_session_leases: Mutex<HashMap<(String, String), InteractiveSessionLease>>,
     /// Clients explicitly trusted for the remainder of this flip run (bypass non-catastrophic prompts).
     trusted_clients: Mutex<std::collections::HashSet<String>>,
     approvals_tx: broadcast::Sender<McpApprovalRequest>,
@@ -403,6 +450,7 @@ impl McpRuntime {
             runtime_diffs: Arc::new(RuntimeDiffStore::default()),
             session_write_locks: Arc::new(Mutex::new(HashMap::new())),
             session_prefix_allowlist: Mutex::new(HashMap::new()),
+            interactive_session_leases: Mutex::new(HashMap::new()),
             trusted_clients: Mutex::new(std::collections::HashSet::new()),
             approvals_tx,
             approvals_resolved_tx,
@@ -475,7 +523,7 @@ impl McpRuntime {
         self.pending_approvals.lock().unwrap().entries.len()
     }
 
-    /// Batch-deny all currently pending approval requests cleanly (never offers Approve All!).
+    /// Batch-deny all currently pending approval requests cleanly.
     pub fn deny_all_pending_approvals(&self) -> usize {
         let drained: Vec<(PendingApprovalEntry, u64)> = {
             let mut state = self.pending_approvals.lock().unwrap();
@@ -513,6 +561,82 @@ impl McpRuntime {
             );
         }
         count
+    }
+
+    /// Batch-approve only the explicitly specified pending request IDs that satisfy
+    /// `is_batch_approvable_request` (never approves unrequested, high-priority, PROD,
+    /// dangerous, or client-authorization requests, and never sets trust/prefix flags).
+    pub fn approve_pending_batch(&self, request_ids: &[String]) -> BatchApproveResult {
+        if request_ids.is_empty() {
+            return BatchApproveResult::default();
+        }
+        let mut seen = std::collections::HashSet::with_capacity(request_ids.len());
+        let unique_ids: Vec<&str> = request_ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| !id.is_empty() && seen.insert(*id))
+            .collect();
+
+        let mut drained: Vec<(PendingApprovalEntry, u64)> = Vec::new();
+        let mut skipped_ids: Vec<String> = Vec::new();
+        {
+            let mut state = self.pending_approvals.lock().unwrap();
+            for req_id in unique_ids {
+                let eligible = state
+                    .entries
+                    .get(req_id)
+                    .is_some_and(|e| is_batch_approvable_request(&e.request));
+                if !eligible {
+                    skipped_ids.push(req_id.to_string());
+                    continue;
+                }
+                if let Some(entry) = state.entries.remove(req_id) {
+                    state.snapshot_version = state.snapshot_version.saturating_add(1);
+                    drained.push((entry, state.snapshot_version));
+                } else {
+                    skipped_ids.push(req_id.to_string());
+                }
+            }
+        }
+        drained.sort_by_key(|(e, _)| e.request.queue_seq);
+
+        let mut approved_ids = Vec::with_capacity(drained.len());
+        for (entry, ver) in drained {
+            let req_id = entry.request.request_id;
+            let seq = entry.request.queue_seq;
+            let delivered = entry
+                .tx
+                .send(McpApprovalDecision {
+                    approved: true,
+                    granted_scopes: Vec::new(),
+                    granted_policy: None,
+                    allow_session_prefix: None,
+                    trust_client_for_run: false,
+                    grant_interactive_lease_secs: None,
+                })
+                .is_ok();
+            self.emit_approval_resolved(
+                req_id.clone(),
+                seq,
+                ver,
+                if delivered {
+                    McpApprovalResolutionReason::Responded
+                } else {
+                    McpApprovalResolutionReason::Cancelled
+                },
+            );
+            if delivered {
+                approved_ids.push(req_id);
+            } else {
+                skipped_ids.push(req_id);
+            }
+        }
+
+        BatchApproveResult {
+            approved_count: approved_ids.len(),
+            approved_ids,
+            skipped_ids,
+        }
     }
 
     pub fn subscribe_mcp_sessions(&self) -> broadcast::Receiver<McpSessionOpenedEvent> {
@@ -560,22 +684,49 @@ impl McpRuntime {
         }
     }
 
-    /// Clear any cached session prefix allowlists and runtime trust belonging to a revoked or downgraded client.
+    /// Clear any cached session prefix allowlists, interactive leases, and runtime trust belonging to a revoked or downgraded client.
     pub fn clear_client_allowlist(&self, client_id: &str) {
         self.session_prefix_allowlist
+            .lock()
+            .unwrap()
+            .retain(|(cid, _), _| cid != client_id);
+        self.interactive_session_leases
             .lock()
             .unwrap()
             .retain(|(cid, _), _| cid != client_id);
         self.trusted_clients.lock().unwrap().remove(client_id);
     }
 
-    /// Clear cached prefix allowlists and write lock for a closed terminal session.
+    /// Clear cached prefix allowlists, interactive leases, and write lock for a closed terminal session.
     pub fn clear_session_allowlist(&self, session_id: &str) {
         self.session_prefix_allowlist
             .lock()
             .unwrap()
             .retain(|(_, sid), _| sid != session_id);
+        self.interactive_session_leases
+            .lock()
+            .unwrap()
+            .retain(|(_, sid), _| sid != session_id);
         self.session_write_locks.lock().unwrap().remove(session_id);
+    }
+
+    /// List all currently active (non-expired) single-session interactive input leases.
+    pub fn list_interactive_leases(&self) -> Vec<InteractiveSessionLease> {
+        let now = now_unix_ms();
+        let mut map = self.interactive_session_leases.lock().unwrap();
+        map.retain(|_, lease| now < lease.expires_at_ms);
+        let mut out: Vec<InteractiveSessionLease> = map.values().cloned().collect();
+        out.sort_by_key(|l| l.expires_at_ms);
+        out
+    }
+
+    /// Revoke an active interactive input lease for `(client_id, session_id)`.
+    pub fn revoke_interactive_lease(&self, client_id: &str, session_id: &str) -> bool {
+        self.interactive_session_leases
+            .lock()
+            .unwrap()
+            .remove(&(client_id.to_string(), session_id.to_string()))
+            .is_some()
     }
 
     pub fn status(&self) -> McpServerRuntimeStatus {
@@ -1742,6 +1893,19 @@ impl McpRuntime {
             .get_settings()
             .map(|s| s.mcp.approval_policy)
             .unwrap_or_else(|_| "smart".into());
+
+        // Per-client no-prompt allowlist: when EVERY resolved target matches this client's
+        // `auto_approve_host_ids` or `auto_approve_group_ids` (incl. subgroups), skip ALL
+        // command approvals (including PROD, UNKNOWN, dangerous, and catastrophic commands).
+        // Explicit `Deny`/`Readonly` policies and host protection modes are already enforced
+        // by `evaluate_mcp_policy` prior to calling `confirm_write_op`.
+        if let Ok(Some(fresh_client)) = self.store.get_mcp_client_by_id(client_id)
+            && targets_all_auto_approved(&self.store, &fresh_client, resolved)
+        {
+            call_ctx.audit.approval_outcome = Some("host_allowlist".into());
+            return Ok(());
+        }
+
         let client_trusted = self.trusted_clients.lock().unwrap().contains(client_id);
         let catastrophic = raw_command_for_allowlist.is_some_and(is_catastrophic_command);
         let is_prod = resolved.has_prod();
@@ -1826,9 +1990,34 @@ impl McpRuntime {
                 (dang, meta, false, None)
             };
 
+        let is_interactive_tool = matches!(tool, "send_input" | "send_and_expect");
+        let dangerous_input = raw_command_for_allowlist.is_some_and(is_dangerous_command);
+        let can_grant_interactive_lease =
+            is_interactive_tool && session_id.is_some() && !dangerous_input && !catastrophic;
+
+        // Time-limited single-session interactive input lease (ALL environments including PROD/UNKNOWN).
+        // Still respects host protection modes and prod_access=deny/readonly (enforced before entry),
+        // and drops back to interactive approval on dangerous or catastrophic input.
+        if can_grant_interactive_lease
+            && let Some(ref sid) = session_id
+        {
+            let now = now_unix_ms();
+            let mut leases = self.interactive_session_leases.lock().unwrap();
+            let key = (client_id.to_string(), sid.clone());
+            if let Some(lease) = leases.get(&key) {
+                if now < lease.expires_at_ms && lease.target_environment == target_environment {
+                    call_ctx.audit.approval_outcome = Some("interactive_lease".into());
+                    return Ok(());
+                }
+                leases.remove(&key);
+            }
+        }
+
         let allow_trust_client =
             !is_prod && !is_unknown && !has_forced_approve && !dangerous && !catastrophic;
         let expected_prefix = suggested_prefix.clone();
+        let lease_target_label = target_label.clone();
+        let lease_target_env = target_environment.clone();
 
         // Decouple execution concurrency from approval queue (P2-3): release execution slot while
         // waiting on human approval so pending approvals NEVER starve concurrent read-only tools!
@@ -1851,6 +2040,7 @@ impl McpRuntime {
                     target_environment,
                     affected_hosts,
                     allow_trust_client,
+                    can_grant_interactive_lease,
                 },
                 call_ctx.approval_timeout_secs,
                 Some(call_ctx.rpc_deadline),
@@ -1888,6 +2078,28 @@ impl McpRuntime {
             args,
             resolved,
         )?;
+
+        // Explicitly granted time-limited single-session interactive input lease (ALL environments).
+        if can_grant_interactive_lease
+            && let (Some(sid), Some(raw_secs)) =
+                (&session_id, decision.grant_interactive_lease_secs)
+            && raw_secs > 0
+        {
+            let secs = raw_secs.clamp(60, 3600);
+            let now = now_unix_ms();
+            self.interactive_session_leases.lock().unwrap().insert(
+                (client_id.to_string(), sid.clone()),
+                InteractiveSessionLease {
+                    client_id: client_id.to_string(),
+                    client_name: client_name.to_string(),
+                    session_id: sid.clone(),
+                    session_label: lease_target_label,
+                    target_environment: lease_target_env,
+                    granted_at_ms: now,
+                    expires_at_ms: now.saturating_add(secs.saturating_mul(1000)),
+                },
+            );
+        }
 
         // PROD / forced-Approve approvals strictly ignore `trust_client_for_run` and `allow_session_prefix`!
         if allow_trust_client
@@ -1971,6 +2183,7 @@ mod tests {
             target_environment: Some("prod".into()),
             affected_hosts: vec!["prod-01 [PROD]".into()],
             allow_trust_client: false,
+            can_grant_interactive_lease: false,
         }
     }
 
@@ -2086,6 +2299,804 @@ mod tests {
                 ..Default::default()
             },
         ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn approve_pending_batch_only_approves_explicit_eligible_normal_requests() {
+        let (rt, dir) = make_test_runtime();
+        let mut rx_req = rt.subscribe_approvals();
+        let mut rx_res = rt.subscribe_approval_resolutions();
+
+        let make_normal = |cmd: &str| McpApprovalKind::ToolConfirm {
+            client_id: "client-1".into(),
+            client_name: "codex".into(),
+            tool: "run_command".into(),
+            target_label: "dev-01".into(),
+            session_id: Some("sess-1".into()),
+            summary: cmd.into(),
+            dangerous: false,
+            has_metacharacters: false,
+            can_allow_session_prefix: true,
+            suggested_prefix: Some("echo".into()),
+            is_prod_target: false,
+            target_environment: Some("dev".into()),
+            affected_hosts: vec!["dev-01 [DEV]".into()],
+            allow_trust_client: true,
+            can_grant_interactive_lease: false,
+        };
+        let make_dangerous = || McpApprovalKind::ToolConfirm {
+            client_id: "client-1".into(),
+            client_name: "codex".into(),
+            tool: "run_command".into(),
+            target_label: "dev-01".into(),
+            session_id: Some("sess-1".into()),
+            summary: "sudo rm -rf /tmp/x".into(),
+            dangerous: true,
+            has_metacharacters: false,
+            can_allow_session_prefix: false,
+            suggested_prefix: None,
+            is_prod_target: false,
+            target_environment: Some("dev".into()),
+            affected_hosts: vec!["dev-01 [DEV]".into()],
+            allow_trust_client: false,
+            can_grant_interactive_lease: false,
+        };
+        let make_client_auth = || McpApprovalKind::ClientAuthorize {
+            caller: McpCallerIdentity {
+                client_name: "new-agent".into(),
+                client_version: "1.0.0".into(),
+                transport: "stdio".into(),
+                origin: None,
+                executable_path: None,
+                ancestor_chain: vec![],
+                fingerprint: "fp-1".into(),
+            },
+            requested_tool: "list_hosts".into(),
+            required_scope: "hosts:read".into(),
+            suggested_scopes: vec!["hosts:read".into()],
+        };
+
+        let rt1 = Arc::clone(&rt);
+        let w_n1 = tokio::spawn(async move {
+            rt1.request_ui_approval(make_normal("echo one"), 30, None).await
+        });
+        let rt2 = Arc::clone(&rt);
+        let w_n2 = tokio::spawn(async move {
+            rt2.request_ui_approval(make_normal("echo two"), 30, None).await
+        });
+        let rt3 = Arc::clone(&rt);
+        let w_unrequested = tokio::spawn(async move {
+            rt3.request_ui_approval(make_normal("echo three"), 30, None).await
+        });
+        let rt4 = Arc::clone(&rt);
+        let w_prod = tokio::spawn(async move {
+            rt4.request_ui_approval(sample_tool_confirm(), 30, None).await
+        });
+        let rt5 = Arc::clone(&rt);
+        let w_danger = tokio::spawn(async move {
+            rt5.request_ui_approval(make_dangerous(), 30, None).await
+        });
+        let rt6 = Arc::clone(&rt);
+        let w_auth = tokio::spawn(async move {
+            rt6.request_ui_approval(make_client_auth(), 30, None).await
+        });
+
+        let mut reqs = Vec::new();
+        for _ in 0..6 {
+            reqs.push(tokio::time::timeout(Duration::from_secs(2), rx_req.recv()).await.unwrap().unwrap());
+        }
+        let find_id = |pred: &dyn Fn(&McpApprovalKind) -> bool| {
+            reqs.iter()
+                .find(|r| pred(&r.detail))
+                .unwrap()
+                .request_id
+                .clone()
+        };
+        let id_n1 = find_id(&|d| matches!(d, McpApprovalKind::ToolConfirm { summary, .. } if summary == "echo one"));
+        let id_n2 = find_id(&|d| matches!(d, McpApprovalKind::ToolConfirm { summary, .. } if summary == "echo two"));
+        let id_unreq = find_id(&|d| matches!(d, McpApprovalKind::ToolConfirm { summary, .. } if summary == "echo three"));
+        let id_prod = find_id(&|d| matches!(d, McpApprovalKind::ToolConfirm { is_prod_target: true, .. }));
+        let id_danger = find_id(&|d| matches!(d, McpApprovalKind::ToolConfirm { dangerous: true, .. }));
+        let id_auth = find_id(&|d| matches!(d, McpApprovalKind::ClientAuthorize { .. }));
+
+        // Attempt to batch-approve two normal items (with duplicate), plus PROD, dangerous, clientAuth, and missing ID.
+        // Leave `id_unreq` out of the request list to prove no unrequested items get approved.
+        let res = rt.approve_pending_batch(&[
+            id_n1.clone(),
+            id_n1.clone(),
+            id_n2.clone(),
+            id_prod.clone(),
+            id_danger.clone(),
+            id_auth.clone(),
+            "missing-id".into(),
+        ]);
+        assert_eq!(res.approved_count, 2);
+        assert!(res.approved_ids.contains(&id_n1));
+        assert!(res.approved_ids.contains(&id_n2));
+        assert!(res.skipped_ids.contains(&id_prod));
+        assert!(res.skipped_ids.contains(&id_danger));
+        assert!(res.skipped_ids.contains(&id_auth));
+        assert!(res.skipped_ids.contains(&"missing-id".to_string()));
+
+        // Verify the two approved waiters got approved=true without trust/prefix flags
+        let d1 = w_n1.await.unwrap().unwrap();
+        let d2 = w_n2.await.unwrap().unwrap();
+        assert!(d1.approved && !d1.trust_client_for_run && d1.allow_session_prefix.is_none());
+        assert!(d2.approved && !d2.trust_client_for_run && d2.allow_session_prefix.is_none());
+
+        // Verify resolution events fired for both
+        let mut resolved_ids = Vec::new();
+        for _ in 0..2 {
+            let ev = tokio::time::timeout(Duration::from_secs(2), rx_res.recv()).await.unwrap().unwrap();
+            assert_eq!(ev.reason, McpApprovalResolutionReason::Responded);
+            resolved_ids.push(ev.request_id);
+        }
+        assert!(resolved_ids.contains(&id_n1));
+        assert!(resolved_ids.contains(&id_n2));
+
+        // Unrequested normal + PROD + dangerous + client auth must still be pending!
+        let remaining = rt.list_pending_approvals();
+        let rem_ids: Vec<&str> = remaining.items.iter().map(|r| r.request_id.as_str()).collect();
+        assert_eq!(rem_ids.len(), 4);
+        assert!(rem_ids.contains(&id_unreq.as_str()));
+        assert!(rem_ids.contains(&id_prod.as_str()));
+        assert!(rem_ids.contains(&id_danger.as_str()));
+        assert!(rem_ids.contains(&id_auth.as_str()));
+
+        // Cleanup remaining waiters
+        assert_eq!(rt.deny_all_pending_approvals(), 4);
+        assert!(w_unrequested.await.unwrap().is_err());
+        assert!(w_prod.await.unwrap().is_err());
+        assert!(w_danger.await.unwrap().is_err());
+        assert!(w_auth.await.unwrap().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn interactive_session_lease_works_on_prod_skips_dangerous_and_revokes() {
+        use crate::cluster::ConnectionIdentitySnapshot;
+        use crate::mcp::policy::{ResolvedMcpTarget, TargetRiskEnv};
+        use crate::store::entities::{HostEnvironment, HostInput, HostProtectionMode, SshConfigData};
+
+        let (rt, dir) = make_test_runtime();
+        let mut rx_req = rt.subscribe_approvals();
+
+        let client = rt
+            .store
+            .upsert_mcp_client("codex", "fp-lease-test", &["sessions:exec".into()])
+            .unwrap();
+        let cid = client.id.clone();
+        let prod_host = rt
+            .store
+            .save_host(&HostInput {
+                id: None,
+                label: "prod-01".into(),
+                group_id: None,
+                address: "10.0.2.10".into(),
+                port: 22,
+                environment: Some(HostEnvironment::Prod),
+                protection_mode: Some(HostProtectionMode::Standard),
+                ip_version: None,
+                os_name: None,
+                is_favorite: false,
+                notes: None,
+                owner: None,
+                purpose: None,
+                ssh_config: SshConfigData::default(),
+                password: None,
+                clear_password: false,
+                proxy_password: None,
+                clear_proxy_password: false,
+                tags: vec![],
+            })
+            .unwrap();
+        let conn_hash = ConnectionIdentitySnapshot::for_host(&rt.store, &prod_host.id)
+            .unwrap()
+            .identity_hash;
+
+        let prod_resolved = ResolvedMcpTargets {
+            targets: vec![ResolvedMcpTarget {
+                host_id: Some(prod_host.id.clone()),
+                session_id: None,
+                sftp_id: None,
+                rule_id: None,
+                log_id: None,
+                display_label: "prod-01".into(),
+                env: TargetRiskEnv::Prod,
+                protection: HostProtectionMode::Standard,
+                is_local: false,
+                forced_policy: None,
+                connection_identity_hash: Some(conn_hash),
+            }],
+            host_records: vec![prod_host],
+            group_path_map: HashMap::new(),
+            group_arg: None,
+            total_matched: 1,
+            explicit_session_ids: vec![],
+            resolved_pf_rule: None,
+        };
+
+        let make_ctx = || ToolCallContext {
+            rpc_deadline: Instant::now() + Duration::from_secs(30),
+            approval_timeout_secs: 30,
+            exec_permit: None,
+            audit: ToolAuditMetadata::default(),
+        };
+
+        // 1. First PROD send_and_expect requires UI approval and exposes `can_grant_interactive_lease=true`
+        //    while keeping `allow_trust_client=false` and `can_allow_session_prefix=false`.
+        let rt1 = Arc::clone(&rt);
+        let prod1 = prod_resolved.clone();
+        let cid1 = cid.clone();
+        let w1 = tokio::spawn(async move {
+            let mut ctx = make_ctx();
+            let res = rt1
+                .confirm_write_op(
+                    &cid1,
+                    "codex",
+                    &["sessions:exec"],
+                    "send_and_expect",
+                    &serde_json::json!({ "sessionId": "sess-prod-1", "data": "mysql\r" }),
+                    &prod1,
+                    "prod-01".into(),
+                    Some("sess-prod-1".into()),
+                    "mysql".into(),
+                    Some("mysql\r"),
+                    &mut ctx,
+                )
+                .await;
+            (res, ctx.audit.approval_outcome)
+        });
+        let req1 = tokio::time::timeout(Duration::from_secs(2), rx_req.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match &req1.detail {
+            McpApprovalKind::ToolConfirm {
+                is_prod_target,
+                allow_trust_client,
+                can_allow_session_prefix,
+                can_grant_interactive_lease,
+                ..
+            } => {
+                assert!(*is_prod_target);
+                assert!(!*allow_trust_client);
+                assert!(!*can_allow_session_prefix);
+                assert!(*can_grant_interactive_lease);
+            }
+            _ => panic!("expected ToolConfirm"),
+        }
+        assert!(rt.respond_approval(
+            &req1.request_id,
+            McpApprovalDecision {
+                approved: true,
+                grant_interactive_lease_secs: Some(600),
+                ..Default::default()
+            },
+        ));
+        let (r1, o1) = w1.await.unwrap();
+        assert!(r1.is_ok(), "unexpected error: {r1:?}");
+        assert_eq!(o1.as_deref(), Some("approved"));
+        assert_eq!(rt.list_interactive_leases().len(), 1);
+        assert_eq!(
+            rt.list_interactive_leases()[0].target_environment.as_deref(),
+            Some("prod")
+        );
+
+        // 2. Follow-up safe interactive input on the SAME PROD session bypasses prompt via lease.
+        let mut ctx2 = make_ctx();
+        let r2 = rt
+            .confirm_write_op(
+                &cid,
+                "codex",
+                &["sessions:exec"],
+                "send_input",
+                &serde_json::json!({ "sessionId": "sess-prod-1", "data": "y\n" }),
+                &prod_resolved,
+                "prod-01".into(),
+                Some("sess-prod-1".into()),
+                "y".into(),
+                Some("y\n"),
+                &mut ctx2,
+            )
+            .await;
+        assert!(r2.is_ok());
+        assert_eq!(ctx2.audit.approval_outcome.as_deref(), Some("interactive_lease"));
+
+        // 3. Dangerous input on the leased PROD session still drops back to UI approval!
+        let rt3 = Arc::clone(&rt);
+        let prod3 = prod_resolved.clone();
+        let cid3 = cid.clone();
+        let w3 = tokio::spawn(async move {
+            let mut ctx = make_ctx();
+            rt3.confirm_write_op(
+                &cid3,
+                "codex",
+                &["sessions:exec"],
+                "send_input",
+                &serde_json::json!({ "sessionId": "sess-prod-1", "data": "sudo rm -rf /tmp/x\r" }),
+                &prod3,
+                "prod-01".into(),
+                Some("sess-prod-1".into()),
+                "sudo rm -rf /tmp/x".into(),
+                Some("sudo rm -rf /tmp/x\r"),
+                &mut ctx,
+            )
+            .await
+        });
+        let req3 = tokio::time::timeout(Duration::from_secs(2), rx_req.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(rt.respond_approval(
+            &req3.request_id,
+            McpApprovalDecision {
+                approved: false,
+                ..Default::default()
+            },
+        ));
+        assert!(w3.await.unwrap().is_err());
+
+        // 4. Revoking the lease restores prompting on subsequent safe input.
+        assert!(rt.revoke_interactive_lease(&cid, "sess-prod-1"));
+        assert!(rt.list_interactive_leases().is_empty());
+
+        // 4b. A lease granted while target was `dev` must NOT bypass prompting if target escalates to `prod`.
+        {
+            let now = now_unix_ms();
+            rt.interactive_session_leases.lock().unwrap().insert(
+                (cid.clone(), "sess-prod-1".into()),
+                InteractiveSessionLease {
+                    client_id: cid.clone(),
+                    client_name: "codex".into(),
+                    session_id: "sess-prod-1".into(),
+                    session_label: "prod-01".into(),
+                    target_environment: Some("dev".into()),
+                    granted_at_ms: now,
+                    expires_at_ms: now + 600_000,
+                },
+            );
+        }
+        let rt_esc = Arc::clone(&rt);
+        let prod_esc = prod_resolved.clone();
+        let cid_esc = cid.clone();
+        let w_esc = tokio::spawn(async move {
+            let mut ctx = make_ctx();
+            rt_esc
+                .confirm_write_op(
+                    &cid_esc,
+                    "codex",
+                    &["sessions:exec"],
+                    "send_input",
+                    &serde_json::json!({ "sessionId": "sess-prod-1", "data": "y\n" }),
+                    &prod_esc,
+                    "prod-01".into(),
+                    Some("sess-prod-1".into()),
+                    "y".into(),
+                    Some("y\n"),
+                    &mut ctx,
+                )
+                .await
+        });
+        let req_esc = tokio::time::timeout(Duration::from_secs(2), rx_req.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(rt.respond_approval(
+            &req_esc.request_id,
+            McpApprovalDecision {
+                approved: false,
+                ..Default::default()
+            },
+        ));
+        assert!(w_esc.await.unwrap().is_err());
+        assert!(rt.list_interactive_leases().is_empty());
+
+        // 5. Verify send_and_expect audit redaction never leaks `data`.
+        let summary = summarize_tool_params_allowlist(
+            "send_and_expect",
+            &serde_json::json!({
+                "sessionId": "sess-prod-1",
+                "data": "SUPER_SECRET_PASSWORD_123\r",
+                "until": "pattern",
+                "pattern": "mysql>"
+            }),
+        );
+        assert!(!summary.contains("SUPER_SECRET_PASSWORD_123"));
+        assert!(summary.contains("\"hasPattern\":true"));
+
+        // 6. Verify secret prompt detection helper accuracy.
+        assert!(crate::session::detect_secret_input_prompt(
+            "[sudo] password for alice:"
+        ));
+        assert!(crate::session::detect_secret_input_prompt(
+            "Enter passphrase for key '/Users/a/.ssh/id_ed25519':"
+        ));
+        assert!(crate::session::detect_secret_input_prompt("Verification code:"));
+        assert!(crate::session::detect_secret_input_prompt("OTP:"));
+        assert!(!crate::session::detect_secret_input_prompt(
+            "INFO password rotated successfully"
+        ));
+        assert!(!crate::session::detect_secret_input_prompt("spin:"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wait_for_session_pattern_and_incremental_read_work() {
+        let mgr = SessionManager::new();
+        let info = mgr
+            .create_local_session(crate::pty::LocalPtyOptions {
+                shell: Some("/bin/sh".into()),
+                cwd: None,
+                cols: 80,
+                rows: 24,
+                enable_shell_integration: false,
+                ..Default::default()
+            })
+            .unwrap();
+        let sid = info.session_id.clone();
+
+        // Capture offset before sending interactive prompt sequence
+        let base_off = mgr.session_output_offset(&sid).unwrap();
+        mgr.send_input(&sid, b"printf 'STEP1_%s>\\n' READY\n".to_vec())
+            .unwrap();
+
+        let outcome = mgr
+            .wait_for_session_with_options(
+                &sid,
+                crate::session::WaitForSessionCondition::Pattern,
+                500,
+                Instant::now() + Duration::from_secs(5),
+                4096,
+                crate::session::WaitForSessionOptions {
+                    since_offset: Some(base_off),
+                    pattern: Some(r"STEP1_READY>".into()),
+                    strip_ansi: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(outcome.satisfied);
+        assert!(outcome.matched_pattern);
+        assert_eq!(outcome.reason, "pattern_matched");
+        assert!(outcome.tail_output.contains("STEP1_READY>"));
+        assert!(outcome.next_offset > base_off);
+
+        // Follow-up incremental read returns only new output after `outcome.next_offset`
+        mgr.send_input(&sid, b"printf 'STEP2_%s\\n' DONE\n".to_vec())
+            .unwrap();
+        let outcome2 = mgr
+            .wait_for_session_with_options(
+                &sid,
+                crate::session::WaitForSessionCondition::Pattern,
+                500,
+                Instant::now() + Duration::from_secs(5),
+                4096,
+                crate::session::WaitForSessionOptions {
+                    since_offset: Some(outcome.next_offset),
+                    pattern: Some(r"STEP2_DONE".into()),
+                    strip_ansi: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(outcome2.satisfied);
+        assert!(outcome2.tail_output.contains("STEP2_DONE"));
+        assert!(!outcome2.tail_output.contains("STEP1_READY>"));
+
+        // Invalid regex is rejected cleanly with InvalidArgument
+        let bad = mgr
+            .wait_for_session_with_options(
+                &sid,
+                crate::session::WaitForSessionCondition::Pattern,
+                500,
+                Instant::now() + Duration::from_secs(2),
+                4096,
+                crate::session::WaitForSessionOptions {
+                    since_offset: Some(outcome2.next_offset),
+                    pattern: Some("[unclosed".into()),
+                    strip_ansi: true,
+                },
+            )
+            .await;
+        assert!(matches!(bad, Err(crate::error::FlipError::InvalidArgument(_))));
+
+        let _ = mgr.close_session(&sid);
+    }
+
+    #[tokio::test]
+    async fn client_host_and_group_auto_approve_allowlist_skips_all_command_prompts() {
+        use crate::cluster::ConnectionIdentitySnapshot;
+        use crate::mcp::policy::{ResolvedMcpTarget, TargetRiskEnv};
+        use crate::store::entities::{
+            GroupInput, HostEnvironment, HostInput, HostProtectionMode, SshConfigData,
+        };
+
+        let (rt, dir) = make_test_runtime();
+        let mut rx_req = rt.subscribe_approvals();
+
+        let parent_group = rt
+            .store
+            .save_group(&GroupInput {
+                id: None,
+                label: "infra".into(),
+                parent_group_id: None,
+                environment: None,
+                protection_mode: None,
+                ssh_config: SshConfigData::default(),
+                password: None,
+                clear_password: false,
+                proxy_password: None,
+                clear_proxy_password: false,
+            })
+            .unwrap();
+        let child_group = rt
+            .store
+            .save_group(&GroupInput {
+                id: None,
+                label: "prod-web".into(),
+                parent_group_id: Some(parent_group.id.clone()),
+                environment: Some(HostEnvironment::Prod),
+                protection_mode: Some(HostProtectionMode::Standard),
+                ssh_config: SshConfigData::default(),
+                password: None,
+                clear_password: false,
+                proxy_password: None,
+                clear_proxy_password: false,
+            })
+            .unwrap();
+
+        let mk_host = |label: &str, addr: &str, group_id: Option<String>, env: HostEnvironment| {
+            rt.store
+                .save_host(&HostInput {
+                    id: None,
+                    label: label.into(),
+                    group_id,
+                    address: addr.into(),
+                    port: 22,
+                    environment: Some(env),
+                    protection_mode: Some(HostProtectionMode::Standard),
+                    ip_version: None,
+                    os_name: None,
+                    is_favorite: false,
+                    notes: None,
+                    owner: None,
+                    purpose: None,
+                    ssh_config: SshConfigData::default(),
+                    password: None,
+                    clear_password: false,
+                    proxy_password: None,
+                    clear_proxy_password: false,
+                    tags: vec![],
+                })
+                .unwrap()
+        };
+
+        let h_prod_direct = mk_host("prod-direct", "10.0.9.1", None, HostEnvironment::Prod);
+        let h_prod_child = mk_host(
+            "prod-sub",
+            "10.0.9.2",
+            Some(child_group.id.clone()),
+            HostEnvironment::Prod,
+        );
+        let h_other = mk_host("other-dev", "10.0.9.3", None, HostEnvironment::Dev);
+
+        let c1 = rt
+            .store
+            .upsert_mcp_client("codex", "fp-allow-1", &["sessions:exec".into()])
+            .unwrap();
+        let c2 = rt
+            .store
+            .upsert_mcp_client("claude", "fp-allow-2", &["sessions:exec".into()])
+            .unwrap();
+
+        rt.store
+            .patch_mcp_client_policy(
+                &c1.id,
+                crate::mcp::store::McpClientPolicyPatch {
+                    auto_approve_host_ids: Some(vec![h_prod_direct.id.clone()]),
+                    auto_approve_group_ids: Some(vec![parent_group.id.clone()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let mk_resolved = |hosts: Vec<crate::store::entities::HostRecord>| {
+            let targets = hosts
+                .iter()
+                .map(|h| {
+                    let hash = ConnectionIdentitySnapshot::for_host(&rt.store, &h.id)
+                        .unwrap()
+                        .identity_hash;
+                    ResolvedMcpTarget {
+                        host_id: Some(h.id.clone()),
+                        session_id: None,
+                        sftp_id: None,
+                        rule_id: None,
+                        log_id: None,
+                        display_label: h.label.clone(),
+                        env: TargetRiskEnv::from_host_env(h.effective_environment),
+                        protection: h.effective_protection_mode,
+                        is_local: false,
+                        forced_policy: None,
+                        connection_identity_hash: Some(hash),
+                    }
+                })
+                .collect();
+            let total = hosts.len();
+            ResolvedMcpTargets {
+                targets,
+                host_records: hosts,
+                group_path_map: HashMap::new(),
+                group_arg: None,
+                total_matched: total,
+                explicit_session_ids: vec![],
+                resolved_pf_rule: None,
+            }
+        };
+        let mk_ctx = || ToolCallContext {
+            rpc_deadline: Instant::now() + Duration::from_secs(30),
+            approval_timeout_secs: 30,
+            exec_permit: None,
+            audit: ToolAuditMetadata::default(),
+        };
+
+        // 1. Direct allowlisted PROD host skips approval even for catastrophic commands!
+        let mut ctx1 = mk_ctx();
+        let r1 = rt
+            .confirm_write_op(
+                &c1.id,
+                "codex",
+                &["sessions:exec"],
+                "run_command",
+                &serde_json::json!({ "command": "rm -rf /tmp/test" }),
+                &mk_resolved(vec![h_prod_direct.clone()]),
+                "prod-direct".into(),
+                Some("s1".into()),
+                "rm -rf /tmp/test".into(),
+                Some("rm -rf /tmp/test"),
+                &mut ctx1,
+            )
+            .await;
+        assert!(r1.is_ok());
+        assert_eq!(ctx1.audit.approval_outcome.as_deref(), Some("host_allowlist"));
+
+        // 2. Host inside a nested child group of an allowlisted parent group also skips approval!
+        let mut ctx2 = mk_ctx();
+        let r2 = rt
+            .confirm_write_op(
+                &c1.id,
+                "codex",
+                &["sessions:exec"],
+                "send_input",
+                &serde_json::json!({ "data": "reboot\r" }),
+                &mk_resolved(vec![h_prod_child.clone()]),
+                "prod-sub".into(),
+                Some("s2".into()),
+                "reboot".into(),
+                Some("reboot\r"),
+                &mut ctx2,
+            )
+            .await;
+        assert!(r2.is_ok());
+        assert_eq!(ctx2.audit.approval_outcome.as_deref(), Some("host_allowlist"));
+
+        // 3. Another client (c2) is NOT covered by c1's allowlist -> still prompts!
+        let rt_c2 = Arc::clone(&rt);
+        let c2_id = c2.id.clone();
+        let res_c2 = mk_resolved(vec![h_prod_direct.clone()]);
+        let w_c2 = tokio::spawn(async move {
+            let mut ctx = mk_ctx();
+            rt_c2
+                .confirm_write_op(
+                    &c2_id,
+                    "claude",
+                    &["sessions:exec"],
+                    "run_command",
+                    &serde_json::json!({ "command": "ls" }),
+                    &res_c2,
+                    "prod-direct".into(),
+                    Some("s1".into()),
+                    "ls".into(),
+                    Some("ls"),
+                    &mut ctx,
+                )
+                .await
+        });
+        let req_c2 = tokio::time::timeout(Duration::from_secs(2), rx_req.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(rt.respond_approval(
+            &req_c2.request_id,
+            McpApprovalDecision {
+                approved: false,
+                ..Default::default()
+            }
+        ));
+        assert!(w_c2.await.unwrap().is_err());
+
+        // 4. Mixed batch containing a non-allowlisted host MUST still prompt!
+        let rt_mix = Arc::clone(&rt);
+        let c1_id = c1.id.clone();
+        let res_mix = mk_resolved(vec![h_prod_direct.clone(), h_other.clone()]);
+        let w_mix = tokio::spawn(async move {
+            let mut ctx = mk_ctx();
+            rt_mix
+                .confirm_write_op(
+                    &c1_id,
+                    "codex",
+                    &["sessions:exec"],
+                    "broadcast_command",
+                    &serde_json::json!({ "command": "uptime" }),
+                    &res_mix,
+                    "mix".into(),
+                    None,
+                    "uptime".into(),
+                    Some("uptime"),
+                    &mut ctx,
+                )
+                .await
+        });
+        let req_mix = tokio::time::timeout(Duration::from_secs(2), rx_req.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(rt.respond_approval(
+            &req_mix.request_id,
+            McpApprovalDecision {
+                approved: false,
+                ..Default::default()
+            }
+        ));
+        assert!(w_mix.await.unwrap().is_err());
+
+        // 5. Removing the host from `auto_approve_host_ids` immediately restores prompting!
+        rt.store
+            .patch_mcp_client_policy(
+                &c1.id,
+                crate::mcp::store::McpClientPolicyPatch {
+                    auto_approve_host_ids: Some(vec![]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let rt_rev = Arc::clone(&rt);
+        let c1_id2 = c1.id.clone();
+        let res_rev = mk_resolved(vec![h_prod_direct]);
+        let w_rev = tokio::spawn(async move {
+            let mut ctx = mk_ctx();
+            rt_rev
+                .confirm_write_op(
+                    &c1_id2,
+                    "codex",
+                    &["sessions:exec"],
+                    "run_command",
+                    &serde_json::json!({ "command": "echo hi" }),
+                    &res_rev,
+                    "prod-direct".into(),
+                    Some("s1".into()),
+                    "echo hi".into(),
+                    Some("echo hi"),
+                    &mut ctx,
+                )
+                .await
+        });
+        let req_rev = tokio::time::timeout(Duration::from_secs(2), rx_req.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(rt.respond_approval(
+            &req_rev.request_id,
+            McpApprovalDecision {
+                approved: false,
+                ..Default::default()
+            }
+        ));
+        assert!(w_rev.await.unwrap().is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

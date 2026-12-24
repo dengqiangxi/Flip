@@ -94,6 +94,7 @@ import {
   listSshKeys,
   listThemes,
   listWorkspacePresets,
+  mcpApprovePendingBatch,
   mcpDenyAllPendingApprovals,
   mcpListPendingApprovals,
   mcpRespondApproval,
@@ -3909,6 +3910,52 @@ export const App: React.FC = () => {
     setApprovalDrawerOpen(false);
   }, []);
 
+  const handleApproveBatchMcpApprovals = useCallback(
+    async (requestIds: string[]) => {
+      if (requestIds.length === 0) return;
+      try {
+        const res = await mcpApprovePendingBatch(requestIds);
+        if (res.approvedIds.length > 0) {
+          const approvedSet = new Set(res.approvedIds);
+          setMcpApprovalQueue((prev) => prev.filter((r) => !approvedSet.has(r.requestId)));
+          setInspectedApprovalId((cur) => (cur && approvedSet.has(cur) ? null : cur));
+          setMinimizedApprovalIds((prev) => {
+            if (prev.size === 0) return prev;
+            const next = new Set(prev);
+            for (const id of res.approvedIds) next.delete(id);
+            return next.size === prev.size ? prev : next;
+          });
+        }
+        if (res.skippedIds.length > 0) {
+          void mcpListPendingApprovals()
+            .then((snap) => {
+              setMcpApprovalQueue((prev) => {
+                const next = applyApprovalSnapshot(approvalSnapshotVersionRef.current, prev, snap);
+                approvalSnapshotVersionRef.current = next.version;
+                return next.queue;
+              });
+            })
+            .catch(() => {});
+        }
+        if (res.approvedCount > 0) {
+          const skippedSuffix =
+            res.skippedIds.length > 0
+              ? ` · ${t('aiOps.approveBatchSkipped')} (${res.skippedIds.length})`
+              : '';
+          pushToast(
+            `${t('aiOps.approveBatchConfirm')} (${res.approvedCount})${skippedSuffix}`,
+            res.skippedIds.length > 0 ? 'warn' : 'ok',
+          );
+        } else if (res.skippedIds.length > 0) {
+          pushToast(`${t('aiOps.approveBatchSkipped')} (${res.skippedIds.length})`, 'warn');
+        }
+      } catch (err) {
+        pushToast(String(err), 'danger');
+      }
+    },
+    [pushToast, t],
+  );
+
   const handleDenyAllMcpApprovals = useCallback(async () => {
     try {
       const n = await mcpDenyAllPendingApprovals();
@@ -6063,6 +6110,12 @@ export const App: React.FC = () => {
           parkedUrgentCount={parkedUrgentCount}
           parkedDockOpen={parkedDockOpen}
           onToggleParkedDock={() => setParkedDockOpen((v) => !v)}
+          pendingApprovalCount={!IS_SECONDARY_WINDOW ? mcpApprovalQueue.length : 0}
+          pendingApprovalUrgent={
+            !IS_SECONDARY_WINDOW && mcpApprovalQueue.some((r) => r.priority === 'high')
+          }
+          approvalDrawerOpen={!IS_SECONDARY_WINDOW && approvalDrawerOpen}
+          onToggleApprovalDrawer={() => setApprovalDrawerOpen((v) => !v)}
           hasPip={Boolean(pipPane)}
           onTogglePipActive={handleTogglePipActive}
           onOpenPalette={() => setPaletteOpen(true)}
@@ -6187,6 +6240,7 @@ export const App: React.FC = () => {
                 t={t}
                 onInspectApproval={handleInspectMcpApproval}
                 onRespondApproval={handleRespondMcpApproval}
+                onApproveBatch={handleApproveBatchMcpApprovals}
                 onDenyAllApprovals={handleDenyAllMcpApprovals}
                 onOpenMcpSettings={() => {
                   setSettingsTab('mcp');
@@ -6641,45 +6695,6 @@ export const App: React.FC = () => {
         onRespond={handleRespondPrompt}
       />
 
-      {!IS_SECONDARY_WINDOW && mcpApprovalQueue.length > 0 && (
-        <button
-          type="button"
-          onClick={() => setApprovalDrawerOpen((v) => !v)}
-          title={t('aiOps.openDrawer')}
-          style={{
-            position: 'fixed',
-            top: 8,
-            right: 14,
-            zIndex: 840,
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: 6,
-            padding: '4px 10px',
-            borderRadius: 999,
-            fontSize: 12,
-            fontWeight: 600,
-            cursor: 'pointer',
-            border: mcpApprovalQueue.some((r) => r.priority === 'high')
-              ? '1px solid rgba(239, 68, 68, 0.7)'
-              : '1px solid var(--accent)',
-            background: mcpApprovalQueue.some((r) => r.priority === 'high')
-              ? 'rgba(239, 68, 68, 0.16)'
-              : 'var(--bg-elevated, var(--bg-panel))',
-            color: 'var(--text-primary)',
-            boxShadow: '0 4px 14px rgba(0, 0, 0, 0.28)',
-          }}
-        >
-          <span>{t('aiOps.pendingPill')}</span>
-          <span
-            className={`mini-tag ${
-              mcpApprovalQueue.some((r) => r.priority === 'high') ? 'text-danger' : ''
-            }`}
-          >
-            {mcpApprovalQueue.length}
-          </span>
-        </button>
-      )}
-
       {((!IS_SECONDARY_WINDOW && approvalDrawerOpen) || approvalDrawerMountedRef.current) && (
         <Suspense fallback={null}>
           <ApprovalDrawer
@@ -6689,6 +6704,7 @@ export const App: React.FC = () => {
             onClose={() => setApprovalDrawerOpen(false)}
             onInspect={handleInspectMcpApproval}
             onRespond={handleRespondMcpApproval}
+            onApproveBatch={handleApproveBatchMcpApprovals}
             onDenyAll={handleDenyAllMcpApprovals}
             onOpenAiOpsCenter={() => setActiveSection('aiOps')}
           />

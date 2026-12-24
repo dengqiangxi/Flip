@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Dialog, Drawer } from './Dialog';
 import { NotificationCenterDrawer } from '../NotificationCenterDrawer';
 import { ApprovalDrawer } from '../ApprovalDrawer';
+import { McpApprovalModal } from '../McpApprovalModal';
 import { CommandLensCard } from '../CommandLensCard';
 import { createTranslator } from '../../lib/i18n';
 import { overlayStack } from '../../lib/overlayStack';
@@ -243,6 +244,196 @@ describe('Dialog and Drawer primitives (ARIA semantics & animated presence)', ()
       vi.advanceTimersByTime(150);
     });
     expect(approval.container.querySelector('.anim-drawer')).toBeNull();
+  });
+
+  it('ApprovalDrawer supports quick approve and selective/all batch approve only for eligible normal requests', async () => {
+    const t = createTranslator('en');
+    const onRespond = vi.fn(async () => {});
+    const onApproveBatch = vi.fn(async () => {});
+    const onInspect = vi.fn();
+    const longCmd = `echo ${'x'.repeat(260)}`;
+    const queue = [
+      {
+        requestId: 'n1',
+        queueSeq: 1,
+        timeoutSecs: 60,
+        priority: 'normal' as const,
+        detail: {
+          kind: 'toolConfirm' as const,
+          clientId: 'c1',
+          clientName: 'codex',
+          tool: 'run_command',
+          targetLabel: 'dev-01',
+          sessionId: 's1',
+          summary: longCmd,
+          dangerous: false,
+          hasMetacharacters: false,
+          canAllowSessionPrefix: true,
+          suggestedPrefix: 'echo',
+          isProdTarget: false,
+          targetEnvironment: 'dev',
+        },
+      },
+      {
+        requestId: 'n2',
+        queueSeq: 2,
+        timeoutSecs: 60,
+        priority: 'normal' as const,
+        detail: {
+          kind: 'toolConfirm' as const,
+          clientId: 'c1',
+          clientName: 'codex',
+          tool: 'run_command',
+          targetLabel: 'dev-02',
+          sessionId: 's2',
+          summary: 'ls -la | head -n 5',
+          dangerous: false,
+          hasMetacharacters: true,
+          canAllowSessionPrefix: false,
+          suggestedPrefix: null,
+          isProdTarget: false,
+          targetEnvironment: 'unknown',
+        },
+      },
+      {
+        requestId: 'p1',
+        queueSeq: 3,
+        timeoutSecs: 60,
+        priority: 'high' as const,
+        detail: {
+          kind: 'toolConfirm' as const,
+          clientId: 'c1',
+          clientName: 'codex',
+          tool: 'run_command',
+          targetLabel: 'prod-01',
+          sessionId: 's3',
+          summary: 'systemctl reload nginx',
+          dangerous: false,
+          hasMetacharacters: false,
+          canAllowSessionPrefix: false,
+          suggestedPrefix: null,
+          isProdTarget: true,
+          targetEnvironment: 'prod',
+        },
+      },
+    ];
+
+    const view = render(
+      <ApprovalDrawer
+        open
+        queue={queue}
+        t={t}
+        onClose={() => {}}
+        onInspect={onInspect}
+        onRespond={onRespond}
+        onApproveBatch={onApproveBatch}
+        onDenyAll={async () => {}}
+        onOpenAiOpsCenter={() => {}}
+      />,
+    );
+
+    // Full command preview is never truncated at 220 chars
+    expect(view.container.textContent).toContain(longCmd);
+    // Shell metacharacter tag is surfaced for n2
+    expect(view.container.textContent).toContain('shell meta');
+    // Only 2 eligible normal requests get checkboxes & direct Approve buttons (PROD p1 does not)
+    const checkboxes = view.container.querySelectorAll('input[type="checkbox"]');
+    expect(checkboxes.length).toBe(2);
+    const approveBtns = Array.from(view.container.querySelectorAll('button')).filter(
+      (b) => b.textContent?.trim() === 'Approve',
+    );
+    expect(approveBtns.length).toBe(2);
+
+    // Check first item and click Approve Selected (1)
+    fireEvent.click(checkboxes[0]);
+    const approveSelectedBtn = view.getByRole('button', { name: 'Approve Selected (1)' });
+    fireEvent.click(approveSelectedBtn);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(onApproveBatch).toHaveBeenCalledWith(['n1']);
+
+    // Click Approve Normal (2) — sends only eligible IDs, excluding PROD p1
+    onApproveBatch.mockClear();
+    fireEvent.click(view.getByRole('button', { name: 'Approve Normal (2)' }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(onApproveBatch).toHaveBeenCalledWith(['n1', 'n2']);
+
+    // Direct single-click Approve on n1
+    fireEvent.click(approveBtns[0]);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(onRespond).toHaveBeenCalledWith('n1', {
+      approved: true,
+      grantedScopes: [],
+      allowSessionPrefix: null,
+      trustClientForRun: false,
+    });
+  });
+
+  it('McpApprovalModal exposes timed interactive session lease on PROD with default unchecked and warning', () => {
+    const t = createTranslator('en');
+    const onRespond = vi.fn(async () => {});
+    const req = {
+      requestId: 'prod-int-1',
+      queueSeq: 1,
+      timeoutSecs: 60,
+      expiresAtMs: Date.now() + 60_000,
+      priority: 'high' as const,
+      detail: {
+        kind: 'toolConfirm' as const,
+        clientId: 'c1',
+        clientName: 'codex',
+        tool: 'send_and_expect',
+        targetLabel: 'prod-01',
+        sessionId: 'sess-prod-1',
+        summary: 'mysql -u app',
+        dangerous: false,
+        hasMetacharacters: false,
+        canAllowSessionPrefix: false,
+        suggestedPrefix: null,
+        isProdTarget: true,
+        targetEnvironment: 'prod',
+        allowTrustClient: false,
+        canGrantInteractiveLease: true,
+      },
+    };
+
+    const view = render(
+      <McpApprovalModal
+        request={req}
+        queueLength={1}
+        t={t}
+        onRespond={onRespond}
+        onDismissExpired={() => {}}
+      />,
+    );
+
+    const checkbox = view.container.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    expect(checkbox).not.toBeNull();
+    expect(checkbox.checked).toBe(false);
+    expect(view.container.textContent).toContain('PROD session');
+
+    fireEvent.click(checkbox);
+    const select = view.container.querySelector('select') as HTMLSelectElement;
+    fireEvent.change(select, { target: { value: '1800' } });
+
+    const allowBtn = Array.from(view.container.querySelectorAll('button')).find(
+      (b) => b.textContent?.includes('Allow'),
+    );
+    expect(allowBtn).not.toBeUndefined();
+    fireEvent.click(allowBtn!);
+
+    expect(onRespond).toHaveBeenCalledWith('prod-int-1', {
+      approved: true,
+      grantedScopes: [],
+      allowSessionPrefix: null,
+      trustClientForRun: false,
+      grantInteractiveLeaseSecs: 1800,
+    });
   });
 
   it('registers migrated overlays in overlayStack and dismisses in LIFO order on Escape', () => {

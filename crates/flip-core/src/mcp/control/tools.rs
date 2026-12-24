@@ -29,7 +29,9 @@ use crate::mcp::{
 };
 use crate::pty::LocalPtyOptions;
 use crate::recording::{list_session_logs, read_session_log_events};
-use crate::session::{SessionInputActor, SessionState, WaitForSessionCondition};
+use crate::session::{
+    SessionInputActor, SessionState, WaitForSessionCondition, WaitForSessionOptions,
+};
 use crate::sftp::{
     MAX_SAFE_INTEGRITY_BYTES, SftpConflictPolicy, SftpSafeWriteOptions, SftpWriteCaller,
 };
@@ -274,8 +276,30 @@ impl McpRuntime {
                     .get("stripAnsi")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
-                match self.sessions.read_terminal_tail(sid, max_lines, max_bytes) {
-                    Ok((raw_output, truncated)) => {
+                let since_offset = match args.get("sinceOffset") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(v) => match v.as_u64() {
+                        Some(off) => Some(off),
+                        None => {
+                            return McpControlRpcResponse::err(
+                                "INVALID_ARGUMENT",
+                                "sinceOffset must be a non-negative integer",
+                            );
+                        }
+                    },
+                };
+                let read_res = match since_offset {
+                    Some(off) => self
+                        .sessions
+                        .read_terminal_since(sid, off, max_lines, max_bytes)
+                        .map(|(raw, next_off, gap, sz)| (raw, next_off, gap || sz, gap)),
+                    None => self
+                        .sessions
+                        .read_terminal_tail_with_offset(sid, max_lines, max_bytes)
+                        .map(|(raw, next_off, trunc)| (raw, next_off, trunc, false)),
+                };
+                match read_res {
+                    Ok((raw_output, next_offset, truncated, gap_truncated)) => {
                         if self.sessions.is_session_private(sid) {
                             return McpControlRpcResponse::err(
                                 "NOT_FOUND",
@@ -291,7 +315,9 @@ impl McpRuntime {
                             "sessionId": sid,
                             "output": output,
                             "bytes": output.len(),
+                            "nextOffset": next_offset,
                             "truncated": truncated,
+                            "gapTruncated": gap_truncated,
                             "ansiStripped": strip_ansi
                         }))
                     }
@@ -305,11 +331,34 @@ impl McpRuntime {
                 if self.sessions.is_session_private(sid) {
                     return McpControlRpcResponse::err("NOT_FOUND", format!("session '{sid}' not found"));
                 }
+                let pattern = args
+                    .get("pattern")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .filter(|s| !s.trim().is_empty());
+                let since_offset = match args.get("sinceOffset") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(v) => match v.as_u64() {
+                        Some(off) => Some(off),
+                        None => {
+                            return McpControlRpcResponse::err(
+                                "INVALID_ARGUMENT",
+                                "sinceOffset must be a non-negative integer",
+                            );
+                        }
+                    },
+                };
+                let strip_ansi = args
+                    .get("stripAnsi")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let default_until = if pattern.is_some() { "pattern" } else { "idle" };
                 let condition = match args
                     .get("until")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("idle")
+                    .unwrap_or(default_until)
                 {
+                    "pattern" => WaitForSessionCondition::Pattern,
                     "prompt" => WaitForSessionCondition::Prompt,
                     "idle" => WaitForSessionCondition::Idle,
                     "exit" => WaitForSessionCondition::Exit,
@@ -318,7 +367,7 @@ impl McpRuntime {
                         return McpControlRpcResponse::err(
                             "INVALID_ARGUMENT",
                             format!(
-                                "invalid wait_for_session 'until' value '{other}'; expected prompt|idle|exit|status_change"
+                                "invalid wait_for_session 'until' value '{other}'; expected pattern|prompt|idle|exit|status_change"
                             ),
                         );
                     }
@@ -327,7 +376,7 @@ impl McpRuntime {
                     .get("idleMs")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(2000)
-                    .clamp(1_000, 60_000);
+                    .clamp(500, 60_000);
                 let timeout_secs = args
                     .get("timeoutSecs")
                     .and_then(|v| v.as_u64())
@@ -349,7 +398,18 @@ impl McpRuntime {
 
                 match self
                     .sessions
-                    .wait_for_session(sid, condition, idle_ms, effective_deadline, max_tail_bytes)
+                    .wait_for_session_with_options(
+                        sid,
+                        condition,
+                        idle_ms,
+                        effective_deadline,
+                        max_tail_bytes,
+                        WaitForSessionOptions {
+                            since_offset,
+                            pattern,
+                            strip_ansi,
+                        },
+                    )
                     .await
                 {
                     Ok(outcome) => {
@@ -365,6 +425,9 @@ impl McpRuntime {
                     }
                     Err(crate::error::FlipError::SessionNotFound(msg)) => {
                         McpControlRpcResponse::err("NOT_FOUND", msg)
+                    }
+                    Err(crate::error::FlipError::InvalidArgument(msg)) => {
+                        McpControlRpcResponse::err("INVALID_ARGUMENT", msg)
                     }
                     Err(e) => McpControlRpcResponse::err("SESSION_ERROR", e.to_string()),
                 }
@@ -1213,7 +1276,7 @@ impl McpRuntime {
                 if info.state == SessionState::Closed || info.state == SessionState::Exited {
                     return McpControlRpcResponse::err("SESSION_CLOSED", "session is no longer active");
                 }
-                // `send_input` ALWAYS requires interactive confirmation and NEVER uses prefix allowlist!
+                // `send_input` never uses prefix allowlist; supports explicit timed single-session interactive lease.
                 if let Err((code, msg)) = self
                     .confirm_write_op(
                         client_id,
@@ -1232,16 +1295,207 @@ impl McpRuntime {
                 {
                     return McpControlRpcResponse::err(code, msg);
                 }
+                if self.sessions.is_session_private(sid) {
+                    return McpControlRpcResponse::err(
+                        "NOT_FOUND",
+                        format!("session '{sid}' not found"),
+                    );
+                }
                 let lock = self.session_write_lock(sid);
                 let _guard = lock.lock().await;
+                let before_offset = self.sessions.session_output_offset(sid).unwrap_or(0);
                 match self
                     .sessions
                     .send_input_with_actor(sid, data.as_bytes().to_vec(), SessionInputActor::McpClient)
                 {
                     Ok(()) => McpControlRpcResponse::success(serde_json::json!({
                         "sessionId": sid,
-                        "bytesSent": data.len()
+                        "bytesSent": data.len(),
+                        "nextOffset": before_offset
                     })),
+                    Err(e) => McpControlRpcResponse::err("SESSION_ERROR", e.to_string()),
+                }
+            }
+            "send_and_expect" => {
+                let Some(sid) = args.get("sessionId").and_then(|v| v.as_str()) else {
+                    return McpControlRpcResponse::err("INVALID_ARGUMENT", "missing sessionId");
+                };
+                let Some(data) = args.get("data").and_then(|v| v.as_str()) else {
+                    return McpControlRpcResponse::err("INVALID_ARGUMENT", "missing data");
+                };
+                let pattern = args
+                    .get("pattern")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .filter(|s| !s.trim().is_empty());
+                let strip_ansi = args
+                    .get("stripAnsi")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let default_until = if pattern.is_some() { "pattern" } else { "idle" };
+                let condition = match args
+                    .get("until")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(default_until)
+                {
+                    "pattern" => WaitForSessionCondition::Pattern,
+                    "prompt" => WaitForSessionCondition::Prompt,
+                    "idle" => WaitForSessionCondition::Idle,
+                    "exit" => WaitForSessionCondition::Exit,
+                    "status_change" => WaitForSessionCondition::StatusChange,
+                    other => {
+                        return McpControlRpcResponse::err(
+                            "INVALID_ARGUMENT",
+                            format!(
+                                "invalid send_and_expect 'until' value '{other}'; expected pattern|prompt|idle|exit|status_change"
+                            ),
+                        );
+                    }
+                };
+                // Validate regex BEFORE requesting approval or injecting any input into the PTY!
+                if let Some(ref pat) = pattern {
+                    if let Err(e) = regex::RegexBuilder::new(pat)
+                        .size_limit(128 * 1024)
+                        .dfa_size_limit(256 * 1024)
+                        .build()
+                    {
+                        return McpControlRpcResponse::err(
+                            "INVALID_ARGUMENT",
+                            format!("invalid expect regex pattern: {e}"),
+                        );
+                    }
+                } else if condition == WaitForSessionCondition::Pattern {
+                    return McpControlRpcResponse::err(
+                        "INVALID_ARGUMENT",
+                        "pattern is required when until='pattern'",
+                    );
+                }
+                let idle_ms = args
+                    .get("idleMs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1500)
+                    .clamp(500, 60_000);
+                let timeout_secs = args
+                    .get("timeoutSecs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(30)
+                    .clamp(1, 300);
+                let max_tail_bytes = args
+                    .get("maxTailBytes")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| (v as usize).min(settings.max_output_bytes))
+                    .unwrap_or(8192)
+                    .clamp(256, 65_536);
+
+                let info = match self.sessions.get_session(sid) {
+                    Ok(i) => i,
+                    Err(_) => return McpControlRpcResponse::err("SESSION_CLOSED", "session not found"),
+                };
+                if info.state == SessionState::Closed || info.state == SessionState::Exited {
+                    return McpControlRpcResponse::err("SESSION_CLOSED", "session is no longer active");
+                }
+                if let Err((code, msg)) = self
+                    .confirm_write_op(
+                        client_id,
+                        client_name,
+                        required_scopes,
+                        "send_and_expect",
+                        args,
+                        resolved,
+                        info.title,
+                        Some(sid.to_string()),
+                        format!(
+                            "Send interactive input ({} bytes): {:?}{}",
+                            data.len(),
+                            data.chars().take(120).collect::<String>(),
+                            pattern
+                                .as_deref()
+                                .map(|p| format!("\nExpect pattern: {p}"))
+                                .unwrap_or_default()
+                        ),
+                        Some(data),
+                        call_ctx,
+                    )
+                    .await
+                {
+                    return McpControlRpcResponse::err(code, msg);
+                }
+
+                if self.sessions.is_session_private(sid) {
+                    return McpControlRpcResponse::err(
+                        "NOT_FOUND",
+                        format!("session '{sid}' not found"),
+                    );
+                }
+                let before_offset = {
+                    let lock = self.session_write_lock(sid);
+                    let _guard = lock.lock().await;
+                    let off = self.sessions.session_output_offset(sid).unwrap_or(0);
+                    if let Err(e) = self.sessions.send_input_with_actor(
+                        sid,
+                        data.as_bytes().to_vec(),
+                        SessionInputActor::McpClient,
+                    ) {
+                        return McpControlRpcResponse::err("SESSION_ERROR", e.to_string());
+                    }
+                    off
+                };
+
+                // Release execution slot while waiting on interactive output.
+                drop(call_ctx.exec_permit.take());
+
+                let effective_deadline =
+                    (Instant::now() + Duration::from_secs(timeout_secs)).min(rpc_deadline);
+                match self
+                    .sessions
+                    .wait_for_session_with_options(
+                        sid,
+                        condition,
+                        idle_ms,
+                        effective_deadline,
+                        max_tail_bytes,
+                        WaitForSessionOptions {
+                            since_offset: Some(before_offset),
+                            pattern,
+                            strip_ansi,
+                        },
+                    )
+                    .await
+                {
+                    Ok(outcome) => {
+                        if self.sessions.is_session_private(sid) {
+                            return McpControlRpcResponse::err(
+                                "NOT_FOUND",
+                                format!("session '{sid}' not found"),
+                            );
+                        }
+                        McpControlRpcResponse::success(serde_json::json!({
+                            "sessionId": outcome.session_id,
+                            "bytesSent": data.len(),
+                            "satisfied": outcome.satisfied,
+                            "timedOut": outcome.timed_out,
+                            "reason": outcome.reason,
+                            "matchedPattern": outcome.matched_pattern,
+                            "matchedLine": outcome.matched_line,
+                            "output": outcome.tail_output,
+                            "tailTruncated": outcome.tail_truncated,
+                            "deltaTruncated": outcome.delta_truncated,
+                            "nextOffset": outcome.next_offset,
+                            "needsHumanInput": outcome.needs_human_input,
+                            "sessionState": outcome.session_state,
+                            "atIdlePrompt": outcome.at_idle_prompt,
+                            "shellIntegrationActive": outcome.shell_integration_active,
+                            "programStatus": outcome.program_status,
+                            "programStatusMessage": outcome.program_status_message,
+                            "elapsedMs": outcome.elapsed_ms,
+                        }))
+                    }
+                    Err(crate::error::FlipError::SessionNotFound(msg)) => {
+                        McpControlRpcResponse::err("NOT_FOUND", msg)
+                    }
+                    Err(crate::error::FlipError::InvalidArgument(msg)) => {
+                        McpControlRpcResponse::err("INVALID_ARGUMENT", msg)
+                    }
                     Err(e) => McpControlRpcResponse::err("SESSION_ERROR", e.to_string()),
                 }
             }

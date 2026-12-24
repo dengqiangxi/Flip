@@ -88,6 +88,60 @@ pub enum WaitForSessionCondition {
     Idle,
     Exit,
     StatusChange,
+    Pattern,
+}
+
+#[derive(Debug, Clone)]
+pub struct WaitForSessionOptions {
+    pub since_offset: Option<u64>,
+    pub pattern: Option<String>,
+    pub strip_ansi: bool,
+}
+
+impl Default for WaitForSessionOptions {
+    fn default() -> Self {
+        Self {
+            since_offset: None,
+            pattern: None,
+            strip_ansi: true,
+        }
+    }
+}
+
+/// Detect whether the last non-empty line of terminal output looks like an interactive
+/// password, passphrase, or MFA/OTP prompt where human input in the terminal is recommended.
+pub fn detect_secret_input_prompt(text: &str) -> bool {
+    let Some(last_line) = text
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+    else {
+        return false;
+    };
+    if last_line.len() > 200 {
+        return false;
+    }
+    if !(last_line.ends_with(':') || last_line.ends_with('?') || last_line.ends_with('：')) {
+        return false;
+    }
+    let lower = last_line.to_ascii_lowercase();
+    if lower.contains("password")
+        || lower.contains("passphrase")
+        || lower.contains("passwd")
+        || lower.contains("verification code")
+        || lower.contains("one-time password")
+        || lower.contains("auth code")
+    {
+        return true;
+    }
+    // Check word-bounded short tokens so words like "spin:" do not trigger.
+    let is_word = |needle: &str| {
+        lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| tok == needle)
+    };
+    is_word("otp") || is_word("2fa") || is_word("totp") || is_word("mfa") || is_word("pin")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -107,6 +161,16 @@ pub struct WaitForSessionOutcome {
     pub elapsed_ms: u64,
     pub tail_output: String,
     pub tail_truncated: bool,
+    #[serde(default)]
+    pub next_offset: u64,
+    #[serde(default)]
+    pub delta_truncated: bool,
+    #[serde(default)]
+    pub matched_pattern: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_line: Option<String>,
+    #[serde(default)]
+    pub needs_human_input: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -5185,8 +5249,59 @@ impl SessionManager {
         Ok((text, truncated))
     }
 
+    /// Read recent terminal output text bounded by BOTH `max_lines` and `max_bytes`,
+    /// returning `(text, next_offset, truncated)` atomically from a single buffer lock.
+    pub fn read_terminal_tail_with_offset(
+        &self,
+        session_id: &str,
+        max_lines: usize,
+        max_bytes: usize,
+    ) -> FlipResult<(String, u64, bool)> {
+        let rt = self.get_runtime(session_id)?;
+        let (bytes, total, mut truncated) = rt.buffer.peek_recent_bytes(max_bytes.max(1));
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        if max_lines > 0 {
+            let lines: Vec<&str> = text.lines().collect();
+            if lines.len() > max_lines {
+                truncated = true;
+                let kept = lines[lines.len() - max_lines..].join("\n");
+                return Ok((kept, total, truncated));
+            }
+        }
+        Ok((text, total, truncated))
+    }
+
+    /// Read incremental terminal output written since `since_offset`, bounded by `max_lines` and `max_bytes`.
+    /// Returns `(text, next_offset, gap_truncated, size_truncated)`.
+    pub fn read_terminal_since(
+        &self,
+        session_id: &str,
+        since_offset: u64,
+        max_lines: usize,
+        max_bytes: usize,
+    ) -> FlipResult<(String, u64, bool, bool)> {
+        let rt = self.get_runtime(session_id)?;
+        let (bytes, total, gap_truncated) = rt.buffer.peek_since_offset(since_offset);
+        let cap = max_bytes.max(1);
+        let (sliced, mut size_truncated) = if bytes.len() > cap {
+            (&bytes[bytes.len() - cap..], true)
+        } else {
+            (&bytes[..], false)
+        };
+        let text = String::from_utf8_lossy(sliced).into_owned();
+        if max_lines > 0 {
+            let lines: Vec<&str> = text.lines().collect();
+            if lines.len() > max_lines {
+                size_truncated = true;
+                let kept = lines[lines.len() - max_lines..].join("\n");
+                return Ok((kept, total, gap_truncated, size_truncated));
+            }
+        }
+        Ok((text, total, gap_truncated, size_truncated))
+    }
+
     /// Event-driven read-only wait for a terminal session condition (`prompt`, `idle`, `exit`,
-    /// or `status_change`) without polling or injecting characters (v0.5.1 M3).
+    /// `status_change`, or `pattern`) without polling or injecting characters (v0.5.1 M3).
     pub async fn wait_for_session(
         &self,
         session_id: &str,
@@ -5195,15 +5310,60 @@ impl SessionManager {
         deadline: Instant,
         max_tail_bytes: usize,
     ) -> FlipResult<WaitForSessionOutcome> {
+        self.wait_for_session_with_options(
+            session_id,
+            condition,
+            idle_ms,
+            deadline,
+            max_tail_bytes,
+            WaitForSessionOptions::default(),
+        )
+        .await
+    }
+
+    /// Extended event-driven wait supporting incremental `since_offset` and regex `pattern` expect.
+    pub async fn wait_for_session_with_options(
+        &self,
+        session_id: &str,
+        condition: WaitForSessionCondition,
+        idle_ms: u64,
+        deadline: Instant,
+        max_tail_bytes: usize,
+        options: WaitForSessionOptions,
+    ) -> FlipResult<WaitForSessionOutcome> {
         let rt = self.get_runtime(session_id)?;
         if rt.info.lock().unwrap().private_mode {
             return Err(FlipError::SessionNotFound(format!(
                 "session '{session_id}' not found"
             )));
         }
+        let compiled_pattern = match options.pattern.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(pat) => {
+                let re = regex::RegexBuilder::new(pat)
+                    .size_limit(128 * 1024)
+                    .dfa_size_limit(256 * 1024)
+                    .build()
+                    .map_err(|e| {
+                        FlipError::InvalidArgument(format!("invalid expect regex pattern: {e}"))
+                    })?;
+                Some(re)
+            }
+            None => {
+                if condition == WaitForSessionCondition::Pattern {
+                    return Err(FlipError::InvalidArgument(
+                        "pattern is required when until='pattern'".into(),
+                    ));
+                }
+                None
+            }
+        };
+
         let started = Instant::now();
         let idle_dur = Duration::from_millis(idle_ms.clamp(100, 60_000));
         let tail_cap = max_tail_bytes.clamp(256, 65_536);
+        let base_offset = options
+            .since_offset
+            .unwrap_or_else(|| rt.buffer.total_bytes_written());
 
         let (initial_finished_seq, initial_prog_seq) = {
             let tracker = lock_osc_tracker(&rt);
@@ -5216,7 +5376,10 @@ impl SessionManager {
 
         let mut satisfied = false;
         let mut timed_out = false;
+        let mut matched_pattern = false;
+        let mut matched_line: Option<String> = None;
         let reason: String;
+        const PATTERN_SCAN_CAP: usize = 128 * 1024;
 
         loop {
             // Register notification listeners BEFORE inspecting state to avoid missed wakeups.
@@ -5242,6 +5405,38 @@ impl SessionManager {
                 SessionState::Exited | SessionState::Failed | SessionState::Closed
             );
 
+            // Check optional regex pattern first (covers both until='pattern' and hybrid waits).
+            if let Some(ref re) = compiled_pattern {
+                let (delta_bytes, _, _) = rt.buffer.peek_since_offset(base_offset);
+                if !delta_bytes.is_empty() {
+                    let scan = if delta_bytes.len() > PATTERN_SCAN_CAP {
+                        &delta_bytes[delta_bytes.len() - PATTERN_SCAN_CAP..]
+                    } else {
+                        &delta_bytes[..]
+                    };
+                    let raw = String::from_utf8_lossy(scan);
+                    let cleaned = crate::mcp::strip_ansi_and_osc(&raw);
+                    if let Some(m) = re.find(&cleaned) {
+                        let line_start = cleaned[..m.start()].rfind('\n').map(|i| i + 1).unwrap_or(0);
+                        let line_end = cleaned[m.end()..]
+                            .find('\n')
+                            .map(|i| m.end() + i)
+                            .unwrap_or(cleaned.len());
+                        let line_redacted = crate::redact::redact_text(
+                            cleaned[line_start..line_end].trim(),
+                            &[],
+                        )
+                        .redacted_text;
+                        let capped: String = line_redacted.chars().take(256).collect();
+                        matched_pattern = true;
+                        matched_line = Some(capped);
+                        satisfied = true;
+                        reason = "pattern_matched".into();
+                        break;
+                    }
+                }
+            }
+
             if ended {
                 satisfied = condition == WaitForSessionCondition::Exit;
                 reason = "session_ended".into();
@@ -5250,6 +5445,9 @@ impl SessionManager {
 
             let mut wake_at = deadline;
             match condition {
+                WaitForSessionCondition::Pattern => {
+                    // Handled above before session-end check; keep waiting until match/exit/timeout.
+                }
                 WaitForSessionCondition::Prompt => {
                     let tracker = lock_osc_tracker(&rt);
                     if tracker.is_at_idle_prompt() {
@@ -5349,10 +5547,26 @@ impl SessionManager {
             )
         };
 
-        // Read bounded tail with slack, strip ANSI/OSC, redact BEFORE tail truncation
-        let (raw_bytes, _total, buf_trunc) = rt.buffer.peek_recent_bytes(tail_cap + 4096);
+        let return_delta = options.since_offset.is_some() || condition == WaitForSessionCondition::Pattern;
+        let (raw_bytes, next_offset, buf_trunc, delta_truncated) = if return_delta {
+            let (delta, total, gap) = rt.buffer.peek_since_offset(base_offset);
+            let max_raw = tail_cap + 4096;
+            if delta.len() > max_raw {
+                (delta[delta.len() - max_raw..].to_vec(), total, true, gap)
+            } else {
+                (delta, total, gap, gap)
+            }
+        } else {
+            let (recent, total, trunc) = rt.buffer.peek_recent_bytes(tail_cap + 4096);
+            (recent, total, trunc, false)
+        };
+
         let raw_text = String::from_utf8_lossy(&raw_bytes);
-        let stripped = crate::mcp::strip_ansi_and_osc(&raw_text);
+        let stripped = if options.strip_ansi {
+            crate::mcp::strip_ansi_and_osc(&raw_text)
+        } else {
+            raw_text.into_owned()
+        };
         let redacted = crate::redact::redact_text(&stripped, &[]).redacted_text;
         let (tail_output, local_trunc) = if redacted.len() > tail_cap {
             let mut start = redacted.len() - tail_cap;
@@ -5371,6 +5585,11 @@ impl SessionManager {
             (redacted, false)
         };
 
+        // Check actual recent terminal tail so secret prompts are flagged even when delta is tiny.
+        let (prompt_bytes, _, _) = rt.buffer.peek_recent_bytes(512);
+        let prompt_clean = crate::mcp::strip_ansi_and_osc(&String::from_utf8_lossy(&prompt_bytes));
+        let needs_human_input = detect_secret_input_prompt(&prompt_clean);
+
         Ok(WaitForSessionOutcome {
             session_id: session_id.to_string(),
             satisfied,
@@ -5384,6 +5603,11 @@ impl SessionManager {
             elapsed_ms: started.elapsed().as_millis() as u64,
             tail_output,
             tail_truncated: buf_trunc || local_trunc,
+            next_offset,
+            delta_truncated,
+            matched_pattern,
+            matched_line,
+            needs_human_input,
         })
     }
 

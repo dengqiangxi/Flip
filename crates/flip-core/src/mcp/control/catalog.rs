@@ -96,7 +96,7 @@ impl McpRuntime {
             },
             McpToolSpec {
                 name: "read_terminal_output".into(),
-                description: "Read recent terminal output tail bounded by maxLines and maxBytes (strips ANSI/OSC escape codes by default; sets truncated=true when capped).".into(),
+                description: "Read recent terminal output tail (or incremental output since `sinceOffset`) bounded by maxLines and maxBytes; returns `nextOffset` for follow-up incremental reads (strips ANSI/OSC by default; sets truncated=true when capped).".into(),
                 scope: "sessions:read".into(),
                 read_only: true,
                 destructive: false,
@@ -105,6 +105,7 @@ impl McpRuntime {
                     "required": ["sessionId"],
                     "properties": {
                         "sessionId": { "type": "string" },
+                        "sinceOffset": { "type": "integer", "minimum": 0, "description": "Optional byte offset from a prior read/wait/send_input `nextOffset` to return only newly written output" },
                         "maxLines": { "type": "integer", "minimum": 1, "maximum": 10000 },
                         "maxBytes": { "type": "integer", "minimum": 1, "maximum": 1048576 },
                         "stripAnsi": { "type": "boolean", "description": "Strip ANSI color and OSC control sequences (default true)" }
@@ -113,7 +114,7 @@ impl McpRuntime {
             },
             McpToolSpec {
                 name: "wait_for_session".into(),
-                description: "Event-driven read-only wait for a terminal session until an idle prompt, output quiet period, command/session exit, or OSC 7501 program status change. Never injects input; returns redacted bounded tail output.".into(),
+                description: "Event-driven read-only wait for a terminal session until a regex pattern match, idle prompt, output quiet period, command/session exit, or OSC 7501 program status change. Never injects input; returns redacted bounded output, `nextOffset`, and `needsHumanInput` when a password/MFA prompt is detected.".into(),
                 scope: "sessions:read".into(),
                 read_only: true,
                 destructive: false,
@@ -124,12 +125,15 @@ impl McpRuntime {
                         "sessionId": { "type": "string" },
                         "until": {
                             "type": "string",
-                            "enum": ["prompt", "idle", "exit", "status_change"],
-                            "description": "Wait condition: 'prompt' (idle shell prompt via OSC 133), 'idle' (output quiet for idleMs), 'exit' (command finish or session exit), or 'status_change' (OSC 7501 waiting/done/failed or command finish). Default 'idle'."
+                            "enum": ["pattern", "prompt", "idle", "exit", "status_change"],
+                            "description": "Wait condition: 'pattern' (regex match in output since `sinceOffset`), 'prompt' (idle shell prompt via OSC 133), 'idle' (output quiet for idleMs), 'exit' (command finish or session exit), or 'status_change' (OSC 7501 waiting/done/failed or command finish). Default 'idle' (or 'pattern' when `pattern` is provided)."
                         },
-                        "idleMs": { "type": "integer", "minimum": 1000, "maximum": 60000, "description": "Quiet duration in ms for until='idle' (default 2000)" },
+                        "pattern": { "type": "string", "description": "Optional regex pattern to match against ANSI-stripped output written since `sinceOffset` (e.g. '\\[y/N\\]|mysql>|>>>')" },
+                        "sinceOffset": { "type": "integer", "minimum": 0, "description": "Optional byte offset cursor; when set, matches and returns incremental output since this offset" },
+                        "idleMs": { "type": "integer", "minimum": 500, "maximum": 60000, "description": "Quiet duration in ms for until='idle' (default 2000)" },
                         "timeoutSecs": { "type": "integer", "minimum": 1, "maximum": 300, "description": "Maximum wait duration in seconds (default 30, max 300, bounded by RPC budget)" },
-                        "maxTailBytes": { "type": "integer", "minimum": 256, "maximum": 65536, "description": "Maximum redacted tail bytes returned (default 8192)" }
+                        "maxTailBytes": { "type": "integer", "minimum": 256, "maximum": 65536, "description": "Maximum redacted output bytes returned (default 8192)" },
+                        "stripAnsi": { "type": "boolean", "description": "Strip ANSI/OSC control sequences from returned output (default true)" }
                     }
                 }),
             },
@@ -351,7 +355,7 @@ impl McpRuntime {
             },
             McpToolSpec {
                 name: "send_input".into(),
-                description: "Send raw keystrokes to an active session (always requires UI confirmation; never shares command allowlist).".into(),
+                description: "Send raw keystrokes to an active session and return `nextOffset` (supports optional time-limited single-session interactive lease on all environments when explicitly granted by the user; dangerous commands still require confirmation).".into(),
                 scope: "sessions:exec".into(),
                 read_only: false,
                 destructive: true,
@@ -361,6 +365,31 @@ impl McpRuntime {
                     "properties": {
                         "sessionId": { "type": "string" },
                         "data": { "type": "string" }
+                    }
+                }),
+            },
+            McpToolSpec {
+                name: "send_and_expect".into(),
+                description: "Interactive PTY helper: send raw input/keystrokes, wait for a regex `pattern`, idle prompt, output quiet period, command/session exit, or status change, and return redacted incremental output since right before sending (supports time-limited single-session interactive lease on all environments when explicitly granted by the user; flags `needsHumanInput=true` on password/MFA prompts).".into(),
+                scope: "sessions:exec".into(),
+                read_only: false,
+                destructive: true,
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "required": ["sessionId", "data"],
+                    "properties": {
+                        "sessionId": { "type": "string" },
+                        "data": { "type": "string", "description": "Raw text or control keys to send (e.g. 'mysql -u app\\r', 'y\\n', '\\u0003')" },
+                        "until": {
+                            "type": "string",
+                            "enum": ["pattern", "prompt", "idle", "exit", "status_change"],
+                            "description": "Wait condition after sending (defaults to 'pattern' when `pattern` is set, otherwise 'idle')"
+                        },
+                        "pattern": { "type": "string", "description": "Optional regex pattern to match in incremental ANSI-stripped output after sending (e.g. 'mysql>|>>>|\\[y/N\\]')" },
+                        "idleMs": { "type": "integer", "minimum": 500, "maximum": 60000, "description": "Quiet duration in ms for until='idle' (default 1500)" },
+                        "timeoutSecs": { "type": "integer", "minimum": 1, "maximum": 300, "description": "Maximum wait duration in seconds (default 30, max 300)" },
+                        "maxTailBytes": { "type": "integer", "minimum": 256, "maximum": 65536, "description": "Maximum redacted incremental output bytes returned (default 8192)" },
+                        "stripAnsi": { "type": "boolean", "description": "Strip ANSI/OSC control sequences from returned output (default true)" }
                     }
                 }),
             },

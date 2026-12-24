@@ -580,6 +580,8 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
                                 deniedHostIds: [],
                                 groupOverrides: {},
                                 hostOverrides: {},
+                                autoApproveGroupIds: [],
+                                autoApproveHostIds: [],
                                 allowLocalSessions: true,
                                 resetCorrupted: true,
                               })
@@ -628,6 +630,18 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
                             }
                           >
                             {t('mcp.targetScopeBtn')}
+                            {((cl.policy?.autoApproveGroupIds?.length ?? 0) +
+                              (cl.policy?.autoApproveHostIds?.length ?? 0) >
+                              0) && (
+                              <span
+                                className="mini-tag text-warn"
+                                style={{ marginLeft: 4 }}
+                              >
+                                {t('mcp.autoApproveBadge')}:{' '}
+                                {(cl.policy?.autoApproveGroupIds?.length ?? 0) +
+                                  (cl.policy?.autoApproveHostIds?.length ?? 0)}
+                              </span>
+                            )}
                           </button>
                         </div>
                       </div>
@@ -638,6 +652,8 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
                         const allowedH = pol.allowedHostIds ?? [];
                         const deniedG = pol.deniedGroupIds ?? [];
                         const deniedH = pol.deniedHostIds ?? [];
+                        const autoApproveG = pol.autoApproveGroupIds ?? [];
+                        const autoApproveH = pol.autoApproveHostIds ?? [];
                         const allowLocal = pol.allowLocalSessions !== false;
                         const hostOverrides = pol.hostOverrides ?? {};
                         const toggleId = (arr: string[], id: string) =>
@@ -837,6 +853,97 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
                                     );
                                   })}
                                 </div>
+                              </div>
+                            )}
+                            {(groups.length > 0 || hosts.length > 0) && (
+                              <div
+                                style={{
+                                  display: 'flex',
+                                  flexDirection: 'column',
+                                  gap: 6,
+                                  paddingTop: 6,
+                                  borderTop: '1px solid var(--ui-border)',
+                                }}
+                              >
+                                <div style={{ fontSize: 11.5, fontWeight: 600 }}>
+                                  {t('mcp.autoApproveTitle')}
+                                </div>
+                                <InlineBanner tone="warn" className="warn-box" style={{ fontSize: 11, padding: '6px 8px' }}>
+                                  {t('mcp.autoApproveWarn')}
+                                </InlineBanner>
+                                {groups.length > 0 && (
+                                  <div>
+                                    <div className="muted-text" style={{ fontSize: 11, marginBottom: 4 }}>
+                                      {t('mcp.autoApproveGroups')}
+                                    </div>
+                                    <div className="mcp-scope-grid">
+                                      {groups.map((g) => {
+                                        const on = autoApproveG.includes(g.id);
+                                        return (
+                                          <button
+                                            key={g.id}
+                                            type="button"
+                                            className={`tag-chip ${on ? 'active' : ''}`}
+                                            style={
+                                              on
+                                                ? {
+                                                    borderColor: 'var(--ui-warn)',
+                                                    color: 'var(--ui-warn)',
+                                                  }
+                                                : undefined
+                                            }
+                                            onClick={() =>
+                                              void handlePatchClientPolicy(cl, {
+                                                autoApproveGroupIds: toggleId(autoApproveG, g.id),
+                                              })
+                                            }
+                                          >
+                                            {on ? '⚡ ' : ''}
+                                            {g.label}
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+                                )}
+                                {hosts.length > 0 && (
+                                  <div>
+                                    <div className="muted-text" style={{ fontSize: 11, marginBottom: 4 }}>
+                                      {t('mcp.autoApproveHosts')}
+                                    </div>
+                                    <div className="mcp-scope-grid" style={{ maxHeight: 110, overflowY: 'auto' }}>
+                                      {hosts.map((h) => {
+                                        const on = autoApproveH.includes(h.id);
+                                        return (
+                                          <button
+                                            key={h.id}
+                                            type="button"
+                                            className={`tag-chip ${on ? 'active' : ''}`}
+                                            style={
+                                              on
+                                                ? {
+                                                    borderColor: 'var(--ui-warn)',
+                                                    color: 'var(--ui-warn)',
+                                                  }
+                                                : undefined
+                                            }
+                                            onClick={() =>
+                                              void handlePatchClientPolicy(cl, {
+                                                autoApproveHostIds: toggleId(autoApproveH, h.id),
+                                              })
+                                            }
+                                          >
+                                            {on ? '⚡ ' : ''}
+                                            {h.label}
+                                            {h.effectiveEnvironment
+                                              ? ` [${h.effectiveEnvironment.toUpperCase()}]`
+                                              : ''}
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+                                )}
                               </div>
                             )}
                           </div>

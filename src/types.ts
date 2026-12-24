@@ -1752,6 +1752,8 @@ export interface McpClientPolicy {
   deniedHostIds?: string[];
   groupOverrides?: Record<string, ProdAccessPolicy>;
   hostOverrides?: Record<string, ProdAccessPolicy>;
+  autoApproveGroupIds?: string[];
+  autoApproveHostIds?: string[];
   allowLocalSessions?: boolean;
 }
 
@@ -1764,6 +1766,8 @@ export interface McpClientPolicyPatch {
   deniedHostIds?: string[];
   groupOverrides?: Record<string, ProdAccessPolicy>;
   hostOverrides?: Record<string, ProdAccessPolicy>;
+  autoApproveGroupIds?: string[];
+  autoApproveHostIds?: string[];
   allowLocalSessions?: boolean;
   resetCorrupted?: boolean;
 }
@@ -1792,6 +1796,7 @@ export type McpApprovalDetail =
       targetEnvironment?: string | null;
       affectedHosts?: string[];
       allowTrustClient?: boolean;
+      canGrantInteractiveLease?: boolean;
     };
 
 export type McpApprovalPriority = 'high' | 'normal';
@@ -1810,6 +1815,12 @@ export interface McpApprovalRequest {
 export interface PendingApprovalSnapshot {
   snapshotVersion: number;
   items: McpApprovalRequest[];
+}
+
+export interface McpBatchApproveResult {
+  approvedCount: number;
+  approvedIds: string[];
+  skippedIds: string[];
 }
 
 export type McpApprovalResolutionReason =
@@ -1831,6 +1842,17 @@ export interface McpApprovalDecision {
   grantedPolicy?: McpClientPolicy | null;
   allowSessionPrefix: string | null;
   trustClientForRun?: boolean;
+  grantInteractiveLeaseSecs?: number | null;
+}
+
+export interface InteractiveSessionLease {
+  clientId: string;
+  clientName: string;
+  sessionId: string;
+  sessionLabel: string;
+  targetEnvironment?: string | null;
+  grantedAtMs: number;
+  expiresAtMs: number;
 }
 
 export interface McpSessionOpenedEvent {

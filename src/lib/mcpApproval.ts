@@ -104,6 +104,18 @@ export function removeMcpApprovalById(
 }
 
 /**
+ * Whether a pending approval request is eligible for one-click drawer approval or batch approval.
+ * Mirrors backend `is_batch_approvable_request`: only routine (`normal`) non-PROD, non-dangerous
+ * `toolConfirm` requests qualify; `clientAuthorize`, PROD, dangerous, and high-priority items
+ * must always be reviewed individually in the full modal.
+ */
+export function isBatchApprovableApproval(request: McpApprovalRequest): boolean {
+  if (request.priority !== 'normal') return false;
+  if (request.detail.kind !== 'toolConfirm') return false;
+  return !request.detail.isProdTarget && !request.detail.dangerous;
+}
+
+/**
  * Drop requests whose absolute backend deadline has passed beyond `graceMs` (defensive local fallback
  * if a resolution event was missed).
  */

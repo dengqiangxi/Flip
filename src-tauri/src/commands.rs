@@ -56,7 +56,8 @@ use flip_core::mcp::client::{
 };
 use flip_core::mcp::config_gen::{McpClientConfigSnippet, generate_client_config_snippet};
 use flip_core::mcp::control::{
-    McpApprovalDecision, McpRuntime, McpServerRuntimeStatus, PendingApprovalSnapshot,
+    BatchApproveResult, InteractiveSessionLease, McpApprovalDecision, McpRuntime,
+    McpServerRuntimeStatus, PendingApprovalSnapshot,
 };
 use flip_core::mcp::runtime_diff::RuntimeDiffRecord;
 use flip_core::mcp::store::{
@@ -2400,6 +2401,30 @@ pub fn mcp_list_pending_approvals_cmd(state: State<'_, AppState>) -> PendingAppr
 #[tauri::command]
 pub fn mcp_deny_all_pending_approvals_cmd(state: State<'_, AppState>) -> usize {
     state.mcp.deny_all_pending_approvals()
+}
+
+#[tauri::command]
+pub fn mcp_approve_pending_batch_cmd(
+    request_ids: Vec<String>,
+    state: State<'_, AppState>,
+) -> BatchApproveResult {
+    state.mcp.approve_pending_batch(&request_ids)
+}
+
+#[tauri::command]
+pub fn mcp_list_interactive_leases_cmd(
+    state: State<'_, AppState>,
+) -> Vec<InteractiveSessionLease> {
+    state.mcp.list_interactive_leases()
+}
+
+#[tauri::command]
+pub fn mcp_revoke_interactive_lease_cmd(
+    client_id: String,
+    session_id: String,
+    state: State<'_, AppState>,
+) -> bool {
+    state.mcp.revoke_interactive_lease(&client_id, &session_id)
 }
 
 #[tauri::command]

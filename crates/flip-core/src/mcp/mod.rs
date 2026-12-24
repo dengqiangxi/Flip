@@ -924,7 +924,7 @@ pub fn summarize_tool_params_allowlist(tool: &str, args: &serde_json::Value) -> 
             copy_bool(&mut out, "rollbackOnVerifyTimeout");
             copy_str(&mut out, "verifyCommand", 256);
         }
-        "send_input" => {
+        "send_input" | "send_and_expect" => {
             copy_str(&mut out, "sessionId", 128);
             let byte_len = args
                 .get("data")
@@ -935,7 +935,17 @@ pub fn summarize_tool_params_allowlist(tool: &str, args: &serde_json::Value) -> 
                 "byteLen".into(),
                 serde_json::Value::Number((byte_len as u64).into()),
             );
-            // Explicitly NEVER record `send_input.data` (could contain passwords / interactive secrets).
+            copy_str(&mut out, "until", 32);
+            copy_u64(&mut out, "idleMs");
+            copy_u64(&mut out, "timeoutSecs");
+            if args
+                .get("pattern")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                out.insert("hasPattern".into(), serde_json::Value::Bool(true));
+            }
+            // Explicitly NEVER record `send_input.data` / `send_and_expect.data` (could contain passwords / interactive secrets).
         }
         "run_command" => {
             copy_str(&mut out, "sessionId", 128);
@@ -990,6 +1000,14 @@ pub fn summarize_tool_params_allowlist(tool: &str, args: &serde_json::Value) -> 
             copy_u64(&mut out, "idleMs");
             copy_u64(&mut out, "timeoutSecs");
             copy_u64(&mut out, "maxTailBytes");
+            copy_u64(&mut out, "sinceOffset");
+            if args
+                .get("pattern")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                out.insert("hasPattern".into(), serde_json::Value::Bool(true));
+            }
             copy_u64(&mut out, "cols");
             copy_u64(&mut out, "rows");
             copy_u64(&mut out, "lines");

@@ -182,6 +182,8 @@ async fn v5_m1_policy_defaults_patch_corruption_deny_wins_allowlist_and_narrowin
                 denied_host_ids: vec![host_dev_web2.id.clone()],
                 group_overrides: BTreeMap::new(),
                 host_overrides: BTreeMap::new(),
+                auto_approve_group_ids: Vec::new(),
+                auto_approve_host_ids: Vec::new(),
                 allow_local_sessions: false,
             }),
         )

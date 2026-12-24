@@ -125,13 +125,18 @@ async fn terminal_selection_handoff_redacts_escapes_caps_and_marks_private() {
 async fn mcp_wait_for_session_handles_idle_status_change_exit_prompt_and_policy_denial() {
     let (dir, store, sessions, mcp, _cluster) = setup_m3_fixture();
 
-    // 1. Catalog exposes 35 tools including wait_for_session
+    // 1. Catalog exposes 36 tools including wait_for_session and send_and_expect
     let tools = mcp.tool_catalog();
-    assert_eq!(tools.len(), 35, "expected 35 MCP tools with expose_config_tools=true");
+    assert_eq!(tools.len(), 36, "expected 36 MCP tools with expose_config_tools=true");
     assert!(
         tools
             .iter()
             .any(|t| t.name == "wait_for_session" && t.scope == "sessions:read" && t.read_only)
+    );
+    assert!(
+        tools
+            .iter()
+            .any(|t| t.name == "send_and_expect" && t.scope == "sessions:exec" && !t.read_only)
     );
 
     // Pre-register an authorized MCP client

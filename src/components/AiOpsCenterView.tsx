@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   FileDiff,
@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import type {
   HostRecord,
+  InteractiveSessionLease,
   ManualRollbackReport,
   McpApprovalDecision,
   McpApprovalRequest,
@@ -29,8 +30,10 @@ import {
   mcpClearAuditLogs,
   mcpGetRuntimeDiff,
   mcpListAuditLogs,
+  mcpListInteractiveLeases,
+  mcpRevokeInteractiveLease,
 } from '../lib/ipc';
-import { computeApprovalRemainingSecs } from '../lib/mcpApproval';
+import { computeApprovalRemainingSecs, isBatchApprovableApproval } from '../lib/mcpApproval';
 import { useArmedAction } from '../lib/actionGuard';
 import { RichDiffViewer } from './RichDiffViewer';
 
@@ -41,6 +44,7 @@ interface AiOpsCenterViewProps {
   t: (key: I18nKey) => string;
   onInspectApproval: (requestId: string) => void;
   onRespondApproval: (requestId: string, decision: McpApprovalDecision) => Promise<void>;
+  onApproveBatch?: (requestIds: string[]) => Promise<void>;
   onDenyAllApprovals: () => Promise<void>;
   onOpenMcpSettings: () => void;
   onToast: (msg: string, tone?: 'info' | 'ok' | 'warn' | 'danger') => void;
@@ -79,6 +83,7 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
   t,
   onInspectApproval,
   onRespondApproval,
+  onApproveBatch,
   onDenyAllApprovals,
   onOpenMcpSettings,
   onToast,
@@ -107,13 +112,84 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
   const [takeoverBusy, setTakeoverBusy] = useState(false);
   const [lastRollbackReport, setLastRollbackReport] = useState<ManualRollbackReport | null>(null);
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
-  const [denyingAll, setDenyingAll] = useState(false);
-  const [denyingIds, setDenyingIds] = useState<Record<string, boolean>>({});
+  const [batchAction, setBatchAction] = useState<'approve' | 'deny' | null>(null);
+  const denyingAll = batchAction !== null;
+  const [busyIds, setBusyIds] = useState<Record<string, 'approve' | 'deny'>>({});
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [interactiveLeases, setInteractiveLeases] = useState<InteractiveSessionLease[]>([]);
+  const [revokingLeaseKey, setRevokingLeaseKey] = useState<string | null>(null);
+
+  const eligibleIds = useMemo(
+    () => pendingQueue.filter(isBatchApprovableApproval).map((r) => r.requestId),
+    [pendingQueue],
+  );
+  const eligibleIdSet = useMemo(() => new Set(eligibleIds), [eligibleIds]);
+  const selectedEligibleIds = useMemo(
+    () => eligibleIds.filter((id) => selectedIds.has(id)),
+    [eligibleIds, selectedIds],
+  );
+  const allEligibleSelected =
+    eligibleIds.length > 0 && selectedEligibleIds.length === eligibleIds.length;
+
+  useEffect(() => {
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (eligibleIdSet.has(id)) next.add(id);
+      }
+      return next.size === prev.size ? prev : next;
+    });
+  }, [eligibleIdSet]);
+
+  const toggleSelected = (requestId: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(requestId)) next.delete(requestId);
+      else next.add(requestId);
+      return next;
+    });
+  };
+
+  const runBatchApprove = async (ids: string[]) => {
+    if (!onApproveBatch || denyingAll || ids.length === 0) return;
+    setBatchAction('approve');
+    try {
+      await onApproveBatch(ids);
+      setSelectedIds((prev) => {
+        if (prev.size === 0) return prev;
+        const next = new Set(prev);
+        for (const id of ids) next.delete(id);
+        return next;
+      });
+    } finally {
+      setBatchAction(null);
+    }
+  };
+
+  const runSingleRespond = async (
+    requestId: string,
+    mode: 'approve' | 'deny',
+    decision: McpApprovalDecision,
+  ) => {
+    if (denyingAll || busyIds[requestId]) return;
+    setBusyIds((prev) => ({ ...prev, [requestId]: mode }));
+    try {
+      await onRespondApproval(requestId, decision);
+    } finally {
+      setBusyIds((prev) => {
+        if (!(requestId in prev)) return prev;
+        const next = { ...prev };
+        delete next[requestId];
+        return next;
+      });
+    }
+  };
 
   const refreshData = useCallback(async () => {
     setLoading(true);
     try {
-      const [logs, rollbacks, verifies] = await Promise.all([
+      const [logs, rollbacks, verifies, leases] = await Promise.all([
         mcpListAuditLogs(200, {
           limit: 200,
           actorKind: actorFilter === 'all' ? null : actorFilter,
@@ -123,10 +199,12 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
         }),
         clusterListMcpRollbacks(),
         clusterListMcpPendingVerifies(),
+        mcpListInteractiveLeases().catch(() => [] as InteractiveSessionLease[]),
       ]);
       setAuditLogs(logs);
       setMcpRollbacks(rollbacks);
       setMcpVerifies(verifies);
+      setInteractiveLeases(leases);
     } catch (err) {
       onToast(String(err), 'danger');
     } finally {
@@ -165,11 +243,27 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
   }, [activeDiff, takeoverTarget, takeoverBusy]);
 
   useEffect(() => {
-    if (pendingQueue.length === 0) return;
+    if (pendingQueue.length === 0 && interactiveLeases.length === 0) return;
     setNowMs(Date.now());
     const id = window.setInterval(() => setNowMs(Date.now()), 500);
     return () => window.clearInterval(id);
-  }, [pendingQueue.length]);
+  }, [pendingQueue.length, interactiveLeases.length]);
+
+  const handleRevokeLease = async (lease: InteractiveSessionLease) => {
+    const key = `${lease.clientId}:${lease.sessionId}`;
+    setRevokingLeaseKey(key);
+    try {
+      await mcpRevokeInteractiveLease(lease.clientId, lease.sessionId);
+      setInteractiveLeases((prev) =>
+        prev.filter((l) => !(l.clientId === lease.clientId && l.sessionId === lease.sessionId)),
+      );
+      onToast(t('aiOps.interactiveLeaseRevoked'), 'info');
+    } catch (err) {
+      onToast(String(err), 'danger');
+    } finally {
+      setRevokingLeaseKey(null);
+    }
+  };
 
   const handleOpenDiff = async (auditId: string) => {
     setDiffLoadingId(auditId);
@@ -305,7 +399,7 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
           style={{
             textAlign: 'left',
             cursor: 'pointer',
-            borderColor: tab === 'queue' ? 'var(--accent)' : undefined,
+            borderColor: tab === 'queue' ? 'var(--ui-accent)' : undefined,
           }}
         >
           <div className="muted-text" style={{ fontSize: 11.5 }}>{t('aiOps.tabQueue')}</div>
@@ -320,7 +414,7 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
           style={{
             textAlign: 'left',
             cursor: 'pointer',
-            borderColor: tab === 'timeline' ? 'var(--accent)' : undefined,
+            borderColor: tab === 'timeline' ? 'var(--ui-accent)' : undefined,
           }}
         >
           <div className="muted-text" style={{ fontSize: 11.5 }}>{t('aiOps.tabTimeline')}</div>
@@ -333,7 +427,7 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
           style={{
             textAlign: 'left',
             cursor: 'pointer',
-            borderColor: tab === 'rollbacks' ? 'var(--accent)' : undefined,
+            borderColor: tab === 'rollbacks' ? 'var(--ui-accent)' : undefined,
           }}
         >
           <div className="muted-text" style={{ fontSize: 11.5 }}>{t('aiOps.tabRollbacks')}</div>
@@ -349,7 +443,7 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
       </div>
 
       {/* Tab Switcher */}
-      <div style={{ display: 'flex', gap: 6, borderBottom: '1px solid var(--border)', paddingBottom: 8 }}>
+      <div style={{ display: 'flex', gap: 6, borderBottom: '1px solid var(--ui-border)', paddingBottom: 8 }}>
         <button
           type="button"
           className={tab === 'queue' ? 'btn-primary btn-sm' : 'btn-secondary btn-sm'}
@@ -379,23 +473,112 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
       {/* Tab 1: Pending Queue */}
       {tab === 'queue' && (
         <div style={{ flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 10 }}>
+          {interactiveLeases.filter((l) => l.expiresAtMs > nowMs).length > 0 && (
+            <div className="info-card" style={{ display: 'flex', flexDirection: 'column', gap: 8, padding: '10px 12px' }}>
+              <strong style={{ fontSize: 12.5 }}>{t('aiOps.interactiveLeasesTitle')}</strong>
+              {interactiveLeases
+                .filter((l) => l.expiresAtMs > nowMs)
+                .map((lease) => {
+                  const key = `${lease.clientId}:${lease.sessionId}`;
+                  const remSecs = Math.max(0, Math.ceil((lease.expiresAtMs - nowMs) / 1000));
+                  const mins = Math.floor(remSecs / 60);
+                  const secs = remSecs % 60;
+                  const isProd = lease.targetEnvironment === 'prod';
+                  return (
+                    <div
+                      key={key}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <strong>{lease.clientName}</strong>
+                        <span className="muted-text">→</span>
+                        <code className="mono-xs">{lease.sessionLabel}</code>
+                        {lease.targetEnvironment && (
+                          <span className={`mini-tag ${isProd ? 'text-danger' : ''}`}>
+                            {lease.targetEnvironment.toUpperCase()}
+                          </span>
+                        )}
+                        <span className="mini-tag tabular-nums">
+                          {mins}:{String(secs).padStart(2, '0')}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn-secondary btn-xs"
+                        disabled={revokingLeaseKey === key}
+                        onClick={() => void handleRevokeLease(lease)}
+                      >
+                        {t('aiOps.interactiveLeaseRevoke')}
+                      </button>
+                    </div>
+                  );
+                })}
+            </div>
+          )}
           {pendingQueue.length > 0 && (
-            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                {onApproveBatch && eligibleIds.length > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      className="btn-ghost btn-sm"
+                      disabled={denyingAll}
+                      onClick={() => {
+                        if (allEligibleSelected) setSelectedIds(new Set());
+                        else setSelectedIds(new Set(eligibleIds));
+                      }}
+                    >
+                      {allEligibleSelected ? t('aiOps.clearSelection') : t('aiOps.selectAllEligible')}
+                    </button>
+                    {selectedEligibleIds.length > 0 && (
+                      <button
+                        type="button"
+                        className="btn-primary btn-sm"
+                        disabled={denyingAll}
+                        onClick={() => void runBatchApprove(selectedEligibleIds)}
+                      >
+                        {batchAction === 'approve'
+                          ? t('aiOps.approving')
+                          : `${t('aiOps.approveSelected')} (${selectedEligibleIds.length})`}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className={selectedEligibleIds.length > 0 ? 'btn-secondary btn-sm' : 'btn-primary btn-sm'}
+                      disabled={denyingAll}
+                      onClick={() => void runBatchApprove(eligibleIds)}
+                    >
+                      {batchAction === 'approve'
+                        ? t('aiOps.approving')
+                        : `${t('aiOps.approveAllNormal')} (${eligibleIds.length})`}
+                    </button>
+                  </>
+                )}
+              </div>
               <button
                 type="button"
                 className="btn-danger btn-sm"
                 disabled={denyingAll}
                 onClick={async () => {
                   if (denyingAll) return;
-                  setDenyingAll(true);
+                  setBatchAction('deny');
                   try {
                     await onDenyAllApprovals();
                   } finally {
-                    setDenyingAll(false);
+                    setBatchAction(null);
                   }
                 }}
               >
-                {denyingAll ? t('aiOps.denying') : `${t('aiOps.denyAll')} (${pendingQueue.length})`}
+                {batchAction === 'deny'
+                  ? t('aiOps.denying')
+                  : `${t('aiOps.denyAll')} (${pendingQueue.length})`}
               </button>
             </div>
           )}
@@ -407,9 +590,17 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
             pendingQueue.map((req) => {
               const remSecs = computeApprovalRemainingSecs(req, nowMs);
               const isHigh = req.priority === 'high';
+              const canQuickApprove = isBatchApprovableApproval(req);
+              const isSelected = canQuickApprove && selectedIds.has(req.requestId);
+              const rowBusy = busyIds[req.requestId];
               const detail = req.detail;
               const targetEnv =
                 detail.kind === 'toolConfirm' ? (detail.targetEnvironment ?? null) : null;
+              const hasMeta = detail.kind === 'toolConfirm' && detail.hasMetacharacters;
+              const cardTitle =
+                detail.kind === 'clientAuthorize'
+                  ? `${detail.caller.clientName} · ${t('mcp.approveClientTitle')}`
+                  : `${detail.clientName} · ${detail.tool}`;
               return (
                 <div
                   key={req.requestId}
@@ -418,26 +609,38 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
                     display: 'flex',
                     flexDirection: 'column',
                     gap: 8,
-                    borderColor: isHigh ? 'rgba(239, 68, 68, 0.5)' : undefined,
+                    borderColor: isHigh
+                      ? 'color-mix(in srgb, var(--ui-danger) 55%, var(--ui-border))'
+                      : isSelected
+                        ? 'var(--ui-accent)'
+                        : undefined,
                   }}
                 >
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      {canQuickApprove && (
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          disabled={denyingAll || Boolean(rowBusy)}
+                          aria-label={`${t('aiOps.approveSelected')}: #${req.queueSeq ?? '-'} ${cardTitle}`}
+                          onChange={() => toggleSelected(req.requestId)}
+                        />
+                      )}
                       <span className={`mini-tag ${isHigh ? 'text-danger' : ''}`}>
                         #{req.queueSeq ?? '-'} {isHigh ? t('aiOps.priorityHigh') : t('aiOps.priorityNormal')}
                       </span>
-                      <strong>
-                        {detail.kind === 'clientAuthorize'
-                          ? `${detail.caller.clientName} · ${t('mcp.approveClientTitle')}`
-                          : `${detail.clientName} · ${detail.tool}`}
-                      </strong>
+                      <strong>{cardTitle}</strong>
                       {targetEnv && (
                         <span className={`mini-tag ${targetEnv === 'prod' ? 'text-danger' : ''}`}>
                           {targetEnv.toUpperCase()}
                         </span>
                       )}
+                      {hasMeta && (
+                        <span className="mini-tag text-warn">{t('aiOps.shellMetaTag')}</span>
+                      )}
                     </div>
-                    <span className="mono-xs muted-text">{remSecs}s</span>
+                    <span className="mono-xs muted-text tabular-nums">{remSecs}s</span>
                   </div>
                   <div className="muted-text" style={{ fontSize: 12 }}>
                     {detail.kind === 'clientAuthorize'
@@ -451,36 +654,42 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
                     <button
                       type="button"
                       className="btn-secondary btn-sm"
-                      disabled={denyingAll || Boolean(denyingIds[req.requestId])}
-                      onClick={async () => {
-                        if (denyingAll || denyingIds[req.requestId]) return;
-                        setDenyingIds((prev) => ({ ...prev, [req.requestId]: true }));
-                        try {
-                          await onRespondApproval(req.requestId, {
-                            approved: false,
-                            grantedScopes: [],
-                            allowSessionPrefix: null,
-                          });
-                        } finally {
-                          setDenyingIds((prev) => {
-                            if (!(req.requestId in prev)) return prev;
-                            const next = { ...prev };
-                            delete next[req.requestId];
-                            return next;
-                          });
-                        }
-                      }}
+                      disabled={denyingAll || Boolean(rowBusy)}
+                      onClick={() =>
+                        void runSingleRespond(req.requestId, 'deny', {
+                          approved: false,
+                          grantedScopes: [],
+                          allowSessionPrefix: null,
+                        })
+                      }
                     >
-                      {denyingIds[req.requestId] ? t('aiOps.denying') : t('aiOps.quickDeny')}
+                      {rowBusy === 'deny' ? t('aiOps.denying') : t('aiOps.quickDeny')}
                     </button>
                     <button
                       type="button"
-                      className={isHigh ? 'btn-danger btn-sm' : 'btn-primary btn-sm'}
-                      disabled={denyingAll || Boolean(denyingIds[req.requestId])}
+                      className={canQuickApprove ? 'btn-secondary btn-sm' : isHigh ? 'btn-danger btn-sm' : 'btn-primary btn-sm'}
+                      disabled={denyingAll || Boolean(rowBusy)}
                       onClick={() => onInspectApproval(req.requestId)}
                     >
                       {t('aiOps.reviewNow')}
                     </button>
+                    {canQuickApprove && (
+                      <button
+                        type="button"
+                        className="btn-primary btn-sm"
+                        disabled={denyingAll || Boolean(rowBusy)}
+                        onClick={() =>
+                          void runSingleRespond(req.requestId, 'approve', {
+                            approved: true,
+                            grantedScopes: [],
+                            allowSessionPrefix: null,
+                            trustClientForRun: false,
+                          })
+                        }
+                      >
+                        {rowBusy === 'approve' ? t('aiOps.approving') : t('aiOps.quickApprove')}
+                      </button>
+                    )}
                   </div>
                 </div>
               );
@@ -643,7 +852,7 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
       {tab === 'rollbacks' && (
         <div style={{ flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 14 }}>
           {lastRollbackReport && (
-            <div className="info-card" style={{ borderColor: lastRollbackReport.conflicted > 0 ? 'var(--danger)' : 'var(--ok)' }}>
+            <div className="info-card" style={{ borderColor: lastRollbackReport.conflicted > 0 ? 'var(--ui-danger)' : 'var(--ui-ok)' }}>
               <strong>
                 Rollback Result ({lastRollbackReport.remotePath}): {lastRollbackReport.succeeded} ok ·{' '}
                 {lastRollbackReport.conflicted} conflicted · {lastRollbackReport.blocked} blocked ·{' '}

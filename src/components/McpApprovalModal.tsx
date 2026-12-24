@@ -46,6 +46,8 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
   const [initialAllowedHostIds, setInitialAllowedHostIds] = useState<string[]>([]);
   const [initialAllowLocal, setInitialAllowLocal] = useState(true);
   const [rememberPrefix, setRememberPrefix] = useState(false);
+  const [grantInteractiveLease, setGrantInteractiveLease] = useState(false);
+  const [interactiveLeaseSecs, setInteractiveLeaseSecs] = useState<number>(600);
   const [remainingSecs, setRemainingSecs] = useState<number>(60);
   const [submitting, setSubmitting] = useState(false);
 
@@ -57,6 +59,8 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
     if (!request) return;
     setSubmitting(false);
     setRememberPrefix(false);
+    setGrantInteractiveLease(false);
+    setInteractiveLeaseSecs(600);
     setRemainingSecs(computeApprovalRemainingSecs(request));
     if (request.detail.kind === 'clientAuthorize') {
       // Minimal default scopes from backend (`hosts:read`, `sessions:read`)
@@ -411,6 +415,7 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
   const canRememberPrefix =
     !isProdTarget && d.canAllowSessionPrefix && Boolean(d.suggestedPrefix);
   const allowPrefixChecked = canRememberPrefix && rememberPrefix;
+  const canGrantLease = Boolean(d.canGrantInteractiveLease && d.sessionId);
 
   const handleConfirmTool = (trustClientForRun = false) => {
     if (actionsDisabled || isExpired || !request) return;
@@ -420,6 +425,8 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
       grantedScopes: [],
       allowSessionPrefix: allowPrefixChecked ? d.suggestedPrefix : null,
       trustClientForRun: canTrustClient ? trustClientForRun : false,
+      grantInteractiveLeaseSecs:
+        canGrantLease && grantInteractiveLease ? interactiveLeaseSecs : null,
     });
   };
 
@@ -535,6 +542,58 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
                 {t('mcp.allowPrefixLabel')} <code>{d.suggestedPrefix}</code>
               </span>
             </label>
+          )}
+          {canGrantLease && (
+            <div
+              className="info-card"
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 6,
+                padding: '8px 10px',
+                borderColor: isProdTarget
+                  ? 'color-mix(in srgb, var(--ui-danger) 55%, var(--ui-border))'
+                  : undefined,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                <label className="form-check" style={{ margin: 0, flex: 1, minWidth: 220 }}>
+                  <input
+                    type="checkbox"
+                    checked={grantInteractiveLease}
+                    disabled={actionsDisabled}
+                    onChange={(e) => setGrantInteractiveLease(e.target.checked)}
+                  />
+                  <span>{t('mcp.interactiveLeaseLabel')}</span>
+                </label>
+                {grantInteractiveLease && (
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11.5 }}>
+                    <span className="muted-text">{t('mcp.interactiveLeaseDuration')}</span>
+                    <select
+                      className="ui-select"
+                      style={{ width: 'auto', padding: '2px 6px', fontSize: 11.5 }}
+                      disabled={actionsDisabled}
+                      value={interactiveLeaseSecs}
+                      onChange={(e) => setInteractiveLeaseSecs(Number(e.target.value) || 600)}
+                    >
+                      <option value={600}>10m</option>
+                      <option value={1800}>30m</option>
+                      <option value={3600}>60m</option>
+                    </select>
+                  </label>
+                )}
+              </div>
+              {isProdTarget && (
+                <div className="muted-text" style={{ fontSize: 11, color: 'var(--ui-danger)' }}>
+                  {t('mcp.interactiveLeaseProdWarn')}
+                </div>
+              )}
+            </div>
+          )}
+          {!isProdTarget && !d.dangerous && d.allowTrustClient === false && !canGrantLease && (
+            <div className="muted-text" style={{ fontSize: 11.5 }}>
+              {t('mcp.noTrustUnknownHint')}
+            </div>
           )}
         </div>
 

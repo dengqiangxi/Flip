@@ -567,6 +567,10 @@ body,
   opacity: 1;
 }
 
+.tabbar.has-pending-approvals {
+  opacity: 1;
+}
+
 [data-ui-style='quartz'] .tabbar {
   border-bottom-color: transparent;
 }

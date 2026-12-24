@@ -16,6 +16,7 @@ import {
   Rows2,
   Search,
   Send,
+  ShieldAlert,
   Sparkles,
   Trash2,
   X,
@@ -66,6 +67,10 @@ interface TabBarProps {
   parkedUrgentCount?: number;
   parkedDockOpen?: boolean;
   onToggleParkedDock?: () => void;
+  pendingApprovalCount?: number;
+  pendingApprovalUrgent?: boolean;
+  approvalDrawerOpen?: boolean;
+  onToggleApprovalDrawer?: () => void;
   hasPip?: boolean;
   onTogglePipActive?: () => void;
   onOpenPalette: () => void;
@@ -116,6 +121,10 @@ export const TabBar: React.FC<TabBarProps> = ({
   parkedUrgentCount = 0,
   parkedDockOpen = false,
   onToggleParkedDock,
+  pendingApprovalCount = 0,
+  pendingApprovalUrgent = false,
+  approvalDrawerOpen = false,
+  onToggleApprovalDrawer,
   hasPip = false,
   onTogglePipActive,
   onOpenPalette,
@@ -234,7 +243,7 @@ export const TabBar: React.FC<TabBarProps> = ({
 
   return (
     <header
-      className={`tabbar ${sidebarCollapsed ? 'with-tl-inset' : ''}`}
+      className={`tabbar ${sidebarCollapsed ? 'with-tl-inset' : ''} ${pendingApprovalCount > 0 ? 'has-pending-approvals' : ''}`}
       data-tauri-drag-region
     >
       <div className="tabbar-left" data-tauri-drag-region>
@@ -580,6 +589,20 @@ export const TabBar: React.FC<TabBarProps> = ({
           >
             <Inbox size={12} strokeWidth={1.8} />
             <span className="tabular-nums">{parkedCount}</span>
+          </button>
+        )}
+        {pendingApprovalCount > 0 && onToggleApprovalDrawer && (
+          <button
+            type="button"
+            className={`tabbar-approval-pill ${approvalDrawerOpen ? 'is-active' : ''} ${pendingApprovalUrgent ? 'has-urgent' : ''}`}
+            title={t('aiOps.openDrawer')}
+            aria-label={`${t('aiOps.pendingPill')} ${pendingApprovalCount}`}
+            aria-expanded={approvalDrawerOpen}
+            onClick={onToggleApprovalDrawer}
+          >
+            <ShieldAlert size={12} strokeWidth={1.85} aria-hidden="true" />
+            <span>{t('aiOps.pendingPill')}</span>
+            <span className="tabbar-approval-count tabular-nums">{pendingApprovalCount}</span>
           </button>
         )}
         {onTogglePipActive && (

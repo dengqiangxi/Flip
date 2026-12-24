@@ -5,6 +5,7 @@ import {
   computeApprovalRemainingMs,
   computeApprovalRemainingSecs,
   enqueueMcpApproval,
+  isBatchApprovableApproval,
   pruneExpiredMcpApprovals,
   removeMcpApprovalById,
   shouldSurfaceApprovalModal,
@@ -112,5 +113,61 @@ describe('mcpApproval helpers', () => {
     expect(shouldSurfaceApprovalModal(highReq, 'non_invasive')).toBe(false);
     expect(shouldSurfaceApprovalModal(normalReq, 'non_invasive')).toBe(false);
     expect(shouldSurfaceApprovalModal(normalReq, 'modal')).toBe(true);
+  });
+
+  it('restricts batch/quick approval strictly to normal non-PROD non-dangerous toolConfirm requests', () => {
+    const baseNormal: McpApprovalRequest = {
+      ...makeReq('req-norm', 60),
+      priority: 'normal',
+      detail: {
+        kind: 'toolConfirm',
+        clientId: 'client-1',
+        clientName: 'codex',
+        tool: 'run_command',
+        targetLabel: 'dev-01',
+        sessionId: 'sess-1',
+        summary: 'ls -la',
+        dangerous: false,
+        hasMetacharacters: false,
+        canAllowSessionPrefix: true,
+        suggestedPrefix: 'ls',
+        isProdTarget: false,
+      },
+    };
+    expect(isBatchApprovableApproval(baseNormal)).toBe(true);
+    expect(isBatchApprovableApproval({ ...baseNormal, priority: 'high' })).toBe(false);
+    expect(isBatchApprovableApproval({ ...baseNormal, priority: undefined })).toBe(false);
+    expect(
+      isBatchApprovableApproval({
+        ...baseNormal,
+        detail: { ...baseNormal.detail, isProdTarget: true } as McpApprovalRequest['detail'],
+      }),
+    ).toBe(false);
+    expect(
+      isBatchApprovableApproval({
+        ...baseNormal,
+        detail: { ...baseNormal.detail, dangerous: true } as McpApprovalRequest['detail'],
+      }),
+    ).toBe(false);
+    expect(
+      isBatchApprovableApproval({
+        ...baseNormal,
+        detail: {
+          kind: 'clientAuthorize',
+          caller: {
+            clientName: 'new-client',
+            clientVersion: '1.0.0',
+            transport: 'stdio',
+            executablePath: null,
+            ancestorChain: [],
+            origin: null,
+            fingerprint: 'fp-1',
+          },
+          requestedTool: 'list_hosts',
+          requiredScope: 'hosts:read',
+          suggestedScopes: ['hosts:read'],
+        },
+      }),
+    ).toBe(false);
   });
 });

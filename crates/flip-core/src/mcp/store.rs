@@ -84,6 +84,14 @@ pub struct McpClientPolicy {
     /// Per-host narrowing-only overrides (`Deny > Readonly > Approve`).
     #[serde(default)]
     pub host_overrides: BTreeMap<String, ProdAccessPolicy>,
+    /// Per-group full auto-approve allowlist (including subgroups): skips ALL command approval prompts
+    /// for this client when every target matches (still obeys explicit Deny/Readonly and protection modes).
+    #[serde(default)]
+    pub auto_approve_group_ids: Vec<String>,
+    /// Per-host full auto-approve allowlist: skips ALL command approval prompts for this client
+    /// when every target matches (still obeys explicit Deny/Readonly and protection modes).
+    #[serde(default)]
+    pub auto_approve_host_ids: Vec<String>,
     /// Whether this client may access/open local terminal sessions (default `true`).
     #[serde(default = "default_true_policy")]
     pub allow_local_sessions: bool,
@@ -100,6 +108,8 @@ impl Default for McpClientPolicy {
             denied_host_ids: Vec::new(),
             group_overrides: BTreeMap::new(),
             host_overrides: BTreeMap::new(),
+            auto_approve_group_ids: Vec::new(),
+            auto_approve_host_ids: Vec::new(),
             allow_local_sessions: true,
         }
     }
@@ -125,6 +135,10 @@ impl McpClientPolicy {
             .retain(|k, _| !k.trim().is_empty());
         self.host_overrides
             .retain(|k, _| !k.trim().is_empty());
+        self.auto_approve_group_ids =
+            clean_id_list(std::mem::take(&mut self.auto_approve_group_ids));
+        self.auto_approve_host_ids =
+            clean_id_list(std::mem::take(&mut self.auto_approve_host_ids));
     }
 
     pub fn apply_patch(&mut self, patch: McpClientPolicyPatch) {
@@ -151,6 +165,12 @@ impl McpClientPolicy {
         }
         if let Some(v) = patch.host_overrides {
             self.host_overrides = v;
+        }
+        if let Some(v) = patch.auto_approve_group_ids {
+            self.auto_approve_group_ids = v;
+        }
+        if let Some(v) = patch.auto_approve_host_ids {
+            self.auto_approve_host_ids = v;
         }
         if let Some(v) = patch.allow_local_sessions {
             self.allow_local_sessions = v;
@@ -180,6 +200,10 @@ pub struct McpClientPolicyPatch {
     pub group_overrides: Option<BTreeMap<String, ProdAccessPolicy>>,
     #[serde(default)]
     pub host_overrides: Option<BTreeMap<String, ProdAccessPolicy>>,
+    #[serde(default)]
+    pub auto_approve_group_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub auto_approve_host_ids: Option<Vec<String>>,
     #[serde(default)]
     pub allow_local_sessions: Option<bool>,
     /// Explicit admin confirmation required to overwrite a previously corrupted `policy_json`.
