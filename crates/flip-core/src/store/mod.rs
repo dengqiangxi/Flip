@@ -3,6 +3,7 @@ pub mod history;
 pub mod knowledge;
 pub mod settings;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -318,12 +319,16 @@ pub struct Store {
     keychain: Arc<dyn KeychainBackend>,
     dek: Mutex<Option<Zeroizing<[u8; 32]>>>,
     vault_meta: Mutex<Option<VaultMetaRecord>>,
+    /// Monotonic counter bumped (via SQLite `update_hook`) on every INSERT/UPDATE/DELETE that
+    /// touches `hosts` or `groups`. Lets hot paths (e.g. per-keystroke protection checks) cache
+    /// resolved host governance and only re-query SQLite after a relevant write.
+    governance_epoch: Arc<AtomicU64>,
 }
 
 impl Store {
     pub fn open(paths: &FlipPaths, keychain: Arc<dyn KeychainBackend>) -> FlipResult<Self> {
         paths.ensure_dirs()?;
-        let conn = Connection::open(&paths.db_path)
+        let mut conn = Connection::open(&paths.db_path)
             .map_err(|e| FlipError::Storage(format!("failed to open SQLite: {e}")))?;
         set_mode_0600(&paths.db_path)?;
 
@@ -334,11 +339,29 @@ impl Store {
         )
         .map_err(|e| FlipError::Storage(format!("SQLite pragmas failed: {e}")))?;
 
+        // The store owns the only connection to this DB, so every host/group write is observed
+        // here. Bumping before commit is safe: readers serialize on `conn` and re-query afterwards.
+        let governance_epoch = Arc::new(AtomicU64::new(0));
+        {
+            let epoch = Arc::clone(&governance_epoch);
+            // Must not be ignored: without this hook the input-protection cache would never be
+            // invalidated, so fail the open instead of silently serving stale protection modes.
+            conn.update_hook(Some(
+                move |_action: rusqlite::hooks::Action, _db: &str, table: &str, _rowid: i64| {
+                    if table == "hosts" || table == "groups" {
+                        epoch.fetch_add(1, Ordering::AcqRel);
+                    }
+                },
+            ))
+            .map_err(|e| FlipError::Storage(format!("SQLite update hook failed: {e}")))?;
+        }
+
         let store = Self {
             conn: Mutex::new(conn),
             keychain,
             dek: Mutex::new(None),
             vault_meta: Mutex::new(None),
+            governance_epoch,
         };
         let migrated = store.run_migrations()?;
         if migrated {
@@ -349,6 +372,12 @@ impl Store {
         store.init_or_unlock_vault()?;
         set_mode_0600(&paths.db_path)?;
         Ok(store)
+    }
+
+    /// Current host/group change counter (see `governance_epoch` field). Any change in value
+    /// means cached `resolve_host_governance` results must be discarded.
+    pub fn governance_epoch(&self) -> u64 {
+        self.governance_epoch.load(Ordering::Acquire)
     }
 
     fn run_migrations(&self) -> FlipResult<bool> {

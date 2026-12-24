@@ -804,8 +804,11 @@ pub fn session_detach(
         .map_err(map_err)
 }
 
+// `ack_terminal_output` is `async` on purpose: Tauri 2 runs synchronous `fn` commands on the main
+// thread (the same thread that pumps WebView input + rendering). Acks are additive, so running
+// them out of order on the async runtime is harmless.
 #[tauri::command]
-pub fn ack_terminal_output(
+pub async fn ack_terminal_output(
     session_id: String,
     bytes: usize,
     state: State<'_, AppState>,
@@ -816,6 +819,9 @@ pub fn ack_terminal_output(
         .map_err(map_err)
 }
 
+// `send_terminal_input` deliberately stays synchronous: each async invoke is spawned as its own
+// task, which could reorder fast keystrokes. The hot path must therefore stay O(µs) — no SQLite
+// (host protection is served from `SessionManager`'s epoch-validated cache).
 #[tauri::command]
 pub fn send_terminal_input(
     session_id: String,

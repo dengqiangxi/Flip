@@ -974,6 +974,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     />
                   )}
                 </SettingRow>
+                <SettingRow label={t('settings.tabPathCompletion')}>
+                  {(labelId) => (
+                    <Switch
+                      checked={draft.terminal.tabPathCompletion === true}
+                      disabled={resolveAutocompleteMode(draft.terminal) === 'off'}
+                      ariaLabelledBy={labelId}
+                      onChange={(tabPathCompletion) =>
+                        void commit({
+                          ...draft,
+                          terminal: { ...draft.terminal, tabPathCompletion },
+                        })
+                      }
+                    />
+                  )}
+                </SettingRow>
                 <SettingRow label={t('settings.osc52Clipboard')}>
                   {(labelId) => (
                     <Switch

@@ -2346,6 +2346,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
       ) {
         const sInfo = sessionInfoRef.current;
         const canTryPathTab =
+          settingsRef.current.terminal.tabPathCompletion === true &&
           resolveAutocompleteMode(settingsRef.current.terminal) !== 'off' &&
           !acStateRef.current &&
           !isBroadcastTargetRef.current &&

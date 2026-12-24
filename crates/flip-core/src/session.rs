@@ -825,6 +825,15 @@ fn sanitize_live_layout_doc(
     )
 }
 
+/// Cached resolved protection mode for one session (see `SessionManager::protection_cache`).
+#[derive(Debug, Clone)]
+struct ProtectionCacheEntry {
+    store_key: usize,
+    epoch: u64,
+    host_id: Option<String>,
+    protection: HostProtectionMode,
+}
+
 /// Manages local PTY and SSH sessions with per-session panic isolation,
 /// 2 MiB atomic-attach ring buffers, ack-driven backpressure, 1 MiB bounded input queues,
 /// async interactive auth prompts, connection logs, shell integration OSC tracking,
@@ -844,6 +853,11 @@ pub struct SessionManager {
     /// Subject-scoped temporary protection unlocks (`session_id -> expires_at`).
     /// Strictly limited to `HumanGui` actions — NEVER expands external MCP client permissions!
     temp_unlocks: Mutex<HashMap<String, Instant>>,
+    /// Hot-path cache for `check_input_protection` (runs on EVERY keystroke):
+    /// `session_id -> (store ptr, store governance epoch, host_id, resolved protection)`.
+    /// Entries are only trusted while the store's `governance_epoch()` is unchanged, so any
+    /// host/group write (protection toggle, group move, delete, bundle import…) re-resolves.
+    protection_cache: Mutex<HashMap<String, ProtectionCacheEntry>>,
     /// Per-window live split layout snapshots keyed by `window.label()` (RAM-only, v0.2 M4).
     /// Lock ordering: ALWAYS acquire `live_window_layouts` before `sessions` / `rt.owner_window`.
     live_window_layouts: Mutex<HashMap<String, LiveWindowLayoutEntry>>,
@@ -878,6 +892,7 @@ impl SessionManager {
             integration_assets: Mutex::new(None),
             reconnect_base_delay_ms: AtomicU64::new(1000),
             temp_unlocks: Mutex::new(HashMap::new()),
+            protection_cache: Mutex::new(HashMap::new()),
             live_window_layouts: Mutex::new(HashMap::new()),
             custom_lenses: Arc::new(Mutex::new(Vec::new())),
             shell_persistence: ShellPersistenceHandle::new(),
@@ -995,6 +1010,46 @@ impl SessionManager {
         resolve_session_governance_from(store.as_deref(), kind, host_id.as_deref(), &title)
     }
 
+    /// Same protection result as `resolve_session_governance(..).1`, but served from an
+    /// in-memory cache that is invalidated whenever the backing store reports a host/group
+    /// write (`Store::governance_epoch`) or the session's `host_id` changes.
+    fn cached_session_protection(&self, rt: &SessionRuntime, session_id: &str) -> HostProtectionMode {
+        let (kind, host_id, title) = {
+            let info = rt.info.lock().unwrap();
+            (info.kind, info.host_id.clone(), info.title.clone())
+        };
+        let store = rt
+            .store
+            .clone()
+            .or_else(|| self.store.lock().unwrap().clone());
+        let Some(store) = store else {
+            // No store: resolution is pure (no SQLite), nothing worth caching.
+            return resolve_session_governance_from(None, kind, host_id.as_deref(), &title).1;
+        };
+        let store_key = Arc::as_ptr(&store) as usize;
+        // Read the epoch BEFORE querying so a concurrent write always invalidates what we cache.
+        let epoch = store.governance_epoch();
+        if let Some(hit) = self.protection_cache.lock().unwrap().get(session_id)
+            && hit.store_key == store_key
+            && hit.epoch == epoch
+            && hit.host_id == host_id
+        {
+            return hit.protection;
+        }
+        let (_, protection) =
+            resolve_session_governance_from(Some(&store), kind, host_id.as_deref(), &title);
+        self.protection_cache.lock().unwrap().insert(
+            session_id.to_string(),
+            ProtectionCacheEntry {
+                store_key,
+                epoch,
+                host_id,
+                protection,
+            },
+        );
+        protection
+    }
+
     /// Enforce dual-tier host protection mode AND v0.6.0 remote `tmux` input invariants.
     /// - `HumanGui` temporary unlocks NEVER expand privileges for `SessionInputActor::McpClient`.
     /// - Read-only `tmux` attachments (`read_only = true`) block ALL actors (including `HumanGui`)
@@ -1006,32 +1061,38 @@ impl SessionManager {
         session_id: &str,
         actor: SessionInputActor,
     ) -> FlipResult<()> {
-        if let Ok(rt) = self.get_runtime(session_id) {
-            let tmux_binding = rt.info.lock().unwrap().tmux_binding.clone();
-            if let Some(binding) = tmux_binding {
-                if binding.read_only {
-                    return Err(FlipError::PolicyDenied {
-                        code: "TMUX_READONLY_ATTACH_DENIED".into(),
-                        stage: "tmux".into(),
-                        message: format!(
-                            "Session {session_id} is attached to remote tmux '{}' in Read-Only observer mode (-r): all terminal input is blocked.",
-                            binding.session_name
-                        ),
-                    });
-                }
-                if actor != SessionInputActor::HumanGui {
-                    return Err(FlipError::PolicyDenied {
-                        code: "TMUX_SESSION_AUTOMATED_INPUT_DENIED".into(),
-                        stage: "tmux".into(),
-                        message: format!(
-                            "Session {session_id} is attached to remote tmux '{}': automated/batch/snippet/MCP inputs are strictly blocked.",
-                            binding.session_name
-                        ),
-                    });
-                }
+        let Ok(rt) = self.get_runtime(session_id) else {
+            // Unknown session resolves to Standard (matches `resolve_session_governance`).
+            return Ok(());
+        };
+        let tmux_check = rt
+            .info
+            .lock()
+            .unwrap()
+            .tmux_binding
+            .as_ref()
+            .map(|b| (b.read_only, b.session_name.clone()));
+        if let Some((read_only, tmux_session_name)) = tmux_check {
+            if read_only {
+                return Err(FlipError::PolicyDenied {
+                    code: "TMUX_READONLY_ATTACH_DENIED".into(),
+                    stage: "tmux".into(),
+                    message: format!(
+                        "Session {session_id} is attached to remote tmux '{tmux_session_name}' in Read-Only observer mode (-r): all terminal input is blocked."
+                    ),
+                });
+            }
+            if actor != SessionInputActor::HumanGui {
+                return Err(FlipError::PolicyDenied {
+                    code: "TMUX_SESSION_AUTOMATED_INPUT_DENIED".into(),
+                    stage: "tmux".into(),
+                    message: format!(
+                        "Session {session_id} is attached to remote tmux '{tmux_session_name}': automated/batch/snippet/MCP inputs are strictly blocked."
+                    ),
+                });
             }
         }
-        let (_, prot) = self.resolve_session_governance(session_id);
+        let prot = self.cached_session_protection(&rt, session_id);
         match prot {
             HostProtectionMode::Standard => Ok(()),
             HostProtectionMode::Guarded => match actor {
@@ -6087,14 +6148,14 @@ impl SessionManager {
 
         // Record user input ONLY if recording + record_input enabled, suppressing password prompts (§6.10)
         {
-            let (local_pw, is_ssh) = match &rt.transport {
-                SessionTransport::Local { master_fd, .. } => {
-                    (master_fd.is_some_and(is_password_prompt_fd), false)
-                }
-                SessionTransport::Serial { .. } => (false, false),
-                SessionTransport::Ssh { .. } => (false, true),
-            };
             if let Some(rec) = rt.recorder.lock().unwrap().as_ref() {
+                let (local_pw, is_ssh) = match &rt.transport {
+                    SessionTransport::Local { master_fd, .. } => {
+                        (master_fd.is_some_and(is_password_prompt_fd), false)
+                    }
+                    SessionTransport::Serial { .. } => (false, false),
+                    SessionTransport::Ssh { .. } => (false, true),
+                };
                 rec.try_record_input(&data, local_pw, is_ssh);
             }
         }
@@ -6154,6 +6215,7 @@ impl SessionManager {
 
     pub fn close_session(&self, session_id: &str) -> FlipResult<()> {
         self.temp_unlocks.lock().unwrap().remove(session_id);
+        self.protection_cache.lock().unwrap().remove(session_id);
         let rt = self
             .sessions
             .lock()

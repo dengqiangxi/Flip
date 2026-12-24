@@ -27,8 +27,8 @@ use flip_core::sftp::{SftpManager, SftpSafeWriteOptions, SftpWriteCaller};
 use flip_core::shell_integration::osc::{CommandBlock, CommandSource};
 use flip_core::ssh::types::{AuthPromptKind, AuthPromptResponse, SshConnectRequest};
 use flip_core::store::entities::{
-    GroupInput, HostEnvironment, HostInput, HostProtectionMode, PortForwardRuleRecord,
-    SnippetInput, SshConfigData,
+    GroupInput, HostEnvironment, HostGovernanceUpdateItem, HostInput, HostProtectionMode,
+    PortForwardRuleRecord, SnippetInput, SshConfigData,
 };
 use flip_core::store::{Store, new_uuid_v7};
 use rmcp::ServiceExt;
@@ -1139,6 +1139,38 @@ async fn t4_dual_protection_modes_and_subject_scoped_temp_unlock() {
         .send_input(&strict_sid, b"AFTER_RELOCK\r".to_vec())
         .unwrap_err();
     assert_eq!(err_code(&relocked), "HOST_STRICT_READONLY_DENIED");
+
+    // 3b. Live protection changes apply to the very next keystroke even though
+    //     `check_input_protection` serves protection from an in-memory cache.
+    let epoch_before = store.governance_epoch();
+    store
+        .batch_update_host_governance(&[HostGovernanceUpdateItem {
+            host_id: strict_host.id.clone(),
+            environment: Some(HostEnvironment::Prod),
+            protection_mode: Some(HostProtectionMode::Standard),
+        }])
+        .unwrap();
+    assert!(store.governance_epoch() > epoch_before, "host write must bump governance epoch");
+    sessions
+        .send_input(&strict_sid, b"HUMAN_AFTER_DOWNGRADE\r".to_vec())
+        .expect("downgrade to Standard must apply immediately");
+    store
+        .batch_update_host_governance(&[HostGovernanceUpdateItem {
+            host_id: strict_host.id.clone(),
+            environment: Some(HostEnvironment::Prod),
+            protection_mode: Some(HostProtectionMode::StrictReadonly),
+        }])
+        .unwrap();
+    let relocked_by_write = sessions
+        .send_input(&strict_sid, b"HUMAN_AFTER_UPGRADE\r".to_vec())
+        .unwrap_err();
+    assert_eq!(err_code(&relocked_by_write), "HOST_STRICT_READONLY_DENIED");
+    // Keystrokes themselves never touch hosts/groups, so they never invalidate the cache.
+    let epoch_stable = store.governance_epoch();
+    sessions
+        .send_input(&guarded_sid, b"HUMAN_GUARDED_AGAIN\r".to_vec())
+        .unwrap();
+    assert_eq!(store.governance_epoch(), epoch_stable);
 
     // 4. SFTP protection + subject-scoped SFTP temp unlock
     let sftp_mgr = Arc::new(SftpManager::new());

@@ -27,11 +27,16 @@ pub struct TerminalSettings {
     pub padding_px: u16,
     #[serde(default = "default_true_term")]
     pub autocomplete_enabled: bool,
-    /// Terminal completion mode: "ghost" (inline ghost text + Tab path + Ctrl+Space popup),
-    /// "manual" (Tab path + Ctrl+Space popup only), or "off" (native shell Tab only).
+    /// Terminal completion mode: "ghost" (inline ghost text + Ctrl+Space popup),
+    /// "manual" (Ctrl+Space popup only), or "off" (no Flip completion UI).
     /// `None` migrates automatically from `autocomplete_enabled` (`true` -> "ghost", `false` -> "off").
     #[serde(default)]
     pub autocomplete_mode: Option<String>,
+    /// Opt-in: intercept plain Tab to show Flip's remote path-completion popup (waits for echo and
+    /// lists the remote directory before falling back to the shell). Default `false`: Tab is sent
+    /// to the shell immediately for native, zero-latency completion. Ignored when mode is "off".
+    #[serde(default)]
+    pub tab_path_completion: bool,
     /// Copy selected terminal text to clipboard automatically upon mouse selection release.
     #[serde(default)]
     pub copy_on_select: bool,
@@ -82,6 +87,7 @@ impl Default for TerminalSettings {
             padding_px: default_term_padding(),
             autocomplete_enabled: true,
             autocomplete_mode: Some("ghost".into()),
+            tab_path_completion: false,
             copy_on_select: false,
             confirm_on_close: true,
             notify_background_command: true,
@@ -1191,14 +1197,16 @@ mod tests {
 
         // Legacy TerminalSettings JSON without autocompleteMode keeps autocompleteEnabled intact
         let mut legacy_term_val = serde_json::to_value(TerminalSettings::default()).unwrap();
-        legacy_term_val
-            .as_object_mut()
-            .unwrap()
-            .remove("autocompleteMode");
+        let legacy_obj = legacy_term_val.as_object_mut().unwrap();
+        legacy_obj.remove("autocompleteMode");
+        legacy_obj.remove("tabPathCompletion");
         legacy_term_val["autocompleteEnabled"] = serde_json::Value::Bool(false);
         let parsed_term: TerminalSettings = serde_json::from_value(legacy_term_val).unwrap();
         assert!(!parsed_term.autocomplete_enabled);
         assert_eq!(parsed_term.autocomplete_mode, None);
+        // Pre-existing settings (no `tabPathCompletion`) fall back to native shell Tab.
+        assert!(!parsed_term.tab_path_completion);
+        assert!(!def.terminal.tab_path_completion);
     }
 
     fn relative_luminance(hex: &str) -> f64 {

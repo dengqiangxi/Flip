@@ -19,6 +19,8 @@ export interface TerminalSettings {
   paddingPx?: number;
   autocompleteEnabled?: boolean;
   autocompleteMode?: AutocompleteMode | null;
+  /** Opt-in Tab path-completion popup. Default false: Tab goes straight to the shell. */
+  tabPathCompletion?: boolean;
   copyOnSelect?: boolean;
   confirmOnClose?: boolean;
   notifyBackgroundCommand?: boolean;
