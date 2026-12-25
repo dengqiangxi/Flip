@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   frontend:
-    name: Frontend (Typecheck & Build)
+    name: Frontend (Contracts, Lint, Typecheck, Tests & Build)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -30,7 +30,13 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Lint accessibility (jsx-a11y)
+      - name: Check workspace version consistency
+        run: npm run check:version
+
+      - name: Check Rust <-> TypeScript IPC contract parity
+        run: npm run check:ipc
+
+      - name: Lint TypeScript, React Hooks & Accessibility
         run: npm run lint
 
       - name: Typecheck
@@ -42,8 +48,54 @@ jobs:
       - name: Build production bundle
         run: npm run build
 
+  rust-linux:
+    name: Rust Lint, Supply Chain & Linux Build Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install Linux Tauri system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            pkg-config
+
+      - name: Install Rust stable (clippy + rustfmt)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build frontend assets (required by Tauri build)
+        run: |
+          npm ci
+          npm run build
+
+      - name: Check Rust workspace compilation on Linux
+        run: CARGO_PROFILE_DEV_DEBUG=0 cargo check --workspace --tests --benches
+
+      - name: Run Clippy on workspace targets
+        run: CARGO_PROFILE_DEV_DEBUG=0 cargo clippy --workspace --all-targets -- -D clippy::correctness -D clippy::suspicious
+
+      - name: Audit crates via cargo-deny
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+
   rust-macos:
-    name: Rust & Integration Tests (macOS arm64)
+    name: Rust Tests, Benchmarks & Packaging (macOS arm64)
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -64,8 +116,11 @@ jobs:
           npm ci
           npm run build
 
-      - name: Run workspace unit & integration tests
-        run: cargo test --workspace
+      - name: Run workspace unit & consolidated integration tests
+        run: CARGO_PROFILE_DEV_DEBUG=0 cargo test --workspace --no-fail-fast
+
+      - name: Verify Criterion hot-path benchmark compiles
+        run: CARGO_PROFILE_DEV_DEBUG=0 cargo bench --no-run -p flip-core
 
       - name: Verify macOS packaging strips fresh and cached binaries
         run: bash scripts/test-macos-release.sh

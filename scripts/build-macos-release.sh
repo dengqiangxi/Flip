@@ -15,6 +15,7 @@ SKIP_FRONTEND=0
 SKIP_CARGO=0
 INSTALL_APP=0
 INSTALL_CLI=0
+NOTARIZE=0
 UPDATE_SECRET_KEY=""
 DOWNLOAD_BASE_URL=""
 NOTES_FILE=""
@@ -32,6 +33,7 @@ Options:
   --skip-cargo                Skip `cargo build --release -p flip`
   --install                   Atomically install signed Flip.app into /Applications/Flip.app
   --install-cli               Also install `/usr/local/bin/flip` symlink pointing to the built/installed app
+  --notarize                  Notarize and staple the built .dmg via `xcrun notarytool` (requires Developer ID + APPLE_NOTARY_* env vars)
   --update-secret-key <PATH>  Sign the built .dmg with Ed25519 secret key and emit dist-release/latest.json
   --download-base-url <URL>   Base URL prefix for latest.json asset URL (e.g. https://github.com/org/flip/releases/download/v0.1.0)
   --notes-file <PATH>         Release notes markdown file for latest.json
@@ -49,6 +51,7 @@ while [[ $# -gt 0 ]]; do
     --skip-cargo) SKIP_CARGO=1; shift ;;
     --install) INSTALL_APP=1; shift ;;
     --install-cli) INSTALL_CLI=1; shift ;;
+    --notarize) NOTARIZE=1; shift ;;
     --update-secret-key) UPDATE_SECRET_KEY="$2"; shift 2 ;;
     --download-base-url) DOWNLOAD_BASE_URL="$2"; shift 2 ;;
     --notes-file) NOTES_FILE="$2"; shift 2 ;;
@@ -245,6 +248,25 @@ if [[ "$IS_DEVELOPER_ID" -eq 1 ]]; then
   codesign --force --timestamp --sign "$SIGN_IDENTITY" "$DMG_PATH"
 elif [[ "$IS_ADHOC" -eq 0 ]]; then
   codesign --force --sign "$SIGN_IDENTITY" "$DMG_PATH"
+fi
+
+if [[ "$NOTARIZE" -eq 1 ]]; then
+  if [[ "$IS_DEVELOPER_ID" -ne 1 ]]; then
+    echo "[flip] Error: --notarize requires a Developer ID Application signing identity." >&2
+    exit 1
+  fi
+  if [[ -z "${APPLE_NOTARY_APPLE_ID:-}" || -z "${APPLE_NOTARY_PASSWORD:-}" || -z "${APPLE_TEAM_ID:-}" ]]; then
+    echo "[flip] Error: --notarize requires APPLE_NOTARY_APPLE_ID, APPLE_NOTARY_PASSWORD, and APPLE_TEAM_ID." >&2
+    exit 1
+  fi
+  echo "[flip] Notarizing ${DMG_PATH} via Apple notarytool..."
+  xcrun notarytool submit "$DMG_PATH" \
+    --apple-id "$APPLE_NOTARY_APPLE_ID" \
+    --password "$APPLE_NOTARY_PASSWORD" \
+    --team-id "$APPLE_TEAM_ID" \
+    --wait
+  xcrun stapler staple "$DMG_PATH"
+  xcrun stapler validate "$DMG_PATH"
 fi
 
 cp "$DMG_PATH" "${TAURI_DMG_DIR}/${DMG_NAME}"
