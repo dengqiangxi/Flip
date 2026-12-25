@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::bundle::{
-    ExportOptions, ImportExecutionResult, export_bundle, import_bundle_for_sync,
+    ExportOptions, ImportExecutionResult, export_bundle_v2, import_bundle_for_sync,
 };
 use crate::error::{FlipError, FlipResult};
 use crate::paths::set_mode_0600;
@@ -187,7 +187,7 @@ pub fn icloud_sync_push(
         plaintext_json: false,
     };
 
-    if let Err(e) = export_bundle(store, data_dir, &tmp_path, &opts, Some(&pass)) {
+    if let Err(e) = export_bundle_v2(store, data_dir, &tmp_path, &opts, &pass) {
         let _ = fs::remove_file(&tmp_path);
         return Err(e);
     }
@@ -410,6 +410,79 @@ mod tests {
         let hosts_a = store_a.list_hosts().unwrap();
         assert_eq!(hosts_a.len(), 2);
         assert!(hosts_a.iter().any(|h| h.label == "staging-db-01"));
+
+        // Verify Bundle v2 full-payload encryption: zero plaintext hostnames/IPs in iCloud zip!
+        let raw_v2 = fs::read(icloud_dir.join(SYNC_BUNDLE_FILENAME)).unwrap();
+        assert!(
+            !raw_v2
+                .windows(b"prod-web-01".len())
+                .any(|w| w == b"prod-web-01"),
+            "v2 sync bundle leaked plaintext host label"
+        );
+        assert!(
+            !raw_v2
+                .windows(b"10.0.1.10".len())
+                .any(|w| w == b"10.0.1.10"),
+            "v2 sync bundle leaked plaintext IP address"
+        );
+        let validation = crate::bundle::validate_bundle(
+            &icloud_dir.join(SYNC_BUNDLE_FILENAME),
+            Some("super-secret-icloud-sync-pass-2035"),
+        )
+        .unwrap();
+        assert_eq!(validation.format_version, crate::bundle::BUNDLE_FORMAT_VERSION_V2);
+        assert!(validation.encrypted);
+        assert!(validation.authenticated);
+
+        // LWW tombstone test: Mac B deletes `prod-web-01`, syncs -> Mac A syncs ->
+        // `prod-web-01` is removed on Mac A and NEVER resurrects across subsequent syncs!
+        let prod_id_b = store_b
+            .list_hosts()
+            .unwrap()
+            .into_iter()
+            .find(|h| h.label == "prod-web-01")
+            .unwrap()
+            .id;
+        store_b.delete_host(&prod_id_b).unwrap();
+        assert_eq!(store_b.list_hosts().unwrap().len(), 1);
+        assert!(!store_b.list_sync_tombstones().unwrap().is_empty());
+
+        let sync_b_del = icloud_sync_now(&store_b, &mac_b_dir, None).unwrap();
+        assert_eq!(sync_b_del.direction, "merged");
+        assert!(
+            !store_b.list_hosts().unwrap().iter().any(|h| h.label == "prod-web-01"),
+            "deleted host resurrected on Mac B during sync!"
+        );
+
+        let sync_a_del = icloud_sync_now(&store_a, &mac_a_dir, None).unwrap();
+        assert_eq!(sync_a_del.direction, "merged");
+        let hosts_a_after = store_a.list_hosts().unwrap();
+        assert_eq!(hosts_a_after.len(), 1);
+        assert_eq!(hosts_a_after[0].label, "staging-db-01");
+
+        // Backward compatibility: legacy v1 bundle can still be pulled by sync.
+        let v1_path = icloud_dir.join(SYNC_BUNDLE_FILENAME);
+        crate::bundle::export_bundle(
+            &store_a,
+            &mac_a_dir,
+            &v1_path,
+            &ExportOptions {
+                with_secrets: true,
+                include_history: false,
+                include_logs: false,
+                plaintext_json: false,
+            },
+            Some("super-secret-icloud-sync-pass-2035"),
+        )
+        .unwrap();
+        let v1_val = crate::bundle::validate_bundle(
+            &v1_path,
+            Some("super-secret-icloud-sync-pass-2035"),
+        )
+        .unwrap();
+        assert_eq!(v1_val.format_version, crate::bundle::BUNDLE_FORMAT_VERSION);
+        let pull_v1 = icloud_sync_pull(&store_b, &mac_b_dir, None).unwrap();
+        assert_eq!(pull_v1.direction, "pulled");
 
         let _ = fs::remove_dir_all(&base);
     }

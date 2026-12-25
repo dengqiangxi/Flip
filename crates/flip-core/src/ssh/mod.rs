@@ -1,6 +1,7 @@
 pub mod client;
 pub mod config_import;
 pub mod known_hosts;
+pub mod pool;
 pub mod proxy;
 pub mod putty_import;
 pub mod stats;

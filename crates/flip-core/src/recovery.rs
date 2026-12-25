@@ -680,8 +680,16 @@ async fn run_single_host_pipeline(
     let mut needs_manual_auth = false;
 
     // -----------------------------------------------------------------
-    // Stage 1: SSH Sessions (probe active handles, force-disconnect zombies, reconnect)
+    // Stage 1: SSH Sessions (deduplicated concurrent handle probe + pooled reconnect)
     // -----------------------------------------------------------------
+    // 1a. Deduplicate active SSH handles by Arc pointer so N multiplexed sessions sharing one
+    //     transport only perform 1 keepalive probe instead of N serial probes!
+    let mut sessions_needing_reconnect: Vec<String> = Vec::new();
+    let mut handle_probe_groups: Vec<(
+        Arc<russh::client::Handle<crate::ssh::client::FlipSshHandler>>,
+        Vec<String>,
+    )> = Vec::new();
+
     for sid in &plan.ssh_session_ids {
         let Ok(info) = sessions.get_session(sid) else {
             continue;
@@ -689,37 +697,69 @@ async fn run_single_host_pipeline(
         if info.state == SessionState::Closed {
             continue;
         }
-
-        let need_reconnect = match info.state {
+        match info.state {
             SessionState::Running => {
                 if let Some(handle) = sessions.get_ssh_handle(sid) {
-                    match probe_ssh_handle_alive(&handle, probe_timeout).await {
-                        HandleProbeOutcome::Alive => false,
-                        HandleProbeOutcome::ZombieTimeout => {
-                            let _ = sessions.force_disconnect_zombie_session(
-                                sid,
-                                "SSH keepalive ping timed out after wake/network change",
-                            );
-                            true
-                        }
-                        HandleProbeOutcome::Dead(reason) => {
-                            let _ = sessions.force_disconnect_zombie_session(sid, &reason);
-                            true
-                        }
+                    if let Some((_, group)) = handle_probe_groups
+                        .iter_mut()
+                        .find(|(h, _)| Arc::ptr_eq(h, &handle))
+                    {
+                        group.push(sid.clone());
+                    } else {
+                        handle_probe_groups.push((handle, vec![sid.clone()]));
                     }
                 } else {
-                    true
+                    sessions_needing_reconnect.push(sid.clone());
                 }
             }
-            SessionState::Failed | SessionState::Exited => true,
-            SessionState::Starting => interactive,
-            SessionState::Closed => false,
-        };
-
-        if !need_reconnect {
-            continue;
+            SessionState::Failed | SessionState::Exited => {
+                sessions_needing_reconnect.push(sid.clone());
+            }
+            SessionState::Starting if interactive => {
+                sessions_needing_reconnect.push(sid.clone());
+            }
+            SessionState::Starting | SessionState::Closed => {}
         }
+    }
 
+    // Probe distinct handles concurrently.
+    let mut probe_set = tokio::task::JoinSet::new();
+    for (handle, sids) in handle_probe_groups {
+        probe_set.spawn(async move {
+            let outcome = probe_ssh_handle_alive(&handle, probe_timeout).await;
+            (handle, sids, outcome)
+        });
+    }
+    while let Some(joined) = probe_set.join_next().await {
+        let Ok((handle, sids, outcome)) = joined else {
+            continue;
+        };
+        match outcome {
+            HandleProbeOutcome::Alive => {}
+            HandleProbeOutcome::ZombieTimeout => {
+                sessions.transport_pool().evict_handle(&handle);
+                for sid in sids {
+                    let _ = sessions.force_disconnect_zombie_session(
+                        &sid,
+                        "SSH keepalive ping timed out after wake/network change",
+                    );
+                    sessions_needing_reconnect.push(sid);
+                }
+            }
+            HandleProbeOutcome::Dead(reason) => {
+                sessions.transport_pool().evict_handle(&handle);
+                for sid in sids {
+                    let _ = sessions.force_disconnect_zombie_session(&sid, &reason);
+                    sessions_needing_reconnect.push(sid);
+                }
+            }
+        }
+    }
+
+    // 1b. Reconnect first session to warm the pooled transport (and detect NeedsManualAuth once
+    //     without causing modal storms), then reconnect remaining sessions concurrently over the
+    //     warmed pool!
+    if let Some((first_sid, rest_sids)) = sessions_needing_reconnect.split_first() {
         updater.update(|it| {
             it.ssh_status = RecoveryStageStatus::Recovering;
             it.overall = RecoveryStageStatus::Recovering;
@@ -728,7 +768,7 @@ async fn run_single_host_pipeline(
         match reconnect_and_await_ssh(
             Arc::clone(store),
             sessions,
-            sid,
+            first_sid,
             !interactive,
             ssh_wait,
         )
@@ -736,6 +776,37 @@ async fn run_single_host_pipeline(
         {
             Ok(()) => {
                 ssh_recovered += 1;
+                if !rest_sids.is_empty() {
+                    let mut rest_set = tokio::task::JoinSet::new();
+                    for sid in rest_sids {
+                        let st = Arc::clone(store);
+                        let sess = Arc::clone(sessions);
+                        let sid_owned = sid.clone();
+                        rest_set.spawn(async move {
+                            reconnect_and_await_ssh(st, &sess, &sid_owned, !interactive, ssh_wait)
+                                .await
+                        });
+                    }
+                    while let Some(joined) = rest_set.join_next().await {
+                        let Ok(res) = joined else { continue };
+                        match res {
+                            Ok(()) => ssh_recovered += 1,
+                            Err(SshRecoveryError::NeedsManualAuth(msg)) => {
+                                needs_manual_auth = true;
+                                ssh_failed += 1;
+                                if first_error.is_none() {
+                                    first_error = Some(msg);
+                                }
+                            }
+                            Err(SshRecoveryError::Failed(msg)) => {
+                                ssh_failed += 1;
+                                if first_error.is_none() {
+                                    first_error = Some(msg);
+                                }
+                            }
+                        }
+                    }
+                }
             }
             Err(SshRecoveryError::NeedsManualAuth(msg)) => {
                 needs_manual_auth = true;
@@ -743,13 +814,38 @@ async fn run_single_host_pipeline(
                 if first_error.is_none() {
                     first_error = Some(msg);
                 }
-                // Stop reconnecting remaining sessions for this same host to prevent auth storms
-                break;
             }
             Err(SshRecoveryError::Failed(msg)) => {
                 ssh_failed += 1;
                 if first_error.is_none() {
                     first_error = Some(msg);
+                }
+                for sid in rest_sids {
+                    match reconnect_and_await_ssh(
+                        Arc::clone(store),
+                        sessions,
+                        sid,
+                        !interactive,
+                        ssh_wait,
+                    )
+                    .await
+                    {
+                        Ok(()) => ssh_recovered += 1,
+                        Err(SshRecoveryError::NeedsManualAuth(m)) => {
+                            needs_manual_auth = true;
+                            ssh_failed += 1;
+                            if first_error.is_none() {
+                                first_error = Some(m);
+                            }
+                            break;
+                        }
+                        Err(SshRecoveryError::Failed(m)) => {
+                            ssh_failed += 1;
+                            if first_error.is_none() {
+                                first_error = Some(m);
+                            }
+                        }
+                    }
                 }
             }
         }

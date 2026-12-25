@@ -7,11 +7,10 @@ use std::time::{Duration, Instant};
 use russh::client::{self, AuthResult, ChannelOpenHandle, KeyboardInteractiveAuthResponse, Msg};
 use russh::keys::agent::client::AgentClient;
 use russh::keys::{PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
-use russh::{Channel, ChannelMsg, MethodKind};
+use russh::{Channel, ChannelMsg, MethodKind, MethodSet};
 use ssh_key::{Certificate, HashAlg, PublicKey};
-use tokio::net::{TcpListener, TcpStream, UnixStream};
+use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::{Notify, oneshot};
-use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
 use crate::discovery::resolve_identity_agent_path;
@@ -20,7 +19,8 @@ use crate::ssh::known_hosts::{
     LayeredHostKeyDecision, default_system_known_hosts_path, persist_accepted_host_key,
     verify_host_key_layered,
 };
-use crate::ssh::proxy::connect_transport;
+use crate::ssh::pool::{PooledSshLease, SshTransportPool};
+use crate::ssh::proxy::{SshTransportStream, connect_transport};
 use crate::ssh::types::{
     AuthPromptKind, AuthPromptRequest, AuthPromptResponse, ConnectionLogEntry, ConnectionStage,
     KbdIntPromptItem, SshConnectRequest, parse_quick_connect, redact_sensitive,
@@ -153,6 +153,7 @@ pub struct ResolvedConnectTarget {
     pub system_known_hosts_path: Option<PathBuf>,
     pub agent_sock_path: Option<PathBuf>,
     pub private_mode: bool,
+    pub multiplexing_enabled: bool,
     pub tmux_attach: Option<crate::tmux::TmuxAttachConfig>,
     pub host_tmux_config: Option<crate::store::entities::TmuxHostConfig>,
     /// Connect-time frozen `ConnectionIdentitySnapshot` hash for saved hosts (CR P1-03).
@@ -160,10 +161,10 @@ pub struct ResolvedConnectTarget {
 }
 
 /// Active jump-host hop runtime kept alive for the lifetime of the final-hop SSH connection.
+/// Uses in-memory `direct-tcpip` channels rather than loopback TCP listeners so no local port is
+/// ever exposed to other host processes.
 struct JumpHopGuard {
     handle: Arc<client::Handle<FlipSshHandler>>,
-    shutdown: Arc<Notify>,
-    task: JoinHandle<()>,
 }
 
 /// Holds all intermediate jump-host hops and tears them down cleanly in reverse order on drop (§6.8).
@@ -179,8 +180,6 @@ impl JumpChainGuard {
     pub fn teardown_now(&self) {
         let mut hops = self.hops.lock().unwrap();
         while let Some(hop) = hops.pop() {
-            hop.shutdown.notify_waiters();
-            hop.task.abort();
             let h = Arc::clone(&hop.handle);
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                 rt.spawn(async move {
@@ -274,6 +273,7 @@ pub struct ConnectedSshShell {
     pub channel: Channel<Msg>,
     pub target: ResolvedConnectTarget,
     pub chain_guard: Option<Arc<JumpChainGuard>>,
+    pub pool_lease: Option<Arc<PooledSshLease>>,
     pub probed_remote_shell: Option<String>,
     pub negotiated_kex: Option<String>,
     pub negotiated_cipher: Option<String>,
@@ -410,6 +410,7 @@ pub fn resolve_connect_target(
             system_known_hosts_path: system_kh,
             agent_sock_path: host_agent_sock,
             private_mode: req.private_mode,
+            multiplexing_enabled: merged.multiplexing_enabled,
             tmux_attach: req.tmux_attach.clone(),
             host_tmux_config: merged.tmux,
             connection_identity_hash,
@@ -487,6 +488,7 @@ pub fn resolve_connect_target(
         system_known_hosts_path: system_kh,
         agent_sock_path: agent_sock,
         private_mode: req.private_mode,
+        multiplexing_enabled: true,
         tmux_attach: req.tmux_attach.clone(),
         host_tmux_config: None,
         connection_identity_hash: None,
@@ -805,27 +807,58 @@ impl client::Handler for FlipSshHandler {
     }
 }
 
-fn format_remaining_methods(res: &AuthResult) -> Vec<String> {
+#[derive(Debug, Clone, Default)]
+struct AuthStepOutcome {
+    succeeded: bool,
+    partial_success: bool,
+    remaining_methods: Vec<String>,
+}
+
+fn format_method_set(methods: &MethodSet) -> Vec<String> {
     let mut out = Vec::new();
+    for m in methods.iter() {
+        let s = match m {
+            MethodKind::PublicKey => "publickey",
+            MethodKind::Password => "password",
+            MethodKind::KeyboardInteractive => "keyboard-interactive",
+            MethodKind::HostBased => "hostbased",
+            MethodKind::None => "none",
+            MethodKind::GssapiWithMic => "gssapi-with-mic",
+        };
+        if !out.iter().any(|x| x == s) {
+            out.push(s.to_string());
+        }
+    }
+    out
+}
+
+fn format_remaining_methods(res: &AuthResult) -> Vec<String> {
     if let AuthResult::Failure {
         remaining_methods, ..
     } = res
     {
-        for m in remaining_methods.iter() {
-            let s = match m {
-                MethodKind::PublicKey => "publickey",
-                MethodKind::Password => "password",
-                MethodKind::KeyboardInteractive => "keyboard-interactive",
-                MethodKind::HostBased => "hostbased",
-                MethodKind::None => "none",
-                MethodKind::GssapiWithMic => "gssapi-with-mic",
-            };
-            if !out.iter().any(|x| x == s) {
-                out.push(s.to_string());
-            }
-        }
+        format_method_set(remaining_methods)
+    } else {
+        Vec::new()
     }
-    out
+}
+
+fn outcome_from_auth_result(res: &AuthResult) -> AuthStepOutcome {
+    match res {
+        AuthResult::Success => AuthStepOutcome {
+            succeeded: true,
+            partial_success: false,
+            remaining_methods: Vec::new(),
+        },
+        AuthResult::Failure {
+            remaining_methods,
+            partial_success,
+        } => AuthStepOutcome {
+            succeeded: false,
+            partial_success: *partial_success,
+            remaining_methods: format_method_set(remaining_methods),
+        },
+    }
 }
 
 fn tag_hop_error(err: FlipError, prefix: &str) -> FlipError {
@@ -918,15 +951,15 @@ pub async fn open_ssh_authenticated_handle(
         let guard = Arc::new(JumpChainGuard {
             hops: Mutex::new(Vec::new()),
         });
-        let mut prev_local_port: Option<u16> = None;
+        let mut prev_stream: Option<SshTransportStream> = None;
 
         for idx in 0..hop_targets.len() {
             let mut hop_target = hop_targets[idx].clone();
-            if let Some(lport) = prev_local_port {
-                hop_target.dial_endpoint = Some(("127.0.0.1".into(), lport));
-                // Once chained through previous hop, intermediate proxy is superseded by tunnel
+            if prev_stream.is_some() {
+                // Once chained through previous hop's direct-tcpip stream, intermediate proxy is superseded.
                 hop_target.proxy = None;
                 hop_target.proxy_password = None;
+                hop_target.proxy_command = None;
             }
 
             let hop_num = idx + 1;
@@ -941,8 +974,12 @@ pub async fn open_ssh_authenticated_handle(
                 format!("ChainConnecting {hop_desc}…"),
             );
 
-            let hop_auth = match open_single_hop_authenticated_handle(Arc::clone(&ctx), hop_target)
-                .await
+            let hop_auth = match open_single_hop_authenticated_handle(
+                Arc::clone(&ctx),
+                hop_target,
+                prev_stream.take(),
+            )
+            .await
             {
                 Ok(a) => a,
                 Err(e) => {
@@ -960,62 +997,70 @@ pub async fn open_ssh_authenticated_handle(
                 (target.address.clone(), target.port)
             };
 
-            let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|e| {
-                guard.teardown_now();
-                FlipError::Io(e)
-            })?;
-            let bound_port = listener.local_addr()?.port();
             let hop_handle = Arc::new(hop_auth.handle);
-            let shutdown = Arc::new(Notify::new());
-
-            let relay_handle = Arc::clone(&hop_handle);
-            let relay_sd = Arc::clone(&shutdown);
-            let relay_task = tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        _ = relay_sd.notified() => break,
-                        accepted = listener.accept() => {
-                            let Ok((downstream, peer)) = accepted else { break };
-                            let _ = downstream.set_nodelay(true);
-                            let h = Arc::clone(&relay_handle);
-                            let nh = next_host.clone();
-                            let sd_conn = Arc::clone(&relay_sd);
-                            tokio::spawn(async move {
-                                if let Ok(ch) = h.channel_open_direct_tcpip(
-                                    nh,
-                                    next_port as u32,
-                                    peer.ip().to_string(),
-                                    peer.port() as u32,
-                                ).await {
-                                    let ch_stream = ch.into_stream();
-                                    let (mut d_rd, mut d_wr) = downstream.into_split();
-                                    let (mut c_rd, mut c_wr) = tokio::io::split(ch_stream);
-                                    tokio::select! {
-                                        _ = tokio::io::copy(&mut d_rd, &mut c_wr) => {}
-                                        _ = tokio::io::copy(&mut c_rd, &mut d_wr) => {}
-                                        _ = sd_conn.notified() => {}
-                                    }
-                                }
-                            });
-                        }
-                    }
+            let direct_ch = match tokio::select! {
+                res = tokio::time::timeout(
+                    Duration::from_secs(CONNECT_TIMEOUT_SECS),
+                    hop_handle.channel_open_direct_tcpip(
+                        next_host.clone(),
+                        next_port as u32,
+                        "127.0.0.1",
+                        0,
+                    ),
+                ) => res,
+                _ = ctx.cancel.notified() => {
+                    guard.teardown_now();
+                    let _ = hop_handle
+                        .disconnect(russh::Disconnect::ByApplication, "cancelled", "en")
+                        .await;
+                    return Err(FlipError::Cancelled("jump chain cancelled during direct-tcpip open".into()));
                 }
-            });
+            } {
+                Ok(Ok(ch)) => ch,
+                Ok(Err(e)) => {
+                    guard.teardown_now();
+                    let _ = hop_handle
+                        .disconnect(russh::Disconnect::ByApplication, "direct-tcpip failed", "en")
+                        .await;
+                    return Err(tag_hop_error(
+                        FlipError::SshNetwork {
+                            stage: "chain_connecting".into(),
+                            message: format!(
+                                "failed to open direct-tcpip channel to {next_host}:{next_port}: {e}"
+                            ),
+                        },
+                        &hop_desc,
+                    ));
+                }
+                Err(_) => {
+                    guard.teardown_now();
+                    let _ = hop_handle
+                        .disconnect(russh::Disconnect::ByApplication, "direct-tcpip timeout", "en")
+                        .await;
+                    return Err(tag_hop_error(
+                        FlipError::SshNetwork {
+                            stage: "chain_connecting".into(),
+                            message: format!(
+                                "timed out opening direct-tcpip channel to {next_host}:{next_port}"
+                            ),
+                        },
+                        &hop_desc,
+                    ));
+                }
+            };
 
             guard.hops.lock().unwrap().push(JumpHopGuard {
                 handle: hop_handle,
-                shutdown,
-                task: relay_task,
             });
-            prev_local_port = Some(bound_port);
+            prev_stream = Some(SshTransportStream::DirectChannel(direct_ch.into_stream()));
         }
 
-        // Dial final target through last hop's loopback tunnel while preserving logical address/port for known_hosts!
-        let final_port = prev_local_port.expect("chain had >=1 hop");
+        // Dial final target over last hop's in-memory direct-tcpip channel while preserving logical address/port for known_hosts!
         target.host_chain_id = None;
-        target.dial_endpoint = Some(("127.0.0.1".into(), final_port));
+        target.dial_endpoint = None;
         target.proxy = None;
         target.proxy_password = None;
+        target.proxy_command = None;
 
         let final_user = target.username.as_deref().unwrap_or("?");
         let final_desc = format!(
@@ -1028,8 +1073,12 @@ pub async fn open_ssh_authenticated_handle(
             format!("ChainConnecting {final_desc}…"),
         );
 
-        let mut final_auth = match open_single_hop_authenticated_handle(Arc::clone(&ctx), target)
-            .await
+        let mut final_auth = match open_single_hop_authenticated_handle(
+            Arc::clone(&ctx),
+            target,
+            prev_stream,
+        )
+        .await
         {
             Ok(a) => a,
             Err(e) => {
@@ -1046,12 +1095,13 @@ pub async fn open_ssh_authenticated_handle(
         return Ok(final_auth);
     }
 
-    open_single_hop_authenticated_handle(ctx, target).await
+    open_single_hop_authenticated_handle(ctx, target, None).await
 }
 
 async fn open_single_hop_authenticated_handle(
     ctx: Arc<SshConnectContext>,
     mut target: ResolvedConnectTarget,
+    prebuilt_stream: Option<SshTransportStream>,
 ) -> FlipResult<AuthenticatedSshHandle> {
     // 0. Ensure address & username are present (interactive `identity` step if missing)
     if target.address.trim().is_empty() || target.username.as_deref().unwrap_or("").trim().is_empty() {
@@ -1086,68 +1136,79 @@ async fn open_single_hop_authenticated_handle(
         .filter(|u| !u.is_empty())
         .ok_or_else(|| FlipError::InvalidArgument("SSH username is required".into()))?;
 
-    // 1. TCP / ProxyCommand / Pre-tunnel Proxy (or jump-host local loopback tunnel if chained)
-    let (dial_host, dial_port) = target
-        .dial_endpoint
-        .clone()
-        .unwrap_or_else(|| (target.address.clone(), target.port));
-
-    // When connected via an active jump-host local tunnel (`dial_endpoint.is_some()`),
-    // dial that loopback tunnel directly instead of re-invoking target's ProxyCommand.
-    let active_proxy_command = if target.dial_endpoint.is_some() {
-        None
-    } else {
-        target.proxy_command.as_deref()
-    };
-
-    if let Some(pc) = active_proxy_command {
-        ctx.stage(ConnectionStage::ProxyTunnel);
-        ctx.log(
-            ConnectionStage::ProxyTunnel,
-            "info",
-            format!(
-                "Launching ProxyCommand for {}:{} ({})",
-                target.address,
-                target.port,
-                redact_sensitive(pc)
-            ),
-        );
-    } else if target.proxy.is_some() {
-        ctx.stage(ConnectionStage::ProxyTunnel);
-        let px = target.proxy.as_ref().unwrap();
-        ctx.log(
-            ConnectionStage::ProxyTunnel,
-            "info",
-            format!(
-                "Opening {:?} proxy tunnel via {}:{} to {}:{}",
-                px.proxy_type, px.host, px.port, target.address, target.port
-            ),
-        );
-    } else {
+    // 1. TCP / ProxyCommand / Pre-tunnel Proxy (or in-memory direct-tcpip jump stream if chained)
+    let stream = if let Some(ch_stream) = prebuilt_stream {
         ctx.stage(ConnectionStage::TcpConnecting);
-        let msg = if target.dial_endpoint.is_some() {
+        ctx.log(
+            ConnectionStage::TcpConnecting,
+            "info",
             format!(
-                "Connecting to logical {}:{} via jump tunnel {}:{}…",
-                target.address, target.port, dial_host, dial_port
-            )
-        } else {
-            format!("Connecting to {}:{}…", target.address, target.port)
-        };
-        ctx.log(ConnectionStage::TcpConnecting, "info", msg);
-    }
+                "Connecting to logical {}:{} over in-memory jump channel…",
+                target.address, target.port
+            ),
+        );
+        ch_stream
+    } else {
+        let (dial_host, dial_port) = target
+            .dial_endpoint
+            .clone()
+            .unwrap_or_else(|| (target.address.clone(), target.port));
 
-    let stream = tokio::select! {
-        res = connect_transport(
-            &dial_host,
-            dial_port,
-            Some(&username),
-            active_proxy_command,
-            target.proxy.as_ref(),
-            target.proxy_password.as_deref().map(|z| z.as_str()),
-            Duration::from_secs(CONNECT_TIMEOUT_SECS),
-        ) => res?,
-        _ = ctx.cancel.notified() => {
-            return Err(FlipError::Cancelled("connection cancelled during TCP connect".into()));
+        let active_proxy_command = if target.dial_endpoint.is_some() {
+            None
+        } else {
+            target.proxy_command.as_deref()
+        };
+
+        if let Some(pc) = active_proxy_command {
+            ctx.stage(ConnectionStage::ProxyTunnel);
+            ctx.log(
+                ConnectionStage::ProxyTunnel,
+                "info",
+                format!(
+                    "Launching ProxyCommand for {}:{} ({})",
+                    target.address,
+                    target.port,
+                    redact_sensitive(pc)
+                ),
+            );
+        } else if target.proxy.is_some() {
+            ctx.stage(ConnectionStage::ProxyTunnel);
+            let px = target.proxy.as_ref().unwrap();
+            ctx.log(
+                ConnectionStage::ProxyTunnel,
+                "info",
+                format!(
+                    "Opening {:?} proxy tunnel via {}:{} to {}:{}",
+                    px.proxy_type, px.host, px.port, target.address, target.port
+                ),
+            );
+        } else {
+            ctx.stage(ConnectionStage::TcpConnecting);
+            let msg = if target.dial_endpoint.is_some() {
+                format!(
+                    "Connecting to logical {}:{} via jump tunnel {}:{}…",
+                    target.address, target.port, dial_host, dial_port
+                )
+            } else {
+                format!("Connecting to {}:{}…", target.address, target.port)
+            };
+            ctx.log(ConnectionStage::TcpConnecting, "info", msg);
+        }
+
+        tokio::select! {
+            res = connect_transport(
+                &dial_host,
+                dial_port,
+                Some(&username),
+                active_proxy_command,
+                target.proxy.as_ref(),
+                target.proxy_password.as_deref().map(|z| z.as_str()),
+                Duration::from_secs(CONNECT_TIMEOUT_SECS),
+            ) => res?,
+            _ = ctx.cancel.notified() => {
+                return Err(FlipError::Cancelled("connection cancelled during TCP connect".into()));
+            }
         }
     };
     let proxy_stderr_tail = stream.stderr_tail_handle();
@@ -1155,6 +1216,9 @@ async fn open_single_hop_authenticated_handle(
     // 2. SSH Handshake + Host Key Verify
     ctx.stage(ConnectionStage::Handshaking);
     let mut cfg = client::Config::default();
+    cfg.window_size = 8 * 1024 * 1024;
+    cfg.channel_buffer_size = 256;
+    cfg.nodelay = true;
     if target.keepalive_interval_secs > 0 {
         cfg.keepalive_interval = Some(Duration::from_secs(target.keepalive_interval_secs as u64));
         cfg.keepalive_max = target.keepalive_count_max.max(1) as usize;
@@ -1503,6 +1567,19 @@ pub async fn open_ssh_shell_connection(
     cols: u16,
     rows: u16,
 ) -> FlipResult<ConnectedSshShell> {
+    open_ssh_shell_connection_with_pool(ctx, target, cols, rows, None).await
+}
+
+/// Pooled variant of `open_ssh_shell_connection`: reuses an existing authenticated transport from
+/// `pool` when eligible (non-private, matching identity/config/agent_forwarding/username), with
+/// automatic `MaxSessions` / stale-handle spillover onto a fresh transport.
+pub async fn open_ssh_shell_connection_with_pool(
+    ctx: Arc<SshConnectContext>,
+    target: ResolvedConnectTarget,
+    cols: u16,
+    rows: u16,
+    pool: Option<&Arc<SshTransportPool>>,
+) -> FlipResult<ConnectedSshShell> {
     // Enforce D1=B BEFORE dialing if attaching to a saved `StrictReadonly` host.
     if target.tmux_attach.is_some()
         && let Some(ref hid) = target.host_id
@@ -1587,10 +1664,116 @@ pub async fn open_ssh_shell_connection(
         None
     };
 
-    let auth = open_ssh_authenticated_handle(Arc::clone(&ctx), target).await?;
-    let handle = Arc::new(auth.handle);
-    let target = auth.target;
-    let username = auth.username;
+    let (mut handle, mut target, username, mut chain_guard, mut negotiated_kex, mut negotiated_cipher, mut negotiated_host_key, mut pool_lease) =
+        if let Some(pool_ref) = pool {
+            let lease = Arc::new(pool_ref.acquire_or_connect(Arc::clone(&ctx), target.clone()).await?);
+            let h = Arc::clone(lease.handle());
+            let cg = lease.chain_guard().cloned();
+            let kex = lease.negotiated_kex();
+            let ciph = lease.negotiated_cipher();
+            let hk = lease.negotiated_host_key();
+            let uname = target.username.clone().unwrap_or_default();
+            if lease.was_reused() {
+                ctx.log(
+                    ConnectionStage::OpeningShell,
+                    "info",
+                    format!(
+                        "Reusing pooled SSH transport #{} (active leases={})",
+                        lease.entry_id(),
+                        lease.active_leases()
+                    ),
+                );
+            }
+            (h, target, uname, cg, kex, ciph, hk, Some(lease))
+        } else {
+            let auth = open_ssh_authenticated_handle(Arc::clone(&ctx), target).await?;
+            (
+                Arc::new(auth.handle),
+                auth.target,
+                auth.username,
+                auth.chain_guard,
+                auth.negotiated_kex,
+                auth.negotiated_cipher,
+                auth.negotiated_host_key,
+                None,
+            )
+        };
+
+    async fn disconnect_if_unshared(
+        h: &client::Handle<FlipSshHandler>,
+        lease_opt: &Option<Arc<PooledSshLease>>,
+        reason: &'static str,
+    ) {
+        if let Some(l) = lease_opt {
+            if !l.is_shared() {
+                l.invalidate_transport();
+                l.release_now();
+            } else {
+                l.release_now();
+            }
+        } else {
+            let _ = h
+                .disconnect(russh::Disconnect::ByApplication, reason, "en")
+                .await;
+        }
+    }
+
+    // Helper: open a session channel on `handle`, automatically spilling over to a fresh
+    // transport if a reused pooled transport hits `MaxSessions` or went stale.
+    macro_rules! open_session_channel_with_spillover {
+        () => {{
+            match handle.channel_open_session().await {
+                Ok(ch) => Ok(ch),
+                Err(first_err) => {
+                    if let (Some(pool_ref), Some(old_lease)) = (pool, pool_lease.as_ref())
+                        && old_lease.was_reused()
+                    {
+                        let err_str = first_err.to_string();
+                        if err_str.to_ascii_lowercase().contains("administratively")
+                            || err_str.to_ascii_lowercase().contains("resource")
+                            || err_str.to_ascii_lowercase().contains("max")
+                        {
+                            old_lease.mark_capacity_saturated();
+                        } else {
+                            old_lease.invalidate_transport();
+                        }
+                        old_lease.release_now();
+                        ctx.log(
+                            ConnectionStage::OpeningShell,
+                            "warn",
+                            format!(
+                                "Pooled SSH channel open failed ({err_str}); spilling over to a fresh SSH connection"
+                            ),
+                        );
+                        let fresh_auth =
+                            open_ssh_authenticated_handle(Arc::clone(&ctx), target.clone()).await?;
+                        let fresh_key =
+                            crate::ssh::pool::TransportPoolKey::from_target(&fresh_auth.target);
+                        target = fresh_auth.target.clone();
+                        let fresh_lease = Arc::new(pool_ref.register_authenticated(fresh_key, fresh_auth));
+                        handle = Arc::clone(fresh_lease.handle());
+                        chain_guard = fresh_lease.chain_guard().cloned();
+                        negotiated_kex = fresh_lease.negotiated_kex();
+                        negotiated_cipher = fresh_lease.negotiated_cipher();
+                        negotiated_host_key = fresh_lease.negotiated_host_key();
+                        pool_lease = Some(fresh_lease);
+                        handle
+                            .channel_open_session()
+                            .await
+                            .map_err(|e| FlipError::SshProtocol {
+                                stage: "opening_shell".into(),
+                                message: format!("channel_open_session failed after spillover: {e}"),
+                            })
+                    } else {
+                        Err(FlipError::SshProtocol {
+                            stage: "opening_shell".into(),
+                            message: format!("channel_open_session failed: {first_err}"),
+                        })
+                    }
+                }
+            }
+        }};
+    }
 
     if let Some(mut tmux_cfg) = target.tmux_attach.clone() {
         ctx.stage(ConnectionStage::OpeningShell);
@@ -1670,8 +1853,7 @@ pub async fn open_ssh_shell_connection(
                         exp.matches_live(&live)
                     };
                     if !matched {
-                        let _ = handle
-                            .disconnect(russh::Disconnect::ByApplication, "tmux identity mismatch", "en")
+                        disconnect_if_unshared(&handle, &pool_lease, "tmux identity mismatch")
                             .await;
                         return Err(FlipError::PolicyDenied {
                             code: "TMUX_SESSION_IDENTITY_MISMATCH".into(),
@@ -1700,26 +1882,20 @@ pub async fn open_ssh_shell_connection(
                     resolved_version_raw = version_raw;
                 }
                 crate::tmux::TmuxIdentityProbeResult::NotFound => {
-                    let _ = handle
-                        .disconnect(russh::Disconnect::ByApplication, "tmux session gone", "en")
-                        .await;
+                    disconnect_if_unshared(&handle, &pool_lease, "tmux session gone").await;
                     return Err(FlipError::NotFound(format!(
                         "TMUX_SESSION_GONE: Remote tmux session '{}' ({}) no longer exists.",
                         exp.session_name, exp.session_id
                     )));
                 }
                 crate::tmux::TmuxIdentityProbeResult::NotInstalled => {
-                    let _ = handle
-                        .disconnect(russh::Disconnect::ByApplication, "tmux not installed", "en")
-                        .await;
+                    disconnect_if_unshared(&handle, &pool_lease, "tmux not installed").await;
                     return Err(FlipError::NotFound(
                         "TMUX_NOT_INSTALLED: tmux is not installed on the remote host.".into(),
                     ));
                 }
                 crate::tmux::TmuxIdentityProbeResult::Unknown(reason) => {
-                    let _ = handle
-                        .disconnect(russh::Disconnect::ByApplication, "tmux verify failed", "en")
-                        .await;
+                    disconnect_if_unshared(&handle, &pool_lease, "tmux verify failed").await;
                     return Err(FlipError::SshProtocol {
                         stage: "tmux_verify".into(),
                         message: format!("Could not verify remote tmux session identity: {reason}"),
@@ -1763,17 +1939,13 @@ pub async fn open_ssh_shell_connection(
                     resolved_version_raw = version_raw;
                 }
                 crate::tmux::TmuxIdentityProbeResult::NotInstalled => {
-                    let _ = handle
-                        .disconnect(russh::Disconnect::ByApplication, "tmux not installed", "en")
-                        .await;
+                    disconnect_if_unshared(&handle, &pool_lease, "tmux not installed").await;
                     return Err(FlipError::NotFound(
                         "TMUX_NOT_INSTALLED: tmux is not installed on the remote host.".into(),
                     ));
                 }
                 crate::tmux::TmuxIdentityProbeResult::NotFound if !tmux_cfg.create_if_missing => {
-                    let _ = handle
-                        .disconnect(russh::Disconnect::ByApplication, "tmux session not found", "en")
-                        .await;
+                    disconnect_if_unshared(&handle, &pool_lease, "tmux session not found").await;
                     return Err(FlipError::NotFound(format!(
                         "TMUX_SESSION_GONE: Remote tmux session '{}' was not found.",
                         tmux_cfg.session_name
@@ -1795,13 +1967,7 @@ pub async fn open_ssh_shell_connection(
             ),
         );
 
-        let mut channel = handle
-            .channel_open_session()
-            .await
-            .map_err(|e| FlipError::SshProtocol {
-                stage: "opening_shell".into(),
-                message: format!("channel_open_session failed: {e}"),
-            })?;
+        let mut channel = open_session_channel_with_spillover!()?;
         let mut early_output: Vec<u8> = Vec::new();
 
         // 1. request_pty(true) + explicitly consume reply before sending next request (P1-3)
@@ -1861,12 +2027,7 @@ pub async fn open_ssh_shell_connection(
                     // Reply was NOT cleanly consumed (timeout/close/drop): discard channel immediately
                     // so a delayed agent_forward reply can never be misread as exec's reply.
                     let _ = channel.close().await;
-                    let _ = handle
-                        .disconnect(
-                            russh::Disconnect::ByApplication,
-                            "agent_forward reply failed",
-                            "en",
-                        )
+                    disconnect_if_unshared(&handle, &pool_lease, "agent_forward reply failed")
                         .await;
                     return Err(e);
                 }
@@ -1895,9 +2056,7 @@ pub async fn open_ssh_shell_connection(
         .await?
         {
             let _ = channel.close().await;
-            let _ = handle
-                .disconnect(russh::Disconnect::ByApplication, "tmux exec rejected", "en")
-                .await;
+            disconnect_if_unshared(&handle, &pool_lease, "tmux exec rejected").await;
             return Err(FlipError::PolicyDenied {
                 code: "TMUX_EXEC_REJECTED_BY_SERVER".into(),
                 stage: "opening_shell".into(),
@@ -1912,9 +2071,7 @@ pub async fn open_ssh_shell_connection(
                 .await
         {
             let _ = channel.close().await;
-            let _ = handle
-                .disconnect(russh::Disconnect::ByApplication, "tmux startup failed", "en")
-                .await;
+            disconnect_if_unshared(&handle, &pool_lease, "tmux startup failed").await;
             return Err(e);
         }
 
@@ -1949,11 +2106,12 @@ pub async fn open_ssh_shell_connection(
             handle,
             channel,
             target,
-            chain_guard: auth.chain_guard,
+            chain_guard,
+            pool_lease,
             probed_remote_shell: None,
-            negotiated_kex: auth.negotiated_kex,
-            negotiated_cipher: auth.negotiated_cipher,
-            negotiated_host_key: auth.negotiated_host_key,
+            negotiated_kex,
+            negotiated_cipher,
+            negotiated_host_key,
             tmux_binding: Some(binding),
             early_output,
         });
@@ -1974,13 +2132,7 @@ pub async fn open_ssh_shell_connection(
         format!("Opening interactive shell ({cols}x{rows})…"),
     );
 
-    let channel = handle
-        .channel_open_session()
-        .await
-        .map_err(|e| FlipError::SshProtocol {
-            stage: "opening_shell".into(),
-            message: format!("channel_open_session failed: {e}"),
-        })?;
+    let channel = open_session_channel_with_spillover!()?;
 
     channel
         .request_pty(true, "xterm-256color", cols as u32, rows as u32, 0, 0, &[])
@@ -2034,11 +2186,12 @@ pub async fn open_ssh_shell_connection(
         handle,
         channel,
         target,
-        chain_guard: auth.chain_guard,
+        chain_guard,
+        pool_lease,
         probed_remote_shell,
-        negotiated_kex: auth.negotiated_kex,
-        negotiated_cipher: auth.negotiated_cipher,
-        negotiated_host_key: auth.negotiated_host_key,
+        negotiated_kex,
+        negotiated_cipher,
+        negotiated_host_key,
         tmux_binding: None,
         early_output: Vec::new(),
     })
@@ -2081,17 +2234,48 @@ async fn authenticate_session(
     let mut tried_key_ids: Vec<String> = Vec::new();
     let mut auto_password_tried = false;
 
+    let apply_outcome = |outcome: &AuthStepOutcome,
+                         allowed: &mut Vec<String>,
+                         last_error: &mut Option<String>,
+                         rejection_msg: &str| {
+        if !outcome.remaining_methods.is_empty() {
+            *allowed = outcome.remaining_methods.clone();
+        }
+        if outcome.partial_success {
+            *last_error = None;
+            ctx.log(
+                ConnectionStage::Authenticating,
+                "info",
+                format!(
+                    "Partial authentication succeeded; remaining method(s): {}",
+                    allowed.join(", ")
+                ),
+            );
+        } else {
+            *last_error = Some(rejection_msg.to_string());
+        }
+    };
+
     // Step 1: Public Key (explicit configured key first, then ssh-agent honoring `identities_only`)
     if allowed.iter().any(|m| m == "publickey") {
         let mut explicit_pub_key: Option<PublicKey> = None;
+        let mut pubkey_partial_success = false;
 
         if let Some(ref key_id) = target.explicit_key_id {
             tried_key_ids.push(key_id.clone());
             match try_auth_with_stored_key(ctx, handle, username, key_id).await {
-                Ok((true, _)) => return Ok(()),
-                Ok((false, pk)) => {
+                Ok((outcome, pk)) => {
+                    if outcome.succeeded {
+                        return Ok(());
+                    }
                     explicit_pub_key = pk;
-                    last_error = Some("Configured SSH key was rejected by server".into());
+                    pubkey_partial_success = outcome.partial_success;
+                    apply_outcome(
+                        &outcome,
+                        &mut allowed,
+                        &mut last_error,
+                        "Configured SSH key was rejected by server",
+                    );
                 }
                 Err(FlipError::Cancelled(m)) => return Err(FlipError::Cancelled(m)),
                 Err(e) => {
@@ -2100,10 +2284,12 @@ async fn authenticate_session(
             }
         }
 
-        // Try ssh-agent if socket exists:
+        // Try ssh-agent if socket exists and first factor hasn't already partially succeeded:
         // - If `identities_only` AND explicit key configured -> ONLY match that explicit public key in agent!
         // - If `!identities_only` -> try agent keys up to `MAX_BLIND_AGENT_ATTEMPTS` to avoid MaxAuthTries!
-        if let Some(ref sock_path) = target.agent_sock_path
+        if !pubkey_partial_success
+            && allowed.iter().any(|m| m == "publickey")
+            && let Some(ref sock_path) = target.agent_sock_path
             && sock_path.exists()
         {
             if !target.identities_only || explicit_pub_key.is_some() {
@@ -2120,9 +2306,18 @@ async fn authenticate_session(
                 )
                 .await
                 {
-                    Ok(true) => return Ok(()),
-                    Ok(false) => {
-                        if last_error.is_none() {
+                    Ok(outcome) => {
+                        if outcome.succeeded {
+                            return Ok(());
+                        }
+                        if outcome.partial_success || !outcome.remaining_methods.is_empty() {
+                            apply_outcome(
+                                &outcome,
+                                &mut allowed,
+                                &mut last_error,
+                                "ssh-agent keys were not accepted",
+                            );
+                        } else if last_error.is_none() {
                             last_error = Some("ssh-agent keys were not accepted".into());
                         }
                     }
@@ -2146,9 +2341,16 @@ async fn authenticate_session(
             None
         };
         match try_auth_kbd_int(ctx, handle, username, auto_pw, &mut auto_password_tried).await {
-            Ok(true) => return Ok(()),
-            Ok(false) => {
-                last_error = Some("keyboard-interactive authentication failed".into());
+            Ok(outcome) => {
+                if outcome.succeeded {
+                    return Ok(());
+                }
+                apply_outcome(
+                    &outcome,
+                    &mut allowed,
+                    &mut last_error,
+                    "keyboard-interactive authentication failed",
+                );
             }
             Err(FlipError::Cancelled(m)) => return Err(FlipError::Cancelled(m)),
             Err(e) => {
@@ -2177,15 +2379,19 @@ async fn authenticate_session(
                 return Ok(());
             }
             Ok(res) => {
-                let rem = format_remaining_methods(&res);
-                if !rem.is_empty() {
-                    allowed = rem;
+                let outcome = outcome_from_auth_result(&res);
+                if !outcome.partial_success {
+                    ctx.log(
+                        ConnectionStage::Authenticating,
+                        "warn",
+                        "Stored password rejected",
+                    );
                 }
-                last_error = Some("Stored password was rejected by server".into());
-                ctx.log(
-                    ConnectionStage::Authenticating,
-                    "warn",
-                    "Stored password rejected",
+                apply_outcome(
+                    &outcome,
+                    &mut allowed,
+                    &mut last_error,
+                    "Stored password was rejected by server",
                 );
             }
             Err(e) => {
@@ -2197,22 +2403,30 @@ async fn authenticate_session(
         }
     }
 
-    // Step 4: Interactive authentication loop (up to 3 user attempts: direct Password / ChooseKey / AuthInteractive)
+    // Step 4: Interactive MFA-aware authentication loop (up to 6 rounds so multi-factor chains
+    // like publickey -> keyboard-interactive or password -> 2FA can advance cleanly).
     let stored_keys: Vec<SshKeyRecord> = ctx.store.list_ssh_keys().unwrap_or_default();
-    let mut interactive_methods: Vec<String> = allowed
-        .iter()
-        .filter(|m| {
-            *m == "password"
-                || *m == "keyboard-interactive"
-                || (*m == "publickey" && !stored_keys.is_empty())
-        })
-        .cloned()
-        .collect();
-    if interactive_methods.is_empty() {
-        interactive_methods = allowed.clone();
-    }
+    let compute_interactive_methods = |allowed_now: &[String]| -> Vec<String> {
+        let mut list: Vec<String> = allowed_now
+            .iter()
+            .filter(|m| {
+                *m == "password"
+                    || *m == "keyboard-interactive"
+                    || (*m == "publickey" && !stored_keys.is_empty())
+            })
+            .cloned()
+            .collect();
+        if list.is_empty() {
+            list = allowed_now.to_vec();
+        }
+        list
+    };
 
-    for _round in 0..3 {
+    let mut failed_rounds = 0usize;
+    let mut total_rounds = 0usize;
+    while failed_rounds < 3 && total_rounds < 6 {
+        total_rounds += 1;
+        let interactive_methods = compute_interactive_methods(&allowed);
         let chosen_method = if interactive_methods.len() == 1 {
             interactive_methods[0].clone()
         } else {
@@ -2260,12 +2474,21 @@ async fn authenticate_session(
                                 );
                                 return Ok(());
                             }
-                            Ok(_) => {
-                                last_error = Some("Invalid password".into());
-                                ctx.log(
-                                    ConnectionStage::Authenticating,
-                                    "warn",
-                                    "Interactive password rejected",
+                            Ok(r) => {
+                                let outcome = outcome_from_auth_result(&r);
+                                if !outcome.partial_success {
+                                    failed_rounds += 1;
+                                    ctx.log(
+                                        ConnectionStage::Authenticating,
+                                        "warn",
+                                        "Interactive password rejected",
+                                    );
+                                }
+                                apply_outcome(
+                                    &outcome,
+                                    &mut allowed,
+                                    &mut last_error,
+                                    "Invalid password",
                                 );
                             }
                             Err(e) => {
@@ -2282,8 +2505,20 @@ async fn authenticate_session(
             "keyboard-interactive" => {
                 let mut dummy = true;
                 match try_auth_kbd_int(ctx, handle, username, None, &mut dummy).await {
-                    Ok(true) => return Ok(()),
-                    Ok(false) => last_error = Some("keyboard-interactive rejected".into()),
+                    Ok(outcome) => {
+                        if outcome.succeeded {
+                            return Ok(());
+                        }
+                        if !outcome.partial_success {
+                            failed_rounds += 1;
+                        }
+                        apply_outcome(
+                            &outcome,
+                            &mut allowed,
+                            &mut last_error,
+                            "keyboard-interactive rejected",
+                        );
+                    }
                     Err(FlipError::Cancelled(m)) => return Err(FlipError::Cancelled(m)),
                     Err(e) => {
                         return Err(FlipError::SshAuthFailed {
@@ -2306,6 +2541,7 @@ async fn authenticate_session(
                 };
                 if candidates.is_empty() {
                     last_error = Some("No SSH keys available in keychain".into());
+                    failed_rounds += 1;
                     continue;
                 }
                 let resp = ctx
@@ -2318,12 +2554,25 @@ async fn authenticate_session(
                     AuthPromptResponse::KeySelected { key_id } => {
                         tried_key_ids.push(key_id.clone());
                         match try_auth_with_stored_key(ctx, handle, username, &key_id).await {
-                            Ok((true, _)) => return Ok(()),
-                            Ok((false, _)) => {
-                                last_error = Some("Selected SSH key was rejected by server".into());
+                            Ok((outcome, _)) => {
+                                if outcome.succeeded {
+                                    return Ok(());
+                                }
+                                if !outcome.partial_success {
+                                    failed_rounds += 1;
+                                }
+                                apply_outcome(
+                                    &outcome,
+                                    &mut allowed,
+                                    &mut last_error,
+                                    "Selected SSH key was rejected by server",
+                                );
                             }
                             Err(FlipError::Cancelled(m)) => return Err(FlipError::Cancelled(m)),
-                            Err(e) => last_error = Some(e.to_string()),
+                            Err(e) => {
+                                failed_rounds += 1;
+                                last_error = Some(e.to_string());
+                            }
                         }
                     }
                     _ => return Err(FlipError::Cancelled("key selection cancelled".into())),
@@ -2345,7 +2594,7 @@ async fn try_auth_with_stored_key(
     handle: &mut client::Handle<FlipSshHandler>,
     username: &str,
     key_id: &str,
-) -> FlipResult<(bool, Option<PublicKey>)> {
+) -> FlipResult<(AuthStepOutcome, Option<PublicKey>)> {
     use crate::store::entities::{decode_any_private_key, is_private_key_encrypted};
 
     let (rec, pem, stored_passphrase) = ctx.store.load_ssh_key_material(key_id)?;
@@ -2436,14 +2685,27 @@ async fn try_auth_with_stored_key(
                         cert,
                     )
                     .await
-                    && res.success()
                 {
-                    ctx.log(
-                        ConnectionStage::Authenticating,
-                        "info",
-                        format!("Authenticated via OpenSSH certificate '{}'", c.label),
-                    );
-                    return Ok((true, Some(pub_key)));
+                    let outcome = outcome_from_auth_result(&res);
+                    if outcome.succeeded {
+                        ctx.log(
+                            ConnectionStage::Authenticating,
+                            "info",
+                            format!("Authenticated via OpenSSH certificate '{}'", c.label),
+                        );
+                        return Ok((outcome, Some(pub_key)));
+                    }
+                    if outcome.partial_success {
+                        ctx.log(
+                            ConnectionStage::Authenticating,
+                            "info",
+                            format!(
+                                "OpenSSH certificate '{}' partially authenticated; proceeding to next factor",
+                                c.label
+                            ),
+                        );
+                        return Ok((outcome, Some(pub_key)));
+                    }
                 }
             }
         }
@@ -2461,21 +2723,21 @@ async fn try_auth_with_stored_key(
             stage: "authenticating".into(),
             message: format!("Public key authentication failed: {e}"),
         })?;
-    if res.success() {
+    let outcome = outcome_from_auth_result(&res);
+    if outcome.succeeded {
         ctx.log(
             ConnectionStage::Authenticating,
             "info",
             format!("Authenticated via SSH key '{}'", rec.label),
         );
-        Ok((true, Some(pub_key)))
-    } else {
+    } else if !outcome.partial_success {
         ctx.log(
             ConnectionStage::Authenticating,
             "warn",
             format!("SSH key '{}' rejected by server", rec.label),
         );
-        Ok((false, Some(pub_key)))
     }
+    Ok((outcome, Some(pub_key)))
 }
 
 async fn try_auth_with_agent(
@@ -2484,7 +2746,7 @@ async fn try_auth_with_agent(
     username: &str,
     sock_path: &Path,
     filter_pubkey: Option<&PublicKey>,
-) -> FlipResult<bool> {
+) -> FlipResult<AuthStepOutcome> {
     let mut agent = AgentClient::connect_uds(sock_path)
         .await
         .map_err(|e| FlipError::SshAuthFailed {
@@ -2500,15 +2762,17 @@ async fn try_auth_with_agent(
         })?;
 
     if identities.is_empty() {
-        return Ok(false);
+        return Ok(AuthStepOutcome::default());
     }
 
     let mut attempts = 0usize;
+    let mut last_outcome = AuthStepOutcome::default();
     for id in identities {
-        let pk: PublicKey = match id {
-            russh::keys::agent::AgentIdentity::PublicKey { key, .. } => key,
+        let (pk, maybe_cert): (PublicKey, Option<Certificate>) = match id {
+            russh::keys::agent::AgentIdentity::PublicKey { key, .. } => (key, None),
             russh::keys::agent::AgentIdentity::Certificate { certificate, .. } => {
-                certificate.public_key().clone().into()
+                let pub_key: PublicKey = certificate.public_key().clone().into();
+                (pub_key, Some(certificate))
             }
         };
 
@@ -2540,6 +2804,42 @@ async fn try_auth_with_agent(
         let algo_obj = pk.algorithm();
         let algo = algo_obj.as_str();
         let is_sk = algo.starts_with("sk-");
+
+        if let Some(cert) = maybe_cert {
+            ctx.log(
+                ConnectionStage::Authenticating,
+                "info",
+                format!("Trying ssh-agent OpenSSH certificate ({algo}, {fp})…"),
+            );
+            match handle
+                .authenticate_certificate_with(username, cert, rsa_hash, &mut agent)
+                .await
+            {
+                Ok(res) => {
+                    let outcome = outcome_from_auth_result(&res);
+                    if outcome.succeeded {
+                        ctx.log(
+                            ConnectionStage::Authenticating,
+                            "info",
+                            format!("Authenticated via ssh-agent OpenSSH certificate ({fp})"),
+                        );
+                        return Ok(outcome);
+                    }
+                    if outcome.partial_success {
+                        return Ok(outcome);
+                    }
+                    last_outcome = outcome;
+                }
+                Err(e) => {
+                    return Err(FlipError::SshAuthFailed {
+                        stage: "authenticating".into(),
+                        message: format!("ssh-agent certificate authentication interrupted: {e}"),
+                    });
+                }
+            }
+            continue;
+        }
+
         ctx.log(
             ConnectionStage::Authenticating,
             "info",
@@ -2553,15 +2853,21 @@ async fn try_auth_with_agent(
             .authenticate_publickey_with(username, pk, rsa_hash, &mut agent)
             .await
         {
-            Ok(res) if res.success() => {
-                ctx.log(
-                    ConnectionStage::Authenticating,
-                    "info",
-                    format!("Authenticated via ssh-agent key ({fp})"),
-                );
-                return Ok(true);
+            Ok(res) => {
+                let outcome = outcome_from_auth_result(&res);
+                if outcome.succeeded {
+                    ctx.log(
+                        ConnectionStage::Authenticating,
+                        "info",
+                        format!("Authenticated via ssh-agent key ({fp})"),
+                    );
+                    return Ok(outcome);
+                }
+                if outcome.partial_success {
+                    return Ok(outcome);
+                }
+                last_outcome = outcome;
             }
-            Ok(_) => continue,
             Err(e) => {
                 return Err(FlipError::SshAuthFailed {
                     stage: "authenticating".into(),
@@ -2570,7 +2876,7 @@ async fn try_auth_with_agent(
             }
         }
     }
-    Ok(false)
+    Ok(last_outcome)
 }
 
 async fn try_auth_kbd_int(
@@ -2579,7 +2885,7 @@ async fn try_auth_kbd_int(
     username: &str,
     auto_password: Option<&str>,
     auto_password_used: &mut bool,
-) -> FlipResult<bool> {
+) -> FlipResult<AuthStepOutcome> {
     ctx.log(
         ConnectionStage::Authenticating,
         "info",
@@ -2601,10 +2907,21 @@ async fn try_auth_kbd_int(
                     "info",
                     "Authenticated via keyboard-interactive",
                 );
-                return Ok(true);
+                return Ok(AuthStepOutcome {
+                    succeeded: true,
+                    partial_success: false,
+                    remaining_methods: Vec::new(),
+                });
             }
-            KeyboardInteractiveAuthResponse::Failure { .. } => {
-                return Ok(false);
+            KeyboardInteractiveAuthResponse::Failure {
+                remaining_methods,
+                partial_success,
+            } => {
+                return Ok(AuthStepOutcome {
+                    succeeded: false,
+                    partial_success,
+                    remaining_methods: format_method_set(&remaining_methods),
+                });
             }
             KeyboardInteractiveAuthResponse::InfoRequest {
                 name,
@@ -2682,5 +2999,36 @@ async fn try_auth_kbd_int(
             }
         }
     }
-    Ok(false)
+    Ok(AuthStepOutcome::default())
+}
+
+#[cfg(test)]
+mod plan2_auth_tests {
+    use super::*;
+    use russh::MethodKind;
+
+    #[test]
+    fn outcome_from_auth_result_preserves_mfa_partial_success_and_remaining_methods() {
+        let mut remaining = russh::MethodSet::empty();
+        remaining.push(MethodKind::KeyboardInteractive);
+        remaining.push(MethodKind::Password);
+
+        let partial = outcome_from_auth_result(&client::AuthResult::Failure {
+            remaining_methods: remaining,
+            partial_success: true,
+        });
+        assert!(!partial.succeeded);
+        assert!(partial.partial_success);
+        assert!(partial
+            .remaining_methods
+            .iter()
+            .any(|m| m == "keyboard-interactive"));
+        assert!(partial.remaining_methods.iter().any(|m| m == "password"));
+        assert!(!partial.remaining_methods.iter().any(|m| m == "publickey"));
+
+        let ok = outcome_from_auth_result(&client::AuthResult::Success);
+        assert!(ok.succeeded);
+        assert!(!ok.partial_success);
+        assert!(ok.remaining_methods.is_empty());
+    }
 }

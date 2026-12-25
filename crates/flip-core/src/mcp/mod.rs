@@ -831,6 +831,116 @@ fn redacted_truncated_string(raw: &str, max_bytes: usize) -> String {
     }
 }
 
+/// Returns `true` when an SFTP remote path points to a high-sensitivity credential, private key,
+/// or secret configuration file (`.env`, SSH private keys, TLS keys, cloud credential files, etc.)
+/// that should escalate `sftp_read_file` to high-priority interactive approval instead of silently
+/// reading plaintext secrets into an external MCP client.
+pub fn is_sensitive_sftp_path(remote_path: &str) -> bool {
+    let normalized = remote_path.trim().replace('\\', "/").to_ascii_lowercase();
+    if normalized.is_empty() {
+        return false;
+    }
+    let file_name = normalized
+        .rsplit('/')
+        .next()
+        .unwrap_or(normalized.as_str());
+
+    // `.env` and `.env.*` (excluding benign templates like `.env.example` / `.env.sample`)
+    if file_name == ".env"
+        || (file_name.starts_with(".env.")
+            && !matches!(
+                file_name,
+                ".env.example" | ".env.sample" | ".env.template" | ".env.dist"
+            ))
+    {
+        return true;
+    }
+
+    // SSH private keys and auth files (public `.pub` files are not secrets)
+    if !file_name.ends_with(".pub") {
+        if matches!(
+            file_name,
+            "id_rsa"
+                | "id_ed25519"
+                | "id_ecdsa"
+                | "id_dsa"
+                | "id_xmss"
+                | "id_ed25519_sk"
+                | "id_ecdsa_sk"
+                | "authorized_keys"
+                | "authorized_keys2"
+        ) {
+            return true;
+        }
+        if normalized.contains("/.ssh/")
+            && (file_name.starts_with("id_")
+                || file_name.ends_with("_key")
+                || file_name == "config")
+        {
+            return true;
+        }
+    }
+
+    // Key / certificate / keystore / secret bundle extensions
+    if [
+        ".pem",
+        ".key",
+        ".p12",
+        ".pfx",
+        ".jks",
+        ".keystore",
+        ".kdbx",
+        ".ovpn",
+        ".ppk",
+    ]
+    .iter()
+    .any(|ext| file_name.ends_with(ext))
+    {
+        return true;
+    }
+
+    // Cloud, CLI, DB, container, and VCS credential files
+    if matches!(
+        file_name,
+        ".netrc"
+            | ".pgpass"
+            | ".my.cnf"
+            | ".npmrc"
+            | ".pypirc"
+            | ".git-credentials"
+            | "credentials.json"
+            | "secrets.yaml"
+            | "secrets.yml"
+            | "secrets.json"
+    ) || (file_name.starts_with("service-account") && file_name.ends_with(".json"))
+    {
+        return true;
+    }
+
+    if [
+        "/.aws/credentials",
+        "/.aws/config",
+        "/.docker/config.json",
+        "/.kube/config",
+        "/.config/gh/hosts.yml",
+        "/etc/shadow",
+        "/etc/gshadow",
+        "/etc/sudoers",
+        "/etc/sudoers.d/",
+    ]
+    .iter()
+    .any(|pat| normalized == *pat || normalized.ends_with(pat) || normalized.contains(pat))
+    {
+        return true;
+    }
+
+    if normalized.starts_with("/etc/ssh/ssh_host_") && normalized.ends_with("_key") {
+        return true;
+    }
+
+    false
+}
+
 /// Strict per-tool allowlisted parameter summarizer for `mcp_audit_log` (v0.5.0 P1-5).
 ///
 /// Guarantees that raw file contents (`content`), patch hunks (`oldText`, `newText`, `edits`),
@@ -950,7 +1060,36 @@ pub fn summarize_tool_params_allowlist(tool: &str, args: &serde_json::Value) -> 
         "run_command" => {
             copy_str(&mut out, "sessionId", 128);
             copy_str(&mut out, "command", 512);
+            copy_str(&mut out, "execMode", 32);
             copy_u64(&mut out, "timeoutSecs");
+        }
+        "tmux_list_sessions" | "tmux_capture_pane" => {
+            copy_str(&mut out, "hostId", 128);
+            copy_str(&mut out, "label", 128);
+            copy_str(&mut out, "group", 128);
+            copy_str(&mut out, "sessionId", 128);
+            copy_str(&mut out, "target", 128);
+            copy_str(&mut out, "socketName", 128);
+            copy_u64(&mut out, "lines");
+        }
+        "tmux_send_keys" => {
+            copy_str(&mut out, "hostId", 128);
+            copy_str(&mut out, "label", 128);
+            copy_str(&mut out, "group", 128);
+            copy_str(&mut out, "sessionId", 128);
+            copy_str(&mut out, "target", 128);
+            copy_str(&mut out, "socketName", 128);
+            copy_bool(&mut out, "enter");
+            let byte_len = args
+                .get("keys")
+                .and_then(|v| v.as_str())
+                .map(|s| s.len())
+                .unwrap_or(0);
+            out.insert(
+                "byteLen".into(),
+                serde_json::Value::Number((byte_len as u64).into()),
+            );
+            // Explicitly NEVER record `tmux_send_keys.keys` plaintext in audit logs.
         }
         "broadcast_command" => {
             copy_str(&mut out, "group", 128);
@@ -968,7 +1107,7 @@ pub fn summarize_tool_params_allowlist(tool: &str, args: &serde_json::Value) -> 
             copy_arr_len(&mut out, "hostIds", "hostIdsCount");
             copy_arr_len(&mut out, "sessionIds", "sessionIdsCount");
             copy_bool(&mut out, "onDemandConnect");
-            copy_bool(&mut out, "includeAccurateCpu");
+            copy_bool(&mut out, "sampleTrueCpu");
             copy_bool(&mut out, "includeSubgroups");
         }
         "open_group_split" => {
@@ -980,10 +1119,12 @@ pub fn summarize_tool_params_allowlist(tool: &str, args: &serde_json::Value) -> 
         }
         "connect_host" | "open_sftp" | "get_host" | "get_host_stats" | "get_host_knowledge" => {
             copy_str(&mut out, "hostId", 128);
-            copy_str(&mut out, "host", 128);
+            copy_str(&mut out, "label", 128);
+            copy_str(&mut out, "group", 128);
+            copy_str(&mut out, "sessionId", 128);
             copy_str(&mut out, "reuseSessionId", 128);
             copy_bool(&mut out, "bringToFront");
-            copy_bool(&mut out, "includeAccurateCpu");
+            copy_bool(&mut out, "sampleTrueCpu");
         }
         "open_local_terminal" => {
             copy_str(&mut out, "shell", 128);
@@ -2415,5 +2556,40 @@ mod tests {
         assert!(!is_strict_loopback_http_url("http://localhost:3000/mcp?a=1\t2"));
         assert!(!is_strict_loopback_http_url("http://[::1]:8080/mcp\x7f"));
         assert!(!is_strict_loopback_http_url("http://127.0.0.1.evil.com/mcp"));
+    }
+
+    #[test]
+    fn sensitive_sftp_path_detection_and_audit_field_mapping() {
+        assert!(is_sensitive_sftp_path("/srv/app/.env"));
+        assert!(is_sensitive_sftp_path("/srv/app/.env.production"));
+        assert!(is_sensitive_sftp_path("/home/deploy/.ssh/id_rsa"));
+        assert!(is_sensitive_sftp_path("/home/deploy/.ssh/id_ed25519"));
+        assert!(is_sensitive_sftp_path("/etc/ssl/private/server.key"));
+        assert!(is_sensitive_sftp_path("/etc/shadow"));
+        assert!(is_sensitive_sftp_path("/root/.aws/credentials"));
+        assert!(!is_sensitive_sftp_path("/srv/app/.env.example"));
+        assert!(!is_sensitive_sftp_path("/home/deploy/.ssh/id_ed25519.pub"));
+        assert!(!is_sensitive_sftp_path("/etc/nginx/nginx.conf"));
+        assert!(!is_sensitive_sftp_path("/var/log/app.log"));
+
+        let gstats_summary = summarize_tool_params_allowlist(
+            "get_group_stats",
+            &serde_json::json!({ "group": "prod", "sampleTrueCpu": true, "includeSubgroups": true }),
+        );
+        assert!(gstats_summary.contains("\"sampleTrueCpu\":true"));
+
+        let hstats_summary = summarize_tool_params_allowlist(
+            "get_host_stats",
+            &serde_json::json!({ "sessionId": "sid-123", "sampleTrueCpu": true }),
+        );
+        assert!(hstats_summary.contains("\"sessionId\":\"sid-123\""));
+        assert!(hstats_summary.contains("\"sampleTrueCpu\":true"));
+
+        let conn_summary = summarize_tool_params_allowlist(
+            "connect_host",
+            &serde_json::json!({ "label": "web-01", "group": "prod/cn" }),
+        );
+        assert!(conn_summary.contains("\"label\":\"web-01\""));
+        assert!(conn_summary.contains("\"group\":\"prod/cn\""));
     }
 }

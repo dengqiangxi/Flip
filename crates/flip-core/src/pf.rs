@@ -14,9 +14,9 @@ use tokio::task::JoinHandle;
 use crate::error::{FlipError, FlipResult};
 use crate::ssh::client::{
     FlipSshHandler, HandleProbeOutcome, JumpChainGuard, PromptRequester, RemoteForwardTable,
-    RemoteForwardTarget, SshConnectContext, open_ssh_authenticated_handle, probe_ssh_handle_alive,
-    resolve_connect_target,
+    RemoteForwardTarget, SshConnectContext, probe_ssh_handle_alive, resolve_connect_target,
 };
+use crate::ssh::pool::{PooledSshLease, SshTransportPool};
 use crate::ssh::types::{ConnectionLogEntry, SshConnectRequest};
 use crate::store::entities::PortForwardRuleRecord;
 use crate::store::{Store, new_uuid_v7};
@@ -93,7 +93,10 @@ struct RunningRule {
     task: Option<JoinHandle<()>>,
     /// Dedicated or borrowed SSH handle depending on `ownership`.
     ssh_handle: Arc<client::Handle<FlipSshHandler>>,
+    /// Ownership of the SSH handle backing a running port-forward rule.
     ownership: PfHandleOwnership,
+    /// Optional pooled SSH transport lease held by persistent rules (released on stop without killing shared tabs).
+    _pool_lease: Option<Arc<PooledSshLease>>,
     ephemeral: bool,
     created_at_ms: u64,
     _chain_guard: Option<Arc<JumpChainGuard>>,
@@ -160,6 +163,7 @@ pub struct PortForwardManager {
     suspended_socks5_auth: Mutex<HashMap<String, (String, Zeroizing<String>)>>,
     /// Rule IDs explicitly stopped by the user; prevents Stage 3 recovery from resurrecting them.
     user_stopped: Mutex<HashSet<String>>,
+    ssh_pool: Mutex<Arc<SshTransportPool>>,
     events_tx: broadcast::Sender<PortForwardState>,
 }
 
@@ -177,8 +181,17 @@ impl PortForwardManager {
             suspended_by_host: Mutex::new(HashMap::new()),
             suspended_socks5_auth: Mutex::new(HashMap::new()),
             user_stopped: Mutex::new(HashSet::new()),
+            ssh_pool: Mutex::new(Arc::new(SshTransportPool::new())),
             events_tx,
         }
+    }
+
+    pub fn set_transport_pool(&self, pool: Arc<SshTransportPool>) {
+        *self.ssh_pool.lock().unwrap() = pool;
+    }
+
+    pub fn transport_pool(&self) -> Arc<SshTransportPool> {
+        Arc::clone(&self.ssh_pool.lock().unwrap())
     }
 
     pub fn subscribe_states(&self) -> broadcast::Receiver<PortForwardState> {
@@ -406,6 +419,7 @@ impl PortForwardManager {
                 session_id: session_id.clone(),
                 ssh_conn_epoch,
             },
+            _pool_lease: None,
             ephemeral: true,
             created_at_ms,
             _chain_guard: None,
@@ -589,10 +603,11 @@ impl PortForwardManager {
             emit_stage: Arc::new(|_| {}),
             cancel: Arc::new(Notify::new()),
         });
-        let auth = open_ssh_authenticated_handle(ctx, target).await?;
-        let ssh_handle = Arc::new(auth.handle);
-        let chain_guard = auth.chain_guard;
-        let remote_forwards = auth.remote_forwards;
+        let pool = self.transport_pool();
+        let lease = Arc::new(pool.acquire_or_connect(ctx, target).await?);
+        let ssh_handle = Arc::clone(lease.handle());
+        let chain_guard = lease.chain_guard().cloned();
+        let remote_forwards = lease.remote_forwards().clone();
 
         let bind_addr = if rule.bind_address.trim().is_empty() {
             "127.0.0.1".to_string()
@@ -789,6 +804,7 @@ impl PortForwardManager {
             task,
             ssh_handle,
             ownership: PfHandleOwnership::Owned,
+            _pool_lease: Some(lease),
             ephemeral: false,
             created_at_ms: now_unix_ms(),
             _chain_guard: chain_guard,
@@ -835,15 +851,22 @@ impl PortForwardManager {
             )
             .await;
         }
-        // CRITICAL (v0.6.1 P1-05): Only disconnect SSH handle when Owned by this rule.
+        // CRITICAL (v0.6.1 P1-05): Only disconnect SSH handle when Owned AND NOT backed by a pooled lease.
+        // Pooled leases release cleanly on Drop (lingering or staying alive while sibling tabs/SFTP use it);
         // Borrowed handles belong to a live terminal session and MUST NEVER be disconnected here!
-        if matches!(rt.ownership, PfHandleOwnership::Owned) {
+        if matches!(rt.ownership, PfHandleOwnership::Owned) && rt._pool_lease.is_none() {
             let _ = tokio::time::timeout(
                 Duration::from_millis(800),
                 rt.ssh_handle
                     .disconnect(russh::Disconnect::ByApplication, "port forward stopped", "en"),
             )
             .await;
+        }
+        if let Some(ref lease) = rt._pool_lease {
+            if reason.is_some() {
+                lease.invalidate_transport();
+            }
+            lease.release_now();
         }
 
         let mut st = snapshot_rule_state(&rt);

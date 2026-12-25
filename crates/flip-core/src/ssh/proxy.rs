@@ -19,17 +19,18 @@ use crate::store::entities::{ProxyConfig, ProxyType};
 const MAX_PROXY_CMD_STDERR_BYTES: usize = 4096;
 
 /// Unified SSH transport stream supporting direct TCP, HTTP/SOCKS proxy tunnels,
-/// and OpenSSH-style `ProxyCommand` child process stdio pipes.
+/// OpenSSH-style `ProxyCommand` child process stdio pipes, and in-memory jump-host direct channels.
 pub enum SshTransportStream {
     Tcp(TcpStream),
     ProxyCommand(ProxyCommandStream),
+    DirectChannel(russh::ChannelStream<russh::client::Msg>),
 }
 
 impl SshTransportStream {
     /// Returns captured stderr output & completion notifier when backed by a `ProxyCommand` process.
     pub fn stderr_tail_handle(&self) -> Option<(Arc<Mutex<String>>, Arc<Notify>)> {
         match self {
-            SshTransportStream::Tcp(_) => None,
+            SshTransportStream::Tcp(_) | SshTransportStream::DirectChannel(_) => None,
             SshTransportStream::ProxyCommand(pc) => {
                 Some((Arc::clone(&pc.stderr_tail), Arc::clone(&pc.stderr_done)))
             }
@@ -46,6 +47,7 @@ impl AsyncRead for SshTransportStream {
         match &mut *self {
             SshTransportStream::Tcp(s) => Pin::new(s).poll_read(cx, buf),
             SshTransportStream::ProxyCommand(pc) => Pin::new(pc).poll_read(cx, buf),
+            SshTransportStream::DirectChannel(ch) => Pin::new(ch).poll_read(cx, buf),
         }
     }
 }
@@ -59,6 +61,7 @@ impl AsyncWrite for SshTransportStream {
         match &mut *self {
             SshTransportStream::Tcp(s) => Pin::new(s).poll_write(cx, buf),
             SshTransportStream::ProxyCommand(pc) => Pin::new(pc).poll_write(cx, buf),
+            SshTransportStream::DirectChannel(ch) => Pin::new(ch).poll_write(cx, buf),
         }
     }
 
@@ -66,6 +69,7 @@ impl AsyncWrite for SshTransportStream {
         match &mut *self {
             SshTransportStream::Tcp(s) => Pin::new(s).poll_flush(cx),
             SshTransportStream::ProxyCommand(pc) => Pin::new(pc).poll_flush(cx),
+            SshTransportStream::DirectChannel(ch) => Pin::new(ch).poll_flush(cx),
         }
     }
 
@@ -73,6 +77,7 @@ impl AsyncWrite for SshTransportStream {
         match &mut *self {
             SshTransportStream::Tcp(s) => Pin::new(s).poll_shutdown(cx),
             SshTransportStream::ProxyCommand(pc) => Pin::new(pc).poll_shutdown(cx),
+            SshTransportStream::DirectChannel(ch) => Pin::new(ch).poll_shutdown(cx),
         }
     }
 }

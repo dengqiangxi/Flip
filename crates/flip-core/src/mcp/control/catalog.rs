@@ -302,7 +302,7 @@ impl McpRuntime {
             },
             McpToolSpec {
                 name: "run_command".into(),
-                description: "Run a shell command in an active session with bounded timeout, real exit code, and clean ANSI-stripped output (requires UI confirmation).".into(),
+                description: "Run a shell command in an active session with bounded timeout, real exit code, and clean ANSI-stripped output (requires UI confirmation). Supports execMode='pty' (default) or 'exec_only' (isolated SSH exec channel without PTY echo).".into(),
                 scope: "sessions:exec".into(),
                 read_only: false,
                 destructive: true,
@@ -312,6 +312,11 @@ impl McpRuntime {
                     "properties": {
                         "sessionId": { "type": "string" },
                         "command": { "type": "string" },
+                        "execMode": {
+                            "type": "string",
+                            "enum": ["pty", "exec_only"],
+                            "description": "Execution channel mode: default 'pty' (uses active interactive terminal PTY); 'exec_only' runs on an isolated SSH exec channel without PTY echo pollution (SSH sessions only)"
+                        },
                         "timeoutSecs": { "type": "integer", "minimum": 1, "maximum": 600 },
                         "maxBytes": { "type": "integer", "minimum": 1, "maximum": 1048576 },
                         "stripAnsi": { "type": "boolean", "description": "Strip ANSI/OSC escape sequences and wrapper echo (default true)" },
@@ -592,6 +597,66 @@ impl McpRuntime {
                     "type": "object",
                     "required": ["ruleId"],
                     "properties": { "ruleId": { "type": "string" } }
+                }),
+            },
+            McpToolSpec {
+                name: "tmux_list_sessions".into(),
+                description: "Discover remote tmux sessions, windows, panes, and attached clients on a saved host (read-only over SSH exec; never touches private sessions).".into(),
+                scope: "sessions:read".into(),
+                read_only: true,
+                destructive: false,
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "hostId": { "type": "string" },
+                        "label": { "type": "string" },
+                        "group": { "type": "string" },
+                        "sessionId": { "type": "string", "description": "Optional active SSH sessionId to resolve host & reuse transport" },
+                        "socketName": { "type": "string", "description": "Optional tmux -L socket name" },
+                        "onDemandConnect": { "type": "boolean", "description": "Connect on demand if no active SSH session exists (default true)" }
+                    }
+                }),
+            },
+            McpToolSpec {
+                name: "tmux_capture_pane".into(),
+                description: "Capture recent output lines from a remote tmux pane (read-only over SSH exec; automatically redacted for secrets).".into(),
+                scope: "sessions:read".into(),
+                read_only: true,
+                destructive: false,
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "required": ["target"],
+                    "properties": {
+                        "hostId": { "type": "string" },
+                        "label": { "type": "string" },
+                        "group": { "type": "string" },
+                        "sessionId": { "type": "string" },
+                        "target": { "type": "string", "description": "Validated tmux target (e.g. '%0' or 'deploy:0.1')" },
+                        "lines": { "type": "integer", "minimum": 1, "maximum": 2000, "description": "Number of scrollback lines to capture (default 200)" },
+                        "socketName": { "type": "string" },
+                        "onDemandConnect": { "type": "boolean" }
+                    }
+                }),
+            },
+            McpToolSpec {
+                name: "tmux_send_keys".into(),
+                description: "Send literal keys (and optional Enter) to a remote tmux pane. Unconditionally denied on StrictReadonly hosts and requires high-priority interactive UI approval.".into(),
+                scope: "sessions:exec".into(),
+                read_only: false,
+                destructive: true,
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "required": ["target", "keys"],
+                    "properties": {
+                        "hostId": { "type": "string" },
+                        "label": { "type": "string" },
+                        "group": { "type": "string" },
+                        "sessionId": { "type": "string" },
+                        "target": { "type": "string", "description": "Validated tmux target (e.g. '%0' or 'deploy:0.1')" },
+                        "keys": { "type": "string", "description": "Literal text/command to send via tmux send-keys -l" },
+                        "enter": { "type": "boolean", "description": "Send Enter after literal keys (default true)" },
+                        "socketName": { "type": "string" }
+                    }
                 }),
             },
         ];

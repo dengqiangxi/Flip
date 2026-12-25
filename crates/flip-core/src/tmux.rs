@@ -31,7 +31,7 @@ use crate::error::{FlipError, FlipResult};
 use crate::redact::redact_text;
 use crate::session::{SessionKind, SessionManager, SessionState};
 use crate::ssh::client::{FlipSshHandler, JumpChainGuard};
-use crate::store::entities::{HostProtectionMode, TmuxHostConfig};
+use crate::store::entities::HostProtectionMode;
 use crate::store::{Store, now_iso_utc};
 
 /// Maximum stdout/stderr capture per discovery snapshot (256 KiB).
@@ -58,158 +58,13 @@ const SECTION_ERR: &str = "__FLIP_TMUX_ERR__";
 /// Contains `:` which tmux forbids in session names, and zero awk/regex/shell metacharacters.
 const FIELD_SEP: &str = "::FLIP_SEP::";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TmuxIdentityStrength {
-    /// Has `server_pid` + `server_start_time` + `session_id` + `session_created` (`tmux >= 2.1`).
-    Strong,
-    /// Legacy `tmux` (`< 2.1`) missing `#{pid}` / `#{start_time}`; unattended auto-reconnect disabled.
-    WeakLegacyTmux,
-}
-
-/// Immutable target identity binding a Flip tab or destructive op to one exact remote `tmux` session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TmuxSessionIdentity {
-    pub connection_identity_hash: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub socket_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub server_pid: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub server_start_time: Option<i64>,
-    pub session_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_created: Option<i64>,
-    pub session_name: String,
-    pub identity_strength: TmuxIdentityStrength,
-}
-
-impl TmuxSessionIdentity {
-    pub fn matches_live(&self, live: &TmuxSessionIdentity) -> bool {
-        if self.connection_identity_hash != live.connection_identity_hash {
-            return false;
-        }
-        if self.socket_name != live.socket_name {
-            return false;
-        }
-        if self.session_id != live.session_id {
-            return false;
-        }
-        match (self.session_created, live.session_created) {
-            (Some(a), Some(b)) if a == b => {}
-            _ => return false,
-        }
-        if self.identity_strength == TmuxIdentityStrength::Strong {
-            match (
-                self.server_pid,
-                live.server_pid,
-                self.server_start_time,
-                live.server_start_time,
-            ) {
-                (Some(p1), Some(p2), Some(t1), Some(t2)) if p1 == p2 && t1 == t2 => true,
-                _ => false,
-            }
-        } else {
-            // Weak legacy tmux identity cannot prove server continuity across disconnects.
-            false
-        }
-    }
-
-    /// Live verification for explicit human-initiated actions (manual initial attach from drawer
-    /// or live mutation on legacy `tmux < 2.1`): requires `matches_live` when Strong, or exact
-    /// connection hash + socket + `$id` + `session_created` + `session_name` when WeakLegacyTmux.
-    /// NEVER used for unattended auto-reconnect or workspace restore (v0.6.0 CR P1-05).
-    pub fn matches_live_manual(&self, live: &TmuxSessionIdentity) -> bool {
-        if self.identity_strength == TmuxIdentityStrength::Strong {
-            self.matches_live(live)
-        } else {
-            self.connection_identity_hash == live.connection_identity_hash
-                && self.socket_name == live.socket_name
-                && self.session_id == live.session_id
-                && self.session_created == live.session_created
-                && self.session_name == live.session_name
-        }
-    }
-}
-
-/// Distinguishes explicit human selection from unattended recovery/workspace restore so legacy
-/// tmux (< 2.1) can be manually attached while auto-recovery strictly requires frozen Strong identity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TmuxAttachIntent {
-    /// Human picked a session explicitly in the tmux drawer or triggered host auto-attach.
-    #[default]
-    ManualInitial,
-    /// Restoring a persisted workspace tab or manually clicking reconnect on an existing tab.
-    WorkspaceRestore,
-    /// Unattended automatic reconnect (network drop retry or sleep/wake recovery).
-    AutoReconnect,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TmuxPostExitState {
-    #[default]
-    Active,
-    /// Verified via pre-disconnect identity probe on the same SSH handle: session is still alive.
-    DetachedAlive,
-    /// Verified via pre-disconnect probe: session no longer exists (or exited / `destroy-unattached`).
-    SessionEnded,
-    /// Could not verify remote status (probe timed out, server dropped transport, or weak legacy tmux).
-    Unknown,
-}
-
-/// Request payload carried on `SshConnectRequest.tmux_attach` when opening/reconnecting a tmux tab.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TmuxAttachConfig {
-    pub session_name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
-    /// Optional target window ID (`@N`). Ignored when `read_only = true` to avoid mutating shared active window.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub window_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub socket_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub binary_path: Option<String>,
-    /// Read-only observer attach (`tmux attach-session -r [-E]`). Independent of `HostProtectionMode`,
-    /// Flip Rust also blocks all terminal input on this session. Never permitted on `StrictReadonly` hosts (D1=B).
-    #[serde(default)]
-    pub read_only: bool,
-    /// When `true` (explicit host `AttachOrCreate` on non-protected hosts), uses `new-session -A`
-    /// on initial connect only; reconnects still verify frozen identity and never silently recreate.
-    #[serde(default)]
-    pub create_if_missing: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expected_identity: Option<TmuxSessionIdentity>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tmux_version: Option<(u32, u32)>,
-    #[serde(default)]
-    pub intent: TmuxAttachIntent,
-}
-
-/// Runtime metadata exposed on `SessionInfo` / `SessionEvent` for a `tmux`-attached Flip tab.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TmuxSessionBinding {
-    pub session_name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub socket_name: Option<String>,
-    #[serde(default)]
-    pub read_only: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub identity: Option<TmuxSessionIdentity>,
-    #[serde(default)]
-    pub post_exit_state: TmuxPostExitState,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub post_exit_detail: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tmux_version: Option<String>,
-}
+pub use flip_primitives::tmux::{
+    TmuxAttachConfig, TmuxAttachIntent, TmuxIdentityStrength, TmuxPostExitState,
+    TmuxSessionBinding, TmuxSessionIdentity, validate_tmux_binary_path, validate_tmux_client_tty,
+    validate_tmux_existing_session_name, validate_tmux_host_config, validate_tmux_session_id,
+    validate_tmux_session_name, validate_tmux_socket_name, validate_tmux_start_dir,
+    validate_tmux_window_id, validate_tmux_window_name,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -499,221 +354,7 @@ pub fn shell_escape_single_quoted(raw: &str) -> String {
     out
 }
 
-/// Strict new/renamed tmux session name validator: `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`.
-/// Explicitly forbids `.` (tmux rewrites `.` to `_`), `:`, `#`, `$`, `@`, `%`, whitespace,
-/// control characters, and leading `-`.
-pub fn validate_tmux_session_name(raw: &str) -> FlipResult<String> {
-    let name = raw.trim();
-    if name.is_empty() || name.len() > 64 {
-        return Err(FlipError::InvalidArgument(
-            "tmux session name must be 1..=64 ASCII characters".into(),
-        ));
-    }
-    let bytes = name.as_bytes();
-    if !bytes[0].is_ascii_alphanumeric() {
-        return Err(FlipError::InvalidArgument(
-            "tmux session name must start with an ASCII letter or digit".into(),
-        ));
-    }
-    if !bytes
-        .iter()
-        .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
-    {
-        return Err(FlipError::InvalidArgument(
-            "tmux session name may only contain ASCII letters, digits, '_' and '-' ('.', ':', '#' are disallowed)".into(),
-        ));
-    }
-    Ok(name.to_string())
-}
-
-/// Validates an existing session name referenced for attach when no `$id` is present.
-/// Rejects control chars, NUL, `#` (format expansion), `:`, and leading `-`.
-pub fn validate_tmux_existing_session_name(raw: &str) -> FlipResult<String> {
-    let name = raw.trim();
-    if name.is_empty() || name.len() > 64 {
-        return Err(FlipError::InvalidArgument(
-            "tmux session name must be 1..=64 bytes".into(),
-        ));
-    }
-    if name.starts_with('-') {
-        return Err(FlipError::InvalidArgument(
-            "tmux session name must not start with '-'".into(),
-        ));
-    }
-    if name
-        .chars()
-        .any(|c| c.is_control() || matches!(c, '#' | ':' | '\0'))
-    {
-        return Err(FlipError::InvalidArgument(
-            "tmux session name contains disallowed control, ':' or '#' characters".into(),
-        ));
-    }
-    Ok(name.to_string())
-}
-
-/// Validates a tmux window name (`-n`). Rejects `#`, `$`, backticks, and control chars to block
-/// `tmux` format expansion (`#{...}` / `#(...)`).
-pub fn validate_tmux_window_name(raw: &str) -> FlipResult<String> {
-    let name = raw.trim();
-    if name.is_empty() || name.len() > 64 {
-        return Err(FlipError::InvalidArgument(
-            "tmux window name must be 1..=64 bytes".into(),
-        ));
-    }
-    if name
-        .chars()
-        .any(|c| c.is_control() || matches!(c, '#' | '$' | '`' | '\0'))
-    {
-        return Err(FlipError::InvalidArgument(
-            "tmux window name must not contain control characters, '#', '$' or '`'".into(),
-        ));
-    }
-    Ok(name.to_string())
-}
-
-/// Validates a starting directory passed to `tmux -c`.
-/// Rejects control chars, CR/LF, NUL, AND `#` (blocks `format_expand_time` `#(...)` execution!).
-pub fn validate_tmux_start_dir(raw: &str) -> FlipResult<String> {
-    let dir = raw.trim();
-    if dir.is_empty() || dir.len() > 512 {
-        return Err(FlipError::InvalidArgument(
-            "tmux starting directory must be 1..=512 bytes".into(),
-        ));
-    }
-    if dir.chars().any(|c| c.is_control() || c == '#' || c == '\0') {
-        return Err(FlipError::InvalidArgument(
-            "tmux starting directory must not contain control characters or '#'".into(),
-        ));
-    }
-    Ok(dir.to_string())
-}
-
-/// Validates a `-L <socket_name>` identifier. Disallows `/`, `..`, leading `-`, and shell chars.
-pub fn validate_tmux_socket_name(raw: &str) -> FlipResult<String> {
-    let sock = raw.trim();
-    if sock.is_empty() || sock.len() > 64 {
-        return Err(FlipError::InvalidArgument(
-            "tmux socket name must be 1..=64 characters".into(),
-        ));
-    }
-    if sock.starts_with('-') || sock.contains("..") {
-        return Err(FlipError::InvalidArgument(
-            "tmux socket name must not start with '-' or contain '..'".into(),
-        ));
-    }
-    if !sock
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    {
-        return Err(FlipError::InvalidArgument(
-            "tmux socket name may only contain ASCII letters, digits, '.', '_' and '-'".into(),
-        ));
-    }
-    Ok(sock.to_string())
-}
-
-/// Validates host-configured `ssh_config.tmux.binary_path`.
-/// Only allows literal `"tmux"` or an absolute path whose basename is strictly `"tmux"` with no `..`.
-pub fn validate_tmux_binary_path(raw: &str) -> FlipResult<String> {
-    let path = raw.trim();
-    if path == "tmux" {
-        return Ok("tmux".into());
-    }
-    if path.is_empty() || path.len() > 256 || !path.starts_with('/') {
-        return Err(FlipError::InvalidArgument(
-            "tmux binary path must be 'tmux' or an absolute path ending in '/tmux'".into(),
-        ));
-    }
-    if !path.ends_with("/tmux") {
-        return Err(FlipError::InvalidArgument(
-            "tmux binary path basename must be 'tmux'".into(),
-        ));
-    }
-    if path.split('/').any(|seg| seg == "..") {
-        return Err(FlipError::InvalidArgument(
-            "tmux binary path must not contain '..' segments".into(),
-        ));
-    }
-    if !path
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+'))
-    {
-        return Err(FlipError::InvalidArgument(
-            "tmux binary path contains disallowed characters".into(),
-        ));
-    }
-    Ok(path.to_string())
-}
-
-pub fn validate_tmux_session_id(raw: &str) -> FlipResult<String> {
-    let id = raw.trim();
-    let Some(digits) = id.strip_prefix('$') else {
-        return Err(FlipError::InvalidArgument(
-            "tmux session ID must have format '$<digits>'".into(),
-        ));
-    };
-    if digits.is_empty() || digits.len() > 10 || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(FlipError::InvalidArgument(
-            "tmux session ID must have format '$<digits>'".into(),
-        ));
-    }
-    Ok(id.to_string())
-}
-
-pub fn validate_tmux_window_id(raw: &str) -> FlipResult<String> {
-    let id = raw.trim();
-    let Some(digits) = id.strip_prefix('@') else {
-        return Err(FlipError::InvalidArgument(
-            "tmux window ID must have format '@<digits>'".into(),
-        ));
-    };
-    if digits.is_empty() || digits.len() > 10 || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(FlipError::InvalidArgument(
-            "tmux window ID must have format '@<digits>'".into(),
-        ));
-    }
-    Ok(id.to_string())
-}
-
-pub fn validate_tmux_client_tty(raw: &str) -> FlipResult<String> {
-    let tty = raw.trim();
-    if !tty.starts_with("/dev/") || tty.len() > 128 || tty.contains("..") {
-        return Err(FlipError::InvalidArgument(
-            "tmux client TTY must be a valid '/dev/...' device path".into(),
-        ));
-    }
-    if !tty
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
-    {
-        return Err(FlipError::InvalidArgument(
-            "tmux client TTY contains disallowed characters".into(),
-        ));
-    }
-    Ok(tty.to_string())
-}
-
-pub fn validate_tmux_host_config(cfg: &TmuxHostConfig) -> FlipResult<()> {
-    if let Some(ref bin) = cfg.binary_path {
-        let trimmed = bin.trim();
-        if !trimmed.is_empty() {
-            validate_tmux_binary_path(trimmed)?;
-        }
-    }
-    if let Some(ref sock) = cfg.socket_name {
-        let trimmed = sock.trim();
-        if !trimmed.is_empty() {
-            validate_tmux_socket_name(trimmed)?;
-        }
-    }
-    if let Some(ref name) = cfg.default_session_name {
-        let trimmed = name.trim();
-        if !trimmed.is_empty() {
-            validate_tmux_session_name(trimmed)?;
-        }
-    }
-    Ok(())
-}
+// Validators re-exported from `flip_primitives::tmux` above.
 
 // =========================================================================
 // Version & Snapshot Parsing
@@ -2543,6 +2184,250 @@ pub async fn kill_tmux_session(
     })
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TmuxCapturePaneRequest {
+    pub host_id: String,
+    pub target: String,
+    #[serde(default)]
+    pub lines: Option<u32>,
+    #[serde(default)]
+    pub socket_name: Option<String>,
+    #[serde(default)]
+    pub source_session_id: Option<String>,
+    #[serde(default = "default_true_tmux")]
+    pub on_demand_connect: bool,
+    #[serde(default)]
+    pub accept_new_host_keys: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TmuxCapturePaneResult {
+    pub host_id: String,
+    pub target: String,
+    pub output: String,
+    pub redacted: bool,
+    pub truncated: bool,
+    pub transport_source: TmuxTransportSource,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TmuxSendKeysRequest {
+    pub host_id: String,
+    pub target: String,
+    pub keys: String,
+    #[serde(default = "default_true_tmux")]
+    pub enter: bool,
+    #[serde(default)]
+    pub socket_name: Option<String>,
+    #[serde(default)]
+    pub source_session_id: Option<String>,
+    #[serde(default = "default_true_tmux")]
+    pub on_demand_connect: bool,
+    #[serde(default)]
+    pub accept_new_host_keys: bool,
+}
+
+fn default_true_tmux() -> bool {
+    true
+}
+
+/// Validate a tmux pane/window/session target identifier (`%1`, `main:0.1`, `$0:1.0`, etc.).
+/// Strictly forbids whitespace, shell metacharacters, format strings (`#`), control chars,
+/// and leading `-` option injection.
+pub fn validate_tmux_target(raw: &str) -> FlipResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(FlipError::InvalidArgument(
+            "tmux target must be 1..=128 characters".into(),
+        ));
+    }
+    if trimmed.starts_with('-') {
+        return Err(FlipError::InvalidArgument(
+            "tmux target must not start with '-'".into(),
+        ));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '%' | '@' | '$'))
+    {
+        return Err(FlipError::InvalidArgument(format!(
+            "tmux target '{trimmed}' contains forbidden characters"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Read-only capture of a remote tmux pane's scrollback/visible buffer, strictly redacted before return.
+pub async fn capture_tmux_pane(
+    store: Arc<Store>,
+    sessions: Arc<SessionManager>,
+    req: TmuxCapturePaneRequest,
+) -> FlipResult<TmuxCapturePaneResult> {
+    let target = validate_tmux_target(&req.target)?;
+    let lines = req.lines.unwrap_or(200).clamp(1, 2000);
+    let (binary_path, socket_name, conn_hash) =
+        resolve_effective_tmux_host_params(&store, &req.host_id, req.socket_name.as_deref())?;
+    let (preamble, sock) = build_tmux_preamble(binary_path.as_deref(), socket_name.as_deref())?;
+    let script = format!(
+        "{preamble}; \"$TMUX_BIN\"{sock} capture-pane -p -J -S -{lines} -t {}",
+        shell_escape_single_quoted(&target)
+    );
+
+    let acquired = acquire_host_ssh_handle(
+        &store,
+        &sessions,
+        &req.host_id,
+        &conn_hash,
+        req.source_session_id.as_deref(),
+        req.on_demand_connect,
+        req.accept_new_host_keys,
+        DEFAULT_TMUX_DISCOVER_TIMEOUT,
+    )
+    .await?;
+
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let submitted = AtomicBool::new(false);
+    let out = run_ssh_exec_command(
+        &acquired.handle,
+        &script,
+        DEFAULT_TMUX_DISCOVER_TIMEOUT,
+        256 * 1024,
+        true,
+        cancel_rx,
+        &submitted,
+    )
+    .await;
+    let source = acquired.source.clone();
+    acquired.release().await;
+
+    if out.status == ClusterHostStatus::ExecRejectedBeforeSend {
+        return Err(FlipError::PolicyDenied {
+            code: "TMUX_EXEC_REJECTED_BY_SERVER".into(),
+            stage: "tmux".into(),
+            message: "Remote SSH server rejected the exec channel.".into(),
+        });
+    }
+    if out.exit_code != Some(0) {
+        let msg = out
+            .stderr
+            .trim()
+            .non_empty_or(out.error.as_deref().unwrap_or("tmux capture-pane failed"));
+        return Err(FlipError::SshProtocol {
+            stage: "tmux_capture".into(),
+            message: msg,
+        });
+    }
+
+    let red = crate::redact::redact_text(&out.stdout, &[]);
+    Ok(TmuxCapturePaneResult {
+        host_id: req.host_id,
+        target,
+        output: red.redacted_text,
+        redacted: red.had_secrets,
+        truncated: out.truncated,
+        transport_source: source,
+    })
+}
+
+/// Send literal keys (and optional Enter) to a remote tmux pane over SSH exec.
+/// Unconditionally rejects `StrictReadonly` hosts.
+pub async fn send_tmux_keys(
+    store: Arc<Store>,
+    sessions: Arc<SessionManager>,
+    req: TmuxSendKeysRequest,
+) -> FlipResult<TmuxOpResult> {
+    ensure_host_allows_tmux_mutation(&store, &req.host_id, "tmux_send_keys")?;
+    let target = validate_tmux_target(&req.target)?;
+    if req.keys.contains('\0') {
+        return Err(FlipError::InvalidArgument(
+            "tmux keys must not contain NUL bytes".into(),
+        ));
+    }
+    if req.keys.len() > 16 * 1024 {
+        return Err(FlipError::InvalidArgument(
+            "tmux keys payload exceeds 16 KiB limit".into(),
+        ));
+    }
+
+    let (binary_path, socket_name, conn_hash) =
+        resolve_effective_tmux_host_params(&store, &req.host_id, req.socket_name.as_deref())?;
+    let (preamble, sock) = build_tmux_preamble(binary_path.as_deref(), socket_name.as_deref())?;
+    let esc_target = shell_escape_single_quoted(&target);
+    let esc_keys = shell_escape_single_quoted(&req.keys);
+    let mut script = format!("{preamble}; ");
+    if !req.keys.is_empty() {
+        script.push_str(&format!(
+            "\"$TMUX_BIN\"{sock} send-keys -l -t {esc_target} -- {esc_keys}"
+        ));
+        if req.enter {
+            script.push_str(&format!(
+                " && \"$TMUX_BIN\"{sock} send-keys -t {esc_target} Enter"
+            ));
+        }
+    } else if req.enter {
+        script.push_str(&format!("\"$TMUX_BIN\"{sock} send-keys -t {esc_target} Enter"));
+    }
+
+    let acquired = acquire_host_ssh_handle(
+        &store,
+        &sessions,
+        &req.host_id,
+        &conn_hash,
+        req.source_session_id.as_deref(),
+        req.on_demand_connect,
+        req.accept_new_host_keys,
+        DEFAULT_TMUX_DISCOVER_TIMEOUT,
+    )
+    .await?;
+
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let submitted = AtomicBool::new(false);
+    let out = run_ssh_exec_command(
+        &acquired.handle,
+        &script,
+        DEFAULT_TMUX_DISCOVER_TIMEOUT,
+        32 * 1024,
+        true,
+        cancel_rx,
+        &submitted,
+    )
+    .await;
+    acquired.release().await;
+
+    if out.status == ClusterHostStatus::ExecRejectedBeforeSend {
+        return Err(FlipError::PolicyDenied {
+            code: "TMUX_EXEC_REJECTED_BY_SERVER".into(),
+            stage: "tmux".into(),
+            message: "Remote SSH server rejected the exec channel.".into(),
+        });
+    }
+    let op_status = map_exec_status_to_tmux_op(out.status);
+    Ok(TmuxOpResult {
+        status: op_status.clone(),
+        outcome_unknown: op_status == TmuxOpStatus::OutcomeUnknown,
+        created_identity: None,
+        message: match op_status {
+            TmuxOpStatus::Succeeded => Some(format!("Sent keys to tmux target '{target}'")),
+            TmuxOpStatus::OutcomeUnknown => Some(
+                "Connection lost or timed out after submitting tmux send-keys; verify remote state before retrying.".into(),
+            ),
+            TmuxOpStatus::Failed => Some(
+                out.stderr
+                    .trim()
+                    .non_empty_or(out.error.as_deref().unwrap_or("tmux send-keys failed")),
+            ),
+        },
+        error_code: match op_status {
+            TmuxOpStatus::Succeeded => None,
+            TmuxOpStatus::OutcomeUnknown => Some("TMUX_OUTCOME_UNKNOWN".into()),
+            TmuxOpStatus::Failed => Some("TMUX_OP_FAILED".into()),
+        },
+    })
+}
+
 trait StrFallback {
     fn non_empty_or(&self, fallback: &str) -> String;
 }
@@ -2560,6 +2445,18 @@ impl StrFallback for str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tmux_target_validator_allows_standard_targets_and_blocks_injection() {
+        assert!(validate_tmux_target("%0").is_ok());
+        assert!(validate_tmux_target("deploy:0.1").is_ok());
+        assert!(validate_tmux_target("$1:@2").is_ok());
+        assert!(validate_tmux_target("-t").is_err());
+        assert!(validate_tmux_target("main; rm -rf /").is_err());
+        assert!(validate_tmux_target("main#(id)").is_err());
+        assert!(validate_tmux_target("main`id`").is_err());
+        assert!(validate_tmux_target("").is_err());
+    }
 
     #[test]
     fn session_name_validator_blocks_dot_colon_hash_and_leading_dash() {

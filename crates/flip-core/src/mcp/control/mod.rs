@@ -1894,12 +1894,20 @@ impl McpRuntime {
             .map(|s| s.mcp.approval_policy)
             .unwrap_or_else(|_| "smart".into());
 
+        // Compute catastrophic & high-risk tool guards BEFORE any allowlist bypass so even an
+        // allowlisted host/group cannot skip approval for catastrophic commands, sensitive file
+        // reads, or `tmux_send_keys`.
+        let catastrophic = raw_command_for_allowlist.is_some_and(is_catastrophic_command);
+        let high_risk_approval_required = tool == "sftp_read_file" || tool == "tmux_send_keys";
+
         // Per-client no-prompt allowlist: when EVERY resolved target matches this client's
-        // `auto_approve_host_ids` or `auto_approve_group_ids` (incl. subgroups), skip ALL
-        // command approvals (including PROD, UNKNOWN, dangerous, and catastrophic commands).
+        // `auto_approve_host_ids` or `auto_approve_group_ids` (incl. subgroups), skip routine
+        // write/exec approvals, EXCEPT catastrophic commands and high-risk tool escalations.
         // Explicit `Deny`/`Readonly` policies and host protection modes are already enforced
         // by `evaluate_mcp_policy` prior to calling `confirm_write_op`.
-        if let Ok(Some(fresh_client)) = self.store.get_mcp_client_by_id(client_id)
+        if !catastrophic
+            && !high_risk_approval_required
+            && let Ok(Some(fresh_client)) = self.store.get_mcp_client_by_id(client_id)
             && targets_all_auto_approved(&self.store, &fresh_client, resolved)
         {
             call_ctx.audit.approval_outcome = Some("host_allowlist".into());
@@ -1907,17 +1915,16 @@ impl McpRuntime {
         }
 
         let client_trusted = self.trusted_clients.lock().unwrap().contains(client_id);
-        let catastrophic = raw_command_for_allowlist.is_some_and(is_catastrophic_command);
         let is_prod = resolved.has_prod();
         let is_unknown = resolved.has_unknown();
         let has_forced_approve = resolved.has_forced_approve();
         let affected_hosts = resolved.affected_host_labels();
         let target_environment = resolved.max_env().map(|e| e.as_str().to_string());
 
-        // IRON RULE (M2 + v0.5 M1): PROD targets, Unknown targets, AND targets with an explicit
-        // `Approve` host/group override NEVER bypass interactive UI approval via `auto`, `smart`,
-        // `trusted_clients`, or `session_prefix_allowlist`!
-        if !is_prod && !is_unknown && !has_forced_approve {
+        // IRON RULE (M2 + v0.5 M1): PROD targets, Unknown targets, high-risk tool escalations, AND
+        // targets with an explicit `Approve` host/group override NEVER bypass interactive UI approval
+        // via `auto`, `smart`, `trusted_clients`, or `session_prefix_allowlist`!
+        if !is_prod && !is_unknown && !has_forced_approve && !high_risk_approval_required {
             // Policy `auto` or explicit runtime client trust: auto-approve everything authorized by scope
             // EXCEPT catastrophic commands and config bundle export/import.
             if (policy == "auto" || client_trusted)
@@ -1984,8 +1991,10 @@ impl McpRuntime {
                 }
                 (dang, meta, eligible, if eligible { first_tok } else { None })
             } else {
-                // `send_input` NEVER shares `run_command`'s allowlist!
-                let dang = raw_command_for_allowlist.is_some_and(is_dangerous_command);
+                // `send_input` & `tmux_send_keys` NEVER share `run_command`'s allowlist;
+                // sensitive SFTP reads & `tmux_send_keys` escalate to high priority.
+                let dang = high_risk_approval_required
+                    || raw_command_for_allowlist.is_some_and(is_dangerous_command);
                 let meta = raw_command_for_allowlist.is_some_and(has_shell_metacharacters);
                 (dang, meta, false, None)
             };
@@ -2944,7 +2953,7 @@ mod tests {
             audit: ToolAuditMetadata::default(),
         };
 
-        // 1. Direct allowlisted PROD host skips approval even for catastrophic commands!
+        // 1. Direct allowlisted PROD host skips approval for routine commands...
         let mut ctx1 = mk_ctx();
         let r1 = rt
             .confirm_write_op(
@@ -2952,19 +2961,62 @@ mod tests {
                 "codex",
                 &["sessions:exec"],
                 "run_command",
-                &serde_json::json!({ "command": "rm -rf /tmp/test" }),
+                &serde_json::json!({ "command": "nginx -s reload" }),
                 &mk_resolved(vec![h_prod_direct.clone()]),
                 "prod-direct".into(),
                 Some("s1".into()),
-                "rm -rf /tmp/test".into(),
-                Some("rm -rf /tmp/test"),
+                "nginx -s reload".into(),
+                Some("nginx -s reload"),
                 &mut ctx1,
             )
             .await;
         assert!(r1.is_ok());
         assert_eq!(ctx1.audit.approval_outcome.as_deref(), Some("host_allowlist"));
 
-        // 2. Host inside a nested child group of an allowlisted parent group also skips approval!
+        // 1b. ...but NEVER bypasses catastrophic commands even on an allowlisted PROD host!
+        let rt_cat = Arc::clone(&rt);
+        let c1_cat_id = c1.id.clone();
+        let res_cat = mk_resolved(vec![h_prod_direct.clone()]);
+        let w_cat = tokio::spawn(async move {
+            let mut ctx = mk_ctx();
+            let res = rt_cat
+                .confirm_write_op(
+                    &c1_cat_id,
+                    "codex",
+                    &["sessions:exec"],
+                    "run_command",
+                    &serde_json::json!({ "command": "rm -rf /tmp/test" }),
+                    &res_cat,
+                    "prod-direct".into(),
+                    Some("s1".into()),
+                    "rm -rf /tmp/test".into(),
+                    Some("rm -rf /tmp/test"),
+                    &mut ctx,
+                )
+                .await;
+            (res, ctx.audit.approval_outcome)
+        });
+        let req_cat = tokio::time::timeout(Duration::from_secs(2), rx_req.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(req_cat.priority, McpApprovalPriority::High);
+        assert!(rt.respond_approval(
+            &req_cat.request_id,
+            McpApprovalDecision {
+                approved: false,
+                granted_scopes: vec![],
+                granted_policy: None,
+                allow_session_prefix: None,
+                trust_client_for_run: false,
+                grant_interactive_lease_secs: None,
+            },
+        ));
+        let (r_cat, cat_outcome) = w_cat.await.unwrap();
+        assert!(r_cat.is_err());
+        assert_eq!(cat_outcome.as_deref(), Some("denied"));
+
+        // 2. Host inside a nested child group of an allowlisted parent group also skips approval for non-catastrophic input!
         let mut ctx2 = mk_ctx();
         let r2 = rt
             .confirm_write_op(
@@ -2972,12 +3024,12 @@ mod tests {
                 "codex",
                 &["sessions:exec"],
                 "send_input",
-                &serde_json::json!({ "data": "reboot\r" }),
+                &serde_json::json!({ "data": "systemctl status nginx\r" }),
                 &mk_resolved(vec![h_prod_child.clone()]),
                 "prod-sub".into(),
                 Some("s2".into()),
-                "reboot".into(),
-                Some("reboot\r"),
+                "systemctl status nginx".into(),
+                Some("systemctl status nginx\r"),
                 &mut ctx2,
             )
             .await;
@@ -3097,6 +3149,181 @@ mod tests {
             }
         ));
         assert!(w_rev.await.unwrap().is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn plan4_tmux_send_keys_requires_high_priority_approval_and_blocks_strict_readonly() {
+        use crate::cluster::ConnectionIdentitySnapshot;
+        use crate::mcp::policy::{
+            McpPolicyDecision, ResolvedMcpTarget, TargetRiskEnv, evaluate_mcp_policy,
+        };
+        use crate::store::entities::{
+            HostEnvironment, HostInput, HostProtectionMode, SshConfigData,
+        };
+
+        let (rt, dir) = make_test_runtime();
+        let mut rx_req = rt.subscribe_approvals();
+
+        let mk_host = |label: &str, addr: &str, prot: HostProtectionMode| {
+            rt.store
+                .save_host(&HostInput {
+                    id: None,
+                    label: label.into(),
+                    group_id: None,
+                    address: addr.into(),
+                    port: 22,
+                    environment: Some(HostEnvironment::Dev),
+                    protection_mode: Some(prot),
+                    ip_version: None,
+                    os_name: None,
+                    is_favorite: false,
+                    notes: None,
+                    owner: None,
+                    purpose: None,
+                    ssh_config: SshConfigData::default(),
+                    password: None,
+                    clear_password: false,
+                    proxy_password: None,
+                    clear_proxy_password: false,
+                    tags: vec![],
+                })
+                .unwrap()
+        };
+
+        let h_allow = mk_host("dev-tmux", "10.0.2.10", HostProtectionMode::Standard);
+        let h_ro = mk_host("ro-tmux", "10.0.2.11", HostProtectionMode::StrictReadonly);
+
+        let client = rt
+            .store
+            .upsert_mcp_client(
+                "codex-tmux",
+                "fp-tmux-1",
+                &["sessions:read".into(), "sessions:exec".into()],
+            )
+            .unwrap();
+        // Put `h_allow` on the client's no-prompt host allowlist.
+        rt.store
+            .patch_mcp_client_policy(
+                &client.id,
+                crate::mcp::store::McpClientPolicyPatch {
+                    auto_approve_host_ids: Some(vec![h_allow.id.clone()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let fresh_client = rt.store.get_mcp_client_by_id(&client.id).unwrap().unwrap();
+
+        let mk_resolved = |h: &crate::store::entities::HostRecord| {
+            let hash = ConnectionIdentitySnapshot::for_host(&rt.store, &h.id)
+                .unwrap()
+                .identity_hash;
+            ResolvedMcpTargets {
+                targets: vec![ResolvedMcpTarget {
+                    host_id: Some(h.id.clone()),
+                    session_id: None,
+                    sftp_id: None,
+                    rule_id: None,
+                    log_id: None,
+                    display_label: h.label.clone(),
+                    env: TargetRiskEnv::from_host_env(h.effective_environment),
+                    protection: h.effective_protection_mode,
+                    is_local: false,
+                    forced_policy: None,
+                    connection_identity_hash: Some(hash),
+                }],
+                host_records: vec![h.clone()],
+                group_path_map: HashMap::new(),
+                group_arg: None,
+                total_matched: 1,
+                explicit_session_ids: vec![],
+                resolved_pf_rule: None,
+            }
+        };
+
+        // 1. Catalog exposes the 3 tmux_* tools and run_command.execMode enum.
+        let tools = rt.tool_catalog();
+        let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(names.contains(&"tmux_list_sessions"));
+        assert!(names.contains(&"tmux_capture_pane"));
+        assert!(names.contains(&"tmux_send_keys"));
+        let run_cmd_schema = tools.iter().find(|t| t.name == "run_command").unwrap();
+        let exec_modes = run_cmd_schema
+            .input_schema
+            .pointer("/properties/execMode/enum")
+            .and_then(|v| v.as_array())
+            .unwrap();
+        assert_eq!(exec_modes.len(), 2);
+
+        // 2. Policy denies `tmux_send_keys` on StrictReadonly host even in Dev.
+        let ro_resolved = mk_resolved(&h_ro);
+        let policy_res = evaluate_mcp_policy(
+            &rt.store,
+            &fresh_client,
+            "tmux_send_keys",
+            &serde_json::json!({ "hostId": h_ro.id, "target": "main:0.0", "keys": "echo hi" }),
+            &ro_resolved,
+        );
+        assert!(matches!(policy_res, McpPolicyDecision::Deny { .. }));
+
+        // 3. Even on an allowlisted Dev host, `tmux_send_keys` MUST NOT auto-approve and MUST
+        //    prompt with High priority (`dangerous = true`, `allow_trust_client = false`).
+        let allow_resolved = mk_resolved(&h_allow);
+        let rt_c = Arc::clone(&rt);
+        let client_id = client.id.clone();
+        let w = tokio::spawn(async move {
+            let mut ctx = ToolCallContext {
+                rpc_deadline: Instant::now() + Duration::from_secs(30),
+                approval_timeout_secs: 30,
+                exec_permit: None,
+                audit: ToolAuditMetadata::default(),
+            };
+            let res = rt_c
+                .confirm_write_op(
+                    &client_id,
+                    "codex-tmux",
+                    &["sessions:exec"],
+                    "tmux_send_keys",
+                    &serde_json::json!({ "hostId": h_allow.id, "target": "main:0.0", "keys": "echo hi" }),
+                    &allow_resolved,
+                    "dev-tmux".into(),
+                    None,
+                    "tmux send-keys -> main:0.0 (7 chars, enter=true)".into(),
+                    None,
+                    &mut ctx,
+                )
+                .await;
+            (res, ctx.audit.approval_outcome)
+        });
+        let req = tokio::time::timeout(Duration::from_secs(2), rx_req.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(req.priority, McpApprovalPriority::High);
+        if let McpApprovalKind::ToolConfirm {
+            dangerous,
+            allow_trust_client,
+            can_grant_interactive_lease,
+            ..
+        } = req.detail
+        {
+            assert!(dangerous);
+            assert!(!allow_trust_client);
+            assert!(!can_grant_interactive_lease);
+        } else {
+            panic!("expected ToolConfirm");
+        }
+        assert!(rt.respond_approval(
+            &req.request_id,
+            McpApprovalDecision {
+                approved: false,
+                ..Default::default()
+            }
+        ));
+        let (res, outcome) = w.await.unwrap();
+        assert!(res.is_err());
+        assert_eq!(outcome.as_deref(), Some("denied"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

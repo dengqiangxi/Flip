@@ -108,7 +108,9 @@ pub fn classify_mcp_tool(tool: &str) -> McpToolAccessClass {
         | "focus_session"
         | "read_session_log"
         | "sftp_list"
-        | "sftp_read_file" => McpToolAccessClass::ExplicitReadonly,
+        | "sftp_read_file"
+        | "tmux_list_sessions"
+        | "tmux_capture_pane" => McpToolAccessClass::ExplicitReadonly,
         "connect_host" | "open_group_split" | "open_sftp" | "resize_session" => {
             McpToolAccessClass::TransportOpenOrResize
         }
@@ -117,6 +119,7 @@ pub fn classify_mcp_tool(tool: &str) -> McpToolAccessClass {
         | "broadcast_command"
         | "send_input"
         | "send_and_expect"
+        | "tmux_send_keys"
         | "sftp_write_file"
         | "sftp_patch_file"
         | "broadcast_sftp_patch"
@@ -879,11 +882,14 @@ pub fn resolve_mcp_targets(
             out.group_path_map = ctx.group_path_map;
             out.total_matched = 1;
         }
-        "open_sftp" => {
+        "open_sftp" | "tmux_list_sessions" | "tmux_capture_pane" | "tmux_send_keys" => {
             let host_id_arg = args.get("hostId").and_then(|v| v.as_str());
             let label_arg = args.get("label").and_then(|v| v.as_str());
             let group_arg = args.get("group").and_then(|v| v.as_str());
-            let reuse_sid_arg = args.get("reuseSessionId").and_then(|v| v.as_str());
+            let reuse_sid_arg = args
+                .get("reuseSessionId")
+                .or_else(|| args.get("sessionId"))
+                .and_then(|v| v.as_str());
             if let Some(rsid) = reuse_sid_arg
                 && let Ok(s) = sessions.get_session(rsid)
                 && s.private_mode

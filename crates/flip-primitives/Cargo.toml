@@ -1,0 +1,16 @@
+[package]
+name = "flip-primitives"
+version.workspace = true
+edition.workspace = true
+license-file = "../../LICENSE"
+repository.workspace = true
+description = "Leaf value types, errors, validators, and safe filesystem primitives shared across flip crates"
+
+[dependencies]
+dirs.workspace = true
+libc.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true

@@ -168,7 +168,7 @@ pub struct SshConnectRequest {
     /// Optional remote `tmux` attachment config (v0.6.0). When set, opens PTY + `exec tmux ...`,
     /// skips Shell Integration & startup snippets, and enables identity-verified auto-reattach.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tmux_attach: Option<crate::tmux::TmuxAttachConfig>,
+    pub tmux_attach: Option<flip_primitives::tmux::TmuxAttachConfig>,
 }
 
 fn default_shell_int() -> bool {

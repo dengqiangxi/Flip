@@ -1073,6 +1073,7 @@ impl Store {
                 ],
             )
             .map_err(|e| FlipError::Storage(e.to_string()))?;
+            let _ = crate::store::clear_tombstone_conn(&conn, "mcp_servers", &id, name);
         }
 
         self.list_mcp_servers()?
@@ -1083,8 +1084,23 @@ impl Store {
 
     pub fn delete_mcp_server(&self, id: &str) -> FlipResult<()> {
         let conn = self.conn_lock();
-        conn.execute("DELETE FROM mcp_servers WHERE id = ?1", params![id])
+        let name: Option<String> = conn
+            .query_row("SELECT name FROM mcp_servers WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()
             .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let deleted = conn
+            .execute("DELETE FROM mcp_servers WHERE id = ?1", params![id])
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        if deleted > 0 {
+            let nkey = name.as_deref().map(str::trim).unwrap_or("");
+            crate::store::record_tombstone_conn(
+                &conn,
+                "mcp_servers",
+                id,
+                nkey,
+                &crate::store::now_iso_utc(),
+            )?;
+        }
         Ok(())
     }
 }

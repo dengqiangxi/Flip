@@ -310,27 +310,7 @@ pub struct MoshConfig {
     pub predict_mode: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TmuxAutoAttachMode {
-    #[default]
-    Off,
-    Prompt,
-    AttachOrCreate,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct TmuxHostConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub binary_path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub socket_name: Option<String>,
-    #[serde(default)]
-    pub auto_attach_mode: TmuxAutoAttachMode,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_session_name: Option<String>,
-}
+pub use flip_primitives::tmux::{TmuxAutoAttachMode, TmuxHostConfig};
 
 /// Non-sensitive SSH config stored in `hosts.ssh_config_json` / `groups.ssh_config_json` (§7.5).
 /// Proxy password is NEVER placed here — it lives in `proxy_password_enc`.
@@ -364,6 +344,8 @@ pub struct SshConfigData {
     pub keepalive_count_max: Option<u32>,
     #[serde(default)]
     pub auto_reconnect: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multiplexing_enabled: Option<bool>,
     #[serde(default)]
     pub env_variables: Vec<(String, String)>,
     #[serde(default)]
@@ -531,6 +513,8 @@ pub struct MergedHostConfig {
     pub keepalive_interval_secs: u32,
     pub keepalive_count_max: u32,
     pub auto_reconnect: bool,
+    #[serde(default = "default_multiplexing_enabled")]
+    pub multiplexing_enabled: bool,
     pub env_variables: Vec<(String, String)>,
     pub charset: Option<String>,
     pub startup_snippet_id: Option<String>,
@@ -544,6 +528,10 @@ pub struct MergedHostConfig {
     pub protection_mode: HostProtectionMode,
     /// Maps field name -> provenance ("host", "group:<label>", "default").
     pub field_sources: BTreeMap<String, String>,
+}
+
+fn default_multiplexing_enabled() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1089,7 +1077,7 @@ impl Store {
             return Err(FlipError::InvalidArgument("group label cannot be empty".into()));
         }
         if let Some(ref tmux_cfg) = input.ssh_config.tmux {
-            crate::tmux::validate_tmux_host_config(tmux_cfg)?;
+            flip_primitives::tmux::validate_tmux_host_config(tmux_cfg)?;
         }
         let id = input.id.clone().unwrap_or_else(new_uuid_v7);
         let parent_id = input
@@ -1223,12 +1211,18 @@ impl Store {
         }
 
         let conn = self.conn.lock().unwrap();
-        load_group_with_governance(&conn, &id)?
-            .ok_or_else(|| FlipError::Storage("failed to reload saved group".into()))
+        let saved = load_group_with_governance(&conn, &id)?
+            .ok_or_else(|| FlipError::Storage("failed to reload saved group".into()))?;
+        let _ = crate::store::clear_tombstone_conn(&conn, "groups", &saved.id, saved.label.trim());
+        Ok(saved)
     }
 
     pub fn delete_group(&self, group_id: &str) -> FlipResult<()> {
         let mut conn = self.conn.lock().unwrap();
+        let label: Option<String> = conn
+            .query_row("SELECT label FROM groups WHERE id = ?1", params![group_id], |r| r.get(0))
+            .optional()
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
         let tx = conn
             .transaction()
             .map_err(|e| FlipError::Storage(e.to_string()))?;
@@ -1237,8 +1231,13 @@ impl Store {
             params![group_id],
         )
         .map_err(|e| FlipError::Storage(e.to_string()))?;
-        tx.execute("DELETE FROM groups WHERE id = ?1", params![group_id])
+        let deleted = tx
+            .execute("DELETE FROM groups WHERE id = ?1", params![group_id])
             .map_err(|e| FlipError::Storage(e.to_string()))?;
+        if deleted > 0 {
+            let nkey = label.as_deref().map(str::trim).unwrap_or("");
+            crate::store::record_tombstone_conn(&tx, "groups", group_id, nkey, &now_iso_utc())?;
+        }
         tx.commit()
             .map_err(|e| FlipError::Storage(e.to_string()))?;
         Ok(())
@@ -1466,7 +1465,7 @@ impl Store {
             ));
         }
         if let Some(ref tmux_cfg) = input.ssh_config.tmux {
-            crate::tmux::validate_tmux_host_config(tmux_cfg)?;
+            flip_primitives::tmux::validate_tmux_host_config(tmux_cfg)?;
         }
         let port = if input.port == 0 { 22 } else { input.port };
         let id = input.id.clone().unwrap_or_else(new_uuid_v7);
@@ -1659,7 +1658,13 @@ impl Store {
             }
         }
 
-        self.get_host(&id)
+        let saved = self.get_host(&id)?;
+        {
+            let conn = self.conn.lock().unwrap();
+            let nkey = crate::store::host_sync_natural_key(&saved.address, saved.port, &saved.label);
+            let _ = crate::store::clear_tombstone_conn(&conn, "hosts", &saved.id, &nkey);
+        }
+        Ok(saved)
     }
 
     pub fn touch_host_last_used(&self, host_id: &str) -> FlipResult<()> {
@@ -1693,6 +1698,14 @@ impl Store {
                 chains.join(", ")
             )));
         }
+        let host_meta: Option<(String, i64, String)> = conn
+            .query_row(
+                "SELECT address, port, label FROM hosts WHERE id = ?1",
+                params![host_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
         let tx = conn
             .transaction()
             .map_err(|e| FlipError::Storage(e.to_string()))?;
@@ -1701,8 +1714,16 @@ impl Store {
             params![host_id],
         )
         .map_err(|e| FlipError::Storage(e.to_string()))?;
-        tx.execute("DELETE FROM hosts WHERE id = ?1", params![host_id])
+        let deleted = tx
+            .execute("DELETE FROM hosts WHERE id = ?1", params![host_id])
             .map_err(|e| FlipError::Storage(e.to_string()))?;
+        if deleted > 0 {
+            let nkey = host_meta
+                .as_ref()
+                .map(|(addr, port, lbl)| crate::store::host_sync_natural_key(addr, *port as u16, lbl))
+                .unwrap_or_default();
+            crate::store::record_tombstone_conn(&tx, "hosts", host_id, &nkey, &now_iso_utc())?;
+        }
         tx.commit()
             .map_err(|e| FlipError::Storage(e.to_string()))?;
         Ok(())
@@ -1842,6 +1863,7 @@ impl Store {
         let keepalive_count_max = merge_opt!(keepalive_count_max, "keepaliveCountMax")
             .unwrap_or(global.keepalive_count_max);
         let auto_reconnect = merge_opt!(auto_reconnect, "autoReconnect").unwrap_or(global.auto_reconnect);
+        let multiplexing_enabled = merge_opt!(multiplexing_enabled, "multiplexingEnabled").unwrap_or(true);
 
         let (has_proxy_password, proxy_password_source_table) = if host.has_proxy_password {
             sources.insert("proxyPassword".into(), "host".into());
@@ -1896,6 +1918,7 @@ impl Store {
             keepalive_interval_secs,
             keepalive_count_max,
             auto_reconnect,
+            multiplexing_enabled,
             env_variables: env_map.into_iter().collect(),
             charset,
             startup_snippet_id,
@@ -2347,13 +2370,27 @@ impl Store {
                 .map_err(|e| FlipError::Storage(e.to_string()))?;
             }
         }
-        self.get_identity(&id)
+        let saved = self.get_identity(&id)?;
+        {
+            let conn = self.conn.lock().unwrap();
+            let _ = crate::store::clear_tombstone_conn(&conn, "identities", &saved.id, saved.label.trim());
+        }
+        Ok(saved)
     }
 
     pub fn delete_identity(&self, id: &str) -> FlipResult<()> {
         let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM identities WHERE id = ?1", params![id])
+        let label: Option<String> = conn
+            .query_row("SELECT label FROM identities WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()
             .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let deleted = conn
+            .execute("DELETE FROM identities WHERE id = ?1", params![id])
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        if deleted > 0 {
+            let nkey = label.as_deref().map(str::trim).unwrap_or("");
+            crate::store::record_tombstone_conn(&conn, "identities", id, nkey, &now_iso_utc())?;
+        }
         Ok(())
     }
 
@@ -2607,8 +2644,35 @@ impl Store {
 
     pub fn delete_ssh_key(&self, id: &str) -> FlipResult<()> {
         let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM ssh_keys WHERE id = ?1", params![id])
+        let meta: Option<(String, Option<String>)> = conn
+            .query_row(
+                "SELECT label, public_key FROM ssh_keys WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
             .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let deleted = conn
+            .execute("DELETE FROM ssh_keys WHERE id = ?1", params![id])
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        if deleted > 0 {
+            let nkey = meta
+                .as_ref()
+                .map(|(lbl, pk)| {
+                    pk.as_deref()
+                        .map(|s| {
+                            let mut parts = s.split_whitespace();
+                            match (parts.next(), parts.next()) {
+                                (Some(a), Some(b)) => format!("{a} {b}"),
+                                _ => s.trim().to_string(),
+                            }
+                        })
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| lbl.trim().to_string())
+                })
+                .unwrap_or_default();
+            crate::store::record_tombstone_conn(&conn, "ssh_keys", id, &nkey, &now_iso_utc())?;
+        }
         Ok(())
     }
 
@@ -2706,7 +2770,7 @@ impl Store {
             fs::create_dir_all(parent)?;
             let _ = set_mode_0700(parent);
         }
-        crate::bundle::write_atomic_0600(dest, pem.as_bytes())?;
+        flip_primitives::paths::write_atomic_0600(dest, pem.as_bytes())?;
         Ok(expanded)
     }
 
@@ -3000,8 +3064,24 @@ impl Store {
 
     pub fn delete_known_host(&self, id: &str) -> FlipResult<()> {
         let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM known_hosts WHERE id = ?1", params![id])
+        let meta: Option<(String, String, String)> = conn
+            .query_row(
+                "SELECT hostnames, marker, public_key FROM known_hosts WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
             .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let deleted = conn
+            .execute("DELETE FROM known_hosts WHERE id = ?1", params![id])
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        if deleted > 0 {
+            let nkey = meta
+                .as_ref()
+                .map(|(h, m, pk)| crate::store::known_host_sync_natural_key(h, m, pk))
+                .unwrap_or_default();
+            crate::store::record_tombstone_conn(&conn, "known_hosts", id, &nkey, &now_iso_utc())?;
+        }
         Ok(())
     }
 
@@ -3104,6 +3184,7 @@ impl Store {
             }
             tx.commit()
                 .map_err(|e| FlipError::Storage(e.to_string()))?;
+            let _ = crate::store::clear_tombstone_conn(&conn, "host_chains", &chain_id, label);
         }
         self.get_host_chain(&chain_id).map_err(|err| match err {
             FlipError::NotFound(_) => FlipError::Storage("failed to reload host chain".into()),
@@ -3161,8 +3242,17 @@ impl Store {
             )));
         }
         let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM host_chains WHERE id = ?1", params![id])
+        let label: Option<String> = conn
+            .query_row("SELECT label FROM host_chains WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()
             .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let deleted = conn
+            .execute("DELETE FROM host_chains WHERE id = ?1", params![id])
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        if deleted > 0 {
+            let nkey = label.as_deref().map(str::trim).unwrap_or("");
+            crate::store::record_tombstone_conn(&conn, "host_chains", id, nkey, &now_iso_utc())?;
+        }
         Ok(())
     }
 
@@ -3196,6 +3286,14 @@ impl Store {
             ],
         )
         .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let nkey = crate::store::pf_rule_sync_natural_key(
+            &rule.rule_type,
+            &rule.bind_address,
+            rule.local_port,
+            rule.target_host.as_deref(),
+            rule.target_port,
+        );
+        let _ = crate::store::clear_tombstone_conn(&conn, "port_forward_rules", &rule.id, &nkey);
         Ok(())
     }
 
@@ -3231,8 +3329,38 @@ impl Store {
 
     pub fn delete_port_forward_rule(&self, id: &str) -> FlipResult<()> {
         let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM port_forward_rules WHERE id = ?1", params![id])
+        let meta: Option<(String, String, i64, Option<String>, Option<i64>)> = conn
+            .query_row(
+                "SELECT type, bind_address, local_port, target_host, target_port FROM port_forward_rules WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
             .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let deleted = conn
+            .execute("DELETE FROM port_forward_rules WHERE id = ?1", params![id])
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        if deleted > 0 {
+            let nkey = meta
+                .as_ref()
+                .map(|(rt, ba, lp, th, tp)| {
+                    crate::store::pf_rule_sync_natural_key(
+                        rt,
+                        ba,
+                        *lp as u16,
+                        th.as_deref(),
+                        tp.map(|p| p as u16),
+                    )
+                })
+                .unwrap_or_default();
+            crate::store::record_tombstone_conn(
+                &conn,
+                "port_forward_rules",
+                id,
+                &nkey,
+                &now_iso_utc(),
+            )?;
+        }
         Ok(())
     }
 
@@ -3369,6 +3497,7 @@ impl Store {
                 )
                 .map_err(|e| FlipError::Storage(e.to_string()))?;
             }
+            let _ = crate::store::clear_tombstone_conn(&conn, "snippets", &id, label);
         }
         self.get_snippet(&id)?
             .ok_or_else(|| FlipError::Storage("failed to reload saved snippet".into()))
@@ -3376,8 +3505,17 @@ impl Store {
 
     pub fn delete_snippet(&self, id: &str) -> FlipResult<()> {
         let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM snippets WHERE id = ?1", params![id])
+        let label: Option<String> = conn
+            .query_row("SELECT label FROM snippets WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()
             .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let deleted = conn
+            .execute("DELETE FROM snippets WHERE id = ?1", params![id])
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        if deleted > 0 {
+            let nkey = label.as_deref().map(str::trim).unwrap_or("");
+            crate::store::record_tombstone_conn(&conn, "snippets", id, nkey, &now_iso_utc())?;
+        }
         Ok(())
     }
 

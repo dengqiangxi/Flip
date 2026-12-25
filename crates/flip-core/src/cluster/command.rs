@@ -6,56 +6,7 @@
 //! It MUST NEVER be used to classify command safety, exempt approvals, infer read-only behavior,
 //! or make security/governance decisions.
 
-use serde::{Deserialize, Serialize};
-
-/// Supported visualization lenses for multi-host cluster output.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ClusterLensKind {
-    DiskUsage,
-    DockerPs,
-    KubectlPods,
-    KubectlResources,
-    SystemctlServices,
-    ListeningPorts,
-    MemoryUsage,
-    ProcessList,
-    JsonDocument,
-    JournalctlLogs,
-    OpenFiles,
-    GitStatus,
-    GitLog,
-    GitDiff,
-    TerraformPlan,
-    HelmReleases,
-    NetworkDiag,
-    Custom,
-}
-
-impl ClusterLensKind {
-    pub fn title(self) -> &'static str {
-        match self {
-            ClusterLensKind::DiskUsage => "Disk Usage (df)",
-            ClusterLensKind::DockerPs => "Containers (docker ps)",
-            ClusterLensKind::KubectlPods => "Kubernetes Pods",
-            ClusterLensKind::KubectlResources => "Kubernetes Resources",
-            ClusterLensKind::SystemctlServices => "Systemd Services",
-            ClusterLensKind::ListeningPorts => "Listening Ports (ss)",
-            ClusterLensKind::MemoryUsage => "Memory Usage (free)",
-            ClusterLensKind::ProcessList => "Process List (ps)",
-            ClusterLensKind::JsonDocument => "JSON Data",
-            ClusterLensKind::JournalctlLogs => "Systemd Journal (journalctl)",
-            ClusterLensKind::OpenFiles => "Open Files / Sockets (lsof)",
-            ClusterLensKind::GitStatus => "Git Status",
-            ClusterLensKind::GitLog => "Git Log",
-            ClusterLensKind::GitDiff => "Git Diff",
-            ClusterLensKind::TerraformPlan => "Terraform Plan",
-            ClusterLensKind::HelmReleases => "Helm Releases",
-            ClusterLensKind::NetworkDiag => "Network Diagnostics (ping / dig)",
-            ClusterLensKind::Custom => "Custom Lens",
-        }
-    }
-}
+pub use flip_primitives::lens::ClusterLensKind;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedSimpleCommand {

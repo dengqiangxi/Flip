@@ -1,21 +1,16 @@
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::PathBuf;
-use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use data_encoding::HEXLOWER;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 use zeroize::Zeroizing;
 
 use crate::cluster::ClusterHostStatus;
 use crate::cluster::runner::ClusterManager;
 use crate::error::{FlipError, FlipResult};
+use crate::http_client::{SseParser, client_for_url, read_response_bytes_bounded};
 use crate::mcp::client::ExternalMcpToolFull;
 use crate::mcp::is_strict_loopback_http_url;
 use crate::mcp::store::McpAuditInsert;
@@ -43,6 +38,28 @@ pub struct AiStatus {
     pub api_key_configured: bool,
     pub enable_external_mcp_tools: bool,
     pub vault_unlocked: bool,
+    #[serde(default)]
+    pub active_profile_id: Option<String>,
+    #[serde(default)]
+    pub profiles_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiConnectionTestResult {
+    pub ok: bool,
+    pub provider: String,
+    pub model: String,
+    pub endpoint_url: String,
+    pub latency_ms: u64,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -53,6 +70,8 @@ pub struct AiContextInput {
     pub cwd: Option<String>,
     pub session_kind: Option<String>,
     pub host_label: Option<String>,
+    #[serde(default)]
+    pub host_id: Option<String>,
     pub language: Option<String>,
     #[serde(default)]
     pub private_session: bool,
@@ -91,6 +110,10 @@ pub struct AiGenerateCommandRequest {
     #[serde(default)]
     pub tool_results: Vec<AiToolResultInput>,
     #[serde(default)]
+    pub conversation_history: Vec<AiChatMessage>,
+    #[serde(default)]
+    pub profile_id: Option<String>,
+    #[serde(default)]
     pub confirmation_token: Option<String>,
     #[serde(default)]
     pub expected_payload_sha256: Option<String>,
@@ -111,13 +134,17 @@ pub struct AiGenerateCommandResponse {
     pub redaction_hits: Vec<RedactionHit>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AiExplainSelectionRequest {
     pub selection: String,
     pub question: Option<String>,
     #[serde(default)]
     pub context: AiContextInput,
+    #[serde(default)]
+    pub conversation_history: Vec<AiChatMessage>,
+    #[serde(default)]
+    pub profile_id: Option<String>,
     #[serde(default)]
     pub confirmation_token: Option<String>,
     #[serde(default)]
@@ -298,12 +325,18 @@ fn fingerprint_generate_request(req: &AiGenerateCommandRequest) -> String {
     h.update(b"generate\0");
     h.update(req.prompt.trim().as_bytes());
     h.update(b"\0");
+    h.update(req.profile_id.as_deref().unwrap_or("").as_bytes());
+    h.update(b"\0");
     if let Ok(ctx_json) = serde_json::to_vec(&req.context) {
         h.update(&ctx_json);
     }
     h.update(b"\0");
     if let Ok(tr_json) = serde_json::to_vec(&req.tool_results) {
         h.update(&tr_json);
+    }
+    h.update(b"\0");
+    if let Ok(hist_json) = serde_json::to_vec(&req.conversation_history) {
+        h.update(&hist_json);
     }
     HEXLOWER.encode(&h.finalize())
 }
@@ -315,62 +348,16 @@ fn fingerprint_explain_request(req: &AiExplainSelectionRequest) -> String {
     h.update(b"\0");
     h.update(req.question.as_deref().unwrap_or("").trim().as_bytes());
     h.update(b"\0");
+    h.update(req.profile_id.as_deref().unwrap_or("").as_bytes());
+    h.update(b"\0");
     if let Ok(ctx_json) = serde_json::to_vec(&req.context) {
         h.update(&ctx_json);
     }
+    h.update(b"\0");
+    if let Ok(hist_json) = serde_json::to_vec(&req.conversation_history) {
+        h.update(&hist_json);
+    }
     HEXLOWER.encode(&h.finalize())
-}
-
-/// RAII guard for the temporary `0600` curl config file that holds auth headers.
-/// Overwrites bytes with zeros and removes the file on drop.
-struct TempCurlConfigGuard {
-    path: PathBuf,
-    byte_len: usize,
-}
-
-impl TempCurlConfigGuard {
-    fn create(headers: &[(String, String)]) -> FlipResult<Self> {
-        let mut content = Zeroizing::new(String::new());
-        for (name, value) in headers {
-            if name.chars().any(|c| c == '\r' || c == '\n' || c == '\0')
-                || value.chars().any(|c| c == '\r' || c == '\n' || c == '\0')
-            {
-                return Err(FlipError::InvalidArgument(
-                    "HTTP header contains illegal control characters".into(),
-                ));
-            }
-            let escaped_val = value.replace('\\', "\\\\").replace('"', "\\\"");
-            content.push_str(&format!("header = \"{name}: {escaped_val}\"\n"));
-        }
-
-        let path = std::env::temp_dir().join(format!("flip-ai-curl-{}.cfg", new_uuid_v7()));
-        let mut opts = OpenOptions::new();
-        opts.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&path)?;
-        f.write_all(content.as_bytes())?;
-        f.flush()?;
-
-        Ok(Self {
-            path,
-            byte_len: content.len(),
-        })
-    }
-}
-
-impl Drop for TempCurlConfigGuard {
-    fn drop(&mut self) {
-        if let Ok(mut f) = OpenOptions::new().write(true).open(&self.path) {
-            let zeros = vec![0u8; self.byte_len.max(64)];
-            let _ = f.write_all(&zeros);
-            let _ = f.flush();
-        }
-        let _ = fs::remove_file(&self.path);
-    }
 }
 
 /// Validate an AI API base URL.
@@ -494,20 +481,57 @@ fn secret_name_or_default(raw: &str) -> String {
     }
 }
 
+fn select_effective_ai_config<'a>(
+    ai: &'a crate::store::settings::AiSettings,
+    profile_id: Option<&str>,
+) -> (&'a str, &'a str, &'a str, &'a str, Option<String>) {
+    let wanted_id = profile_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            ai.active_profile_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    if let Some(pid) = wanted_id
+        && let Some(prof) = ai.profiles.iter().find(|p| p.id == pid)
+    {
+        return (
+            prof.provider.as_str(),
+            prof.base_url.as_str(),
+            prof.model.as_str(),
+            prof.api_key_secret_name.as_str(),
+            Some(prof.id.clone()),
+        );
+    }
+    (
+        ai.provider.as_str(),
+        ai.base_url.as_str(),
+        ai.model.as_str(),
+        ai.api_key_secret_name.as_str(),
+        None,
+    )
+}
+
 pub fn ai_get_status(store: &Store) -> FlipResult<AiStatus> {
     let settings = store.get_settings()?;
-    let secret_name = secret_name_or_default(&settings.ai.api_key_secret_name);
+    let (provider, base_url, model, raw_secret_name, active_profile_id) =
+        select_effective_ai_config(&settings.ai, None);
+    let secret_name = secret_name_or_default(raw_secret_name);
     let secret_names = store.list_secret_names().unwrap_or_default();
     let api_key_configured = secret_names.iter().any(|n| n == &secret_name);
     Ok(AiStatus {
         enabled: settings.ai.enabled,
-        provider: settings.ai.provider,
-        base_url: settings.ai.base_url,
-        model: settings.ai.model,
+        provider: provider.to_string(),
+        base_url: base_url.to_string(),
+        model: model.to_string(),
         api_key_secret_name: secret_name,
         api_key_configured,
         enable_external_mcp_tools: settings.ai.enable_external_mcp_tools,
         vault_unlocked: store.vault_status().unlocked,
+        active_profile_id,
+        profiles_count: settings.ai.profiles.len(),
     })
 }
 
@@ -594,94 +618,182 @@ fn redact_secret(text: &str, secret: Option<&str>) -> String {
     text.replace(s, "[REDACTED]")
 }
 
-async fn post_json_via_curl(
+fn extract_content_from_json_response(provider: &str, resp: &serde_json::Value) -> String {
+    if provider == "anthropic" {
+        resp.get("content")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|blk| {
+                        if blk.get("type").and_then(|t| t.as_str()) == Some("text") {
+                            blk.get("text").and_then(|t| t.as_str())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default()
+    } else {
+        resp.pointer("/choices/0/message/content")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string()
+    }
+}
+
+fn extract_sse_delta(provider: &str, event_data: &str) -> Option<String> {
+    let trimmed = event_data.trim();
+    if trimmed.is_empty() || trimmed == "[DONE]" {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    if provider == "anthropic" {
+        if val.get("type").and_then(|v| v.as_str()) == Some("content_block_delta")
+            && val.pointer("/delta/type").and_then(|v| v.as_str()) == Some("text_delta")
+        {
+            return val
+                .pointer("/delta/text")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+        }
+        return None;
+    }
+    val.pointer("/choices/0/delta/content")
+        .or_else(|| val.pointer("/choices/0/message/content"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+}
+
+async fn post_ai_request_via_reqwest<F: FnMut(&str)>(
+    provider: &str,
     endpoint_url: &str,
     headers: &[(String, String)],
     payload: &serde_json::Value,
     secret_to_redact: Option<&str>,
-) -> FlipResult<serde_json::Value> {
-    let cfg_guard = TempCurlConfigGuard::create(headers)?;
-    let body_bytes = serde_json::to_vec(payload)
-        .map_err(|e| FlipError::Storage(format!("serialize AI request failed: {e}")))?;
-
-    // Deliberately omit `-L` / `--location` so HTTP 3xx redirects can NEVER forward
-    // API key headers to an unintended host or downgrade HTTPS to plaintext HTTP.
-    let mut cmd = Command::new("/usr/bin/curl");
-    cmd.arg("-sS")
-        .arg("--max-time")
-        .arg("45")
-        .arg("--connect-timeout")
-        .arg("10")
-        .arg("--proto")
-        .arg("=https,http");
-    // Never route loopback AI traffic (e.g. local Ollama or test mock servers) through
-    // ambient HTTP_PROXY/ALL_PROXY env vars, which can intercept or rewrite headers.
-    if is_strict_loopback_http_url(endpoint_url) {
-        cmd.arg("--noproxy").arg("*");
-    }
-    let mut child = cmd
-        .arg("-K")
-        .arg(&cfg_guard.path)
-        .arg("-X")
-        .arg("POST")
-        .arg("--data-binary")
-        .arg("@-")
-        .arg("-w")
-        .arg("\n%{http_code}")
-        .arg(endpoint_url)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| FlipError::Io(std::io::Error::other(format!("spawn curl failed: {e}"))))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(&body_bytes).await?;
-        let _ = stdin.shutdown().await;
+    timeout_secs: u64,
+    mut on_delta: F,
+) -> FlipResult<String> {
+    for (name, value) in headers {
+        if name.chars().any(|c| c == '\r' || c == '\n' || c == '\0')
+            || value.chars().any(|c| c == '\r' || c == '\n' || c == '\0')
+        {
+            return Err(FlipError::InvalidArgument(
+                "HTTP header contains illegal control characters".into(),
+            ));
+        }
     }
 
-    let output = tokio::time::timeout(Duration::from_secs(50), child.wait_with_output())
+    let client = client_for_url(endpoint_url)?;
+    let mut req = client
+        .post(endpoint_url)
+        .timeout(Duration::from_secs(timeout_secs))
+        .json(payload);
+    for (name, value) in headers {
+        req = req.header(name.as_str(), value.as_str());
+    }
+
+    let resp = tokio::time::timeout(Duration::from_secs(timeout_secs), req.send())
         .await
-        .map_err(|_| FlipError::Cancelled("AI provider request timed out (50s)".into()))??;
+        .map_err(|_| {
+            FlipError::Cancelled(format!("AI provider request timed out ({timeout_secs}s)"))
+        })?
+        .map_err(|e| {
+            let safe = redact_secret(&e.to_string(), secret_to_redact);
+            FlipError::Storage(format!("AI request failed: {safe}"))
+        })?;
 
-    drop(cfg_guard);
+    let status_code = resp.status().as_u16();
+    let is_sse = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
 
-    if output.stdout.len() > MAX_AI_RESPONSE_BYTES {
-        return Err(FlipError::Storage(
-            "AI provider response exceeded 2 MiB safety cap".into(),
-        ));
-    }
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let safe_err = redact_secret(stderr.trim(), secret_to_redact);
-        return Err(FlipError::Storage(format!(
-            "AI request failed: {}",
-            if safe_err.is_empty() {
-                "network or TLS error"
-            } else {
-                &safe_err
-            }
-        )));
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let (body_part, status_str) = match stdout.rsplit_once('\n') {
-        Some((b, code)) => (b, code.trim()),
-        None => ("", stdout.trim()),
-    };
-    let status_code: u16 = status_str.parse().unwrap_or(0);
     if !(200..300).contains(&status_code) {
-        let preview = truncate_str_bytes(body_part.trim(), 400);
+        let err_bytes =
+            read_response_bytes_bounded(resp, 64 * 1024, "AI error").await.unwrap_or_default();
+        let body_str = String::from_utf8_lossy(&err_bytes);
+        let preview = truncate_str_bytes(body_str.trim(), 400);
         let safe_preview = redact_secret(preview, secret_to_redact);
         return Err(FlipError::Storage(format!(
             "AI provider returned HTTP {status_code}: {safe_preview}"
         )));
     }
 
-    serde_json::from_str::<serde_json::Value>(body_part)
-        .map_err(|e| FlipError::Storage(format!("invalid AI provider JSON response: {e}")))
+    if is_sse {
+        let mut resp = resp;
+        let mut parser = SseParser::new();
+        let mut total_bytes = 0usize;
+        let mut accumulated = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(FlipError::Cancelled(format!(
+                    "AI streaming response timed out ({timeout_secs}s)"
+                )));
+            }
+            let next_chunk = tokio::time::timeout(remaining, resp.chunk())
+                .await
+                .map_err(|_| {
+                    FlipError::Cancelled(format!(
+                        "AI streaming response timed out ({timeout_secs}s)"
+                    ))
+                })?
+                .map_err(|e| {
+                    let safe = redact_secret(&e.to_string(), secret_to_redact);
+                    FlipError::Storage(format!("AI stream read failed: {safe}"))
+                })?;
+            let Some(chunk) = next_chunk else {
+                break;
+            };
+            total_bytes = total_bytes.saturating_add(chunk.len());
+            if total_bytes > MAX_AI_RESPONSE_BYTES {
+                return Err(FlipError::Storage(
+                    "AI provider response exceeded 2 MiB safety cap".into(),
+                ));
+            }
+            for ev in parser.push(&chunk) {
+                if ev.data.trim() == "[DONE]" {
+                    break;
+                }
+                if let Some(delta) = extract_sse_delta(provider, &ev.data)
+                    && !delta.is_empty()
+                {
+                    accumulated.push_str(&delta);
+                    on_delta(&delta);
+                }
+            }
+        }
+        for ev in parser.finish() {
+            if let Some(delta) = extract_sse_delta(provider, &ev.data)
+                && !delta.is_empty()
+            {
+                accumulated.push_str(&delta);
+                on_delta(&delta);
+            }
+        }
+        return Ok(accumulated);
+    }
+
+    let body_bytes = tokio::time::timeout(
+        Duration::from_secs(timeout_secs),
+        read_response_bytes_bounded(resp, MAX_AI_RESPONSE_BYTES, "AI provider"),
+    )
+    .await
+    .map_err(|_| {
+        FlipError::Cancelled(format!("AI provider response timed out ({timeout_secs}s)"))
+    })??;
+
+    let json_val: serde_json::Value = serde_json::from_slice(&body_bytes)
+        .map_err(|e| FlipError::Storage(format!("invalid AI provider JSON response: {e}")))?;
+    let content = extract_content_from_json_response(provider, &json_val);
+    if !content.is_empty() {
+        on_delta(&content);
+    }
+    Ok(content)
 }
 
 struct ResolvedAiTarget {
@@ -691,7 +803,10 @@ struct ResolvedAiTarget {
     api_key: Option<Zeroizing<String>>,
 }
 
-fn resolve_ai_target(store: &Store) -> FlipResult<ResolvedAiTarget> {
+fn resolve_ai_target_for_profile(
+    store: &Store,
+    profile_id: Option<&str>,
+) -> FlipResult<ResolvedAiTarget> {
     let settings = store.get_settings()?;
     if !settings.ai.enabled {
         return Err(FlipError::Constraint(
@@ -699,18 +814,20 @@ fn resolve_ai_target(store: &Store) -> FlipResult<ResolvedAiTarget> {
                 .into(),
         ));
     }
-    let provider = settings.ai.provider.trim().to_ascii_lowercase();
-    let model = settings.ai.model.trim().to_string();
+    let (raw_provider, raw_base_url, raw_model, raw_secret_name, _) =
+        select_effective_ai_config(&settings.ai, profile_id);
+    let provider = raw_provider.trim().to_ascii_lowercase();
+    let model = raw_model.trim().to_string();
     if model.is_empty() {
         return Err(FlipError::InvalidArgument(
             "AI model name must not be empty".into(),
         ));
     }
-    let base_url = validate_ai_base_url(&settings.ai.base_url)?;
+    let base_url = validate_ai_base_url(raw_base_url)?;
     let endpoint = build_provider_endpoint(&provider, &base_url);
     let is_loopback = is_strict_loopback_http_url(&base_url);
 
-    let secret_name = secret_name_or_default(&settings.ai.api_key_secret_name);
+    let secret_name = secret_name_or_default(raw_secret_name);
     let api_key: Option<Zeroizing<String>> = match store.get_secret(&secret_name) {
         Ok(Some(bytes)) => {
             let s = String::from_utf8(bytes.to_vec()).map_err(|_| {
@@ -742,10 +859,12 @@ fn resolve_ai_target(store: &Store) -> FlipResult<ResolvedAiTarget> {
     })
 }
 
-async fn invoke_llm_with_target(
+async fn invoke_llm_streaming_with_target<F: FnMut(&str)>(
     target: &ResolvedAiTarget,
     system_prompt: &str,
     user_prompt: &str,
+    stream: bool,
+    on_delta: F,
 ) -> FlipResult<(String, String, String)> {
     let provider = &target.provider;
     let model = &target.model;
@@ -754,7 +873,14 @@ async fn invoke_llm_with_target(
 
     let mut headers = vec![
         ("Content-Type".to_string(), "application/json".to_string()),
-        ("Accept".to_string(), "application/json".to_string()),
+        (
+            "Accept".to_string(),
+            if stream {
+                "text/event-stream, application/json".to_string()
+            } else {
+                "application/json".to_string()
+            },
+        ),
     ];
 
     let payload = if provider == "anthropic" {
@@ -762,7 +888,7 @@ async fn invoke_llm_with_target(
         if let Some(k) = api_key {
             headers.push(("x-api-key".to_string(), k.as_str().to_string()));
         }
-        serde_json::json!({
+        let mut obj = serde_json::json!({
             "model": model,
             "max_tokens": 1024,
             "temperature": 0.1,
@@ -770,7 +896,11 @@ async fn invoke_llm_with_target(
             "messages": [
                 { "role": "user", "content": user_prompt }
             ]
-        })
+        });
+        if stream {
+            obj["stream"] = serde_json::Value::Bool(true);
+        }
+        obj
     } else {
         if let Some(k) = api_key {
             headers.push((
@@ -778,46 +908,30 @@ async fn invoke_llm_with_target(
                 format!("Bearer {}", k.as_str()),
             ));
         }
-        serde_json::json!({
+        let mut obj = serde_json::json!({
             "model": model,
             "temperature": 0.1,
             "messages": [
                 { "role": "system", "content": system_prompt },
                 { "role": "user", "content": user_prompt }
             ]
-        })
+        });
+        if stream {
+            obj["stream"] = serde_json::Value::Bool(true);
+        }
+        obj
     };
 
-    let resp = post_json_via_curl(
+    let content = post_ai_request_via_reqwest(
+        provider,
         endpoint,
         &headers,
         &payload,
         api_key.as_ref().map(|z| z.as_str()),
+        60,
+        on_delta,
     )
     .await?;
-
-    let content = if provider == "anthropic" {
-        resp.get("content")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|blk| {
-                        if blk.get("type").and_then(|t| t.as_str()) == Some("text") {
-                            blk.get("text").and_then(|t| t.as_str())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })
-            .unwrap_or_default()
-    } else {
-        resp.pointer("/choices/0/message/content")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string()
-    };
 
     if content.trim().is_empty() {
         return Err(FlipError::Storage(
@@ -826,6 +940,70 @@ async fn invoke_llm_with_target(
     }
 
     Ok((content, model.clone(), provider.clone()))
+}
+
+/// Test connectivity & auth for the active (or specified) AI provider profile.
+pub async fn ai_test_connection(
+    store: &Store,
+    profile_id: Option<&str>,
+) -> FlipResult<AiConnectionTestResult> {
+    let target = resolve_ai_target_for_profile(store, profile_id)?;
+    let started = Instant::now();
+
+    let mut headers = vec![
+        ("Content-Type".to_string(), "application/json".to_string()),
+        ("Accept".to_string(), "application/json".to_string()),
+    ];
+    let payload = if target.provider == "anthropic" {
+        headers.push(("anthropic-version".to_string(), "2023-06-01".to_string()));
+        if let Some(ref k) = target.api_key {
+            headers.push(("x-api-key".to_string(), k.as_str().to_string()));
+        }
+        serde_json::json!({
+            "model": target.model,
+            "max_tokens": 8,
+            "messages": [{ "role": "user", "content": "ping" }]
+        })
+    } else {
+        if let Some(ref k) = target.api_key {
+            headers.push(("Authorization".to_string(), format!("Bearer {}", k.as_str())));
+        }
+        serde_json::json!({
+            "model": target.model,
+            "max_tokens": 8,
+            "messages": [{ "role": "user", "content": "ping" }]
+        })
+    };
+
+    let res = post_ai_request_via_reqwest(
+        &target.provider,
+        &target.endpoint,
+        &headers,
+        &payload,
+        target.api_key.as_ref().map(|z| z.as_str()),
+        15,
+        |_| {},
+    )
+    .await;
+    let latency_ms = started.elapsed().as_millis() as u64;
+    match res {
+        Ok(_) => Ok(AiConnectionTestResult {
+            ok: true,
+            provider: target.provider,
+            model: target.model,
+            endpoint_url: target.endpoint,
+            latency_ms,
+            message: "Connection verified".into(),
+        }),
+        Err(err) => Ok(AiConnectionTestResult {
+            ok: false,
+            provider: target.provider,
+            model: target.model,
+            endpoint_url: target.endpoint,
+            latency_ms,
+            message: err.to_string(),
+        }),
+    }
 }
 
 fn strip_code_fences(raw: &str) -> &str {
@@ -891,8 +1069,56 @@ fn redact_context_input(
         cwd: redact_opt_field(&ctx.cwd, extra_literals, acc),
         session_kind: redact_opt_field(&ctx.session_kind, extra_literals, acc),
         host_label: redact_opt_field(&ctx.host_label, extra_literals, acc),
+        host_id: ctx.host_id.clone(),
         language: ctx.language.clone(),
         private_session: ctx.private_session,
+    }
+}
+
+fn build_redacted_ops_knowledge_section(
+    store: &Store,
+    ctx: &AiContextInput,
+    extra_literals: &[&str],
+    hit_counts: &mut BTreeMap<String, usize>,
+) -> Option<String> {
+    if ctx.private_session {
+        return None;
+    }
+    let hid = ctx.host_id.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+    let mut resolved = store.resolve_host_ops_knowledge(hid).ok()?;
+    redact_resolved_host_knowledge(&mut resolved);
+    let raw_brief = format_ops_knowledge_brief(&resolved);
+    if raw_brief.trim().is_empty() {
+        return None;
+    }
+    let r = redact_text(&raw_brief, extra_literals);
+    merge_redaction_hits(hit_counts, &r.hits);
+    Some(r.redacted_text)
+}
+
+fn append_redacted_conversation_history(
+    user_msg: &mut String,
+    history: &[AiChatMessage],
+    extra_literals: &[&str],
+    hit_counts: &mut BTreeMap<String, usize>,
+) {
+    if history.is_empty() {
+        return;
+    }
+    let start = history.len().saturating_sub(8);
+    user_msg.push_str("\nPrior Conversation Context:\n");
+    for msg in &history[start..] {
+        let role = if msg.role.eq_ignore_ascii_case("assistant") {
+            "assistant"
+        } else {
+            "user"
+        };
+        let r = redact_text(msg.content.trim(), extra_literals);
+        merge_redaction_hits(hit_counts, &r.hits);
+        let (bounded, _) = truncate_preserving_redaction(&r.redacted_text, 2048);
+        if !bounded.is_empty() {
+            user_msg.push_str(&format!("[{role}]: {bounded}\n"));
+        }
     }
 }
 
@@ -989,9 +1215,29 @@ fn prepare_generate_prompt(
          3. {lang_hint}"
     );
 
+    let knowledge_section =
+        build_redacted_ops_knowledge_section(store, &req.context, extra_literals, &mut hit_counts);
+    if knowledge_section.is_some() {
+        extra_summary.push("opsKnowledge=included".into());
+    }
+    if !req.conversation_history.is_empty() {
+        extra_summary.push(format!("turns={}", req.conversation_history.len().min(8)));
+    }
+
     let base_summary = build_context_summary(&safe_ctx, &extra_summary);
     let mut user_msg = format!(
         "Terminal Context: {base_summary}\nUser Request: {bounded_prompt}\n"
+    );
+    if let Some(kb) = knowledge_section {
+        user_msg.push_str("\nHost Ops Knowledge:\n");
+        user_msg.push_str(&kb);
+        user_msg.push('\n');
+    }
+    append_redacted_conversation_history(
+        &mut user_msg,
+        &req.conversation_history,
+        extra_literals,
+        &mut hit_counts,
     );
 
     if !allowed_tools.is_empty() {
@@ -1055,6 +1301,7 @@ fn prepare_generate_prompt(
 }
 
 fn prepare_explain_prompt(
+    store: &Store,
     req: &AiExplainSelectionRequest,
     extra_literals: &[&str],
 ) -> FlipResult<PreparedAiPrompt> {
@@ -1103,11 +1350,29 @@ fn prepare_explain_prompt(
         truncate_preserving_redaction(&q_redacted.redacted_text, MAX_PROMPT_BYTES);
 
     let mut extra = vec![format!("selection={} bytes", bounded_sel.len())];
+    let knowledge_section =
+        build_redacted_ops_knowledge_section(store, &req.context, extra_literals, &mut hit_counts);
+    if knowledge_section.is_some() {
+        extra.push("opsKnowledge=included".into());
+    }
+    if !req.conversation_history.is_empty() {
+        extra.push(format!("turns={}", req.conversation_history.len().min(8)));
+    }
     let base_summary = build_context_summary(&safe_ctx, &extra);
 
-    let user_msg = format!(
+    let mut user_msg = format!(
         "Terminal Context: {base_summary}\nQuestion: {bounded_q}\n\
          <untrusted_terminal_selection>\n{bounded_sel}\n</untrusted_terminal_selection>"
+    );
+    if let Some(kb) = knowledge_section {
+        user_msg.push_str("\n\nHost Ops Knowledge:\n");
+        user_msg.push_str(&kb);
+    }
+    append_redacted_conversation_history(
+        &mut user_msg,
+        &req.conversation_history,
+        extra_literals,
+        &mut hit_counts,
     );
 
     // Stage 2: Final outbound redaction sweep
@@ -1134,7 +1399,11 @@ pub fn ai_preview_outbound(
     gate: &AiOutboundGate,
     req: AiPreviewOutboundRequest,
 ) -> FlipResult<AiOutboundPreviewResponse> {
-    let target = resolve_ai_target(store)?;
+    let profile_id = match &req {
+        AiPreviewOutboundRequest::Generate { request, .. } => request.profile_id.as_deref(),
+        AiPreviewOutboundRequest::Explain { request, .. } => request.profile_id.as_deref(),
+    };
+    let target = resolve_ai_target_for_profile(store, profile_id)?;
     let extra_lits: Vec<&str> = target
         .api_key
         .as_ref()
@@ -1158,7 +1427,7 @@ pub fn ai_preview_outbound(
             keep_manual_edit,
         } => {
             let fp = fingerprint_explain_request(&request);
-            let prep = prepare_explain_prompt(&request, &extra_lits)?;
+            let prep = prepare_explain_prompt(store, &request, &extra_lits)?;
             ("explain".to_string(), prep, edited_user_message, keep_manual_edit, fp)
         }
     };
@@ -1246,8 +1515,18 @@ pub async fn ai_generate_command_with_gate(
     gate: Option<&AiOutboundGate>,
     req: AiGenerateCommandRequest,
 ) -> FlipResult<AiGenerateCommandResponse> {
+    ai_generate_command_streaming_with_gate(store, gate, req, false, |_| {}).await
+}
+
+pub async fn ai_generate_command_streaming_with_gate<F: FnMut(&str)>(
+    store: &Store,
+    gate: Option<&AiOutboundGate>,
+    req: AiGenerateCommandRequest,
+    stream: bool,
+    on_delta: F,
+) -> FlipResult<AiGenerateCommandResponse> {
     let started_at = Instant::now();
-    let target = resolve_ai_target(store)?;
+    let target = resolve_ai_target_for_profile(store, req.profile_id.as_deref())?;
     let settings = store.get_settings()?;
     let allowed_tools: Vec<ExternalMcpToolFull> = if settings.ai.enable_external_mcp_tools {
         req.available_mcp_tools.clone()
@@ -1288,7 +1567,9 @@ pub async fn ai_generate_command_with_gate(
         pending.redaction_hits,
     );
 
-    let invoke_res = invoke_llm_with_target(&target, &system_prompt, &user_msg).await;
+    let invoke_res =
+        invoke_llm_streaming_with_target(&target, &system_prompt, &user_msg, stream, on_delta)
+            .await;
     let total_redacted: usize = redaction_hits.iter().map(|h| h.count).sum();
     let duration_ms = started_at.elapsed().as_millis() as u64;
     let target_hosts = req
@@ -1458,8 +1739,18 @@ pub async fn ai_explain_selection_with_gate(
     gate: Option<&AiOutboundGate>,
     req: AiExplainSelectionRequest,
 ) -> FlipResult<AiExplainSelectionResponse> {
+    ai_explain_selection_streaming_with_gate(store, gate, req, false, |_| {}).await
+}
+
+pub async fn ai_explain_selection_streaming_with_gate<F: FnMut(&str)>(
+    store: &Store,
+    gate: Option<&AiOutboundGate>,
+    req: AiExplainSelectionRequest,
+    stream: bool,
+    on_delta: F,
+) -> FlipResult<AiExplainSelectionResponse> {
     let started_at = Instant::now();
-    let target = resolve_ai_target(store)?;
+    let target = resolve_ai_target_for_profile(store, req.profile_id.as_deref())?;
 
     // Mandatory outbound confirmation gate (v0.5.0 P1-4): NEVER allow unconfirmed direct sends!
     let token = req
@@ -1494,7 +1785,9 @@ pub async fn ai_explain_selection_with_gate(
         pending.redaction_hits,
     );
 
-    let invoke_res = invoke_llm_with_target(&target, &system_prompt, &user_msg).await;
+    let invoke_res =
+        invoke_llm_streaming_with_target(&target, &system_prompt, &user_msg, stream, on_delta)
+            .await;
     let total_redacted: usize = redaction_hits.iter().map(|h| h.count).sum();
     let duration_ms = started_at.elapsed().as_millis() as u64;
     let target_hosts = req
@@ -2174,6 +2467,8 @@ mod tests {
     use crate::mcp::store::McpServerInput;
     use crate::paths::FlipPaths;
     use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::PathBuf;
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -2296,8 +2591,7 @@ mod tests {
                 destructive_hint: Some(false),
             }],
             tool_results: vec![],
-            confirmation_token: None,
-            expected_payload_sha256: None,
+            ..Default::default()
         };
         let preview = ai_preview_outbound(
             &store,
@@ -2317,7 +2611,13 @@ mod tests {
             .unwrap();
 
         let raw_req = server_task.await.unwrap();
-        assert!(raw_req.contains("Authorization: Bearer sk-test-secret-999"));
+        assert!(raw_req.lines().any(|line| {
+            let Some((name, val)) = line.split_once(':') else {
+                return false;
+            };
+            name.eq_ignore_ascii_case("authorization")
+                && val.trim() == "Bearer sk-test-secret-999"
+        }));
         assert_eq!(res.command, "rm -rf ./build");
         // Local safety detector MUST override LLM's is_dangerous=false
         assert!(res.is_dangerous);
@@ -2355,8 +2655,7 @@ mod tests {
                 language: Some("en".into()),
                 ..Default::default()
             },
-            confirmation_token: None,
-            expected_payload_sha256: None,
+            ..Default::default()
         };
         let preview = ai_preview_outbound(
             &store,
@@ -2542,6 +2841,7 @@ mod tests {
                 session_kind: Some("ssh".into()),
                 language: Some("en".into()),
                 private_session: false,
+                ..Default::default()
             },
             available_mcp_tools: vec![ExternalMcpToolFull {
                 server_id: "srv-1".into(),
@@ -2560,8 +2860,7 @@ mod tests {
                 is_error: false,
                 truncated: true,
             }],
-            confirmation_token: None,
-            expected_payload_sha256: None,
+            ..Default::default()
         };
 
         let gate = AiOutboundGate::new();
@@ -2675,5 +2974,133 @@ mod tests {
             }
             other => panic!("expected AI_PREVIEW_EXPIRED_OR_INVALID, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn streaming_sse_profiles_ops_knowledge_and_connectivity_test_work() {
+        let (_dir, store) = test_store();
+
+        // Spawn mock HTTP server that returns SSE deltas when stream=true, and JSON when stream=false
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 32 * 1024];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                let is_stream = req_text.contains("\"stream\":true");
+                if is_stream {
+                    let body = concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"command\\\":\\\"df \"}}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"-h\\\",\\\"explanation\\\":\\\"Check disk\\\",\\\"is_dangerous\\\":false}\"}}]}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                } else {
+                    let body = r#"{"choices":[{"message":{"content":"pong"}}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                }
+            }
+        });
+
+        // Save host with OpsKnowledge and configure a named AI profile
+        let host = store
+            .save_host(&crate::store::entities::HostInput {
+                label: "api-prod-1".into(),
+                address: "10.0.1.5".into(),
+                port: 22,
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .save_ops_knowledge(&crate::store::knowledge::OpsKnowledgeInput {
+                scope_type: crate::store::knowledge::OpsKnowledgeScopeType::Host,
+                scope_id: host.id.clone(),
+                role_summary: "Nginx API gateway on port 8443".into(),
+                services: Vec::new(),
+                log_paths: Vec::new(),
+                runbooks: Vec::new(),
+                guardrails_text: String::new(),
+            })
+            .unwrap();
+
+        let mut cfg = store.get_settings().unwrap();
+        cfg.ai.enabled = true;
+        cfg.ai.profiles.push(crate::store::settings::AiProviderProfile {
+            id: "prof-local".into(),
+            name: "Local Mock".into(),
+            provider: "openai".into(),
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            model: "mock-stream-v1".into(),
+            api_key_secret_name: "PROF_LOCAL_KEY".into(),
+        });
+        cfg.ai.active_profile_id = Some("prof-local".into());
+        store.save_settings(&cfg).unwrap();
+        store.set_secret("PROF_LOCAL_KEY", b"sk-prof-local-test").unwrap();
+
+        // 1. Connectivity test uses active profile
+        let test_res = ai_test_connection(&store, Some("prof-local")).await.unwrap();
+        assert!(test_res.ok, "connectivity test failed: {}", test_res.message);
+        assert_eq!(test_res.model, "mock-stream-v1");
+
+        // 2. Preview automatically injects host OpsKnowledge + conversation history
+        let gate = AiOutboundGate::new();
+        let mut req = AiGenerateCommandRequest {
+            prompt: "check disk usage".into(),
+            context: AiContextInput {
+                os: Some("Ubuntu 24.04".into()),
+                host_id: Some(host.id.clone()),
+                host_label: Some("api-prod-1".into()),
+                ..Default::default()
+            },
+            conversation_history: vec![AiChatMessage {
+                role: "user".into(),
+                content: "previous check".into(),
+            }],
+            profile_id: Some("prof-local".into()),
+            ..Default::default()
+        };
+        let preview = ai_preview_outbound(
+            &store,
+            &gate,
+            AiPreviewOutboundRequest::Generate {
+                request: req.clone(),
+                edited_user_message: None,
+                keep_manual_edit: false,
+            },
+        )
+        .unwrap();
+        assert!(
+            preview.user_message.contains("Nginx API gateway on port 8443"),
+            "preview must include host OpsKnowledge: {}",
+            preview.user_message
+        );
+        assert!(preview.user_message.contains("previous check"));
+
+        // 3. Streaming execution receives incremental deltas & parses final JSON
+        req.confirmation_token = Some(preview.confirmation_token);
+        req.expected_payload_sha256 = Some(preview.payload_sha256);
+        let mut deltas = Vec::new();
+        let res = ai_generate_command_streaming_with_gate(&store, Some(&gate), req, true, |d| {
+            deltas.push(d.to_string());
+        })
+        .await
+        .unwrap();
+        assert_eq!(res.command, "df -h");
+        assert_eq!(res.explanation, "Check disk");
+        assert!(deltas.len() >= 2, "expected multiple SSE deltas, got {deltas:?}");
+
+        server_task.await.unwrap();
     }
 }

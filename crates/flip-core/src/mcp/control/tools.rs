@@ -25,10 +25,11 @@ use crate::mcp::runtime_diff::PendingRuntimeDiff;
 use crate::mcp::store::{McpAuditChangeStats, McpClientRecord};
 use crate::mcp::{
     TextPatchHunk, apply_text_patches, build_compact_diff_preview, count_unified_diff_lines,
-    is_safe_readonly_command, strip_ansi_and_osc,
+    is_safe_readonly_command, is_sensitive_sftp_path, strip_ansi_and_osc,
 };
 use crate::pty::LocalPtyOptions;
 use crate::recording::{list_session_logs, read_session_log_events};
+use crate::redact::{redact_text, truncate_preserving_redaction};
 use crate::session::{
     SessionInputActor, SessionState, WaitForSessionCondition, WaitForSessionOptions,
 };
@@ -311,10 +312,12 @@ impl McpRuntime {
                         } else {
                             raw_output
                         };
+                        let red = redact_text(&output, &[]);
                         McpControlRpcResponse::success(serde_json::json!({
                             "sessionId": sid,
-                            "output": output,
-                            "bytes": output.len(),
+                            "output": red.redacted_text,
+                            "bytes": red.redacted_text.len(),
+                            "redacted": red.had_secrets,
                             "nextOffset": next_offset,
                             "truncated": truncated,
                             "gapTruncated": gap_truncated,
@@ -824,12 +827,13 @@ impl McpRuntime {
                     .unwrap_or(true);
                 match read_session_log_events(&self.store, &self.data_dir, log_id, None, None, Some(64)) {
                     Ok(slice) => {
+                        let slack_cap = max_bytes.saturating_add(4 * 1024);
                         let mut text = String::new();
                         let mut truncated = slice.next_frame_seq.is_some();
                         for ev in slice.events {
                             if ev.kind == "o" {
-                                if text.len() + ev.data.len() > max_bytes {
-                                    let remain = max_bytes.saturating_sub(text.len());
+                                if text.len() + ev.data.len() > slack_cap {
+                                    let remain = slack_cap.saturating_sub(text.len());
                                     let mut cut = remain;
                                     while cut > 0 && !ev.data.is_char_boundary(cut) {
                                         cut -= 1;
@@ -841,17 +845,21 @@ impl McpRuntime {
                                 text.push_str(&ev.data);
                             }
                         }
-                        let final_text = if strip_ansi {
+                        let stripped = if strip_ansi {
                             strip_ansi_and_osc(&text)
                         } else {
                             text
                         };
+                        let red = redact_text(&stripped, &[]);
+                        let (final_text, was_trunc) =
+                            truncate_preserving_redaction(&red.redacted_text, max_bytes);
                         McpControlRpcResponse::success(serde_json::json!({
                             "logId": log_id,
                             "incomplete": slice.incomplete,
                             "output": final_text,
                             "bytes": final_text.len(),
-                            "truncated": truncated,
+                            "redacted": red.had_secrets,
+                            "truncated": truncated || was_trunc,
                             "ansiStripped": strip_ansi
                         }))
                     }
@@ -1518,6 +1526,23 @@ impl McpRuntime {
                     return McpControlRpcResponse::err("SESSION_CLOSED", "session is no longer active");
                 }
 
+                let exec_mode = args
+                    .get("execMode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("pty");
+                if !matches!(exec_mode, "pty" | "exec_only") {
+                    return McpControlRpcResponse::err(
+                        "INVALID_ARGUMENT",
+                        format!("invalid execMode '{exec_mode}'; expected 'pty' or 'exec_only'"),
+                    );
+                }
+                if exec_mode == "exec_only" && info.kind != crate::session::SessionKind::Ssh {
+                    return McpControlRpcResponse::err(
+                        "INVALID_ARGUMENT",
+                        "execMode='exec_only' is only supported on active SSH sessions",
+                    );
+                }
+
                 if let Err((code, msg)) = self
                     .confirm_write_op(
                         client_id,
@@ -1564,6 +1589,59 @@ impl McpRuntime {
                     });
                 }
 
+                if exec_mode == "exec_only" {
+                    let Some(ssh_handle) = self.sessions.get_ssh_handle(sid) else {
+                        return McpControlRpcResponse::err(
+                            "SESSION_CLOSED",
+                            "SSH transport handle is unavailable for exec_only mode",
+                        );
+                    };
+                    let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+                    let submitted = std::sync::atomic::AtomicBool::new(false);
+                    let out = crate::cluster::exec::run_ssh_exec_command(
+                        &ssh_handle,
+                        cmd_trim,
+                        Duration::from_secs(timeout_secs),
+                        max_bytes,
+                        strip_ansi,
+                        cancel_rx,
+                        &submitted,
+                    )
+                    .await;
+                    if out.status == crate::cluster::ClusterHostStatus::ExecRejectedBeforeSend {
+                        return McpControlRpcResponse::err(
+                            "EXEC_REJECTED",
+                            out.error.unwrap_or_else(|| {
+                                "Remote SSH server rejected the exec channel".into()
+                            }),
+                        );
+                    }
+                    let combined = if out.stderr.is_empty() {
+                        out.stdout.clone()
+                    } else if out.stdout.is_empty() {
+                        out.stderr.clone()
+                    } else {
+                        format!("{}\n{}", out.stdout, out.stderr)
+                    };
+                    let red = redact_text(&combined, &[]);
+                    let red_stdout = redact_text(&out.stdout, &[]);
+                    let red_stderr = redact_text(&out.stderr, &[]);
+                    return McpControlRpcResponse::success(serde_json::json!({
+                        "sessionId": sid,
+                        "command": cmd_trim,
+                        "execMode": "exec_only",
+                        "exitCode": out.exit_code,
+                        "output": red.redacted_text,
+                        "stdout": red_stdout.redacted_text,
+                        "stderr": red_stderr.redacted_text,
+                        "bytes": red.redacted_text.len(),
+                        "redacted": red.had_secrets || red_stdout.had_secrets || red_stderr.had_secrets,
+                        "truncated": out.truncated,
+                        "timedOut": out.status == crate::cluster::ClusterHostStatus::TimedOut,
+                        "ansiStripped": strip_ansi
+                    }));
+                }
+
                 let lock = self.session_write_lock(sid);
                 let res = run_command_in_session_arc(
                     Arc::clone(&self.sessions),
@@ -1589,12 +1667,15 @@ impl McpRuntime {
                     return McpControlRpcResponse::err(err_code, err_msg);
                 }
 
+                let red = redact_text(&res.output, &[]);
                 McpControlRpcResponse::success(serde_json::json!({
                     "sessionId": res.session_id,
                     "command": cmd_trim,
+                    "execMode": "pty",
                     "exitCode": res.exit_code,
-                    "output": res.output,
-                    "bytes": res.bytes,
+                    "output": red.redacted_text,
+                    "bytes": red.redacted_text.len(),
+                    "redacted": red.had_secrets,
                     "truncated": res.truncated,
                     "timedOut": res.timed_out,
                     "ansiStripped": strip_ansi
@@ -2278,6 +2359,33 @@ impl McpRuntime {
                 let Some(remote_path) = args.get("remotePath").and_then(|v| v.as_str()) else {
                     return McpControlRpcResponse::err("INVALID_ARGUMENT", "missing remotePath");
                 };
+                if is_sensitive_sftp_path(remote_path) {
+                    let target_label = self
+                        .sftp
+                        .list_sessions()
+                        .into_iter()
+                        .find(|s| s.sftp_id == sftp_id)
+                        .map(|i| i.label)
+                        .unwrap_or_else(|| sftp_id.to_string());
+                    if let Err((code, msg)) = self
+                        .confirm_write_op(
+                            client_id,
+                            client_name,
+                            required_scopes,
+                            "sftp_read_file",
+                            args,
+                            resolved,
+                            target_label,
+                            None,
+                            format!("Read sensitive remote file: {remote_path}"),
+                            None,
+                            call_ctx,
+                        )
+                        .await
+                    {
+                        return McpControlRpcResponse::err(code, msg);
+                    }
+                }
                 let max_bytes = args
                     .get("maxBytes")
                     .and_then(|v| v.as_u64())
@@ -3218,6 +3326,155 @@ impl McpRuntime {
                 ) {
                     Ok(res) => McpControlRpcResponse::success(serde_json::to_value(res).unwrap_or_default()),
                     Err(e) => McpControlRpcResponse::err("BUNDLE_ERROR", e.to_string()),
+                }
+            }
+            "tmux_list_sessions" => {
+                let Some(host) = resolved.host_records.first() else {
+                    return McpControlRpcResponse::err("NOT_FOUND", "target host not found");
+                };
+                let req = crate::tmux::TmuxDiscoverRequest {
+                    host_id: host.id.clone(),
+                    socket_name: args
+                        .get("socketName")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    source_session_id: args
+                        .get("sessionId")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    on_demand_connect: args
+                        .get("onDemandConnect")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true),
+                    accept_new_host_keys: false,
+                };
+                match crate::tmux::discover_host_tmux(
+                    Arc::clone(&self.store),
+                    Arc::clone(&self.sessions),
+                    req,
+                )
+                .await
+                {
+                    Ok(inv) => {
+                        McpControlRpcResponse::success(serde_json::to_value(inv).unwrap_or_default())
+                    }
+                    Err(e) => {
+                        let p = e.to_payload();
+                        McpControlRpcResponse::err(p.code, p.detail)
+                    }
+                }
+            }
+            "tmux_capture_pane" => {
+                let Some(host) = resolved.host_records.first() else {
+                    return McpControlRpcResponse::err("NOT_FOUND", "target host not found");
+                };
+                let Some(target) = args.get("target").and_then(|v| v.as_str()) else {
+                    return McpControlRpcResponse::err("INVALID_ARGUMENT", "missing target");
+                };
+                let req = crate::tmux::TmuxCapturePaneRequest {
+                    host_id: host.id.clone(),
+                    target: target.to_string(),
+                    lines: args.get("lines").and_then(|v| v.as_u64()).map(|n| n as u32),
+                    socket_name: args
+                        .get("socketName")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    source_session_id: args
+                        .get("sessionId")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    on_demand_connect: args
+                        .get("onDemandConnect")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true),
+                    accept_new_host_keys: false,
+                };
+                match crate::tmux::capture_tmux_pane(
+                    Arc::clone(&self.store),
+                    Arc::clone(&self.sessions),
+                    req,
+                )
+                .await
+                {
+                    Ok(res) => {
+                        McpControlRpcResponse::success(serde_json::to_value(res).unwrap_or_default())
+                    }
+                    Err(e) => {
+                        let p = e.to_payload();
+                        McpControlRpcResponse::err(p.code, p.detail)
+                    }
+                }
+            }
+            "tmux_send_keys" => {
+                let Some(host) = resolved.host_records.first() else {
+                    return McpControlRpcResponse::err("NOT_FOUND", "target host not found");
+                };
+                let Some(target) = args.get("target").and_then(|v| v.as_str()) else {
+                    return McpControlRpcResponse::err("INVALID_ARGUMENT", "missing target");
+                };
+                let Some(keys) = args.get("keys").and_then(|v| v.as_str()) else {
+                    return McpControlRpcResponse::err("INVALID_ARGUMENT", "missing keys");
+                };
+                if let Err(e) = crate::tmux::validate_tmux_target(target) {
+                    return McpControlRpcResponse::err("INVALID_ARGUMENT", e.to_string());
+                }
+                let enter = args.get("enter").and_then(|v| v.as_bool()).unwrap_or(true);
+                let sid_opt = args
+                    .get("sessionId")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                if let Err((code, msg)) = self
+                    .confirm_write_op(
+                        client_id,
+                        client_name,
+                        required_scopes,
+                        "tmux_send_keys",
+                        args,
+                        resolved,
+                        host.label.clone(),
+                        sid_opt.clone(),
+                        format!(
+                            "Send {} byte(s) to tmux target '{}' on '{}' (enter={})",
+                            keys.len(),
+                            target,
+                            host.label,
+                            enter
+                        ),
+                        Some(keys),
+                        call_ctx,
+                    )
+                    .await
+                {
+                    return McpControlRpcResponse::err(code, msg);
+                }
+
+                let req = crate::tmux::TmuxSendKeysRequest {
+                    host_id: host.id.clone(),
+                    target: target.to_string(),
+                    keys: keys.to_string(),
+                    enter,
+                    socket_name: args
+                        .get("socketName")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    source_session_id: sid_opt,
+                    on_demand_connect: true,
+                    accept_new_host_keys: false,
+                };
+                match crate::tmux::send_tmux_keys(
+                    Arc::clone(&self.store),
+                    Arc::clone(&self.sessions),
+                    req,
+                )
+                .await
+                {
+                    Ok(res) => {
+                        McpControlRpcResponse::success(serde_json::to_value(res).unwrap_or_default())
+                    }
+                    Err(e) => {
+                        let p = e.to_payload();
+                        McpControlRpcResponse::err(p.code, p.detail)
+                    }
                 }
             }
             _ => McpControlRpcResponse::err("TOOL_NOT_FOUND", format!("unhandled tool '{tool}'")),

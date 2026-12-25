@@ -97,31 +97,81 @@ impl TrzszDetector {
 
     /// Feed raw terminal output bytes and return a newly detected `trzsz` trigger
     /// along with any trailing bytes in `chunk` that arrived immediately after the trigger line.
+    ///
+    /// Hot path is allocation-free: scans `chunk` directly and uses a stack-allocated overlap
+    /// buffer to catch markers split across the `tail`/`chunk` boundary.
     pub fn feed(&mut self, chunk: &[u8]) -> Option<(TrzszTrigger, Vec<u8>)> {
         if chunk.is_empty() {
             return None;
         }
-        let prev_tail_len = self.tail.len();
-        let mut combined = Vec::with_capacity(prev_tail_len + chunk.len());
-        combined.extend_from_slice(&self.tail);
-        combined.extend_from_slice(chunk);
 
-        let found = detect_trigger_with_end(&combined);
+        // Fast path 1: check `chunk` directly (zero copy).
+        let in_chunk = detect_trigger_with_end(chunk);
+        if let Some((trigger, end_idx)) = in_chunk {
+            let trailing = if end_idx < chunk.len() {
+                chunk[end_idx..].to_vec()
+            } else {
+                Vec::new()
+            };
+            self.tail.clear();
+            return self.dedup_trigger(trigger, trailing);
+        }
 
-        // Keep trailing bytes for cross-chunk trigger lines (up to MAX_TRIGGER_TAIL)
-        let keep_start = combined.len().saturating_sub(MAX_TRIGGER_TAIL);
-        self.tail.clear();
-        self.tail.extend_from_slice(&combined[keep_start..]);
+        // Fast path 2: check boundary overlap using a fixed stack buffer (zero heap alloc).
+        if !self.tail.is_empty() {
+            let tail_len = self.tail.len().min(MAX_TRIGGER_TAIL);
+            let tail_slice = &self.tail[self.tail.len() - tail_len..];
+            let chunk_prefix_len = chunk.len().min(MAX_TRIGGER_TAIL);
+            let mut overlap = [0u8; MAX_TRIGGER_TAIL * 2];
+            overlap[..tail_len].copy_from_slice(tail_slice);
+            overlap[tail_len..tail_len + chunk_prefix_len]
+                .copy_from_slice(&chunk[..chunk_prefix_len]);
+            let total_overlap = tail_len + chunk_prefix_len;
 
-        let (trigger, end_idx) = found?;
-        let trailing = if end_idx < combined.len() {
-            combined[end_idx..].to_vec()
+            if let Some((trigger, end_idx)) = detect_trigger_with_end(&overlap[..total_overlap]) {
+                let trailing = if end_idx >= tail_len {
+                    let chunk_end = end_idx - tail_len;
+                    if chunk_end < chunk.len() {
+                        chunk[chunk_end..].to_vec()
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    let mut v = Vec::with_capacity((tail_len - end_idx) + chunk.len());
+                    v.extend_from_slice(&tail_slice[end_idx..]);
+                    v.extend_from_slice(chunk);
+                    v
+                };
+                self.tail.clear();
+                return self.dedup_trigger(trigger, trailing);
+            }
+        }
+
+        // Update reusable tail buffer in-place (zero allocation once warmed to MAX_TRIGGER_TAIL).
+        if chunk.len() >= MAX_TRIGGER_TAIL {
+            self.tail.clear();
+            self.tail
+                .extend_from_slice(&chunk[chunk.len() - MAX_TRIGGER_TAIL..]);
         } else {
-            Vec::new()
-        };
-        // Clear tail once matched so the same bytes aren't matched twice
-        self.tail.clear();
+            let new_total = self.tail.len() + chunk.len();
+            if new_total > MAX_TRIGGER_TAIL {
+                let drop_n = new_total - MAX_TRIGGER_TAIL;
+                let keep_n = self.tail.len().saturating_sub(drop_n);
+                if keep_n > 0 {
+                    self.tail.copy_within(drop_n.., 0);
+                }
+                self.tail.truncate(keep_n);
+            }
+            self.tail.extend_from_slice(chunk);
+        }
+        None
+    }
 
+    fn dedup_trigger(
+        &mut self,
+        trigger: TrzszTrigger,
+        trailing: Vec<u8>,
+    ) -> Option<(TrzszTrigger, Vec<u8>)> {
         if !trigger.unique_id.is_empty() && trigger.unique_id != ":0" && trigger.unique_id != ":1" {
             if !self.seen_unique_ids.insert(trigger.unique_id.clone()) {
                 return None;
@@ -136,12 +186,25 @@ impl TrzszDetector {
 }
 
 fn find_subslice_last(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
+    let nlen = needle.len();
+    if nlen == 0 || haystack.len() < nlen {
         return None;
     }
-    haystack
-        .windows(needle.len())
-        .rposition(|w| w == needle)
+    let first = needle[0];
+    let last = needle[nlen - 1];
+    let mut i = haystack.len() - nlen;
+    loop {
+        if haystack[i] == first
+            && haystack[i + nlen - 1] == last
+            && &haystack[i..i + nlen] == needle
+        {
+            return Some(i);
+        }
+        if i == 0 {
+            return None;
+        }
+        i -= 1;
+    }
 }
 
 /// Detect a complete `::TRZSZ:TRANSFER:<S|R|D>:<version>[:<unique_id>]\n` trigger line.
@@ -1910,5 +1973,21 @@ mod tests {
         assert_eq!(fs::read(real_save.join("ok.txt")).unwrap(), b"SAFE_PAYLOAD");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detector_zero_alloc_fast_path_catches_split_trigger_and_preserves_trailing() {
+        let mut det = TrzszDetector::new();
+        assert!(det.feed(&vec![b'x'; 8192]).is_none());
+        assert!(det.feed(b"prefix ::TRZSZ:TRAN").is_none());
+        let (trig, trailing) = det
+            .feed(b"SFER:S:1.1.8:123456\n#ACT:hello")
+            .expect("split trigger must be detected across chunk boundary");
+        assert_eq!(trig.mode, TrzszMode::Download);
+        assert_eq!(trig.version, "1.1.8");
+        assert_eq!(trig.unique_id, ":123456");
+        assert_eq!(trailing, b"#ACT:hello");
+        // Duplicate unique_id is suppressed
+        assert!(det.feed(b"::TRZSZ:TRANSFER:S:1.1.8:123456\n").is_none());
     }
 }

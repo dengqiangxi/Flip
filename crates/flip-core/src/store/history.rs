@@ -1,8 +1,9 @@
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
+use flip_primitives::command_block::{CommandBlock, CommandSource};
+
 use crate::error::{FlipError, FlipResult};
-use crate::shell_integration::osc::{CommandBlock, CommandSource, filter_secret_command};
 use crate::store::{Store, new_uuid_v7, now_iso_utc};
 
 pub const MAX_HISTORY_COMMAND_LEN: usize = 4095;
@@ -73,7 +74,12 @@ impl Store {
         let (safe_cmd, filtered) = if block.secret_filtered {
             (block.command.clone(), true)
         } else {
-            filter_secret_command(trimmed)
+            let check = crate::redact::inspect_command(trimmed);
+            if check.had_secrets {
+                (check.redacted_text, true)
+            } else {
+                (trimmed.to_string(), false)
+            }
         };
         if filtered {
             // Skip storing sensitive commands completely so history never retains secrets or noisy placeholders.

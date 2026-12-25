@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -13,82 +14,7 @@ use crate::cluster::structured::{StructuredTable, parse_single_command_lens_with
 use crate::redact::truncate_preserving_redaction;
 use crate::store::{new_uuid_v7, now_iso_utc};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CommandSource {
-    Osc1337,
-    InputFallback,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ShellIntegrationStatus {
-    Disabled,
-    Injecting,
-    Active,
-    Unsupported,
-    Limited,
-    Failed,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CommandBlock {
-    pub id: String,
-    pub block_seq: u64,
-    pub session_id: String,
-    pub host_id: Option<String>,
-    pub command: String,
-    pub command_source: CommandSource,
-    pub cwd: String,
-    pub exit_code: Option<i32>,
-    pub started_at: String,
-    pub ended_at: Option<String>,
-    pub duration_ms: u64,
-    pub shell: Option<String>,
-    pub secret_filtered: bool,
-    #[serde(default)]
-    pub has_captured_output: bool,
-    #[serde(default)]
-    pub output_truncated: bool,
-    #[serde(default)]
-    pub output_bytes: usize,
-    #[serde(default)]
-    pub alt_screen: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lens_kind: Option<ClusterLensKind>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lens_row_count: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lens_anomaly_count: Option<usize>,
-}
-
-impl Default for CommandBlock {
-    fn default() -> Self {
-        Self {
-            id: String::new(),
-            block_seq: 0,
-            session_id: String::new(),
-            host_id: None,
-            command: String::new(),
-            command_source: CommandSource::Osc1337,
-            cwd: String::new(),
-            exit_code: None,
-            started_at: String::new(),
-            ended_at: None,
-            duration_ms: 0,
-            shell: None,
-            secret_filtered: false,
-            has_captured_output: false,
-            output_truncated: false,
-            output_bytes: 0,
-            alt_screen: false,
-            lens_kind: None,
-            lens_row_count: None,
-            lens_anomaly_count: None,
-        }
-    }
-}
+pub use flip_primitives::command_block::{CommandBlock, CommandSource, ShellIntegrationStatus};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -165,12 +91,51 @@ pub enum ShellEvent {
     },
 }
 
+/// Raw command completion payload extracted under the `CoreOscTracker` mutex via `mem::take`
+/// so secret redaction and Command Lens parsing run completely off-lock in a background FIFO.
+#[derive(Debug, Clone)]
+pub struct PendingCommandFinalize {
+    pub block_id: String,
+    pub command: String,
+    pub exit_code: i32,
+    pub duration_ms: u64,
+    pub ended_at: String,
+    pub alt_screen: bool,
+    pub raw_buf: Vec<u8>,
+    pub raw_overflow: bool,
+    pub custom_lenses: Vec<CustomLensRule>,
+}
+
+/// Off-lock redaction + Command Lens output ready to be committed atomically into `CoreOscTracker`.
+pub struct ComputedCommandFinalize {
+    pub block_id: String,
+    pub exit_code: i32,
+    pub duration_ms: u64,
+    pub ended_at: String,
+    pub alt_screen: bool,
+    pub has_captured_output: bool,
+    pub output_truncated: bool,
+    pub output_bytes: usize,
+    pub lens_kind: Option<ClusterLensKind>,
+    pub lens_row_count: Option<usize>,
+    pub lens_anomaly_count: Option<usize>,
+    cap_to_store: CapturedBlockOutput,
+}
+
+/// Ordered items emitted by `CoreOscTracker::feed_deferred` preserving strict FIFO event ordering
+/// while moving command redaction and lens parsing outside the mutex.
+#[derive(Debug, Clone)]
+pub enum DeferredOscItem {
+    Immediate(ShellEvent),
+    PendingFinalize(PendingCommandFinalize),
+}
+
 enum ParseState {
     Normal,
     Esc,
-    Csi { private_q: bool, params: Vec<u8> },
-    Osc { buf: Vec<u8> },
-    OscEsc { buf: Vec<u8> },
+    Csi { private_q: bool },
+    Osc,
+    OscEsc,
 }
 
 const MAX_OSC_LEN: usize = 16 * 1024;
@@ -207,6 +172,8 @@ pub struct CoreOscTracker {
     host_id: Option<String>,
     private_mode: bool,
     state: ParseState,
+    csi_params: Vec<u8>,
+    osc_buf: Vec<u8>,
     pub blocks: Vec<CommandBlock>,
     pub current_cwd: String,
     last_valid_cwd: String,
@@ -223,7 +190,7 @@ pub struct CoreOscTracker {
     total_output_bytes: usize,
     max_session_output_bytes: usize,
     prompt_ready: bool,
-    dirty_prompt_input: bool,
+    dirty_prompt_input: Arc<AtomicBool>,
     pub status: ShellIntegrationStatus,
     program_status: Option<ProgramStatusKind>,
     program_status_message: Option<String>,
@@ -284,6 +251,8 @@ impl CoreOscTracker {
             host_id,
             private_mode: false,
             state: ParseState::Normal,
+            csi_params: Vec::with_capacity(16),
+            osc_buf: Vec::with_capacity(128),
             blocks: Vec::new(),
             current_cwd: String::new(),
             last_valid_cwd: String::new(),
@@ -300,7 +269,7 @@ impl CoreOscTracker {
             total_output_bytes: 0,
             max_session_output_bytes: MAX_SESSION_CAPTURED_OUTPUT_BYTES,
             prompt_ready: false,
-            dirty_prompt_input: false,
+            dirty_prompt_input: Arc::new(AtomicBool::new(false)),
             status: initial_status,
             program_status: None,
             program_status_message: None,
@@ -562,10 +531,16 @@ impl CoreOscTracker {
         self.status == ShellIntegrationStatus::Active
     }
 
+    /// Shared atomic flag allowing callers (e.g. keyboard input path) to mark prompt input dirty
+    /// without acquiring the `CoreOscTracker` mutex.
+    pub fn prompt_dirty_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.dirty_prompt_input)
+    }
+
     /// Mark that keystrokes/input were written to the PTY since the last prompt marker,
     /// so `Auto` PTY fallback will not inject into an uncommitted half-typed command line.
-    pub fn mark_prompt_input_dirty(&mut self) {
-        self.dirty_prompt_input = true;
+    pub fn mark_prompt_input_dirty(&self) {
+        self.dirty_prompt_input.store(true, Ordering::Release);
     }
 
     /// True ONLY when Shell Integration is active, a fresh prompt marker (`OSC 133;A` / `4545;ShellPromptBegins`)
@@ -575,15 +550,34 @@ impl CoreOscTracker {
         self.status == ShellIntegrationStatus::Active
             && self.prompt_ready
             && self.active_block_idx.is_none()
-            && !self.dirty_prompt_input
+            && !self.dirty_prompt_input.load(Ordering::Acquire)
     }
 
+    /// Synchronous feed (used by unit tests and callers that expect inline redaction/lens results).
     pub fn feed(&mut self, bytes: &[u8]) -> (Vec<ShellEvent>, bool) {
+        let (items, started_new_block) = self.feed_inner(bytes, false);
+        let events = items
+            .into_iter()
+            .filter_map(|it| match it {
+                DeferredOscItem::Immediate(ev) => Some(ev),
+                DeferredOscItem::PendingFinalize(_) => None,
+            })
+            .collect();
+        (events, started_new_block)
+    }
+
+    /// Non-blocking feed for live terminal sessions: extracts raw command capture under the lock
+    /// via `mem::take` and defers redaction + Command Lens parsing to an off-lock FIFO worker.
+    pub fn feed_deferred(&mut self, bytes: &[u8]) -> (Vec<DeferredOscItem>, bool) {
+        self.feed_inner(bytes, true)
+    }
+
+    fn feed_inner(&mut self, bytes: &[u8], defer_finalize: bool) -> (Vec<DeferredOscItem>, bool) {
         let mut emitted = Vec::new();
         let mut started_new_block = false;
 
         for &b in bytes {
-            let next = match std::mem::replace(&mut self.state, ParseState::Normal) {
+            let next = match self.state {
                 ParseState::Normal => {
                     if b == 0x1b {
                         ParseState::Esc
@@ -594,16 +588,13 @@ impl CoreOscTracker {
                 }
                 ParseState::Esc => {
                     if b == b']' {
-                        ParseState::Osc {
-                            buf: Vec::with_capacity(128),
-                        }
+                        self.osc_buf.clear();
+                        ParseState::Osc
                     } else if b == b'[' {
                         self.push_capture_byte(0x1b);
                         self.push_capture_byte(b'[');
-                        ParseState::Csi {
-                            private_q: false,
-                            params: Vec::with_capacity(16),
-                        }
+                        self.csi_params.clear();
+                        ParseState::Csi { private_q: false }
                     } else if b == 0x1b {
                         self.push_capture_byte(0x1b);
                         ParseState::Esc
@@ -613,67 +604,71 @@ impl CoreOscTracker {
                         ParseState::Normal
                     }
                 }
-                ParseState::Csi {
-                    mut private_q,
-                    mut params,
-                } => {
+                ParseState::Csi { mut private_q } => {
                     if b == 0x1b {
+                        self.csi_params.clear();
                         ParseState::Esc
                     } else {
                         self.push_capture_byte(b);
                         if (0x40..=0x7e).contains(&b) {
                             if self.active_block_idx.is_some()
-                                && Self::is_alt_screen_csi(private_q, &params, b)
+                                && Self::is_alt_screen_csi(private_q, &self.csi_params, b)
                             {
                                 self.active_capture_alt_screen = true;
                                 self.active_capture_buf.clear();
                                 self.active_capture_overflow = false;
                             }
+                            self.csi_params.clear();
                             ParseState::Normal
-                        } else if b == b'?' && !private_q && params.is_empty() {
+                        } else if b == b'?' && !private_q && self.csi_params.is_empty() {
                             private_q = true;
-                            ParseState::Csi { private_q, params }
-                        } else if (b.is_ascii_digit() || b == b';') && params.len() < 64 {
-                            params.push(b);
-                            ParseState::Csi { private_q, params }
+                            ParseState::Csi { private_q }
+                        } else if (b.is_ascii_digit() || b == b';') && self.csi_params.len() < 64 {
+                            self.csi_params.push(b);
+                            ParseState::Csi { private_q }
                         } else if (0x20..=0x3f).contains(&b) {
-                            ParseState::Csi { private_q, params }
+                            ParseState::Csi { private_q }
                         } else {
+                            self.csi_params.clear();
                             ParseState::Normal
                         }
                     }
                 }
-                ParseState::Osc { mut buf } => {
+                ParseState::Osc => {
                     if b == 0x07 {
-                        if self.handle_osc(&buf, &mut emitted) {
+                        let raw = std::mem::take(&mut self.osc_buf);
+                        if self.handle_osc(&raw, &mut emitted, defer_finalize) {
                             started_new_block = true;
                         }
+                        self.restore_osc_buf(raw);
                         ParseState::Normal
                     } else if b == 0x1b {
-                        ParseState::OscEsc { buf }
-                    } else if buf.len() < MAX_OSC_LEN {
-                        buf.push(b);
-                        ParseState::Osc { buf }
+                        ParseState::OscEsc
+                    } else if self.osc_buf.len() < MAX_OSC_LEN {
+                        self.osc_buf.push(b);
+                        ParseState::Osc
                     } else {
+                        self.osc_buf.clear();
                         ParseState::Normal
                     }
                 }
-                ParseState::OscEsc { mut buf } => {
+                ParseState::OscEsc => {
                     if b == b'\\' {
-                        if self.handle_osc(&buf, &mut emitted) {
+                        let raw = std::mem::take(&mut self.osc_buf);
+                        if self.handle_osc(&raw, &mut emitted, defer_finalize) {
                             started_new_block = true;
                         }
+                        self.restore_osc_buf(raw);
                         ParseState::Normal
                     } else if b == b']' {
-                        ParseState::Osc {
-                            buf: Vec::with_capacity(128),
-                        }
+                        self.osc_buf.clear();
+                        ParseState::Osc
                     } else {
-                        if buf.len() + 2 <= MAX_OSC_LEN {
-                            buf.push(0x1b);
-                            buf.push(b);
+                        if self.osc_buf.len() + 2 <= MAX_OSC_LEN {
+                            self.osc_buf.push(0x1b);
+                            self.osc_buf.push(b);
                         }
-                        ParseState::Osc { buf }
+                        ParseState::Osc
                     }
                 }
             };
@@ -683,18 +678,32 @@ impl CoreOscTracker {
         (emitted, started_new_block)
     }
 
-    fn handle_osc(&mut self, raw: &[u8], emitted: &mut Vec<ShellEvent>) -> bool {
+    fn restore_osc_buf(&mut self, mut buf: Vec<u8>) {
+        buf.clear();
+        if buf.capacity() > 1024 {
+            buf.shrink_to(128);
+        }
+        self.osc_buf = buf;
+    }
+
+    fn handle_osc(
+        &mut self,
+        raw: &[u8],
+        emitted: &mut Vec<DeferredOscItem>,
+        defer_finalize: bool,
+    ) -> bool {
         let Ok(text) = std::str::from_utf8(raw) else {
             return false;
         };
         let Some((code, body)) = text.split_once(';') else {
             return false;
         };
-        match code {
-            "133" => self.handle_osc_133(body, emitted),
+        let mut immediate = Vec::new();
+        let started = match code {
+            "133" => return self.handle_osc_133(body, emitted, defer_finalize),
             "7" => {
                 if let Some(path) = parse_osc7_file_uri(body) {
-                    self.set_cwd(path, emitted);
+                    self.set_cwd(path, &mut immediate);
                 }
                 false
             }
@@ -715,25 +724,29 @@ impl CoreOscTracker {
                 }
                 false
             }
-            "4545" => self.handle_osc_4545(body, emitted),
+            "4545" => return self.handle_osc_4545(body, emitted, defer_finalize),
             "7501" => {
-                self.handle_osc_7501(body, emitted);
+                self.handle_osc_7501(body, &mut immediate);
                 false
             }
             "9" => {
-                self.handle_osc_9(body, emitted);
+                self.handle_osc_9(body, &mut immediate);
                 false
             }
             "99" => {
-                self.handle_osc_99(body, emitted);
+                self.handle_osc_99(body, &mut immediate);
                 false
             }
             "777" => {
-                self.handle_osc_777(body, emitted);
+                self.handle_osc_777(body, &mut immediate);
                 false
             }
             _ => false,
+        };
+        for ev in immediate {
+            emitted.push(DeferredOscItem::Immediate(ev));
         }
+        started
     }
 
     fn set_program_status(
@@ -946,52 +959,94 @@ impl CoreOscTracker {
         });
     }
 
-    fn handle_osc_133(&mut self, body: &str, emitted: &mut Vec<ShellEvent>) -> bool {
+    fn handle_osc_133(
+        &mut self,
+        body: &str,
+        emitted: &mut Vec<DeferredOscItem>,
+        defer_finalize: bool,
+    ) -> bool {
         let mut parts = body.split(';');
         match parts.next() {
             Some("A") => {
-                self.mark_active(emitted);
+                let mut imm = Vec::new();
+                self.mark_active(&mut imm);
+                for ev in imm {
+                    emitted.push(DeferredOscItem::Immediate(ev));
+                }
                 self.prompt_ready = true;
-                self.dirty_prompt_input = false;
+                self.dirty_prompt_input.store(false, Ordering::Release);
                 false
             }
             Some("B") => {
-                self.mark_active(emitted);
+                let mut imm = Vec::new();
+                self.mark_active(&mut imm);
+                for ev in imm {
+                    emitted.push(DeferredOscItem::Immediate(ev));
+                }
                 if self.active_block_idx.is_none() {
                     self.prompt_ready = true;
                 }
                 false
             }
-            Some("C") => self.start_command(emitted),
+            Some("C") => {
+                let mut imm = Vec::new();
+                let started = self.start_command(&mut imm);
+                for ev in imm {
+                    emitted.push(DeferredOscItem::Immediate(ev));
+                }
+                started
+            }
             Some("D") => {
                 let exit = parts
                     .next()
                     .and_then(|s| s.parse::<i32>().ok())
                     .unwrap_or(0);
-                self.finish_command(exit, emitted);
+                self.finish_command(exit, emitted, defer_finalize);
                 false
             }
             _ => false,
         }
     }
 
-    fn handle_osc_4545(&mut self, body: &str, emitted: &mut Vec<ShellEvent>) -> bool {
+    fn handle_osc_4545(
+        &mut self,
+        body: &str,
+        emitted: &mut Vec<DeferredOscItem>,
+        defer_finalize: bool,
+    ) -> bool {
         if let Some(cwd) = body.strip_prefix("SetCwd;") {
-            self.set_cwd(cwd.to_string(), emitted);
+            let mut imm = Vec::new();
+            self.set_cwd(cwd.to_string(), &mut imm);
+            for ev in imm {
+                emitted.push(DeferredOscItem::Immediate(ev));
+            }
             false
         } else if let Some(cwd) = body.strip_prefix("P;Cwd=") {
-            self.set_cwd(cwd.to_string(), emitted);
+            let mut imm = Vec::new();
+            self.set_cwd(cwd.to_string(), &mut imm);
+            for ev in imm {
+                emitted.push(DeferredOscItem::Immediate(ev));
+            }
             false
         } else if body == "ShellPromptBegins" || body == "B" {
-            self.mark_active(emitted);
+            let mut imm = Vec::new();
+            self.mark_active(&mut imm);
+            for ev in imm {
+                emitted.push(DeferredOscItem::Immediate(ev));
+            }
             self.prompt_ready = true;
-            self.dirty_prompt_input = false;
+            self.dirty_prompt_input.store(false, Ordering::Release);
             false
         } else if body == "CommandStarted" {
-            self.start_command(emitted)
+            let mut imm = Vec::new();
+            let started = self.start_command(&mut imm);
+            for ev in imm {
+                emitted.push(DeferredOscItem::Immediate(ev));
+            }
+            started
         } else if let Some(rest) = body.strip_prefix("CommandExited;") {
             let exit = rest.parse::<i32>().unwrap_or(0);
-            self.finish_command(exit, emitted);
+            self.finish_command(exit, emitted, defer_finalize);
             false
         } else {
             false
@@ -1025,7 +1080,7 @@ impl CoreOscTracker {
     fn start_command(&mut self, emitted: &mut Vec<ShellEvent>) -> bool {
         self.mark_active(emitted);
         self.prompt_ready = false;
-        self.dirty_prompt_input = false;
+        self.dirty_prompt_input.store(false, Ordering::Release);
         self.active_capture_buf.clear();
         self.active_capture_overflow = false;
         self.active_capture_alt_screen = false;
@@ -1068,7 +1123,119 @@ impl CoreOscTracker {
         true
     }
 
-    fn finish_command(&mut self, code: i32, emitted: &mut Vec<ShellEvent>) {
+    /// Pure off-lock computation: redacts captured bytes and parses Command Lenses.
+    pub fn compute_command_finalization(pending: PendingCommandFinalize) -> ComputedCommandFinalize {
+        if pending.alt_screen {
+            return ComputedCommandFinalize {
+                block_id: pending.block_id,
+                exit_code: pending.exit_code,
+                duration_ms: pending.duration_ms,
+                ended_at: pending.ended_at,
+                alt_screen: true,
+                has_captured_output: false,
+                output_truncated: false,
+                output_bytes: 0,
+                lens_kind: None,
+                lens_row_count: None,
+                lens_anomaly_count: None,
+                cap_to_store: CapturedBlockOutput {
+                    redacted_text: String::new(),
+                    truncated: false,
+                    alt_screen: true,
+                    parse_status: ClusterParseStatus::NotApplicable,
+                    structured: None,
+                    estimated_bytes: 64,
+                },
+            };
+        }
+
+        let (_raw_prefix, redacted_display, truncated) = finalize_stream_with_redaction(
+            &pending.raw_buf,
+            pending.raw_overflow,
+            MAX_BLOCK_CAPTURE_BYTES,
+            true,
+        );
+        let (parse_status, structured) = parse_single_command_lens_with_custom(
+            &pending.command,
+            &redacted_display,
+            Some(pending.exit_code),
+            truncated,
+            &pending.custom_lenses,
+        );
+        let has_captured_output = !redacted_display.is_empty();
+        let output_bytes = redacted_display.len();
+        let (lens_kind, lens_row_count, lens_anomaly_count) = if let Some(ref tbl) = structured {
+            (
+                Some(tbl.lens),
+                Some(tbl.rows.len()),
+                Some(tbl.anomaly_row_count),
+            )
+        } else {
+            (None, None, None)
+        };
+        let est = redacted_display.len()
+            + structured
+                .as_ref()
+                .map_or(0, StructuredTable::estimated_bytes)
+            + 128;
+
+        ComputedCommandFinalize {
+            block_id: pending.block_id,
+            exit_code: pending.exit_code,
+            duration_ms: pending.duration_ms,
+            ended_at: pending.ended_at,
+            alt_screen: false,
+            has_captured_output,
+            output_truncated: truncated,
+            output_bytes,
+            lens_kind,
+            lens_row_count,
+            lens_anomaly_count,
+            cap_to_store: CapturedBlockOutput {
+                redacted_text: redacted_display,
+                truncated,
+                alt_screen: false,
+                parse_status,
+                structured,
+                estimated_bytes: est,
+            },
+        }
+    }
+
+    /// Commits already-redacted and lens-parsed output into `CoreOscTracker` atomically so callers
+    /// never observe a finished block whose output has not yet been redacted.
+    pub fn commit_command_finalization(
+        &mut self,
+        computed: ComputedCommandFinalize,
+    ) -> Option<CommandBlock> {
+        let block_id = computed.block_id.clone();
+        let finished = if let Some(blk) = self.blocks.iter_mut().rev().find(|b| b.id == block_id) {
+            blk.exit_code = Some(computed.exit_code);
+            blk.duration_ms = computed.duration_ms;
+            blk.ended_at = Some(computed.ended_at);
+            blk.alt_screen = computed.alt_screen;
+            blk.has_captured_output = computed.has_captured_output;
+            blk.output_truncated = computed.output_truncated;
+            blk.output_bytes = computed.output_bytes;
+            blk.lens_kind = computed.lens_kind;
+            blk.lens_row_count = computed.lens_row_count;
+            blk.lens_anomaly_count = computed.lens_anomaly_count;
+            Some(blk.clone())
+        } else {
+            None
+        };
+        if finished.is_some() {
+            self.store_block_output(block_id, computed.cap_to_store);
+        }
+        finished
+    }
+
+    fn finish_command(
+        &mut self,
+        code: i32,
+        emitted: &mut Vec<DeferredOscItem>,
+        defer_finalize: bool,
+    ) {
         // Stay not-prompt-ready until the next explicit prompt marker (OSC 133;A) arrives.
         self.prompt_ready = false;
         let dur = self
@@ -1081,97 +1248,61 @@ impl CoreOscTracker {
         let alt_screen = std::mem::replace(&mut self.active_capture_alt_screen, false);
 
         if let Some(idx) = self.active_block_idx.take()
-            && let Some(blk) = self.blocks.get_mut(idx)
+            && let Some(blk) = self.blocks.get(idx)
         {
-            blk.exit_code = Some(code);
-            blk.duration_ms = dur;
-            blk.ended_at = Some(now_iso_utc());
-            blk.alt_screen = alt_screen;
+            let block_id = blk.id.clone();
+            let command = blk.command.clone();
+            let ended_at = now_iso_utc();
+            let custom_lenses = self
+                .custom_lenses
+                .as_ref()
+                .map(|arc| arc.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                .unwrap_or_default();
 
-            let (cap_to_store, block_id) = if alt_screen {
-                blk.has_captured_output = false;
-                blk.output_truncated = false;
-                blk.output_bytes = 0;
-                blk.lens_kind = None;
-                blk.lens_row_count = None;
-                blk.lens_anomaly_count = None;
-                (
-                    CapturedBlockOutput {
-                        redacted_text: String::new(),
-                        truncated: false,
-                        alt_screen: true,
-                        parse_status: ClusterParseStatus::NotApplicable,
-                        structured: None,
-                        estimated_bytes: 64,
-                    },
-                    blk.id.clone(),
-                )
-            } else {
-                let (_raw_prefix, redacted_display, truncated) = finalize_stream_with_redaction(
-                    &raw_buf,
-                    raw_overflow,
-                    MAX_BLOCK_CAPTURE_BYTES,
-                    true,
-                );
-                let custom_snapshot: Vec<CustomLensRule> = self
-                    .custom_lenses
-                    .as_ref()
-                    .map(|arc| arc.lock().unwrap_or_else(|e| e.into_inner()).clone())
-                    .unwrap_or_default();
-                let (parse_status, structured) = parse_single_command_lens_with_custom(
-                    &blk.command,
-                    &redacted_display,
-                    Some(code),
-                    truncated,
-                    &custom_snapshot,
-                );
-                blk.has_captured_output = !redacted_display.is_empty();
-                blk.output_truncated = truncated;
-                blk.output_bytes = redacted_display.len();
-                if let Some(ref tbl) = structured {
-                    blk.lens_kind = Some(tbl.lens);
-                    blk.lens_row_count = Some(tbl.rows.len());
-                    blk.lens_anomaly_count = Some(tbl.anomaly_row_count);
-                } else {
-                    blk.lens_kind = None;
-                    blk.lens_row_count = None;
-                    blk.lens_anomaly_count = None;
-                }
-                let est = redacted_display.len()
-                    + structured.as_ref().map_or(0, StructuredTable::estimated_bytes)
-                    + 128;
-                (
-                    CapturedBlockOutput {
-                        redacted_text: redacted_display,
-                        truncated,
-                        alt_screen: false,
-                        parse_status,
-                        structured,
-                        estimated_bytes: est,
-                    },
-                    blk.id.clone(),
-                )
-            };
-
-            let finished = blk.clone();
-            self.store_block_output(block_id, cap_to_store);
-
-            // §6.5: revert cwd ONLY on failed `cd`/`pushd`/`popd` commands
-            if code != 0 && is_cd_command(&finished.command) && !self.last_valid_cwd.is_empty() {
+            // §6.5: revert cwd ONLY on failed `cd`/`pushd`/`popd` commands immediately so
+            // subsequent commands observe the reverted cwd without waiting on background workers.
+            if code != 0 && is_cd_command(&command) && !self.last_valid_cwd.is_empty() {
                 if self.current_cwd != self.last_valid_cwd {
                     self.current_cwd = self.last_valid_cwd.clone();
-                    emitted.push(ShellEvent::CwdChanged {
+                    emitted.push(DeferredOscItem::Immediate(ShellEvent::CwdChanged {
                         cwd: self.current_cwd.clone(),
-                    });
+                    }));
                 }
             }
-            emitted.push(ShellEvent::CommandFinished { block: finished });
+
+            let pending = PendingCommandFinalize {
+                block_id,
+                command,
+                exit_code: code,
+                duration_ms: dur,
+                ended_at,
+                alt_screen,
+                raw_buf,
+                raw_overflow,
+                custom_lenses,
+            };
+
+            if defer_finalize {
+                emitted.push(DeferredOscItem::PendingFinalize(pending));
+            } else {
+                let computed = Self::compute_command_finalization(pending);
+                if let Some(finished) = self.commit_command_finalization(computed) {
+                    emitted.push(DeferredOscItem::Immediate(ShellEvent::CommandFinished {
+                        block: finished,
+                    }));
+                }
+            }
+
+            let mut status_ev = Vec::new();
             if code != 0 {
                 if self.program_status != Some(ProgramStatusKind::Failed) {
-                    self.set_program_status(ProgramStatusKind::Failed, None, emitted);
+                    self.set_program_status(ProgramStatusKind::Failed, None, &mut status_ev);
                 }
             } else if self.program_status != Some(ProgramStatusKind::Done) {
-                self.set_program_status(ProgramStatusKind::Done, None, emitted);
+                self.set_program_status(ProgramStatusKind::Done, None, &mut status_ev);
+            }
+            for ev in status_ev {
+                emitted.push(DeferredOscItem::Immediate(ev));
             }
         }
     }
@@ -1473,5 +1604,47 @@ mod tests {
         assert!(t.blocks.is_empty());
         assert_eq!(t.total_output_bytes, 0);
         assert!(t.block_outputs.is_empty());
+    }
+
+    #[test]
+    fn deferred_finalize_keeps_exit_code_unset_until_redacted_commit_and_atomic_dirty_flag() {
+        let mut t = CoreOscTracker::new("sess-def".into(), None, ShellIntegrationStatus::Active);
+        let dirty = t.prompt_dirty_flag();
+        let (items_prompt, _) = t.feed_deferred(b"\x1b]133;A\x07$ ");
+        assert!(t.is_at_idle_prompt());
+        assert!(items_prompt.is_empty());
+
+        // Lock-free atomic dirty flag immediately marks prompt non-idle without mutable borrow.
+        dirty.store(true, Ordering::Release);
+        assert!(!t.is_at_idle_prompt());
+
+        let cmd_b64 = BASE64.encode(b"echo secret");
+        let stream = format!(
+            "\x1b]1337;SetUserVar=flip_command={cmd_b64}\x07\
+             \x1b]133;C\x07Authorization: Bearer sk-proj-abcdefghijklmnopqrstuvwxyz123456\r\n\
+             \x1b]133;D;0\x07"
+        );
+        let (items, started) = t.feed_deferred(stream.as_bytes());
+        assert!(started);
+        // Before commit, exit_code is still None so callers never observe unredacted output.
+        assert_eq!(t.blocks.len(), 1);
+        assert_eq!(t.blocks[0].exit_code, None);
+
+        let pending = items
+            .into_iter()
+            .find_map(|it| match it {
+                DeferredOscItem::PendingFinalize(p) => Some(p),
+                _ => None,
+            })
+            .expect("expected PendingFinalize");
+        let computed = CoreOscTracker::compute_command_finalization(pending);
+        let finished = t
+            .commit_command_finalization(computed)
+            .expect("commit returns finished block");
+        assert_eq!(finished.exit_code, Some(0));
+        let detail = t.get_block_detail(&finished.id).unwrap();
+        let text = detail.captured_output.unwrap();
+        assert!(!text.contains("sk-proj-abcdefghijklmnopqrstuvwxyz123456"));
+        assert!(text.contains("REDACTED"));
     }
 }

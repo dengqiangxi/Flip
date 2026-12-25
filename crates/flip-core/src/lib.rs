@@ -6,6 +6,7 @@ pub mod cluster;
 pub mod crypto;
 pub mod discovery;
 pub mod error;
+pub mod http_client;
 pub mod keychain;
 pub mod mcp;
 pub mod mosh;

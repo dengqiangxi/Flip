@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use data_encoding::HEXLOWER;
+use flate2::Compression;
+use flate2::read::ZlibDecoder;
+use flate2::write::ZlibEncoder;
 use hmac::{Hmac, KeyInit as HmacKeyInit, Mac};
 use rusqlite::{TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -36,15 +39,22 @@ use crate::store::knowledge::{
 };
 use crate::store::settings::{AppSettings, ThemeDefinition, validate_theme_colors};
 use crate::store::{
-    McpServerRecord, Store, TagRecord, WorkspaceRecord, new_uuid_v7, now_iso_utc,
+    McpServerRecord, Store, SyncTombstoneRecord, TagRecord, WorkspaceRecord,
+    clear_tombstone_conn, host_sync_natural_key, known_host_sync_natural_key, new_uuid_v7,
+    now_iso_utc, parse_ts_secs, pf_rule_sync_natural_key, record_tombstone_conn,
 };
 
 pub const BUNDLE_FORMAT_VERSION: u32 = 1;
+pub const BUNDLE_FORMAT_VERSION_V2: u32 = 2;
 const SECRETS_MAGIC: &[u8; 8] = b"FLIPSEC1";
 const SECRETS_VERSION: u8 = 1;
 const SECRETS_HEADER_LEN: usize = 8 + 1 + 16 + 4 + 4 + 4 + 24;
+const PAYLOAD_V2_MAGIC: &[u8; 8] = b"FLIPPAY2";
+const PAYLOAD_V2_VERSION: u8 = 2;
+const PAYLOAD_V2_HEADER_LEN: usize = 8 + 1 + 16 + 4 + 4 + 4 + 24;
 const HKDF_DOMAIN_SECRETS: &[u8] = b"flip-export-secrets-v1";
 const HKDF_DOMAIN_MANIFEST_HMAC: &[u8] = b"flip-export-manifest-hmac-v1";
+const HKDF_DOMAIN_PAYLOAD_V2: &[u8] = b"flip-export-payload-v2";
 
 const MAX_BUNDLE_ZIP_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_UNCOMPRESSED_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
@@ -241,6 +251,16 @@ pub struct BundleDataSnapshot {
     pub mcp_servers: Vec<McpServerRecord>,
     #[serde(default)]
     pub ops_knowledge: Vec<OpsKnowledgeRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sync_tombstones: Vec<SyncTombstoneRecord>,
+}
+
+/// Encrypted v2 full-bundle envelope payload (`payload.enc`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BundleV2Envelope {
+    files: BTreeMap<String, Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    secrets: Option<BundleSecretsPayload>,
 }
 
 /// Sensitive secret payload encrypted inside `secrets.enc` ONLY when `--with-secrets` or encrypted logs are exported.
@@ -315,59 +335,124 @@ struct ParsedBundle {
 // Safe Atomic Output + Crypto Helpers
 // =============================================================================
 
-fn reject_unsafe_dest(dest: &Path) -> FlipResult<()> {
-    if let Ok(meta) = fs::symlink_metadata(dest) {
-        if meta.file_type().is_symlink() {
-            return Err(FlipError::InvalidArgument(format!(
-                "refusing to write through symlink: {}",
-                dest.display()
-            )));
-        }
-        if meta.is_dir() {
-            return Err(FlipError::InvalidArgument(format!(
-                "destination is a directory: {}",
-                dest.display()
-            )));
-        }
-    }
-    Ok(())
-}
-
-pub fn write_atomic_0600(dest: &Path, bytes: &[u8]) -> FlipResult<u64> {
-    reject_unsafe_dest(dest)?;
-    if let Some(parent) = dest.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = dest.with_extension(format!("flip-tmp-{}", new_uuid_v7()));
-    {
-        let mut f = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
-        f.write_all(bytes)?;
-        f.flush()?;
-    }
-    set_mode_0600(&tmp)?;
-    fs::rename(&tmp, dest)?;
-    set_mode_0600(dest)?;
-    Ok(bytes.len() as u64)
-}
+pub use flip_primitives::paths::{reject_unsafe_dest, write_atomic_0600};
 
 fn sha256_hex(bytes: &[u8]) -> String {
     HEXLOWER.encode(&Sha256::digest(bytes))
 }
 
-/// Derive both `secrets_key` and `manifest_mac_key` from a SINGLE Argon2id derivation via HKDF-SHA256 (§6.17).
+/// Derive `secrets_key`, `manifest_mac_key`, and v2 `payload_key` from a SINGLE Argon2id derivation via HKDF-SHA256 (§6.17).
 fn derive_bundle_keys(
     passphrase: &str,
     salt: &[u8; 16],
     m_kib: u32,
     t_cost: u32,
     p_cost: u32,
-) -> FlipResult<(Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>)> {
+) -> FlipResult<(Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>)> {
     let root = derive_kek_from_passphrase(passphrase.as_bytes(), salt, m_kib, t_cost, p_cost)?;
     let secrets_key = hkdf_derive_32(&*root, salt, HKDF_DOMAIN_SECRETS)?;
     let mac_key = hkdf_derive_32(&*root, salt, HKDF_DOMAIN_MANIFEST_HMAC)?;
-    Ok((secrets_key, mac_key))
+    let payload_key = hkdf_derive_32(&*root, salt, HKDF_DOMAIN_PAYLOAD_V2)?;
+    Ok((secrets_key, mac_key, payload_key))
+}
+
+fn encrypt_v2_envelope(
+    envelope: &BundleV2Envelope,
+    payload_key: &[u8; 32],
+    salt: &[u8; 16],
+    m_kib: u32,
+    t_cost: u32,
+    p_cost: u32,
+) -> FlipResult<Vec<u8>> {
+    let raw_json = Zeroizing::new(
+        serde_json::to_vec(envelope)
+            .map_err(|e| FlipError::Storage(format!("v2 envelope serialize failed: {e}")))?,
+    );
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&raw_json)?;
+    let compressed = Zeroizing::new(encoder.finish()?);
+
+    let nonce_bytes = random_bytes::<24>()?;
+    let mut header = Vec::with_capacity(PAYLOAD_V2_HEADER_LEN);
+    header.extend_from_slice(PAYLOAD_V2_MAGIC);
+    header.push(PAYLOAD_V2_VERSION);
+    header.extend_from_slice(salt);
+    header.extend_from_slice(&m_kib.to_be_bytes());
+    header.extend_from_slice(&t_cost.to_be_bytes());
+    header.extend_from_slice(&p_cost.to_be_bytes());
+    header.extend_from_slice(&nonce_bytes);
+
+    let cipher = XChaCha20Poly1305::new(payload_key.into());
+    let ct = cipher
+        .encrypt(
+            &XNonce::from(nonce_bytes),
+            Payload {
+                msg: &compressed,
+                aad: &header,
+            },
+        )
+        .map_err(|_| FlipError::Crypto("failed to encrypt v2 payload.enc".into()))?;
+
+    let mut out = header;
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+fn decrypt_v2_envelope(
+    blob: &[u8],
+    payload_key: &[u8; 32],
+    expected_kdf: &BundleKdfParams,
+) -> FlipResult<BundleV2Envelope> {
+    if blob.len() < PAYLOAD_V2_HEADER_LEN + 16 {
+        return Err(FlipError::Crypto("truncated v2 payload.enc blob".into()));
+    }
+    let header = &blob[..PAYLOAD_V2_HEADER_LEN];
+    if &header[0..8] != PAYLOAD_V2_MAGIC || header[8] != PAYLOAD_V2_VERSION {
+        return Err(FlipError::Crypto(
+            "invalid v2 payload.enc magic or version".into(),
+        ));
+    }
+    let salt_hex = HEXLOWER.encode(&header[9..25]);
+    let m_kib = u32::from_be_bytes(header[25..29].try_into().unwrap());
+    let t_cost = u32::from_be_bytes(header[29..33].try_into().unwrap());
+    let p_cost = u32::from_be_bytes(header[33..37].try_into().unwrap());
+    if salt_hex != expected_kdf.salt_hex
+        || m_kib != expected_kdf.m_kib
+        || t_cost != expected_kdf.t_cost
+        || p_cost != expected_kdf.p_cost
+    {
+        return Err(FlipError::Crypto(
+            "payload.enc KDF header does not match manifest".into(),
+        ));
+    }
+    let mut nonce_bytes = [0u8; 24];
+    nonce_bytes.copy_from_slice(&header[37..61]);
+    let cipher = XChaCha20Poly1305::new(payload_key.into());
+    let compressed = Zeroizing::new(
+        cipher
+            .decrypt(
+                &XNonce::from(nonce_bytes),
+                Payload {
+                    msg: &blob[PAYLOAD_V2_HEADER_LEN..],
+                    aad: header,
+                },
+            )
+            .map_err(|_| {
+                FlipError::Crypto(
+                    "payload.enc decryption failed (wrong passphrase or tampered)".into(),
+                )
+            })?,
+    );
+    let mut decoder = ZlibDecoder::new(compressed.as_slice()).take(MAX_UNCOMPRESSED_TOTAL_BYTES + 1);
+    let mut raw_json = Zeroizing::new(Vec::new());
+    decoder.read_to_end(&mut raw_json)?;
+    if raw_json.len() as u64 > MAX_UNCOMPRESSED_TOTAL_BYTES {
+        return Err(FlipError::InvalidArgument(
+            "v2 payload.enc uncompressed size exceeds safety limit".into(),
+        ));
+    }
+    serde_json::from_slice(&raw_json)
+        .map_err(|e| FlipError::Crypto(format!("corrupt v2 payload.enc JSON: {e}")))
 }
 
 fn compute_manifest_hmac(manifest: &BundleManifest, mac_key: &[u8; 32]) -> FlipResult<String> {
@@ -629,6 +714,7 @@ fn collect_sanitized_snapshot(store: &Store) -> FlipResult<BundleDataSnapshot> {
     let workspaces = store.list_workspaces()?;
     let mcp_servers = store.list_mcp_servers()?;
     let ops_knowledge = store.list_all_ops_knowledge()?;
+    let sync_tombstones = store.list_sync_tombstones()?;
 
     Ok(BundleDataSnapshot {
         groups,
@@ -647,6 +733,7 @@ fn collect_sanitized_snapshot(store: &Store) -> FlipResult<BundleDataSnapshot> {
         workspaces,
         mcp_servers,
         ops_knowledge,
+        sync_tombstones,
     })
 }
 
@@ -656,6 +743,29 @@ pub fn export_bundle(
     dest_path: &Path,
     opts: &ExportOptions,
     passphrase: Option<&str>,
+) -> FlipResult<ExportResult> {
+    export_bundle_internal(store, data_dir, dest_path, opts, passphrase, false)
+}
+
+/// Export a Bundle v2 archive with full-payload XChaCha20-Poly1305 envelope encryption (`payload.enc`)
+/// so `data/*.json`, `history/*.json`, `sync_tombstones`, and `secrets` are all encrypted at rest.
+pub fn export_bundle_v2(
+    store: &Store,
+    data_dir: &Path,
+    dest_path: &Path,
+    opts: &ExportOptions,
+    passphrase: &str,
+) -> FlipResult<ExportResult> {
+    export_bundle_internal(store, data_dir, dest_path, opts, Some(passphrase), true)
+}
+
+fn export_bundle_internal(
+    store: &Store,
+    data_dir: &Path,
+    dest_path: &Path,
+    opts: &ExportOptions,
+    passphrase: Option<&str>,
+    encrypt_envelope: bool,
 ) -> FlipResult<ExportResult> {
     reject_unsafe_dest(dest_path)?;
     let summary = preview_export_summary(store, data_dir, opts)?;
@@ -684,12 +794,12 @@ pub fn export_bundle(
 
     let pass_clean = passphrase.map(str::trim).filter(|s| !s.is_empty());
 
-    // §6.17: --with-secrets requires passphrase (>= 6 chars)
-    if opts.with_secrets {
+    // §6.17: --with-secrets or full-envelope encryption (v2) requires passphrase (>= 6 chars)
+    if opts.with_secrets || encrypt_envelope {
         match pass_clean {
             None => {
                 return Err(FlipError::InvalidArgument(
-                    "exporting with secrets requires an encryption passphrase".into(),
+                    "encrypted export requires an encryption passphrase".into(),
                 ));
             }
             Some(p) if p.len() < 6 => {
@@ -813,6 +923,9 @@ pub fn export_bundle(
     add_json(&mut files, "data/workspaces.json", &snapshot.workspaces)?;
     add_json(&mut files, "data/mcp_servers.json", &snapshot.mcp_servers)?;
     add_json(&mut files, "data/ops_knowledge.json", &snapshot.ops_knowledge)?;
+    if encrypt_envelope || !snapshot.sync_tombstones.is_empty() {
+        add_json(&mut files, "data/sync_tombstones.json", &snapshot.sync_tombstones)?;
+    }
 
     if opts.include_history {
         let history = store.list_all_command_history(50_000)?;
@@ -841,45 +954,69 @@ pub fn export_bundle(
     }
 
     // Optional single Argon2id + HKDF domain-separated keys
-    let (kdf_params, mac_key_opt) = if let Some(pw) = pass_clean {
+    let format_version = if encrypt_envelope {
+        BUNDLE_FORMAT_VERSION_V2
+    } else {
+        BUNDLE_FORMAT_VERSION
+    };
+    let (kdf_params, mac_key_opt, archive_files, manifest_encrypted) = if let Some(pw) = pass_clean {
         let salt = random_bytes::<16>()?;
-        let (secrets_key, mac_key) =
+        let (secrets_key, mac_key, payload_key) =
             derive_bundle_keys(pw, &salt, ARGON2_M_KIB, ARGON2_T_COST, ARGON2_P_COST)?;
-        if let Some(ref sec) = secrets_payload {
-            let enc = encrypt_secrets_blob(
-                sec,
-                &secrets_key,
+        let kdf = BundleKdfParams {
+            algorithm: "argon2id".into(),
+            m_kib: ARGON2_M_KIB,
+            t_cost: ARGON2_T_COST,
+            p_cost: ARGON2_P_COST,
+            salt_hex: HEXLOWER.encode(&salt),
+        };
+        if encrypt_envelope {
+            // Bundle v2: encrypt ALL data/*.json, history/*.json, tombstones, logs, and secrets
+            // inside a single authenticated `payload.enc` envelope (zero plaintext metadata in zip).
+            let envelope = BundleV2Envelope {
+                files,
+                secrets: secrets_payload,
+            };
+            let enc_payload = encrypt_v2_envelope(
+                &envelope,
+                &payload_key,
                 &salt,
                 ARGON2_M_KIB,
                 ARGON2_T_COST,
                 ARGON2_P_COST,
             )?;
-            files.insert("secrets.enc".into(), enc);
+            let mut v2_files = BTreeMap::new();
+            v2_files.insert("payload.enc".to_string(), enc_payload);
+            (Some(kdf), Some(mac_key), v2_files, true)
+        } else {
+            let has_secrets = secrets_payload.is_some();
+            if let Some(ref sec) = secrets_payload {
+                let enc = encrypt_secrets_blob(
+                    sec,
+                    &secrets_key,
+                    &salt,
+                    ARGON2_M_KIB,
+                    ARGON2_T_COST,
+                    ARGON2_P_COST,
+                )?;
+                files.insert("secrets.enc".into(), enc);
+            }
+            (Some(kdf), Some(mac_key), files, has_secrets)
         }
-        (
-            Some(BundleKdfParams {
-                algorithm: "argon2id".into(),
-                m_kib: ARGON2_M_KIB,
-                t_cost: ARGON2_T_COST,
-                p_cost: ARGON2_P_COST,
-                salt_hex: HEXLOWER.encode(&salt),
-            }),
-            Some(mac_key),
-        )
     } else {
-        (None, None)
+        (None, None, files, false)
     };
 
     let mut checksums = BTreeMap::new();
-    for (name, bytes) in &files {
+    for (name, bytes) in &archive_files {
         checksums.insert(name.clone(), sha256_hex(bytes));
     }
 
     let mut manifest = BundleManifest {
-        format_version: BUNDLE_FORMAT_VERSION,
+        format_version,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         exported_at: now_iso_utc(),
-        encrypted: secrets_payload.is_some(),
+        encrypted: manifest_encrypted,
         includes: BundleIncludes {
             secrets: opts.with_secrets,
             history: opts.include_history,
@@ -913,7 +1050,7 @@ pub fn export_bundle(
         zip.start_file("manifest.json", zip_opts)
             .map_err(|e| FlipError::Storage(format!("zip write manifest failed: {e}")))?;
         zip.write_all(&manifest_bytes)?;
-        for (name, bytes) in &files {
+        for (name, bytes) in &archive_files {
             zip.start_file(name, zip_opts)
                 .map_err(|e| FlipError::Storage(format!("zip write {name} failed: {e}")))?;
             zip.write_all(bytes)?;
@@ -1062,9 +1199,11 @@ fn read_and_verify_bundle(bundle_path: &Path, passphrase: Option<&str>) -> FlipR
     let manifest: BundleManifest = serde_json::from_slice(&manifest_bytes)
         .map_err(|e| FlipError::InvalidArgument(format!("corrupt manifest.json: {e}")))?;
 
-    if manifest.format_version != BUNDLE_FORMAT_VERSION {
+    if manifest.format_version != BUNDLE_FORMAT_VERSION
+        && manifest.format_version != BUNDLE_FORMAT_VERSION_V2
+    {
         return Err(FlipError::InvalidArgument(format!(
-            "unsupported bundle formatVersion {} (expected {BUNDLE_FORMAT_VERSION})",
+            "unsupported bundle formatVersion {} (expected {BUNDLE_FORMAT_VERSION} or {BUNDLE_FORMAT_VERSION_V2})",
             manifest.format_version
         )));
     }
@@ -1095,7 +1234,12 @@ fn read_and_verify_bundle(bundle_path: &Path, passphrase: Option<&str>) -> FlipR
     let mut authenticated = false;
     let mut secrets: Option<BundleSecretsPayload> = None;
 
-    if manifest.hmac.is_some() || manifest.encrypted || entries.contains_key("secrets.enc") {
+    if manifest.format_version == BUNDLE_FORMAT_VERSION_V2
+        || manifest.hmac.is_some()
+        || manifest.encrypted
+        || entries.contains_key("secrets.enc")
+        || entries.contains_key("payload.enc")
+    {
         let kdf = manifest.kdf.as_ref().ok_or_else(|| {
             FlipError::Crypto("encrypted/authenticated bundle missing KDF parameters".into())
         })?;
@@ -1114,7 +1258,12 @@ fn read_and_verify_bundle(bundle_path: &Path, passphrase: Option<&str>) -> FlipR
                 kdf.m_kib, kdf.t_cost, kdf.p_cost
             )));
         }
-        if (manifest.encrypted || entries.contains_key("secrets.enc")) && manifest.hmac.is_none() {
+        if (manifest.format_version == BUNDLE_FORMAT_VERSION_V2
+            || manifest.encrypted
+            || entries.contains_key("secrets.enc")
+            || entries.contains_key("payload.enc"))
+            && manifest.hmac.is_none()
+        {
             return Err(FlipError::Crypto(
                 "encrypted bundle is missing mandatory manifest HMAC (possible downgrade/tampering)"
                     .into(),
@@ -1132,14 +1281,24 @@ fn read_and_verify_bundle(bundle_path: &Path, passphrase: Option<&str>) -> FlipR
         let pw = pass_clean.ok_or_else(|| {
             FlipError::Crypto("this bundle is encrypted/HMAC-protected and requires a passphrase".into())
         })?;
-        let (secrets_key, mac_key) =
+        let (secrets_key, mac_key, payload_key) =
             derive_bundle_keys(pw, &salt, kdf.m_kib, kdf.t_cost, kdf.p_cost)?;
 
         if manifest.hmac.is_some() {
             verify_manifest_hmac(&manifest, &mac_key)?;
             authenticated = true;
         }
-        if let Some(sec_bytes) = entries.get("secrets.enc") {
+        if manifest.format_version == BUNDLE_FORMAT_VERSION_V2 {
+            let payload_blob = entries.get("payload.enc").ok_or_else(|| {
+                FlipError::Crypto("v2 bundle is missing mandatory payload.enc".into())
+            })?;
+            let envelope = decrypt_v2_envelope(payload_blob, &payload_key, kdf)?;
+            for name in envelope.files.keys() {
+                validate_zip_entry_name(name)?;
+            }
+            entries = envelope.files;
+            secrets = envelope.secrets;
+        } else if let Some(sec_bytes) = entries.get("secrets.enc") {
             secrets = Some(decrypt_secrets_blob(sec_bytes, &secrets_key, kdf)?);
         } else if manifest.encrypted {
             return Err(FlipError::Crypto(
@@ -1192,6 +1351,11 @@ fn read_and_verify_bundle(bundle_path: &Path, passphrase: Option<&str>) -> FlipR
     load_opt_json!("data/workspaces.json", "workspaces", data.workspaces);
     load_opt_json!("data/mcp_servers.json", "mcp_servers", data.mcp_servers);
     load_opt_json!("data/ops_knowledge.json", "ops_knowledge", data.ops_knowledge);
+    load_opt_json!(
+        "data/sync_tombstones.json",
+        "sync_tombstones",
+        data.sync_tombstones
+    );
 
     let history = if let Some(raw) = entries.get("history/command_history.json") {
         present_types.insert("command_history".into());
@@ -1497,7 +1661,10 @@ struct ImportPlan {
     del_known_hosts: Vec<String>,
     del_themes: Vec<String>,
     del_mcp_servers: Vec<String>,
+    del_workspaces: Vec<String>,
     del_tags: Vec<String>,
+    upsert_tombstones: Vec<SyncTombstoneRecord>,
+    clear_tombstones: Vec<(String, String, String)>,
 }
 
 /// Inspect whether a `.flip` bundle contains any PROD group or host (explicit or effective).
@@ -1539,9 +1706,157 @@ fn build_import_plan_with_options(
     passphrase: Option<&str>,
     preserve_strictest_governance_on_merge: bool,
 ) -> FlipResult<ImportPlan> {
-    let parsed = read_and_verify_bundle(bundle_path, passphrase)?;
+    let mut parsed = read_and_verify_bundle(bundle_path, passphrase)?;
     let mut extra_warnings: Vec<String> = Vec::new();
     let mut governance_downgrades: Vec<String> = Vec::new();
+
+    // LWW tombstone index for bidirectional E2EE sync: prevents deleted entities from
+    // resurrecting and propagates remote deletions to local records unless edited more recently.
+    let mut upsert_tombstones: Vec<SyncTombstoneRecord> = Vec::new();
+    let mut clear_tombstones: Vec<(String, String, String)> = Vec::new();
+    let mut remote_tomb_by_id: HashMap<(String, String), (u64, String)> = HashMap::new();
+    let mut remote_tomb_by_nkey: HashMap<(String, String), (u64, String)> = HashMap::new();
+
+    if preserve_strictest_governance_on_merge {
+        let local_tombstones = store.list_sync_tombstones()?;
+        let mut combined_by_id: HashMap<(String, String), u64> = HashMap::new();
+        let mut combined_by_nkey: HashMap<(String, String), u64> = HashMap::new();
+
+        for t in &local_tombstones {
+            let ts = parse_ts_secs(&t.deleted_at);
+            combined_by_id
+                .entry((t.entity_type.clone(), t.entity_id.clone()))
+                .and_modify(|cur| *cur = (*cur).max(ts))
+                .or_insert(ts);
+            if !t.natural_key.is_empty() {
+                combined_by_nkey
+                    .entry((t.entity_type.clone(), t.natural_key.clone()))
+                    .and_modify(|cur| *cur = (*cur).max(ts))
+                    .or_insert(ts);
+            }
+        }
+        for t in &parsed.data.sync_tombstones {
+            let ts = parse_ts_secs(&t.deleted_at);
+            upsert_tombstones.push(t.clone());
+            combined_by_id
+                .entry((t.entity_type.clone(), t.entity_id.clone()))
+                .and_modify(|cur| *cur = (*cur).max(ts))
+                .or_insert(ts);
+            remote_tomb_by_id
+                .entry((t.entity_type.clone(), t.entity_id.clone()))
+                .and_modify(|cur| {
+                    if ts >= cur.0 {
+                        *cur = (ts, t.deleted_at.clone());
+                    }
+                })
+                .or_insert((ts, t.deleted_at.clone()));
+            if !t.natural_key.is_empty() {
+                combined_by_nkey
+                    .entry((t.entity_type.clone(), t.natural_key.clone()))
+                    .and_modify(|cur| *cur = (*cur).max(ts))
+                    .or_insert(ts);
+                remote_tomb_by_nkey
+                    .entry((t.entity_type.clone(), t.natural_key.clone()))
+                    .and_modify(|cur| {
+                        if ts >= cur.0 {
+                            *cur = (ts, t.deleted_at.clone());
+                        }
+                    })
+                    .or_insert((ts, t.deleted_at.clone()));
+            }
+        }
+
+        let tomb_lookup = |etype: &str, id: &str, nkey: &str| -> Option<u64> {
+            let by_id = combined_by_id
+                .get(&(etype.to_string(), id.to_string()))
+                .copied();
+            let by_nk = if !nkey.is_empty() {
+                combined_by_nkey
+                    .get(&(etype.to_string(), nkey.to_string()))
+                    .copied()
+            } else {
+                None
+            };
+            match (by_id, by_nk) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            }
+        };
+
+        let mut keep_or_clear = |etype: &str, id: &str, nkey: &str, updated_at: &str| -> bool {
+            let Some(tomb_ts) = tomb_lookup(etype, id, nkey) else {
+                return true;
+            };
+            let item_ts = parse_ts_secs(updated_at);
+            if tomb_ts >= item_ts {
+                false
+            } else {
+                clear_tombstones.push((etype.to_string(), id.to_string(), nkey.to_string()));
+                true
+            }
+        };
+
+        parsed.data.hosts.retain(|h| {
+            let nkey = host_sync_natural_key(&h.address, h.port, &h.label);
+            keep_or_clear("hosts", &h.id, &nkey, &h.updated_at)
+        });
+        parsed
+            .data
+            .groups
+            .retain(|g| keep_or_clear("groups", &g.id, g.label.trim(), &g.updated_at));
+        parsed
+            .data
+            .snippets
+            .retain(|s| keep_or_clear("snippets", &s.id, s.label.trim(), &s.updated_at));
+        parsed
+            .data
+            .identities
+            .retain(|i| keep_or_clear("identities", &i.id, i.label.trim(), &i.updated_at));
+        parsed.data.ssh_keys.retain(|k| {
+            let pk_norm = norm_pubkey(&k.public_key);
+            let nkey = if !pk_norm.is_empty() {
+                pk_norm
+            } else {
+                k.label.trim().to_string()
+            };
+            keep_or_clear("ssh_keys", &k.id, &nkey, &k.created_at)
+        });
+        parsed
+            .data
+            .host_chains
+            .retain(|c| keep_or_clear("host_chains", &c.id, c.label.trim(), &c.updated_at));
+        parsed.data.port_forward_rules.retain(|r| {
+            let nkey = pf_rule_sync_natural_key(
+                &r.rule_type,
+                &r.bind_address,
+                r.local_port,
+                r.target_host.as_deref(),
+                r.target_port,
+            );
+            // Port forward rules have no updated_at; any tombstone suppresses resurrection unless re-saved locally.
+            tomb_lookup("port_forward_rules", &r.id, &nkey).is_none()
+        });
+        parsed.data.known_hosts.retain(|kh| {
+            let nkey = known_host_sync_natural_key(&kh.hostnames, &kh.marker, &kh.public_key);
+            keep_or_clear("known_hosts", &kh.id, &nkey, &kh.added_at)
+        });
+        parsed
+            .data
+            .mcp_servers
+            .retain(|m| keep_or_clear("mcp_servers", &m.id, m.name.trim(), &m.updated_at));
+        parsed
+            .data
+            .themes
+            .retain(|th| tomb_lookup("themes", &th.id, &th.id).is_none());
+        parsed.data.workspaces.retain(|w| {
+            if w.id == "default" {
+                return true;
+            }
+            keep_or_clear("workspaces", &w.id, w.name.trim(), &w.updated_at)
+        });
+    }
 
     let local_tags = store.list_tags()?;
     let local_themes = store.list_themes()?;
@@ -2741,6 +3056,7 @@ fn build_import_plan_with_options(
     let mut del_known_hosts = Vec::new();
     let mut del_themes = Vec::new();
     let mut del_mcp_servers = Vec::new();
+    let mut del_workspaces = Vec::new();
     let mut del_tags = Vec::new();
 
     if strategy == ImportStrategy::Replace {
@@ -2848,6 +3164,203 @@ fn build_import_plan_with_options(
                 }
             }
         }
+    } else if preserve_strictest_governance_on_merge && !parsed.data.sync_tombstones.is_empty() {
+        // Propagate remote LWW tombstones to local records when deleted_at >= local.updated_at.
+        let remote_tomb_match = |etype: &str, id: &str, nkey: &str| -> Option<(u64, String)> {
+            let a = remote_tomb_by_id
+                .get(&(etype.to_string(), id.to_string()))
+                .cloned();
+            let b = if !nkey.is_empty() {
+                remote_tomb_by_nkey
+                    .get(&(etype.to_string(), nkey.to_string()))
+                    .cloned()
+            } else {
+                None
+            };
+            match (a, b) {
+                (Some(x), Some(y)) => Some(if x.0 >= y.0 { x } else { y }),
+                (Some(x), None) => Some(x),
+                (None, Some(y)) => Some(y),
+                (None, None) => None,
+            }
+        };
+
+        for r in &local_pfs {
+            let nkey = pf_rule_sync_natural_key(
+                &r.rule_type,
+                &r.bind_address,
+                r.local_port,
+                r.target_host.as_deref(),
+                r.target_port,
+            );
+            if let Some((_, ts_str)) = remote_tomb_match("port_forward_rules", &r.id, &nkey) {
+                bump(
+                    "port_forward_rules",
+                    "delete",
+                    format!("{}:{}", r.bind_address, r.local_port),
+                    Some("sync tombstone".into()),
+                );
+                del_pf_rules.push(r.id.clone());
+                upsert_tombstones.push(SyncTombstoneRecord {
+                    entity_type: "port_forward_rules".into(),
+                    entity_id: r.id.clone(),
+                    natural_key: nkey,
+                    deleted_at: ts_str,
+                });
+            }
+        }
+        for c in &local_chains {
+            let nkey = c.label.trim().to_string();
+            if let Some((tomb_ts, ts_str)) = remote_tomb_match("host_chains", &c.id, &nkey)
+                && tomb_ts >= parse_ts_secs(&c.updated_at)
+            {
+                bump("host_chains", "delete", c.label.clone(), Some("sync tombstone".into()));
+                del_host_chains.push(c.id.clone());
+                upsert_tombstones.push(SyncTombstoneRecord {
+                    entity_type: "host_chains".into(),
+                    entity_id: c.id.clone(),
+                    natural_key: nkey,
+                    deleted_at: ts_str,
+                });
+            }
+        }
+        for h in &local_hosts {
+            let nkey = host_sync_natural_key(&h.address, h.port, &h.label);
+            if let Some((tomb_ts, ts_str)) = remote_tomb_match("hosts", &h.id, &nkey)
+                && tomb_ts >= parse_ts_secs(&h.updated_at)
+            {
+                bump("hosts", "delete", h.label.clone(), Some("sync tombstone".into()));
+                del_hosts.push(h.id.clone());
+                upsert_tombstones.push(SyncTombstoneRecord {
+                    entity_type: "hosts".into(),
+                    entity_id: h.id.clone(),
+                    natural_key: nkey,
+                    deleted_at: ts_str,
+                });
+            }
+        }
+        for g in &local_groups {
+            let nkey = g.label.trim().to_string();
+            if let Some((tomb_ts, ts_str)) = remote_tomb_match("groups", &g.id, &nkey)
+                && tomb_ts >= parse_ts_secs(&g.updated_at)
+            {
+                bump("groups", "delete", g.label.clone(), Some("sync tombstone".into()));
+                del_groups.push(g.id.clone());
+                upsert_tombstones.push(SyncTombstoneRecord {
+                    entity_type: "groups".into(),
+                    entity_id: g.id.clone(),
+                    natural_key: nkey,
+                    deleted_at: ts_str,
+                });
+            }
+        }
+        for i in &local_idents {
+            let nkey = i.label.trim().to_string();
+            if let Some((tomb_ts, ts_str)) = remote_tomb_match("identities", &i.id, &nkey)
+                && tomb_ts >= parse_ts_secs(&i.updated_at)
+            {
+                bump("identities", "delete", i.label.clone(), Some("sync tombstone".into()));
+                del_identities.push(i.id.clone());
+                upsert_tombstones.push(SyncTombstoneRecord {
+                    entity_type: "identities".into(),
+                    entity_id: i.id.clone(),
+                    natural_key: nkey,
+                    deleted_at: ts_str,
+                });
+            }
+        }
+        for k in &local_keys {
+            let pk_norm = norm_pubkey(&k.public_key);
+            let nkey = if !pk_norm.is_empty() {
+                pk_norm
+            } else {
+                k.label.trim().to_string()
+            };
+            if let Some((tomb_ts, ts_str)) = remote_tomb_match("ssh_keys", &k.id, &nkey)
+                && tomb_ts >= parse_ts_secs(&k.created_at)
+            {
+                bump("ssh_keys", "delete", k.label.clone(), Some("sync tombstone".into()));
+                del_ssh_keys.push(k.id.clone());
+                upsert_tombstones.push(SyncTombstoneRecord {
+                    entity_type: "ssh_keys".into(),
+                    entity_id: k.id.clone(),
+                    natural_key: nkey,
+                    deleted_at: ts_str,
+                });
+            }
+        }
+        for s in &local_snippets {
+            let nkey = s.label.trim().to_string();
+            if let Some((tomb_ts, ts_str)) = remote_tomb_match("snippets", &s.id, &nkey)
+                && tomb_ts >= parse_ts_secs(&s.updated_at)
+            {
+                bump("snippets", "delete", s.label.clone(), Some("sync tombstone".into()));
+                del_snippets.push(s.id.clone());
+                upsert_tombstones.push(SyncTombstoneRecord {
+                    entity_type: "snippets".into(),
+                    entity_id: s.id.clone(),
+                    natural_key: nkey,
+                    deleted_at: ts_str,
+                });
+            }
+        }
+        for kh in &local_kh {
+            let nkey = known_host_sync_natural_key(&kh.hostnames, &kh.marker, &kh.public_key);
+            if let Some((tomb_ts, ts_str)) = remote_tomb_match("known_hosts", &kh.id, &nkey)
+                && tomb_ts >= parse_ts_secs(&kh.added_at)
+            {
+                bump("known_hosts", "delete", kh.hostnames.clone(), Some("sync tombstone".into()));
+                del_known_hosts.push(kh.id.clone());
+                upsert_tombstones.push(SyncTombstoneRecord {
+                    entity_type: "known_hosts".into(),
+                    entity_id: kh.id.clone(),
+                    natural_key: nkey,
+                    deleted_at: ts_str,
+                });
+            }
+        }
+        for th in local_themes.iter().filter(|t| !t.is_builtin) {
+            if let Some((_, ts_str)) = remote_tomb_match("themes", &th.id, &th.id) {
+                bump("themes", "delete", th.name.clone(), Some("sync tombstone".into()));
+                del_themes.push(th.id.clone());
+                upsert_tombstones.push(SyncTombstoneRecord {
+                    entity_type: "themes".into(),
+                    entity_id: th.id.clone(),
+                    natural_key: th.id.clone(),
+                    deleted_at: ts_str,
+                });
+            }
+        }
+        for m in &local_mcp {
+            let nkey = m.name.trim().to_string();
+            if let Some((tomb_ts, ts_str)) = remote_tomb_match("mcp_servers", &m.id, &nkey)
+                && tomb_ts >= parse_ts_secs(&m.updated_at)
+            {
+                bump("mcp_servers", "delete", m.name.clone(), Some("sync tombstone".into()));
+                del_mcp_servers.push(m.id.clone());
+                upsert_tombstones.push(SyncTombstoneRecord {
+                    entity_type: "mcp_servers".into(),
+                    entity_id: m.id.clone(),
+                    natural_key: nkey,
+                    deleted_at: ts_str,
+                });
+            }
+        }
+        for w in local_ws.iter().filter(|w| w.id != "default") {
+            let nkey = w.name.trim().to_string();
+            if let Some((tomb_ts, ts_str)) = remote_tomb_match("workspaces", &w.id, &nkey)
+                && tomb_ts >= parse_ts_secs(&w.updated_at)
+            {
+                bump("workspaces", "delete", w.name.clone(), Some("sync tombstone".into()));
+                del_workspaces.push(w.id.clone());
+                upsert_tombstones.push(SyncTombstoneRecord {
+                    entity_type: "workspaces".into(),
+                    entity_id: w.id.clone(),
+                    natural_key: nkey,
+                    deleted_at: ts_str,
+                });
+            }
+        }
     }
 
     let mut totals = ImportEntityCounts::default();
@@ -2922,7 +3435,10 @@ fn build_import_plan_with_options(
         del_known_hosts,
         del_themes,
         del_mcp_servers,
+        del_workspaces,
         del_tags,
+        upsert_tombstones,
+        clear_tombstones,
     })
 }
 
@@ -3136,6 +3652,13 @@ fn import_bundle_internal(
         for id in &plan.del_mcp_servers {
             tx.execute("DELETE FROM mcp_servers WHERE id = ?1", params![id])
                 .map_err(|e| FlipError::Storage(e.to_string()))?;
+        }
+        for id in &plan.del_workspaces {
+            tx.execute(
+                "DELETE FROM workspaces WHERE id = ?1 AND id != 'default'",
+                params![id],
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
         }
         for id in &plan.del_tags {
             tx.execute("DELETE FROM tags WHERE id = ?1", params![id])
@@ -3962,6 +4485,13 @@ fn import_bundle_internal(
                 ],
             )
             .map_err(|e| FlipError::Storage(e.to_string()))?;
+        }
+
+        for t in &plan.upsert_tombstones {
+            record_tombstone_conn(&tx, &t.entity_type, &t.entity_id, &t.natural_key, &t.deleted_at)?;
+        }
+        for (etype, eid, nkey) in &plan.clear_tombstones {
+            clear_tombstone_conn(&tx, etype, eid, nkey)?;
         }
 
         tx.commit()

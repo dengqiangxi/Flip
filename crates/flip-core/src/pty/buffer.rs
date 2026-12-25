@@ -3,16 +3,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, mpsc};
 
 /// Default per-session ring buffer capacity (2 MiB, §6.2).
 pub const DEFAULT_RING_CAPACITY: usize = 2 * 1024 * 1024;
+/// Compact small tail slices after `split_to` so a tiny slice never pins a 64 KiB backing buffer.
+const COMPACT_SLICE_THRESHOLD: usize = 4 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct OutputChunk {
     pub seq: u64,
-    pub bytes: Vec<u8>,
+    pub bytes: Bytes,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,7 +38,7 @@ pub struct AttachSnapshot {
 
 struct BufferInner {
     cap_bytes: usize,
-    chunks: VecDeque<Vec<u8>>,
+    chunks: VecDeque<Bytes>,
     ring_bytes: usize,
     output_seq: u64,
     total_blocks: u64,
@@ -110,6 +113,15 @@ impl SessionBuffer {
             let guard = self.inner.lock().unwrap();
             return (guard.output_seq, guard.attached_tx.is_some());
         }
+        self.push_output_bytes(Bytes::copy_from_slice(data), starts_block)
+    }
+
+    /// Zero-double-copy path using reference-counted `Bytes` shared between ring and attached channel.
+    pub fn push_output_bytes(&self, data: Bytes, starts_block: bool) -> (u64, bool) {
+        if data.is_empty() {
+            let guard = self.inner.lock().unwrap();
+            return (guard.output_seq, guard.attached_tx.is_some());
+        }
 
         let mut inner = self.inner.lock().unwrap();
 
@@ -120,7 +132,7 @@ impl SessionBuffer {
             inner.block_offsets.push_back((bseq, off));
         }
 
-        update_alt_screen_state(&mut inner, data);
+        update_alt_screen_state(&mut inner, &data);
 
         inner.output_seq += 1;
         let seq = inner.output_seq;
@@ -130,7 +142,7 @@ impl SessionBuffer {
         // Append into chunked ring, preserving only up to `cap_bytes`.
         if data.len() >= inner.cap_bytes {
             inner.chunks.clear();
-            let keep = data[data.len() - inner.cap_bytes..].to_vec();
+            let keep = data.slice(data.len() - inner.cap_bytes..);
             inner.ring_bytes = keep.len();
             inner.chunks.push_back(keep);
             if data.len() > inner.cap_bytes || inner.total_bytes_written > inner.cap_bytes as u64 {
@@ -140,8 +152,8 @@ impl SessionBuffer {
                 }
             }
         } else {
-            inner.chunks.push_back(data.to_vec());
             inner.ring_bytes += data.len();
+            inner.chunks.push_back(data.clone());
 
             while inner.ring_bytes > inner.cap_bytes {
                 let excess = inner.ring_bytes - inner.cap_bytes;
@@ -151,7 +163,10 @@ impl SessionBuffer {
                         inner.chunks.pop_front();
                         inner.ring_bytes -= removed;
                     } else {
-                        front.drain(..excess);
+                        let _ = front.split_to(excess);
+                        if front.len() <= COMPACT_SLICE_THRESHOLD && excess > front.len() {
+                            *front = Bytes::copy_from_slice(front);
+                        }
                         inner.ring_bytes -= excess;
                     }
                     inner.truncated = true;
@@ -177,13 +192,7 @@ impl SessionBuffer {
         }
 
         let delivered = if let Some(ref tx) = inner.attached_tx {
-            if tx
-                .send(OutputChunk {
-                    seq,
-                    bytes: data.to_vec(),
-                })
-                .is_ok()
-            {
+            if tx.send(OutputChunk { seq, bytes: data }).is_ok() {
                 true
             } else {
                 inner.attached_tx = None;
@@ -241,23 +250,28 @@ impl SessionBuffer {
     }
 
     /// Read-only tail snapshot for MCP `read_terminal_output` without disturbing GUI attachment.
+    /// Copies only the requested tail slice instead of materializing the full 2 MiB ring.
     /// Returns `(bytes, total_bytes_written, truncated)`.
     pub fn peek_recent_bytes(&self, max_bytes: usize) -> (Vec<u8>, u64, bool) {
         let inner = self.inner.lock().unwrap();
         let cap = max_bytes.max(1);
-        let mut all = Vec::with_capacity(inner.ring_bytes);
+        let truncated = inner.truncated || inner.ring_bytes > cap;
+        let skip = inner.ring_bytes.saturating_sub(cap);
+        let take = inner.ring_bytes.saturating_sub(skip);
+        let mut out = Vec::with_capacity(take);
+        let mut remaining_skip = skip;
         for chunk in &inner.chunks {
-            all.extend_from_slice(chunk);
+            if remaining_skip >= chunk.len() {
+                remaining_skip -= chunk.len();
+                continue;
+            }
+            out.extend_from_slice(&chunk[remaining_skip..]);
+            remaining_skip = 0;
         }
-        let mut truncated = inner.truncated;
-        if all.len() > cap {
-            all = all[all.len() - cap..].to_vec();
-            truncated = true;
-        }
-        (all, inner.total_bytes_written, truncated)
+        (out, inner.total_bytes_written, truncated)
     }
 
-    /// Read-only slice of bytes written since `since_offset`.
+    /// Read-only slice of bytes written since `since_offset` without copying skipped ring prefix.
     /// Returns `(bytes, new_total_offset, gap_truncated)`.
     pub fn peek_since_offset(&self, since_offset: u64) -> (Vec<u8>, u64, bool) {
         let inner = self.inner.lock().unwrap();
@@ -268,16 +282,20 @@ impl SessionBuffer {
         let ring_start = total.saturating_sub(inner.ring_bytes as u64);
         let gap_truncated = since_offset < ring_start;
         let skip = since_offset.saturating_sub(ring_start) as usize;
-        let mut all = Vec::with_capacity(inner.ring_bytes);
-        for chunk in &inner.chunks {
-            all.extend_from_slice(chunk);
+        if skip >= inner.ring_bytes {
+            return (Vec::new(), total, gap_truncated);
         }
-        let slice = if skip >= all.len() {
-            Vec::new()
-        } else {
-            all[skip..].to_vec()
-        };
-        (slice, total, gap_truncated)
+        let mut out = Vec::with_capacity(inner.ring_bytes - skip);
+        let mut remaining_skip = skip;
+        for chunk in &inner.chunks {
+            if remaining_skip >= chunk.len() {
+                remaining_skip -= chunk.len();
+                continue;
+            }
+            out.extend_from_slice(&chunk[remaining_skip..]);
+            remaining_skip = 0;
+        }
+        (out, total, gap_truncated)
     }
 }
 
@@ -383,5 +401,33 @@ mod tests {
         assert_eq!(lines.len(), 2000);
         assert_eq!(lines.first(), Some(&"L0001"));
         assert_eq!(lines.last(), Some(&"L2000"));
+    }
+
+    #[test]
+    fn peek_recent_and_since_offset_slice_accurately_across_evicted_bytes_chunks() {
+        let buf = SessionBuffer::new(64 * 1024);
+        // Push 10 chunks of 10 KiB each (total 100 KiB > 64 KiB cap) so front chunk is split_to'd.
+        for i in 0u8..10 {
+            let chunk = vec![b'0' + i; 10 * 1024];
+            buf.push_output(&chunk, false);
+        }
+        assert_eq!(buf.total_bytes_written(), 100 * 1024);
+
+        let (recent, total, truncated) = buf.peek_recent_bytes(15 * 1024);
+        assert_eq!(total, 100 * 1024);
+        assert!(truncated);
+        assert_eq!(recent.len(), 15 * 1024);
+        assert!(recent[..5 * 1024].iter().all(|&b| b == b'8'));
+        assert!(recent[5 * 1024..].iter().all(|&b| b == b'9'));
+
+        let (since, total2, gap) = buf.peek_since_offset(95 * 1024);
+        assert_eq!(total2, 100 * 1024);
+        assert!(!gap);
+        assert_eq!(since.len(), 5 * 1024);
+        assert!(since.iter().all(|&b| b == b'9'));
+
+        let (since_old, _, gap_old) = buf.peek_since_offset(1024);
+        assert!(gap_old);
+        assert_eq!(since_old.len(), 64 * 1024);
     }
 }

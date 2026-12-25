@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-use crate::cluster::custom_lens::CustomLensRule;
+use flip_primitives::constants::DEFAULT_UPDATE_ENDPOINT;
+use flip_primitives::lens::CustomLensRule;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -632,13 +633,29 @@ impl Default for UpdateSettings {
         Self {
             enabled: true,
             auto_check_on_launch: false,
-            endpoint_url: crate::updater::DEFAULT_UPDATE_ENDPOINT.into(),
+            endpoint_url: DEFAULT_UPDATE_ENDPOINT.into(),
             public_key: String::new(),
             skipped_version: None,
             last_checked_at: None,
             last_known_version: None,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiProviderProfile {
+    pub id: String,
+    pub name: String,
+    /// Provider protocol preset: "openai" | "anthropic" | "ollama" | "custom"
+    #[serde(default = "default_ai_provider")]
+    pub provider: String,
+    #[serde(default = "default_ai_base_url")]
+    pub base_url: String,
+    #[serde(default = "default_ai_model")]
+    pub model: String,
+    #[serde(default = "default_ai_secret_name")]
+    pub api_key_secret_name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -663,6 +680,12 @@ pub struct AiSettings {
     /// (every external tool execution still requires explicit per-call user confirmation).
     #[serde(default)]
     pub enable_external_mcp_tools: bool,
+    /// Optional multi-provider profiles (backward-compatible with legacy flat settings).
+    #[serde(default)]
+    pub profiles: Vec<AiProviderProfile>,
+    /// Optional active profile ID selecting one entry from `profiles`.
+    #[serde(default)]
+    pub active_profile_id: Option<String>,
 }
 
 fn default_ai_provider() -> String {
@@ -690,6 +713,8 @@ impl Default for AiSettings {
             model: default_ai_model(),
             api_key_secret_name: default_ai_secret_name(),
             enable_external_mcp_tools: false,
+            profiles: Vec::new(),
+            active_profile_id: None,
         }
     }
 }

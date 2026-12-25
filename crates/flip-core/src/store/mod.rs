@@ -275,6 +275,16 @@ pub struct TagRecord {
     pub color: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncTombstoneRecord {
+    pub entity_type: String,
+    pub entity_id: String,
+    #[serde(default)]
+    pub natural_key: String,
+    pub deleted_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpServerRecord {
@@ -308,6 +318,79 @@ pub fn now_iso_utc() -> String {
         .unwrap_or_default()
         .as_secs();
     format!("{secs}")
+}
+
+/// Parse a Unix-seconds timestamp string stored by `now_iso_utc()` for LWW comparison.
+pub fn parse_ts_secs(raw: &str) -> u64 {
+    raw.trim().parse::<u64>().unwrap_or(0)
+}
+
+/// Stable natural key helpers shared between tombstone recording and bundle sync merging.
+pub fn host_sync_natural_key(address: &str, port: u16, label: &str) -> String {
+    format!("{}|{}|{}", address.trim().to_ascii_lowercase(), port, label.trim())
+}
+
+pub fn pf_rule_sync_natural_key(
+    rule_type: &str,
+    bind_address: &str,
+    local_port: u16,
+    target_host: Option<&str>,
+    target_port: Option<u16>,
+) -> String {
+    format!(
+        "{}|{}|{}|{}|{}",
+        rule_type.trim(),
+        bind_address.trim(),
+        local_port,
+        target_host.unwrap_or("").trim(),
+        target_port.unwrap_or(0)
+    )
+}
+
+pub fn known_host_sync_natural_key(hostnames: &str, marker: &str, public_key: &str) -> String {
+    format!("{}|{}|{}", hostnames.trim(), marker.trim(), public_key.trim())
+}
+
+pub(crate) fn record_tombstone_conn(
+    conn: &Connection,
+    entity_type: &str,
+    entity_id: &str,
+    natural_key: &str,
+    deleted_at: &str,
+) -> FlipResult<()> {
+    conn.execute(
+        "INSERT INTO sync_tombstones (entity_type, entity_id, natural_key, deleted_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(entity_type, entity_id) DO UPDATE SET
+           natural_key = CASE WHEN excluded.natural_key != '' THEN excluded.natural_key ELSE sync_tombstones.natural_key END,
+           deleted_at = CASE WHEN CAST(excluded.deleted_at AS INTEGER) >= CAST(sync_tombstones.deleted_at AS INTEGER)
+                             THEN excluded.deleted_at ELSE sync_tombstones.deleted_at END",
+        params![entity_type, entity_id, natural_key, deleted_at],
+    )
+    .map_err(|e| FlipError::Storage(e.to_string()))?;
+    Ok(())
+}
+
+pub(crate) fn clear_tombstone_conn(
+    conn: &Connection,
+    entity_type: &str,
+    entity_id: &str,
+    natural_key: &str,
+) -> FlipResult<()> {
+    if natural_key.is_empty() {
+        conn.execute(
+            "DELETE FROM sync_tombstones WHERE entity_type = ?1 AND entity_id = ?2",
+            params![entity_type, entity_id],
+        )
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+    } else {
+        conn.execute(
+            "DELETE FROM sync_tombstones WHERE entity_type = ?1 AND (entity_id = ?2 OR natural_key = ?3)",
+            params![entity_type, entity_id, natural_key],
+        )
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+    }
+    Ok(())
 }
 
 pub fn new_uuid_v7() -> String {
@@ -886,6 +969,41 @@ impl Store {
                 .map_err(|e| FlipError::Storage(format!("schema v8 commit failed: {e}")))?;
         }
 
+        // Schema v9: sync_tombstones for LWW delete propagation across iCloud E2EE sync
+        let has_v9: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 9)",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        if !has_v9 {
+            let tx = conn
+                .transaction()
+                .map_err(|e| FlipError::Storage(format!("schema v9 begin failed: {e}")))?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS sync_tombstones (
+                     entity_type TEXT NOT NULL,
+                     entity_id TEXT NOT NULL,
+                     natural_key TEXT NOT NULL DEFAULT '',
+                     deleted_at TEXT NOT NULL,
+                     PRIMARY KEY (entity_type, entity_id)
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_sync_tombstones_natural_key
+                     ON sync_tombstones(entity_type, natural_key);
+                 CREATE INDEX IF NOT EXISTS idx_sync_tombstones_deleted_at
+                     ON sync_tombstones(deleted_at);",
+            )
+            .map_err(|e| FlipError::Storage(format!("schema v9 sync_tombstones failed: {e}")))?;
+            tx.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (9, ?1)",
+                params![now_iso_utc()],
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+            tx.commit()
+                .map_err(|e| FlipError::Storage(format!("schema v9 commit failed: {e}")))?;
+        }
+
         Ok(fresh_install)
     }
 
@@ -1305,7 +1423,7 @@ impl Store {
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> FlipResult<()> {
-        crate::cluster::custom_lens::validate_custom_lens_rules(&settings.custom_lenses)?;
+        flip_primitives::lens::validate_custom_lens_rules(&settings.custom_lenses)?;
         let raw = serde_json::to_string(settings)
             .map_err(|e| FlipError::Storage(e.to_string()))?;
         let conn = self.conn.lock().unwrap();
@@ -1402,6 +1520,7 @@ impl Store {
             params![id, name, colors_json],
         )
         .map_err(|e| FlipError::Storage(e.to_string()))?;
+        clear_tombstone_conn(&conn, "themes", id, id)?;
         Ok(ThemeDefinition {
             id: id.to_string(),
             name: name.to_string(),
@@ -1429,8 +1548,12 @@ impl Store {
             }
             _ => {}
         }
-        conn.execute("DELETE FROM themes WHERE id = ?1 AND is_builtin = 0", params![id])
+        let deleted = conn
+            .execute("DELETE FROM themes WHERE id = ?1 AND is_builtin = 0", params![id])
             .map_err(|e| FlipError::Storage(e.to_string()))?;
+        if deleted > 0 {
+            record_tombstone_conn(&conn, "themes", id, id, &now_iso_utc())?;
+        }
         Ok(())
     }
 
@@ -1516,6 +1639,7 @@ impl Store {
             params![preset_id, trimmed, layout_json, now],
         )
         .map_err(|e| FlipError::Storage(e.to_string()))?;
+        clear_tombstone_conn(&conn, "workspaces", &preset_id, trimmed)?;
         Ok(WorkspaceRecord {
             id: preset_id,
             name: trimmed.to_string(),
@@ -1531,9 +1655,65 @@ impl Store {
             ));
         }
         let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM workspaces WHERE id = ?1", params![id])
+        let name: Option<String> = conn
+            .query_row("SELECT name FROM workspaces WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()
             .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let deleted = conn
+            .execute("DELETE FROM workspaces WHERE id = ?1", params![id])
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        if deleted > 0 {
+            let nkey = name.as_deref().map(str::trim).unwrap_or("");
+            record_tombstone_conn(&conn, "workspaces", id, nkey, &now_iso_utc())?;
+        }
         Ok(())
+    }
+
+    pub fn list_sync_tombstones(&self) -> FlipResult<Vec<SyncTombstoneRecord>> {
+        let conn = self.conn.lock().unwrap();
+        // Prune tombstones older than 180 days to keep table bounded.
+        let now_secs = parse_ts_secs(&now_iso_utc());
+        let cutoff = now_secs.saturating_sub(180 * 24 * 3600);
+        let _ = conn.execute(
+            "DELETE FROM sync_tombstones WHERE CAST(deleted_at AS INTEGER) > 0 AND CAST(deleted_at AS INTEGER) < ?1",
+            params![cutoff as i64],
+        );
+        let mut stmt = conn
+            .prepare(
+                "SELECT entity_type, entity_id, natural_key, deleted_at
+                 FROM sync_tombstones
+                 ORDER BY entity_type ASC, entity_id ASC",
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(SyncTombstoneRecord {
+                    entity_type: r.get(0)?,
+                    entity_id: r.get(1)?,
+                    natural_key: r.get(2)?,
+                    deleted_at: r.get(3)?,
+                })
+            })
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| FlipError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn record_sync_tombstone(
+        &self,
+        entity_type: &str,
+        entity_id: &str,
+        natural_key: &str,
+        deleted_at: Option<&str>,
+    ) -> FlipResult<()> {
+        let conn = self.conn.lock().unwrap();
+        let ts = deleted_at
+            .map(str::to_string)
+            .unwrap_or_else(now_iso_utc);
+        record_tombstone_conn(&conn, entity_type, entity_id, natural_key, &ts)
     }
 
     pub fn table_count(&self) -> FlipResult<i64> {
