@@ -33,12 +33,20 @@ use crate::store::settings::SftpSettings;
 use crate::store::{Store, new_uuid_v7};
 
 mod resume;
-mod types;
 #[cfg(test)]
 mod tests;
+mod types;
 
-pub use types::*;
 use resume::*;
+pub use types::*;
+
+#[derive(Clone)]
+pub(super) struct RawSftpChannelMeta {
+    pub(super) raw: Arc<RawSftpSession>,
+    pub(super) has_fsync: bool,
+    pub(super) read_chunk_len: u32,
+    pub(super) write_chunk_len: usize,
+}
 
 struct ActiveSftp {
     info: SftpSessionInfo,
@@ -48,6 +56,8 @@ struct ActiveSftp {
     sftp: Arc<SftpSession>,
     store: Option<Arc<Store>>,
     supports_posix_rename: AtomicBool,
+    /// Cached auxiliary `RawSftpSession` for 16-in-flight sliding-window download / upload pipelining.
+    raw_sftp: tokio::sync::Mutex<Option<RawSftpChannelMeta>>,
     /// Keep dedicated SSH transport, pooled lease, & any jump-host chain alive for the lifetime of this SFTP session.
     _dedicated_handle: Option<Arc<client::Handle<FlipSshHandler>>>,
     _chain_guard: Option<Arc<JumpChainGuard>>,
@@ -61,8 +71,23 @@ impl ActiveSftp {
             .map(|l| Arc::clone(l.handle()))
             .or_else(|| self._dedicated_handle.as_ref().map(Arc::clone))
     }
-}
 
+    pub(super) async fn get_or_open_raw_sftp(&self) -> Option<RawSftpChannelMeta> {
+        let mut guard = self.raw_sftp.lock().await;
+        if let Some(meta) = guard.as_ref() {
+            return Some(meta.clone());
+        }
+        let ssh_h = self.ssh_handle()?;
+        let opened = open_raw_sftp_channel_on(&ssh_h).await.ok()?;
+        *guard = Some(opened.clone());
+        Some(opened)
+    }
+
+    pub(super) async fn invalidate_raw_sftp(&self) {
+        let mut guard = self.raw_sftp.lock().await;
+        *guard = None;
+    }
+}
 
 pub struct SftpManager {
     sessions: Mutex<HashMap<String, Arc<ActiveSftp>>>,
@@ -255,6 +280,7 @@ impl SftpManager {
                 sftp: Arc::new(sftp_session),
                 store,
                 supports_posix_rename: AtomicBool::new(true),
+                raw_sftp: tokio::sync::Mutex::new(None),
                 _dedicated_handle: None,
                 _chain_guard: None,
                 _pool_lease: None,
@@ -459,11 +485,8 @@ impl SftpManager {
 
         // Restore previous cwd if it still exists and is a directory; otherwise fall back to $HOME
         let (restored_cwd, cwd_fallback) = if !previous_cwd.trim().is_empty() {
-            match tokio::time::timeout(
-                Duration::from_secs(4),
-                sftp_session.metadata(&previous_cwd),
-            )
-            .await
+            match tokio::time::timeout(Duration::from_secs(4), sftp_session.metadata(&previous_cwd))
+                .await
             {
                 Ok(Ok(meta)) if meta.is_dir() => (previous_cwd.clone(), false),
                 _ => {
@@ -508,6 +531,7 @@ impl SftpManager {
                     sftp: Arc::new(sftp_session),
                     store: Some(store),
                     supports_posix_rename: AtomicBool::new(true),
+                    raw_sftp: tokio::sync::Mutex::new(None),
                     _dedicated_handle: dedicated_handle,
                     _chain_guard: chain_guard,
                     _pool_lease: pool_lease,
@@ -560,15 +584,8 @@ impl SftpManager {
         reuse_handle: Option<Arc<client::Handle<FlipSshHandler>>>,
         request_prompt: PromptRequester,
     ) -> FlipResult<SftpSessionInfo> {
-        self.open_sftp_session_with_options(
-            store,
-            req,
-            reuse_handle,
-            None,
-            true,
-            request_prompt,
-        )
-        .await
+        self.open_sftp_session_with_options(store, req, reuse_handle, None, true, request_prompt)
+            .await
     }
 
     /// Open an SFTP session with explicit control over independent SSH fallback and identity verification (v0.6.1 P1-04).
@@ -742,6 +759,7 @@ impl SftpManager {
             sftp: Arc::new(sftp_session),
             store: Some(store),
             supports_posix_rename: AtomicBool::new(true),
+            raw_sftp: tokio::sync::Mutex::new(None),
             _dedicated_handle: dedicated_handle,
             _chain_guard: chain_guard,
             _pool_lease: pool_lease,
@@ -831,7 +849,11 @@ impl SftpManager {
             .map_err(|e| map_sftp_error("canonicalize", e))
     }
 
-    pub async fn list_remote_dir(&self, sftp_id: &str, path: &str) -> FlipResult<(String, Vec<SftpEntry>)> {
+    pub async fn list_remote_dir(
+        &self,
+        sftp_id: &str,
+        path: &str,
+    ) -> FlipResult<(String, Vec<SftpEntry>)> {
         let active = self.get_active(sftp_id)?;
         let sftp = Arc::clone(&active.sftp);
         let resolved = sftp
@@ -1322,7 +1344,12 @@ impl SftpManager {
                             "Refusing to upload through remote symlink: {target_remote}"
                         ),
                     };
-                    emit(&target_remote, 0, TransferStatus::Failed, Some(err.to_string()));
+                    emit(
+                        &target_remote,
+                        0,
+                        TransferStatus::Failed,
+                        Some(err.to_string()),
+                    );
                     return Err(err);
                 }
                 match opts.conflict_policy {
@@ -1331,7 +1358,8 @@ impl SftpManager {
                         return Ok(emit(&target_remote, 0, TransferStatus::Skipped, None));
                     }
                     SftpConflictPolicy::Rename => {
-                        target_remote = pick_available_remote_path(&active.sftp, &target_remote).await?;
+                        target_remote =
+                            pick_available_remote_path(&active.sftp, &target_remote).await?;
                     }
                     SftpConflictPolicy::Overwrite => {}
                 }
@@ -1340,7 +1368,12 @@ impl SftpManager {
             Err(e) => {
                 self.cancellations.lock().unwrap().remove(&transfer_id);
                 let err = map_sftp_error("upload stat", e);
-                emit(&target_remote, 0, TransferStatus::Failed, Some(err.to_string()));
+                emit(
+                    &target_remote,
+                    0,
+                    TransferStatus::Failed,
+                    Some(err.to_string()),
+                );
                 return Err(err);
             }
         }
@@ -1351,9 +1384,7 @@ impl SftpManager {
             && !active.private_mode.load(Ordering::Acquire)
             && active.store.is_some()
             && total_bytes >= RESUME_MIN_FILE_BYTES;
-        if resume_eligible
-            && let Some(ref store) = active.store
-        {
+        if resume_eligible && let Some(ref store) = active.store {
             let default_dir = self.data_dir.lock().unwrap().clone();
             let res = resumable_upload_large_file(
                 &active,
@@ -1410,7 +1441,12 @@ impl SftpManager {
                 Some("cancelled".into()),
             )),
             Err(e) => {
-                emit(&target_remote, 0, TransferStatus::Failed, Some(e.to_string()));
+                emit(
+                    &target_remote,
+                    0,
+                    TransferStatus::Failed,
+                    Some(e.to_string()),
+                );
                 Err(e)
             }
         }
@@ -1815,9 +1851,7 @@ impl SftpManager {
             && !active.private_mode.load(Ordering::Acquire)
             && active.store.is_some()
             && total_bytes >= RESUME_MIN_FILE_BYTES;
-        if resume_eligible
-            && let Some(ref store) = active.store
-        {
+        if resume_eligible && let Some(ref store) = active.store {
             let res = resumable_download_large_file(
                 &active,
                 store,
@@ -1849,42 +1883,110 @@ impl SftpManager {
         let part_path = parent.join(format!(".{base_name}.flip-part-{short_id}"));
 
         let result: FlipResult<SftpTransferProgress> = async {
-            let mut remote_f = sftp
-                .open(remote_path)
-                .await
-                .map_err(|e| map_sftp_error("download open", e))?;
+            let mut sliding_reader = if total_bytes > 0 {
+                if let Some(raw_meta) = active.get_or_open_raw_sftp().await {
+                    match RawSftpSlidingReader::open(
+                        raw_meta.raw,
+                        remote_path,
+                        0,
+                        Some(total_bytes),
+                        raw_meta.read_chunk_len,
+                        true,
+                    )
+                    .await
+                    {
+                        Ok(reader) => Some(reader),
+                        Err(_) => {
+                            active.invalidate_raw_sftp().await;
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let mut remote_f = if sliding_reader.is_none() {
+                Some(
+                    sftp.open(remote_path)
+                        .await
+                        .map_err(|e| map_sftp_error("download open", e))?,
+                )
+            } else {
+                None
+            };
 
             let std_file = create_local_exclusive_0600(&part_path)?;
             let mut local_f = tokio::fs::File::from_std(std_file);
-            let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+            let mut buf = if sliding_reader.is_none() {
+                vec![0u8; STREAM_CHUNK_BYTES]
+            } else {
+                Vec::new()
+            };
             let mut received = 0u64;
             let mut last_emit = Instant::now();
 
             loop {
                 if cancel_flag.load(Ordering::Acquire) {
                     drop(local_f);
-                    let _ = remote_f.close().await;
+                    if let Some(reader) = sliding_reader.take() {
+                        reader.close().await;
+                    }
+                    if let Some(rf) = remote_f.take() {
+                        let _ = rf.close().await;
+                    }
                     let _ = tokio::fs::remove_file(&part_path).await;
-                    let p = emit(received, TransferStatus::Cancelled, Some("cancelled".into()));
+                    let p = emit(
+                        received,
+                        TransferStatus::Cancelled,
+                        Some("cancelled".into()),
+                    );
                     return Ok(p);
                 }
-                let n = match remote_f.read(&mut buf).await {
-                    Ok(n) => n,
-                    Err(e) => {
-                        drop(local_f);
-                        let _ = tokio::fs::remove_file(&part_path).await;
-                        return Err(map_sftp_error("download read", e));
+
+                let chunk_opt: Option<Vec<u8>> = if let Some(ref mut reader) = sliding_reader {
+                    match reader.next_chunk().await {
+                        Ok(c) => c,
+                        Err(e) => {
+                            drop(local_f);
+                            if let Some(r) = sliding_reader.take() {
+                                r.close().await;
+                            }
+                            active.invalidate_raw_sftp().await;
+                            let _ = tokio::fs::remove_file(&part_path).await;
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    let rf = remote_f.as_mut().unwrap();
+                    match rf.read(&mut buf).await {
+                        Ok(0) => None,
+                        Ok(n) => Some(buf[..n].to_vec()),
+                        Err(e) => {
+                            drop(local_f);
+                            let _ = tokio::fs::remove_file(&part_path).await;
+                            return Err(map_sftp_error("download read", e));
+                        }
                     }
                 };
-                if n == 0 {
+
+                let Some(chunk) = chunk_opt else {
                     break;
-                }
-                if let Err(e) = local_f.write_all(&buf[..n]).await {
+                };
+                if let Err(e) = local_f.write_all(&chunk).await {
                     drop(local_f);
+                    if let Some(r) = sliding_reader.take() {
+                        r.close().await;
+                    }
+                    if let Some(rf) = remote_f.take() {
+                        let _ = rf.close().await;
+                    }
                     let _ = tokio::fs::remove_file(&part_path).await;
                     return Err(FlipError::Io(e));
                 }
-                received += n as u64;
+                received += chunk.len() as u64;
                 if last_emit.elapsed() >= Duration::from_millis(50) {
                     emit(received, TransferStatus::Running, None);
                     last_emit = Instant::now();
@@ -1892,12 +1994,23 @@ impl SftpManager {
             }
             if let Err(e) = local_f.flush().await {
                 drop(local_f);
+                if let Some(r) = sliding_reader.take() {
+                    r.close().await;
+                }
+                if let Some(rf) = remote_f.take() {
+                    let _ = rf.close().await;
+                }
                 let _ = tokio::fs::remove_file(&part_path).await;
                 return Err(FlipError::Io(e));
             }
             let _ = local_f.sync_all().await;
             drop(local_f);
-            let _ = remote_f.close().await;
+            if let Some(reader) = sliding_reader.take() {
+                reader.close().await;
+            }
+            if let Some(rf) = remote_f.take() {
+                let _ = rf.close().await;
+            }
 
             // Preserve original local permissions on overwrite (or keep 0600 for temp edit files)
             #[cfg(unix)]
@@ -2100,7 +2213,10 @@ impl SftpManager {
         set_mode_0600(&temp_path)?;
 
         let original_sha256 = if meta.size.unwrap_or(0) <= MAX_SAFE_INTEGRITY_BYTES as u64 {
-            tokio::fs::read(&temp_path).await.ok().map(|b| sha256_hex(&b))
+            tokio::fs::read(&temp_path)
+                .await
+                .ok()
+                .map(|b| sha256_hex(&b))
         } else {
             None
         };
@@ -2243,10 +2359,8 @@ impl SftpManager {
                         });
                     }
                     Err(e) => {
-                        let fatal = matches!(
-                            e,
-                            FlipError::SessionNotFound(_) | FlipError::NotFound(_)
-                        );
+                        let fatal =
+                            matches!(e, FlipError::SessionNotFound(_) | FlipError::NotFound(_));
                         last_hash = final_hash;
                         let _ = mgr.edit_sync_tx.send(SftpEditSyncEvent {
                             edit_id: edit_id.clone(),
@@ -2277,9 +2391,9 @@ impl SftpManager {
     pub fn set_edit_auto_sync(self: &Arc<Self>, edit_id: &str, enabled: bool) -> FlipResult<bool> {
         {
             let mut edits = self.edits.lock().unwrap();
-            let entry = edits
-                .get_mut(edit_id)
-                .ok_or_else(|| FlipError::NotFound(format!("remote edit session not found: {edit_id}")))?;
+            let entry = edits.get_mut(edit_id).ok_or_else(|| {
+                FlipError::NotFound(format!("remote edit session not found: {edit_id}"))
+            })?;
             entry.auto_sync = enabled;
         }
         if enabled {
@@ -2331,7 +2445,9 @@ impl SftpManager {
         let base_name = root_local
             .file_name()
             .and_then(|n| n.to_str())
-            .ok_or_else(|| FlipError::InvalidArgument(format!("invalid local path: {local_path}")))?;
+            .ok_or_else(|| {
+                FlipError::InvalidArgument(format!("invalid local path: {local_path}"))
+            })?;
         let safe_base = sanitize_local_filename(base_name)?;
 
         if !root_meta.is_dir() {
@@ -2920,7 +3036,11 @@ impl SftpManager {
             allow_ownership_change,
             caller: SftpWriteCaller::InteractiveGui,
             environment_override: Some(env),
-            expected_orig_mtime: if force_overwrite { None } else { expected_mtime },
+            expected_orig_mtime: if force_overwrite {
+                None
+            } else {
+                expected_mtime
+            },
             expected_orig_size: if force_overwrite { None } else { expected_size },
             expected_orig_sha256: if force_overwrite {
                 None
@@ -2986,7 +3106,9 @@ impl SftpManager {
             .unwrap()
             .get(edit_id)
             .cloned()
-            .ok_or_else(|| FlipError::NotFound(format!("remote edit session not found: {edit_id}")))?;
+            .ok_or_else(|| {
+                FlipError::NotFound(format!("remote edit session not found: {edit_id}"))
+            })?;
         let active = self.get_active(&handle.sftp_id)?;
         let env = resolve_env_for_host(active.store.as_deref(), active.info.host_id.as_deref());
         let sftp_settings = active
@@ -3181,7 +3303,12 @@ fn resolve_env_for_host(store: Option<&Store>, host_id: Option<&str>) -> SftpWri
 }
 
 pub fn should_auto_backup_on_edit(settings: &SftpSettings, env: SftpWriteEnv) -> bool {
-    match settings.auto_backup_on_edit.trim().to_ascii_lowercase().as_str() {
+    match settings
+        .auto_backup_on_edit
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "always" => true,
         "never" => false,
         "prod_only" => env == SftpWriteEnv::Prod,
@@ -3190,7 +3317,8 @@ pub fn should_auto_backup_on_edit(settings: &SftpSettings, env: SftpWriteEnv) ->
 }
 
 fn can_use_non_atomic_fallback(caller: SftpWriteCaller, env: SftpWriteEnv) -> bool {
-    caller == SftpWriteCaller::InteractiveGui && matches!(env, SftpWriteEnv::Dev | SftpWriteEnv::Staging)
+    caller == SftpWriteCaller::InteractiveGui
+        && matches!(env, SftpWriteEnv::Dev | SftpWriteEnv::Staging)
 }
 
 fn split_remote_parent_and_name(path: &str) -> FlipResult<(String, String)> {
@@ -3232,7 +3360,10 @@ async fn pick_available_remote_path(sftp: &SftpSession, desired: &str) -> FlipRe
         }
     }
     let short_id = short_random_suffix();
-    Ok(join_remote_path(&parent, &format!("{stem}-{short_id}{ext}")))
+    Ok(join_remote_path(
+        &parent,
+        &format!("{stem}-{short_id}{ext}"),
+    ))
 }
 
 async fn pick_available_local_path(desired: &Path) -> FlipResult<PathBuf> {
@@ -3266,7 +3397,10 @@ fn create_local_exclusive_0600(path: &Path) -> FlipResult<fs::File> {
     opts.open(path).map_err(FlipError::Io)
 }
 
-async fn resolve_symlink_target_for_edit(sftp: &SftpSession, remote_path: &str) -> FlipResult<String> {
+async fn resolve_symlink_target_for_edit(
+    sftp: &SftpSession,
+    remote_path: &str,
+) -> FlipResult<String> {
     match sftp.symlink_metadata(remote_path).await {
         Ok(meta) if meta.is_symlink() => sftp
             .canonicalize(remote_path)
@@ -3326,9 +3460,7 @@ async fn verify_pre_replace_expectation(
                 return Err(FlipError::PolicyDenied {
                     code: "CONFLICT_MODIFIED_BEFORE_REPLACE".into(),
                     stage: "sftp_conflict".into(),
-                    message: format!(
-                        "Remote target appeared before replace: {actual_path}"
-                    ),
+                    message: format!("Remote target appeared before replace: {actual_path}"),
                 });
             }
             Err(e) if is_no_such_file_error(&e) => return Ok(()),
@@ -3359,7 +3491,9 @@ async fn verify_pre_replace_expectation(
         return Err(FlipError::PolicyDenied {
             code: "CONFLICT_MODIFIED_BEFORE_REPLACE".into(),
             stage: "sftp_conflict".into(),
-            message: format!("Remote target was replaced by a directory before replace: {actual_path}"),
+            message: format!(
+                "Remote target was replaced by a directory before replace: {actual_path}"
+            ),
         });
     }
 
@@ -3429,9 +3563,7 @@ async fn verify_pre_replace_expectation(
             return Err(FlipError::PolicyDenied {
                 code: "CONFLICT_MODIFIED_BEFORE_REPLACE".into(),
                 stage: "sftp_conflict".into(),
-                message: format!(
-                    "Remote file SHA-256 changed before replace on {actual_path}"
-                ),
+                message: format!("Remote file SHA-256 changed before replace on {actual_path}"),
             });
         }
     }
@@ -3551,7 +3683,13 @@ async fn create_local_safety_backup_and_prune(
     let host_bucket = host_id
         .map(|h| {
             h.chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
                 .collect::<String>()
         })
         .filter(|s| !s.is_empty())
@@ -3766,15 +3904,12 @@ async fn non_atomic_direct_overwrite(
     // Checkpoint 4: post-write verification
     if opts.verify_after_replace && bytes_written <= MAX_SAFE_INTEGRITY_BYTES as u64 {
         let (actual_sha, _) =
-            read_remote_sha256_bounded(&active.sftp, actual_path, MAX_SAFE_INTEGRITY_BYTES)
-                .await?;
+            read_remote_sha256_bounded(&active.sftp, actual_path, MAX_SAFE_INTEGRITY_BYTES).await?;
         if actual_sha != written_sha256 {
             return Err(FlipError::PolicyDenied {
                 code: "SFTP_POST_WRITE_VERIFY_FAILED".into(),
                 stage: "sftp_verify".into(),
-                message: format!(
-                    "Post-write SHA-256 verification mismatch on {actual_path}"
-                ),
+                message: format!("Post-write SHA-256 verification mismatch on {actual_path}"),
             });
         }
     }
@@ -3805,9 +3940,9 @@ async fn safe_write_remote_core(
     on_progress: Option<&(dyn Fn(u64) + Send + Sync)>,
 ) -> FlipResult<Result<SftpSafeWriteOutcome, u64>> {
     let sftp = &active.sftp;
-    let env = opts
-        .environment_override
-        .unwrap_or_else(|| resolve_env_for_host(active.store.as_deref(), active.info.host_id.as_deref()));
+    let env = opts.environment_override.unwrap_or_else(|| {
+        resolve_env_for_host(active.store.as_deref(), active.info.host_id.as_deref())
+    });
 
     // 1. Symlink boundary & original target metadata resolution
     let (actual_path, orig_meta) = match sftp.symlink_metadata(remote_path).await {
@@ -3899,9 +4034,7 @@ async fn safe_write_remote_core(
                 cancel_flag,
                 on_progress,
                 "SFTP_PARENT_DIR_NOT_WRITABLE",
-                &format!(
-                    "Cannot create atomic temp file in parent directory '{parent_dir}': {e}"
-                ),
+                &format!("Cannot create atomic temp file in parent directory '{parent_dir}': {e}"),
             )
             .await;
         }
@@ -3909,21 +4042,26 @@ async fn safe_write_remote_core(
     };
 
     // 6. Stream payload into temp file; any error or cancel removes ONLY temp file
-    let (bytes_written, written_sha256) =
-        match stream_source_into_remote_file(&source, &mut remote_f, cancel_flag, on_progress).await
-        {
-            Ok(Ok(pair)) => pair,
-            Ok(Err(sent)) => {
-                let _ = remote_f.close().await;
-                let _ = sftp.remove_file(&tmp_path).await;
-                return Ok(Err(sent));
-            }
-            Err(e) => {
-                let _ = remote_f.close().await;
-                let _ = sftp.remove_file(&tmp_path).await;
-                return Err(e);
-            }
-        };
+    let (bytes_written, written_sha256) = match stream_source_into_remote_file(
+        &source,
+        &mut remote_f,
+        cancel_flag,
+        on_progress,
+    )
+    .await
+    {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(sent)) => {
+            let _ = remote_f.close().await;
+            let _ = sftp.remove_file(&tmp_path).await;
+            return Ok(Err(sent));
+        }
+        Err(e) => {
+            let _ = remote_f.close().await;
+            let _ = sftp.remove_file(&tmp_path).await;
+            return Err(e);
+        }
+    };
 
     let _ = remote_f.sync_all().await;
     if let Err(e) = remote_f.close().await {
@@ -3951,8 +4089,10 @@ async fn safe_write_remote_core(
         }
 
         if let Ok(tmp_meta) = sftp.metadata(&tmp_path).await {
-            let uid_mismatch = orig.uid.is_some() && tmp_meta.uid.is_some() && orig.uid != tmp_meta.uid;
-            let gid_mismatch = orig.gid.is_some() && tmp_meta.gid.is_some() && orig.gid != tmp_meta.gid;
+            let uid_mismatch =
+                orig.uid.is_some() && tmp_meta.uid.is_some() && orig.uid != tmp_meta.uid;
+            let gid_mismatch =
+                orig.gid.is_some() && tmp_meta.gid.is_some() && orig.gid != tmp_meta.gid;
             if uid_mismatch || gid_mismatch {
                 let _ = sftp
                     .set_metadata(
@@ -4156,9 +4296,7 @@ async fn safe_write_remote_core(
             return Err(FlipError::PolicyDenied {
                 code: "SFTP_POST_WRITE_VERIFY_FAILED".into(),
                 stage: "sftp_verify".into(),
-                message: format!(
-                    "Post-replace SHA-256 verification mismatch on '{actual_path}'"
-                ),
+                message: format!("Post-replace SHA-256 verification mismatch on '{actual_path}'"),
             });
         }
     }
@@ -4286,7 +4424,7 @@ async fn open_sftp_channel_on(handle: &client::Handle<FlipSshHandler>) -> FlipRe
 
 async fn open_raw_sftp_channel_on(
     handle: &client::Handle<FlipSshHandler>,
-) -> FlipResult<(Arc<RawSftpSession>, bool, usize)> {
+) -> FlipResult<RawSftpChannelMeta> {
     let ch = handle
         .channel_open_session()
         .await
@@ -4295,11 +4433,15 @@ async fn open_raw_sftp_channel_on(
         .await
         .map_err(|e| map_sftp_error("request_subsystem(raw_sftp)", e))?;
     let mut raw = RawSftpSession::new_with_config(ch.into_stream(), sftp_client_config());
-    let version = raw.init().await.map_err(|e| map_sftp_error("raw init", e))?;
+    let version = raw
+        .init()
+        .await
+        .map_err(|e| map_sftp_error("raw init", e))?;
     let has_fsync = version
         .extensions
         .get("fsync@openssh.com")
         .is_some_and(|v| v == "1");
+    let mut read_chunk_len: u32 = DEFAULT_DOWNLOAD_CHUNK_LEN;
     let mut write_chunk_len: usize = 32 * 1024;
     if version
         .extensions
@@ -4309,18 +4451,193 @@ async fn open_raw_sftp_channel_on(
     {
         let limits = russh_sftp::client::rawsession::Limits::from(limits_ext);
         raw.set_limits(limits);
+        if let Some(rl) = limits.read_len {
+            read_chunk_len = (rl as u32).clamp(MIN_DOWNLOAD_CHUNK_LEN, DEFAULT_DOWNLOAD_CHUNK_LEN);
+        }
         if let Some(wl) = limits.write_len {
             write_chunk_len = (wl as usize).clamp(16 * 1024, 32 * 1024);
         }
     }
-    Ok((Arc::new(raw), has_fsync, write_chunk_len))
+    Ok(RawSftpChannelMeta {
+        raw: Arc::new(raw),
+        has_fsync,
+        read_chunk_len,
+        write_chunk_len,
+    })
+}
+
+/// Bounded 16-in-flight sliding-window streaming reader over `RawSftpSession::read`.
+///
+/// Caps in-flight reads to `16 × 64 KiB` (≤ 1 MiB) to saturate high-BDP links while preventing
+/// head-of-line blocking on shared SSH transports. Automatically handles short reads (adapting
+/// chunk size and discarding stale prefetched offsets so assembled bytes never contain gaps or
+/// duplicates), premature EOF, and immediate cancellation cleanup.
+pub(super) struct RawSftpSlidingReader {
+    raw: Arc<RawSftpSession>,
+    handle: russh_sftp::protocol::SftpHandle,
+    chunk_size: u32,
+    max_in_flight: usize,
+    next_issue_off: u64,
+    expected_end: Option<u64>,
+    probe_past_expected_end: bool,
+    eof: bool,
+    closed: bool,
+    inflight: VecDeque<(
+        u64,
+        u32,
+        tokio::task::JoinHandle<Result<russh_sftp::protocol::Data, SftpClientError>>,
+    )>,
+}
+
+impl RawSftpSlidingReader {
+    pub(super) async fn open(
+        raw: Arc<RawSftpSession>,
+        remote_path: &str,
+        start_offset: u64,
+        expected_end: Option<u64>,
+        read_chunk_len: u32,
+        probe_past_expected_end: bool,
+    ) -> FlipResult<Self> {
+        let opened = raw
+            .open(remote_path, OpenFlags::READ, FileAttributes::empty())
+            .await
+            .map_err(|e| map_sftp_error("sliding download open", e))?;
+        Ok(Self {
+            raw,
+            handle: opened.handle,
+            chunk_size: read_chunk_len.clamp(MIN_DOWNLOAD_CHUNK_LEN, DEFAULT_DOWNLOAD_CHUNK_LEN),
+            max_in_flight: MAX_DOWNLOAD_PIPELINE_IN_FLIGHT,
+            next_issue_off: start_offset,
+            expected_end,
+            probe_past_expected_end,
+            eof: false,
+            closed: false,
+            inflight: VecDeque::with_capacity(MAX_DOWNLOAD_PIPELINE_IN_FLIGHT),
+        })
+    }
+
+    fn abort_inflight(&mut self) {
+        for (_, _, task) in self.inflight.drain(..) {
+            task.abort();
+        }
+    }
+
+    fn spawn_read(&mut self, req_len: u32) {
+        let req_off = self.next_issue_off;
+        let raw_c = Arc::clone(&self.raw);
+        let h_owned = self.handle.clone();
+        let task = tokio::spawn(async move { raw_c.read(h_owned, req_off, req_len).await });
+        self.inflight.push_back((req_off, req_len, task));
+        self.next_issue_off += req_len as u64;
+    }
+
+    pub(super) async fn next_chunk(&mut self) -> FlipResult<Option<Vec<u8>>> {
+        if self.eof {
+            return Ok(None);
+        }
+
+        while self.inflight.len() < self.max_in_flight {
+            if let Some(end) = self.expected_end {
+                if self.next_issue_off < end {
+                    let rem = (end - self.next_issue_off).min(self.chunk_size as u64) as u32;
+                    if rem == 0 {
+                        break;
+                    }
+                    self.spawn_read(rem);
+                } else {
+                    break;
+                }
+            } else {
+                self.spawn_read(self.chunk_size);
+            }
+        }
+
+        if self.inflight.is_empty() {
+            if self.probe_past_expected_end && self.expected_end.is_some() {
+                // File may have grown slightly since initial stat; probe sequentially until EOF.
+                self.spawn_read(self.chunk_size);
+            } else {
+                self.eof = true;
+                return Ok(None);
+            }
+        }
+
+        let Some((req_off, req_len, task)) = self.inflight.pop_front() else {
+            self.eof = true;
+            return Ok(None);
+        };
+
+        match task.await {
+            Ok(Ok(pkt)) => {
+                if pkt.data.is_empty() {
+                    self.abort_inflight();
+                    self.eof = true;
+                    return Ok(None);
+                }
+                let got = pkt.data.len();
+                let completed_off = req_off + got as u64;
+                if got < req_len as usize {
+                    // Server returned a short read (either smaller max_read_len or near EOF).
+                    // Discard prefetched offsets beyond `completed_off` so we never leave gaps,
+                    // adapt chunk size, and resume from `completed_off`.
+                    self.abort_inflight();
+                    self.chunk_size = (got as u32).clamp(MIN_DOWNLOAD_CHUNK_LEN, self.chunk_size);
+                    self.next_issue_off = completed_off;
+                }
+                Ok(Some(pkt.data))
+            }
+            Ok(Err(SftpClientError::Status(s))) if s.status_code == StatusCode::Eof => {
+                self.abort_inflight();
+                self.eof = true;
+                Ok(None)
+            }
+            Ok(Err(e)) => {
+                self.abort_inflight();
+                Err(map_sftp_error("sliding download read", e))
+            }
+            Err(e) => {
+                self.abort_inflight();
+                Err(FlipError::SshProtocol {
+                    stage: "sftp_download".into(),
+                    message: format!("sliding download read task failed: {e}"),
+                })
+            }
+        }
+    }
+
+    pub(super) async fn close(mut self) {
+        self.abort_inflight();
+        if !self.closed {
+            self.closed = true;
+            let _ = self.raw.close(self.handle.clone()).await;
+        }
+    }
+}
+
+impl Drop for RawSftpSlidingReader {
+    fn drop(&mut self) {
+        self.abort_inflight();
+        if !self.closed {
+            self.closed = true;
+            let raw = Arc::clone(&self.raw);
+            let handle = self.handle.clone();
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    let _ = raw.close(handle).await;
+                });
+            }
+        }
+    }
 }
 
 async fn open_dedicated_ssh(
     store: &Arc<Store>,
     target: crate::ssh::client::ResolvedConnectTarget,
     request_prompt: PromptRequester,
-) -> FlipResult<(Arc<client::Handle<FlipSshHandler>>, Option<Arc<JumpChainGuard>>)> {
+) -> FlipResult<(
+    Arc<client::Handle<FlipSshHandler>>,
+    Option<Arc<JumpChainGuard>>,
+)> {
     let ctx = Arc::new(SshConnectContext {
         session_id: format!("sftp-{}", new_uuid_v7()),
         store: Arc::clone(store),
@@ -4332,5 +4649,3 @@ async fn open_dedicated_ssh(
     let auth = open_ssh_authenticated_handle(ctx, target).await?;
     Ok((Arc::new(auth.handle), auth.chain_guard))
 }
-
-

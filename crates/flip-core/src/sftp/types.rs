@@ -1,12 +1,14 @@
 #[allow(unused_imports)]
 use super::*;
 
-
 pub(super) const STREAM_CHUNK_BYTES: usize = 256 * 1024;
 pub(super) const MAX_RECURSIVE_DEPTH: usize = 64;
 pub(super) const METADATA_CONCURRENCY: usize = 8;
 pub(super) const BATCH_FILE_CONCURRENCY: usize = 4;
 pub(super) const MAX_UPLOAD_PIPELINE_IN_FLIGHT: usize = 16;
+pub(super) const MAX_DOWNLOAD_PIPELINE_IN_FLIGHT: usize = 16;
+pub(super) const DEFAULT_DOWNLOAD_CHUNK_LEN: u32 = 64 * 1024;
+pub(super) const MIN_DOWNLOAD_CHUNK_LEN: u32 = 16 * 1024;
 pub const DEFAULT_EDITOR_MAX_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_SAFE_INTEGRITY_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const LOCAL_BACKUP_MAX_AGE_SECS: u64 = 14 * 24 * 60 * 60;
@@ -264,7 +266,11 @@ pub struct RemoteEditHandle {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "outcome", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "outcome",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum SaveRemoteEditResult {
     Saved,
     Conflict {
@@ -309,7 +315,11 @@ pub struct RemoteTextFile {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "outcome", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "outcome",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum WriteRemoteTextResult {
     Saved {
         new_mtime: Option<u64>,
@@ -399,5 +409,3 @@ pub fn map_sftp_error(op: &str, err: impl std::fmt::Display) -> FlipError {
         message: friendly,
     }
 }
-
-

@@ -165,7 +165,15 @@ pub(super) async fn resumable_upload_large_file<F>(
     emit_full: &F,
 ) -> FlipResult<SftpTransferProgress>
 where
-    F: Fn(&str, u64, TransferStatus, Option<String>, u64, bool, Option<String>) -> SftpTransferProgress
+    F: Fn(
+            &str,
+            u64,
+            TransferStatus,
+            Option<String>,
+            u64,
+            bool,
+            Option<String>,
+        ) -> SftpTransferProgress
         + Sync,
 {
     let sftp = &active.sftp;
@@ -188,19 +196,44 @@ where
                 stage: "sftp".into(),
                 message: format!("Refusing to upload through remote symlink: {target_remote}"),
             };
-            emit_full(target_remote, 0, TransferStatus::Failed, Some(err.to_string()), 0, false, None);
+            emit_full(
+                target_remote,
+                0,
+                TransferStatus::Failed,
+                Some(err.to_string()),
+                0,
+                false,
+                None,
+            );
             return Err(err);
         }
         Ok(lmeta) if lmeta.is_dir() => {
-            let err = FlipError::InvalidArgument(format!("remote path is a directory: {target_remote}"));
-            emit_full(target_remote, 0, TransferStatus::Failed, Some(err.to_string()), 0, false, None);
+            let err =
+                FlipError::InvalidArgument(format!("remote path is a directory: {target_remote}"));
+            emit_full(
+                target_remote,
+                0,
+                TransferStatus::Failed,
+                Some(err.to_string()),
+                0,
+                false,
+                None,
+            );
             return Err(err);
         }
         Ok(lmeta) => Some(lmeta),
         Err(e) if is_no_such_file_error(&e) => None,
         Err(e) => {
             let err = map_sftp_error("upload stat", e);
-            emit_full(target_remote, 0, TransferStatus::Failed, Some(err.to_string()), 0, false, None);
+            emit_full(
+                target_remote,
+                0,
+                TransferStatus::Failed,
+                Some(err.to_string()),
+                0,
+                false,
+                None,
+            );
             return Err(err);
         }
     };
@@ -212,7 +245,15 @@ where
         let on_prog = |sent: u64| {
             let mut g = last_emit.lock().unwrap();
             if g.elapsed() >= Duration::from_millis(50) {
-                emit_full(target_remote, sent, TransferStatus::Running, None, 0, false, None);
+                emit_full(
+                    target_remote,
+                    sent,
+                    TransferStatus::Running,
+                    None,
+                    0,
+                    false,
+                    None,
+                );
                 *g = Instant::now();
             }
         };
@@ -246,7 +287,15 @@ where
                 None,
             )),
             Err(e) => {
-                emit_full(target_remote, 0, TransferStatus::Failed, Some(e.to_string()), 0, false, None);
+                emit_full(
+                    target_remote,
+                    0,
+                    TransferStatus::Failed,
+                    Some(e.to_string()),
+                    0,
+                    false,
+                    None,
+                );
                 Err(e)
             }
         };
@@ -257,7 +306,15 @@ where
     let source_head_bytes = match read_local_slice(local_path, 0, head_len).await {
         Ok(b) => b,
         Err(e) => {
-            emit_full(target_remote, 0, TransferStatus::Failed, Some(e.to_string()), 0, false, None);
+            emit_full(
+                target_remote,
+                0,
+                TransferStatus::Failed,
+                Some(e.to_string()),
+                0,
+                false,
+                None,
+            );
             return Err(e);
         }
     };
@@ -266,11 +323,11 @@ where
     // 3. Lookup & validate any existing unexpired SQLite checkpoint (7-point ownership + anti-tamper check)
     let now_secs = now_unix_secs();
     let mut resume_state: Option<(
-        String,                 // ckpt_id
-        String,                 // created_at
-        String,                 // tmp_path
-        u64,                    // offset
-        Vec<u8>,                // verified tail window bytes
+        String,  // ckpt_id
+        String,  // created_at
+        String,  // tmp_path
+        u64,     // offset
+        Vec<u8>, // verified tail window bytes
         russh_sftp::client::fs::File,
     )> = None;
 
@@ -300,19 +357,14 @@ where
             let tail_len = (ckpt.transferred_bytes - ckpt.tail_window_offset) as usize;
             if tail_len <= RESUME_FINGERPRINT_WINDOW_BYTES {
                 // Validation 1: Local source tail window still matches checkpoint
-                let local_tail_ok = match read_local_slice(
-                    local_path,
-                    ckpt.tail_window_offset,
-                    tail_len,
-                )
-                .await
-                {
-                    Ok(bytes) if sha256_hex_bytes(&bytes) == ckpt.tail_window_sha256 => {
-                        verified_tail_bytes = bytes;
-                        true
-                    }
-                    _ => false,
-                };
+                let local_tail_ok =
+                    match read_local_slice(local_path, ckpt.tail_window_offset, tail_len).await {
+                        Ok(bytes) if sha256_hex_bytes(&bytes) == ckpt.tail_window_sha256 => {
+                            verified_tail_bytes = bytes;
+                            true
+                        }
+                        _ => false,
+                    };
 
                 // Validation 2: Remote temp part exists, is NOT a symlink/dir, size in range, and head+tail SHA-256 match
                 if local_tail_ok
@@ -341,7 +393,10 @@ where
                         if let Ok(mut rf) = sftp
                             .open_with_flags(&ckpt.temp_path, OpenFlags::READ | OpenFlags::WRITE)
                             .await
-                            && rf.seek(SeekFrom::Start(ckpt.transferred_bytes)).await.is_ok()
+                            && rf
+                                .seek(SeekFrom::Start(ckpt.transferred_bytes))
+                                .await
+                                .is_ok()
                         {
                             valid_resume = true;
                             resume_state = Some((
@@ -421,18 +476,41 @@ where
                             None,
                         )),
                         Err(err) => {
-                            emit_full(target_remote, 0, TransferStatus::Failed, Some(err.to_string()), 0, false, None);
+                            emit_full(
+                                target_remote,
+                                0,
+                                TransferStatus::Failed,
+                                Some(err.to_string()),
+                                0,
+                                false,
+                                None,
+                            );
                             Err(err)
                         }
                     };
                 }
                 Err(e) => {
                     let err = map_sftp_error("atomic temp create", e);
-                    emit_full(target_remote, 0, TransferStatus::Failed, Some(err.to_string()), 0, false, None);
+                    emit_full(
+                        target_remote,
+                        0,
+                        TransferStatus::Failed,
+                        Some(err.to_string()),
+                        0,
+                        false,
+                        None,
+                    );
                     return Err(err);
                 }
             };
-            (new_uuid_v7(), now_secs.to_string(), tp, 0u64, TailWindow::new(), rf)
+            (
+                new_uuid_v7(),
+                now_secs.to_string(),
+                tp,
+                0u64,
+                TailWindow::new(),
+                rf,
+            )
         };
 
     let mut local_f = match tokio::fs::File::open(local_path).await {
@@ -443,7 +521,15 @@ where
             if resumed_from_bytes == 0 {
                 let _ = sftp.remove_file(&tmp_path).await;
             }
-            emit_full(target_remote, resumed_from_bytes, TransferStatus::Failed, Some(err.to_string()), resumed_from_bytes, false, None);
+            emit_full(
+                target_remote,
+                resumed_from_bytes,
+                TransferStatus::Failed,
+                Some(err.to_string()),
+                resumed_from_bytes,
+                false,
+                None,
+            );
             return Err(err);
         }
     };
@@ -452,34 +538,43 @@ where
     {
         let err = FlipError::Io(e);
         let _ = remote_f.close().await;
-        emit_full(target_remote, resumed_from_bytes, TransferStatus::Failed, Some(err.to_string()), resumed_from_bytes, false, None);
+        emit_full(
+            target_remote,
+            resumed_from_bytes,
+            TransferStatus::Failed,
+            Some(err.to_string()),
+            resumed_from_bytes,
+            false,
+            None,
+        );
         return Err(err);
     }
 
-    let build_ckpt_record = |committed: u64, tw: &TailWindow| -> Option<SftpResumeCheckpointRecord> {
-        if committed < RESUME_MIN_COMMIT_BYTES || tw.len() == 0 {
-            return None;
-        }
-        let now_u = now_unix_secs();
-        Some(SftpResumeCheckpointRecord {
-            id: ckpt_id.clone(),
-            host_id: active.info.host_id.clone(),
-            direction: "upload".into(),
-            local_path: local_path_str.clone(),
-            remote_path: target_remote.to_string(),
-            temp_path: tmp_path.clone(),
-            source_size: total_bytes,
-            source_mtime,
-            source_head_sha256: source_head_sha256.clone(),
-            transferred_bytes: committed,
-            tail_window_offset: committed.saturating_sub(tw.len() as u64),
-            tail_window_sha256: tw.sha256_hex(),
-            conflict_policy: conflict_policy_to_str(opts.conflict_policy).into(),
-            created_at: created_at.clone(),
-            updated_at: now_u.to_string(),
-            expires_at: (now_u + RESUME_TTL_SECS).to_string(),
-        })
-    };
+    let build_ckpt_record =
+        |committed: u64, tw: &TailWindow| -> Option<SftpResumeCheckpointRecord> {
+            if committed < RESUME_MIN_COMMIT_BYTES || tw.len() == 0 {
+                return None;
+            }
+            let now_u = now_unix_secs();
+            Some(SftpResumeCheckpointRecord {
+                id: ckpt_id.clone(),
+                host_id: active.info.host_id.clone(),
+                direction: "upload".into(),
+                local_path: local_path_str.clone(),
+                remote_path: target_remote.to_string(),
+                temp_path: tmp_path.clone(),
+                source_size: total_bytes,
+                source_mtime,
+                source_head_sha256: source_head_sha256.clone(),
+                transferred_bytes: committed,
+                tail_window_offset: committed.saturating_sub(tw.len() as u64),
+                tail_window_sha256: tw.sha256_hex(),
+                conflict_policy: conflict_policy_to_str(opts.conflict_policy).into(),
+                created_at: created_at.clone(),
+                updated_at: now_u.to_string(),
+                expires_at: (now_u + RESUME_TTL_SECS).to_string(),
+            })
+        };
     let mut bg_ckpt_task: Option<tokio::task::JoinHandle<()>> = None;
 
     emit_full(
@@ -502,17 +597,9 @@ where
     let mut last_ckpt_offset = resumed_from_bytes;
     let mut last_emit = Instant::now();
 
-    let raw_pipeline = if let Some(ssh_h) = active.ssh_handle() {
-        open_raw_sftp_channel_on(&ssh_h).await.ok()
-    } else {
-        None
-    };
-
-    if let Some((raw, has_fsync, write_chunk_len)) = raw_pipeline {
-        // Close the high-level handle and reopen `tmp_path` on `raw` with O_RDWR (no CREATE/TRUNCATE)
-        // so bytes `[0..resumed_from_bytes)` and `0600` permissions are preserved intact.
-        let _ = remote_f.close().await;
-        let raw_handle = match raw
+    let raw_opened = if let Some(meta) = active.get_or_open_raw_sftp().await {
+        match meta
+            .raw
             .open(
                 tmp_path.as_str(),
                 OpenFlags::READ | OpenFlags::WRITE,
@@ -520,62 +607,65 @@ where
             )
             .await
         {
-            Ok(h) => h.handle,
-            Err(e) => {
-                let err = map_sftp_error("resumable raw upload open", e);
-                emit_full(
-                    target_remote,
-                    acked_committed,
-                    TransferStatus::Failed,
-                    Some(err.to_string()),
-                    resumed_from_bytes,
-                    acked_committed >= RESUME_MIN_COMMIT_BYTES,
-                    (acked_committed >= RESUME_MIN_COMMIT_BYTES).then(|| ckpt_id.clone()),
-                );
-                return Err(err);
+            Ok(h) => Some((meta.raw, meta.has_fsync, meta.write_chunk_len, h.handle)),
+            Err(_) => {
+                active.invalidate_raw_sftp().await;
+                None
             }
-        };
+        }
+    } else {
+        None
+    };
+
+    if let Some((raw, has_fsync, write_chunk_len, raw_handle)) = raw_opened {
+        // Close the high-level handle now that `raw_handle` is open on `tmp_path` with O_RDWR
+        // so bytes `[0..resumed_from_bytes)` and `0600` permissions are preserved intact.
+        let _ = remote_f.close().await;
 
         let mut write_offset = resumed_from_bytes;
         let mut sent = resumed_from_bytes;
         let mut pending_acks: VecDeque<(Vec<u8>, russh_sftp::client::rawsession::PendingWrite)> =
             VecDeque::with_capacity(MAX_UPLOAD_PIPELINE_IN_FLIGHT);
 
-        let finalize_raw_failure = |err: FlipError,
-                                    acked_committed: u64,
-                                    acked_tail_window: TailWindow,
-                                    bg_task: Option<tokio::task::JoinHandle<()>>| {
-            let store_c = Arc::clone(store);
-            let sftp_c = Arc::clone(sftp);
-            let tmp_c = tmp_path.clone();
-            let ckpt_id_c = ckpt_id.clone();
-            let rec = build_ckpt_record(acked_committed, &acked_tail_window);
-            async move {
-                if let Some(t) = bg_task {
-                    let _ = t.await;
-                }
-                let resumable = acked_committed >= RESUME_MIN_COMMIT_BYTES;
-                if resumable {
-                    if let Some(r) = rec {
-                        let st = Arc::clone(&store_c);
-                        let _ = tokio::task::spawn_blocking(move || {
-                            let _ = st.upsert_sftp_resume_checkpoint(&r);
-                        })
-                        .await;
+        let finalize_raw_failure =
+            |err: FlipError,
+             acked_committed: u64,
+             acked_tail_window: TailWindow,
+             bg_task: Option<tokio::task::JoinHandle<()>>| {
+                let store_c = Arc::clone(store);
+                let sftp_c = Arc::clone(sftp);
+                let tmp_c = tmp_path.clone();
+                let ckpt_id_c = ckpt_id.clone();
+                let rec = build_ckpt_record(acked_committed, &acked_tail_window);
+                async move {
+                    active.invalidate_raw_sftp().await;
+                    if let Some(t) = bg_task {
+                        let _ = t.await;
                     }
-                } else {
-                    let _ = sftp_c.remove_file(&tmp_c).await;
-                    let _ = store_c.delete_sftp_resume_checkpoint(&ckpt_id_c);
+                    let resumable = acked_committed >= RESUME_MIN_COMMIT_BYTES;
+                    if resumable {
+                        if let Some(r) = rec {
+                            let st = Arc::clone(&store_c);
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = st.upsert_sftp_resume_checkpoint(&r);
+                            })
+                            .await;
+                        }
+                    } else {
+                        let _ = sftp_c.remove_file(&tmp_c).await;
+                        let _ = store_c.delete_sftp_resume_checkpoint(&ckpt_id_c);
+                    }
+                    (err, resumable)
                 }
-                (err, resumable)
-            }
-        };
+            };
 
         let mut eof = false;
         loop {
             if cancel_flag.load(Ordering::Acquire) {
                 drop(pending_acks);
-                let _ = tokio::time::timeout(Duration::from_millis(500), raw.close(raw_handle.clone())).await;
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(500), raw.close(raw_handle.clone()))
+                        .await;
                 if let Some(t) = bg_ckpt_task.take() {
                     let _ = t.await;
                 }
@@ -946,7 +1036,15 @@ where
                     } else {
                         let _ = sftp.remove_file(&tmp_path).await;
                         let _ = store.delete_sftp_resume_checkpoint(&ckpt_id);
-                        emit_full(target_remote, acked_committed, TransferStatus::Failed, Some(err.to_string()), resumed_from_bytes, false, None);
+                        emit_full(
+                            target_remote,
+                            acked_committed,
+                            TransferStatus::Failed,
+                            Some(err.to_string()),
+                            resumed_from_bytes,
+                            false,
+                            None,
+                        );
                     }
                     return Err(err);
                 }
@@ -979,7 +1077,15 @@ where
                 } else {
                     let _ = sftp.remove_file(&tmp_path).await;
                     let _ = store.delete_sftp_resume_checkpoint(&ckpt_id);
-                    emit_full(target_remote, acked_committed, TransferStatus::Failed, Some(err.to_string()), resumed_from_bytes, false, None);
+                    emit_full(
+                        target_remote,
+                        acked_committed,
+                        TransferStatus::Failed,
+                        Some(err.to_string()),
+                        resumed_from_bytes,
+                        false,
+                        None,
+                    );
                 }
                 return Err(err);
             }
@@ -991,7 +1097,8 @@ where
             if since_flush >= RESUME_UPLOAD_ACK_FLUSH_BYTES {
                 if let Err(e) = remote_f.flush().await {
                     let err = map_sftp_error("resumable upload flush", e);
-                    let _ = tokio::time::timeout(Duration::from_millis(500), remote_f.close()).await;
+                    let _ =
+                        tokio::time::timeout(Duration::from_millis(500), remote_f.close()).await;
                     if let Some(prev) = bg_ckpt_task.take() {
                         let _ = prev.await;
                     }
@@ -1016,14 +1123,23 @@ where
                     } else {
                         let _ = sftp.remove_file(&tmp_path).await;
                         let _ = store.delete_sftp_resume_checkpoint(&ckpt_id);
-                        emit_full(target_remote, acked_committed, TransferStatus::Failed, Some(err.to_string()), resumed_from_bytes, false, None);
+                        emit_full(
+                            target_remote,
+                            acked_committed,
+                            TransferStatus::Failed,
+                            Some(err.to_string()),
+                            resumed_from_bytes,
+                            false,
+                            None,
+                        );
                     }
                     return Err(err);
                 }
                 acked_committed = sent;
                 acked_tail_window = tail_window.clone();
                 since_flush = 0;
-                if acked_committed.saturating_sub(last_ckpt_offset) >= RESUME_CHECKPOINT_INTERVAL_BYTES
+                if acked_committed.saturating_sub(last_ckpt_offset)
+                    >= RESUME_CHECKPOINT_INTERVAL_BYTES
                 {
                     if let Some(rec) = build_ckpt_record(acked_committed, &acked_tail_window) {
                         if let Some(prev) = bg_ckpt_task.take() {
@@ -1079,7 +1195,15 @@ where
             } else {
                 let _ = sftp.remove_file(&tmp_path).await;
                 let _ = store.delete_sftp_resume_checkpoint(&ckpt_id);
-                emit_full(target_remote, acked_committed, TransferStatus::Failed, Some(err.to_string()), resumed_from_bytes, false, None);
+                emit_full(
+                    target_remote,
+                    acked_committed,
+                    TransferStatus::Failed,
+                    Some(err.to_string()),
+                    resumed_from_bytes,
+                    false,
+                    None,
+                );
             }
             return Err(err);
         }
@@ -1092,7 +1216,8 @@ where
         let _ = remote_f.sync_all().await;
         if let Err(e) = remote_f.close().await {
             let err = map_sftp_error("resumable upload close", e);
-            let resumable = acked_committed >= RESUME_MIN_COMMIT_BYTES && acked_committed < total_bytes;
+            let resumable =
+                acked_committed >= RESUME_MIN_COMMIT_BYTES && acked_committed < total_bytes;
             if resumable {
                 if let Some(rec) = build_ckpt_record(acked_committed, &acked_tail_window) {
                     let st = Arc::clone(store);
@@ -1113,7 +1238,15 @@ where
             } else {
                 let _ = sftp.remove_file(&tmp_path).await;
                 let _ = store.delete_sftp_resume_checkpoint(&ckpt_id);
-                emit_full(target_remote, acked_committed, TransferStatus::Failed, Some(err.to_string()), resumed_from_bytes, false, None);
+                emit_full(
+                    target_remote,
+                    acked_committed,
+                    TransferStatus::Failed,
+                    Some(err.to_string()),
+                    resumed_from_bytes,
+                    false,
+                    None,
+                );
             }
             return Err(err);
         }
@@ -1125,7 +1258,15 @@ where
         Ok(m) => m,
         Err(e) => {
             let err = map_sftp_error("resumable upload verify size", e);
-            emit_full(target_remote, committed, TransferStatus::Failed, Some(err.to_string()), resumed_from_bytes, false, None);
+            emit_full(
+                target_remote,
+                committed,
+                TransferStatus::Failed,
+                Some(err.to_string()),
+                resumed_from_bytes,
+                false,
+                None,
+            );
             return Err(err);
         }
     };
@@ -1139,7 +1280,15 @@ where
                 staged_meta.size
             ),
         };
-        emit_full(target_remote, committed, TransferStatus::Failed, Some(err.to_string()), resumed_from_bytes, false, None);
+        emit_full(
+            target_remote,
+            committed,
+            TransferStatus::Failed,
+            Some(err.to_string()),
+            resumed_from_bytes,
+            false,
+            None,
+        );
         return Err(err);
     }
 
@@ -1160,7 +1309,15 @@ where
                 let _ = sftp.remove_file(&tmp_path).await;
                 let _ = store.delete_sftp_resume_checkpoint(&ckpt_id);
                 let err = map_sftp_error("preserve permissions", e);
-                emit_full(target_remote, committed, TransferStatus::Failed, Some(err.to_string()), resumed_from_bytes, false, None);
+                emit_full(
+                    target_remote,
+                    committed,
+                    TransferStatus::Failed,
+                    Some(err.to_string()),
+                    resumed_from_bytes,
+                    false,
+                    None,
+                );
                 return Err(err);
             }
         }
@@ -1201,7 +1358,15 @@ where
                             orig.uid, orig.gid
                         ),
                     };
-                    emit_full(target_remote, committed, TransferStatus::Failed, Some(err.to_string()), resumed_from_bytes, false, None);
+                    emit_full(
+                        target_remote,
+                        committed,
+                        TransferStatus::Failed,
+                        Some(err.to_string()),
+                        resumed_from_bytes,
+                        false,
+                        None,
+                    );
                     return Err(err);
                 }
             }
@@ -1224,7 +1389,15 @@ where
             Err(e) => {
                 let _ = sftp.remove_file(&tmp_path).await;
                 let _ = store.delete_sftp_resume_checkpoint(&ckpt_id);
-                emit_full(target_remote, committed, TransferStatus::Failed, Some(e.to_string()), resumed_from_bytes, false, None);
+                emit_full(
+                    target_remote,
+                    committed,
+                    TransferStatus::Failed,
+                    Some(e.to_string()),
+                    resumed_from_bytes,
+                    false,
+                    None,
+                );
                 return Err(e);
             }
         }
@@ -1244,14 +1417,30 @@ where
                         "Connection interrupted during atomic rename of '{target_remote}' ({e}). Do NOT auto-retry; inspect remote file content first."
                     ),
                 };
-                emit_full(target_remote, committed, TransferStatus::Failed, Some(err.to_string()), resumed_from_bytes, false, None);
+                emit_full(
+                    target_remote,
+                    committed,
+                    TransferStatus::Failed,
+                    Some(err.to_string()),
+                    resumed_from_bytes,
+                    false,
+                    None,
+                );
                 return Err(err);
             }
             Err(e) => {
                 let _ = sftp.remove_file(&tmp_path).await;
                 let _ = store.delete_sftp_resume_checkpoint(&ckpt_id);
                 let err = map_sftp_error("atomic rename", e);
-                emit_full(target_remote, committed, TransferStatus::Failed, Some(err.to_string()), resumed_from_bytes, false, None);
+                emit_full(
+                    target_remote,
+                    committed,
+                    TransferStatus::Failed,
+                    Some(err.to_string()),
+                    resumed_from_bytes,
+                    false,
+                    None,
+                );
                 return Err(err);
             }
         }
@@ -1294,7 +1483,15 @@ where
                         if let Some(ref bak) = remote_backup_path {
                             let _ = sftp.remove_file(bak).await;
                         }
-                        emit_full(target_remote, 0, TransferStatus::Failed, Some(e.to_string()), 0, false, None);
+                        emit_full(
+                            target_remote,
+                            0,
+                            TransferStatus::Failed,
+                            Some(e.to_string()),
+                            0,
+                            false,
+                            None,
+                        );
                         return Err(e);
                     }
                 }
@@ -1335,7 +1532,15 @@ where
                         if let Some(ref bak) = remote_backup_path {
                             let _ = sftp.remove_file(bak).await;
                         }
-                        emit_full(target_remote, 0, TransferStatus::Failed, Some(err.to_string()), 0, false, None);
+                        emit_full(
+                            target_remote,
+                            0,
+                            TransferStatus::Failed,
+                            Some(err.to_string()),
+                            0,
+                            false,
+                            None,
+                        );
                         return Err(err);
                     }
                 }
@@ -1348,7 +1553,15 @@ where
                         "Connection interrupted during atomic posix_rename of '{target_remote}' ({e}). Do NOT auto-retry; re-read remote file to verify outcome."
                     ),
                 };
-                emit_full(target_remote, committed, TransferStatus::Failed, Some(err.to_string()), resumed_from_bytes, false, None);
+                emit_full(
+                    target_remote,
+                    committed,
+                    TransferStatus::Failed,
+                    Some(err.to_string()),
+                    resumed_from_bytes,
+                    false,
+                    None,
+                );
                 return Err(err);
             }
             Err(e) => {
@@ -1358,7 +1571,15 @@ where
                     let _ = sftp.remove_file(bak).await;
                 }
                 let err = map_sftp_error("posix_rename", e);
-                emit_full(target_remote, committed, TransferStatus::Failed, Some(err.to_string()), resumed_from_bytes, false, None);
+                emit_full(
+                    target_remote,
+                    committed,
+                    TransferStatus::Failed,
+                    Some(err.to_string()),
+                    resumed_from_bytes,
+                    false,
+                    None,
+                );
                 return Err(err);
             }
         }
@@ -1401,7 +1622,14 @@ where
     let source_head_bytes = match read_remote_slice(sftp, remote_path, 0, head_len).await {
         Ok(b) => b,
         Err(e) => {
-            emit_full(0, TransferStatus::Failed, Some(e.to_string()), 0, false, None);
+            emit_full(
+                0,
+                TransferStatus::Failed,
+                Some(e.to_string()),
+                0,
+                false,
+                None,
+            );
             return Err(e);
         }
     };
@@ -1445,20 +1673,16 @@ where
             let tail_len = (ckpt.transferred_bytes - ckpt.tail_window_offset) as usize;
             if tail_len <= RESUME_FINGERPRINT_WINDOW_BYTES {
                 // Validation 1: Remote source tail window matches checkpoint
-                let remote_tail_ok = match read_remote_slice(
-                    sftp,
-                    remote_path,
-                    ckpt.tail_window_offset,
-                    tail_len,
-                )
-                .await
-                {
-                    Ok(bytes) if sha256_hex_bytes(&bytes) == ckpt.tail_window_sha256 => {
-                        verified_tail_bytes = bytes;
-                        true
-                    }
-                    _ => false,
-                };
+                let remote_tail_ok =
+                    match read_remote_slice(sftp, remote_path, ckpt.tail_window_offset, tail_len)
+                        .await
+                    {
+                        Ok(bytes) if sha256_hex_bytes(&bytes) == ckpt.tail_window_sha256 => {
+                            verified_tail_bytes = bytes;
+                            true
+                        }
+                        _ => false,
+                    };
 
                 // Validation 2: Local temp part exists, is NOT a symlink/dir, size in range, head+tail match
                 if remote_tail_ok
@@ -1480,25 +1704,28 @@ where
                     } else {
                         false
                     };
-                    if l_head_ok && l_tail_ok {
-                        if let Ok(mut lf) = tokio::fs::OpenOptions::new()
+                    if l_head_ok
+                        && l_tail_ok
+                        && let Ok(mut lf) = tokio::fs::OpenOptions::new()
                             .read(true)
                             .write(true)
                             .open(&ckpt_part)
                             .await
-                            && lf.set_len(ckpt.transferred_bytes).await.is_ok()
-                            && lf.seek(SeekFrom::Start(ckpt.transferred_bytes)).await.is_ok()
-                        {
-                            valid_resume = true;
-                            resume_state = Some((
-                                ckpt.id.clone(),
-                                ckpt.created_at.clone(),
-                                ckpt_part.clone(),
-                                ckpt.transferred_bytes,
-                                verified_tail_bytes,
-                                lf,
-                            ));
-                        }
+                        && lf.set_len(ckpt.transferred_bytes).await.is_ok()
+                        && lf
+                            .seek(SeekFrom::Start(ckpt.transferred_bytes))
+                            .await
+                            .is_ok()
+                    {
+                        valid_resume = true;
+                        resume_state = Some((
+                            ckpt.id.clone(),
+                            ckpt.created_at.clone(),
+                            ckpt_part.clone(),
+                            ckpt.transferred_bytes,
+                            verified_tail_bytes,
+                            lf,
+                        ));
                     }
                 }
             }
@@ -1517,20 +1744,27 @@ where
         Ok(f) => f,
         Err(e) => {
             let err = map_sftp_error("download open", e);
-            emit_full(0, TransferStatus::Failed, Some(err.to_string()), 0, false, None);
+            emit_full(
+                0,
+                TransferStatus::Failed,
+                Some(err.to_string()),
+                0,
+                false,
+                None,
+            );
             return Err(err);
         }
     };
 
-    if let Some((_, _, ref tp, off, _, _)) = resume_state {
-        if remote_f.seek(SeekFrom::Start(off)).await.is_err() {
-            // Remote server did not accept seek: invalidate and start clean from 0
-            let _ = tokio::fs::remove_file(tp).await;
-            if let Some((cid, _, _, _, _, _)) = resume_state.take() {
-                let _ = store.delete_sftp_resume_checkpoint(&cid);
-            }
-            let _ = remote_f.seek(SeekFrom::Start(0)).await;
+    if let Some((_, _, ref tp, off, _, _)) = resume_state
+        && remote_f.seek(SeekFrom::Start(off)).await.is_err()
+    {
+        // Remote server did not accept seek: invalidate and start clean from 0
+        let _ = tokio::fs::remove_file(tp).await;
+        if let Some((cid, _, _, _, _, _)) = resume_state.take() {
+            let _ = store.delete_sftp_resume_checkpoint(&cid);
         }
+        let _ = remote_f.seek(SeekFrom::Start(0)).await;
     }
 
     let (ckpt_id, created_at, part_path, resumed_from_bytes, mut tail_window, mut local_f) =
@@ -1553,7 +1787,14 @@ where
                 Ok(f) => f,
                 Err(e) => {
                     let _ = remote_f.close().await;
-                    emit_full(0, TransferStatus::Failed, Some(e.to_string()), 0, false, None);
+                    emit_full(
+                        0,
+                        TransferStatus::Failed,
+                        Some(e.to_string()),
+                        0,
+                        false,
+                        None,
+                    );
                     return Err(e);
                 }
             };
@@ -1567,30 +1808,31 @@ where
             )
         };
 
-    let build_dl_ckpt_record = |committed: u64, tw: &TailWindow| -> Option<SftpResumeCheckpointRecord> {
-        if committed < RESUME_MIN_COMMIT_BYTES || tw.len() == 0 {
-            return None;
-        }
-        let now_u = now_unix_secs();
-        Some(SftpResumeCheckpointRecord {
-            id: ckpt_id.clone(),
-            host_id: active.info.host_id.clone(),
-            direction: "download".into(),
-            local_path: local_path_str.clone(),
-            remote_path: remote_path.to_string(),
-            temp_path: part_path.display().to_string(),
-            source_size: total_bytes,
-            source_mtime,
-            source_head_sha256: source_head_sha256.clone(),
-            transferred_bytes: committed,
-            tail_window_offset: committed.saturating_sub(tw.len() as u64),
-            tail_window_sha256: tw.sha256_hex(),
-            conflict_policy: conflict_policy_to_str(conflict_policy).into(),
-            created_at: created_at.clone(),
-            updated_at: now_u.to_string(),
-            expires_at: (now_u + RESUME_TTL_SECS).to_string(),
-        })
-    };
+    let build_dl_ckpt_record =
+        |committed: u64, tw: &TailWindow| -> Option<SftpResumeCheckpointRecord> {
+            if committed < RESUME_MIN_COMMIT_BYTES || tw.len() == 0 {
+                return None;
+            }
+            let now_u = now_unix_secs();
+            Some(SftpResumeCheckpointRecord {
+                id: ckpt_id.clone(),
+                host_id: active.info.host_id.clone(),
+                direction: "download".into(),
+                local_path: local_path_str.clone(),
+                remote_path: remote_path.to_string(),
+                temp_path: part_path.display().to_string(),
+                source_size: total_bytes,
+                source_mtime,
+                source_head_sha256: source_head_sha256.clone(),
+                transferred_bytes: committed,
+                tail_window_offset: committed.saturating_sub(tw.len() as u64),
+                tail_window_sha256: tw.sha256_hex(),
+                conflict_policy: conflict_policy_to_str(conflict_policy).into(),
+                created_at: created_at.clone(),
+                updated_at: now_u.to_string(),
+                expires_at: (now_u + RESUME_TTL_SECS).to_string(),
+            })
+        };
     let mut bg_dl_ckpt_task: Option<tokio::task::JoinHandle<()>> = None;
 
     emit_full(
@@ -1602,9 +1844,40 @@ where
         None,
     );
 
-    // 4. Stream chunks from offset to EOF; periodically flush & offload checkpoint SQLite writes
-    // to `spawn_blocking` (deferring expensive `sync_all()` to error / final commit).
-    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+    // 4. Stream chunks from offset to EOF using 16-in-flight `RawSftpSlidingReader` when available
+    // (fallback to sequential `SftpSession` reads on `MaxSessions=1` servers), periodically flushing
+    // & offloading checkpoint SQLite writes to `spawn_blocking` (deferring `sync_all()` to error/commit).
+    let mut fallback_remote_f = Some(remote_f);
+    let mut sliding_reader = if let Some(raw_meta) = active.get_or_open_raw_sftp().await {
+        match RawSftpSlidingReader::open(
+            raw_meta.raw,
+            remote_path,
+            resumed_from_bytes,
+            Some(total_bytes),
+            raw_meta.read_chunk_len,
+            false,
+        )
+        .await
+        {
+            Ok(reader) => {
+                if let Some(rf) = fallback_remote_f.take() {
+                    let _ = rf.close().await;
+                }
+                Some(reader)
+            }
+            Err(_) => {
+                active.invalidate_raw_sftp().await;
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let mut buf = if sliding_reader.is_none() {
+        vec![0u8; STREAM_CHUNK_BYTES]
+    } else {
+        Vec::new()
+    };
     let mut received = resumed_from_bytes;
     let mut since_ckpt = 0u64;
     let mut last_emit = Instant::now();
@@ -1612,7 +1885,12 @@ where
     loop {
         if cancel_flag.load(Ordering::Acquire) {
             drop(local_f);
-            let _ = remote_f.close().await;
+            if let Some(reader) = sliding_reader.take() {
+                reader.close().await;
+            }
+            if let Some(rf) = fallback_remote_f.take() {
+                let _ = rf.close().await;
+            }
             if let Some(prev) = bg_dl_ckpt_task.take() {
                 let _ = prev.await;
             }
@@ -1628,14 +1906,33 @@ where
             ));
         }
 
-        let n = match remote_f.read(&mut buf).await {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) => {
-                let err = map_sftp_error("resumable download read", e);
+        let chunk_res: FlipResult<Option<Vec<u8>>> = if let Some(ref mut reader) = sliding_reader {
+            reader.next_chunk().await
+        } else {
+            let rf = fallback_remote_f.as_mut().unwrap();
+            match rf.read(&mut buf).await {
+                Ok(0) => Ok(None),
+                Ok(n) => Ok(Some(buf[..n].to_vec())),
+                Err(e) => Err(map_sftp_error("resumable download read", e)),
+            }
+        };
+
+        let chunk = match chunk_res {
+            Ok(None) => break,
+            Ok(Some(c)) => c,
+            Err(err) => {
+                if sliding_reader.is_some() {
+                    active.invalidate_raw_sftp().await;
+                }
                 let _ = local_f.flush().await;
                 let _ = local_f.sync_all().await;
                 drop(local_f);
+                if let Some(reader) = sliding_reader.take() {
+                    reader.close().await;
+                }
+                if let Some(rf) = fallback_remote_f.take() {
+                    let _ = rf.close().await;
+                }
                 if let Some(prev) = bg_dl_ckpt_task.take() {
                     let _ = prev.await;
                 }
@@ -1659,18 +1956,30 @@ where
                 } else {
                     let _ = tokio::fs::remove_file(&part_path).await;
                     let _ = store.delete_sftp_resume_checkpoint(&ckpt_id);
-                    emit_full(received, TransferStatus::Failed, Some(err.to_string()), resumed_from_bytes, false, None);
+                    emit_full(
+                        received,
+                        TransferStatus::Failed,
+                        Some(err.to_string()),
+                        resumed_from_bytes,
+                        false,
+                        None,
+                    );
                 }
                 return Err(err);
             }
         };
 
-        if let Err(e) = local_f.write_all(&buf[..n]).await {
+        if let Err(e) = local_f.write_all(&chunk).await {
             let err = FlipError::Io(e);
             let _ = local_f.flush().await;
             let _ = local_f.sync_all().await;
             drop(local_f);
-            let _ = remote_f.close().await;
+            if let Some(reader) = sliding_reader.take() {
+                reader.close().await;
+            }
+            if let Some(rf) = fallback_remote_f.take() {
+                let _ = rf.close().await;
+            }
             if let Some(prev) = bg_dl_ckpt_task.take() {
                 let _ = prev.await;
             }
@@ -1694,12 +2003,20 @@ where
             } else {
                 let _ = tokio::fs::remove_file(&part_path).await;
                 let _ = store.delete_sftp_resume_checkpoint(&ckpt_id);
-                emit_full(received, TransferStatus::Failed, Some(err.to_string()), resumed_from_bytes, false, None);
+                emit_full(
+                    received,
+                    TransferStatus::Failed,
+                    Some(err.to_string()),
+                    resumed_from_bytes,
+                    false,
+                    None,
+                );
             }
             return Err(err);
         }
 
-        tail_window.push(&buf[..n]);
+        let n = chunk.len();
+        tail_window.push(&chunk);
         received += n as u64;
         since_ckpt += n as u64;
 
@@ -1735,22 +2052,47 @@ where
     }
     if let Err(e) = local_f.flush().await {
         drop(local_f);
+        if let Some(reader) = sliding_reader.take() {
+            reader.close().await;
+        }
+        if let Some(rf) = fallback_remote_f.take() {
+            let _ = rf.close().await;
+        }
         let _ = tokio::fs::remove_file(&part_path).await;
         let _ = store.delete_sftp_resume_checkpoint(&ckpt_id);
         let err = FlipError::Io(e);
-        emit_full(received, TransferStatus::Failed, Some(err.to_string()), resumed_from_bytes, false, None);
+        emit_full(
+            received,
+            TransferStatus::Failed,
+            Some(err.to_string()),
+            resumed_from_bytes,
+            false,
+            None,
+        );
         return Err(err);
     }
     let _ = local_f.sync_all().await;
     drop(local_f);
-    let _ = remote_f.close().await;
+    if let Some(reader) = sliding_reader.take() {
+        reader.close().await;
+    }
+    if let Some(rf) = fallback_remote_f.take() {
+        let _ = rf.close().await;
+    }
 
     // 5. Guard against premature EOF (e.g. broken SSH stream returning Ok(0) before total_bytes)
     let part_meta = match tokio::fs::metadata(&part_path).await {
         Ok(m) => m,
         Err(e) => {
             let err = FlipError::Io(e);
-            emit_full(received, TransferStatus::Failed, Some(err.to_string()), resumed_from_bytes, false, None);
+            emit_full(
+                received,
+                TransferStatus::Failed,
+                Some(err.to_string()),
+                resumed_from_bytes,
+                false,
+                None,
+            );
             return Err(err);
         }
     };
@@ -1782,7 +2124,14 @@ where
         } else {
             let _ = tokio::fs::remove_file(&part_path).await;
             let _ = store.delete_sftp_resume_checkpoint(&ckpt_id);
-            emit_full(received, TransferStatus::Failed, Some(err.to_string()), resumed_from_bytes, false, None);
+            emit_full(
+                received,
+                TransferStatus::Failed,
+                Some(err.to_string()),
+                resumed_from_bytes,
+                false,
+                None,
+            );
         }
         return Err(err);
     }
@@ -1799,7 +2148,14 @@ where
         let _ = tokio::fs::remove_file(&part_path).await;
         let _ = store.delete_sftp_resume_checkpoint(&ckpt_id);
         let err = FlipError::Io(e);
-        emit_full(received, TransferStatus::Failed, Some(err.to_string()), resumed_from_bytes, false, None);
+        emit_full(
+            received,
+            TransferStatus::Failed,
+            Some(err.to_string()),
+            resumed_from_bytes,
+            false,
+            None,
+        );
         return Err(err);
     }
 
@@ -1813,5 +2169,3 @@ where
         None,
     ))
 }
-
-
