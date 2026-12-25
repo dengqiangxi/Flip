@@ -143,6 +143,15 @@ export interface UpdateSettings {
 
 export type AiProvider = 'openai' | 'anthropic' | 'ollama' | 'custom';
 
+export interface AiProviderProfile {
+  id: string;
+  name: string;
+  provider: AiProvider;
+  baseUrl: string;
+  model: string;
+  apiKeySecretName: string;
+}
+
 export interface AiSettings {
   enabled: boolean;
   provider: AiProvider;
@@ -150,6 +159,8 @@ export interface AiSettings {
   model: string;
   apiKeySecretName: string;
   enableExternalMcpTools: boolean;
+  profiles?: AiProviderProfile[];
+  activeProfileId?: string | null;
 }
 
 export interface AppSettings {
@@ -1053,6 +1064,7 @@ export interface SshConnectRequest {
   strictHostKeyChecking?: boolean | null;
   hostKeyAlias?: string | null;
   proxy?: ProxyConfig | null;
+  proxyCommand?: string | null;
   proxyPassword?: string | null;
   keepaliveIntervalSecs?: number | null;
   keepaliveCountMax?: number | null;
@@ -2172,11 +2184,16 @@ export interface RemoteHostStats {
   hostname: string;
   uptimeSecs: number | null;
   loadAvg1m: number | null;
+  loadAvg5m?: number | null;
+  loadAvg15m?: number | null;
   cpuCores: number | null;
+  loadRatioPct?: number | null;
+  cpuSamplePct?: number | null;
   cpuUsagePct: number | null;
   memUsedMib: number | null;
   memTotalMib: number | null;
   diskRootPct: number | null;
+  disks?: MountDiskStat[];
   sampledAt: number;
 }
 
@@ -2291,6 +2308,36 @@ export interface AiStatus {
   apiKeyConfigured: boolean;
   enableExternalMcpTools: boolean;
   vaultUnlocked: boolean;
+  activeProfileId?: string | null;
+  profilesCount?: number;
+}
+
+export interface AiChatMessage {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+export interface AiConnectionTestResult {
+  ok: boolean;
+  provider: string;
+  model: string;
+  endpointUrl: string;
+  latencyMs: number;
+  message: string;
+}
+
+export interface UpdateDownloadProgress {
+  downloadedBytes: number;
+  totalBytes: number | null;
+  percent: number | null;
+  stage: string;
+}
+
+export interface UpdateInstallResult {
+  installed: boolean;
+  targetAppPath: string | null;
+  fallbackRevealedInFinder: boolean;
+  message: string;
 }
 
 export interface AiContextInput {
@@ -2299,6 +2346,7 @@ export interface AiContextInput {
   cwd?: string | null;
   sessionKind?: string | null;
   hostLabel?: string | null;
+  hostId?: string | null;
   language?: string | null;
   privateSession?: boolean;
 }
@@ -2351,6 +2399,8 @@ export interface AiGenerateCommandRequest {
   context?: AiContextInput;
   availableMcpTools?: ExternalMcpToolFull[];
   toolResults?: AiToolResultInput[];
+  conversationHistory?: AiChatMessage[];
+  profileId?: string | null;
   confirmationToken?: string | null;
   expectedPayloadSha256?: string | null;
 }
@@ -2371,6 +2421,8 @@ export interface AiExplainSelectionRequest {
   selection: string;
   question?: string | null;
   context?: AiContextInput;
+  conversationHistory?: AiChatMessage[];
+  profileId?: string | null;
   confirmationToken?: string | null;
   expectedPayloadSha256?: string | null;
 }
@@ -2869,13 +2921,7 @@ export type ClusterHealthStatus =
   | 'blocked_by_policy'
   | 'failed';
 
-export interface ClusterRemoteHostStats extends RemoteHostStats {
-  loadAvg5m?: number | null;
-  loadAvg15m?: number | null;
-  loadRatioPct?: number | null;
-  cpuSamplePct?: number | null;
-  disks?: MountDiskStat[];
-}
+export type ClusterRemoteHostStats = RemoteHostStats;
 
 export interface ClusterHealthHostRow {
   index: number;
@@ -3180,6 +3226,33 @@ export type PendingVerifyOutcome =
   | { state: 'diverged_external'; observedSha256: string; checkedAt: string }
   | { state: 'read_failed'; error: string; checkedAt: string };
 
+export interface HopIdentity {
+  hostId: string;
+  address: string;
+  port: number;
+}
+
+export interface ConnectionIdentitySnapshot {
+  hostId: string | null;
+  address: string | null;
+  port: number | null;
+  username: string | null;
+  identityId: string | null;
+  sshKeyId: string | null;
+  hostKeyAlias: string | null;
+  strictHostKeyChecking: boolean;
+  hostChainId: string | null;
+  chainHops: HopIdentity[];
+  proxyType: string | null;
+  proxyHost: string | null;
+  proxyPort: number | null;
+  proxyUsername: string | null;
+  proxyCommand: string | null;
+  sessionId: string | null;
+  sshGeneration: number | null;
+  identityHash: string;
+}
+
 export interface PendingVerifyRecord {
   verifyId: string;
   taskId: string;
@@ -3188,6 +3261,7 @@ export interface PendingVerifyRecord {
   hostId: string;
   hostLabel: string;
   environment: EnvTag;
+  connectionIdentity: ConnectionIdentitySnapshot;
   resolvedPath: string;
   originalSha256: string;
   writtenSha256: string;

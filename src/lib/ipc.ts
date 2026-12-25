@@ -1,6 +1,7 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type {
+  AiConnectionTestResult,
   AiExplainSelectionRequest,
   AiExplainSelectionResponse,
   AiGenerateCommandRequest,
@@ -167,7 +168,9 @@ import type {
   TermiusImportResult,
   ThemeDefinition,
   UpdateCheckResult,
+  UpdateDownloadProgress,
   UpdateDownloadResult,
+  UpdateInstallResult,
   VaultStatus,
   WorkspacePresetRecord,
   WriteRemoteTextResult,
@@ -1611,6 +1614,22 @@ export function downloadVerifiedUpdate(opts?: {
   });
 }
 
+export function cancelUpdateDownload(): Promise<void> {
+  return invoke<void>('cancel_update_download_cmd');
+}
+
+export function installVerifiedUpdate(dmgPath: string): Promise<UpdateInstallResult> {
+  return invoke<UpdateInstallResult>('install_verified_update_cmd', { dmgPath });
+}
+
+export function onUpdateDownloadProgress(
+  handler: (ev: UpdateDownloadProgress) => void,
+): Promise<UnlistenFn> {
+  return listen<UpdateDownloadProgress>('update_download_progress', (ev) =>
+    handler(ev.payload),
+  );
+}
+
 export function revealInFinder(path: string): Promise<void> {
   return invoke<void>('reveal_in_finder_cmd', { path });
 }
@@ -1695,6 +1714,22 @@ export function aiExplainSelection(
   request: AiExplainSelectionRequest,
 ): Promise<AiExplainSelectionResponse> {
   return invoke<AiExplainSelectionResponse>('ai_explain_selection_cmd', { request });
+}
+
+export function aiTestConnection(
+  profileId?: string | null,
+): Promise<AiConnectionTestResult> {
+  return invoke<AiConnectionTestResult>('ai_test_connection_cmd', {
+    profileId: profileId ?? null,
+  });
+}
+
+export function onAiStreamDelta(
+  handler: (ev: { mode: string; delta: string }) => void,
+): Promise<UnlistenFn> {
+  return listen<{ mode: string; delta: string }>('ai_stream_delta', (ev) =>
+    handler(ev.payload),
+  );
 }
 
 export function mcpListExternalTools(): Promise<ExternalMcpToolListResult> {

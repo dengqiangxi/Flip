@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AiChatMessage,
   AiContextInput,
   AiExplainSelectionResponse,
   AiGenerateCommandResponse,
@@ -38,8 +39,18 @@ import {
   clipboardWriteText,
   mcpCallExternalTool,
   mcpListExternalTools,
+  onAiStreamDelta,
 } from '../lib/ipc';
 import { SafeMarkdownView } from './SafeMarkdownView';
+
+function detectLocalOsName(): string {
+  if (typeof navigator === 'undefined') return 'POSIX';
+  const plat = `${navigator.platform || ''} ${navigator.userAgent || ''}`.toLowerCase();
+  if (plat.includes('mac')) return 'macOS';
+  if (plat.includes('win')) return 'Windows';
+  if (plat.includes('linux')) return 'Linux';
+  return 'POSIX';
+}
 
 interface AiAssistantModalProps {
   open: boolean;
@@ -84,6 +95,8 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
   const [question, setQuestion] = useState('');
 
   const [busy, setBusy] = useState(false);
+  const [streamPreview, setStreamPreview] = useState('');
+  const [conversationHistory, setConversationHistory] = useState<AiChatMessage[]>([]);
   const [error, setError] = useState<string | null>(null);
 
   const [genResp, setGenResp] = useState<AiGenerateCommandResponse | null>(null);
@@ -182,15 +195,47 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
     }
   }, [open, aiEnabled, mcpBridgeEnabled, refreshMcpTools]);
 
+  useEffect(() => {
+    if (!open) {
+      setStreamPreview('');
+      setConversationHistory([]);
+      return;
+    }
+    if (typeof onAiStreamDelta !== 'function') return;
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void onAiStreamDelta((ev) => {
+      if (!active || !ev?.delta) return;
+      setStreamPreview((prev) => prev + ev.delta);
+    })
+      .then((fn) => {
+        if (!active) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [open]);
+
   const contextPayload = useMemo<AiContextInput>(() => {
     const resolvedHostLabel =
       activeHandoff?.hostLabel || activeHostLabel || activeSession?.title || null;
+    const resolvedOs =
+      activeSession?.kind === 'ssh' || activeSession?.kind === 'mosh'
+        ? 'Linux/POSIX (remote)'
+        : detectLocalOsName();
     return {
-      os: activeSession?.kind === 'local' ? 'macOS' : 'Linux/POSIX (remote)',
+      os: resolvedOs,
       shell: activeSession?.shell || 'zsh',
       sessionKind: activeSession?.kind || 'local',
       cwd: includeCwd ? (activeSession?.cwd ?? null) : null,
       hostLabel: includeHost ? resolvedHostLabel : null,
+      hostId: includeHost ? (activeSession?.hostId ?? null) : null,
       language: settings.appearance.language || 'zh-CN',
       privateSession: Boolean(activeHandoff?.privateSession || activeSession?.privateMode),
     };
@@ -286,6 +331,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                 context: contextPayload,
                 availableMcpTools: mcpBridgeEnabled ? availableTools : [],
                 toolResults: buildAttachedToolResults(opts?.withToolOutputs ?? toolOutputs),
+                conversationHistory,
               },
               editedUserMessage: opts?.editedUserMessage ?? null,
               keepManualEdit: Boolean(opts?.keepManualEdit),
@@ -296,6 +342,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                 selection: selection.trim(),
                 question: question.trim() || null,
                 context: contextPayload,
+                conversationHistory,
               },
               editedUserMessage: opts?.editedUserMessage ?? null,
               keepManualEdit: Boolean(opts?.keepManualEdit),
@@ -317,6 +364,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
     const p = prompt.trim();
     if (!confirmationToken || !expectedPayloadSha256 || busy) return;
     setBusy(true);
+    setStreamPreview('');
     setError(null);
     setCopiedFlag(false);
     try {
@@ -326,11 +374,20 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
         context: contextPayload,
         availableMcpTools: mcpBridgeEnabled ? availableTools : [],
         toolResults: attachedResults,
+        conversationHistory,
         confirmationToken,
         expectedPayloadSha256,
       });
       setGenResp(res);
       setEditableCmd(res.command);
+      setConversationHistory((prev) => [
+        ...prev.slice(-6),
+        { role: 'user', content: p },
+        {
+          role: 'assistant',
+          content: res.command ? `${res.command}\n${res.explanation}` : res.explanation,
+        },
+      ]);
       setPreviewData(null);
       setPreviewDraft('');
       setPreviewKeepManual(false);
@@ -341,6 +398,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
       setError((e as FlipErrorPayload)?.detail || String(e));
     } finally {
       setBusy(false);
+      setStreamPreview('');
     }
   };
 
@@ -351,17 +409,25 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
     const sel = selection.trim();
     if (!confirmationToken || !expectedPayloadSha256 || busy) return;
     setBusy(true);
+    setStreamPreview('');
     setError(null);
     setCopiedFlag(false);
     try {
+      const q = question.trim() || null;
       const res = await aiExplainSelection({
         selection: sel,
-        question: question.trim() || null,
+        question: q,
         context: contextPayload,
+        conversationHistory,
         confirmationToken,
         expectedPayloadSha256,
       });
       setExplainResp(res);
+      setConversationHistory((prev) => [
+        ...prev.slice(-6),
+        { role: 'user', content: q || sel.slice(0, 240) },
+        { role: 'assistant', content: res.explanation },
+      ]);
       setPreviewData(null);
       setPreviewDraft('');
       setPreviewKeepManual(false);
@@ -369,6 +435,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
       setError((e as FlipErrorPayload)?.detail || String(e));
     } finally {
       setBusy(false);
+      setStreamPreview('');
     }
   };
 
@@ -562,8 +629,42 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                       {chip}
                     </span>
                   ))}
+                  {conversationHistory.length > 0 && (
+                    <button
+                      type="button"
+                      className="mini-tag"
+                      style={{ cursor: 'pointer', border: 'none' }}
+                      onClick={() => setConversationHistory([])}
+                      title="Clear conversation context"
+                    >
+                      turns={Math.floor(conversationHistory.length / 2)} ×
+                    </button>
+                  )}
                 </div>
               </div>
+
+              {busy && streamPreview && (
+                <div
+                  className="info-card"
+                  style={{
+                    padding: '8px 10px',
+                    fontSize: 11.5,
+                    maxHeight: 160,
+                    overflow: 'auto',
+                  }}
+                >
+                  <pre
+                    style={{
+                      margin: 0,
+                      whiteSpace: 'pre-wrap',
+                      wordBreak: 'break-word',
+                      fontSize: 11.5,
+                    }}
+                  >
+                    {streamPreview}
+                  </pre>
+                </div>
+              )}
 
               {mode === 'generate' ? (
                 <>

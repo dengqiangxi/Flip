@@ -11,6 +11,7 @@ vi.mock('../lib/ipc', () => ({
   clipboardWriteText: vi.fn().mockResolvedValue(undefined),
   mcpCallExternalTool: vi.fn(),
   mcpListExternalTools: vi.fn().mockResolvedValue([]),
+  onAiStreamDelta: vi.fn().mockResolvedValue(() => {}),
 }));
 
 import { aiGenerateCommand, aiPreviewOutbound, clipboardWriteText } from '../lib/ipc';
