@@ -89,6 +89,7 @@ impl OpenSshdInstance {
              HostKey {}\n\
              AuthorizedKeysFile {}\n\
              PidFile {}\n\
+             Subsystem sftp internal-sftp\n\
              UsePAM no\n\
              PasswordAuthentication no\n\
              PubkeyAuthentication yes\n\
@@ -1168,5 +1169,183 @@ async fn m2_full_openssh_and_mock_auth_known_hosts_proxy_reconnect_and_100x_stre
         );
     }
 
+    let _ = fs::remove_dir_all(&base_dir);
+}
+
+#[tokio::test]
+async fn plan2_transport_pool_reuse_survives_first_tab_close_and_isolates_private_mode() {
+    let base_dir = PathBuf::from(format!("/tmp/fl-p2-pool-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base_dir);
+    fs::create_dir_all(&base_dir).unwrap();
+
+    let key_path = base_dir.join("id_ed25519");
+    run_cmd(
+        "/usr/bin/ssh-keygen",
+        &[
+            "-q",
+            "-t",
+            "ed25519",
+            "-N",
+            "",
+            "-f",
+            key_path.to_str().unwrap(),
+        ],
+    );
+    let pub_key = fs::read_to_string(base_dir.join("id_ed25519.pub")).unwrap();
+    let sshd = OpenSshdInstance::spawn(&base_dir, "sshd", &pub_key, None);
+    let user = std::env::var("USER").unwrap_or_else(|_| {
+        run_cmd("/usr/bin/id", &["-un"]).trim().to_string()
+    });
+    let sys_kh = base_dir.join("sys_known_hosts");
+    fs::write(&sys_kh, "").unwrap();
+
+    let paths = FlipPaths::from_data_dir(base_dir.join("data"));
+    let store = Arc::new(Store::open(&paths, Arc::new(InMemoryKeychain::default())).unwrap());
+    let key_rec = store
+        .import_ssh_key(&SshKeyImportInput {
+            label: "pool-key".into(),
+            storage_mode: KeyStorageMode::FileRef,
+            private_key_path: Some(key_path.to_string_lossy().into_owned()),
+            private_key_pem: None,
+            passphrase: None,
+        })
+        .unwrap();
+    let host = store
+        .save_host(&HostInput {
+            label: "pool-host".into(),
+            address: "127.0.0.1".into(),
+            port: sshd.port,
+            ssh_config: SshConfigData {
+                username: Some(user.clone()),
+                ssh_key_id: Some(key_rec.id.clone()),
+                identities_only: Some(true),
+                strict_host_key_checking: Some(false),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+
+    let pool = Arc::new(flip_core::ssh::pool::SshTransportPool::new());
+    let sessions = Arc::new(SessionManager::new());
+    sessions.set_transport_pool(Arc::clone(&pool));
+    let sftp = Arc::new(flip_core::sftp::SftpManager::new());
+    sftp.set_transport_pool(Arc::clone(&pool));
+
+    // Auto-accept TOFU host key prompts
+    let mut prx = sessions.subscribe_prompts();
+    let sessions_p = Arc::clone(&sessions);
+    tokio::spawn(async move {
+        while let Ok(req) = prx.recv().await {
+            let resp = match req.kind {
+                AuthPromptKind::Fingerprint { .. } => AuthPromptResponse::HostKeyDecision {
+                    accept: true,
+                    replace_existing: false,
+                },
+                _ => AuthPromptResponse::Cancel,
+            };
+            let _ = sessions_p.respond_auth_prompt(&req.request_id, resp);
+        }
+    });
+
+    let mk_req = |private_mode: bool| SshConnectRequest {
+        host_id: Some(host.id.clone()),
+        system_known_hosts_override: Some(sys_kh.display().to_string()),
+        enable_shell_integration: false,
+        private_mode,
+        ..Default::default()
+    };
+
+    // 1. Open T1 & T2 -> MUST multiplex onto 1 shared SSH transport (2 leases)
+    let t1 = sessions
+        .create_ssh_session(Arc::clone(&store), mk_req(false))
+        .unwrap();
+    assert_eq!(
+        wait_for_session_state(&sessions, &t1.session_id, &[SessionState::Running], 8).await,
+        SessionState::Running
+    );
+    let h1 = sessions.get_ssh_handle(&t1.session_id).expect("h1");
+
+    let t2 = sessions
+        .create_ssh_session(Arc::clone(&store), mk_req(false))
+        .unwrap();
+    assert_eq!(
+        wait_for_session_state(&sessions, &t2.session_id, &[SessionState::Running], 8).await,
+        SessionState::Running
+    );
+    let h2 = sessions.get_ssh_handle(&t2.session_id).expect("h2");
+    assert!(
+        Arc::ptr_eq(&h1, &h2),
+        "second session to same host MUST reuse pooled SSH transport"
+    );
+    assert_eq!(pool.pooled_transport_count(), 1);
+    assert_eq!(pool.active_lease_count(), 2);
+
+    // 2. Open SFTP S1 -> acquires 3rd lease on the same pooled transport
+    let s1 = sftp
+        .open_sftp_session(
+            Arc::clone(&store),
+            mk_req(false),
+            Some(Arc::clone(&h1)),
+            sessions.make_prompt_requester("sftp-pool-1".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pool.pooled_transport_count(), 1);
+    assert_eq!(pool.active_lease_count(), 3);
+
+    // 3. Close T1 -> T2 and S1 MUST remain alive and fully functional!
+    sessions.close_session(&t1.session_id).unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(pool.pooled_transport_count(), 1);
+    assert_eq!(pool.active_lease_count(), 2);
+
+    // Verify S1 still works after T1 closed
+    let (_, entries) = sftp
+        .list_remote_dir(&s1.sftp_id, base_dir.to_str().unwrap())
+        .await
+        .expect("SFTP MUST stay alive after closing first terminal tab");
+    assert!(!entries.is_empty());
+
+    // Verify T2 still accepts input and outputs marker
+    sessions
+        .send_input(&t2.session_id, b"echo POOL_SURVIVED_MARKER\n".to_vec())
+        .unwrap();
+    let mut seen_marker = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok((buf, _, _)) = sessions.read_output_since(&t2.session_id, 0)
+            && String::from_utf8_lossy(&buf).contains("POOL_SURVIVED_MARKER")
+        {
+            seen_marker = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(seen_marker, "T2 MUST remain alive after closing T1");
+
+    // 4. Open T3 with private_mode=true -> MUST NOT reuse shared transport or register into pool!
+    let t3 = sessions
+        .create_ssh_session(Arc::clone(&store), mk_req(true))
+        .unwrap();
+    assert_eq!(
+        wait_for_session_state(&sessions, &t3.session_id, &[SessionState::Running], 8).await,
+        SessionState::Running
+    );
+    let h3 = sessions.get_ssh_handle(&t3.session_id).expect("h3");
+    assert!(
+        !Arc::ptr_eq(&h1, &h3),
+        "private_mode session MUST strictly isolate from shared pooled transport"
+    );
+    assert_eq!(
+        pool.pooled_transport_count(),
+        1,
+        "private_mode session MUST NOT register into shared pool"
+    );
+    assert_eq!(pool.active_lease_count(), 2);
+
+    sessions.close_session(&t3.session_id).unwrap();
+    sessions.close_session(&t2.session_id).unwrap();
+    sftp.close_sftp_session(&s1.sftp_id).unwrap();
     let _ = fs::remove_dir_all(&base_dir);
 }

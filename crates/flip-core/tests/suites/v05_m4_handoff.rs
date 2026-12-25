@@ -106,10 +106,7 @@ async fn m4_mandatory_outbound_confirmation_gate_and_tamper_detection() {
         Some(&gate),
         AiExplainSelectionRequest {
             selection: "nginx: [emerg] bind() to 0.0.0.0:80 failed".into(),
-            question: None,
-            context: AiContextInput::default(),
-            confirmation_token: None,
-            expected_payload_sha256: None,
+            ..Default::default()
         },
     )
     .await
