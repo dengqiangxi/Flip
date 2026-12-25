@@ -3,12 +3,16 @@ import {
   captureShortcutFromEvent,
   DEFAULT_SHORTCUTS,
   formatShortcutDisplay,
+  isNativeTerminalControlShortcut,
   matchesShortcut,
+  shouldPassShortcutToApp,
 } from './shortcuts';
 
 function fakeKeyEvent(init: Partial<KeyboardEvent>): KeyboardEvent {
   return {
+    type: 'keydown',
     key: '',
+    code: '',
     metaKey: false,
     ctrlKey: false,
     shiftKey: false,
@@ -44,5 +48,37 @@ describe('keyboard shortcuts', () => {
     expect(
       captureShortcutFromEvent(fakeKeyEvent({ key: 'b', metaKey: true, shiftKey: true })),
     ).toBe('Mod+Shift+B');
+  });
+
+  it('routes custom user shortcuts via shouldPassShortcutToApp while preserving native Ctrl+C/D/R/L', () => {
+    // Native terminal control sequences MUST stay in the terminal even if customized
+    for (const k of ['c', 'd', 'r', 'l', 'z']) {
+      const ev = fakeKeyEvent({ key: k, ctrlKey: true });
+      expect(isNativeTerminalControlShortcut(ev)).toBe(true);
+      expect(
+        shouldPassShortcutToApp(ev, { historySearch: `Ctrl+${k.toUpperCase()}` }),
+      ).toBe(false);
+    }
+
+    // Rebinding newTab from Mod+T to Alt+N routes Alt+N to app and releases Mod+T
+    const custom = { newTab: 'Alt+N' };
+    expect(shouldPassShortcutToApp(fakeKeyEvent({ key: 'n', altKey: true }), custom)).toBe(true);
+    expect(shouldPassShortcutToApp(fakeKeyEvent({ key: 't', metaKey: true }), custom)).toBe(false);
+
+    // Built-in app shortcuts still pass through on keydown, never on keyup
+    expect(shouldPassShortcutToApp(fakeKeyEvent({ key: 'i', metaKey: true }))).toBe(true);
+    expect(
+      shouldPassShortcutToApp(fakeKeyEvent({ type: 'keyup', key: 'i', metaKey: true })),
+    ).toBe(false);
+    expect(
+      shouldPassShortcutToApp(
+        fakeKeyEvent({ key: 'ArrowDown', ctrlKey: true, shiftKey: true }),
+      ),
+    ).toBe(true);
+    expect(
+      shouldPassShortcutToApp(
+        fakeKeyEvent({ key: 'f', code: 'KeyF', metaKey: true, shiftKey: true }),
+      ),
+    ).toBe(true);
   });
 });

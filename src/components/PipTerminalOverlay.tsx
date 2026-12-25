@@ -23,17 +23,19 @@ import type {
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import { inferHostEnv } from './Sidebar';
+import { TerminalHostSlot, useTerminalHostPool } from './TerminalHostPool';
 import { TerminalPane, type TerminalPaneHandle } from './TerminalPane';
 
 interface PipTerminalOverlayProps {
   pipPane: ParkedPaneEntry;
   sessionInfo?: SessionInfo;
   hosts: HostRecord[];
-  connectionLogs: ConnectionLogEntry[];
-  commandBlocks: CommandBlock[];
+  connectionLogs?: ConnectionLogEntry[];
+  commandBlocks?: CommandBlock[];
   settings: AppSettings;
   theme: ThemeDefinition;
   t: (key: I18nKey) => string;
+  onCollapsedChange?: (collapsed: boolean) => void;
   onRestoreToTab: () => void;
   onPark: () => void;
   onCloseSession: () => void;
@@ -49,7 +51,7 @@ interface PipTerminalOverlayProps {
   onRegisterHandle?: (sessionId: string, handle: TerminalPaneHandle | null) => void;
 }
 
-export const PipTerminalOverlay: React.FC<PipTerminalOverlayProps> = ({
+const PipTerminalOverlayInner: React.FC<PipTerminalOverlayProps> = ({
   pipPane,
   sessionInfo,
   hosts,
@@ -58,6 +60,7 @@ export const PipTerminalOverlay: React.FC<PipTerminalOverlayProps> = ({
   settings,
   theme,
   t,
+  onCollapsedChange,
   onRestoreToTab,
   onPark,
   onCloseSession,
@@ -72,7 +75,12 @@ export const PipTerminalOverlay: React.FC<PipTerminalOverlayProps> = ({
   onSnippetSaved,
   onRegisterHandle,
 }) => {
+  const hostPool = useTerminalHostPool();
   const [collapsed, setCollapsed] = useState(false);
+
+  useEffect(() => {
+    onCollapsedChange?.(collapsed);
+  }, [collapsed, onCollapsedChange]);
   const [size, setSize] = useState({ width: 540, height: 330 });
   const [offset, setOffset] = useState({ right: 18, bottom: 20 });
 
@@ -317,37 +325,48 @@ export const PipTerminalOverlay: React.FC<PipTerminalOverlayProps> = ({
           display: collapsed ? 'none' : 'flex',
         }}
       >
-        <TerminalPane
-          paneId={`pip-${pipPane.sessionId}`}
-          sessionId={pipPane.sessionId}
-          sessionInfo={sessionInfo}
-          connectionLogs={connectionLogs}
-          commandBlocks={commandBlocks}
-          isTabActive={!collapsed}
-          isPaneFocused={!collapsed}
-          isPip
-          envTag={envTag}
-          protectionMode={protectionMode}
-          searchOpen={false}
-          settings={settings}
-          theme={theme}
-          t={t}
-          onFocusPane={() => {}}
-          onCloseSearch={() => {}}
-          onRequestPasteConfirm={onRequestPasteConfirm}
-          onReopenPane={() => {}}
-          onReconnectSsh={onReconnectSsh}
-          onClosePane={onCloseSession}
-          onOpenSftp={onOpenSftp}
-          onToggleRecording={onToggleRecording}
-          onTogglePrivateMode={onTogglePrivateMode}
-          onNotify={onNotify}
-          onExplainError={onExplainError}
-          onFaultHandoff={onFaultHandoff}
-          onSnippetSaved={onSnippetSaved}
-          onRegisterHandle={onRegisterHandle}
-        />
+        {hostPool ? (
+          <TerminalHostSlot
+            sessionId={pipPane.sessionId}
+            isVisible={!collapsed}
+            isFocused={!collapsed}
+          />
+        ) : (
+          <TerminalPane
+            paneId={`pip-${pipPane.sessionId}`}
+            sessionId={pipPane.sessionId}
+            sessionInfo={sessionInfo}
+            connectionLogs={connectionLogs}
+            commandBlocks={commandBlocks}
+            isTabActive={!collapsed}
+            isPaneFocused={!collapsed}
+            isPip
+            envTag={envTag}
+            protectionMode={protectionMode}
+            searchOpen={false}
+            settings={settings}
+            theme={theme}
+            t={t}
+            onFocusPane={() => {}}
+            onCloseSearch={() => {}}
+            onRequestPasteConfirm={onRequestPasteConfirm}
+            onReopenPane={() => {}}
+            onReconnectSsh={onReconnectSsh}
+            onClosePane={onCloseSession}
+            onOpenSftp={onOpenSftp}
+            onToggleRecording={onToggleRecording}
+            onTogglePrivateMode={onTogglePrivateMode}
+            onNotify={onNotify}
+            onExplainError={onExplainError}
+            onFaultHandoff={onFaultHandoff}
+            onSnippetSaved={onSnippetSaved}
+            onRegisterHandle={onRegisterHandle}
+          />
+        )}
       </div>
     </div>
   );
 };
+
+export const PipTerminalOverlay = React.memo(PipTerminalOverlayInner);
+PipTerminalOverlay.displayName = 'PipTerminalOverlay';

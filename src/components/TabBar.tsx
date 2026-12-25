@@ -82,7 +82,7 @@ interface TabBarProps {
   onBlockedPinnedClose?: (tab: TabState) => void;
 }
 
-export const TabBar: React.FC<TabBarProps> = ({
+const TabBarInner: React.FC<TabBarProps> = ({
   tabs,
   activeTabId,
   sessions,
@@ -875,3 +875,6 @@ export const TabBar: React.FC<TabBarProps> = ({
     </header>
   );
 };
+
+export const TabBar = React.memo(TabBarInner);
+TabBar.displayName = 'TabBar';

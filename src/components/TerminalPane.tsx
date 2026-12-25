@@ -1,4 +1,13 @@
 import { ignoreRowKey } from '../lib/inputHygiene';
+import { useKeyedValue } from '../lib/keyedStore';
+import { shouldPassShortcutToApp } from '../lib/shortcuts';
+import { sharedWebglContextPool } from '../lib/webglPool';
+import {
+  commandBlocksStore,
+  connectionLogsStore,
+  sessionInfoStore,
+  terminalDimsStore,
+} from '../state/terminalStores';
 import React, { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   Activity,
@@ -191,6 +200,7 @@ const EMPTY_COMMAND_BLOCKS: CommandBlock[] = [];
 
 export interface TerminalPaneHandle {
   focus: () => void;
+  fitAndRefresh: (restoreFocus?: boolean) => void;
   pasteText: (text: string) => void;
   clearBuffer: () => void;
   getDimensions: () => { cols: number; rows: number };
@@ -302,9 +312,9 @@ function statBarTone(pct: number | null): string {
 const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
   paneId,
   sessionId,
-  sessionInfo,
-  connectionLogs = EMPTY_CONNECTION_LOGS,
-  commandBlocks = EMPTY_COMMAND_BLOCKS,
+  sessionInfo: sessionInfoProp,
+  connectionLogs: connectionLogsProp,
+  commandBlocks: commandBlocksProp,
   isTabActive,
   isPaneFocused,
   isSplitPane = false,
@@ -353,6 +363,23 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
   onFirstOutput,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const storedSessionInfo = useKeyedValue(
+    sessionInfoStore,
+    sessionInfoProp === undefined ? sessionId : null,
+  );
+  const sessionInfo = sessionInfoProp ?? storedSessionInfo;
+  const storedConnectionLogs = useKeyedValue(
+    connectionLogsStore,
+    connectionLogsProp === undefined ? sessionId : null,
+    EMPTY_CONNECTION_LOGS,
+  );
+  const connectionLogs = connectionLogsProp ?? storedConnectionLogs;
+  const storedCommandBlocks = useKeyedValue(
+    commandBlocksStore,
+    commandBlocksProp === undefined ? sessionId : null,
+    EMPTY_COMMAND_BLOCKS,
+  );
+  const commandBlocks = commandBlocksProp ?? storedCommandBlocks;
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const searchRef = useRef<SearchAddon | null>(null);
@@ -395,6 +422,17 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
     cols: sessionInfo?.cols ?? 0,
     rows: sessionInfo?.rows ?? 0,
   }));
+  const publishTermDims = useCallback(
+    (cols: number, rows: number) => {
+      setTermDims((prev) => (prev.cols === cols && prev.rows === rows ? prev : { cols, rows }));
+      if (cols > 0 && rows > 0) {
+        terminalDimsStore.set(sessionId, { cols, rows });
+      }
+    },
+    [sessionId],
+  );
+  const searchOpenRef = useRef(searchOpen);
+  searchOpenRef.current = searchOpen;
 
   const isBroadcastTargetRef = useRef(isBroadcastTarget);
   isBroadcastTargetRef.current = isBroadcastTarget;
@@ -1843,7 +1881,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
     }
   }, [sessionId]);
 
-  const applyRenderer = useCallback((term: Terminal, desired: 'webgl' | 'dom') => {
+  const detachWebglAddon = useCallback(() => {
     if (webglRef.current) {
       try {
         webglRef.current.dispose();
@@ -1852,8 +1890,19 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
       }
       webglRef.current = null;
     }
+    if (rendererModeRef.current !== 'dom') {
+      rendererModeRef.current = 'dom';
+      setActiveRenderer('dom');
+    }
+  }, []);
 
-    if (desired === 'webgl') {
+  const attachWebglAddon = useCallback(
+    (term: Terminal): boolean => {
+      if (webglRef.current) {
+        rendererModeRef.current = 'webgl';
+        setActiveRenderer('webgl');
+        return true;
+      }
       try {
         const addon = new WebglAddon();
         addon.onContextLoss(() => {
@@ -1862,22 +1911,26 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
           } catch {
             // ignore
           }
-          webglRef.current = null;
+          if (webglRef.current === addon) {
+            webglRef.current = null;
+          }
           rendererModeRef.current = 'dom';
           setActiveRenderer('dom');
+          sharedWebglContextPool.notifyContextLost(sessionId);
         });
         term.loadAddon(addon);
         webglRef.current = addon;
         rendererModeRef.current = 'webgl';
         setActiveRenderer('webgl');
-        return;
+        return true;
       } catch {
-        // Fall through cleanly to DOM renderer
+        rendererModeRef.current = 'dom';
+        setActiveRenderer('dom');
+        return false;
       }
-    }
-    rendererModeRef.current = 'dom';
-    setActiveRenderer('dom');
-  }, []);
+    },
+    [sessionId],
+  );
 
   useEffect(() => {
     if (isPendingTmuxPlaceholder) return;
@@ -2058,7 +2111,25 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
     fitRef.current = fitAddon;
     searchRef.current = searchAddon;
 
-    applyRenderer(term, curSettings.terminal.renderer);
+    const unregisterWebgl = sharedWebglContextPool.register({
+      id: sessionId,
+      isVisible: () =>
+        !disposed &&
+        isTabActiveRef.current &&
+        settingsRef.current.terminal.renderer === 'webgl',
+      attach: () => {
+        if (disposed || !termRef.current) return false;
+        return attachWebglAddon(termRef.current);
+      },
+      detach: () => {
+        detachWebglAddon();
+      },
+    });
+    if (curSettings.terminal.renderer === 'webgl' && isTabActiveRef.current) {
+      sharedWebglContextPool.markVisible(sessionId);
+    } else {
+      detachWebglAddon();
+    }
 
     const osc52Disposable = term.parser.registerOscHandler(52, (data: string) => {
       const semi = data.indexOf(';');
@@ -2496,35 +2567,12 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
         return false;
       }
 
-      const isMod = ev.metaKey;
-      if (isMod && ev.type === 'keydown') {
+      if (shouldPassShortcutToApp(ev, settingsRef.current.shortcuts)) {
+        return false;
+      }
+
+      if (ev.metaKey && ev.type === 'keydown') {
         const lower = ev.key.toLowerCase();
-        if (
-          lower === 't' ||
-          lower === 'w' ||
-          lower === 'd' ||
-          lower === 'f' ||
-          lower === 'k' ||
-          lower === 'b' ||
-          lower === 'r' ||
-          lower === ',' ||
-          ev.key === '[' ||
-          ev.key === ']' ||
-          ev.key === '=' ||
-          ev.key === '+' ||
-          ev.key === '-' ||
-          ev.key === '_' ||
-          ev.key === '0' ||
-          (ev.ctrlKey && !ev.shiftKey && !ev.altKey && (ev.code === 'KeyP' || lower === 'p')) ||
-          (ev.shiftKey && !ev.ctrlKey && !ev.altKey && (ev.code === 'KeyU' || lower === 'u')) ||
-          (ev.shiftKey && !ev.ctrlKey && !ev.altKey && (ev.code === 'KeyF' || lower === 'f')) ||
-          (ev.altKey && !ev.ctrlKey && !ev.shiftKey && (ev.code === 'KeyL' || lower === 'l')) ||
-          (ev.altKey && ev.key.startsWith('Arrow')) ||
-          (ev.shiftKey && ev.key === 'Enter') ||
-          (ev.key >= '1' && ev.key <= '9')
-        ) {
-          return false;
-        }
         if (lower === 'c' && !ev.shiftKey && !ev.altKey) {
           if (term.hasSelection()) {
             const sel = term.getSelection();
@@ -2626,7 +2674,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
         const rows = term.rows;
         if (cols !== lastSentDimsRef.current.cols || rows !== lastSentDimsRef.current.rows) {
           dismissGhostRef.current();
-          setTermDims({ cols, rows });
+          publishTermDims(cols, rows);
           if (immediateSend) {
             if (resizeSendTimer !== null) {
               window.clearTimeout(resizeSendTimer);
@@ -2664,6 +2712,19 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
     // initial shell/PROMPT_SP bytes at its default 80x24 size before the first layout pass.
     syncFit(true);
     requestAnimationFrame(() => syncFit(true));
+
+    let ackFlushTimer: number | null = null;
+    const scheduleAckFlush = () => {
+      if (disposed || ackFlushTimer !== null || unackedBytes <= 0) return;
+      ackFlushTimer = window.setTimeout(() => {
+        ackFlushTimer = null;
+        if (!disposed && unackedBytes > 0) {
+          const toAck = unackedBytes;
+          unackedBytes = 0;
+          void ackTerminalOutput(sessionId, toAck);
+        }
+      }, 120);
+    };
 
     let attachToken: number | null = null;
     void sessionAttach(sessionId, (chunk: Uint8Array) => {
@@ -2719,9 +2780,15 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
         }
         unackedBytes += len;
         if (unackedBytes >= ACK_BATCH_BYTES) {
+          if (ackFlushTimer !== null) {
+            window.clearTimeout(ackFlushTimer);
+            ackFlushTimer = null;
+          }
           const toAck = unackedBytes;
           unackedBytes = 0;
           void ackTerminalOutput(sessionId, toAck);
+        } else {
+          scheduleAckFlush();
         }
         // Re-evaluate inline ghost suggestion (or active Ctrl+Space popup) right after echo renders
         if (
@@ -2748,16 +2815,21 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
         // Session may already be closed
       });
 
-    const ackFlushTimer = window.setInterval(() => {
-      if (!disposed && unackedBytes > 0) {
-        const toAck = unackedBytes;
-        unackedBytes = 0;
-        void ackTerminalOutput(sessionId, toAck);
-      }
-    }, 120);
-
     onRegisterHandle?.(sessionId, {
       focus: () => term.focus(),
+      fitAndRefresh: (restoreFocus = false) => {
+        if (disposed) return;
+        gridCacheRef.current = null;
+        syncFit(true);
+        try {
+          term.refresh(0, Math.max(0, term.rows - 1));
+        } catch {
+          // ignore
+        }
+        if (restoreFocus && !searchOpenRef.current) {
+          term.focus();
+        }
+      },
       pasteText: (text: string) => term.paste(text),
       clearBuffer: () => {
         term.clear();
@@ -2816,7 +2888,11 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
     return () => {
       disposed = true;
       onRegisterHandle?.(sessionId, null);
-      window.clearInterval(ackFlushTimer);
+      terminalDimsStore.delete(sessionId);
+      if (ackFlushTimer !== null) {
+        window.clearTimeout(ackFlushTimer);
+        ackFlushTimer = null;
+      }
       if (resizeSendTimer !== null) window.clearTimeout(resizeSendTimer);
       if (bellTimer !== null) window.clearTimeout(bellTimer);
       if (promptJumpTimerRef.current !== null) {
@@ -2839,14 +2915,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
       linkDisposable.dispose();
       dataDisposable.dispose();
       binaryDisposable.dispose();
-      if (webglRef.current) {
-        try {
-          webglRef.current.dispose();
-        } catch {
-          // ignore
-        }
-        webglRef.current = null;
-      }
+      unregisterWebgl();
       term.dispose();
       termRef.current = null;
       fitRef.current = null;
@@ -2875,7 +2944,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
         try {
           fitRef.current?.fit();
           if (termRef.current) {
-            setTermDims({ cols: termRef.current.cols, rows: termRef.current.rows });
+            publishTermDims(termRef.current.cols, termRef.current.rows);
             void resizeSession(sessionId, termRef.current.cols, termRef.current.rows);
           }
         } catch {
@@ -2884,15 +2953,24 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
       });
       return () => cancelAnimationFrame(raf);
     }
-  }, [settings, theme, sessionId]);
+  }, [settings.terminal, theme, sessionId, publishTermDims]);
 
   useEffect(() => {
-    const term = termRef.current;
-    if (!term) return;
-    if (rendererModeRef.current !== settings.terminal.renderer) {
-      applyRenderer(term, settings.terminal.renderer);
+    if (!termRef.current) return;
+    if (settings.terminal.renderer !== 'webgl') {
+      sharedWebglContextPool.markHidden(sessionId);
+      detachWebglAddon();
+      return;
     }
-  }, [settings.terminal.renderer, applyRenderer]);
+    if (isTabActive) {
+      sharedWebglContextPool.markVisible(sessionId);
+      if (isPaneFocused) {
+        sharedWebglContextPool.touch(sessionId);
+      }
+    } else {
+      sharedWebglContextPool.markHidden(sessionId);
+    }
+  }, [settings.terminal.renderer, isTabActive, isPaneFocused, sessionId, detachWebglAddon]);
 
   useEffect(() => {
     if (!isTabActive) return;
@@ -2907,7 +2985,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
             term.rows !== lastSentDimsRef.current.rows
           ) {
             lastSentDimsRef.current = { cols: term.cols, rows: term.rows };
-            setTermDims({ cols: term.cols, rows: term.rows });
+            publishTermDims(term.cols, term.rows);
             void resizeSession(sessionId, term.cols, term.rows);
           }
         } catch {
@@ -2918,7 +2996,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
         }
       });
     }
-  }, [isTabActive, isPaneFocused, isZoomed, searchOpen, sessionId]);
+  }, [isTabActive, isPaneFocused, isZoomed, searchOpen, sessionId, publishTermDims]);
 
   useEffect(() => {
     if (searchOpen && isPaneFocused && isTabActive) {

@@ -1,10 +1,13 @@
 import React from 'react';
 import { Bell } from 'lucide-react';
 import type { I18nKey } from '../lib/i18n';
+import { useKeyedValue } from '../lib/keyedStore';
+import { terminalDimsStore } from '../state/terminalStores';
 
 interface StatusBarProps {
   connectionLabel: string;
   connectionOnline: boolean;
+  activeSessionId?: string | null;
   dimensionsLabel?: string | null;
   unreadCount: number;
   unreadErrorCount: number;
@@ -13,9 +16,10 @@ interface StatusBarProps {
   onToggleDrawer: () => void;
 }
 
-export const StatusBar: React.FC<StatusBarProps> = ({
+const StatusBarInner: React.FC<StatusBarProps> = ({
   connectionLabel,
   connectionOnline,
+  activeSessionId,
   dimensionsLabel,
   unreadCount,
   unreadErrorCount,
@@ -23,6 +27,13 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   t,
   onToggleDrawer,
 }) => {
+  const liveDims = useKeyedValue(terminalDimsStore, activeSessionId);
+  const resolvedDimsLabel =
+    dimensionsLabel !== undefined
+      ? dimensionsLabel
+      : liveDims && liveDims.cols > 0 && liveDims.rows > 0
+        ? `UTF-8 | ${liveDims.cols}×${liveDims.rows}`
+        : 'UTF-8';
   const badgeTone =
     unreadErrorCount > 0 ? 'tone-danger' : unreadCount > 0 ? 'tone-warn' : 'tone-idle';
   const notifLabel =
@@ -37,7 +48,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
         <span className="status-bar-conn">{connectionLabel}</span>
       </div>
       <div className="status-bar-right">
-        {dimensionsLabel && <span className="status-bar-dims">{dimensionsLabel}</span>}
+        {resolvedDimsLabel && <span className="status-bar-dims">{resolvedDimsLabel}</span>}
         <button
           type="button"
           className={`status-notif-btn ${drawerOpen ? 'is-active' : ''}`}
@@ -55,3 +66,6 @@ export const StatusBar: React.FC<StatusBarProps> = ({
     </footer>
   );
 };
+
+export const StatusBar = React.memo(StatusBarInner);
+StatusBar.displayName = 'StatusBar';

@@ -19,6 +19,7 @@ import type {
 import type { I18nKey } from '../lib/i18n';
 import { collectPanes } from '../state/workspace';
 import { inferHostEnv } from './Sidebar';
+import { TerminalHostSlot, useTerminalHostPool } from './TerminalHostPool';
 import { TerminalPane, type TerminalPaneHandle } from './TerminalPane';
 
 const EMPTY_CONNECTION_LOGS: ConnectionLogEntry[] = [];
@@ -38,9 +39,9 @@ interface SplitViewProps {
   isDragOver?: boolean;
   draggingTabId?: string | null;
   onDropTabToSplit?: (sourceTabId: string, targetPaneId: string, placement: SplitDropPlacement) => void;
-  sessions: Record<string, SessionInfo>;
-  connectionLogs: Record<string, ConnectionLogEntry[]>;
-  commandBlocks: Record<string, CommandBlock[]>;
+  sessions?: Record<string, SessionInfo>;
+  connectionLogs?: Record<string, ConnectionLogEntry[]>;
+  commandBlocks?: Record<string, CommandBlock[]>;
   settings: AppSettings;
   theme: ThemeDefinition;
   t: (key: I18nKey) => string;
@@ -135,6 +136,7 @@ const SplitViewInner: React.FC<SplitViewProps> = ({
   onFirstOutput,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const hostPool = useTerminalHostPool();
   const [draggingRatio, setDraggingRatio] = useState<number | null>(null);
   const rafIdRef = useRef<number | null>(null);
   const pendingRatioRef = useRef<number | null>(null);
@@ -180,11 +182,20 @@ const SplitViewInner: React.FC<SplitViewProps> = ({
   const splitActive = isSplitRoot ?? collectPanes(node).length > 1;
 
   if (node.kind === 'pane') {
+    if (hostPool) {
+      return (
+        <TerminalHostSlot
+          sessionId={node.sessionId}
+          isVisible={isTabActive}
+          isFocused={activePaneId === node.id}
+        />
+      );
+    }
     const bcMode = broadcastState?.mode ?? 'off';
     const isBroadcastTarget =
       bcMode === 'all' ||
       (bcMode === 'selected' && Boolean(broadcastState?.selectedPaneIds.includes(node.id)));
-    const paneSess = sessions[node.sessionId];
+    const paneSess = sessions?.[node.sessionId];
     const paneHost =
       paneSess?.hostId && hosts ? hosts.find((h) => h.id === paneSess.hostId) : undefined;
     const paneEnvTag: EnvTag | null = paneHost
@@ -198,8 +209,8 @@ const SplitViewInner: React.FC<SplitViewProps> = ({
         paneId={node.id}
         sessionId={node.sessionId}
         sessionInfo={paneSess}
-        connectionLogs={connectionLogs[node.sessionId] ?? EMPTY_CONNECTION_LOGS}
-        commandBlocks={commandBlocks[node.sessionId] ?? EMPTY_COMMAND_BLOCKS}
+        connectionLogs={connectionLogs?.[node.sessionId] ?? EMPTY_CONNECTION_LOGS}
+        commandBlocks={commandBlocks?.[node.sessionId] ?? EMPTY_COMMAND_BLOCKS}
         isTabActive={isTabActive}
         isPaneFocused={activePaneId === node.id}
         isSplitPane={splitActive}

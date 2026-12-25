@@ -136,3 +136,114 @@ export function findShortcutConflicts(shortcuts: ShortcutSettings): Record<strin
   }
   return conflicts;
 }
+
+const NATIVE_TERMINAL_CTRL_KEYS = new Set([
+  'c',
+  'd',
+  'r',
+  'l',
+  'z',
+  'a',
+  'e',
+  'k',
+  'u',
+  'w',
+]);
+
+/**
+ * Bare Control+<letter> sequences that belong natively to the shell / TTY
+ * (SIGINT, EOF, reverse-i-search, clear screen, suspend, readline editing).
+ */
+export function isNativeTerminalControlShortcut(e: KeyboardEvent): boolean {
+  return (
+    e.ctrlKey &&
+    !e.metaKey &&
+    !e.altKey &&
+    !e.shiftKey &&
+    NATIVE_TERMINAL_CTRL_KEYS.has(e.key.toLowerCase())
+  );
+}
+
+/**
+ * Single source of truth deciding whether a keydown inside xterm should be yielded
+ * to Flip's global app shortcut dispatcher instead of consumed by the terminal.
+ *
+ * - Always preserves native terminal control chords (`Ctrl+C/D/R/L/...`).
+ * - Honors dynamic user bindings in `settings.shortcuts` (`SHORTCUT_ACTIONS`).
+ * - Includes built-in non-configurable app shortcuts (`⌘I`, `⌘⇧F`, `⌘⇧U`, `⌥⌘L`,
+ *   `⌃⌘P`, `⌃⇧↓`, `⌘⇧B/E/K/T/Enter`, `⌘±/0`, `⌘1..9`, `⌘[/]`, `⌥⌘Arrow*`).
+ */
+export function shouldPassShortcutToApp(
+  e: KeyboardEvent,
+  shortcuts?: Partial<ShortcutSettings> | null,
+): boolean {
+  if (e.type !== 'keydown') return false;
+  if (isNativeTerminalControlShortcut(e)) return false;
+
+  const effective: ShortcutSettings = { ...DEFAULT_SHORTCUTS, ...(shortcuts ?? {}) };
+  for (const act of SHORTCUT_ACTIONS) {
+    if (matchesShortcut(e, effective[act])) {
+      return true;
+    }
+  }
+
+  const lower = e.key.toLowerCase();
+
+  // Park active pane (`Ctrl+Shift+ArrowDown`)
+  if (e.ctrlKey && e.shiftKey && !e.metaKey && !e.altKey && e.key === 'ArrowDown') {
+    return true;
+  }
+
+  // Broadcast / Batch / Zoom shortcuts accept Meta or Ctrl + Shift
+  if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey) {
+    if (lower === 'b' || lower === 'e' || e.key === 'Enter') {
+      return true;
+    }
+  }
+
+  if (!e.metaKey) return false;
+
+  // Built-in Meta shortcuts handled by App.tsx
+  if (!e.shiftKey && !e.altKey && !e.ctrlKey) {
+    if (
+      lower === 'i' ||
+      e.key === '[' ||
+      e.key === ']' ||
+      e.key === '=' ||
+      e.key === '+' ||
+      e.key === '-' ||
+      e.key === '_' ||
+      e.key === '0' ||
+      (e.key >= '1' && e.key <= '9')
+    ) {
+      return true;
+    }
+  }
+
+  if (e.shiftKey && !e.ctrlKey && !e.altKey) {
+    if (
+      lower === 'k' ||
+      lower === 't' ||
+      e.code === 'KeyU' ||
+      lower === 'u' ||
+      e.code === 'KeyF' ||
+      lower === 'f'
+    ) {
+      return true;
+    }
+  }
+
+  if (e.altKey && !e.ctrlKey && !e.shiftKey) {
+    if (e.code === 'KeyL' || lower === 'l' || e.key.startsWith('Arrow')) {
+      return true;
+    }
+  }
+
+  if (e.ctrlKey && !e.shiftKey && !e.altKey) {
+    if (e.code === 'KeyP' || lower === 'p') {
+      return true;
+    }
+  }
+
+  return false;
+}

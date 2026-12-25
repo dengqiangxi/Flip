@@ -71,7 +71,7 @@ export function inferHostEnv(host: HostRecord): EnvTag {
   return host.effectiveEnvironment ?? host.environment ?? 'unknown';
 }
 
-export const Sidebar: React.FC<SidebarProps> = ({
+const SidebarInner: React.FC<SidebarProps> = ({
   collapsed,
   activeSection,
   vault,
@@ -428,3 +428,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
     </aside>
   );
 };
+
+export const Sidebar = React.memo(SidebarInner);
+Sidebar.displayName = 'Sidebar';

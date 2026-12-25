@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import type {
@@ -183,8 +183,19 @@ import { SnippetRunModal } from './components/SnippetRunModal';
 import {
   DEFAULT_SHORTCUTS,
   formatShortcutDisplay,
+  isNativeTerminalControlShortcut,
   matchesShortcut,
 } from './lib/shortcuts';
+import {
+  commandBlocksStore,
+  connectionLogsStore,
+  sessionInfoStore,
+} from './state/terminalStores';
+import {
+  TerminalHostPoolProvider,
+  type PooledTerminalDescriptor,
+  type PooledTerminalSharedCallbacks,
+} from './components/TerminalHostPool';
 import {
   buildBalancedSplitTree,
   buildSplitRecordingLayout,
@@ -287,9 +298,6 @@ function percentile(values: number[], p: number): number {
 }
 
 const EMPTY_PALETTE_COMMANDS: PaletteCommand[] = [];
-const EMPTY_CONNECTION_LOGS: ConnectionLogEntry[] = [];
-const EMPTY_COMMAND_BLOCKS: CommandBlock[] = [];
-
 interface TabSplitViewportProps {
   tabId: string;
   node: SplitNode;
@@ -309,9 +317,9 @@ interface TabSplitViewportProps {
     targetPaneId: string,
     placement: SplitDropPlacement,
   ) => void;
-  sessions: Record<string, SessionInfo>;
-  connectionLogs: Record<string, ConnectionLogEntry[]>;
-  commandBlocks: Record<string, CommandBlock[]>;
+  sessions?: Record<string, SessionInfo>;
+  connectionLogs?: Record<string, ConnectionLogEntry[]>;
+  commandBlocks?: Record<string, CommandBlock[]>;
   settings: AppSettings;
   theme: ThemeDefinition;
   t: (key: I18nKey) => string;
@@ -505,7 +513,16 @@ export const App: React.FC = () => {
   const [activeTabId, setActiveTabId] = useState<string>('');
   const [sessions, setSessions] = useState<Record<string, SessionInfo>>({});
   const [connectionLogs, setConnectionLogs] = useState<Record<string, ConnectionLogEntry[]>>({});
+  const [pipCollapsed, setPipCollapsed] = useState(false);
   const [activeSection, setActiveSection] = useState<NavSection>('terminals');
+
+  useLayoutEffect(() => {
+    sessionInfoStore.syncRecord(sessions);
+  }, [sessions]);
+
+  useLayoutEffect(() => {
+    connectionLogsStore.syncRecord(connectionLogs);
+  }, [connectionLogs]);
 
   // M2 entities
   const [hosts, setHosts] = useState<HostRecord[]>([]);
@@ -557,6 +574,9 @@ export const App: React.FC = () => {
 
   // M3 state: Shell Integration blocks, SFTP transfers, PF runtime states, History modal
   const [commandBlocks, setCommandBlocks] = useState<Record<string, CommandBlock[]>>({});
+  useLayoutEffect(() => {
+    commandBlocksStore.syncRecord(commandBlocks);
+  }, [commandBlocks]);
   const [liveBlockSearchOpen, setLiveBlockSearchOpen] = useState(false);
   const [tmuxModalTarget, setTmuxModalTarget] = useState<{
     hostId: string;
@@ -5028,8 +5048,10 @@ export const App: React.FC = () => {
         handleParkPane();
         return;
       }
-      // Non-Cmd shortcuts (e.g. Ctrl+R / Alt+B) must not hijack text input fields
-      if (isTextInput && !e.metaKey) return;
+      // Non-Cmd shortcuts must not hijack regular form text inputs, while custom user
+      // bindings inside xterm's helper textarea are allowed (except native Ctrl+C/D/R/L/etc.).
+      if (isTextInput && !isXtermTextarea && !e.metaKey) return;
+      if (isXtermTextarea && isNativeTerminalControlShortcut(e)) return;
 
       if (matchesShortcut(e, sc.commandPalette)) {
         e.preventDefault();
@@ -5206,18 +5228,6 @@ export const App: React.FC = () => {
           e.preventDefault();
           handleFocusAdjacentPane(e.key === '[' ? 'prev' : 'next');
         }
-      } else if (
-        !paletteOpen &&
-        !historyOpen &&
-        e.metaKey &&
-        e.shiftKey &&
-        !e.altKey &&
-        !e.ctrlKey &&
-        (e.code === 'KeyF' || e.key.toLowerCase() === 'f')
-      ) {
-        e.preventDefault();
-        e.stopPropagation();
-        setLiveBlockSearchOpen((v) => !v);
       } else if (
         !paletteOpen &&
         !historyOpen &&
@@ -6004,6 +6014,277 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  const handleAfterTerminalReparent = useCallback((sessionId: string, restoreFocus: boolean) => {
+    paneHandlesRef.current.get(sessionId)?.fitAndRefresh(restoreFocus);
+  }, []);
+
+  const handleToggleNotifDrawer = useCallback(() => {
+    setNotifDrawerOpen((prev) => {
+      if (!prev) setNotifications(markAllNotificationsRead);
+      return !prev;
+    });
+  }, []);
+
+  useEffect(() => {
+    setPipCollapsed(false);
+  }, [pipPane?.sessionId]);
+
+  const hostsById = useMemo(() => {
+    const map = new Map<string, HostRecord>();
+    for (const h of hosts) map.set(h.id, h);
+    return map;
+  }, [hosts]);
+
+  const pooledDescriptors = useMemo<PooledTerminalDescriptor[]>(() => {
+    const list: PooledTerminalDescriptor[] = [];
+    const seen = new Set<string>();
+
+    for (const tab of tabs) {
+      const tabVisible = activeSection === 'terminals' && tab.id === activeTabId;
+      const zoomedId = zoomedPaneByTab[tab.id] ?? null;
+      const bcState = broadcastByTab[tab.id];
+      const bcMode = bcState?.mode ?? 'off';
+      const panes = collectPanes(tab.root);
+      const isSplitPane = panes.length > 1;
+      const tabDraggingId = draggingTabId && draggingTabId !== tab.id ? draggingTabId : null;
+      const tabDragOver = tabVisible && isDragOverTerminal && !draggingTabId;
+
+      for (const pane of panes) {
+        if (seen.has(pane.sessionId)) continue;
+        seen.add(pane.sessionId);
+        const sess = sessions[pane.sessionId];
+        const paneHost = sess?.hostId ? hostsById.get(sess.hostId) : undefined;
+        const paneEnvTag: EnvTag | null = paneHost
+          ? inferHostEnv(paneHost)
+          : sess?.kind === 'local'
+            ? 'local'
+            : (tab.envTag ?? null);
+        const paneProtectionMode = paneHost?.effectiveProtectionMode ?? 'standard';
+        const isBroadcastTarget =
+          bcMode === 'all' ||
+          (bcMode === 'selected' && Boolean(bcState?.selectedPaneIds.includes(pane.id)));
+        const isPaneVisible = tabVisible && (!zoomedId || zoomedId === pane.id);
+
+        list.push({
+          sessionId: pane.sessionId,
+          paneId: pane.id,
+          tabId: tab.id,
+          isTabActive: isPaneVisible,
+          isPaneFocused: tab.activePaneId === pane.id,
+          isSplitPane,
+          isZoomed: zoomedId === pane.id,
+          isPip: false,
+          broadcastMode: bcMode,
+          isBroadcastTarget,
+          isDragOver: tabDragOver && tab.activePaneId === pane.id,
+          draggingTabId: tabDraggingId,
+          envTag: paneEnvTag,
+          protectionMode: paneProtectionMode,
+          mcpClientName: tab.mcpClientName ?? null,
+          searchOpen: tabVisible && searchOpen,
+          pendingTmuxRestore: pane.pendingTmuxRestore ?? null,
+        });
+      }
+    }
+
+    if (pipPane && !seen.has(pipPane.sessionId)) {
+      seen.add(pipPane.sessionId);
+      const sess = sessions[pipPane.sessionId];
+      const paneHost = sess?.hostId ? hostsById.get(sess.hostId) : undefined;
+      const paneEnvTag: EnvTag | null = paneHost
+        ? inferHostEnv(paneHost)
+        : sess?.kind === 'local'
+          ? 'local'
+          : (pipPane.envTag ?? null);
+      list.push({
+        sessionId: pipPane.sessionId,
+        paneId: `pip-${pipPane.sessionId}`,
+        tabId: null,
+        isTabActive: !pipCollapsed,
+        isPaneFocused: !pipCollapsed,
+        isSplitPane: false,
+        isZoomed: false,
+        isPip: true,
+        broadcastMode: 'off',
+        isBroadcastTarget: false,
+        isDragOver: false,
+        draggingTabId: null,
+        envTag: paneEnvTag,
+        protectionMode: paneHost?.effectiveProtectionMode ?? 'standard',
+        mcpClientName: null,
+        searchOpen: false,
+        pendingTmuxRestore: null,
+      });
+    }
+
+    for (const parked of parkedPanes) {
+      if (seen.has(parked.sessionId)) continue;
+      seen.add(parked.sessionId);
+      const sess = sessions[parked.sessionId];
+      const paneHost = sess?.hostId ? hostsById.get(sess.hostId) : undefined;
+      const paneEnvTag: EnvTag | null = paneHost
+        ? inferHostEnv(paneHost)
+        : sess?.kind === 'local'
+          ? 'local'
+          : (parked.envTag ?? null);
+      list.push({
+        sessionId: parked.sessionId,
+        paneId: `parked-${parked.sessionId}`,
+        tabId: null,
+        isTabActive: false,
+        isPaneFocused: false,
+        isSplitPane: false,
+        isZoomed: false,
+        isPip: false,
+        broadcastMode: 'off',
+        isBroadcastTarget: false,
+        isDragOver: false,
+        draggingTabId: null,
+        envTag: paneEnvTag,
+        protectionMode: paneHost?.effectiveProtectionMode ?? 'standard',
+        mcpClientName: null,
+        searchOpen: false,
+        pendingTmuxRestore: null,
+      });
+    }
+
+    return list;
+  }, [
+    tabs,
+    activeSection,
+    activeTabId,
+    zoomedPaneByTab,
+    broadcastByTab,
+    draggingTabId,
+    isDragOverTerminal,
+    searchOpen,
+    pipPane,
+    pipCollapsed,
+    parkedPanes,
+    sessions,
+    hostsById,
+  ]);
+
+  // Keep volatile callback references inside a ref so `pooledSharedCallbacks` stays
+  // referentially stable across tab/session/block updates, preserving `TerminalPane` React.memo.
+  const pooledCallbackTargetsRef = useRef({
+    onDropTabToSplit: handleDropTabToSplit,
+    onFocusPane: handleFocusTabPane,
+    onToggleZoomPane: handleToggleZoomPane,
+    onToggleBroadcastPane: handleToggleBroadcastPane,
+    onBroadcastInput: handleBroadcastInput,
+    onCloseSearch: handleCloseSearch,
+    onRequestPasteConfirm: setPasteRequest,
+    onReopenPane: handleReopenPaneVoid,
+    onReconnectSsh: handleReconnectSshVoid,
+    onClosePane: handleClosePane,
+    onClosePipSession: handleCloseParkedOrPipSession,
+    onOpenSftp: handleOpenSftpFromPane,
+    onConfirmPendingTmuxRestore: handleConfirmPendingTmuxRestoreVoid,
+    onOpenTmuxAttach: handleOpenTmuxAttachVoid,
+    onFocusExistingSession: handleFocusExistingSession,
+    onToggleRecording: handleToggleRecordingVoid,
+    onTogglePrivateMode: handleTogglePrivateModeVoid,
+    onSplitRight: handleSplitRightTab,
+    onSplitDown: handleSplitDownTab,
+    onParkPane: handleParkPane,
+    onFloatPipPane: handleFloatTabPaneAsPip,
+    onOpenSearch: handleOpenSearch,
+    onBell: handlePaneBell,
+    onBackgroundOutput: handlePaneBackgroundOutput,
+    onNotify: pushToast,
+    onExplainError: handleExplainErrorFromPane,
+    onFaultHandoff: handleOpenFaultHandoff,
+    onSnippetSaved: handleSnippetSavedVoid,
+    onRegisterHandle: registerHandle,
+    onFirstOutput: handleFirstOutput,
+  });
+  pooledCallbackTargetsRef.current = {
+    onDropTabToSplit: handleDropTabToSplit,
+    onFocusPane: handleFocusTabPane,
+    onToggleZoomPane: handleToggleZoomPane,
+    onToggleBroadcastPane: handleToggleBroadcastPane,
+    onBroadcastInput: handleBroadcastInput,
+    onCloseSearch: handleCloseSearch,
+    onRequestPasteConfirm: setPasteRequest,
+    onReopenPane: handleReopenPaneVoid,
+    onReconnectSsh: handleReconnectSshVoid,
+    onClosePane: handleClosePane,
+    onClosePipSession: handleCloseParkedOrPipSession,
+    onOpenSftp: handleOpenSftpFromPane,
+    onConfirmPendingTmuxRestore: handleConfirmPendingTmuxRestoreVoid,
+    onOpenTmuxAttach: handleOpenTmuxAttachVoid,
+    onFocusExistingSession: handleFocusExistingSession,
+    onToggleRecording: handleToggleRecordingVoid,
+    onTogglePrivateMode: handleTogglePrivateModeVoid,
+    onSplitRight: handleSplitRightTab,
+    onSplitDown: handleSplitDownTab,
+    onParkPane: handleParkPane,
+    onFloatPipPane: handleFloatTabPaneAsPip,
+    onOpenSearch: handleOpenSearch,
+    onBell: handlePaneBell,
+    onBackgroundOutput: handlePaneBackgroundOutput,
+    onNotify: pushToast,
+    onExplainError: handleExplainErrorFromPane,
+    onFaultHandoff: handleOpenFaultHandoff,
+    onSnippetSaved: handleSnippetSavedVoid,
+    onRegisterHandle: registerHandle,
+    onFirstOutput: handleFirstOutput,
+  };
+
+  const pooledSharedCallbacks = useMemo<PooledTerminalSharedCallbacks | null>(() => {
+    if (!settings || !activeTheme) return null;
+    return {
+      settings,
+      theme: activeTheme,
+      t,
+      onDropTabToSplit: (targetTabId, sourceTabId, targetPaneId, placement) =>
+        pooledCallbackTargetsRef.current.onDropTabToSplit(
+          targetTabId,
+          sourceTabId,
+          targetPaneId,
+          placement,
+        ),
+      onFocusPane: (tabId, paneId) => pooledCallbackTargetsRef.current.onFocusPane(tabId, paneId),
+      onToggleZoomPane: (tabId, paneId) =>
+        pooledCallbackTargetsRef.current.onToggleZoomPane(tabId, paneId),
+      onToggleBroadcastPane: (tabId, paneId) =>
+        pooledCallbackTargetsRef.current.onToggleBroadcastPane(tabId, paneId),
+      onBroadcastInput: (tabId, sourcePaneId, data) =>
+        pooledCallbackTargetsRef.current.onBroadcastInput(tabId, sourcePaneId, data),
+      onCloseSearch: () => pooledCallbackTargetsRef.current.onCloseSearch(),
+      onRequestPasteConfirm: (req) => pooledCallbackTargetsRef.current.onRequestPasteConfirm(req),
+      onReopenPane: (paneId) => pooledCallbackTargetsRef.current.onReopenPane(paneId),
+      onReconnectSsh: (sid) => pooledCallbackTargetsRef.current.onReconnectSsh(sid),
+      onClosePane: (paneId) => pooledCallbackTargetsRef.current.onClosePane(paneId),
+      onClosePipSession: (sid) => pooledCallbackTargetsRef.current.onClosePipSession(sid),
+      onOpenSftp: (hostId, sid, cwd) =>
+        pooledCallbackTargetsRef.current.onOpenSftp(hostId, sid, cwd),
+      onConfirmPendingTmuxRestore: (paneId, ref) =>
+        pooledCallbackTargetsRef.current.onConfirmPendingTmuxRestore(paneId, ref),
+      onOpenTmuxAttach: (hostId, attach, opts) =>
+        pooledCallbackTargetsRef.current.onOpenTmuxAttach(hostId, attach, opts),
+      onFocusExistingSession: (sid) =>
+        pooledCallbackTargetsRef.current.onFocusExistingSession(sid),
+      onToggleRecording: (sid) => pooledCallbackTargetsRef.current.onToggleRecording(sid),
+      onTogglePrivateMode: (sid) => pooledCallbackTargetsRef.current.onTogglePrivateMode(sid),
+      onSplitRight: (tabId) => pooledCallbackTargetsRef.current.onSplitRight(tabId),
+      onSplitDown: (tabId) => pooledCallbackTargetsRef.current.onSplitDown(tabId),
+      onParkPane: (paneId, tabId) => pooledCallbackTargetsRef.current.onParkPane(paneId, tabId),
+      onFloatPipPane: (tabId, paneId) =>
+        pooledCallbackTargetsRef.current.onFloatPipPane(tabId, paneId),
+      onOpenSearch: () => pooledCallbackTargetsRef.current.onOpenSearch(),
+      onBell: (sid) => pooledCallbackTargetsRef.current.onBell(sid),
+      onBackgroundOutput: (sid) => pooledCallbackTargetsRef.current.onBackgroundOutput(sid),
+      onNotify: (text, tone) => pooledCallbackTargetsRef.current.onNotify(text, tone),
+      onExplainError: (ctx) => pooledCallbackTargetsRef.current.onExplainError(ctx),
+      onFaultHandoff: (bundle) => pooledCallbackTargetsRef.current.onFaultHandoff(bundle),
+      onSnippetSaved: () => pooledCallbackTargetsRef.current.onSnippetSaved(),
+      onRegisterHandle: (sid, h) => pooledCallbackTargetsRef.current.onRegisterHandle(sid, h),
+      onFirstOutput: (sid) => pooledCallbackTargetsRef.current.onFirstOutput(sid),
+    };
+  }, [settings, activeTheme, t]);
+
   if (bootError) {
     return (
       <InlineBanner tone="error" className="boot-error">
@@ -6013,7 +6294,7 @@ export const App: React.FC = () => {
     );
   }
 
-  if (!bootstrap || !settings || !activeTheme || !vault) {
+  if (!bootstrap || !settings || !activeTheme || !vault || !pooledSharedCallbacks) {
     return <div className="app-loading" />;
   }
 
@@ -6156,6 +6437,11 @@ export const App: React.FC = () => {
           onBlockedPinnedClose={notifyBlockedPinnedTab}
         />
 
+        <TerminalHostPoolProvider
+          descriptors={pooledDescriptors}
+          shared={pooledSharedCallbacks}
+          onAfterReparent={handleAfterTerminalReparent}
+        >
         <div className="workspace-stage">
           <RecoveryStatusBar
             event={recoveryEvent}
@@ -6391,9 +6677,6 @@ export const App: React.FC = () => {
                 isDragOver={visible && isDragOverTerminal && !draggingTabId}
                 draggingTabId={draggingTabId && draggingTabId !== tab.id ? draggingTabId : null}
                 onDropTabToSplit={handleDropTabToSplit}
-                sessions={sessions}
-                connectionLogs={connectionLogs}
-                commandBlocks={commandBlocks}
                 settings={settings}
                 theme={activeTheme}
                 t={t}
@@ -6473,11 +6756,10 @@ export const App: React.FC = () => {
                 pipPane={pipPane}
                 sessionInfo={sessions[pipPane.sessionId]}
                 hosts={hosts}
-                connectionLogs={connectionLogs[pipPane.sessionId] ?? EMPTY_CONNECTION_LOGS}
-                commandBlocks={commandBlocks[pipPane.sessionId] ?? EMPTY_COMMAND_BLOCKS}
                 settings={settings}
                 theme={activeTheme}
                 t={t}
+                onCollapsedChange={setPipCollapsed}
                 onRestoreToTab={handleRestorePipToTab}
                 onPark={handleParkPip}
                 onCloseSession={() => handleCloseParkedOrPipSession(pipPane.sessionId)}
@@ -6503,10 +6785,11 @@ export const App: React.FC = () => {
           />
           </div>
         </div>
+        </TerminalHostPoolProvider>
         {(() => {
           const activeSess = activeSessionId ? sessions[activeSessionId] : undefined;
           const activeHost = activeSess?.hostId
-            ? hosts.find((h) => h.id === activeSess.hostId)
+            ? hostsById.get(activeSess.hostId)
             : undefined;
           const connLabel = activeSess
             ? activeSess.kind === 'ssh'
@@ -6516,23 +6799,16 @@ export const App: React.FC = () => {
           const connOnline = Boolean(
             activeSess && activeSess.state !== 'exited' && activeSess.state !== 'closed' && activeSess.state !== 'failed',
           );
-          const dims = activeSessionId
-            ? paneHandlesRef.current.get(activeSessionId)?.getDimensions()
-            : undefined;
-          const dimsLabel = dims ? `UTF-8 | ${dims.cols}×${dims.rows}` : 'UTF-8';
           return (
             <StatusBar
               connectionLabel={connLabel}
               connectionOnline={connOnline}
-              dimensionsLabel={dimsLabel}
+              activeSessionId={activeSessionId}
               unreadCount={countUnreadNotifications(notifications)}
               unreadErrorCount={countUnreadErrors(notifications)}
               drawerOpen={notifDrawerOpen}
               t={t}
-              onToggleDrawer={() => {
-                if (!notifDrawerOpen) setNotifications(markAllNotificationsRead);
-                setNotifDrawerOpen(!notifDrawerOpen);
-              }}
+              onToggleDrawer={handleToggleNotifDrawer}
             />
           );
         })()}

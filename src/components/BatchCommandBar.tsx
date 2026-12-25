@@ -288,6 +288,28 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
     return () => document.removeEventListener('mousedown', onDocDown);
   }, [snippetMenuOpen]);
 
+  const handleClearBatchHistory = async () => {
+    try {
+      await clearCommandHistory('batch');
+      setHistory([]);
+      setHistoryIdx(-1);
+    } catch (err) {
+      onNotify?.(extractErrorMessage(err), 'danger');
+    }
+  };
+
+  const clearHistoryGuard = useArmedAction({
+    timeoutMs: 4000,
+    onConfirm: handleClearBatchHistory,
+  });
+  const { disarm: disarmClearHistory } = clearHistoryGuard;
+
+  useEffect(() => {
+    if (history.length === 0) {
+      disarmClearHistory();
+    }
+  }, [history.length, disarmClearHistory]);
+
   if (!open) return null;
 
   const toggleCustomId = (sid: string) => {
@@ -348,28 +370,6 @@ export const BatchCommandBar: React.FC<BatchCommandBarProps> = ({
       setSending(false);
     }
   };
-
-  const handleClearBatchHistory = async () => {
-    try {
-      await clearCommandHistory('batch');
-      setHistory([]);
-      setHistoryIdx(-1);
-    } catch (err) {
-      onNotify?.(extractErrorMessage(err), 'danger');
-    }
-  };
-
-  const clearHistoryGuard = useArmedAction({
-    timeoutMs: 4000,
-    onConfirm: handleClearBatchHistory,
-  });
-  const { disarm: disarmClearHistory } = clearHistoryGuard;
-
-  useEffect(() => {
-    if (history.length === 0) {
-      disarmClearHistory();
-    }
-  }, [history.length, disarmClearHistory]);
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'e') {
