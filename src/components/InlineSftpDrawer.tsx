@@ -899,6 +899,7 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
               >
                 <span
                   className="sftp-name"
+                  title={entry.name}
                   role={entry.isDir ? 'button' : undefined}
                   tabIndex={entry.isDir ? 0 : undefined}
                   style={{

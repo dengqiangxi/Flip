@@ -2450,11 +2450,6 @@ select:focus,
   width: 360px;
 }
 
-.inline-sftp-row {
-  grid-template-columns: 1fr auto auto;
-  padding: 6px 10px;
-}
-
 /* ============================================================================
    V1 Perfection Polish: Context Menu, Search Count, Scroll Pill, SSH Stage Card,
    Rail Tooltips, Tab Fade & Badges, Split Ratio HUD, Zoom HUD & Focus Rings
@@ -3061,13 +3056,19 @@ summary:focus-visible {
   height: 26px;
 }
 
-.sftp-pane .sftp-row,
 .sftp-row {
   display: grid;
-  grid-template-columns: 20px minmax(96px, 1fr) 64px 42px auto;
   align-items: center;
   gap: 8px;
   padding: 5px 10px;
+}
+
+.sftp-pane .sftp-row {
+  grid-template-columns: 20px minmax(96px, 1fr) 64px 42px auto;
+}
+
+.inline-sftp-row {
+  grid-template-columns: minmax(0, 1fr) auto auto;
 }
 
 .sftp-check-cell {
