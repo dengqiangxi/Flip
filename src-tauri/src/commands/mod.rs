@@ -31,11 +31,12 @@ use flip_core::cluster::health::{
 use flip_core::cluster::patch::{
     ClusterPatchExecutionReport, ClusterPatchSpec, ExecutePreparedPatchRequest,
     ManualRollbackReport, PendingVerifyRecord, PrepareClusterPatchRequest, PreparedPatchPreview,
+    RemoteBackupFileInfo, RemoteBackupRestoreRequest, RemoteBackupRestoreResult,
     RollbackBatchSummary, RollbackInitiator,
 };
 use flip_core::cluster::runner::{
     ClusterManager, ClusterRunRequest, ClusterTaskSnapshot, DEFAULT_CLUSTER_CONCURRENCY,
-    MAX_CLUSTER_CONCURRENCY,
+    MAX_CLUSTER_BATCH_HOSTS, MAX_CLUSTER_CONCURRENCY,
 };
 use flip_core::cluster::structured::{
     BuiltInClusterPreset, ClusterCsvExportMode, builtin_cluster_presets, export_cluster_report_csv,

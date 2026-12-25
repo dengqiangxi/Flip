@@ -438,13 +438,15 @@ impl McpRuntime {
         let (mcp_sessions_tx, _) = broadcast::channel(64);
         let (mcp_focus_tx, _) = broadcast::channel(64);
         let (mcp_split_groups_tx, _) = broadcast::channel(32);
+        let cluster = Arc::new(ClusterManager::new());
+        cluster.attach_store(Arc::clone(&store));
         Arc::new(Self {
             store,
             data_dir,
             sessions,
             sftp,
             pf,
-            cluster: Arc::new(ClusterManager::new()),
+            cluster,
             concurrency: Arc::new(Semaphore::new(MAX_GLOBAL_MCP_CONCURRENCY)),
             approval_queue_semaphore: Arc::new(Semaphore::new(MAX_PENDING_MCP_APPROVALS)),
             runtime_diffs: Arc::new(RuntimeDiffStore::default()),

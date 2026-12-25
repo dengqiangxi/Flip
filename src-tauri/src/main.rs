@@ -1185,6 +1185,8 @@ fn main() {
             commands::cluster_list_rollbacks_cmd,
             commands::cluster_list_pending_verifies_cmd,
             commands::cluster_verify_unknown_patch_cmd,
+            commands::cluster_list_remote_backups_cmd,
+            commands::cluster_restore_remote_backup_cmd,
             commands::cluster_list_mcp_rollbacks_cmd,
             commands::cluster_takeover_mcp_rollback_cmd,
             commands::cluster_list_mcp_pending_verifies_cmd,

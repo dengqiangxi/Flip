@@ -280,7 +280,7 @@ pub(crate) fn select_cluster_hosts_from_args_full(
         .get("maxHosts")
         .and_then(|v| v.as_u64())
         .unwrap_or(default_max)
-        .clamp(1, 24) as usize;
+        .clamp(1, crate::cluster::runner::MAX_CLUSTER_BATCH_HOSTS as u64) as usize;
 
     if group_arg.is_none() && host_ids_arg.is_empty() {
         return Err((

@@ -27,7 +27,7 @@ const t = createTranslator('en');
 function makeHost(idx: number, groupId: string | null = 'grp-all'): HostRecord {
   return {
     id: `host-${idx}`,
-    label: `web-${String(idx).padStart(2, '0')}`,
+    label: `web-${String(idx).padStart(3, '0')}`,
     address: `10.0.0.${idx}`,
     port: 22,
     groupId,
@@ -58,7 +58,7 @@ function makeSession(idx: number): SessionInfo {
   return {
     sessionId: `sess-${idx}`,
     kind: 'ssh',
-    title: `ssh-${String(idx).padStart(2, '0')}`,
+    title: `ssh-${String(idx).padStart(3, '0')}`,
     shell: '/bin/zsh',
     cwd: null,
     hostId: `host-${idx}`,
@@ -126,14 +126,16 @@ afterEach(() => {
 });
 
 describe('ClusterView target cap feedback and history clear error handling', () => {
-  it('shows active/total counts and a status warning banner when all-hosts or a group exceeds 24 hosts', () => {
+  it('shows active/total counts and a status warning banner when all-hosts or a group exceeds MAX_CLUSTER_TARGETS hosts', () => {
     const groups: GroupRecord[] = [
       makeGroup('grp-large', 'Large Fleet'),
       makeGroup('grp-small', 'Small Fleet'),
     ];
+    const largeCount = MAX_CLUSTER_TARGETS + 2;
+    const totalCount = largeCount + 2;
     const hosts: HostRecord[] = [
-      ...Array.from({ length: 26 }, (_, i) => makeHost(i + 1, 'grp-large')),
-      ...Array.from({ length: 2 }, (_, i) => makeHost(100 + i, 'grp-small')),
+      ...Array.from({ length: largeCount }, (_, i) => makeHost(i + 1, 'grp-large')),
+      ...Array.from({ length: 2 }, (_, i) => makeHost(500 + i, 'grp-small')),
     ];
 
     render(
@@ -146,17 +148,21 @@ describe('ClusterView target cap feedback and history clear error handling', () 
       />,
     );
 
-    // Default "All Groups" view has 28 matching hosts -> capped at 24 / 28
-    expect(screen.getByText(`${t('cluster.selectedTargets')}: 24 / 28`)).toBeTruthy();
+    // Default "All Groups" view has totalCount matching hosts -> capped at MAX_CLUSTER_TARGETS / totalCount
+    expect(
+      screen.getByText(`${t('cluster.selectedTargets')}: ${MAX_CLUSTER_TARGETS} / ${totalCount}`),
+    ).toBeTruthy();
     const statusBanner = screen.getByRole('status');
-    expect(statusBanner.textContent).toContain('24');
-    expect(statusBanner.textContent).toContain('28');
+    expect(statusBanner.textContent).toContain(String(MAX_CLUSTER_TARGETS));
+    expect(statusBanner.textContent).toContain(String(totalCount));
 
-    // Switch to grp-large (26 hosts) -> still capped at 24 / 26
+    // Switch to grp-large (largeCount hosts) -> still capped at MAX_CLUSTER_TARGETS / largeCount
     const groupSelect = screen.getByLabelText(t('cluster.allGroups'));
     fireEvent.change(groupSelect, { target: { value: 'grp-large' } });
-    expect(screen.getByText(`${t('cluster.selectedTargets')}: 24 / 26`)).toBeTruthy();
-    expect(screen.getByRole('status').textContent).toContain('26');
+    expect(
+      screen.getByText(`${t('cluster.selectedTargets')}: ${MAX_CLUSTER_TARGETS} / ${largeCount}`),
+    ).toBeTruthy();
+    expect(screen.getByRole('status').textContent).toContain(String(largeCount));
 
     // Switch to grp-small (2 hosts) -> uncapped, no status banner
     fireEvent.change(groupSelect, { target: { value: 'grp-small' } });
@@ -164,8 +170,11 @@ describe('ClusterView target cap feedback and history clear error handling', () 
     expect(screen.queryByRole('status')).toBeNull();
   });
 
-  it('guards host chip selection at 24 items, disables extra chips, and shows a cap-reached banner', () => {
-    const hosts = Array.from({ length: 26 }, (_, i) => makeHost(i + 1));
+  it('guards host chip selection at MAX_CLUSTER_TARGETS items, disables extra chips, and shows a cap-reached banner', () => {
+    const total = MAX_CLUSTER_TARGETS + 2;
+    const hosts = Array.from({ length: total }, (_, i) => makeHost(i + 1));
+    const over1 = String(MAX_CLUSTER_TARGETS + 1).padStart(3, '0');
+    const over2 = String(MAX_CLUSTER_TARGETS + 2).padStart(3, '0');
 
     render(
       <ClusterView
@@ -187,32 +196,36 @@ describe('ClusterView target cap feedback and history clear error handling', () 
     ).toBeTruthy();
     expect(screen.getByRole('status').textContent).toContain(String(MAX_CLUSTER_TARGETS));
 
-    const chip25 = screen.getByRole('button', { name: /web-25/ }) as HTMLButtonElement;
-    const chip26 = screen.getByRole('button', { name: /web-26/ }) as HTMLButtonElement;
-    expect(chip25.disabled).toBe(true);
-    expect(chip26.disabled).toBe(true);
+    const chipOver1 = screen.getByRole('button', { name: new RegExp(`web-${over1}`) }) as HTMLButtonElement;
+    const chipOver2 = screen.getByRole('button', { name: new RegExp(`web-${over2}`) }) as HTMLButtonElement;
+    expect(chipOver1.disabled).toBe(true);
+    expect(chipOver2.disabled).toBe(true);
 
-    // Attempt to click disabled chip -> count stays at 24
-    fireEvent.click(chip25);
+    // Attempt to click disabled chip -> count stays at MAX_CLUSTER_TARGETS
+    fireEvent.click(chipOver1);
     expect(
       screen.getByRole('button', {
         name: `${t('cluster.targetByHosts')} (${MAX_CLUSTER_TARGETS})`,
       }),
     ).toBeTruthy();
 
-    // Deselecting a selected chip re-enables chip25 and clears the cap banner
-    const chip01 = screen.getByRole('button', { name: /web-01/ }) as HTMLButtonElement;
+    // Deselecting a selected chip re-enables chipOver1 and clears the cap banner
+    const chip01 = screen.getByRole('button', { name: /web-001/ }) as HTMLButtonElement;
     expect(chip01.disabled).toBe(false);
     fireEvent.click(chip01);
 
-    expect(screen.getByRole('button', { name: `${t('cluster.targetByHosts')} (23)` })).toBeTruthy();
-    expect(chip25.disabled).toBe(false);
+    expect(
+      screen.getByRole('button', { name: `${t('cluster.targetByHosts')} (${MAX_CLUSTER_TARGETS - 1})` }),
+    ).toBeTruthy();
+    expect(chipOver1.disabled).toBe(false);
     expect(screen.queryByRole('status')).toBeNull();
   });
 
-  it('guards session chip selection at 24 items and shows a cap-reached banner', () => {
+  it('guards session chip selection at MAX_CLUSTER_TARGETS items and shows a cap-reached banner', () => {
+    const total = MAX_CLUSTER_TARGETS + 2;
+    const over1 = String(MAX_CLUSTER_TARGETS + 1).padStart(3, '0');
     const sessions: Record<string, SessionInfo> = {};
-    for (let i = 1; i <= 26; i += 1) {
+    for (let i = 1; i <= total; i += 1) {
       const s = makeSession(i);
       sessions[s.sessionId] = s;
     }
@@ -227,26 +240,26 @@ describe('ClusterView target cap feedback and history clear error handling', () 
       />,
     );
 
-    fireEvent.click(screen.getByRole('button', { name: `${t('cluster.targetBySessions')} (26)` }));
+    fireEvent.click(screen.getByRole('button', { name: `${t('cluster.targetBySessions')} (${total})` }));
     fireEvent.click(screen.getByRole('button', { name: t('cluster.selectAll') }));
 
     expect(screen.getByText(`${t('cluster.selectedTargets')}: ${MAX_CLUSTER_TARGETS}`)).toBeTruthy();
     expect(screen.getByRole('status').textContent).toContain(String(MAX_CLUSTER_TARGETS));
 
-    const sess25 = screen.getByRole('button', { name: /ssh-25/ }) as HTMLButtonElement;
-    expect(sess25.disabled).toBe(true);
+    const sessOver1 = screen.getByRole('button', { name: new RegExp(`ssh-${over1}`) }) as HTMLButtonElement;
+    expect(sessOver1.disabled).toBe(true);
 
-    // Deselecting one session re-enables sess25
-    fireEvent.click(screen.getByRole('button', { name: /ssh-01/ }));
-    expect(screen.getByText(`${t('cluster.selectedTargets')}: 23`)).toBeTruthy();
-    expect(sess25.disabled).toBe(false);
+    // Deselecting one session re-enables sessOver1
+    fireEvent.click(screen.getByRole('button', { name: /ssh-001/ }));
+    expect(screen.getByText(`${t('cluster.selectedTargets')}: ${MAX_CLUSTER_TARGETS - 1}`)).toBeTruthy();
+    expect(sessOver1.disabled).toBe(false);
 
-    fireEvent.click(screen.getByRole('button', { name: /ssh-01/ }));
-    expect(sess25.disabled).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: /ssh-001/ }));
+    expect(sessOver1.disabled).toBe(true);
     const remaining = { ...sessions };
     delete remaining[makeSession(1).sessionId];
     rerender(<ClusterView hosts={[]} groups={[]} sessions={remaining} t={t} onConnectHost={vi.fn()} />);
-    expect(sess25.disabled).toBe(false);
+    expect(sessOver1.disabled).toBe(false);
   });
 
   it('keeps local history and notifies with danger tone when clusterClearHistory fails', async () => {

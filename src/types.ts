@@ -3170,6 +3170,7 @@ export interface RollbackHostSummary {
   writtenSha256: string;
   originalSizeBytes: number;
   backupPath?: string | null;
+  hasInMemoryBytes?: boolean;
   rolledBack: boolean;
   rolledBackAt?: string | null;
 }
@@ -3189,7 +3190,40 @@ export interface RollbackBatchSummary {
   totalBytes: number;
   hostCount: number;
   remainingRollbackableCount: number;
+  hasInMemoryBytes?: boolean;
+  persisted?: boolean;
   hosts: RollbackHostSummary[];
+}
+
+export interface RemoteBackupFileInfo {
+  hostId: string;
+  hostLabel: string;
+  targetPath: string;
+  backupPath: string;
+  fileName: string;
+  sizeBytes: number;
+  mtime?: number | null;
+  permissions: number;
+}
+
+export interface RemoteBackupRestoreRequest {
+  hostId: string;
+  targetPath: string;
+  backupPath: string;
+  expectedBackupSha256?: string | null;
+  acceptNewHostKeys?: boolean;
+  confirmedProtected?: boolean;
+}
+
+export interface RemoteBackupRestoreResult {
+  hostId: string;
+  hostLabel: string;
+  targetPath: string;
+  resolvedPath: string;
+  backupPath: string;
+  restoredSha256: string;
+  bytesWritten: number;
+  preRestoreBackupPath?: string | null;
 }
 
 export type ManualRollbackHostStatus =

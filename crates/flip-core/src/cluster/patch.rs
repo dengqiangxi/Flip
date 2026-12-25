@@ -35,7 +35,7 @@ use crate::ssh::client::{
 };
 use crate::ssh::types::SshConnectRequest;
 use crate::store::entities::{HostEnvironment, HostProtectionMode};
-use crate::store::{Store, new_uuid_v7, now_iso_utc};
+use crate::store::{PersistedClusterRollbackBatch, Store, new_uuid_v7, now_iso_utc};
 
 /// Short TTL for single-use `PreparedPatch` precheck tokens (5 minutes).
 pub const PREPARED_PATCH_TTL: Duration = Duration::from_secs(300);
@@ -287,6 +287,8 @@ pub struct RollbackHostSummary {
     pub original_size_bytes: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup_path: Option<String>,
+    #[serde(default)]
+    pub has_in_memory_bytes: bool,
     pub rolled_back: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rolled_back_at: Option<String>,
@@ -337,7 +339,53 @@ pub struct RollbackBatchSummary {
     pub total_bytes: usize,
     pub host_count: usize,
     pub remaining_rollbackable_count: usize,
+    #[serde(default)]
+    pub has_in_memory_bytes: bool,
+    #[serde(default)]
+    pub persisted: bool,
     pub hosts: Vec<RollbackHostSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteBackupFileInfo {
+    pub host_id: String,
+    pub host_label: String,
+    pub target_path: String,
+    pub backup_path: String,
+    pub file_name: String,
+    pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime: Option<u64>,
+    pub permissions: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteBackupRestoreRequest {
+    pub host_id: String,
+    pub target_path: String,
+    pub backup_path: String,
+    #[serde(default)]
+    pub expected_backup_sha256: Option<String>,
+    #[serde(default)]
+    pub accept_new_host_keys: bool,
+    #[serde(default)]
+    pub confirmed_protected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteBackupRestoreResult {
+    pub host_id: String,
+    pub host_label: String,
+    pub target_path: String,
+    pub resolved_path: String,
+    pub backup_path: String,
+    pub restored_sha256: String,
+    pub bytes_written: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_restore_backup_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -503,6 +551,24 @@ struct StoredPreparedPatch {
     failed_precheck_hosts: Vec<PreparedPatchFailedPrecheck>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedRollbackHostMeta {
+    host_id: String,
+    host_label: String,
+    environment: HostEnvironment,
+    connection_identity: ConnectionIdentitySnapshot,
+    resolved_path: String,
+    original_sha256: String,
+    written_sha256: String,
+    written_size: u64,
+    written_mtime: Option<u64>,
+    original_size_bytes: usize,
+    backup_path: Option<String>,
+    rolled_back: bool,
+    rolled_back_at: Option<String>,
+}
+
 struct RollbackHostEntry {
     host_id: String,
     host_label: String,
@@ -513,10 +579,56 @@ struct RollbackHostEntry {
     written_sha256: String,
     written_size: u64,
     written_mtime: Option<u64>,
+    original_size_bytes: usize,
     backup_path: Option<String>,
     original_bytes: Vec<u8>,
+    has_in_memory_bytes: bool,
     rolled_back: bool,
     rolled_back_at: Option<String>,
+}
+
+impl RollbackHostEntry {
+    fn to_persisted_meta(&self) -> PersistedRollbackHostMeta {
+        PersistedRollbackHostMeta {
+            host_id: self.host_id.clone(),
+            host_label: self.host_label.clone(),
+            environment: self.environment,
+            connection_identity: self.connection_identity.clone(),
+            resolved_path: self.resolved_path.clone(),
+            original_sha256: self.original_sha256.clone(),
+            written_sha256: self.written_sha256.clone(),
+            written_size: self.written_size,
+            written_mtime: self.written_mtime,
+            original_size_bytes: self.original_size_bytes,
+            backup_path: self.backup_path.clone(),
+            rolled_back: self.rolled_back,
+            rolled_back_at: self.rolled_back_at.clone(),
+        }
+    }
+
+    fn from_persisted_meta(meta: PersistedRollbackHostMeta) -> Self {
+        Self {
+            host_id: meta.host_id,
+            host_label: meta.host_label,
+            environment: meta.environment,
+            connection_identity: meta.connection_identity,
+            resolved_path: meta.resolved_path,
+            original_sha256: meta.original_sha256,
+            written_sha256: meta.written_sha256,
+            written_size: meta.written_size,
+            written_mtime: meta.written_mtime,
+            original_size_bytes: meta.original_size_bytes,
+            backup_path: meta.backup_path,
+            original_bytes: Vec::new(),
+            has_in_memory_bytes: false,
+            rolled_back: meta.rolled_back,
+            rolled_back_at: meta.rolled_back_at,
+        }
+    }
+
+    fn is_rollbackable(&self) -> bool {
+        !self.rolled_back && (self.has_in_memory_bytes || self.backup_path.is_some())
+    }
 }
 
 struct RollbackBatchRecord {
@@ -529,6 +641,8 @@ struct RollbackBatchRecord {
     expires_at_ms: u64,
     remote_path: String,
     total_bytes: usize,
+    in_memory_bytes: usize,
+    persisted: bool,
     hosts: Vec<RollbackHostEntry>,
 }
 
@@ -544,13 +658,15 @@ impl RollbackBatchRecord {
                 resolved_path: h.resolved_path.clone(),
                 original_sha256: h.original_sha256.clone(),
                 written_sha256: h.written_sha256.clone(),
-                original_size_bytes: h.original_bytes.len(),
+                original_size_bytes: h.original_size_bytes,
                 backup_path: h.backup_path.clone(),
+                has_in_memory_bytes: h.has_in_memory_bytes,
                 rolled_back: h.rolled_back,
                 rolled_back_at: h.rolled_back_at.clone(),
             })
             .collect();
-        let remaining = hosts.iter().filter(|h| !h.rolled_back).count();
+        let remaining = self.hosts.iter().filter(|h| h.is_rollbackable()).count();
+        let has_in_memory_bytes = self.hosts.iter().any(|h| h.has_in_memory_bytes);
         RollbackBatchSummary {
             rollback_id: self.rollback_id.clone(),
             task_id: self.task_id.clone(),
@@ -562,7 +678,30 @@ impl RollbackBatchRecord {
             total_bytes: self.total_bytes,
             host_count: hosts.len(),
             remaining_rollbackable_count: remaining,
+            has_in_memory_bytes,
+            persisted: self.persisted,
             hosts,
+        }
+    }
+
+    fn serialize_hosts_json(&self) -> String {
+        let metas: Vec<PersistedRollbackHostMeta> =
+            self.hosts.iter().map(RollbackHostEntry::to_persisted_meta).collect();
+        serde_json::to_string(&metas).unwrap_or_else(|_| "[]".into())
+    }
+
+    fn to_persisted_row(&self) -> PersistedClusterRollbackBatch {
+        PersistedClusterRollbackBatch {
+            rollback_id: self.rollback_id.clone(),
+            task_id: self.task_id.clone(),
+            owner_window: self.owner_window.clone(),
+            initiated_by_json: serde_json::to_string(&self.initiated_by)
+                .unwrap_or_else(|_| "{}".into()),
+            created_at: self.created_at_iso.clone(),
+            expires_at_ms: self.expires_at_ms,
+            remote_path: self.remote_path.clone(),
+            total_bytes: self.total_bytes,
+            hosts_json: self.serialize_hosts_json(),
         }
     }
 }
@@ -578,6 +717,7 @@ pub struct ClusterPatchManager {
     rollback_max_bytes: usize,
     rollback_max_batches: usize,
     rollback_ttl: Duration,
+    store: Mutex<Option<Arc<Store>>>,
     prepared: Mutex<HashMap<String, StoredPreparedPatch>>,
     rollbacks: Arc<Mutex<RollbackStoreInner>>,
     pending_verifies: Mutex<VecDeque<PendingVerifyRecord>>,
@@ -629,6 +769,7 @@ impl ClusterPatchManager {
             rollback_max_bytes: rollback_max_bytes.max(1024),
             rollback_max_batches: rollback_max_batches.max(1),
             rollback_ttl,
+            store: Mutex::new(None),
             prepared: Mutex::new(HashMap::new()),
             rollbacks: Arc::new(Mutex::new(RollbackStoreInner {
                 batches: VecDeque::new(),
@@ -636,6 +777,56 @@ impl ClusterPatchManager {
                 reserved_bytes: 0,
             })),
             pending_verifies: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    /// Attach SQLite store and hydrate persisted metadata-only rollback index entries
+    /// (recoverable after restart via their remote `.flip-bak.*` files).
+    pub fn attach_store(&self, store: Arc<Store>) {
+        *self.store.lock().unwrap() = Some(Arc::clone(&store));
+        let Ok(rows) = store.list_cluster_rollback_batches(128) else {
+            return;
+        };
+        let mut inner = self.rollbacks.lock().unwrap();
+        let existing_ids: HashSet<String> = inner
+            .batches
+            .iter()
+            .map(|b| b.rollback_id.clone())
+            .collect();
+        for row in rows {
+            if existing_ids.contains(&row.rollback_id) {
+                continue;
+            }
+            let Ok(initiated_by) = serde_json::from_str::<RollbackInitiator>(&row.initiated_by_json)
+            else {
+                continue;
+            };
+            let Ok(metas) = serde_json::from_str::<Vec<PersistedRollbackHostMeta>>(&row.hosts_json)
+            else {
+                continue;
+            };
+            let hosts: Vec<RollbackHostEntry> = metas
+                .into_iter()
+                .map(RollbackHostEntry::from_persisted_meta)
+                .collect();
+            if hosts.is_empty() {
+                continue;
+            }
+            inner.batches.push_back(RollbackBatchRecord {
+                rollback_id: row.rollback_id,
+                task_id: row.task_id,
+                owner_window: row.owner_window,
+                initiated_by,
+                created_at_iso: row.created_at,
+                // Hydrated batches keep 0 bytes in RAM and remain available for remote `.flip-bak.*` recovery.
+                expires_at: Instant::now() + self.rollback_ttl,
+                expires_at_ms: row.expires_at_ms,
+                remote_path: row.remote_path,
+                total_bytes: row.total_bytes,
+                in_memory_bytes: 0,
+                persisted: true,
+                hosts,
+            });
         }
     }
 
@@ -668,15 +859,28 @@ impl ClusterPatchManager {
 
     fn purge_expired_rollbacks(inner: &mut RollbackStoreInner) {
         let now = Instant::now();
-        while let Some(front) = inner.batches.front() {
-            if now >= front.expires_at {
-                if let Some(old) = inner.batches.pop_front() {
-                    inner.used_bytes = inner.used_bytes.saturating_sub(old.total_bytes);
+        let mut kept = VecDeque::with_capacity(inner.batches.len());
+        while let Some(mut batch) = inner.batches.pop_front() {
+            if now >= batch.expires_at {
+                // Always reclaim in-memory file bytes on TTL expiry.
+                if batch.in_memory_bytes > 0 {
+                    inner.used_bytes = inner.used_bytes.saturating_sub(batch.in_memory_bytes);
+                    batch.in_memory_bytes = 0;
+                    for h in &mut batch.hosts {
+                        h.original_bytes.clear();
+                        h.original_bytes.shrink_to_fit();
+                        h.has_in_memory_bytes = false;
+                    }
+                }
+                // Persisted batches with remote `.flip-bak.*` backups remain indexed at 0 file RAM.
+                if batch.persisted && batch.hosts.iter().any(|h| h.backup_path.is_some()) {
+                    kept.push_back(batch);
                 }
             } else {
-                break;
+                kept.push_back(batch);
             }
         }
+        inner.batches = kept;
     }
 
     pub fn check_rollback_capacity(&self, required_bytes: usize) -> RollbackCapacityStatus {
@@ -726,10 +930,25 @@ impl ClusterPatchManager {
             .saturating_add(inner.reserved_bytes)
             .saturating_add(required_bytes)
             > self.rollback_max_bytes
-            || inner.batches.len() >= self.rollback_max_batches
+            || inner.batches.iter().filter(|b| b.in_memory_bytes > 0).count()
+                >= self.rollback_max_batches
         {
-            if let Some(evicted) = inner.batches.pop_front() {
-                inner.used_bytes = inner.used_bytes.saturating_sub(evicted.total_bytes);
+            if let Some(pos) = inner.batches.iter().position(|b| b.in_memory_bytes > 0) {
+                let reclaimed = inner.batches[pos].in_memory_bytes;
+                inner.used_bytes = inner.used_bytes.saturating_sub(reclaimed);
+                let drop_batch = {
+                    let batch = &mut inner.batches[pos];
+                    batch.in_memory_bytes = 0;
+                    for h in &mut batch.hosts {
+                        h.original_bytes.clear();
+                        h.original_bytes.shrink_to_fit();
+                        h.has_in_memory_bytes = false;
+                    }
+                    !batch.persisted || !batch.hosts.iter().any(|h| h.backup_path.is_some())
+                };
+                if drop_batch {
+                    inner.batches.remove(pos);
+                }
             } else {
                 break;
             }
@@ -759,40 +978,84 @@ impl ClusterPatchManager {
             return None;
         }
         let actual_bytes: usize = entries.iter().map(|e| e.original_bytes.len()).sum();
-        let mut inner = self.rollbacks.lock().unwrap();
-        inner.reserved_bytes = inner.reserved_bytes.saturating_sub(reserved_bytes);
-        Self::purge_expired_rollbacks(&mut inner);
-        if actual_bytes > self.rollback_max_bytes.saturating_sub(inner.reserved_bytes) {
-            return None;
-        }
-        while inner
-            .used_bytes
-            .saturating_add(inner.reserved_bytes)
-            .saturating_add(actual_bytes)
-            > self.rollback_max_bytes
-            || inner.batches.len() >= self.rollback_max_batches
-        {
-            if let Some(old) = inner.batches.pop_front() {
-                inner.used_bytes = inner.used_bytes.saturating_sub(old.total_bytes);
-            } else {
-                break;
+        let store_opt = self.store.lock().unwrap().clone();
+        let persisted = store_opt.is_some();
+        let (rollback_id, persisted_row) = {
+            let mut inner = self.rollbacks.lock().unwrap();
+            inner.reserved_bytes = inner.reserved_bytes.saturating_sub(reserved_bytes);
+            Self::purge_expired_rollbacks(&mut inner);
+            let can_keep_in_memory =
+                actual_bytes <= self.rollback_max_bytes.saturating_sub(inner.reserved_bytes);
+            if !can_keep_in_memory && !persisted {
+                return None;
             }
-        }
-        let rollback_id = new_uuid_v7();
-        let rec = RollbackBatchRecord {
-            rollback_id: rollback_id.clone(),
-            task_id,
-            owner_window,
-            initiated_by,
-            created_at_iso: now_iso_utc(),
-            expires_at: Instant::now() + self.rollback_ttl,
-            expires_at_ms: unix_ms_after(self.rollback_ttl),
-            remote_path,
-            total_bytes: actual_bytes,
-            hosts: entries,
+            let mut final_entries = entries;
+            let in_memory_bytes = if can_keep_in_memory {
+                while inner
+                    .used_bytes
+                    .saturating_add(inner.reserved_bytes)
+                    .saturating_add(actual_bytes)
+                    > self.rollback_max_bytes
+                    || inner.batches.iter().filter(|b| b.in_memory_bytes > 0).count()
+                        >= self.rollback_max_batches
+                {
+                    if let Some(pos) = inner.batches.iter().position(|b| b.in_memory_bytes > 0) {
+                        let reclaimed = inner.batches[pos].in_memory_bytes;
+                        inner.used_bytes = inner.used_bytes.saturating_sub(reclaimed);
+                        let drop_old = {
+                            let old = &mut inner.batches[pos];
+                            old.in_memory_bytes = 0;
+                            for h in &mut old.hosts {
+                                h.original_bytes.clear();
+                                h.original_bytes.shrink_to_fit();
+                                h.has_in_memory_bytes = false;
+                            }
+                            !old.persisted || !old.hosts.iter().any(|h| h.backup_path.is_some())
+                        };
+                        if drop_old {
+                            inner.batches.remove(pos);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                actual_bytes
+            } else {
+                // Exceeds RAM rollback budget, but persisted index still records metadata + `.flip-bak.*` pointers.
+                for h in &mut final_entries {
+                    h.original_bytes.clear();
+                    h.original_bytes.shrink_to_fit();
+                    h.has_in_memory_bytes = false;
+                }
+                0
+            };
+            let rollback_id = new_uuid_v7();
+            let rec = RollbackBatchRecord {
+                rollback_id: rollback_id.clone(),
+                task_id,
+                owner_window,
+                initiated_by,
+                created_at_iso: now_iso_utc(),
+                expires_at: Instant::now() + self.rollback_ttl,
+                expires_at_ms: unix_ms_after(self.rollback_ttl),
+                remote_path,
+                total_bytes: actual_bytes,
+                in_memory_bytes,
+                persisted,
+                hosts: final_entries,
+            };
+            let row = if persisted {
+                Some(rec.to_persisted_row())
+            } else {
+                None
+            };
+            inner.used_bytes = inner.used_bytes.saturating_add(in_memory_bytes);
+            inner.batches.push_back(rec);
+            (rollback_id, row)
         };
-        inner.used_bytes = inner.used_bytes.saturating_add(actual_bytes);
-        inner.batches.push_back(rec);
+        if let (Some(st), Some(row)) = (store_opt, persisted_row) {
+            let _ = st.upsert_cluster_rollback_batch(&row);
+        }
         Some(rollback_id)
     }
 
@@ -1790,10 +2053,12 @@ impl ClusterPatchManager {
                 ConnectionIdentitySnapshot,
                 String,
                 String,
+                String,
                 u64,
                 Option<u64>,
                 Option<String>,
                 Vec<u8>,
+                bool,
                 bool,
             )>,
         ) = {
@@ -1822,11 +2087,13 @@ impl ClusterPatchManager {
                         h.environment,
                         h.connection_identity.clone(),
                         h.resolved_path.clone(),
+                        h.original_sha256.clone(),
                         h.written_sha256.clone(),
                         h.written_size,
                         h.written_mtime,
                         h.backup_path.clone(),
                         h.original_bytes.clone(),
+                        h.has_in_memory_bytes,
                         h.rolled_back,
                     )
                 })
@@ -1850,11 +2117,13 @@ impl ClusterPatchManager {
             env,
             conn_snap,
             resolved_path,
+            original_sha256,
             written_sha256,
             written_size,
             written_mtime,
             backup_path,
             original_bytes,
+            has_in_memory_bytes,
             already_rolled_back,
         ) in items
         {
@@ -1956,6 +2225,89 @@ impl ClusterPatchManager {
                 }
             };
 
+            // 3b. Resolve bytes to restore: in-memory snapshot if available, else verified remote `.flip-bak.*` file!
+            let restore_bytes = if has_in_memory_bytes {
+                original_bytes
+            } else {
+                let Some(bak) = backup_path.clone() else {
+                    if created_new {
+                        let _ = sftp.close_sftp_session(&sftp_id);
+                    }
+                    results.push(ManualRollbackHostOutcome {
+                        host_id,
+                        host_label,
+                        resolved_path,
+                        ok: false,
+                        status: ManualRollbackHostStatus::RollbackFailed,
+                        backup_path,
+                        error: Some(
+                            "In-memory rollback snapshot expired/restarted and no remote .flip-bak.* backup was recorded".into(),
+                        ),
+                    });
+                    continue;
+                };
+                match sftp
+                    .read_remote_bytes_bounded(&sftp_id, &bak, MAX_SAFE_INTEGRITY_BYTES)
+                    .await
+                {
+                    Ok((bytes, truncated)) => {
+                        if truncated {
+                            if created_new {
+                                let _ = sftp.close_sftp_session(&sftp_id);
+                            }
+                            results.push(ManualRollbackHostOutcome {
+                                host_id,
+                                host_label,
+                                resolved_path,
+                                ok: false,
+                                status: ManualRollbackHostStatus::RollbackFailed,
+                                backup_path,
+                                error: Some(format!(
+                                    "[BACKUP_TOO_LARGE] Remote backup '{bak}' exceeds {MAX_SAFE_INTEGRITY_BYTES} B safety cap"
+                                )),
+                            });
+                            continue;
+                        }
+                        let observed_sha = sha256_hex_bytes(&bytes);
+                        if observed_sha != original_sha256 {
+                            if created_new {
+                                let _ = sftp.close_sftp_session(&sftp_id);
+                            }
+                            results.push(ManualRollbackHostOutcome {
+                                host_id,
+                                host_label,
+                                resolved_path,
+                                ok: false,
+                                status: ManualRollbackHostStatus::RollbackAbortedConflict,
+                                backup_path,
+                                error: Some(format!(
+                                    "[BACKUP_INTEGRITY_MISMATCH] Remote backup '{bak}' SHA-256 ({observed_sha}) does not match expected original SHA-256 ({original_sha256})"
+                                )),
+                            });
+                            continue;
+                        }
+                        bytes
+                    }
+                    Err(e) => {
+                        if created_new {
+                            let _ = sftp.close_sftp_session(&sftp_id);
+                        }
+                        results.push(ManualRollbackHostOutcome {
+                            host_id,
+                            host_label,
+                            resolved_path,
+                            ok: false,
+                            status: ManualRollbackHostStatus::RollbackFailed,
+                            backup_path,
+                            error: Some(format!(
+                                "Failed to read remote backup '{bak}': {e}"
+                            )),
+                        });
+                        continue;
+                    }
+                }
+            };
+
             // 4. Verify remote file STILL matches our `written_sha256` (NEVER overwrite third-party edits!)
             let expected_snap = RemoteFileSnapshot {
                 resolved_path: resolved_path.clone(),
@@ -2038,7 +2390,7 @@ impl ClusterPatchManager {
                         .safe_write_remote_bytes_for_cluster_task(
                             &sftp_id,
                             &resolved_path,
-                            &original_bytes,
+                            &restore_bytes,
                             rb_opts,
                             gui_rb_authorized,
                         )
@@ -2083,21 +2435,34 @@ impl ClusterPatchManager {
             results.push(outcome);
         }
 
-        // Update rolled_back flags on committed batch
+        // Update rolled_back flags on committed batch and persist updated metadata to SQLite
         if !rolled_back_indices.is_empty() {
             let now_iso = now_iso_utc();
-            let mut inner = self.rollbacks.lock().unwrap();
-            if let Some(batch) = inner
-                .batches
-                .iter_mut()
-                .find(|b| b.rollback_id == rollback_id && b.owner_window == batch_owner_window)
-            {
-                for idx in rolled_back_indices {
-                    if let Some(h) = batch.hosts.get_mut(idx) {
-                        h.rolled_back = true;
-                        h.rolled_back_at = Some(now_iso.clone());
+            let updated_hosts_json = {
+                let mut inner = self.rollbacks.lock().unwrap();
+                if let Some(batch) = inner
+                    .batches
+                    .iter_mut()
+                    .find(|b| b.rollback_id == rollback_id && b.owner_window == batch_owner_window)
+                {
+                    for idx in rolled_back_indices {
+                        if let Some(h) = batch.hosts.get_mut(idx) {
+                            h.rolled_back = true;
+                            h.rolled_back_at = Some(now_iso.clone());
+                        }
                     }
+                    if batch.persisted {
+                        Some(batch.serialize_hosts_json())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
                 }
+            };
+            if let (Some(st), Some(json)) = (self.store.lock().unwrap().clone(), updated_hosts_json)
+            {
+                let _ = st.update_cluster_rollback_hosts_json(rollback_id, &json);
             }
         }
 
@@ -2127,6 +2492,193 @@ impl ClusterPatchManager {
             blocked,
             failed,
             results,
+        })
+    }
+
+    /// Discover hidden `.flip-bak.<basename>.*` backup files alongside `remote_path` on a saved host.
+    pub async fn list_remote_backups_for_host(
+        &self,
+        store: Arc<Store>,
+        sessions: Arc<SessionManager>,
+        sftp: Arc<SftpManager>,
+        host_id: &str,
+        remote_path: &str,
+        accept_new_host_keys: bool,
+    ) -> FlipResult<Vec<RemoteBackupFileInfo>> {
+        let target = remote_path.trim();
+        let (parent_dir, base_name) = split_remote_parent_and_basename(target)?;
+        let prefix = format!(".flip-bak.{base_name}.");
+        let host = store.get_host(host_id)?;
+
+        let (sftp_id, created_new) = open_or_reuse_non_private_host_sftp_with_tofu(
+            Arc::clone(&store),
+            Arc::clone(&sessions),
+            Arc::clone(&sftp),
+            host_id,
+            accept_new_host_keys,
+        )
+        .await
+        .map_err(|e| FlipError::SshProtocol {
+            stage: "sftp".into(),
+            message: e,
+        })?;
+
+        let list_res = sftp.list_remote_dir(&sftp_id, &parent_dir).await;
+        if created_new {
+            let _ = sftp.close_sftp_session(&sftp_id);
+        }
+        let (_resolved_dir, entries) = list_res?;
+
+        let mut backups: Vec<RemoteBackupFileInfo> = entries
+            .into_iter()
+            .filter(|e| !e.is_dir && !e.is_symlink && e.name.starts_with(&prefix))
+            .map(|e| RemoteBackupFileInfo {
+                host_id: host.id.clone(),
+                host_label: host.label.clone(),
+                target_path: target.to_string(),
+                backup_path: e.path,
+                file_name: e.name,
+                size_bytes: e.size,
+                mtime: e.modified_ts,
+                permissions: e.permissions,
+            })
+            .collect();
+        backups.sort_by(|a, b| {
+            b.mtime
+                .unwrap_or(0)
+                .cmp(&a.mtime.unwrap_or(0))
+                .then_with(|| b.file_name.cmp(&a.file_name))
+        });
+        Ok(backups)
+    }
+
+    /// Atomically restore `req.target_path` from a verified hidden `.flip-bak.<basename>.*` file
+    /// on the same remote host, enforcing protection modes and creating a pre-restore backup first.
+    pub async fn restore_remote_backup_for_host(
+        &self,
+        store: Arc<Store>,
+        sessions: Arc<SessionManager>,
+        sftp: Arc<SftpManager>,
+        req: RemoteBackupRestoreRequest,
+    ) -> FlipResult<RemoteBackupRestoreResult> {
+        let target = req.target_path.trim();
+        let backup = req.backup_path.trim();
+        validate_remote_backup_matches_target(target, backup)?;
+
+        let host = store.get_host(&req.host_id)?;
+        let gov = store.resolve_host_governance(&req.host_id)?;
+        if gov.protection_mode == HostProtectionMode::StrictReadonly {
+            return Err(FlipError::PolicyDenied {
+                code: "HOST_STRICT_READONLY".into(),
+                stage: "backup_restore".into(),
+                message: format!(
+                    "Host '{}' is in strict_readonly mode and cannot restore remote backups",
+                    host.label
+                ),
+            });
+        }
+        let needs_confirm = gov.protection_mode == HostProtectionMode::Guarded
+            || gov.environment == HostEnvironment::Prod;
+        if needs_confirm && !req.confirmed_protected {
+            return Err(FlipError::PolicyDenied {
+                code: "PROTECTED_CONFIRMATION_REQUIRED".into(),
+                stage: "backup_restore".into(),
+                message: format!(
+                    "Explicit confirmation required to restore backup on protected/PROD host '{}'",
+                    host.label
+                ),
+            });
+        }
+
+        let (sftp_id, created_new) = open_or_reuse_non_private_host_sftp_with_tofu(
+            Arc::clone(&store),
+            Arc::clone(&sessions),
+            Arc::clone(&sftp),
+            &req.host_id,
+            req.accept_new_host_keys,
+        )
+        .await
+        .map_err(|e| FlipError::SshProtocol {
+            stage: "sftp".into(),
+            message: e,
+        })?;
+
+        let read_res = sftp
+            .read_remote_bytes_bounded(&sftp_id, backup, MAX_SAFE_INTEGRITY_BYTES)
+            .await;
+        let (bytes, truncated) = match read_res {
+            Ok(v) => v,
+            Err(e) => {
+                if created_new {
+                    let _ = sftp.close_sftp_session(&sftp_id);
+                }
+                return Err(e);
+            }
+        };
+        if truncated {
+            if created_new {
+                let _ = sftp.close_sftp_session(&sftp_id);
+            }
+            return Err(FlipError::InvalidArgument(format!(
+                "Remote backup '{backup}' exceeds {MAX_SAFE_INTEGRITY_BYTES} B safety limit"
+            )));
+        }
+
+        let observed_sha = sha256_hex_bytes(&bytes);
+        if let Some(ref expected) = req.expected_backup_sha256 {
+            let exp = expected.trim().to_ascii_lowercase();
+            if !exp.is_empty() && exp != observed_sha {
+                if created_new {
+                    let _ = sftp.close_sftp_session(&sftp_id);
+                }
+                return Err(FlipError::PolicyDenied {
+                    code: "BACKUP_INTEGRITY_MISMATCH".into(),
+                    stage: "backup_restore".into(),
+                    message: format!(
+                        "Remote backup SHA-256 ({observed_sha}) does not match expected ({exp})"
+                    ),
+                });
+            }
+        }
+
+        let write_opts = SftpSafeWriteOptions {
+            conflict_policy: SftpConflictPolicy::Overwrite,
+            allow_non_atomic_fallback: false,
+            allow_ownership_change: false,
+            caller: SftpWriteCaller::InteractiveGui,
+            environment_override: Some(gov.environment.into()),
+            expected_orig_mtime: None,
+            expected_orig_size: None,
+            expected_orig_sha256: None,
+            expect_not_exists: false,
+            local_backup_data_dir: None,
+            create_remote_backup: true,
+            max_remote_backups: 5,
+            follow_symlink_to_real_target: true,
+            verify_after_replace: true,
+        };
+        let write_res = sftp
+            .safe_write_remote_bytes_for_cluster_task(
+                &sftp_id,
+                target,
+                &bytes,
+                write_opts,
+                req.confirmed_protected,
+            )
+            .await;
+        if created_new {
+            let _ = sftp.close_sftp_session(&sftp_id);
+        }
+        let outcome = write_res?;
+        Ok(RemoteBackupRestoreResult {
+            host_id: host.id,
+            host_label: host.label,
+            target_path: target.to_string(),
+            resolved_path: outcome.resolved_path,
+            backup_path: backup.to_string(),
+            restored_sha256: observed_sha,
+            bytes_written: outcome.new_size,
+            pre_restore_backup_path: outcome.remote_backup_path,
         })
     }
 
@@ -3002,8 +3554,10 @@ async fn apply_and_verify_prepared_host(
             written_sha256: written_sha256.clone(),
             written_size: write_outcome.new_size,
             written_mtime: write_outcome.new_mtime,
+            original_size_bytes: prep.original_bytes.len(),
             backup_path: saved_backup_path.clone(),
             original_bytes: prep.original_bytes,
+            has_in_memory_bytes: true,
             rolled_back: false,
             rolled_back_at: None,
         })
@@ -3195,4 +3749,178 @@ async fn run_patch_verify_command(
     }
 
     out
+}
+
+fn split_remote_parent_and_basename(path: &str) -> FlipResult<(String, String)> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || !trimmed.starts_with('/') || trimmed.contains('\0') {
+        return Err(FlipError::InvalidArgument(
+            "remote path must be a non-empty absolute path".into(),
+        ));
+    }
+    if trimmed.split('/').any(|seg| seg == "..") {
+        return Err(FlipError::InvalidArgument(
+            "remote path must not contain '..' segments".into(),
+        ));
+    }
+    let clean = trimmed.trim_end_matches('/');
+    if clean.is_empty() {
+        return Err(FlipError::InvalidArgument(
+            "remote path cannot be root '/'".into(),
+        ));
+    }
+    let (parent, base) = match clean.rsplit_once('/') {
+        Some(("", name)) => ("/".to_string(), name.to_string()),
+        Some((p, name)) => (p.to_string(), name.to_string()),
+        None => ("/".to_string(), clean.to_string()),
+    };
+    if base.is_empty() || base == "." || base == ".." {
+        return Err(FlipError::InvalidArgument(
+            "remote path basename is invalid".into(),
+        ));
+    }
+    Ok((parent, base))
+}
+
+/// Validates that `backup_path` is a genuine hidden `.flip-bak.<basename>.*` sibling of `target_path`.
+pub fn validate_remote_backup_matches_target(target_path: &str, backup_path: &str) -> FlipResult<()> {
+    let (t_parent, t_base) = split_remote_parent_and_basename(target_path)?;
+    let (b_parent, b_base) = split_remote_parent_and_basename(backup_path)?;
+    if t_parent != b_parent {
+        return Err(FlipError::InvalidArgument(
+            "backup file must reside in the same directory as target file".into(),
+        ));
+    }
+    let expected_prefix = format!(".flip-bak.{t_base}.");
+    if !b_base.starts_with(&expected_prefix) || b_base.len() <= expected_prefix.len() {
+        return Err(FlipError::InvalidArgument(format!(
+            "backup filename '{b_base}' does not match expected '{expected_prefix}*'"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keychain::InMemoryKeychain;
+    use crate::paths::FlipPaths;
+
+    #[test]
+    fn remote_backup_path_validator_enforces_same_dir_and_prefix() {
+        validate_remote_backup_matches_target(
+            "/etc/nginx/nginx.conf",
+            "/etc/nginx/.flip-bak.nginx.conf.1735100000.abcd1234",
+        )
+        .unwrap();
+
+        assert!(
+            validate_remote_backup_matches_target(
+                "/etc/nginx/nginx.conf",
+                "/tmp/.flip-bak.nginx.conf.1735100000.abcd1234",
+            )
+            .is_err()
+        );
+        assert!(
+            validate_remote_backup_matches_target(
+                "/etc/nginx/nginx.conf",
+                "/etc/nginx/.flip-bak.other.conf.1735100000.abcd1234",
+            )
+            .is_err()
+        );
+        assert!(
+            validate_remote_backup_matches_target(
+                "/etc/nginx/nginx.conf",
+                "/etc/nginx/../.flip-bak.nginx.conf.1735100000.abcd1234",
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn persisted_rollback_index_survives_restart_with_zero_raw_bytes_in_sqlite() {
+        let dir = std::env::temp_dir().join(format!("flip-rb-persist-{}", new_uuid_v7()));
+        let paths = FlipPaths::from_data_dir(dir.clone());
+        let kc: Arc<dyn crate::keychain::KeychainBackend> = Arc::new(InMemoryKeychain::default());
+        let store = Arc::new(Store::open(&paths, Arc::clone(&kc)).unwrap());
+
+        let secret_sentinel = b"UNIQUE_ORIGINAL_CONFIG_PAYLOAD_NEVER_IN_SQLITE_9999";
+        let mgr1 = ClusterPatchManager::default();
+        mgr1.attach_store(Arc::clone(&store));
+
+        let entry = RollbackHostEntry {
+            host_id: "host-1".into(),
+            host_label: "web-01".into(),
+            environment: HostEnvironment::Prod,
+            connection_identity: ConnectionIdentitySnapshot {
+                host_id: Some("host-1".into()),
+                address: Some("10.0.0.1".into()),
+                port: Some(22),
+                username: Some("ops".into()),
+                identity_id: None,
+                ssh_key_id: None,
+                host_key_alias: None,
+                strict_host_key_checking: true,
+                host_chain_id: None,
+                chain_hops: vec![],
+                proxy_type: None,
+                proxy_host: None,
+                proxy_port: None,
+                proxy_username: None,
+                proxy_command: None,
+                session_id: None,
+                ssh_generation: None,
+                identity_hash: "hash-1".into(),
+            },
+            resolved_path: "/etc/nginx/nginx.conf".into(),
+            original_sha256: sha256_hex_bytes(secret_sentinel),
+            written_sha256: sha256_hex_bytes(b"new-content"),
+            written_size: 11,
+            written_mtime: Some(1700000000),
+            original_size_bytes: secret_sentinel.len(),
+            backup_path: Some("/etc/nginx/.flip-bak.nginx.conf.1700000001.deadbeef".into()),
+            original_bytes: secret_sentinel.to_vec(),
+            has_in_memory_bytes: true,
+            rolled_back: false,
+            rolled_back_at: None,
+        };
+
+        let rb_id = mgr1
+            .commit_rollback_batch(
+                None,
+                "task-1".into(),
+                "main".into(),
+                RollbackInitiator::HumanGui {
+                    owner_window: "main".into(),
+                },
+                "/etc/nginx/nginx.conf".into(),
+                vec![entry],
+            )
+            .expect("rollback id");
+
+        let live = mgr1.list_rollbacks_for_window("main");
+        assert_eq!(live.len(), 1);
+        assert!(live[0].has_in_memory_bytes);
+        assert!(live[0].persisted);
+
+        // Verify zero raw file bytes leaked into SQLite
+        let db_bytes = std::fs::read(&paths.db_path).unwrap();
+        assert!(!db_bytes.windows(secret_sentinel.len()).any(|w| w == secret_sentinel));
+
+        // Simulate app restart with a brand new ClusterPatchManager hydrated from the same Store
+        let mgr2 = ClusterPatchManager::default();
+        mgr2.attach_store(Arc::clone(&store));
+        let hydrated = mgr2.list_rollbacks_for_window("main");
+        assert_eq!(hydrated.len(), 1);
+        assert_eq!(hydrated[0].rollback_id, rb_id);
+        assert!(!hydrated[0].has_in_memory_bytes);
+        assert!(hydrated[0].persisted);
+        assert_eq!(hydrated[0].remaining_rollbackable_count, 1);
+        assert_eq!(
+            hydrated[0].hosts[0].backup_path.as_deref(),
+            Some("/etc/nginx/.flip-bak.nginx.conf.1700000001.deadbeef")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

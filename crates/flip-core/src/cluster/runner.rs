@@ -35,6 +35,8 @@ use crate::store::{Store, new_uuid_v7, now_iso_utc};
 
 pub const DEFAULT_CLUSTER_CONCURRENCY: usize = 8;
 pub const MAX_CLUSTER_CONCURRENCY: usize = 24;
+/// Maximum number of hosts allowed in a single cluster command/health/patch batch (v0.7.x).
+pub const MAX_CLUSTER_BATCH_HOSTS: usize = 100;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -131,6 +133,12 @@ impl ClusterManager {
 
     pub fn patches(&self) -> Arc<ClusterPatchManager> {
         Arc::clone(&self.patches)
+    }
+
+    /// Attach persistent SQLite store so cluster rollback indexes survive app restarts
+    /// and can recover from remote `.flip-bak.*` backups.
+    pub fn attach_store(&self, store: Arc<Store>) {
+        self.patches.attach_store(store);
     }
 
     pub fn subscribe_progress(&self) -> broadcast::Receiver<ClusterTaskProgressEvent> {

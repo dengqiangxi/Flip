@@ -1,12 +1,17 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
   CheckCircle2,
   FileCode2,
+  HardDrive,
+  Plus,
   RefreshCw,
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
+  Trash2,
   X,
 } from 'lucide-react';
 import type {
@@ -16,6 +21,8 @@ import type {
   ManualRollbackReport,
   PendingVerifyRecord,
   PreparedPatchPreview,
+  RemoteBackupFileInfo,
+  RemoteBackupRestoreResult,
   RollbackBatchSummary,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
@@ -23,13 +30,33 @@ import {
   clusterDiscardPreparedPatch,
   clusterExecutePatch,
   clusterListPendingVerifies,
+  clusterListRemoteBackups,
   clusterListRollbacks,
   clusterPreparePatch,
+  clusterRestoreRemoteBackup,
   clusterRollbackPatch,
   clusterVerifyUnknownPatch,
 } from '../lib/ipc';
 import { getManualRollbackStatusMeta, getPatchStatusMeta } from '../lib/clusterHelpers';
+import { RichDiffViewer } from './RichDiffViewer';
 import { InlineBanner } from './ui/Controls';
+
+interface PatchHunkDraft {
+  id: string;
+  oldText: string;
+  newText: string;
+  replaceAll: boolean;
+}
+
+let nextHunkDraftId = 1;
+function createHunkDraft(): PatchHunkDraft {
+  return {
+    id: `hunk-${nextHunkDraftId++}`,
+    oldText: '',
+    newText: '',
+    replaceAll: false,
+  };
+}
 
 interface ClusterPatchTabProps {
   isActive?: boolean;
@@ -72,9 +99,7 @@ export const ClusterPatchTab: React.FC<ClusterPatchTabProps> = ({
 }) => {
   const [remotePath, setRemotePath] = useState('/etc/nginx/nginx.conf');
   const [patchMode, setPatchMode] = useState<'hunks' | 'full_content'>('hunks');
-  const [oldText, setOldText] = useState('');
-  const [newText, setNewText] = useState('');
-  const [replaceAll, setReplaceAll] = useState(false);
+  const [hunks, setHunks] = useState<PatchHunkDraft[]>(() => [createHunkDraft()]);
   const [fullContent, setFullContent] = useState('');
   const [strategy, setStrategy] = useState<ClusterStrategy>('canary');
   const [failFast, setFailFast] = useState(true);
@@ -99,6 +124,12 @@ export const ClusterPatchTab: React.FC<ClusterPatchTabProps> = ({
   const [confirmRollbackId, setConfirmRollbackId] = useState<string | null>(null);
   const [lastRollbackReport, setLastRollbackReport] = useState<ManualRollbackReport | null>(null);
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
+  const [backupHostId, setBackupHostId] = useState<string>('');
+  const [scanningBackups, setScanningBackups] = useState(false);
+  const [remoteBackups, setRemoteBackups] = useState<RemoteBackupFileInfo[] | null>(null);
+  const [restoringBackupPath, setRestoringBackupPath] = useState<string | null>(null);
+  const [confirmRestorePath, setConfirmRestorePath] = useState<string | null>(null);
+  const [lastRestoreResult, setLastRestoreResult] = useState<RemoteBackupRestoreResult | null>(null);
   const preparedIdRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -144,7 +175,74 @@ export const ClusterPatchTab: React.FC<ClusterPatchTabProps> = ({
     targetMode !== 'sessions' &&
     resolvedHosts.length > 0 &&
     remotePath.trim().length > 0 &&
-    (patchMode === 'hunks' ? oldText.length > 0 : fullContent.length > 0);
+    (patchMode === 'hunks'
+      ? hunks.length > 0 && hunks.every((h) => h.oldText.length > 0)
+      : fullContent.length > 0);
+
+  const effectiveBackupHostId =
+    backupHostId && resolvedHosts.some((h) => h.id === backupHostId)
+      ? backupHostId
+      : (resolvedHosts[0]?.id ?? '');
+
+  const updateHunk = (id: string, patch: Partial<PatchHunkDraft>) => {
+    setHunks((prev) => prev.map((h) => (h.id === id ? { ...h, ...patch } : h)));
+  };
+
+  const moveHunk = (index: number, delta: -1 | 1) => {
+    setHunks((prev) => {
+      const nextIdx = index + delta;
+      if (nextIdx < 0 || nextIdx >= prev.length) return prev;
+      const copy = [...prev];
+      const [item] = copy.splice(index, 1);
+      copy.splice(nextIdx, 0, item);
+      return copy;
+    });
+  };
+
+  const handleScanBackups = async () => {
+    if (!effectiveBackupHostId || !remotePath.trim() || scanningBackups) return;
+    setScanningBackups(true);
+    setPatchError(null);
+    setConfirmRestorePath(null);
+    setLastRestoreResult(null);
+    try {
+      const list = await clusterListRemoteBackups(
+        effectiveBackupHostId,
+        remotePath.trim(),
+        acceptNewHostKeys,
+      );
+      setRemoteBackups(list);
+    } catch (err) {
+      setPatchError(extractErr(err));
+    } finally {
+      setScanningBackups(false);
+    }
+  };
+
+  const handleRestoreBackup = async (item: RemoteBackupFileInfo) => {
+    if (restoringBackupPath) return;
+    setConfirmRestorePath(null);
+    setRestoringBackupPath(item.backupPath);
+    setPatchError(null);
+    try {
+      const res = await clusterRestoreRemoteBackup({
+        hostId: item.hostId,
+        targetPath: item.targetPath,
+        backupPath: item.backupPath,
+        acceptNewHostKeys,
+        confirmedProtected: true,
+      });
+      setLastRestoreResult(res);
+      onNotify?.(
+        `Restored ${res.hostLabel}:${res.resolvedPath} (${formatBytes(res.bytesWritten)})`,
+        'ok',
+      );
+    } catch (err) {
+      setPatchError(extractErr(err));
+    } finally {
+      setRestoringBackupPath(null);
+    }
+  };
 
   const preparedProdHosts = prepared
     ? prepared.readyHosts.filter((h) => h.environment === 'prod')
@@ -174,7 +272,14 @@ export const ClusterPatchTab: React.FC<ClusterPatchTabProps> = ({
         remotePath: remotePath.trim(),
         patchSpec:
           patchMode === 'hunks'
-            ? { kind: 'hunks', hunks: [{ oldText, newText, replaceAll }] }
+            ? {
+                kind: 'hunks',
+                hunks: hunks.map((h) => ({
+                  oldText: h.oldText,
+                  newText: h.newText,
+                  replaceAll: h.replaceAll,
+                })),
+              }
             : { kind: 'full_content', content: fullContent },
         strategy,
         failFast,
@@ -329,26 +434,108 @@ export const ClusterPatchTab: React.FC<ClusterPatchTabProps> = ({
         </div>
 
         {patchMode === 'hunks' ? (
-          <div className="cluster-patch-grid">
-            <div className="cluster-patch-col">
-              <div className="cell-sub">{t('cluster.patchOldText')}</div>
-              <textarea
-                className="cluster-cmd-input"
-                rows={4}
-                value={oldText}
-                onChange={(e) => setOldText(e.target.value)}
-                placeholder="keepalive_timeout 30;"
-              />
-            </div>
-            <div className="cluster-patch-col">
-              <div className="cell-sub">{t('cluster.patchNewText')}</div>
-              <textarea
-                className="cluster-cmd-input"
-                rows={4}
-                value={newText}
-                onChange={(e) => setNewText(e.target.value)}
-                placeholder="keepalive_timeout 65;"
-              />
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            {hunks.map((hunk, idx) => (
+              <div
+                key={hunk.id}
+                style={{
+                  border: '1px solid var(--ui-border)',
+                  borderRadius: 8,
+                  padding: 10,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 8,
+                }}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                  }}
+                >
+                  <span className="cluster-pill tone-info">Hunk #{idx + 1}</span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <label className="cluster-check">
+                      <input
+                        type="checkbox"
+                        checked={hunk.replaceAll}
+                        onChange={(e) => updateHunk(hunk.id, { replaceAll: e.target.checked })}
+                      />
+                      <span>{t('cluster.patchReplaceAll')}</span>
+                    </label>
+                    {hunks.length > 1 && (
+                      <>
+                        <button
+                          type="button"
+                          className="btn-ghost btn-xs"
+                          disabled={idx === 0}
+                          title="Move hunk up"
+                          aria-label={`Move Hunk #${idx + 1} up`}
+                          onClick={() => moveHunk(idx, -1)}
+                        >
+                          <ArrowUp size={11} />
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-ghost btn-xs"
+                          disabled={idx === hunks.length - 1}
+                          title="Move hunk down"
+                          aria-label={`Move Hunk #${idx + 1} down`}
+                          onClick={() => moveHunk(idx, 1)}
+                        >
+                          <ArrowDown size={11} />
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-ghost btn-xs"
+                          title={t('cluster.patchRemoveHunk')}
+                          aria-label={`${t('cluster.patchRemoveHunk')} Hunk #${idx + 1}`}
+                          onClick={() => setHunks((prev) => prev.filter((item) => item.id !== hunk.id))}
+                        >
+                          <Trash2 size={11} />
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+                <div className="cluster-patch-grid">
+                  <div className="cluster-patch-col">
+                    <div className="cell-sub">{t('cluster.patchOldText')}</div>
+                    <textarea
+                      className="cluster-cmd-input"
+                      aria-label={`${t('cluster.patchOldText')} #${idx + 1}`}
+                      rows={3}
+                      value={hunk.oldText}
+                      onChange={(e) => updateHunk(hunk.id, { oldText: e.target.value })}
+                      placeholder="keepalive_timeout 30;"
+                    />
+                  </div>
+                  <div className="cluster-patch-col">
+                    <div className="cell-sub">{t('cluster.patchNewText')}</div>
+                    <textarea
+                      className="cluster-cmd-input"
+                      aria-label={`${t('cluster.patchNewText')} #${idx + 1}`}
+                      rows={3}
+                      value={hunk.newText}
+                      onChange={(e) => updateHunk(hunk.id, { newText: e.target.value })}
+                      placeholder="keepalive_timeout 65;"
+                    />
+                  </div>
+                </div>
+              </div>
+            ))}
+            <div>
+              <button
+                type="button"
+                className="btn-secondary btn-xs"
+                onClick={() => setHunks((prev) => [...prev, createHunkDraft()])}
+                style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+              >
+                <Plus size={12} />
+                <span>{t('cluster.patchAddHunk')}</span>
+              </button>
             </div>
           </div>
         ) : (
@@ -390,16 +577,6 @@ export const ClusterPatchTab: React.FC<ClusterPatchTabProps> = ({
             placeholder={t('cluster.patchVerifyCmd')}
           />
 
-          {patchMode === 'hunks' && (
-            <label className="cluster-check">
-              <input
-                type="checkbox"
-                checked={replaceAll}
-                onChange={(e) => setReplaceAll(e.target.checked)}
-              />
-              <span>{t('cluster.patchReplaceAll')}</span>
-            </label>
-          )}
           <label className="cluster-check">
             <input
               type="checkbox"
@@ -589,7 +766,7 @@ export const ClusterPatchTab: React.FC<ClusterPatchTabProps> = ({
                     ))}
                   </div>
                 </div>
-                <pre className="cluster-pre">{g.diff}</pre>
+                <RichDiffViewer diffText={g.diff} t={t} maxHeight={320} />
               </div>
             ))}
           </div>
@@ -779,6 +956,11 @@ export const ClusterPatchTab: React.FC<ClusterPatchTabProps> = ({
                     <span className="cluster-pill tone-info">
                       {b.remainingRollbackableCount}/{b.hostCount} rollbackable
                     </span>
+                    <span className="cluster-pill tone-muted">
+                      {b.hasInMemoryBytes
+                        ? t('cluster.patchRollbackSourceMem')
+                        : t('cluster.patchRollbackSourceBak')}
+                    </span>
                     <span className="cell-sub">{formatBytes(b.totalBytes)}</span>
                     <span className="cell-sub">{b.createdAt.slice(11, 19)}</span>
                   </div>
@@ -837,6 +1019,126 @@ export const ClusterPatchTab: React.FC<ClusterPatchTabProps> = ({
               </div>
             ))}
           </div>
+        </div>
+      )}
+
+      {/* REMOTE .flip-bak.* BACKUP DISCOVERY & VERIFIED RESTORE */}
+      {targetMode !== 'sessions' && resolvedHosts.length > 0 && (
+        <div className="cluster-host-card">
+          <div className="host-card-head">
+            <div className="cell-host">
+              <HardDrive size={14} />
+              <strong>{t('cluster.patchBackupRecoveryTitle')}</strong>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <select
+                className="ui-select ui-select-sm"
+                aria-label="Backup host selector"
+                value={effectiveBackupHostId}
+                onChange={(e) => {
+                  setBackupHostId(e.target.value);
+                  setRemoteBackups(null);
+                  setConfirmRestorePath(null);
+                }}
+              >
+                {resolvedHosts.map((h) => (
+                  <option key={h.id} value={h.id}>
+                    {h.label} ({h.address})
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className="btn-secondary btn-xs"
+                disabled={scanningBackups || !effectiveBackupHostId || !remotePath.trim()}
+                onClick={() => void handleScanBackups()}
+                style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+              >
+                <RefreshCw size={11} className={scanningBackups ? 'spin' : ''} />
+                <span>{t('cluster.patchScanBackups')}</span>
+              </button>
+            </div>
+          </div>
+
+          {lastRestoreResult && (
+            <div className="cluster-info-note">
+              <strong>
+                Restored {lastRestoreResult.hostLabel}:{lastRestoreResult.resolvedPath}
+              </strong>{' '}
+              ({formatBytes(lastRestoreResult.bytesWritten)}, SHA-256:{' '}
+              <code className="mono">{lastRestoreResult.restoredSha256.slice(0, 12)}…</code>
+              {lastRestoreResult.preRestoreBackupPath
+                ? `, pre-restore backup: ${lastRestoreResult.preRestoreBackupPath}`
+                : ''}
+              )
+            </div>
+          )}
+
+          {remoteBackups !== null && (
+            remoteBackups.length === 0 ? (
+              <div className="muted-text" style={{ padding: '6px 2px', fontSize: 12 }}>
+                {t('cluster.patchNoBackups')}
+              </div>
+            ) : (
+              <div className="cluster-table-wrap">
+                <table className="cluster-table">
+                  <thead>
+                    <tr>
+                      <th>Backup File</th>
+                      <th>Size</th>
+                      <th>Modified</th>
+                      <th aria-label="Actions" />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {remoteBackups.map((bk) => (
+                      <tr key={bk.backupPath}>
+                        <td className="mono cell-trunc" title={bk.backupPath}>
+                          {bk.fileName}
+                        </td>
+                        <td className="mono cell-sub">{formatBytes(bk.sizeBytes)}</td>
+                        <td className="mono cell-sub">
+                          {bk.mtime ? new Date(bk.mtime * 1000).toLocaleString() : '-'}
+                        </td>
+                        <td>
+                          {confirmRestorePath === bk.backupPath ? (
+                            <div style={{ display: 'inline-flex', gap: 6 }}>
+                              <button
+                                type="button"
+                                className="btn-danger btn-xs"
+                                disabled={restoringBackupPath === bk.backupPath}
+                                onClick={() => void handleRestoreBackup(bk)}
+                              >
+                                <RotateCcw size={11} />
+                                <span>{t('cluster.patchRestoreBackup')}</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-ghost btn-xs"
+                                onClick={() => setConfirmRestorePath(null)}
+                              >
+                                {t('cluster.confirmCancel')}
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn-secondary btn-xs"
+                              disabled={restoringBackupPath !== null}
+                              onClick={() => setConfirmRestorePath(bk.backupPath)}
+                            >
+                              <RotateCcw size={11} />
+                              <span>{t('cluster.patchRestoreBackup')}</span>
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )
+          )}
         </div>
       )}
     </div>

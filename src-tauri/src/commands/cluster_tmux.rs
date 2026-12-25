@@ -99,8 +99,8 @@ fn resolve_cluster_hosts_for_gui(
         all_hosts
     };
 
-    if selected.len() > MAX_CLUSTER_CONCURRENCY {
-        selected.truncate(MAX_CLUSTER_CONCURRENCY);
+    if selected.len() > MAX_CLUSTER_BATCH_HOSTS {
+        selected.truncate(MAX_CLUSTER_BATCH_HOSTS);
     }
     Ok(selected)
 }
@@ -119,7 +119,7 @@ pub async fn cluster_health_check_cmd(
     let frozen_set = if let Some(ref sids) = req.session_ids
         && !sids.is_empty()
     {
-        let capped: Vec<String> = sids.iter().take(MAX_CLUSTER_CONCURRENCY).cloned().collect();
+        let capped: Vec<String> = sids.iter().take(MAX_CLUSTER_BATCH_HOSTS).cloned().collect();
         FrozenTargetSet::from_sessions(&state.store, &state.sessions, &capped).map_err(map_err)?
     } else {
         let hosts = resolve_cluster_hosts_for_gui(
@@ -182,7 +182,7 @@ pub async fn cluster_run_task_cmd(
         .filter(|s| !s.is_empty());
 
     let frozen_set = if let Some(sids) = explicit_sessions {
-        let capped: Vec<String> = sids.iter().take(MAX_CLUSTER_CONCURRENCY).cloned().collect();
+        let capped: Vec<String> = sids.iter().take(MAX_CLUSTER_BATCH_HOSTS).cloned().collect();
         FrozenTargetSet::from_sessions(&state.store, &state.sessions, &capped).map_err(map_err)?
     } else {
         let hosts = resolve_cluster_hosts_for_gui(
@@ -617,6 +617,46 @@ pub struct ClusterTakeoverMcpRollbackCmdInput {
 }
 
 /// GUI-only listing of active run-scoped MCP rollback batches for AI Ops Center (v0.5.0 P1-6).
+#[tauri::command]
+pub async fn cluster_list_remote_backups_cmd(
+    host_id: String,
+    remote_path: String,
+    accept_new_host_keys: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<Vec<RemoteBackupFileInfo>, FlipErrorPayload> {
+    state
+        .cluster
+        .patches()
+        .list_remote_backups_for_host(
+            Arc::clone(&state.store),
+            Arc::clone(&state.sessions),
+            Arc::clone(&state.sftp),
+            &host_id,
+            &remote_path,
+            accept_new_host_keys.unwrap_or(false),
+        )
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn cluster_restore_remote_backup_cmd(
+    req: RemoteBackupRestoreRequest,
+    state: State<'_, AppState>,
+) -> Result<RemoteBackupRestoreResult, FlipErrorPayload> {
+    state
+        .cluster
+        .patches()
+        .restore_remote_backup_for_host(
+            Arc::clone(&state.store),
+            Arc::clone(&state.sessions),
+            Arc::clone(&state.sftp),
+            req,
+        )
+        .await
+        .map_err(map_err)
+}
+
 #[tauri::command]
 pub fn cluster_list_mcp_rollbacks_cmd(state: State<'_, AppState>) -> Vec<RollbackBatchSummary> {
     state.cluster.patches().list_mcp_rollbacks()

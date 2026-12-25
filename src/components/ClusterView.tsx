@@ -68,7 +68,7 @@ import { ClusterPatchTab } from './ClusterPatchTab';
 import { InlineBanner } from './ui/Controls';
 import { inferHostEnv } from './Sidebar';
 
-export const MAX_CLUSTER_TARGETS = 24;
+export const MAX_CLUSTER_TARGETS = 100;
 
 export interface ClusterWorkbenchInitialDraft {
   command?: string;

@@ -35,6 +35,9 @@ import type {
   ManualRollbackReport,
   PendingVerifyRecord,
   PreparedPatchPreview,
+  RemoteBackupFileInfo,
+  RemoteBackupRestoreRequest,
+  RemoteBackupRestoreResult,
   RollbackBatchSummary,
   CommandBlock,
   CommandBlockDetail,
@@ -1910,6 +1913,24 @@ export function clusterListPendingVerifies(): Promise<PendingVerifyRecord[]> {
 
 export function clusterVerifyUnknownPatch(verifyId: string): Promise<PendingVerifyRecord> {
   return invoke<PendingVerifyRecord>('cluster_verify_unknown_patch_cmd', { verifyId });
+}
+
+export function clusterListRemoteBackups(
+  hostId: string,
+  remotePath: string,
+  acceptNewHostKeys = false,
+): Promise<RemoteBackupFileInfo[]> {
+  return invoke<RemoteBackupFileInfo[]>('cluster_list_remote_backups_cmd', {
+    hostId,
+    remotePath,
+    acceptNewHostKeys,
+  });
+}
+
+export function clusterRestoreRemoteBackup(
+  req: RemoteBackupRestoreRequest,
+): Promise<RemoteBackupRestoreResult> {
+  return invoke<RemoteBackupRestoreResult>('cluster_restore_remote_backup_cmd', { req });
 }
 
 export function clusterListMcpRollbacks(): Promise<RollbackBatchSummary[]> {

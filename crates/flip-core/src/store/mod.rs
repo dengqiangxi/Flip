@@ -1004,6 +1004,43 @@ impl Store {
                 .map_err(|e| FlipError::Storage(format!("schema v9 commit failed: {e}")))?;
         }
 
+        // Schema v10: persisted metadata-only cluster rollback index (no raw file bytes!)
+        let has_v10: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 10)",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        if !has_v10 {
+            let tx = conn
+                .transaction()
+                .map_err(|e| FlipError::Storage(format!("schema v10 begin failed: {e}")))?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS cluster_rollback_batches (
+                     rollback_id TEXT PRIMARY KEY,
+                     task_id TEXT NOT NULL,
+                     owner_window TEXT NOT NULL,
+                     initiated_by_json TEXT NOT NULL,
+                     created_at TEXT NOT NULL,
+                     expires_at_ms INTEGER NOT NULL,
+                     remote_path TEXT NOT NULL,
+                     total_bytes INTEGER NOT NULL DEFAULT 0,
+                     hosts_json TEXT NOT NULL DEFAULT '[]'
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_cluster_rollback_created
+                     ON cluster_rollback_batches(created_at DESC);",
+            )
+            .map_err(|e| FlipError::Storage(format!("schema v10 cluster_rollback_batches failed: {e}")))?;
+            tx.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (10, ?1)",
+                params![now_iso_utc()],
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+            tx.commit()
+                .map_err(|e| FlipError::Storage(format!("schema v10 commit failed: {e}")))?;
+        }
+
         Ok(fresh_install)
     }
 
@@ -1725,6 +1762,118 @@ impl Store {
         )
         .map_err(|e| FlipError::Storage(e.to_string()))
     }
+
+    pub fn upsert_cluster_rollback_batch(
+        &self,
+        row: &PersistedClusterRollbackBatch,
+    ) -> FlipResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO cluster_rollback_batches (
+                 rollback_id, task_id, owner_window, initiated_by_json,
+                 created_at, expires_at_ms, remote_path, total_bytes, hosts_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(rollback_id) DO UPDATE SET
+                 expires_at_ms = excluded.expires_at_ms,
+                 total_bytes = excluded.total_bytes,
+                 hosts_json = excluded.hosts_json",
+            params![
+                row.rollback_id,
+                row.task_id,
+                row.owner_window,
+                row.initiated_by_json,
+                row.created_at,
+                row.expires_at_ms as i64,
+                row.remote_path,
+                row.total_bytes as i64,
+                row.hosts_json,
+            ],
+        )
+        .map_err(|e| FlipError::Storage(format!("upsert cluster rollback batch failed: {e}")))?;
+        // Keep persisted index bounded to the most recent 128 batches.
+        let _ = conn.execute(
+            "DELETE FROM cluster_rollback_batches
+             WHERE rollback_id NOT IN (
+                 SELECT rollback_id FROM cluster_rollback_batches
+                 ORDER BY created_at DESC LIMIT 128
+             )",
+            [],
+        );
+        Ok(())
+    }
+
+    pub fn update_cluster_rollback_hosts_json(
+        &self,
+        rollback_id: &str,
+        hosts_json: &str,
+    ) -> FlipResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE cluster_rollback_batches SET hosts_json = ?2 WHERE rollback_id = ?1",
+            params![rollback_id, hosts_json],
+        )
+        .map_err(|e| FlipError::Storage(format!("update cluster rollback hosts failed: {e}")))?;
+        Ok(())
+    }
+
+    pub fn list_cluster_rollback_batches(
+        &self,
+        limit: usize,
+    ) -> FlipResult<Vec<PersistedClusterRollbackBatch>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT rollback_id, task_id, owner_window, initiated_by_json,
+                        created_at, expires_at_ms, remote_path, total_bytes, hosts_json
+                 FROM cluster_rollback_batches
+                 ORDER BY created_at ASC
+                 LIMIT ?1",
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![limit.clamp(1, 256) as i64], |r| {
+                Ok(PersistedClusterRollbackBatch {
+                    rollback_id: r.get(0)?,
+                    task_id: r.get(1)?,
+                    owner_window: r.get(2)?,
+                    initiated_by_json: r.get(3)?,
+                    created_at: r.get(4)?,
+                    expires_at_ms: r.get::<_, i64>(5)?.max(0) as u64,
+                    remote_path: r.get(6)?,
+                    total_bytes: r.get::<_, i64>(7)?.max(0) as usize,
+                    hosts_json: r.get(8)?,
+                })
+            })
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item.map_err(|e| FlipError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_cluster_rollback_batch(&self, rollback_id: &str) -> FlipResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM cluster_rollback_batches WHERE rollback_id = ?1",
+            params![rollback_id],
+        )
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersistedClusterRollbackBatch {
+    pub rollback_id: String,
+    pub task_id: String,
+    pub owner_window: String,
+    pub initiated_by_json: String,
+    pub created_at: String,
+    pub expires_at_ms: u64,
+    pub remote_path: String,
+    pub total_bytes: usize,
+    pub hosts_json: String,
 }
 
 #[cfg(test)]

@@ -211,6 +211,11 @@ const DTO_PAIRS = [
   { rust: 'AiConnectionTestResult', ts: 'AiConnectionTestResult' },
   { rust: 'UpdateDownloadProgress', ts: 'UpdateDownloadProgress' },
   { rust: 'UpdateInstallResult', ts: 'UpdateInstallResult' },
+  { rust: 'RollbackHostSummary', ts: 'RollbackHostSummary' },
+  { rust: 'RollbackBatchSummary', ts: 'RollbackBatchSummary' },
+  { rust: 'RemoteBackupFileInfo', ts: 'RemoteBackupFileInfo' },
+  { rust: 'RemoteBackupRestoreRequest', ts: 'RemoteBackupRestoreRequest' },
+  { rust: 'RemoteBackupRestoreResult', ts: 'RemoteBackupRestoreResult' },
 ];
 
 for (const pair of DTO_PAIRS) {
