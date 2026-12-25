@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { RefreshCw, ShieldCheck, Sparkles, Wrench } from 'lucide-react';
+import { Plus, RefreshCw, ShieldCheck, Sparkles, Trash2, Wifi, Wrench } from 'lucide-react';
 import type {
+  AiConnectionTestResult,
   AiProvider,
+  AiProviderProfile,
   AiSettings,
   AiStatus,
   AppSettings,
@@ -13,6 +15,7 @@ import {
   aiClearApiKey,
   aiGetStatus,
   aiSetApiKey,
+  aiTestConnection,
   mcpListExternalTools,
 } from '../lib/ipc';
 import { FormField, Segmented, Switch } from './ui/Controls';
@@ -25,6 +28,8 @@ export const DEFAULT_AI_SETTINGS: AiSettings = {
   model: 'gpt-4o-mini',
   apiKeySecretName: 'FLIP_AI_API_KEY',
   enableExternalMcpTools: false,
+  profiles: [],
+  activeProfileId: null,
 };
 
 const PROVIDER_DEFAULTS: Record<AiProvider, { baseUrl: string; model: string }> = {
@@ -49,21 +54,35 @@ export const AiSettingsPanel: React.FC<AiSettingsPanelProps> = ({
     ...DEFAULT_AI_SETTINGS,
     ...(draft.ai ?? {}),
   };
+  const profiles: AiProviderProfile[] = aiCfg.profiles ?? [];
+  const activeProfile: AiProviderProfile | null =
+    (aiCfg.activeProfileId
+      ? profiles.find((p) => p.id === aiCfg.activeProfileId)
+      : null) ?? null;
 
-  const [localBaseUrl, setLocalBaseUrl] = useState(aiCfg.baseUrl);
-  const [localModel, setLocalModel] = useState(aiCfg.model);
+  const effectiveProvider: AiProvider = (activeProfile?.provider ?? aiCfg.provider) as AiProvider;
+  const effectiveBaseUrl = activeProfile?.baseUrl ?? aiCfg.baseUrl;
+  const effectiveModel = activeProfile?.model ?? aiCfg.model;
+
+  const [localProfileName, setLocalProfileName] = useState(activeProfile?.name ?? '');
+  const [localBaseUrl, setLocalBaseUrl] = useState(effectiveBaseUrl);
+  const [localModel, setLocalModel] = useState(effectiveModel);
   const [status, setStatus] = useState<AiStatus | null>(null);
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [busy, setBusy] = useState(false);
+  const [testingConn, setTestingConn] = useState(false);
+  const [connTestResult, setConnTestResult] = useState<AiConnectionTestResult | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [mcpTools, setMcpTools] = useState<ExternalMcpToolListResult | null>(null);
   const [discoveringTools, setDiscoveringTools] = useState(false);
 
   useEffect(() => {
-    setLocalBaseUrl(aiCfg.baseUrl);
-    setLocalModel(aiCfg.model);
-  }, [aiCfg.baseUrl, aiCfg.model]);
+    setLocalProfileName(activeProfile?.name ?? '');
+    setLocalBaseUrl(effectiveBaseUrl);
+    setLocalModel(effectiveModel);
+    setConnTestResult(null);
+  }, [activeProfile?.id, activeProfile?.name, effectiveBaseUrl, effectiveModel]);
 
   const refreshStatus = useCallback(async () => {
     try {
@@ -76,17 +95,11 @@ export const AiSettingsPanel: React.FC<AiSettingsPanelProps> = ({
 
   useEffect(() => {
     void refreshStatus();
-  }, [refreshStatus]);
+  }, [refreshStatus, activeProfile?.id]);
 
-  const updateAi = async (patch: Partial<AiSettings>) => {
+  const commitAi = async (nextAi: AiSettings) => {
     setErr(null);
     setMsg(null);
-    const nextAi: AiSettings = {
-      ...aiCfg,
-      baseUrl: localBaseUrl.trim() || aiCfg.baseUrl,
-      model: localModel.trim() || aiCfg.model,
-      ...patch,
-    };
     try {
       await onCommitSettings({ ...draft, ai: nextAi });
       await refreshStatus();
@@ -95,11 +108,86 @@ export const AiSettingsPanel: React.FC<AiSettingsPanelProps> = ({
     }
   };
 
+  const updateAiTopLevel = async (patch: Partial<AiSettings>) => {
+    await commitAi({
+      ...aiCfg,
+      ...patch,
+    });
+  };
+
+  const updateActiveTarget = async (patch: {
+    name?: string;
+    provider?: AiProvider;
+    baseUrl?: string;
+    model?: string;
+  }) => {
+    if (activeProfile) {
+      const updatedProfiles = profiles.map((p) =>
+        p.id === activeProfile.id
+          ? {
+              ...p,
+              name: patch.name !== undefined ? patch.name : p.name,
+              provider: patch.provider ?? p.provider,
+              baseUrl: patch.baseUrl ?? p.baseUrl,
+              model: patch.model ?? p.model,
+            }
+          : p,
+      );
+      await commitAi({
+        ...aiCfg,
+        profiles: updatedProfiles,
+      });
+    } else {
+      await commitAi({
+        ...aiCfg,
+        provider: patch.provider ?? aiCfg.provider,
+        baseUrl: patch.baseUrl ?? (localBaseUrl.trim() || aiCfg.baseUrl),
+        model: patch.model ?? (localModel.trim() || aiCfg.model),
+      });
+    }
+  };
+
+  const handleSelectProfile = async (profileId: string | null) => {
+    setConnTestResult(null);
+    await updateAiTopLevel({ activeProfileId: profileId });
+  };
+
+  const handleAddProfile = async () => {
+    const idx = profiles.length + 1;
+    const id = `prof-${Date.now().toString(36)}-${idx}`;
+    const secretName = `FLIP_AI_API_KEY_${id.replace(/[^a-zA-Z0-9]/g, '_').toUpperCase()}`;
+    const newProf: AiProviderProfile = {
+      id,
+      name: `Profile ${idx}`,
+      provider: effectiveProvider,
+      baseUrl: localBaseUrl.trim() || effectiveBaseUrl,
+      model: localModel.trim() || effectiveModel,
+      apiKeySecretName: secretName,
+    };
+    setConnTestResult(null);
+    await commitAi({
+      ...aiCfg,
+      profiles: [...profiles, newProf],
+      activeProfileId: id,
+    });
+  };
+
+  const handleDeleteActiveProfile = async () => {
+    if (!activeProfile) return;
+    const remaining = profiles.filter((p) => p.id !== activeProfile.id);
+    setConnTestResult(null);
+    await commitAi({
+      ...aiCfg,
+      profiles: remaining,
+      activeProfileId: remaining[0]?.id ?? null,
+    });
+  };
+
   const handleSelectProvider = (provider: AiProvider) => {
     const preset = PROVIDER_DEFAULTS[provider];
     setLocalBaseUrl(preset.baseUrl);
     setLocalModel(preset.model);
-    void updateAi({
+    void updateActiveTarget({
       provider,
       baseUrl: preset.baseUrl,
       model: preset.model,
@@ -139,6 +227,27 @@ export const AiSettingsPanel: React.FC<AiSettingsPanelProps> = ({
     }
   };
 
+  const handleTestConnection = async () => {
+    setTestingConn(true);
+    setErr(null);
+    setConnTestResult(null);
+    try {
+      // Persist pending URL/model edits before probing
+      if (localBaseUrl.trim() !== effectiveBaseUrl || localModel.trim() !== effectiveModel) {
+        await updateActiveTarget({
+          baseUrl: localBaseUrl.trim() || effectiveBaseUrl,
+          model: localModel.trim() || effectiveModel,
+        });
+      }
+      const res = await aiTestConnection(activeProfile?.id ?? null);
+      setConnTestResult(res);
+    } catch (e) {
+      setErr((e as FlipErrorPayload)?.detail || String(e));
+    } finally {
+      setTestingConn(false);
+    }
+  };
+
   const handleDiscoverTools = async () => {
     setDiscoveringTools(true);
     setErr(null);
@@ -173,17 +282,80 @@ export const AiSettingsPanel: React.FC<AiSettingsPanelProps> = ({
           <Switch
             checked={aiCfg.enabled}
             ariaLabel={t('ai.enableToggle')}
-            onChange={(checked) => void updateAi({ enabled: checked })}
+            onChange={(checked) => void updateAiTopLevel({ enabled: checked })}
           />
           <span>{t('ai.enableToggle')}</span>
         </label>
       </div>
 
       <div className="settings-subcard">
-        <div className="form-field">
+        <div className="settings-subcard-head">
+          <h4>{t('ai.profiles')}</h4>
+          <div className="row-actions">
+            <button
+              type="button"
+              className="btn-secondary btn-xs"
+              onClick={() => void handleAddProfile()}
+            >
+              <Plus size={11} /> {t('ai.profileAdd')}
+            </button>
+            {activeProfile && (
+              <button
+                type="button"
+                className="btn-ghost btn-xs text-danger"
+                onClick={() => void handleDeleteActiveProfile()}
+              >
+                <Trash2 size={11} /> {t('ai.profileDelete')}
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 8 }}>
+          <button
+            type="button"
+            className={`btn-xs ${!activeProfile ? 'btn-primary' : 'btn-secondary'}`}
+            onClick={() => void handleSelectProfile(null)}
+          >
+            {t('ai.profileDefault')}
+          </button>
+          {profiles.map((prof) => (
+            <button
+              key={prof.id}
+              type="button"
+              className={`btn-xs ${activeProfile?.id === prof.id ? 'btn-primary' : 'btn-secondary'}`}
+              onClick={() => void handleSelectProfile(prof.id)}
+            >
+              {prof.name} · {prof.provider}
+            </button>
+          ))}
+        </div>
+
+        {activeProfile && (
+          <FormField label={t('ai.profileName')} className="form-field" style={{ marginTop: 10 }}>
+            {(fieldId) => (
+              <input
+                id={fieldId}
+                value={localProfileName}
+                placeholder="Work OpenAI / Local Ollama"
+                onChange={(e) => setLocalProfileName(e.target.value)}
+                onBlur={() => {
+                  const trimmed = localProfileName.trim();
+                  if (!trimmed) {
+                    setLocalProfileName(activeProfile.name);
+                  } else if (trimmed !== activeProfile.name) {
+                    void updateActiveTarget({ name: trimmed });
+                  }
+                }}
+              />
+            )}
+          </FormField>
+        )}
+
+        <div className="form-field" style={{ marginTop: 10 }}>
           <span>{t('ai.provider')}</span>
           <Segmented
-            value={aiCfg.provider}
+            value={effectiveProvider}
             ariaLabel={t('ai.provider')}
             options={[
               { value: 'openai', label: 'OpenAI' },
@@ -204,8 +376,8 @@ export const AiSettingsPanel: React.FC<AiSettingsPanelProps> = ({
                 placeholder="https://api.openai.com/v1"
                 onChange={(e) => setLocalBaseUrl(e.target.value)}
                 onBlur={() => {
-                  if (localBaseUrl.trim() !== aiCfg.baseUrl) {
-                    void updateAi({ baseUrl: localBaseUrl.trim() });
+                  if (localBaseUrl.trim() !== effectiveBaseUrl) {
+                    void updateActiveTarget({ baseUrl: localBaseUrl.trim() });
                   }
                 }}
               />
@@ -227,8 +399,8 @@ export const AiSettingsPanel: React.FC<AiSettingsPanelProps> = ({
               placeholder="gpt-4o-mini"
               onChange={(e) => setLocalModel(e.target.value)}
               onBlur={() => {
-                if (localModel.trim() !== aiCfg.model) {
-                  void updateAi({ model: localModel.trim() });
+                if (localModel.trim() !== effectiveModel) {
+                  void updateActiveTarget({ model: localModel.trim() });
                 }
               }}
             />
@@ -237,7 +409,10 @@ export const AiSettingsPanel: React.FC<AiSettingsPanelProps> = ({
 
         <div className="form-field" style={{ marginTop: 10 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-            <label htmlFor="ai-api-key-input">{t('ai.apiKey')}</label>
+            <label htmlFor="ai-api-key-input">
+              {t('ai.apiKey')}
+              {status?.apiKeySecretName ? ` · ${status.apiKeySecretName}` : ''}
+            </label>
             <span
               className={`pill ${status?.apiKeyConfigured ? 'pill-ok' : ''}`}
               style={{ fontSize: 11 }}
@@ -245,7 +420,7 @@ export const AiSettingsPanel: React.FC<AiSettingsPanelProps> = ({
               <ShieldCheck size={11} style={{ marginRight: 4, verticalAlign: -1 }} />
               {status?.apiKeyConfigured
                 ? t('ai.apiKeyConfigured')
-                : aiCfg.provider === 'ollama'
+                : effectiveProvider === 'ollama'
                   ? t('ai.apiKeyOptional')
                   : t('ai.apiKeyMissing')}
             </span>
@@ -258,7 +433,7 @@ export const AiSettingsPanel: React.FC<AiSettingsPanelProps> = ({
               placeholder={
                 status?.apiKeyConfigured
                   ? '•••••••••••••••• (enter new key to replace)'
-                  : aiCfg.provider === 'anthropic'
+                  : effectiveProvider === 'anthropic'
                     ? 'sk-ant-...'
                     : 'sk-...'
               }
@@ -296,6 +471,31 @@ export const AiSettingsPanel: React.FC<AiSettingsPanelProps> = ({
             </p>
           )}
         </div>
+
+        <div className="page-header-actions" style={{ marginTop: 10 }}>
+          <button
+            type="button"
+            className="btn-secondary btn-xs"
+            disabled={testingConn || insecureHttpWarning}
+            onClick={() => void handleTestConnection()}
+          >
+            <Wifi size={11} />{' '}
+            {testingConn ? t('ai.testingConnection') : t('ai.testConnection')}
+          </button>
+        </div>
+
+        {connTestResult && (
+          <div
+            className={`info-card mono-xs ${connTestResult.ok ? 'text-ok' : 'text-danger'}`}
+            style={{ marginTop: 8 }}
+          >
+            <div>
+              {connTestResult.ok ? 'OK' : 'FAILED'} · {connTestResult.provider}/{connTestResult.model} ·{' '}
+              {connTestResult.latencyMs}ms
+            </div>
+            <div className="muted-text">{connTestResult.message}</div>
+          </div>
+        )}
       </div>
 
       <div className="settings-subcard">
@@ -317,7 +517,7 @@ export const AiSettingsPanel: React.FC<AiSettingsPanelProps> = ({
           <Switch
             checked={aiCfg.enableExternalMcpTools}
             ariaLabel={t('ai.enableMcpTools')}
-            onChange={(checked) => void updateAi({ enableExternalMcpTools: checked })}
+            onChange={(checked) => void updateAiTopLevel({ enableExternalMcpTools: checked })}
           />
           <span>{t('ai.enableMcpTools')}</span>
         </label>

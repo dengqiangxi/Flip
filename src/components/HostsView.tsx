@@ -228,6 +228,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
   const [hAgentForwarding, setHAgentForwarding] = useState(false);
   const [hStrictKh, setHStrictKh] = useState(true);
   const [hAutoReconnect, setHAutoReconnect] = useState(false);
+  const [hMultiplexingEnabled, setHMultiplexingEnabled] = useState(true);
   const [hKeepalive, setHKeepalive] = useState(30);
   const [hProxyType, setHProxyType] = useState<'' | ProxyType>('');
   const [hProxyHost, setHProxyHost] = useState('');
@@ -346,6 +347,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
     hAgentForwarding,
     hStrictKh,
     hAutoReconnect,
+    hMultiplexingEnabled,
     hKeepalive,
     hProxyType,
     hProxyHost,
@@ -565,6 +567,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
     setHAgentForwarding(false);
     setHStrictKh(true);
     setHAutoReconnect(false);
+    setHMultiplexingEnabled(true);
     setHKeepalive(30);
     setHProxyType('');
     setHProxyHost('');
@@ -606,6 +609,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
     const nextAgentFwd = host.sshConfig.agentForwarding ?? false;
     const nextStrictKh = host.sshConfig.strictHostKeyChecking ?? true;
     const nextAutoReconnect = host.sshConfig.autoReconnect ?? false;
+    const nextMultiplexingEnabled = host.sshConfig.multiplexingEnabled ?? true;
     const nextKeepalive = host.sshConfig.keepaliveIntervalSecs ?? 30;
     const nextProxyType = host.sshConfig.proxy?.proxyType ?? '';
     const nextProxyHost = host.sshConfig.proxy?.host ?? '';
@@ -654,6 +658,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
     setHAgentForwarding(nextAgentFwd);
     setHStrictKh(nextStrictKh);
     setHAutoReconnect(nextAutoReconnect);
+    setHMultiplexingEnabled(nextMultiplexingEnabled);
     setHKeepalive(nextKeepalive);
     setHProxyType(nextProxyType);
     setHProxyHost(nextProxyHost);
@@ -719,6 +724,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
         agentForwarding: hAgentForwarding,
         strictHostKeyChecking: hStrictKh,
         autoReconnect: hAutoReconnect,
+        multiplexingEnabled: hMultiplexingEnabled,
         keepaliveIntervalSecs: Number(hKeepalive) || 0,
         startupSnippetId: hStartupSnippetId || null,
         hostChainId: hChainId || null,
@@ -2672,6 +2678,10 @@ export const HostsView: React.FC<HostsViewProps> = ({
                       <span className="muted-text">Auto Reconnect</span>
                       <code>{inspectorConfig.autoReconnect ? 'ON' : 'OFF'}</code>
                     </div>
+                    <div className="info-kv">
+                      <span className="muted-text">SSH Multiplexing</span>
+                      <code>{inspectorConfig.multiplexingEnabled === false ? 'OFF' : 'ON'}</code>
+                    </div>
                     {inspectorConfig.identityAgent && (
                       <div className="info-kv">
                         <span className="muted-text">SSH Agent</span>
@@ -3399,6 +3409,14 @@ export const HostsView: React.FC<HostsViewProps> = ({
                       onChange={(e) => setHAutoReconnect(e.target.checked)}
                     />
                     <span>{t('hosts.autoReconnect')}</span>
+                  </label>
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={hMultiplexingEnabled}
+                      onChange={(e) => setHMultiplexingEnabled(e.target.checked)}
+                    />
+                    <span>{t('hosts.multiplexing')}</span>
                   </label>
                   <label className="checkbox-row">
                     <input

@@ -681,6 +681,7 @@ export interface SshConfigData {
   keepaliveIntervalSecs?: number | null;
   keepaliveCountMax?: number | null;
   autoReconnect?: boolean | null;
+  multiplexingEnabled?: boolean | null;
   envVariables?: Array<[string, string]>;
   charset?: string | null;
   startupSnippetId?: string | null;
@@ -808,9 +809,11 @@ export interface MergedHostConfig {
   proxy: ProxyConfig | null;
   proxyCommand?: string | null;
   hasProxyPassword: boolean;
+  proxyPasswordSourceTable?: [string, string] | null;
   keepaliveIntervalSecs: number;
   keepaliveCountMax: number;
   autoReconnect: boolean;
+  multiplexingEnabled?: boolean;
   envVariables: Array<[string, string]>;
   charset: string | null;
   startupSnippetId: string | null;

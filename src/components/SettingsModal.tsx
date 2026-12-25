@@ -41,7 +41,9 @@ import type {
   UiDensity,
   UiStyle,
   UpdateCheckResult,
+  UpdateDownloadProgress,
   UpdateDownloadResult,
+  UpdateInstallResult,
   UpdateSettings,
   VaultStatus,
 } from '../types';
@@ -58,6 +60,7 @@ import { FormField, IconButton, InlineBanner, Segmented, SettingRow, Switch } fr
 import {
   applyPuttyImport,
   applyTermiusCsvImport,
+  cancelUpdateDownload,
   checkForUpdates,
   clipboardWriteText,
   deleteCustomTheme,
@@ -75,6 +78,8 @@ import {
   importBundle,
   importThemeJson,
   installCliEntry,
+  installVerifiedUpdate,
+  onUpdateDownloadProgress,
   pickLocalPath,
   previewExportBundle,
   previewImportBundle,
@@ -235,9 +240,33 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [cliErr, setCliErr] = useState<string | null>(null);
   const [updateChecking, setUpdateChecking] = useState(false);
   const [updateDownloading, setUpdateDownloading] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateDownloadProgress | null>(null);
+  const [updateInstalling, setUpdateInstalling] = useState(false);
+  const [updateInstallResult, setUpdateInstallResult] = useState<UpdateInstallResult | null>(null);
   const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
   const [updateDownload, setUpdateDownload] = useState<UpdateDownloadResult | null>(null);
   const [updateErr, setUpdateErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open || typeof onUpdateDownloadProgress !== 'function') return;
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void onUpdateDownloadProgress((ev) => {
+      if (active) setUpdateProgress(ev);
+    })
+      .then((fn) => {
+        if (!active) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      if (unlisten) unlisten();
+    };
+  }, [open]);
 
   useEffect(() => {
     if (open) {
@@ -3177,6 +3206,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             const handleCheckUpdates = async () => {
               setUpdateErr(null);
               setUpdateDownload(null);
+              setUpdateInstallResult(null);
               setUpdateChecking(true);
               try {
                 if (JSON.stringify(upd) !== JSON.stringify(settings.updates ?? DEFAULT_UPDATE_SETTINGS)) {
@@ -3196,6 +3226,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             const handleDownloadUpdate = async () => {
               setUpdateErr(null);
+              setUpdateInstallResult(null);
+              setUpdateProgress({ downloadedBytes: 0, totalBytes: updateResult?.asset?.size ?? null, percent: 0, stage: 'connecting' });
               setUpdateDownloading(true);
               try {
                 const dl = await downloadVerifiedUpdate({
@@ -3207,6 +3239,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 setUpdateErr((err as FlipErrorPayload)?.detail || String(err));
               } finally {
                 setUpdateDownloading(false);
+                setUpdateProgress(null);
+              }
+            };
+
+            const handleCancelUpdateDownload = async () => {
+              try {
+                await cancelUpdateDownload();
+              } catch (err) {
+                setUpdateErr((err as FlipErrorPayload)?.detail || String(err));
+              }
+            };
+
+            const handleInstallUpdate = async () => {
+              if (!updateDownload) return;
+              setUpdateErr(null);
+              setUpdateInstalling(true);
+              try {
+                const res = await installVerifiedUpdate(updateDownload.savedPath);
+                setUpdateInstallResult(res);
+              } catch (err) {
+                setUpdateErr((err as FlipErrorPayload)?.detail || String(err));
+              } finally {
+                setUpdateInstalling(false);
               }
             };
 
@@ -3488,9 +3543,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               <Download size={12} />{' '}
                               {updateDownloading ? 'Downloading & Verifying...' : t('app.updateDownload')}
                             </button>
+                            {updateDownloading && (
+                              <button
+                                type="button"
+                                className="btn-ghost btn-xs text-danger"
+                                onClick={() => void handleCancelUpdateDownload()}
+                              >
+                                <X size={12} /> {t('app.updateCancel')}
+                              </button>
+                            )}
                             <button
                               type="button"
                               className="btn-ghost btn-xs"
+                              disabled={updateDownloading}
                               onClick={() => {
                                 void commit({
                                   ...draft,
@@ -3503,20 +3568,76 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             </button>
                           </div>
                         )}
+                      {updateDownloading && updateProgress && (
+                        <div style={{ marginTop: 8 }}>
+                          <div className="info-row mono-xs muted-text">
+                            <span>Stage: {updateProgress.stage}</span>
+                            <span>
+                              {(updateProgress.downloadedBytes / (1024 * 1024)).toFixed(2)}
+                              {updateProgress.totalBytes
+                                ? ` / ${(updateProgress.totalBytes / (1024 * 1024)).toFixed(2)} MiB`
+                                : ' MiB'}
+                              {updateProgress.percent != null ? ` (${updateProgress.percent.toFixed(0)}%)` : ''}
+                            </span>
+                          </div>
+                          <div
+                            role="progressbar"
+                            aria-label={t('app.updateDownload')}
+                            aria-valuenow={updateProgress.percent != null ? Math.round(updateProgress.percent) : undefined}
+                            aria-valuemin={0}
+                            aria-valuemax={100}
+                            style={{
+                              height: 6,
+                              borderRadius: 4,
+                              marginTop: 4,
+                              background: 'var(--ui-border)',
+                              overflow: 'hidden',
+                            }}
+                          >
+                            <div
+                              style={{
+                                height: '100%',
+                                width: `${Math.min(100, Math.max(0, updateProgress.percent ?? 15))}%`,
+                                background: 'var(--ui-accent)',
+                                transition: 'width 120ms linear',
+                              }}
+                            />
+                          </div>
+                        </div>
+                      )}
                     </div>
                   )}
 
                   {updateDownload && (
                     <InlineBanner tone="info" className="info-banner" style={{ marginTop: 8 }}>
                       <div>已下载并通过 SHA-256 + Ed25519 校验：{updateDownload.savedPath}</div>
-                      <button
-                        type="button"
-                        className="btn-secondary btn-xs"
-                        style={{ marginTop: 6 }}
-                        onClick={() => void revealInFinder(updateDownload.savedPath)}
-                      >
-                        {t('app.updateReveal')}
-                      </button>
+                      <div className="page-header-actions" style={{ marginTop: 6 }}>
+                        <button
+                          type="button"
+                          className="btn-primary btn-xs"
+                          disabled={updateInstalling}
+                          onClick={() => void handleInstallUpdate()}
+                        >
+                          <PackageCheck size={12} />{' '}
+                          {updateInstalling ? t('app.updateInstalling') : t('app.updateInstall')}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-secondary btn-xs"
+                          onClick={() => void revealInFinder(updateDownload.savedPath)}
+                        >
+                          {t('app.updateReveal')}
+                        </button>
+                      </div>
+                      {updateInstallResult && (
+                        <div
+                          className={`mono-xs ${updateInstallResult.installed ? 'text-ok' : 'muted-text'}`}
+                          style={{ marginTop: 6 }}
+                        >
+                          {updateInstallResult.message}
+                          {updateInstallResult.targetAppPath ? ` (${updateInstallResult.targetAppPath})` : ''}
+                        </div>
+                      )}
                     </InlineBanner>
                   )}
                 </div>
