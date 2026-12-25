@@ -41,3 +41,26 @@ it('keeps a dirty SFTP draft through cancelled reload, Tab indentation, and Esca
   expect(screen.getByText(t('sftp.confirmClose'))).toBeTruthy();
   expect(onClose).not.toHaveBeenCalled();
 });
+
+it('fetches latest remote file and renders RichDiffViewer on save conflict', async () => {
+  const mockedRead = vi.mocked(sftpReadText);
+  mockedRead.mockReset();
+  mockedRead
+    .mockResolvedValueOnce({ content: 'keepalive_timeout 30;\n', originalSize: 22 } as never)
+    .mockResolvedValueOnce({ content: 'keepalive_timeout 45;\n', originalSize: 22 } as never);
+
+  const t = createTranslator('en');
+  render(<SftpEditorModal sftpId="sftp-1" remotePath="/etc/nginx.conf" t={t} onClose={vi.fn()} />);
+
+  const editor = await screen.findByRole('textbox', { name: 'nginx.conf' });
+  fireEvent.change(editor, { target: { value: 'keepalive_timeout 65;\n' } });
+  fireEvent.keyDown(editor, { key: 's', metaKey: true });
+
+  const compareBtn = await screen.findByText(t('sftp.editorCompareDiff'));
+  fireEvent.click(compareBtn);
+
+  // RichDiffViewer renders diff against remote latest (45 -> 65)
+  expect(await screen.findByText(/keepalive_timeout 45/)).toBeTruthy();
+  expect(screen.getByText(/keepalive_timeout 65/)).toBeTruthy();
+  expect(mockedRead).toHaveBeenCalledTimes(2);
+});

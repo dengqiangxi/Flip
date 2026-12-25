@@ -35,6 +35,7 @@ import type {
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import { Dialog, Drawer } from './ui/Dialog';
+import { VirtualizedFileList, type VirtualizedFileListHandle } from './VirtualizedFileList';
 import { useAnimatedPresence, useRetainedValue } from '../lib/useAnimatedPresence';
 import {
   getSftpTempUnlock,
@@ -190,8 +191,10 @@ export const SftpView: React.FC<SftpViewProps> = ({
   const sessionPillRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const [localFocusedIdx, setLocalFocusedIdx] = useState(0);
   const localRowRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const localListRef = useRef<VirtualizedFileListHandle | null>(null);
   const [remoteFocusedIdx, setRemoteFocusedIdx] = useState(0);
   const remoteRowRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const remoteListRef = useRef<VirtualizedFileListHandle | null>(null);
   const activeSftp = sftpSessions.find((s) => s.sftpId === activeSftpId) ?? null;
   const remoteRowMenuPresence = useAnimatedPresence(Boolean(remoteRowMenu && activeSftp), {
     exitMs: 140,
@@ -1289,34 +1292,43 @@ export const SftpView: React.FC<SftpViewProps> = ({
             </div>
           </div>
 
-          <div className="sftp-file-list" role="list" aria-busy={localLoading}>
-            {localLoading && localEntries.length === 0 ? (
-              <div className="empty-state muted-text" role="status">
-                {t('sftp.loading')}
-              </div>
-            ) : !localLoading && localEntries.length === 0 ? (
-              <div className="empty-state muted-text">{t('sftp.emptyDir')}</div>
-            ) : (
-              <>
-                {localLoading && (
-                  <div
-                    className="muted-text"
-                    role="status"
-                    style={{
-                      padding: '6px 10px',
-                      fontSize: 11.5,
-                      borderBottom: '1px solid var(--ui-border)',
-                    }}
-                  >
-                    {t('sftp.loading')}
-                  </div>
-                )}
-                {localEntries.map((entry, idx) => {
+          <VirtualizedFileList
+            ref={localListRef}
+            items={localEntries}
+            rowHeight={30}
+            className="sftp-file-list"
+            role="list"
+            ariaBusy={localLoading}
+            getKey={(entry) => entry.path}
+            empty={
+              localLoading ? (
+                <div className="empty-state muted-text" role="status">
+                  {t('sftp.loading')}
+                </div>
+              ) : (
+                <div className="empty-state muted-text">{t('sftp.emptyDir')}</div>
+              )
+            }
+            header={
+              localLoading ? (
+                <div
+                  className="muted-text"
+                  role="status"
+                  style={{
+                    padding: '6px 10px',
+                    fontSize: 11.5,
+                    borderBottom: '1px solid var(--ui-border)',
+                  }}
+                >
+                  {t('sftp.loading')}
+                </div>
+              ) : null
+            }
+            renderRow={(entry, idx) => {
               const checked = selectedLocalPaths.has(entry.path);
               const safeIdx = Math.min(localFocusedIdx, Math.max(0, localEntries.length - 1));
               return (
                 <div
-                  key={entry.path}
                   ref={(el) => {
                     localRowRefs.current[idx] = el;
                   }}
@@ -1329,7 +1341,14 @@ export const SftpView: React.FC<SftpViewProps> = ({
                   }}
                   onKeyDown={(e) => {
                     if (e.target !== e.currentTarget || ignoreRowKey(e.nativeEvent)) return;
-                    if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
+                    if (
+                      e.key === 'ArrowDown' ||
+                      e.key === 'ArrowUp' ||
+                      e.key === 'Home' ||
+                      e.key === 'End' ||
+                      e.key === 'PageDown' ||
+                      e.key === 'PageUp'
+                    ) {
                       e.preventDefault();
                       if (localEntries.length === 0) return;
                       let nextIdx = idx;
@@ -1337,10 +1356,19 @@ export const SftpView: React.FC<SftpViewProps> = ({
                       else if (e.key === 'ArrowUp') nextIdx = (idx - 1 + localEntries.length) % localEntries.length;
                       else if (e.key === 'Home') nextIdx = 0;
                       else if (e.key === 'End') nextIdx = localEntries.length - 1;
+                      else if (e.key === 'PageDown') nextIdx = Math.min(localEntries.length - 1, idx + 15);
+                      else if (e.key === 'PageUp') nextIdx = Math.max(0, idx - 15);
                       setLocalFocusedIdx(nextIdx);
-                      const nextEl = localRowRefs.current[nextIdx];
-                      nextEl?.focus();
-                      nextEl?.scrollIntoView({ block: 'nearest' });
+                      localListRef.current?.scrollToIndex(nextIdx);
+                      const immediate = localRowRefs.current[nextIdx];
+                      if (immediate) {
+                        immediate.focus();
+                        immediate.scrollIntoView({ block: 'nearest' });
+                      } else {
+                        requestAnimationFrame(() => {
+                          localRowRefs.current[nextIdx]?.focus();
+                        });
+                      }
                     } else if (e.key === 'Enter') {
                       e.preventDefault();
                       if (entry.isDir) void refreshLocal(entry.path);
@@ -1385,10 +1413,8 @@ export const SftpView: React.FC<SftpViewProps> = ({
                   </div>
                 </div>
               );
-            })}
-              </>
-            )}
-          </div>
+            }}
+          />
         </section>
 
         {/* Remote Pane */}
@@ -1539,34 +1565,43 @@ export const SftpView: React.FC<SftpViewProps> = ({
           {!activeSftp ? (
             <div className="empty-state">{t('sftp.emptySessions')}</div>
           ) : (
-            <div className="sftp-file-list" role="list" aria-busy={remoteLoading}>
-              {remoteLoading && remoteEntries.length === 0 ? (
-                <div className="empty-state muted-text" role="status">
-                  {t('sftp.loading')}
-                </div>
-              ) : !remoteLoading && remoteEntries.length === 0 ? (
-                <div className="empty-state muted-text">{t('sftp.emptyDir')}</div>
-              ) : (
-                <>
-                  {remoteLoading && (
-                    <div
-                      className="muted-text"
-                      role="status"
-                      style={{
-                        padding: '6px 10px',
-                        fontSize: 11.5,
-                        borderBottom: '1px solid var(--ui-border)',
-                      }}
-                    >
-                      {t('sftp.loading')}
-                    </div>
-                  )}
-                  {remoteEntries.map((entry, idx) => {
+            <VirtualizedFileList
+              ref={remoteListRef}
+              items={remoteEntries}
+              rowHeight={30}
+              className="sftp-file-list"
+              role="list"
+              ariaBusy={remoteLoading}
+              getKey={(entry) => entry.path}
+              empty={
+                remoteLoading ? (
+                  <div className="empty-state muted-text" role="status">
+                    {t('sftp.loading')}
+                  </div>
+                ) : (
+                  <div className="empty-state muted-text">{t('sftp.emptyDir')}</div>
+                )
+              }
+              header={
+                remoteLoading ? (
+                  <div
+                    className="muted-text"
+                    role="status"
+                    style={{
+                      padding: '6px 10px',
+                      fontSize: 11.5,
+                      borderBottom: '1px solid var(--ui-border)',
+                    }}
+                  >
+                    {t('sftp.loading')}
+                  </div>
+                ) : null
+              }
+              renderRow={(entry, idx) => {
                 const checked = selectedRemotePaths.has(entry.path);
                 const safeIdx = Math.min(remoteFocusedIdx, Math.max(0, remoteEntries.length - 1));
                 return (
                   <div
-                    key={entry.path}
                     ref={(el) => {
                       remoteRowRefs.current[idx] = el;
                     }}
@@ -1591,7 +1626,14 @@ export const SftpView: React.FC<SftpViewProps> = ({
                     }}
                     onKeyDown={(e) => {
                       if (e.target !== e.currentTarget || ignoreRowKey(e.nativeEvent)) return;
-                      if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
+                      if (
+                        e.key === 'ArrowDown' ||
+                        e.key === 'ArrowUp' ||
+                        e.key === 'Home' ||
+                        e.key === 'End' ||
+                        e.key === 'PageDown' ||
+                        e.key === 'PageUp'
+                      ) {
                         e.preventDefault();
                         if (remoteEntries.length === 0) return;
                         let nextIdx = idx;
@@ -1599,10 +1641,19 @@ export const SftpView: React.FC<SftpViewProps> = ({
                         else if (e.key === 'ArrowUp') nextIdx = (idx - 1 + remoteEntries.length) % remoteEntries.length;
                         else if (e.key === 'Home') nextIdx = 0;
                         else if (e.key === 'End') nextIdx = remoteEntries.length - 1;
+                        else if (e.key === 'PageDown') nextIdx = Math.min(remoteEntries.length - 1, idx + 15);
+                        else if (e.key === 'PageUp') nextIdx = Math.max(0, idx - 15);
                         setRemoteFocusedIdx(nextIdx);
-                        const nextEl = remoteRowRefs.current[nextIdx];
-                        nextEl?.focus();
-                        nextEl?.scrollIntoView({ block: 'nearest' });
+                        remoteListRef.current?.scrollToIndex(nextIdx);
+                        const immediate = remoteRowRefs.current[nextIdx];
+                        if (immediate) {
+                          immediate.focus();
+                          immediate.scrollIntoView({ block: 'nearest' });
+                        } else {
+                          requestAnimationFrame(() => {
+                            remoteRowRefs.current[nextIdx]?.focus();
+                          });
+                        }
                       } else if (e.key === 'Enter') {
                         e.preventDefault();
                         if (entry.isDir) {
@@ -1679,10 +1730,8 @@ export const SftpView: React.FC<SftpViewProps> = ({
                     </div>
                   </div>
                 );
-              })}
-                </>
-              )}
-            </div>
+              }}
+            />
           )}
 
           {isDragOverRemote && activeSftp && (

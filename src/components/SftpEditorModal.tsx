@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, Check, Lock, RefreshCw, Save, Shield, Unlock, WrapText, X } from 'lucide-react';
+import React, { Suspense, lazy, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { AlertTriangle, Check, Code2, FileDiff, Lock, RefreshCw, Save, Shield, Unlock, WrapText, X } from 'lucide-react';
 import type {
   FlipErrorPayload,
   HostProtectionMode,
@@ -9,6 +9,8 @@ import type {
 import type { I18nKey } from '../lib/i18n';
 import { Dialog } from './ui/Dialog';
 import { InlineBanner } from './ui/Controls';
+import { RichDiffViewer } from './RichDiffViewer';
+import { buildUnifiedDiff } from '../lib/unifiedDiff';
 import {
   getSftpTempUnlock,
   grantSftpTempUnlock,
@@ -22,6 +24,16 @@ import {
   resolveEditorTextareaKeyAction,
   resolveEditorWindowKeyAction,
 } from './sftpEditorKeyboard';
+
+const LazyCodeMirrorSurface = lazy(() => import('./CodeMirrorSurface'));
+
+function supportsCodeMirrorLayout(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof Range !== 'undefined' &&
+    typeof Range.prototype?.getClientRects === 'function'
+  );
+}
 
 interface SftpEditorModalProps {
   mode?: 'sftp' | 'session-preview' | 'local-preview';
@@ -109,6 +121,10 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
   } | null>(null);
   const [wordWrap, setWordWrap] = useState(false);
   const [tabIndentMode, setTabIndentMode] = useState(false);
+  const [useCodeMirror, setUseCodeMirror] = useState(() => supportsCodeMirrorLayout());
+  const [diffMode, setDiffMode] = useState<'none' | 'unsaved' | 'conflict'>('none');
+  const [conflictRemoteText, setConflictRemoteText] = useState<string | null>(null);
+  const [loadingConflictDiff, setLoadingConflictDiff] = useState(false);
   const [confirmDiscard, setConfirmDiscard] = useState<'close' | 'reload' | null>(null);
   const [sftpUnlock, setSftpUnlock] = useState<TempProtectionUnlockStatus | null>(null);
   const [unlocking, setUnlocking] = useState(false);
@@ -179,6 +195,8 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
     setLoading(true);
     setError(null);
     setConflict(null);
+    setConflictRemoteText(null);
+    setDiffMode('none');
     setRiskPrompt(null);
     setLastBackupPath(null);
     setConfirmDiscard(null);
@@ -394,6 +412,37 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
     }
   };
 
+  const handleCompareConflictDiff = useCallback(async () => {
+    if (!sftpId || mode !== 'sftp') return;
+    setLoadingConflictDiff(true);
+    setError(null);
+    try {
+      const latest = await sftpReadText(sftpId, remotePath);
+      setConflictRemoteText(latest.content);
+      setDiffMode('conflict');
+    } catch (err) {
+      setError((err as FlipErrorPayload)?.detail || String(err));
+    } finally {
+      setLoadingConflictDiff(false);
+    }
+  }, [sftpId, mode, remotePath]);
+
+  const activeDiffText = useMemo(() => {
+    if (diffMode === 'conflict' && conflictRemoteText !== null) {
+      return buildUnifiedDiff(
+        `${remotePath.split('/').pop() || remotePath} (remote latest)`,
+        `${remotePath.split('/').pop() || remotePath} (your draft)`,
+        conflictRemoteText,
+        draft,
+      );
+    }
+    if (diffMode === 'unsaved') {
+      const baseName = remotePath.split('/').pop() || remotePath;
+      return buildUnifiedDiff(`${baseName} (saved)`, `${baseName} (draft)`, savedContent, draft);
+    }
+    return '';
+  }, [diffMode, conflictRemoteText, savedContent, draft, remotePath]);
+
   const fileName = remotePath.split('/').pop() || remotePath;
   const langBadge = detectLanguageBadge(remotePath);
   const byteSize = useMemo(() => new TextEncoder().encode(draft).length, [draft]);
@@ -448,6 +497,31 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
             )}
           </div>
           <div ref={headerToolbarRef} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            {supportsCodeMirrorLayout() && (
+              <button
+                type="button"
+                className={`btn-ghost btn-xs ${useCodeMirror ? 'active' : ''}`}
+                title={useCodeMirror ? t('sftp.editorCodeMode') : t('sftp.editorPlainMode')}
+                onClick={() => setUseCodeMirror((v) => !v)}
+                style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+              >
+                <Code2 size={12} />
+                <span>{useCodeMirror ? t('sftp.editorCodeMode') : t('sftp.editorPlainMode')}</span>
+              </button>
+            )}
+            {isDirty && (
+              <button
+                type="button"
+                className={`btn-ghost btn-xs ${diffMode !== 'none' ? 'active' : ''}`}
+                onClick={() => setDiffMode((m) => (m === 'none' ? 'unsaved' : 'none'))}
+                style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+              >
+                <FileDiff size={12} />
+                <span>
+                  {diffMode !== 'none' ? t('sftp.editorBackToEdit') : t('sftp.editorDiffPreview')}
+                </span>
+              </button>
+            )}
             <button
               type="button"
               className={`btn-ghost btn-xs ${wordWrap ? 'active' : ''}`}
@@ -646,6 +720,16 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
               <button
                 type="button"
                 className="btn-secondary btn-xs"
+                disabled={loading || saving || loadingConflictDiff}
+                onClick={() => void handleCompareConflictDiff()}
+                style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+              >
+                <FileDiff size={11} />
+                <span>{loadingConflictDiff ? '…' : t('sftp.editorCompareDiff')}</span>
+              </button>
+              <button
+                type="button"
+                className="btn-secondary btn-xs"
                 disabled={loading || saving}
                 onClick={attemptRefresh}
               >
@@ -736,6 +820,50 @@ export const SftpEditorModal: React.FC<SftpEditorModalProps> = ({
             <div className="empty-state muted-text">{t('media.loadingRemote')}</div>
           ) : !file ? (
             <div className="empty-state muted-text">Unable to open file in built-in editor.</div>
+          ) : diffMode !== 'none' ? (
+            <div style={{ padding: '10px 14px', height: '100%', overflow: 'auto' }}>
+              {activeDiffText ? (
+                <RichDiffViewer
+                  diffText={activeDiffText}
+                  t={t}
+                  defaultMode={diffMode === 'conflict' ? 'split' : 'unified'}
+                />
+              ) : (
+                <div className="empty-state muted-text">{t('sftp.editorNoChanges')}</div>
+              )}
+            </div>
+          ) : useCodeMirror ? (
+            <div className="sftp-editor-canvas">
+              <Suspense
+                fallback={
+                  <div className="empty-state muted-text">{t('media.loadingRemote')}</div>
+                }
+              >
+                <LazyCodeMirrorSurface
+                  value={draft}
+                  filePath={remotePath}
+                  ariaLabel={fileName}
+                  ariaDescribedBy={!effectiveReadOnly ? tabHintId : undefined}
+                  readOnly={effectiveReadOnly}
+                  wordWrap={wordWrap}
+                  tabIndentMode={tabIndentMode}
+                  initialLine={initialLine}
+                  initialCol={initialCol}
+                  onChange={(nextVal) => {
+                    if (effectiveReadOnly) return;
+                    setDraft(nextVal);
+                    if (riskPrompt) setRiskPrompt(null);
+                  }}
+                  onToggleTabIndent={() => setTabIndentMode((v) => !v)}
+                  onSaveRequest={() => void handleSave(false)}
+                  onReleaseFocus={() => {
+                    headerToolbarRef.current
+                      ?.querySelector<HTMLButtonElement>('button:not(:disabled)')
+                      ?.focus();
+                  }}
+                />
+              </Suspense>
+            </div>
           ) : (
             <div className="sftp-editor-canvas">
               {!wordWrap && (
