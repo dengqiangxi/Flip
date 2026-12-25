@@ -49,7 +49,10 @@ impl McpRuntime {
                 rows: 30,
                 ..Default::default()
             };
-            match self.sessions.create_ssh_session(Arc::clone(&self.store), req) {
+            match self
+                .sessions
+                .create_ssh_session(Arc::clone(&self.store), req)
+            {
                 Ok(info) => opened.push((target, info, false)),
                 Err(e) => failed_hosts.push(serde_json::json!({
                     "hostId": target.id,
@@ -101,7 +104,11 @@ impl McpRuntime {
         }
 
         // Concurrently wait up to wait_ready_secs for all newly created SSH sessions to settle
-        if wait_ready_secs > 0 && opened.iter().any(|(_, info, _)| info.state == SessionState::Starting) {
+        if wait_ready_secs > 0
+            && opened
+                .iter()
+                .any(|(_, info, _)| info.state == SessionState::Starting)
+        {
             let deadline = Instant::now() + Duration::from_secs(wait_ready_secs);
             while Instant::now() < deadline {
                 let mut all_settled = true;
@@ -127,7 +134,6 @@ impl McpRuntime {
             tabs_opened,
         }
     }
-
 }
 
 /// Compute `group_id -> (group_name, full_hierarchical_path)` (e.g. `"ts/es"`) with cycle protection.
@@ -276,11 +282,11 @@ pub(crate) fn select_cluster_hosts_from_args_full(
                 .collect()
         })
         .unwrap_or_default();
-    let max_hosts = args
-        .get("maxHosts")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(default_max)
-        .clamp(1, crate::cluster::runner::MAX_CLUSTER_BATCH_HOSTS as u64) as usize;
+    let max_hosts =
+        args.get("maxHosts")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(default_max)
+            .clamp(1, crate::cluster::runner::MAX_CLUSTER_BATCH_HOSTS as u64) as usize;
 
     if group_arg.is_none() && host_ids_arg.is_empty() {
         return Err((
@@ -309,7 +315,7 @@ pub(crate) fn select_cluster_hosts_from_args_full(
             .into_iter()
             .filter(|h| host_matches_group_opts(h, gf, &gmap, include_subgroups))
             .collect();
-        matched.sort_by(|a, b| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()));
+        matched.sort_by_key(|a| a.label.to_ascii_lowercase());
         matched
     };
 
@@ -682,7 +688,7 @@ pub(super) fn summarize_pf_rules_for_mcp(
                 "targetHost": r.target_host,
                 "targetPort": r.target_port,
                 "autoStart": r.auto_start,
-                "status": st.map(|s| serde_json::to_value(&s.status).unwrap_or_default()).unwrap_or_else(|| serde_json::json!("stopped")),
+                "status": st.map(|s| serde_json::to_value(s.status).unwrap_or_default()).unwrap_or_else(|| serde_json::json!("stopped")),
                 "activeConnections": st.map(|s| s.active_connections).unwrap_or(0),
                 "lastError": st.and_then(|s| s.error.clone()),
             })
@@ -717,10 +723,10 @@ pub(crate) fn resolve_host_for_mcp_filtered(
         .list_hosts()
         .map_err(|e| ("STORAGE_ERROR", e.to_string()))?;
     if let Some(id) = host_id.map(str::trim).filter(|s| !s.is_empty()) {
-        return hosts
-            .into_iter()
-            .find(|h| h.id == id)
-            .ok_or(("NOT_FOUND", format!("saved host not found for hostId '{id}'")));
+        return hosts.into_iter().find(|h| h.id == id).ok_or((
+            "NOT_FOUND",
+            format!("saved host not found for hostId '{id}'"),
+        ));
     }
     let Some(lbl) = label.map(str::trim).filter(|s| !s.is_empty()) else {
         return Err(("INVALID_ARGUMENT", "provide hostId or label".into()));
@@ -752,11 +758,15 @@ pub(crate) fn resolve_host_for_mcp_filtered(
                 if all_matches.len() == 1 {
                     return Ok(all_matches.into_iter().next().unwrap());
                 }
-                let all_prod = all_matches.iter().all(|h| h.effective_environment.is_prod());
+                let all_prod = all_matches
+                    .iter()
+                    .all(|h| h.effective_environment.is_prod());
                 if all_prod {
                     return Err((
                         "PROD_ACCESS_DENIED",
-                        format!("host '{lbl}' is not accessible under this client's PROD access policy"),
+                        format!(
+                            "host '{lbl}' is not accessible under this client's PROD access policy"
+                        ),
                     ));
                 }
                 return Err((
@@ -950,10 +960,13 @@ mod tests {
         );
         assert!(chunk.len() > 512);
         let code = collector.push_chunk(chunk.as_bytes(), false);
-        assert_eq!(code, Some(0), "end marker must be detected before tail_scan drain");
+        assert_eq!(
+            code,
+            Some(0),
+            "end marker must be detected before tail_scan drain"
+        );
         let (out, truncated) = collector.finish(true);
         assert!(!truncated);
         assert_eq!(out, "ok_fast");
     }
 }
-

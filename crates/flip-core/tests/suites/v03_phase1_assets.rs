@@ -10,8 +10,7 @@ use flip_core::bundle::{
 use flip_core::keychain::InMemoryKeychain;
 use flip_core::paths::FlipPaths;
 use flip_core::ssh::config_import::{
-    SshImportDuplicateStrategy, apply_ssh_config_import_with_options,
-    preview_ssh_config_with_store,
+    SshImportDuplicateStrategy, apply_ssh_config_import_with_options, preview_ssh_config_with_store,
 };
 use flip_core::store::entities::{
     HostEnvironment, HostInput, HostProtectionMode, KeyStorageMode, SshConfigData,
@@ -42,7 +41,11 @@ fn v3_t4_schema_v7_migration_idempotency_and_index_query_plans() {
     let kc = Arc::new(InMemoryKeychain::default());
 
     {
-        let store = Store::open(&paths, Arc::clone(&kc) as Arc<dyn flip_core::keychain::KeychainBackend>).unwrap();
+        let store = Store::open(
+            &paths,
+            Arc::clone(&kc) as Arc<dyn flip_core::keychain::KeychainBackend>,
+        )
+        .unwrap();
         let h = store
             .save_host(&HostInput {
                 label: "fav-host".into(),
@@ -77,7 +80,11 @@ fn v3_t4_schema_v7_migration_idempotency_and_index_query_plans() {
     // Verify Schema v7 marker restored and indexes are hit by SQLite query planner
     let conn = Connection::open(&paths.db_path).unwrap();
     let v7: i64 = conn
-        .query_row("SELECT version FROM schema_migrations WHERE version = 7", [], |r| r.get(0))
+        .query_row(
+            "SELECT version FROM schema_migrations WHERE version = 7",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(v7, 7);
 
@@ -400,21 +407,39 @@ Host brand-new
     let preview = preview_ssh_config_with_store(&store, Some(&cfg_path), Some(&tmp.0)).unwrap();
     assert_eq!(preview.hosts.len(), 3);
 
-    let p_prod = preview.hosts.iter().find(|h| h.alias == "prod-web").unwrap();
-    let dm_prod = p_prod.duplicate_match.as_ref().expect("label duplicate match");
+    let p_prod = preview
+        .hosts
+        .iter()
+        .find(|h| h.alias == "prod-web")
+        .unwrap();
+    let dm_prod = p_prod
+        .duplicate_match
+        .as_ref()
+        .expect("label duplicate match");
     assert_eq!(dm_prod.existing_host_id, existing_prod.id);
     assert_eq!(dm_prod.match_kind, "label");
     assert!(dm_prod.diff_fields.contains(&"address".to_string()));
     assert!(dm_prod.diff_fields.contains(&"port".to_string()));
     assert!(dm_prod.diff_fields.contains(&"username".to_string()));
 
-    let p_edge = preview.hosts.iter().find(|h| h.alias == "edge-from-ssh").unwrap();
-    let dm_edge = p_edge.duplicate_match.as_ref().expect("endpoint duplicate match");
+    let p_edge = preview
+        .hosts
+        .iter()
+        .find(|h| h.alias == "edge-from-ssh")
+        .unwrap();
+    let dm_edge = p_edge
+        .duplicate_match
+        .as_ref()
+        .expect("endpoint duplicate match");
     assert_eq!(dm_edge.existing_host_id, existing_edge.id);
     assert_eq!(dm_edge.match_kind, "endpoint");
     assert!(dm_edge.diff_fields.contains(&"proxyCommand".to_string()));
 
-    let p_new = preview.hosts.iter().find(|h| h.alias == "brand-new").unwrap();
+    let p_new = preview
+        .hosts
+        .iter()
+        .find(|h| h.alias == "brand-new")
+        .unwrap();
     assert!(p_new.duplicate_match.is_none());
 
     // 2. Skip (safe default): imports only brand-new, skips both duplicates untouched
@@ -430,7 +455,10 @@ Host brand-new
     .unwrap();
     assert_eq!(r_skip.hosts_imported, 1);
     assert_eq!(r_skip.hosts_skipped, 2);
-    assert_eq!(store.get_host(&existing_prod.id).unwrap().address, "10.0.1.10");
+    assert_eq!(
+        store.get_host(&existing_prod.id).unwrap().address,
+        "10.0.1.10"
+    );
 
     // 3. Merge on prod-web & edge-from-ssh: fills missing username/keepalive/proxyCommand
     //    WITHOUT changing prod-web address/port, governance, favorites, notes, or existing tags
@@ -451,7 +479,10 @@ Host brand-new
     assert_eq!(prod_merged.ssh_config.username.as_deref(), Some("deploy"));
     assert_eq!(prod_merged.ssh_config.keepalive_interval_secs, Some(45));
     assert_eq!(prod_merged.environment, Some(HostEnvironment::Prod));
-    assert_eq!(prod_merged.protection_mode, Some(HostProtectionMode::StrictReadonly));
+    assert_eq!(
+        prod_merged.protection_mode,
+        Some(HostProtectionMode::StrictReadonly)
+    );
     assert!(prod_merged.is_favorite);
     assert_eq!(prod_merged.owner.as_deref(), Some("Core SRE"));
     assert_eq!(prod_merged.notes.as_deref(), Some("Do NOT lose notes"));
@@ -459,13 +490,19 @@ Host brand-new
     assert!(prod_merged.tags.contains(&"ssh-config".to_string()));
 
     let edge_merged = store.get_host(&existing_edge.id).unwrap();
-    assert_eq!(edge_merged.ssh_config.proxy_command.as_deref(), Some("nc %h %p"));
+    assert_eq!(
+        edge_merged.ssh_config.proxy_command.as_deref(),
+        Some("nc %h %p")
+    );
     assert_eq!(edge_merged.environment, Some(HostEnvironment::Staging));
 
     // 4. Per-alias Overwrite on prod-web: updates address/port to 10.0.1.99:2200 while STILL
     //    preserving PROD, StrictReadonly, favorite, owner, and notes!
     let mut per_alias = BTreeMap::new();
-    per_alias.insert("prod-web".to_string(), SshImportDuplicateStrategy::Overwrite);
+    per_alias.insert(
+        "prod-web".to_string(),
+        SshImportDuplicateStrategy::Overwrite,
+    );
     let r_over = apply_ssh_config_import_with_options(
         &store,
         Some(&cfg_path),
@@ -481,7 +518,10 @@ Host brand-new
     assert_eq!(prod_over.address, "10.0.1.99");
     assert_eq!(prod_over.port, 2200);
     assert_eq!(prod_over.environment, Some(HostEnvironment::Prod));
-    assert_eq!(prod_over.protection_mode, Some(HostProtectionMode::StrictReadonly));
+    assert_eq!(
+        prod_over.protection_mode,
+        Some(HostProtectionMode::StrictReadonly)
+    );
     assert!(prod_over.is_favorite);
     assert_eq!(prod_over.owner.as_deref(), Some("Core SRE"));
     assert_eq!(prod_over.notes.as_deref(), Some("Do NOT lose notes"));

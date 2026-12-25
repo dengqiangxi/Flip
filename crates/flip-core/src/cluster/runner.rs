@@ -308,7 +308,9 @@ impl ClusterManager {
         match req.strategy {
             ClusterStrategy::Serial => {
                 for (pos, target) in frozen_set.targets.iter().enumerate() {
-                    if *cancel_rx.borrow() || req.total_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    if *cancel_rx.borrow()
+                        || req.total_deadline.is_some_and(|dl| Instant::now() >= dl)
+                    {
                         let reason = if *cancel_rx.borrow() {
                             "task cancelled before starting host"
                         } else {
@@ -364,8 +366,7 @@ impl ClusterManager {
                         aborted_by_fail_fast = true;
                         let reason = format!(
                             "skipped by failFast after '{}' finished with {:?}",
-                            target.host_label,
-                            completed[&target.target_key].0.status
+                            target.host_label, completed[&target.target_key].0.status
                         );
                         for rem in &frozen_set.targets[pos + 1..] {
                             let sk = make_non_exec_result(
@@ -493,7 +494,9 @@ impl ClusterManager {
         let mut ordered_results: Vec<ClusterHostResult> =
             ordered_pairs.iter().map(|(r, _)| r.clone()).collect();
         debug_assert!(
-            frozen_set.verify_result_completeness(&ordered_results).is_ok(),
+            frozen_set
+                .verify_result_completeness(&ordered_results)
+                .is_ok(),
             "frozen target completeness invariant violated"
         );
 
@@ -554,9 +557,7 @@ impl ClusterManager {
         external_write_locks: Option<&Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>>,
         completed: &mut HashMap<String, (ClusterHostResult, String)>,
     ) {
-        let concurrency = req
-            .max_concurrency
-            .clamp(1, MAX_CLUSTER_CONCURRENCY);
+        let concurrency = req.max_concurrency.clamp(1, MAX_CLUSTER_CONCURRENCY);
         let sem = Arc::new(Semaphore::new(concurrency));
         let mut join_set = JoinSet::new();
         let mut spawned_meta: HashMap<TaskId, (FrozenClusterTarget, Arc<AtomicBool>)> =
@@ -707,7 +708,9 @@ impl ClusterManager {
                                 "worker task terminated abnormally AFTER command submission (remote outcome unknown): {join_err}"
                             )
                         } else {
-                            format!("worker task terminated abnormally before submission: {join_err}")
+                            format!(
+                                "worker task terminated abnormally before submission: {join_err}"
+                            )
                         };
                         let res = make_non_exec_result(&target, status, msg);
                         self.record_progress(
@@ -755,7 +758,8 @@ impl ClusterManager {
                     "overall cluster task time budget exceeded before starting host".into(),
                 );
             }
-            req.per_host_timeout.min(total_dl.saturating_duration_since(now))
+            req.per_host_timeout
+                .min(total_dl.saturating_duration_since(now))
         } else {
             req.per_host_timeout
         };
@@ -994,10 +998,9 @@ impl ClusterManager {
 
             if let Some(sid) = fallback_sid
                 && sessions.is_pty_idle_for_auto_fallback(&sid)
-                && sessions
-                    .get_session(&sid)
-                    .ok()
-                    .is_some_and(|info| info.state == SessionState::Running && info.host_id == target.host_id)
+                && sessions.get_session(&sid).ok().is_some_and(|info| {
+                    info.state == SessionState::Running && info.host_id == target.host_id
+                })
             {
                 let remaining_pty_timeout = host_deadline.saturating_duration_since(Instant::now());
                 if remaining_pty_timeout.is_zero() {
@@ -1042,13 +1045,7 @@ fn make_non_exec_result(
     status: ClusterHostStatus,
     error: String,
 ) -> (ClusterHostResult, String) {
-    let hash = compute_pre_redaction_compare_hash(
-        ClusterChannelUsed::None,
-        None,
-        None,
-        "",
-        &error,
-    );
+    let hash = compute_pre_redaction_compare_hash(ClusterChannelUsed::None, None, None, "", &error);
     (
         ClusterHostResult {
             index: target.index,
@@ -1216,7 +1213,13 @@ pub fn summarize_cluster_results(
         );
         if include_in_output_groups {
             let is_to = r.status == ClusterHostStatus::TimedOut;
-            let key = (r.exit_code, is_to, r.truncated, r.channel_used, raw_hash.clone());
+            let key = (
+                r.exit_code,
+                is_to,
+                r.truncated,
+                r.channel_used,
+                raw_hash.clone(),
+            );
             if let Some(&idx) = group_index.get(&key) {
                 groups[idx].count += 1;
                 groups[idx].hosts.push(r.host_label.clone());

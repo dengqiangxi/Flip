@@ -1,7 +1,6 @@
 #[allow(unused_imports)]
 use super::*;
 
-
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClusterHealthCheckCmdInput {
@@ -52,10 +51,8 @@ fn resolve_cluster_hosts_for_gui(
     let mut selected: Vec<HostRecord> = if let Some(ids) = host_ids
         && !ids.is_empty()
     {
-        let mut by_id: std::collections::HashMap<String, HostRecord> = all_hosts
-            .into_iter()
-            .map(|h| (h.id.clone(), h))
-            .collect();
+        let mut by_id: std::collections::HashMap<String, HostRecord> =
+            all_hosts.into_iter().map(|h| (h.id.clone(), h)).collect();
         let mut out = Vec::with_capacity(ids.len());
         let mut seen = HashSet::new();
         for id in ids {
@@ -130,10 +127,10 @@ pub async fn cluster_health_check_cmd(
         )
         .map_err(map_err)?;
         if hosts.is_empty() {
-            return Err(
-                FlipError::InvalidArgument("no matching target hosts for health check".into())
-                    .to_payload(),
-            );
+            return Err(FlipError::InvalidArgument(
+                "no matching target hosts for health check".into(),
+            )
+            .to_payload());
         }
         FrozenTargetSet::from_hosts(&state.store, &hosts).map_err(map_err)?
     };
@@ -176,10 +173,7 @@ pub async fn cluster_run_task_cmd(
         return Err(FlipError::InvalidArgument("command must not be empty".into()).to_payload());
     }
 
-    let explicit_sessions = req
-        .session_ids
-        .as_deref()
-        .filter(|s| !s.is_empty());
+    let explicit_sessions = req.session_ids.as_deref().filter(|s| !s.is_empty());
 
     let frozen_set = if let Some(sids) = explicit_sessions {
         let capped: Vec<String> = sids.iter().take(MAX_CLUSTER_BATCH_HOSTS).cloned().collect();
@@ -193,10 +187,10 @@ pub async fn cluster_run_task_cmd(
         )
         .map_err(map_err)?;
         if hosts.is_empty() {
-            return Err(
-                FlipError::InvalidArgument("no matching target hosts for cluster task".into())
-                    .to_payload(),
-            );
+            return Err(FlipError::InvalidArgument(
+                "no matching target hosts for cluster task".into(),
+            )
+            .to_payload());
         }
         FrozenTargetSet::from_hosts(&state.store, &hosts).map_err(map_err)?
     };
@@ -248,7 +242,9 @@ pub async fn cluster_run_task_cmd(
         op_kind: ClusterOperationKind::CommandExec,
         command: cmd_trim.to_string(),
         exec_mode,
-        allow_pty_fallback: req.allow_pty_fallback.unwrap_or(exec_mode == ClusterExecMode::Auto),
+        allow_pty_fallback: req
+            .allow_pty_fallback
+            .unwrap_or(exec_mode == ClusterExecMode::Auto),
         on_demand_connect: req.on_demand_connect.unwrap_or(false),
         accept_new_host_keys: req.accept_new_host_keys.unwrap_or(false),
         strategy: req.strategy.unwrap_or(ClusterStrategy::Parallel),
@@ -400,10 +396,10 @@ pub async fn cluster_prepare_patch_cmd(
     )
     .map_err(map_err)?;
     if hosts.is_empty() {
-        return Err(
-            FlipError::InvalidArgument("no matching target hosts for cluster patch".into())
-                .to_payload(),
-        );
+        return Err(FlipError::InvalidArgument(
+            "no matching target hosts for cluster patch".into(),
+        )
+        .to_payload());
     }
     let frozen_set = Arc::new(FrozenTargetSet::from_hosts(&state.store, &hosts).map_err(map_err)?);
     let owner_window = window.label().to_string();
@@ -469,7 +465,9 @@ pub async fn cluster_execute_patch_cmd(
 ) -> Result<ClusterPatchExecutionReport, FlipErrorPayload> {
     let owner_window = window.label().to_string();
     let task_auth = if let (Some(confirmed_ids), Some(t_hash), Some(r_path)) = (
-        req.confirmed_protected_host_ids.as_ref().filter(|v| !v.is_empty()),
+        req.confirmed_protected_host_ids
+            .as_ref()
+            .filter(|v| !v.is_empty()),
         &req.expected_target_set_hash,
         &req.expected_remote_path,
     ) {
@@ -787,10 +785,11 @@ pub async fn cluster_takeover_mcp_rollback_cmd(
 }
 
 #[tauri::command]
-pub fn cluster_list_mcp_pending_verifies_cmd(state: State<'_, AppState>) -> Vec<PendingVerifyRecord> {
+pub fn cluster_list_mcp_pending_verifies_cmd(
+    state: State<'_, AppState>,
+) -> Vec<PendingVerifyRecord> {
     state.cluster.patches().list_mcp_pending_verifies()
 }
-
 
 #[tauri::command]
 pub async fn cluster_verify_mcp_unknown_patch_cmd(
@@ -824,7 +823,8 @@ pub fn test_custom_lens_cmd(
 }
 
 #[tauri::command]
-pub fn list_custom_lens_templates_cmd() -> Vec<flip_core::cluster::custom_lens::CustomLensTemplate> {
+pub fn list_custom_lens_templates_cmd() -> Vec<flip_core::cluster::custom_lens::CustomLensTemplate>
+{
     flip_core::cluster::custom_lens::builtin_custom_lens_templates()
 }
 
@@ -936,4 +936,3 @@ pub fn tmux_detach_session_cmd(
         .detach_tmux_session(&session_id)
         .map_err(map_err)
 }
-

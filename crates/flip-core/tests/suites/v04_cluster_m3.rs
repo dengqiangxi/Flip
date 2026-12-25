@@ -258,11 +258,12 @@ async fn start_mock_health_ssh_server(
     assert!(out.status.success());
     let key = russh::keys::load_secret_key(&key_path, None).unwrap();
 
-    let mut config = server::Config::default();
-    config.auth_rejection_time = Duration::from_millis(5);
-    config.auth_rejection_time_initial = Some(Duration::from_millis(0));
-    config.keys.push(key);
-    let config = Arc::new(config);
+    let config = Arc::new(server::Config {
+        auth_rejection_time: Duration::from_millis(5),
+        auth_rejection_time_initial: Some(Duration::from_millis(0)),
+        keys: vec![key],
+        ..Default::default()
+    });
 
     let dial_count = Arc::new(AtomicUsize::new(0));
     let pty_writes = Arc::new(AtomicUsize::new(0));
@@ -304,12 +305,9 @@ fn extract_tool_json(res: &rmcp::model::CallToolResult) -> (bool, serde_json::Va
 #[tokio::test]
 async fn v4_m3_cluster_health_multi_mount_unclamped_load_exec_restricted_manual_auth_and_privacy() {
     let dir = TempDirGuard::new("v4m3-health");
-    let (p_over, _d_over, _pty_over) = start_mock_health_ssh_server(
-        &dir.0,
-        "over",
-        MockHealthBehavior::RichMultiMountOverloaded,
-    )
-    .await;
+    let (p_over, _d_over, _pty_over) =
+        start_mock_health_ssh_server(&dir.0, "over", MockHealthBehavior::RichMultiMountOverloaded)
+            .await;
     let (p_ok, _d_ok, _pty_ok) =
         start_mock_health_ssh_server(&dir.0, "ok", MockHealthBehavior::HealthyNode).await;
     let (p_exec_rej, _d_rej, pty_rej) =
@@ -361,12 +359,7 @@ async fn v4_m3_cluster_health_multi_mount_unclamped_load_exec_restricted_manual_
         HostProtectionMode::Standard,
         Some("testpw"),
     );
-    let h_mfa = mk_host(
-        "prod-mfa-only",
-        p_mfa,
-        HostProtectionMode::Standard,
-        None,
-    );
+    let h_mfa = mk_host("prod-mfa-only", p_mfa, HostProtectionMode::Standard, None);
     let h_priv = mk_host(
         "prod-private-only",
         p_ok,
@@ -402,7 +395,8 @@ async fn v4_m3_cluster_health_multi_mount_unclamped_load_exec_restricted_manual_
     );
 
     // 1. Verify private handle is NOT reused when on_demand_connect=false
-    let priv_set = Arc::new(FrozenTargetSet::from_hosts(&store, std::slice::from_ref(&h_priv)).unwrap());
+    let priv_set =
+        Arc::new(FrozenTargetSet::from_hosts(&store, std::slice::from_ref(&h_priv)).unwrap());
     let priv_report = collect_cluster_health(
         Arc::clone(&store),
         Arc::clone(&sessions),
@@ -482,10 +476,10 @@ async fn v4_m3_cluster_health_multi_mount_unclamped_load_exec_restricted_manual_
         r_over.alerts
     );
     assert!(
-        !r_over
-            .alerts
-            .iter()
-            .any(|a| a.target.as_deref().is_some_and(|t| t.contains("overlay") || t.contains("/run"))),
+        !r_over.alerts.iter().any(|a| a
+            .target
+            .as_deref()
+            .is_some_and(|t| t.contains("overlay") || t.contains("/run"))),
         "pseudo-fs must never generate alerts: {:?}",
         r_over.alerts
     );
@@ -495,23 +489,45 @@ async fn v4_m3_cluster_health_multi_mount_unclamped_load_exec_restricted_manual_
     assert!(report_fast.rows[1].alerts.is_empty());
 
     // Exec-restricted host: cleanly classified, ZERO PTY fallback writes
-    assert_eq!(report_fast.rows[2].status, ClusterHealthStatus::ExecRestricted);
+    assert_eq!(
+        report_fast.rows[2].status,
+        ClusterHealthStatus::ExecRestricted
+    );
     assert_eq!(pty_rej.load(Ordering::SeqCst), 0);
 
     // Interactive MFA-only host: cleanly classified as NeedsManualAuth
-    assert_eq!(report_fast.rows[3].status, ClusterHealthStatus::NeedsManualAuth);
+    assert_eq!(
+        report_fast.rows[3].status,
+        ClusterHealthStatus::NeedsManualAuth
+    );
 
     // Anomaly hosts exclude prod-healthy
-    assert!(!report_fast.anomaly_hosts.contains(&"prod-healthy".to_string()));
-    assert!(report_fast.anomaly_hosts.contains(&"prod-overloaded".to_string()));
-    assert!(report_fast.anomaly_hosts.contains(&"prod-bastion-no-exec".to_string()));
-    assert!(report_fast.anomaly_hosts.contains(&"prod-mfa-only".to_string()));
+    assert!(
+        !report_fast
+            .anomaly_hosts
+            .contains(&"prod-healthy".to_string())
+    );
+    assert!(
+        report_fast
+            .anomaly_hosts
+            .contains(&"prod-overloaded".to_string())
+    );
+    assert!(
+        report_fast
+            .anomaly_hosts
+            .contains(&"prod-bastion-no-exec".to_string())
+    );
+    assert!(
+        report_fast
+            .anomaly_hosts
+            .contains(&"prod-mfa-only".to_string())
+    );
 
     // 3. Re-run with opt-in `sample_true_cpu = true` and verify `cpu_sample_pct` is populated
     let report_cpu = collect_cluster_health(
         Arc::clone(&store),
         Arc::clone(&sessions),
-        Arc::new(FrozenTargetSet::from_hosts(&store, &[h_over.clone()]).unwrap()),
+        Arc::new(FrozenTargetSet::from_hosts(&store, std::slice::from_ref(&h_over)).unwrap()),
         ClusterHealthRequest {
             on_demand_connect: true,
             sample_true_cpu: true,
@@ -519,16 +535,29 @@ async fn v4_m3_cluster_health_multi_mount_unclamped_load_exec_restricted_manual_
         },
     )
     .await;
-    let st_cpu = report_cpu.rows[0].stats.as_ref().expect("cpu sampled stats");
+    let st_cpu = report_cpu.rows[0]
+        .stats
+        .as_ref()
+        .expect("cpu sampled stats");
     assert_eq!(st_cpu.load_ratio_pct, Some(250.0));
     assert_eq!(st_cpu.cpu_sample_pct, Some(88.4));
     assert_eq!(st_cpu.cpu_usage_pct, Some(88.4));
-    assert!(report_cpu.rows[0].alerts.iter().any(|a| a.metric == "cpu_sample" && a.level == HealthAlertLevel::Warn));
+    assert!(
+        report_cpu.rows[0]
+            .alerts
+            .iter()
+            .any(|a| a.metric == "cpu_sample" && a.level == HealthAlertLevel::Warn)
+    );
 
     // 4. Connection identity drift before health probe -> BlockedByPolicy with 0 dials
     let (p_drift, d_drift, _) =
         start_mock_health_ssh_server(&dir.0, "drift", MockHealthBehavior::HealthyNode).await;
-    let h_drift = mk_host("prod-drift", p_drift, HostProtectionMode::Standard, Some("testpw"));
+    let h_drift = mk_host(
+        "prod-drift",
+        p_drift,
+        HostProtectionMode::Standard,
+        Some("testpw"),
+    );
     let frozen_drift =
         Arc::new(FrozenTargetSet::from_hosts(&store, std::slice::from_ref(&h_drift)).unwrap());
     // Mutate host port AFTER freezing
@@ -555,7 +584,10 @@ async fn v4_m3_cluster_health_multi_mount_unclamped_load_exec_restricted_manual_
         },
     )
     .await;
-    assert_eq!(drift_report.rows[0].status, ClusterHealthStatus::BlockedByPolicy);
+    assert_eq!(
+        drift_report.rows[0].status,
+        ClusterHealthStatus::BlockedByPolicy
+    );
     assert_eq!(drift_report.summary.blocked_by_policy_count, 1);
     assert_eq!(d_drift.load(Ordering::SeqCst), 0);
     sessions.close_all();
@@ -602,14 +634,10 @@ async fn v4_m3_single_pane_stats_probe_explicitly_reports_timeout() {
     let handle = Arc::new(auth.handle);
     let (_tx, rx) = watch::channel(false);
 
-    let err = collect_ssh_host_stats_with_probe(
-        &handle,
-        "echo hanging",
-        Duration::from_millis(250),
-        rx,
-    )
-    .await
-    .expect_err("hanging exec probe must return explicit stats_timeout error");
+    let err =
+        collect_ssh_host_stats_with_probe(&handle, "echo hanging", Duration::from_millis(250), rx)
+            .await
+            .expect_err("hanging exec probe must return explicit stats_timeout error");
 
     match err {
         FlipError::SshNetwork { stage, .. } => assert_eq!(stage, "stats_timeout"),
@@ -726,7 +754,10 @@ async fn v4_m3_mcp_get_group_stats_supports_sample_true_cpu_and_multi_mount_fiel
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(matches!(req.detail, McpApprovalKind::ClientAuthorize { .. }));
+            assert!(matches!(
+                req.detail,
+                McpApprovalKind::ClientAuthorize { .. }
+            ));
             mcp_a.respond_approval(
                 &req.request_id,
                 McpApprovalDecision {
@@ -770,7 +801,10 @@ async fn v4_m3_mcp_get_group_stats_supports_sample_true_cpu_and_multi_mount_fiel
     assert_eq!(v["summary"]["dangerCount"], 1);
     assert_eq!(v["summary"]["maxDiskRootPct"], 42);
     assert_eq!(v["summary"]["maxMountDiskPct"], 94);
-    assert_eq!(v["summary"]["maxMountDiskTarget"], "stg-web-01:/var/lib/docker");
+    assert_eq!(
+        v["summary"]["maxMountDiskTarget"],
+        "stg-web-01:/var/lib/docker"
+    );
     assert_eq!(v["summary"]["maxLoadRatioPct"], 250.0);
     assert_eq!(v["hosts"][0]["loadRatioPct"], 250.0);
     assert_eq!(v["hosts"][0]["cpuSamplePct"], 88.4);

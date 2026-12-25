@@ -16,9 +16,9 @@ use crate::cli_install::{
 };
 use crate::crypto::VaultStatus;
 use crate::keychain::{KeychainBackend, MacOsKeychain, UnavailableKeychain};
+use crate::mcp::ControlFile;
 use crate::mcp::config_gen::generate_client_config_snippet;
 use crate::mcp::proxy::{probe_running_control, run_mcp_http_proxy, run_mcp_stdio_proxy};
-use crate::mcp::ControlFile;
 use crate::paths::{AdvisoryLock, FlipPaths};
 use crate::pty::{detect_default_shell, list_available_shells};
 use crate::store::Store;
@@ -543,8 +543,8 @@ fn run_doctor(as_json: bool) -> i32 {
     let data_dir_mode = file_mode_octal(&paths.data_dir);
     let db_file_mode = file_mode_octal(&paths.db_path);
 
-    let perms_ok = data_dir_mode.as_deref() == Some("0700")
-        && db_file_mode.as_deref() == Some("0600");
+    let perms_ok =
+        data_dir_mode.as_deref() == Some("0700") && db_file_mode.as_deref() == Some("0600");
     let ok = table_count >= 25 && theme_count >= 4 && perms_ok;
 
     let cli_info = get_cli_install_status().ok();
@@ -619,7 +619,10 @@ fn run_doctor(as_json: bool) -> i32 {
         );
         println!(
             "  cli_path   : {}",
-            report.cli_in_path.as_deref().unwrap_or("not in PATH (run `flip cli install`)")
+            report
+                .cli_in_path
+                .as_deref()
+                .unwrap_or("not in PATH (run `flip cli install`)")
         );
         println!(
             "  codesign   : {} (authority={}, keychain_acl_stable={})",
@@ -670,7 +673,7 @@ fn run_config(action: ConfigAction) -> i32 {
                 }
                 Err(e) => {
                     eprintln!("flip config error: {e}");
-                    return 1;
+                    1
                 }
             }
         }
@@ -950,7 +953,10 @@ fn run_config(action: ConfigAction) -> i32 {
             };
             match export_hosts_list(&store, &output, &format) {
                 Ok(n) => {
-                    println!("Exported hosts ({format}) to {} ({n} bytes)", output.display());
+                    println!(
+                        "Exported hosts ({format}) to {} ({n} bytes)",
+                        output.display()
+                    );
                     0
                 }
                 Err(e) => {
@@ -972,7 +978,11 @@ fn run_config(action: ConfigAction) -> i32 {
                     let bytes = serde_json::to_vec_pretty(&themes).unwrap_or_default();
                     match write_atomic_0600(&output, &bytes) {
                         Ok(n) => {
-                            println!("Exported {} themes to {} ({n} bytes)", themes.len(), output.display());
+                            println!(
+                                "Exported {} themes to {} ({n} bytes)",
+                                themes.len(),
+                                output.display()
+                            );
                             0
                         }
                         Err(e) => {
@@ -1085,10 +1095,7 @@ fn run_mcp(action: McpAction) -> i32 {
                     } else {
                         println!(
                             "flip running (pid={}, version={}, control=127.0.0.1:{}, mcpServerEnabled={})",
-                            health.pid,
-                            health.version,
-                            ctrl.port,
-                            health.server_enabled
+                            health.pid, health.version, ctrl.port, health.server_enabled
                         );
                     }
                     0
@@ -1127,8 +1134,16 @@ fn run_cli_manage(action: CliManageAction) -> i32 {
                 } else {
                     println!("flip CLI & Signing Status");
                     println!("  current_exe  : {}", st.current_exe_path);
-                    println!("  app_bundle   : {}", st.app_bundle_exe_path.as_deref().unwrap_or("not installed in /Applications/Flip.app"));
-                    println!("  in_PATH      : {}", st.resolved_in_path.as_deref().unwrap_or("not found"));
+                    println!(
+                        "  app_bundle   : {}",
+                        st.app_bundle_exe_path
+                            .as_deref()
+                            .unwrap_or("not installed in /Applications/Flip.app")
+                    );
+                    println!(
+                        "  in_PATH      : {}",
+                        st.resolved_in_path.as_deref().unwrap_or("not found")
+                    );
                     println!(
                         "  /usr/local/bin/flip : exists={} target={}",
                         st.system_target.exists,
@@ -1173,7 +1188,11 @@ fn run_cli_manage(action: CliManageAction) -> i32 {
                             serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".into())
                         );
                     } else {
-                        let t = if user { &st.user_target } else { &st.system_target };
+                        let t = if user {
+                            &st.user_target
+                        } else {
+                            &st.system_target
+                        };
                         println!(
                             "Installed flip CLI symlink: {} -> {}",
                             t.path,
@@ -1211,7 +1230,11 @@ fn run_cli_manage(action: CliManageAction) -> i32 {
                             serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".into())
                         );
                     } else {
-                        let p = if user { &st.user_target.path } else { &st.system_target.path };
+                        let p = if user {
+                            &st.user_target.path
+                        } else {
+                            &st.system_target.path
+                        };
                         println!("Removed flip CLI symlink: {p}");
                     }
                     0
@@ -1266,7 +1289,10 @@ fn run_update(action: UpdateAction) -> i32 {
                     } else {
                         println!(
                             "flip update check: current=v{} latest=v{} status={:?} signature_verified={}",
-                            res.current_version, res.latest_version, res.status, res.signature_verified
+                            res.current_version,
+                            res.latest_version,
+                            res.status,
+                            res.signature_verified
                         );
                         if let Some(ref asset) = res.asset {
                             println!("  platform : {}", res.platform);
@@ -1393,7 +1419,15 @@ fn run_update(action: UpdateAction) -> i32 {
                 None
             };
             let plat = platform.unwrap_or_else(|| current_platform_key().to_string());
-            match sign_release_artifact(&version, &plat, &artifact, &url, &resolved_notes, &sk, existing) {
+            match sign_release_artifact(
+                &version,
+                &plat,
+                &artifact,
+                &url,
+                &resolved_notes,
+                &sk,
+                existing,
+            ) {
                 Ok(manifest) => {
                     if let Some(parent) = output.parent()
                         && !parent.as_os_str().is_empty()

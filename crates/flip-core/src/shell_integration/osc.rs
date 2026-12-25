@@ -59,7 +59,11 @@ pub enum TerminalNotificationUrgency {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum ShellEvent {
     IntegrationStatus {
         status: ShellIntegrationStatus,
@@ -245,7 +249,11 @@ fn build_safe_output_snippet(text: &str, query_lower: &str, max_bytes: usize) ->
 }
 
 impl CoreOscTracker {
-    pub fn new(session_id: String, host_id: Option<String>, initial_status: ShellIntegrationStatus) -> Self {
+    pub fn new(
+        session_id: String,
+        host_id: Option<String>,
+        initial_status: ShellIntegrationStatus,
+    ) -> Self {
         Self {
             session_id,
             host_id,
@@ -405,7 +413,9 @@ impl CoreOscTracker {
             if query_lower.is_empty() {
                 let snippet = cap
                     .filter(|c| !c.alt_screen)
-                    .and_then(|c| build_safe_output_snippet(&c.redacted_text, "", MAX_SNIPPET_BYTES))
+                    .and_then(|c| {
+                        build_safe_output_snippet(&c.redacted_text, "", MAX_SNIPPET_BYTES)
+                    })
                     .unwrap_or_default();
                 hits.push(OscBlockSearchMatch {
                     block: blk.clone(),
@@ -420,31 +430,33 @@ impl CoreOscTracker {
             let cmd_matched = blk.command.to_lowercase().contains(query_lower)
                 || blk.cwd.to_lowercase().contains(query_lower);
 
-            let lens_snippet = cap
-                .and_then(|c| c.structured.as_ref())
-                .and_then(|tbl| {
-                    for row in &tbl.rows {
-                        let cell_hit = row.cells.iter().any(|c| c.to_lowercase().contains(query_lower));
-                        let reason_hit = row
-                            .anomaly_reason
-                            .as_deref()
-                            .is_some_and(|r| r.to_lowercase().contains(query_lower));
-                        if cell_hit || reason_hit {
-                            let joined = if let Some(ref reason) = row.anomaly_reason {
-                                format!("{} · {}", row.cells.join(" | "), reason)
-                            } else {
-                                row.cells.join(" | ")
-                            };
-                            let (cut, was_cut) = truncate_preserving_redaction(&joined, MAX_SNIPPET_BYTES);
-                            return Some(if was_cut { format!("{cut}…") } else { cut });
-                        }
+            let lens_snippet = cap.and_then(|c| c.structured.as_ref()).and_then(|tbl| {
+                for row in &tbl.rows {
+                    let cell_hit = row
+                        .cells
+                        .iter()
+                        .any(|c| c.to_lowercase().contains(query_lower));
+                    let reason_hit = row
+                        .anomaly_reason
+                        .as_deref()
+                        .is_some_and(|r| r.to_lowercase().contains(query_lower));
+                    if cell_hit || reason_hit {
+                        let joined = if let Some(ref reason) = row.anomaly_reason {
+                            format!("{} · {}", row.cells.join(" | "), reason)
+                        } else {
+                            row.cells.join(" | ")
+                        };
+                        let (cut, was_cut) =
+                            truncate_preserving_redaction(&joined, MAX_SNIPPET_BYTES);
+                        return Some(if was_cut { format!("{cut}…") } else { cut });
                     }
-                    None
-                });
+                }
+                None
+            });
 
-            let output_snippet = cap
-                .filter(|c| !c.alt_screen)
-                .and_then(|c| build_safe_output_snippet(&c.redacted_text, query_lower, MAX_SNIPPET_BYTES));
+            let output_snippet = cap.filter(|c| !c.alt_screen).and_then(|c| {
+                build_safe_output_snippet(&c.redacted_text, query_lower, MAX_SNIPPET_BYTES)
+            });
 
             if let Some(snip) = lens_snippet {
                 hits.push(OscBlockSearchMatch {
@@ -465,7 +477,9 @@ impl CoreOscTracker {
             } else if cmd_matched {
                 let preview = cap
                     .filter(|c| !c.alt_screen)
-                    .and_then(|c| build_safe_output_snippet(&c.redacted_text, "", MAX_SNIPPET_BYTES))
+                    .and_then(|c| {
+                        build_safe_output_snippet(&c.redacted_text, "", MAX_SNIPPET_BYTES)
+                    })
                     .unwrap_or_default();
                 hits.push(OscBlockSearchMatch {
                     block: blk.clone(),
@@ -499,12 +513,15 @@ impl CoreOscTracker {
         let Ok(s) = std::str::from_utf8(params) else {
             return false;
         };
-        s.split(';').any(|tok| matches!(tok, "47" | "1047" | "1049"))
+        s.split(';')
+            .any(|tok| matches!(tok, "47" | "1047" | "1049"))
     }
 
     fn evict_block_output(&mut self, block_id: &str) {
         if let Some(removed) = self.block_outputs.remove(block_id) {
-            self.total_output_bytes = self.total_output_bytes.saturating_sub(removed.estimated_bytes);
+            self.total_output_bytes = self
+                .total_output_bytes
+                .saturating_sub(removed.estimated_bytes);
         }
     }
 
@@ -515,7 +532,9 @@ impl CoreOscTracker {
         self.output_fifo.push_back(block_id.clone());
         self.total_output_bytes = self.total_output_bytes.saturating_add(est);
 
-        while self.total_output_bytes > self.max_session_output_bytes && self.block_outputs.len() > 1 {
+        while self.total_output_bytes > self.max_session_output_bytes
+            && self.block_outputs.len() > 1
+        {
             let Some(oldest) = self.output_fifo.pop_front() else {
                 break;
             };
@@ -811,7 +830,12 @@ impl CoreOscTracker {
             return;
         }
         let (title, msg) = rest.split_once(';').unwrap_or((rest, ""));
-        self.emit_notification(Some(title), msg, TerminalNotificationUrgency::Normal, emitted);
+        self.emit_notification(
+            Some(title),
+            msg,
+            TerminalNotificationUrgency::Normal,
+            emitted,
+        );
     }
 
     fn handle_osc_99(&mut self, body: &str, emitted: &mut Vec<ShellEvent>) {
@@ -1124,7 +1148,9 @@ impl CoreOscTracker {
     }
 
     /// Pure off-lock computation: redacts captured bytes and parses Command Lenses.
-    pub fn compute_command_finalization(pending: PendingCommandFinalize) -> ComputedCommandFinalize {
+    pub fn compute_command_finalization(
+        pending: PendingCommandFinalize,
+    ) -> ComputedCommandFinalize {
         if pending.alt_screen {
             return ComputedCommandFinalize {
                 block_id: pending.block_id,
@@ -1261,13 +1287,15 @@ impl CoreOscTracker {
 
             // §6.5: revert cwd ONLY on failed `cd`/`pushd`/`popd` commands immediately so
             // subsequent commands observe the reverted cwd without waiting on background workers.
-            if code != 0 && is_cd_command(&command) && !self.last_valid_cwd.is_empty() {
-                if self.current_cwd != self.last_valid_cwd {
-                    self.current_cwd = self.last_valid_cwd.clone();
-                    emitted.push(DeferredOscItem::Immediate(ShellEvent::CwdChanged {
-                        cwd: self.current_cwd.clone(),
-                    }));
-                }
+            if code != 0
+                && is_cd_command(&command)
+                && !self.last_valid_cwd.is_empty()
+                && self.current_cwd != self.last_valid_cwd
+            {
+                self.current_cwd = self.last_valid_cwd.clone();
+                emitted.push(DeferredOscItem::Immediate(ShellEvent::CwdChanged {
+                    cwd: self.current_cwd.clone(),
+                }));
             }
 
             let pending = PendingCommandFinalize {
@@ -1368,7 +1396,7 @@ fn decode_base64_lenient(raw: &str) -> Option<String> {
 }
 
 fn is_cd_command(cmd: &str) -> bool {
-    let first = cmd.trim_start().split_whitespace().next().unwrap_or("");
+    let first = cmd.split_whitespace().next().unwrap_or("");
     matches!(first, "cd" | "pushd" | "popd")
 }
 
@@ -1406,14 +1434,14 @@ fn percent_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
-                && let Ok(val) = u8::from_str_radix(hex_str, 16)
-            {
-                out.push(val);
-                i += 3;
-                continue;
-            }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex_str, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;
@@ -1460,7 +1488,8 @@ mod tests {
 
     #[test]
     fn osc_tracker_idle_prompt_rejects_running_dirty_and_unready_states() {
-        let mut t = CoreOscTracker::new("sess-idle".into(), None, ShellIntegrationStatus::Injecting);
+        let mut t =
+            CoreOscTracker::new("sess-idle".into(), None, ShellIntegrationStatus::Injecting);
         // Not active yet -> never idle
         assert!(!t.is_at_idle_prompt());
 
@@ -1518,7 +1547,10 @@ mod tests {
         assert_eq!(detail_df.parse_status, ClusterParseStatus::Parsed);
         let raw_df = detail_df.captured_output.as_deref().unwrap();
         assert!(!raw_df.contains("\x1b["), "ANSI must be stripped");
-        assert!(!raw_df.contains("$ df -h"), "prompt before OSC 133;C must not bleed");
+        assert!(
+            !raw_df.contains("$ df -h"),
+            "prompt before OSC 133;C must not bleed"
+        );
         assert_eq!(detail_df.structured.as_ref().unwrap().rows.len(), 2);
 
         // 2. Alternate-screen TUI (`vim`) aborts capture cleanly without lens
@@ -1553,10 +1585,16 @@ mod tests {
         assert!(blk_err.has_captured_output);
         assert_eq!(blk_err.lens_kind, None);
         let detail_err = t.get_block_detail(&blk_err.id).unwrap();
-        assert_eq!(detail_err.parse_status, ClusterParseStatus::SkippedIncomplete);
+        assert_eq!(
+            detail_err.parse_status,
+            ClusterParseStatus::SkippedIncomplete
+        );
         assert!(detail_err.structured.is_none());
         let err_txt = detail_err.captured_output.as_deref().unwrap();
-        assert!(!err_txt.contains("ghp_1234567890"), "captured output must be redacted");
+        assert!(
+            !err_txt.contains("ghp_1234567890"),
+            "captured output must be redacted"
+        );
         assert!(err_txt.contains("REDACTED"));
     }
 
@@ -1580,7 +1618,12 @@ mod tests {
         let d0 = t.get_block_detail(&blk0.id).unwrap();
         assert!(d0.output_truncated);
         assert_eq!(d0.parse_status, ClusterParseStatus::SkippedIncomplete);
-        assert!(!d0.captured_output.as_deref().unwrap().contains("ghp_1234567890"));
+        assert!(
+            !d0.captured_output
+                .as_deref()
+                .unwrap()
+                .contains("ghp_1234567890")
+        );
 
         // 2. Subsequent outputs trigger FIFO eviction of oldest block output while keeping metadata
         let echo_cmd = BASE64.encode(b"echo small");
@@ -1593,11 +1636,17 @@ mod tests {
             t.feed(s.as_bytes());
         }
         let d0_after = t.get_block_detail(&t.blocks[0].id).unwrap();
-        assert!(d0_after.output_evicted, "oldest output must be evicted under budget");
+        assert!(
+            d0_after.output_evicted,
+            "oldest output must be evicted under budget"
+        );
         assert!(d0_after.captured_output.is_none());
         let d_last = t.get_block_detail(&t.blocks.last().unwrap().id).unwrap();
         assert!(!d_last.output_evicted);
-        assert_eq!(d_last.captured_output.as_deref(), Some(small_payload.as_str()));
+        assert_eq!(
+            d_last.captured_output.as_deref(),
+            Some(small_payload.as_str())
+        );
 
         // 3. clear_blocks resets everything cleanly
         t.clear_blocks();

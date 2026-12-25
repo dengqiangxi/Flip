@@ -18,9 +18,7 @@ use flip_core::paths::FlipPaths;
 use flip_core::pf::PortForwardManager;
 use flip_core::pty::LocalPtyOptions;
 use flip_core::recovery::{RecoveryOrchestrator, RecoveryTrigger};
-use flip_core::session::{
-    AutomatedInputOrigin, SessionInputActor, SessionManager, SessionState,
-};
+use flip_core::session::{AutomatedInputOrigin, SessionInputActor, SessionManager, SessionState};
 use flip_core::sftp::SftpManager;
 use flip_core::ssh::types::SshConnectRequest;
 use flip_core::store::entities::{
@@ -317,7 +315,10 @@ impl server::Handler for MockTmuxSshHandler {
         if cmd.contains("__FLIP_TMUX_SESSIONS__") && cmd.contains("awk -F") {
             let _ = session.channel_success(channel);
             let sep = "::FLIP_SEP::";
-            let mut out = format!("__FLIP_TMUX_VERSION__\n{}\n__FLIP_TMUX_SESSIONS__\n", snap.version_line);
+            let mut out = format!(
+                "__FLIP_TMUX_VERSION__\n{}\n__FLIP_TMUX_SESSIONS__\n",
+                snap.version_line
+            );
             if snap.server_running && !snap.suppress_identity_probes {
                 let target_matches = cmd.contains(&format!("'{}'", snap.session_id))
                     || cmd.contains(&format!("'{}'", snap.session_name));
@@ -429,9 +430,7 @@ impl server::Handler for MockTmuxSshHandler {
                 .session_created
                 .map(|v| v.to_string())
                 .unwrap_or_default();
-            let line = format!(
-                "{pid_s}{sep}{start_s}{sep}$1{sep}{created_s}{sep}created_sess\n"
-            );
+            let line = format!("{pid_s}{sep}{start_s}{sep}$1{sep}{created_s}{sep}created_sess\n");
             let _ = session.channel_success(channel);
             let _ = session.data(channel, line.into_bytes());
             let _ = session.exit_status_request(channel, 0);
@@ -486,17 +485,26 @@ async fn start_mock_tmux_ssh(
 ) {
     let key_path = dir.join(format!("mock_tmux_{tag}_ed25519"));
     let out = Command::new("/usr/bin/ssh-keygen")
-        .args(["-q", "-t", "ed25519", "-N", "", "-f", key_path.to_str().unwrap()])
+        .args([
+            "-q",
+            "-t",
+            "ed25519",
+            "-N",
+            "",
+            "-f",
+            key_path.to_str().unwrap(),
+        ])
         .output()
         .expect("ssh-keygen");
     assert!(out.status.success());
     let key = russh::keys::load_secret_key(&key_path, None).unwrap();
 
-    let mut config = server::Config::default();
-    config.auth_rejection_time = Duration::from_millis(5);
-    config.auth_rejection_time_initial = Some(Duration::from_millis(0));
-    config.keys.push(key);
-    let config = Arc::new(config);
+    let config = Arc::new(server::Config {
+        auth_rejection_time: Duration::from_millis(5),
+        auth_rejection_time_initial: Some(Duration::from_millis(0)),
+        keys: vec![key],
+        ..Default::default()
+    });
 
     let state = Arc::new(Mutex::new(initial));
     let attach_count = Arc::new(AtomicUsize::new(0));
@@ -657,7 +665,10 @@ async fn v060_discover_group_inheritance_strict_readonly_kill_identity_and_outco
     assert!(inv.server_running);
     assert_eq!(inv.version_major_minor, Some((3, 4)));
     assert_eq!(inv.sessions.len(), 1);
-    assert_eq!(inv.sessions[0].identity.identity_strength, TmuxIdentityStrength::Strong);
+    assert_eq!(
+        inv.sessions[0].identity.identity_strength,
+        TmuxIdentityStrength::Strong
+    );
     assert!(
         !inv.sessions[0].windows[0].panes[0]
             .title
@@ -711,7 +722,11 @@ async fn v060_discover_group_inheritance_strict_readonly_kill_identity_and_outco
             },
         )
         .unwrap_err();
-    assert!(ro_attach_err.to_string().contains("HOST_STRICT_READONLY_DENIED"));
+    assert!(
+        ro_attach_err
+            .to_string()
+            .contains("HOST_STRICT_READONLY_DENIED")
+    );
 
     let ro_create_err = create_tmux_session(
         Arc::clone(&store),
@@ -729,7 +744,11 @@ async fn v060_discover_group_inheritance_strict_readonly_kill_identity_and_outco
     )
     .await
     .unwrap_err();
-    assert!(ro_create_err.to_string().contains("HOST_STRICT_READONLY_DENIED"));
+    assert!(
+        ro_create_err
+            .to_string()
+            .contains("HOST_STRICT_READONLY_DENIED")
+    );
 
     // 4. Legacy tmux 1.8 rejects `-c` start_dir on create_tmux_session
     {
@@ -754,7 +773,11 @@ async fn v060_discover_group_inheritance_strict_readonly_kill_identity_and_outco
     )
     .await
     .unwrap_err();
-    assert!(legacy_err.to_string().contains("TMUX_FEATURE_UNSUPPORTED_VERSION"));
+    assert!(
+        legacy_err
+            .to_string()
+            .contains("TMUX_FEATURE_UNSUPPORTED_VERSION")
+    );
 
     // 5. Restore tmux 3.4 & verify kill_tmux_session blocks wrong confirm name AND drifted server PID
     {
@@ -777,7 +800,11 @@ async fn v060_discover_group_inheritance_strict_readonly_kill_identity_and_outco
     )
     .await
     .unwrap_err();
-    assert!(drift_kill.to_string().contains("TMUX_SESSION_IDENTITY_MISMATCH"));
+    assert!(
+        drift_kill
+            .to_string()
+            .contains("TMUX_SESSION_IDENTITY_MISMATCH")
+    );
 
     // 6. OutcomeUnknown when transport drops mid-mutation after exec Success
     state.lock().unwrap().drop_after_exec_success = true;
@@ -845,7 +872,11 @@ async fn v060_discover_group_inheritance_strict_readonly_kill_identity_and_outco
     )
     .await
     .unwrap_err();
-    assert!(bad_confirm.to_string().contains("TMUX_KILL_CONFIRM_MISMATCH"));
+    assert!(
+        bad_confirm
+            .to_string()
+            .contains("TMUX_KILL_CONFIRM_MISMATCH")
+    );
 
     let ok_kill = kill_tmux_session(
         Arc::clone(&store),
@@ -924,8 +955,8 @@ async fn v060_handshake_agent_forward_decline_bastion_zero_inject_and_eof_exit_l
         port_ok,
         HostEnvironment::Dev,
         HostProtectionMode::Standard,
-        true,  // agent_forwarding=true -> declined by mock!
-        true,  // auto_reconnect=true -> must NOT trigger on clean detach!
+        true, // agent_forwarding=true -> declined by mock!
+        true, // auto_reconnect=true -> must NOT trigger on clean detach!
         None,
     );
     let s1 = sessions
@@ -950,7 +981,11 @@ async fn v060_handshake_agent_forward_decline_bastion_zero_inject_and_eof_exit_l
         )
         .unwrap();
     let ended = wait_for_state(&sessions, &s1.session_id, &[SessionState::Exited], 4000).await;
-    assert_eq!(ended.exit_code, Some(0), "EOF before ExitStatus must preserve exit_code=0");
+    assert_eq!(
+        ended.exit_code,
+        Some(0),
+        "EOF before ExitStatus must preserve exit_code=0"
+    );
     assert_eq!(
         ended.tmux_binding.as_ref().map(|b| b.post_exit_state),
         Some(TmuxPostExitState::DetachedAlive),
@@ -1031,9 +1066,13 @@ async fn v060_handshake_agent_forward_decline_bastion_zero_inject_and_eof_exit_l
             },
         )
         .unwrap();
-    let failed_bastion = wait_for_state(&sessions, &sb.session_id, &[SessionState::Failed], 4000).await;
+    let failed_bastion =
+        wait_for_state(&sessions, &sb.session_id, &[SessionState::Failed], 4000).await;
     assert_eq!(
-        failed_bastion.error_payload.as_ref().map(|p| p.code.as_str()),
+        failed_bastion
+            .error_payload
+            .as_ref()
+            .map(|p| p.code.as_str()),
         Some("TMUX_EXEC_REJECTED_BY_SERVER")
     );
     assert!(pty_bastion.lock().unwrap().is_empty());
@@ -1096,10 +1135,16 @@ async fn v060_reconnect_verifies_identity_and_blocks_recreated_session_or_legacy
         {
             break;
         }
-        assert!(tokio::time::Instant::now() < deadline, "auto-reattach did not complete");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "auto-reattach did not complete"
+        );
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
-    assert!(pty_a.lock().unwrap().is_empty(), "auto-reattach must inject 0 extra bytes");
+    assert!(
+        pty_a.lock().unwrap().is_empty(),
+        "auto-reattach must inject 0 extra bytes"
+    );
 
     // Trigger graceful local detach via SessionManager::detach_tmux_session -> must verify DetachedAlive
     sessions.detach_tmux_session(&sa.session_id).unwrap();
@@ -1111,7 +1156,9 @@ async fn v060_reconnect_verifies_identity_and_blocks_recreated_session_or_legacy
 
     // Subcase B: Recreated same-name session with different `session_created` -> reconnect MUST BLOCK!
     state_a.lock().unwrap().session_created = Some(1700009999);
-    let _ = sessions.reconnect_ssh_session(Arc::clone(&store), &sa.session_id).unwrap();
+    let _ = sessions
+        .reconnect_ssh_session(Arc::clone(&store), &sa.session_id)
+        .unwrap();
     let mismatch = wait_for_state(&sessions, &sa.session_id, &[SessionState::Failed], 4000).await;
     assert_eq!(
         mismatch.error_payload.as_ref().map(|p| p.code.as_str()),
@@ -1139,7 +1186,9 @@ async fn v060_reconnect_verifies_identity_and_blocks_recreated_session_or_legacy
             ..Default::default()
         })
         .unwrap();
-    let _ = sessions.reconnect_ssh_session(Arc::clone(&store), &sa.session_id).unwrap();
+    let _ = sessions
+        .reconnect_ssh_session(Arc::clone(&store), &sa.session_id)
+        .unwrap();
     let drifted = wait_for_state(&sessions, &sa.session_id, &[SessionState::Failed], 4000).await;
     assert_eq!(
         drifted.error_payload.as_ref().map(|p| p.code.as_str()),
@@ -1243,7 +1292,11 @@ async fn v060_anti_injection_readonly_attach_and_mcp_privacy_isolation() {
     let human_ro_err = sessions
         .send_input(&s_ro.session_id, b"ls\n".to_vec())
         .unwrap_err();
-    assert!(human_ro_err.to_string().contains("TMUX_READONLY_ATTACH_DENIED"));
+    assert!(
+        human_ro_err
+            .to_string()
+            .contains("TMUX_READONLY_ATTACH_DENIED")
+    );
     assert!(pty_rx.lock().unwrap().is_empty());
 
     // 2. Writable tmux attach allows HumanGui, but blocks AutomatedGui, McpClient, Cluster InteractivePty, and auto-fallback
@@ -1281,23 +1334,36 @@ async fn v060_anti_injection_readonly_attach_and_mcp_privacy_isolation() {
 
     let batch_err = sessions
         .dispatch_automated_input(
-            &[s_rw.session_id.clone()],
+            std::slice::from_ref(&s_rw.session_id),
             b"echo hi\n",
             AutomatedInputOrigin::BatchCommand,
             Some("echo hi"),
         )
         .unwrap_err();
-    assert!(batch_err.to_string().contains("TMUX_SESSION_AUTOMATED_INPUT_DENIED"));
+    assert!(
+        batch_err
+            .to_string()
+            .contains("TMUX_SESSION_AUTOMATED_INPUT_DENIED")
+    );
 
     let mcp_err = sessions
-        .send_input_with_actor(&s_rw.session_id, b"id\n".to_vec(), SessionInputActor::McpClient)
+        .send_input_with_actor(
+            &s_rw.session_id,
+            b"id\n".to_vec(),
+            SessionInputActor::McpClient,
+        )
         .unwrap_err();
-    assert!(mcp_err.to_string().contains("TMUX_SESSION_AUTOMATED_INPUT_DENIED"));
+    assert!(
+        mcp_err
+            .to_string()
+            .contains("TMUX_SESSION_AUTOMATED_INPUT_DENIED")
+    );
 
     // Cluster InteractivePty targeting explicit tmux session MUST be BlockedByPolicy
     let cluster = Arc::new(ClusterManager::new());
     let frozen = Arc::new(
-        FrozenTargetSet::from_sessions(&store, &sessions, &[s_rw.session_id.clone()]).unwrap(),
+        FrozenTargetSet::from_sessions(&store, &sessions, std::slice::from_ref(&s_rw.session_id))
+            .unwrap(),
     );
     let out = cluster
         .run_task(
@@ -1328,7 +1394,10 @@ async fn v060_anti_injection_readonly_attach_and_mcp_privacy_isolation() {
             None,
         )
         .await;
-    assert_eq!(out.report.results[0].status, ClusterHostStatus::BlockedByPolicy);
+    assert_eq!(
+        out.report.results[0].status,
+        ClusterHostStatus::BlockedByPolicy
+    );
 
     // 3. P1-6 Privacy isolation: MCP visibility hides private tmux session completely!
     let client = McpClientRecord {
@@ -1365,8 +1434,16 @@ async fn v060_anti_injection_readonly_attach_and_mcp_privacy_isolation() {
     )
     .await
     .unwrap();
-    assert!(inv.sessions[0].flip_attached_session_ids.contains(&s_ro.session_id));
-    assert!(!inv.sessions[0].flip_attached_session_ids.contains(&s_rw.session_id));
+    assert!(
+        inv.sessions[0]
+            .flip_attached_session_ids
+            .contains(&s_ro.session_id)
+    );
+    assert!(
+        !inv.sessions[0]
+            .flip_attached_session_ids
+            .contains(&s_rw.session_id)
+    );
 
     // HumanGui typing on writable tmux tab succeeds
     sessions
@@ -1478,7 +1555,11 @@ async fn v060_cr_socket_drift_and_host_address_drift_zero_wrong_target_ops() {
     )
     .await
     .unwrap_err();
-    assert!(kill_drift_err.to_string().contains("TMUX_SOCKET_CONFIG_DRIFT"));
+    assert!(
+        kill_drift_err
+            .to_string()
+            .contains("TMUX_SOCKET_CONFIG_DRIFT")
+    );
 
     let rename_drift_err = rename_tmux_session(
         Arc::clone(&store),
@@ -1494,7 +1575,11 @@ async fn v060_cr_socket_drift_and_host_address_drift_zero_wrong_target_ops() {
     )
     .await
     .unwrap_err();
-    assert!(rename_drift_err.to_string().contains("TMUX_SOCKET_CONFIG_DRIFT"));
+    assert!(
+        rename_drift_err
+            .to_string()
+            .contains("TMUX_SOCKET_CONFIG_DRIFT")
+    );
 
     let detach_drift_err = detach_tmux_client(
         Arc::clone(&store),
@@ -1512,7 +1597,11 @@ async fn v060_cr_socket_drift_and_host_address_drift_zero_wrong_target_ops() {
     )
     .await
     .unwrap_err();
-    assert!(detach_drift_err.to_string().contains("TMUX_SOCKET_CONFIG_DRIFT"));
+    assert!(
+        detach_drift_err
+            .to_string()
+            .contains("TMUX_SOCKET_CONFIG_DRIFT")
+    );
 
     assert!(
         execs_a.lock().unwrap().is_empty(),
@@ -1555,8 +1644,15 @@ async fn v060_cr_socket_drift_and_host_address_drift_zero_wrong_target_ops() {
     )
     .await
     .unwrap_err();
-    assert!(stale_src_err.to_string().contains("TMUX_CONNECTION_IDENTITY_DRIFT"));
-    assert!(execs_a.lock().unwrap().is_empty(), "Server A must receive 0 execs");
+    assert!(
+        stale_src_err
+            .to_string()
+            .contains("TMUX_CONNECTION_IDENTITY_DRIFT")
+    );
+    assert!(
+        execs_a.lock().unwrap().is_empty(),
+        "Server A must receive 0 execs"
+    );
 
     // 2b. Discovery with source_session_id=None & on_demand_connect=false MUST NOT borrow stale Server A handle!
     let no_borrow_err = discover_host_tmux(
@@ -1572,8 +1668,15 @@ async fn v060_cr_socket_drift_and_host_address_drift_zero_wrong_target_ops() {
     )
     .await
     .unwrap_err();
-    assert!(no_borrow_err.to_string().contains("TMUX_NO_ACTIVE_SSH_SESSION"));
-    assert!(execs_a.lock().unwrap().is_empty(), "Server A must receive 0 execs");
+    assert!(
+        no_borrow_err
+            .to_string()
+            .contains("TMUX_NO_ACTIVE_SSH_SESSION")
+    );
+    assert!(
+        execs_a.lock().unwrap().is_empty(),
+        "Server A must receive 0 execs"
+    );
 
     // 2c. Discovery with on_demand_connect=true dials NEW Server B cleanly (0 execs on Server A)!
     let inv_b = discover_host_tmux(
@@ -1594,8 +1697,14 @@ async fn v060_cr_socket_drift_and_host_address_drift_zero_wrong_target_ops() {
         inv_b.sessions[0].flip_attached_session_ids.is_empty(),
         "stale Server A tab must not be correlated onto Server B"
     );
-    assert!(execs_a.lock().unwrap().is_empty(), "Server A must still receive 0 execs");
-    assert!(!execs_b.lock().unwrap().is_empty(), "Server B must receive discovery exec");
+    assert!(
+        execs_a.lock().unwrap().is_empty(),
+        "Server A must still receive 0 execs"
+    );
+    assert!(
+        !execs_b.lock().unwrap().is_empty(),
+        "Server B must receive discovery exec"
+    );
 
     // 2d. Killing with old Server A identity fails with TMUX_CONNECTION_IDENTITY_DRIFT and 0 kills anywhere!
     execs_b.lock().unwrap().clear();
@@ -1613,7 +1722,11 @@ async fn v060_cr_socket_drift_and_host_address_drift_zero_wrong_target_ops() {
     )
     .await
     .unwrap_err();
-    assert!(kill_old_host_err.to_string().contains("TMUX_CONNECTION_IDENTITY_DRIFT"));
+    assert!(
+        kill_old_host_err
+            .to_string()
+            .contains("TMUX_CONNECTION_IDENTITY_DRIFT")
+    );
     assert!(execs_a.lock().unwrap().is_empty());
     assert!(execs_b.lock().unwrap().is_empty());
 
@@ -1680,7 +1793,10 @@ async fn v060_cr_mcp_privacy_blocks_read_and_inflight_wait_by_known_session_id()
             }),
         })
         .await;
-    assert!(pub_read.ok, "public session should be readable before privacy toggle");
+    assert!(
+        pub_read.ok,
+        "public session should be readable before privacy toggle"
+    );
 
     // 2. Start an in-flight `wait_for_session` while public, then toggle privacy ON mid-wait!
     let sessions_toggle = Arc::clone(&sessions);
@@ -1710,13 +1826,22 @@ async fn v060_cr_mcp_privacy_blocks_read_and_inflight_wait_by_known_session_id()
         wait_started.elapsed() < Duration::from_secs(3),
         "in-flight wait_for_session must wake immediately when privacy mode is enabled"
     );
-    assert!(!wait_res.ok, "in-flight wait_for_session must fail closed when session turns private");
+    assert!(
+        !wait_res.ok,
+        "in-flight wait_for_session must fail closed when session turns private"
+    );
     assert_eq!(wait_res.error_code.as_deref(), Some("NOT_FOUND"));
-    assert!(wait_res.result.is_none(), "zero output bytes may be returned after privacy toggle");
+    assert!(
+        wait_res.result.is_none(),
+        "zero output bytes may be returned after privacy toggle"
+    );
 
     // 3. Subsequent `read_terminal_output` & `wait_for_session` by known sessionId MUST return NOT_FOUND
     for (tool, args) in [
-        ("read_terminal_output", serde_json::json!({ "sessionId": sid })),
+        (
+            "read_terminal_output",
+            serde_json::json!({ "sessionId": sid }),
+        ),
         (
             "wait_for_session",
             serde_json::json!({ "sessionId": sid, "until": "idle", "idleMs": 1000, "timeoutSecs": 2 }),
@@ -1733,7 +1858,10 @@ async fn v060_cr_mcp_privacy_blocks_read_and_inflight_wait_by_known_session_id()
                 }),
             })
             .await;
-        assert!(!res.ok, "{tool} must fail on private session by known sessionId");
+        assert!(
+            !res.ok,
+            "{tool} must fail on private session by known sessionId"
+        );
         assert_eq!(
             res.error_code.as_deref(),
             Some("NOT_FOUND"),
@@ -1791,7 +1919,10 @@ async fn v060_cr_manual_legacy_attach_and_unfrozen_attach_or_create_recovery_blo
     .await
     .unwrap();
     let weak_id = inv_18.sessions[0].identity.clone();
-    assert_eq!(weak_id.identity_strength, TmuxIdentityStrength::WeakLegacyTmux);
+    assert_eq!(
+        weak_id.identity_strength,
+        TmuxIdentityStrength::WeakLegacyTmux
+    );
 
     // A1. WorkspaceRestore with WeakLegacyTmux fails BEFORE dialing!
     let ws_err = sessions
@@ -1815,7 +1946,8 @@ async fn v060_cr_manual_legacy_attach_and_unfrozen_attach_or_create_recovery_blo
             },
         )
         .unwrap();
-    let ws_failed = wait_for_state(&sessions, &ws_err.session_id, &[SessionState::Failed], 4000).await;
+    let ws_failed =
+        wait_for_state(&sessions, &ws_err.session_id, &[SessionState::Failed], 4000).await;
     assert_eq!(
         ws_failed.error_payload.as_ref().map(|p| p.code.as_str()),
         Some("TMUX_LEGACY_MANUAL_REATTACH_REQUIRED")
@@ -1845,11 +1977,23 @@ async fn v060_cr_manual_legacy_attach_and_unfrozen_attach_or_create_recovery_blo
             },
         )
         .unwrap();
-    let running_18 = wait_for_state(&sessions, &s18_manual.session_id, &[SessionState::Running], 4000).await;
+    let running_18 = wait_for_state(
+        &sessions,
+        &s18_manual.session_id,
+        &[SessionState::Running],
+        4000,
+    )
+    .await;
     assert_eq!(running_18.state, SessionState::Running);
     assert_eq!(attach_18.load(Ordering::SeqCst), 1);
 
-    let dropped_18 = wait_for_state(&sessions, &s18_manual.session_id, &[SessionState::Failed], 4000).await;
+    let dropped_18 = wait_for_state(
+        &sessions,
+        &s18_manual.session_id,
+        &[SessionState::Failed],
+        4000,
+    )
+    .await;
     assert_eq!(
         dropped_18.error_payload.as_ref().map(|p| p.code.as_str()),
         Some("TMUX_LEGACY_MANUAL_REATTACH_REQUIRED")
@@ -1899,7 +2043,8 @@ async fn v060_cr_manual_legacy_attach_and_unfrozen_attach_or_create_recovery_blo
             },
         )
         .unwrap();
-    let aoc_failed = wait_for_state(&sessions, &saoc.session_id, &[SessionState::Failed], 4000).await;
+    let aoc_failed =
+        wait_for_state(&sessions, &saoc.session_id, &[SessionState::Failed], 4000).await;
     assert_eq!(
         aoc_failed.error_payload.as_ref().map(|p| p.code.as_str()),
         Some("TMUX_AUTO_RECONNECT_REQUIRES_STRONG_IDENTITY")
@@ -1926,16 +2071,28 @@ async fn v060_cr_manual_legacy_attach_and_unfrozen_attach_or_create_recovery_blo
     let _ev = orchestrator
         .run_recovery(RecoveryTrigger::SystemWake, None)
         .await;
-    assert_eq!(attach_18.load(Ordering::SeqCst), 1, "RecoveryOrchestrator must not reattach legacy 1.8");
-    assert_eq!(attach_aoc.load(Ordering::SeqCst), 1, "RecoveryOrchestrator must not reattach unfrozen AttachOrCreate");
+    assert_eq!(
+        attach_18.load(Ordering::SeqCst),
+        1,
+        "RecoveryOrchestrator must not reattach legacy 1.8"
+    );
+    assert_eq!(
+        attach_aoc.load(Ordering::SeqCst),
+        1,
+        "RecoveryOrchestrator must not reattach unfrozen AttachOrCreate"
+    );
 
     // Direct non-interactive reconnect MUST also fail closed with TMUX_AUTO_RECONNECT_REQUIRES_STRONG_IDENTITY
     sessions
         .reconnect_ssh_session_with_options(Arc::clone(&store), &saoc.session_id, true)
         .unwrap();
-    let aoc_retry_failed = wait_for_state(&sessions, &saoc.session_id, &[SessionState::Failed], 4000).await;
+    let aoc_retry_failed =
+        wait_for_state(&sessions, &saoc.session_id, &[SessionState::Failed], 4000).await;
     assert_eq!(
-        aoc_retry_failed.error_payload.as_ref().map(|p| p.code.as_str()),
+        aoc_retry_failed
+            .error_payload
+            .as_ref()
+            .map(|p| p.code.as_str()),
         Some("TMUX_AUTO_RECONNECT_REQUIRES_STRONG_IDENTITY")
     );
     assert_eq!(attach_aoc.load(Ordering::SeqCst), 1);
@@ -2012,8 +2169,14 @@ async fn v060_cr_agent_timeout_immediate_exec_exit_and_trzsz_zero_input() {
             _ => {}
         }
     }
-    assert!(!saw_running, "immediate tmux startup failure must NEVER emit Running");
-    assert!(saw_failed, "immediate tmux startup failure must transition directly to Failed");
+    assert!(
+        !saw_running,
+        "immediate tmux startup failure must NEVER emit Running"
+    );
+    assert!(
+        saw_failed,
+        "immediate tmux startup failure must transition directly to Failed"
+    );
     assert!(
         fail_msg.contains("can't find session") || fail_msg.contains("code 1"),
         "startup error should preserve remote diagnostic output, got: {fail_msg}"
@@ -2060,7 +2223,8 @@ async fn v060_cr_agent_timeout_immediate_exec_exit_and_trzsz_zero_input() {
             },
         )
         .unwrap();
-    let failed_hang = wait_for_state(&sessions, &s_hang.session_id, &[SessionState::Failed], 8000).await;
+    let failed_hang =
+        wait_for_state(&sessions, &s_hang.session_id, &[SessionState::Failed], 8000).await;
     assert!(
         failed_hang
             .error

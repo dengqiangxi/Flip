@@ -127,7 +127,11 @@ async fn mcp_wait_for_session_handles_idle_status_change_exit_prompt_and_policy_
 
     // 1. Catalog exposes 39 tools including wait_for_session, send_and_expect, and tmux_* tools
     let tools = mcp.tool_catalog();
-    assert_eq!(tools.len(), 39, "expected 39 MCP tools with expose_config_tools=true");
+    assert_eq!(
+        tools.len(),
+        39,
+        "expected 39 MCP tools with expose_config_tools=true"
+    );
     assert!(
         tools
             .iter()
@@ -206,15 +210,28 @@ async fn mcp_wait_for_session_handles_idle_status_change_exit_prompt_and_policy_
             }),
         })
         .await;
-    assert!(rpc_res.ok, "wait_for_session status_change failed: {:?}", rpc_res.error_message);
+    assert!(
+        rpc_res.ok,
+        "wait_for_session status_change failed: {:?}",
+        rpc_res.error_message
+    );
     let val = rpc_res.result.unwrap();
     assert_eq!(val["satisfied"], serde_json::json!(true));
     assert_eq!(val["timedOut"], serde_json::json!(false));
     assert_eq!(val["reason"], serde_json::json!("program_status_changed"));
-    assert_eq!(val["programStatus"], serde_json::json!(ProgramStatusKind::Waiting));
-    assert_eq!(val["programStatusMessage"], serde_json::json!("Approve rollout"));
+    assert_eq!(
+        val["programStatus"],
+        serde_json::json!(ProgramStatusKind::Waiting)
+    );
+    assert_eq!(
+        val["programStatusMessage"],
+        serde_json::json!("Approve rollout")
+    );
     let tail = val["tailOutput"].as_str().unwrap_or("");
-    assert!(!tail.contains("ghp_1234567890"), "tailOutput must redact secrets");
+    assert!(
+        !tail.contains("ghp_1234567890"),
+        "tailOutput must redact secrets"
+    );
     assert!(tail.contains("REDACTED"));
 
     // 4. `idle` wakes once output stays quiet for 1000ms
@@ -239,8 +256,10 @@ async fn mcp_wait_for_session_handles_idle_status_change_exit_prompt_and_policy_
     assert_eq!(idle_val["reason"], serde_json::json!("output_idle"));
 
     // 5. Policy isolation: setting allow_local_sessions=false MUST deny wait_for_session on local session
-    let mut patch = McpClientPolicyPatch::default();
-    patch.allow_local_sessions = Some(false);
+    let patch = McpClientPolicyPatch {
+        allow_local_sessions: Some(false),
+        ..Default::default()
+    };
     let mut updated_policy = McpClientPolicy::default();
     updated_policy.apply_patch(patch);
     store
@@ -262,7 +281,10 @@ async fn mcp_wait_for_session_handles_idle_status_change_exit_prompt_and_policy_
             }),
         })
         .await;
-    assert!(!denied_res.ok, "client with allow_local_sessions=false must be denied wait_for_session");
+    assert!(
+        !denied_res.ok,
+        "client with allow_local_sessions=false must be denied wait_for_session"
+    );
 
     // 6. `exit` wakes promptly when session exits
     let sessions_exit = Arc::clone(&sessions);

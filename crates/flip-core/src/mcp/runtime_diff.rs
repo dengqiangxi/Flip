@@ -95,10 +95,8 @@ impl RuntimeDiffStore {
         }
         let redacted = redact_text(&pending.raw_diff, &[]).redacted_text;
         let (diff_text, truncated) = if redacted.len() > self.max_entry_bytes {
-            let (head, _) = truncate_preserving_redaction(
-                &redacted,
-                self.max_entry_bytes.saturating_sub(24),
-            );
+            let (head, _) =
+                truncate_preserving_redaction(&redacted, self.max_entry_bytes.saturating_sub(24));
             (format!("{head}\n... [diff truncated]"), true)
         } else {
             (redacted, false)

@@ -153,9 +153,7 @@ pub fn compile_bounded_regex(pattern: &str, field_name: &str) -> FlipResult<Rege
         .dfa_size_limit(CUSTOM_LENS_DFA_SIZE_LIMIT)
         .build()
         .map_err(|e| {
-            FlipError::InvalidArgument(format!(
-                "Invalid or oversized regex in {field_name}: {e}"
-            ))
+            FlipError::InvalidArgument(format!("Invalid or oversized regex in {field_name}: {e}"))
         })
 }
 
@@ -272,8 +270,9 @@ pub fn validate_custom_lens_rules(rules: &[CustomLensRule]) -> FlipResult<()> {
             "At most {MAX_CUSTOM_LENS_RULES} custom lens rules are allowed"
         )));
     }
-    let json_bytes = serde_json::to_vec(rules)
-        .map_err(|e| FlipError::InvalidArgument(format!("Failed to serialize custom lenses: {e}")))?;
+    let json_bytes = serde_json::to_vec(rules).map_err(|e| {
+        FlipError::InvalidArgument(format!("Failed to serialize custom lenses: {e}"))
+    })?;
     if json_bytes.len() > MAX_CUSTOM_LENS_TOTAL_JSON_BYTES {
         return Err(FlipError::InvalidArgument(format!(
             "Custom lenses payload ({} bytes) exceeds {} byte limit",

@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use flip_core::cluster::exec::run_pty_marker_command;
-use flip_core::cluster::health::{ClusterHealthRequest, ClusterHealthStatus, collect_cluster_health};
+use flip_core::cluster::health::{
+    ClusterHealthRequest, ClusterHealthStatus, collect_cluster_health,
+};
 use flip_core::cluster::patch::{
     ClusterPatchHostStatus, ClusterPatchManager, ClusterPatchSpec, ExecutePreparedPatchRequest,
     MAX_PREPARED_PATCHES, PendingVerifyOutcome, PrepareClusterPatchRequest,
@@ -220,17 +222,26 @@ async fn start_m6_ssh(
 ) -> (u16, Arc<AtomicUsize>, Arc<Mutex<Vec<u8>>>) {
     let key_path = dir.join(format!("m6_{tag}_ed25519"));
     let out = Command::new("/usr/bin/ssh-keygen")
-        .args(["-q", "-t", "ed25519", "-N", "", "-f", key_path.to_str().unwrap()])
+        .args([
+            "-q",
+            "-t",
+            "ed25519",
+            "-N",
+            "",
+            "-f",
+            key_path.to_str().unwrap(),
+        ])
         .output()
         .expect("ssh-keygen");
     assert!(out.status.success());
     let key = russh::keys::load_secret_key(&key_path, None).unwrap();
 
-    let mut config = server::Config::default();
-    config.auth_rejection_time = Duration::from_millis(5);
-    config.auth_rejection_time_initial = Some(Duration::from_millis(0));
-    config.keys.push(key);
-    let config = Arc::new(config);
+    let config = Arc::new(server::Config {
+        auth_rejection_time: Duration::from_millis(5),
+        auth_rejection_time_initial: Some(Duration::from_millis(0)),
+        keys: vec![key],
+        ..Default::default()
+    });
 
     let exec_count = Arc::new(AtomicUsize::new(0));
     let pty_rx = Arc::new(Mutex::new(Vec::new()));
@@ -268,7 +279,11 @@ fn save_host(store: &Store, label: &str, port: u16) -> flip_core::store::entitie
         .unwrap()
 }
 
-async fn open_ssh_running(sessions: &Arc<SessionManager>, store: &Arc<Store>, host_id: &str) -> String {
+async fn open_ssh_running(
+    sessions: &Arc<SessionManager>,
+    store: &Arc<Store>,
+    host_id: &str,
+) -> String {
     let info = sessions
         .create_ssh_session(
             Arc::clone(store),
@@ -293,7 +308,8 @@ async fn open_ssh_running(sessions: &Arc<SessionManager>, store: &Arc<Store>, ho
 }
 
 #[tokio::test]
-async fn v4_m6_drop_before_success_alt_screen_guard_mixed_channels_deadline_and_progress_isolation() {
+async fn v4_m6_drop_before_success_alt_screen_guard_mixed_channels_deadline_and_progress_isolation()
+{
     let dir = TempDirGuard::new("v4m6-matrix");
     let paths = FlipPaths::from_data_dir(dir.0.clone());
     let store = Arc::new(Store::open(&paths, Arc::new(InMemoryKeychain::default())).unwrap());
@@ -336,7 +352,10 @@ async fn v4_m6_drop_before_success_alt_screen_guard_mixed_channels_deadline_and_
             None,
         )
         .await;
-    assert_eq!(out_drop.report.results[0].status, ClusterHostStatus::OutcomeUnknown);
+    assert_eq!(
+        out_drop.report.results[0].status,
+        ClusterHostStatus::OutcomeUnknown
+    );
     assert_eq!(drop_execs.load(Ordering::SeqCst), 1);
 
     // 2. End-to-end Alternate Screen guard on Auto PTY fallback + recovery after exiting alt screen
@@ -349,7 +368,11 @@ async fn v4_m6_drop_before_success_alt_screen_guard_mixed_channels_deadline_and_
 
     // Enter alternate screen (simulates vim/top/less open in terminal)
     sessions
-        .send_input_with_actor(&alt_sid, b"ENTER_ALT\r".to_vec(), SessionInputActor::HumanGui)
+        .send_input_with_actor(
+            &alt_sid,
+            b"ENTER_ALT\r".to_vec(),
+            SessionInputActor::HumanGui,
+        )
         .unwrap();
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert!(
@@ -357,7 +380,8 @@ async fn v4_m6_drop_before_success_alt_screen_guard_mixed_channels_deadline_and_
         "alt-screen session MUST NOT be eligible for auto PTY fallback"
     );
     let pty_len_before = alt_pty_rx.lock().unwrap().len();
-    let frozen_alt = Arc::new(FrozenTargetSet::from_hosts(&store, std::slice::from_ref(&h_alt)).unwrap());
+    let frozen_alt =
+        Arc::new(FrozenTargetSet::from_hosts(&store, std::slice::from_ref(&h_alt)).unwrap());
     let out_alt_blocked = cluster
         .run_task(
             Arc::clone(&store),
@@ -399,14 +423,22 @@ async fn v4_m6_drop_before_success_alt_screen_guard_mixed_channels_deadline_and_
 
     // Exit alt screen -> returns to idle OSC-133 prompt!
     sessions
-        .send_input_with_actor(&alt_sid, b"EXIT_ALT\r".to_vec(), SessionInputActor::HumanGui)
+        .send_input_with_actor(
+            &alt_sid,
+            b"EXIT_ALT\r".to_vec(),
+            SessionInputActor::HumanGui,
+        )
         .unwrap();
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert!(sessions.is_pty_idle_for_auto_fallback(&alt_sid));
 
     // 3. Mixed Exec + Pty in same batch -> output groups preserve channel semantics separately
-    let (p_exec, _, _) =
-        start_m6_ssh(&dir.0, "exec", M6ServerMode::ExecStaticDelay { delay_ms: 0 }).await;
+    let (p_exec, _, _) = start_m6_ssh(
+        &dir.0,
+        "exec",
+        M6ServerMode::ExecStaticDelay { delay_ms: 0 },
+    )
+    .await;
     let h_exec = save_host(&store, "exec-node", p_exec);
     let frozen_mix =
         Arc::new(FrozenTargetSet::from_hosts(&store, &[h_exec.clone(), h_alt.clone()]).unwrap());
@@ -440,16 +472,36 @@ async fn v4_m6_drop_before_success_alt_screen_guard_mixed_channels_deadline_and_
         )
         .await;
     assert_eq!(out_mix.report.summary.succeeded, 2);
-    assert_eq!(out_mix.report.results[0].channel_used, ClusterChannelUsed::Exec);
-    assert_eq!(out_mix.report.results[1].channel_used, ClusterChannelUsed::Pty);
+    assert_eq!(
+        out_mix.report.results[0].channel_used,
+        ClusterChannelUsed::Exec
+    );
+    assert_eq!(
+        out_mix.report.results[1].channel_used,
+        ClusterChannelUsed::Pty
+    );
     // Distinct channels MUST NOT silently merge into a single group without channel metadata!
     assert_eq!(out_mix.output_groups.len(), 2);
-    assert!(out_mix.output_groups.iter().any(|g| g.channel_used == ClusterChannelUsed::Exec));
-    assert!(out_mix.output_groups.iter().any(|g| g.channel_used == ClusterChannelUsed::Pty));
+    assert!(
+        out_mix
+            .output_groups
+            .iter()
+            .any(|g| g.channel_used == ClusterChannelUsed::Exec)
+    );
+    assert!(
+        out_mix
+            .output_groups
+            .iter()
+            .any(|g| g.channel_used == ClusterChannelUsed::Pty)
+    );
 
     // 4. Total deadline budget + monotonic progress events + window-scoped live snapshot
-    let (p_slow, slow_execs, _) =
-        start_m6_ssh(&dir.0, "slow", M6ServerMode::ExecStaticDelay { delay_ms: 250 }).await;
+    let (p_slow, slow_execs, _) = start_m6_ssh(
+        &dir.0,
+        "slow",
+        M6ServerMode::ExecStaticDelay { delay_ms: 250 },
+    )
+    .await;
     let h_s1 = save_host(&store, "slow-1", p_slow);
     let h_s2 = save_host(&store, "slow-2", p_slow);
     let h_s3 = save_host(&store, "slow-3", p_slow);
@@ -496,10 +548,19 @@ async fn v4_m6_drop_before_success_alt_screen_guard_mixed_channels_deadline_and_
         )
         .await;
     let (own_snap, foreign_snap) = snap_checker.await.unwrap();
-    assert!(own_snap.is_some(), "owning window should read live task snapshot");
-    assert!(foreign_snap.is_none(), "other window MUST NOT read win-A snapshot");
+    assert!(
+        own_snap.is_some(),
+        "owning window should read live task snapshot"
+    );
+    assert!(
+        foreign_snap.is_none(),
+        "other window MUST NOT read win-A snapshot"
+    );
 
-    assert_eq!(out_dl.report.results[0].status, ClusterHostStatus::Succeeded);
+    assert_eq!(
+        out_dl.report.results[0].status,
+        ClusterHostStatus::Succeeded
+    );
     assert!(
         matches!(
             out_dl.report.results[1].status,
@@ -528,7 +589,10 @@ async fn v4_m6_drop_before_success_alt_screen_guard_mixed_channels_deadline_and_
             seen_events += 1;
         }
     }
-    assert!(seen_events >= 3, "expected progress events for all 3 targets, got {seen_events}");
+    assert!(
+        seen_events >= 3,
+        "expected progress events for all 3 targets, got {seen_events}"
+    );
 
     // 5. Private-session cluster task MUST NOT enter ClusterHistoryStore
     let priv_local = sessions
@@ -539,8 +603,9 @@ async fn v4_m6_drop_before_success_alt_screen_guard_mixed_channels_deadline_and_
         })
         .unwrap();
     let hist_before = cluster.history().list_for_window("win-priv").len();
-    let frozen_priv =
-        Arc::new(FrozenTargetSet::from_sessions(&store, &sessions, &[priv_local.session_id]).unwrap());
+    let frozen_priv = Arc::new(
+        FrozenTargetSet::from_sessions(&store, &sessions, &[priv_local.session_id]).unwrap(),
+    );
     assert!(frozen_priv.private_task);
     let out_priv = cluster
         .run_task(
@@ -658,7 +723,11 @@ impl SftpServerHandler for SimpleSftpHandler {
         self.stat(id, path).await
     }
     async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Result<Attrs, Self::Error> {
-        let (path, _) = self.handles.get(&handle).cloned().ok_or(StatusCode::Failure)?;
+        let (path, _) = self
+            .handles
+            .get(&handle)
+            .cloned()
+            .ok_or(StatusCode::Failure)?;
         self.stat(id, path).await
     }
     async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
@@ -698,7 +767,11 @@ impl SftpServerHandler for SimpleSftpHandler {
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
-        let (path, _) = self.handles.get(&handle).cloned().ok_or(StatusCode::Failure)?;
+        let (path, _) = self
+            .handles
+            .get(&handle)
+            .cloned()
+            .ok_or(StatusCode::Failure)?;
         let st = self.fs.lock().unwrap();
         let data = st.files.get(&path).ok_or(StatusCode::NoSuchFile)?;
         let start = offset as usize;
@@ -718,7 +791,11 @@ impl SftpServerHandler for SimpleSftpHandler {
         offset: u64,
         data: Vec<u8>,
     ) -> Result<Status, Self::Error> {
-        let (path, _) = self.handles.get(&handle).cloned().ok_or(StatusCode::Failure)?;
+        let (path, _) = self
+            .handles
+            .get(&handle)
+            .cloned()
+            .ok_or(StatusCode::Failure)?;
         let mut st = self.fs.lock().unwrap();
         let buf = st.files.get_mut(&path).ok_or(StatusCode::NoSuchFile)?;
         let start = offset as usize;
@@ -795,8 +872,14 @@ async fn spawn_simple_sftp(
     });
     let sess = SftpSession::new(client_io).await.unwrap();
     sess.set_timeout(2);
-    mgr.register_sftp_session(sess, Some(store), Some(host_id.to_string()), "m6".into(), "/etc".into())
-        .sftp_id
+    mgr.register_sftp_session(
+        sess,
+        Some(store),
+        Some(host_id.to_string()),
+        "m6".into(),
+        "/etc".into(),
+    )
+    .sftp_id
 }
 
 #[tokio::test]
@@ -814,7 +897,10 @@ async fn v4_m6_pending_verify_distinguishes_unchanged_and_external_divergence() 
 
     let host = save_host(&store, "pv-node", 22);
     let fs = Arc::new(Mutex::new(SimpleMockFs::default()));
-    fs.lock().unwrap().files.insert("/etc/cfg.ini".into(), b"k=old\n".to_vec());
+    fs.lock()
+        .unwrap()
+        .files
+        .insert("/etc/cfg.ini".into(), b"k=old\n".to_vec());
     let s1 = spawn_simple_sftp(&sftp, Arc::clone(&store), &host.id, Arc::clone(&fs)).await;
 
     let prep = patches
@@ -872,7 +958,10 @@ async fn v4_m6_pending_verify_distinguishes_unchanged_and_external_divergence() 
         )
         .await
         .expect("execute");
-    assert_eq!(rep.results[0].status, ClusterPatchHostStatus::ReplaceOutcomeUnknown);
+    assert_eq!(
+        rep.results[0].status,
+        ClusterPatchHostStatus::ReplaceOutcomeUnknown
+    );
     let vid = rep.pending_verify_ids[0].clone();
 
     // Reconnect -> re-verify sees original bytes -> VerifiedUnchanged!
@@ -952,7 +1041,8 @@ async fn cr_private_sftp_session_is_never_reused_by_cluster_patch() {
     }));
 
     // 1. Register an SFTP session marked `private_mode = true`
-    let priv_sftp_id = spawn_simple_sftp(&sftp, Arc::clone(&store), &host.id, Arc::clone(&fs)).await;
+    let priv_sftp_id =
+        spawn_simple_sftp(&sftp, Arc::clone(&store), &host.id, Arc::clone(&fs)).await;
     sftp.set_session_private_mode(&priv_sftp_id, true).unwrap();
 
     // `find_non_private_sftp_session_for_host` MUST exclude the private session
@@ -972,7 +1062,8 @@ async fn cr_private_sftp_session_is_never_reused_by_cluster_patch() {
     // 2. Register a second NON-PRIVATE SFTP session -> MUST reuse ONLY the non-private one!
     let pub_sftp_id = spawn_simple_sftp(&sftp, Arc::clone(&store), &host.id, Arc::clone(&fs)).await;
     assert_eq!(
-        sftp.find_non_private_sftp_session_for_host(&host.id).as_deref(),
+        sftp.find_non_private_sftp_session_for_host(&host.id)
+            .as_deref(),
         Some(pub_sftp_id.as_str())
     );
     let (chosen, created_new) = open_or_reuse_non_private_host_sftp(
@@ -1056,7 +1147,10 @@ async fn cr_on_demand_ssh_dial_respects_per_host_timeout_and_cancel_without_hang
         "blackhole dial ignored per_host_timeout: {:?}",
         t0.elapsed()
     );
-    assert_eq!(out1.report.results[0].status, ClusterHostStatus::ConnectFailed);
+    assert_eq!(
+        out1.report.results[0].status,
+        ClusterHostStatus::ConnectFailed
+    );
 
     // 2. Runner on-demand dial with 30s timeout MUST abort immediately when task is cancelled
     let t1 = Instant::now();
@@ -1114,7 +1208,7 @@ async fn cr_on_demand_ssh_dial_respects_per_host_timeout_and_cancel_without_hang
         Arc::clone(&frozen),
         ClusterHealthRequest {
             on_demand_connect: true,
-                accept_new_host_keys: false,
+            accept_new_host_keys: false,
             per_host_timeout: Duration::from_millis(250),
             ..Default::default()
         },
@@ -1186,7 +1280,7 @@ async fn cr_patch_execute_enforces_total_deadline_and_caps_prepared_cache() {
                     rollback_on_verify_timeout: false,
                     display_names: HashMap::new(),
                     keep_new_sftp_open: false,
-                accept_new_host_keys: false,
+                    accept_new_host_keys: false,
                 },
             )
             .await
@@ -1311,8 +1405,18 @@ async fn cr_gui_only_tofu_accepts_unseen_key_but_blocks_changed_key_and_mcp() {
     let store = make_store(&dir);
     let sessions = Arc::new(SessionManager::new());
 
-    let (port1, _, _) = start_m6_ssh(&dir.0, "tofu1", M6ServerMode::ExecStaticDelay { delay_ms: 0 }).await;
-    let (port2, _, _) = start_m6_ssh(&dir.0, "tofu2", M6ServerMode::ExecStaticDelay { delay_ms: 0 }).await;
+    let (port1, _, _) = start_m6_ssh(
+        &dir.0,
+        "tofu1",
+        M6ServerMode::ExecStaticDelay { delay_ms: 0 },
+    )
+    .await;
+    let (port2, _, _) = start_m6_ssh(
+        &dir.0,
+        "tofu2",
+        M6ServerMode::ExecStaticDelay { delay_ms: 0 },
+    )
+    .await;
 
     let alias = format!("tofu-alias-{}", &new_uuid_v7()[..8]);
     let host = store
@@ -1332,7 +1436,8 @@ async fn cr_gui_only_tofu_accepts_unseen_key_but_blocks_changed_key_and_mcp() {
             ..Default::default()
         })
         .unwrap();
-    let frozen1 = Arc::new(FrozenTargetSet::from_hosts(&store, std::slice::from_ref(&host)).unwrap());
+    let frozen1 =
+        Arc::new(FrozenTargetSet::from_hosts(&store, std::slice::from_ref(&host)).unwrap());
     let mgr = Arc::new(ClusterManager::new());
 
     let mk_req = |actor: ClusterActor, accept_new: bool| ClusterRunRequest {
@@ -1370,7 +1475,10 @@ async fn cr_gui_only_tofu_accepts_unseen_key_but_blocks_changed_key_and_mcp() {
             None,
         )
         .await;
-    assert_eq!(out_strict.report.results[0].status, ClusterHostStatus::NeedsManualAuth);
+    assert_eq!(
+        out_strict.report.results[0].status,
+        ClusterHostStatus::NeedsManualAuth
+    );
     assert!(
         out_strict.report.results[0]
             .error
@@ -1402,7 +1510,10 @@ async fn cr_gui_only_tofu_accepts_unseen_key_but_blocks_changed_key_and_mcp() {
             None,
         )
         .await;
-    assert_eq!(out_mcp.report.results[0].status, ClusterHostStatus::NeedsManualAuth);
+    assert_eq!(
+        out_mcp.report.results[0].status,
+        ClusterHostStatus::NeedsManualAuth
+    );
 
     // 3. GUI with accept_new_host_keys=true -> accepts unseen key, persists to known_hosts, succeeds!
     let out_tofu = mgr

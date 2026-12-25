@@ -12,11 +12,11 @@ use flip_core::session::{MAX_AUTO_RECONNECT_ATTEMPTS, SessionManager, SessionSta
 use flip_core::ssh::types::{
     AuthPromptKind, AuthPromptResponse, ConnectionStage, SshConnectRequest,
 };
+use flip_core::store::Store;
 use flip_core::store::entities::{
     HostInput, IdentityInput, KeyStorageMode, ProxyConfig, ProxyType, SshConfigData,
     SshKeyImportInput,
 };
-use flip_core::store::Store;
 use russh::server::{self, Auth, ChannelOpenHandle, Msg, Response, Server as _, Session};
 use russh::{Channel, ChannelId, MethodKind, MethodSet};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -108,7 +108,7 @@ impl OpenSshdInstance {
         fs::write(&cfg_path, cfg).unwrap();
 
         let stderr_file = fs::File::create(dir.join("sshd.log")).unwrap();
-        let child = Command::new("/usr/sbin/sshd")
+        let mut child = Command::new("/usr/sbin/sshd")
             .args(["-D", "-e", "-f", cfg_path.to_str().unwrap()])
             .stdout(Stdio::null())
             .stderr(Stdio::from(stderr_file))
@@ -125,6 +125,8 @@ impl OpenSshdInstance {
             }
             std::thread::sleep(Duration::from_millis(40));
         }
+        let _ = child.kill();
+        let _ = child.wait();
         let log = fs::read_to_string(dir.join("sshd.log")).unwrap_or_default();
         panic!("sshd {name} on port {port} failed to start:\n{log}");
     }
@@ -145,7 +147,10 @@ struct TempSshAgent {
 impl TempSshAgent {
     fn start(base_dir: &Path) -> Self {
         let sock_path = base_dir.join("agent.sock");
-        let out = run_cmd("/usr/bin/ssh-agent", &["-s", "-a", sock_path.to_str().unwrap()]);
+        let out = run_cmd(
+            "/usr/bin/ssh-agent",
+            &["-s", "-a", sock_path.to_str().unwrap()],
+        );
         let pid = out
             .lines()
             .find_map(|l| l.strip_prefix("SSH_AGENT_PID="))
@@ -264,11 +269,7 @@ impl server::Handler for MockAuthHandler {
                 Ok(Auth::Partial {
                     name: "Flip 2FA".into(),
                     instructions: "Enter password + OTP".into(),
-                    prompts: vec![
-                        ("Password: ".into(), false),
-                        ("OTP Code: ".into(), true),
-                    ]
-                    .into(),
+                    prompts: vec![("Password: ".into(), false), ("OTP Code: ".into(), true)].into(),
                 })
             }
             (MockKbdMode::TwoFactor, 1, Some(mut resp)) => {
@@ -341,11 +342,12 @@ impl server::Handler for MockAuthHandler {
 
 async fn start_mock_auth_server(host_key_path: &Path, mode: MockKbdMode) -> u16 {
     let key = russh::keys::load_secret_key(host_key_path, None).unwrap();
-    let mut config = server::Config::default();
-    config.auth_rejection_time = Duration::from_millis(10);
-    config.auth_rejection_time_initial = Some(Duration::from_millis(0));
-    config.keys.push(key);
-    let config = Arc::new(config);
+    let config = Arc::new(server::Config {
+        auth_rejection_time: Duration::from_millis(10),
+        auth_rejection_time_initial: Some(Duration::from_millis(0)),
+        keys: vec![key],
+        ..Default::default()
+    });
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -373,14 +375,21 @@ async fn start_test_http_proxy(expected_auth: Option<(String, String)>) -> u16 {
                 }
                 let target = first.split_whitespace().nth(1).unwrap_or("").to_string();
                 let mut auth_ok = auth.is_none();
-                let expected_hdr = auth.map(|(u, p)| format!("Basic {}", BASE64.encode(format!("{u}:{p}").as_bytes())));
+                let expected_hdr = auth.map(|(u, p)| {
+                    format!("Basic {}", BASE64.encode(format!("{u}:{p}").as_bytes()))
+                });
                 loop {
                     let mut line = String::new();
-                    if reader.read_line(&mut line).await.is_err() || line == "\r\n" || line.is_empty() {
+                    if reader.read_line(&mut line).await.is_err()
+                        || line == "\r\n"
+                        || line.is_empty()
+                    {
                         break;
                     }
                     if let Some(ref exp) = expected_hdr
-                        && line.to_ascii_lowercase().starts_with("proxy-authorization:")
+                        && line
+                            .to_ascii_lowercase()
+                            .starts_with("proxy-authorization:")
                         && line.contains(exp)
                     {
                         auth_ok = true;
@@ -388,11 +397,15 @@ async fn start_test_http_proxy(expected_auth: Option<(String, String)>) -> u16 {
                 }
                 let mut client = reader.into_inner();
                 if !auth_ok {
-                    let _ = client.write_all(b"HTTP/1.1 407 Proxy Auth Required\r\n\r\n").await;
+                    let _ = client
+                        .write_all(b"HTTP/1.1 407 Proxy Auth Required\r\n\r\n")
+                        .await;
                     return;
                 }
                 if let Ok(mut upstream) = TcpStream::connect(&target).await {
-                    let _ = client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await;
+                    let _ = client
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await;
                     let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
                 }
             });
@@ -453,7 +466,9 @@ async fn start_test_socks5_proxy(expected_auth: (String, String)) -> u16 {
                 let _ = client.read_exact(&mut pb).await;
                 let pnum = u16::from_be_bytes(pb);
                 if let Ok(mut up) = TcpStream::connect((host.as_str(), pnum)).await {
-                    let _ = client.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]).await;
+                    let _ = client
+                        .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                        .await;
                     let _ = tokio::io::copy_bidirectional(&mut client, &mut up).await;
                 }
             });
@@ -498,14 +513,50 @@ async fn m2_full_openssh_and_mock_auth_known_hosts_proxy_reconnect_and_100x_stre
     let key_main = base_dir.join("id_main");
     let key_enc = base_dir.join("id_enc");
     let mock_host_key = base_dir.join("mock_host_ed25519");
-    run_cmd("/usr/bin/ssh-keygen", &["-q", "-t", "ed25519", "-N", "", "-f", key_main.to_str().unwrap()]);
-    run_cmd("/usr/bin/ssh-keygen", &["-q", "-t", "ed25519", "-N", "keypass123", "-f", key_enc.to_str().unwrap()]);
-    run_cmd("/usr/bin/ssh-keygen", &["-q", "-t", "ed25519", "-N", "", "-f", mock_host_key.to_str().unwrap()]);
+    run_cmd(
+        "/usr/bin/ssh-keygen",
+        &[
+            "-q",
+            "-t",
+            "ed25519",
+            "-N",
+            "",
+            "-f",
+            key_main.to_str().unwrap(),
+        ],
+    );
+    run_cmd(
+        "/usr/bin/ssh-keygen",
+        &[
+            "-q",
+            "-t",
+            "ed25519",
+            "-N",
+            "keypass123",
+            "-f",
+            key_enc.to_str().unwrap(),
+        ],
+    );
+    run_cmd(
+        "/usr/bin/ssh-keygen",
+        &[
+            "-q",
+            "-t",
+            "ed25519",
+            "-N",
+            "",
+            "-f",
+            mock_host_key.to_str().unwrap(),
+        ],
+    );
 
     let mut decoys = Vec::new();
     for i in 0..5 {
         let p = base_dir.join(format!("decoy_{i}"));
-        run_cmd("/usr/bin/ssh-keygen", &["-q", "-t", "ed25519", "-N", "", "-f", p.to_str().unwrap()]);
+        run_cmd(
+            "/usr/bin/ssh-keygen",
+            &["-q", "-t", "ed25519", "-N", "", "-f", p.to_str().unwrap()],
+        );
         decoys.push(p);
     }
 
@@ -525,7 +576,8 @@ async fn m2_full_openssh_and_mock_auth_known_hosts_proxy_reconnect_and_100x_stre
     agent.add_key(&key_main);
 
     let mock_2fa_port = start_mock_auth_server(&mock_host_key, MockKbdMode::TwoFactor).await;
-    let mock_pw_port = start_mock_auth_server(&mock_host_key, MockKbdMode::SinglePasswordPrompt).await;
+    let mock_pw_port =
+        start_mock_auth_server(&mock_host_key, MockKbdMode::SinglePasswordPrompt).await;
     let http_proxy_port = start_test_http_proxy(Some(("pxu".into(), "pxp".into()))).await;
     let socks5_proxy_port = start_test_socks5_proxy(("su".into(), "sp".into())).await;
 
@@ -618,28 +670,52 @@ async fn m2_full_openssh_and_mock_auth_known_hosts_proxy_reconnect_and_100x_stre
         )
         .unwrap();
 
-    let st1 = wait_for_session_state(&mgr, &s1.session_id, &[SessionState::Running, SessionState::Failed], 10).await;
-    assert_eq!(st1, SessionState::Running, "encrypted key + first-connect fingerprint failed: {:?}", mgr.get_session(&s1.session_id));
+    let st1 = wait_for_session_state(
+        &mgr,
+        &s1.session_id,
+        &[SessionState::Running, SessionState::Failed],
+        10,
+    )
+    .await;
+    assert_eq!(
+        st1,
+        SessionState::Running,
+        "encrypted key + first-connect fingerprint failed: {:?}",
+        mgr.get_session(&s1.session_id)
+    );
     let (saw_fp, saw_pass) = responder1.await.unwrap();
-    assert!(saw_fp && saw_pass, "expected both Fingerprint and RequestPassphrase prompts");
+    assert!(
+        saw_fp && saw_pass,
+        "expected both Fingerprint and RequestPassphrase prompts"
+    );
     let info1 = mgr.get_session(&s1.session_id).unwrap();
     assert!(
-        info1.negotiated_kex.as_deref().unwrap_or("").contains("mlkem"),
+        info1
+            .negotiated_kex
+            .as_deref()
+            .unwrap_or("")
+            .contains("mlkem"),
         "expected PQC KEX with OpenSSH 10.5p1, got {:?}",
         info1.negotiated_kex
     );
 
     // Send a real command over the interactive SSH shell and verify output
     let mut attach1 = mgr.attach_session(&s1.session_id).unwrap();
-    mgr.send_input(&s1.session_id, b"printf 'SSH_M2_%s\\n' OK\n".to_vec()).unwrap();
+    mgr.send_input(&s1.session_id, b"printf 'SSH_M2_%s\\n' OK\n".to_vec())
+        .unwrap();
     let mut acc = String::from_utf8_lossy(&attach1.snapshot.bytes).to_string();
     let dl = Instant::now() + Duration::from_secs(5);
     while Instant::now() < dl && !acc.contains("SSH_M2_OK") {
-        if let Ok(Some(c)) = tokio::time::timeout(Duration::from_millis(200), attach1.receiver.recv()).await {
+        if let Ok(Some(c)) =
+            tokio::time::timeout(Duration::from_millis(200), attach1.receiver.recv()).await
+        {
             acc.push_str(&String::from_utf8_lossy(&c.bytes));
         }
     }
-    assert!(acc.contains("SSH_M2_OK"), "SSH shell did not echo command output: {acc}");
+    assert!(
+        acc.contains("SSH_M2_OK"),
+        "SSH shell did not echo command output: {acc}"
+    );
     mgr.close_session(&s1.session_id).unwrap();
 
     // 1b. Second connect with SAME alias -> ZERO prompts (known_hosts silent match + saved passphrase!)
@@ -660,7 +736,13 @@ async fn m2_full_openssh_and_mock_auth_known_hosts_proxy_reconnect_and_100x_stre
         )
         .unwrap();
     assert_eq!(
-        wait_for_session_state(&mgr, &s1b.session_id, &[SessionState::Running, SessionState::Failed], 8).await,
+        wait_for_session_state(
+            &mgr,
+            &s1b.session_id,
+            &[SessionState::Running, SessionState::Failed],
+            8
+        )
+        .await,
         SessionState::Running
     );
     mgr.close_session(&s1b.session_id).unwrap();
@@ -672,7 +754,10 @@ async fn m2_full_openssh_and_mock_auth_known_hosts_proxy_reconnect_and_100x_stre
     let mgr_p2 = Arc::clone(&mgr);
     let r2 = tokio::spawn(async move {
         if let Ok(req) = prompts_rx2.recv().await {
-            assert!(matches!(req.kind, AuthPromptKind::FingerprintChanged { .. }));
+            assert!(matches!(
+                req.kind,
+                AuthPromptKind::FingerprintChanged { .. }
+            ));
             mgr_p2
                 .respond_auth_prompt(
                     &req.request_id,
@@ -717,8 +802,14 @@ async fn m2_full_openssh_and_mock_auth_known_hosts_proxy_reconnect_and_100x_stre
     );
     r2.await.unwrap();
     let info2 = mgr.get_session(&s2.session_id).unwrap();
-    assert_eq!(info2.error_payload.as_ref().unwrap().code, "HOST_KEY_MISMATCH");
-    assert_eq!(info2.reconnect_attempt, 0, "HostKeyMismatch MUST NOT auto-reconnect!");
+    assert_eq!(
+        info2.error_payload.as_ref().unwrap().code,
+        "HOST_KEY_MISMATCH"
+    );
+    assert_eq!(
+        info2.reconnect_attempt, 0,
+        "HostKeyMismatch MUST NOT auto-reconnect!"
+    );
     mgr.close_session(&s2.session_id).unwrap();
 
     // Now accept with explicit replace_existing=true -> succeeds!
@@ -726,7 +817,10 @@ async fn m2_full_openssh_and_mock_auth_known_hosts_proxy_reconnect_and_100x_stre
     let mgr_p2b = Arc::clone(&mgr);
     let r2b = tokio::spawn(async move {
         if let Ok(req) = prompts_rx2b.recv().await {
-            assert!(matches!(req.kind, AuthPromptKind::FingerprintChanged { .. }));
+            assert!(matches!(
+                req.kind,
+                AuthPromptKind::FingerprintChanged { .. }
+            ));
             mgr_p2b
                 .respond_auth_prompt(
                     &req.request_id,
@@ -753,7 +847,13 @@ async fn m2_full_openssh_and_mock_auth_known_hosts_proxy_reconnect_and_100x_stre
         )
         .unwrap();
     assert_eq!(
-        wait_for_session_state(&mgr, &s2b.session_id, &[SessionState::Running, SessionState::Failed], 8).await,
+        wait_for_session_state(
+            &mgr,
+            &s2b.session_id,
+            &[SessionState::Running, SessionState::Failed],
+            8
+        )
+        .await,
         SessionState::Running
     );
     r2b.await.unwrap();
@@ -762,7 +862,10 @@ async fn m2_full_openssh_and_mock_auth_known_hosts_proxy_reconnect_and_100x_stre
     // 2c. `@revoked` in system known_hosts hard-rejects EVEN WHEN app has trusted entry (0 auto-reconnect!)
     fs::write(
         &sys_kh,
-        format!("@revoked [m2-changed.local]:{} {}\n", sshd2.port, sshd2.host_pub_key),
+        format!(
+            "@revoked [m2-changed.local]:{} {}\n",
+            sshd2.port, sshd2.host_pub_key
+        ),
     )
     .unwrap();
     let s2c = mgr
@@ -785,15 +888,25 @@ async fn m2_full_openssh_and_mock_auth_known_hosts_proxy_reconnect_and_100x_stre
         SessionState::Failed
     );
     let info2c = mgr.get_session(&s2c.session_id).unwrap();
-    assert_eq!(info2c.error_payload.as_ref().unwrap().code, "HOST_KEY_REVOKED");
-    assert_eq!(info2c.reconnect_attempt, 0, "HostKeyRevoked MUST NOT auto-reconnect!");
+    assert_eq!(
+        info2c.error_payload.as_ref().unwrap().code,
+        "HOST_KEY_REVOKED"
+    );
+    assert_eq!(
+        info2c.reconnect_attempt, 0,
+        "HostKeyRevoked MUST NOT auto-reconnect!"
+    );
     mgr.close_session(&s2c.session_id).unwrap();
 
     // =========================================================================
     // 3. System read-only known_hosts + ssh-agent with IdentitiesOnly vs MaxAuthTries=3
     //    (Agent holds 5 decoys + 1 valid key -> IdentitiesOnly filters straight to valid key!)
     // =========================================================================
-    fs::write(&sys_kh, format!("[m2-agent.local]:{} {}\n", sshd1.port, sshd1.host_pub_key)).unwrap();
+    fs::write(
+        &sys_kh,
+        format!("[m2-agent.local]:{} {}\n", sshd1.port, sshd1.host_pub_key),
+    )
+    .unwrap();
     let s3 = mgr
         .create_ssh_session(
             Arc::clone(&store),
@@ -811,7 +924,13 @@ async fn m2_full_openssh_and_mock_auth_known_hosts_proxy_reconnect_and_100x_stre
         )
         .unwrap();
     assert_eq!(
-        wait_for_session_state(&mgr, &s3.session_id, &[SessionState::Running, SessionState::Failed], 8).await,
+        wait_for_session_state(
+            &mgr,
+            &s3.session_id,
+            &[SessionState::Running, SessionState::Failed],
+            8
+        )
+        .await,
         SessionState::Running
     );
     mgr.close_session(&s3.session_id).unwrap();
@@ -864,7 +983,13 @@ async fn m2_full_openssh_and_mock_auth_known_hosts_proxy_reconnect_and_100x_stre
         )
         .unwrap();
     assert_eq!(
-        wait_for_session_state(&mgr, &s4a.session_id, &[SessionState::Running, SessionState::Failed], 8).await,
+        wait_for_session_state(
+            &mgr,
+            &s4a.session_id,
+            &[SessionState::Running, SessionState::Failed],
+            8
+        )
+        .await,
         SessionState::Running
     );
     mgr.close_session(&s4a.session_id).unwrap();
@@ -902,7 +1027,13 @@ async fn m2_full_openssh_and_mock_auth_known_hosts_proxy_reconnect_and_100x_stre
         )
         .unwrap();
     assert_eq!(
-        wait_for_session_state(&mgr, &s4b.session_id, &[SessionState::Running, SessionState::Failed], 8).await,
+        wait_for_session_state(
+            &mgr,
+            &s4b.session_id,
+            &[SessionState::Running, SessionState::Failed],
+            8
+        )
+        .await,
         SessionState::Running
     );
     r4b.await.unwrap();
@@ -966,7 +1097,13 @@ async fn m2_full_openssh_and_mock_auth_known_hosts_proxy_reconnect_and_100x_stre
         )
         .unwrap();
     assert_eq!(
-        wait_for_session_state(&mgr, &s4c.session_id, &[SessionState::Running, SessionState::Failed], 8).await,
+        wait_for_session_state(
+            &mgr,
+            &s4c.session_id,
+            &[SessionState::Running, SessionState::Failed],
+            8
+        )
+        .await,
         SessionState::Running
     );
     r4c.await.unwrap();
@@ -1014,7 +1151,13 @@ async fn m2_full_openssh_and_mock_auth_known_hosts_proxy_reconnect_and_100x_stre
             )
             .unwrap();
         assert_eq!(
-            wait_for_session_state(&mgr, &sp.session_id, &[SessionState::Running, SessionState::Failed], 8).await,
+            wait_for_session_state(
+                &mgr,
+                &sp.session_id,
+                &[SessionState::Running, SessionState::Failed],
+                8
+            )
+            .await,
             SessionState::Running,
             "{name} proxy SSH connect failed: {:?}",
             mgr.get_session(&sp.session_id)
@@ -1045,11 +1188,16 @@ async fn m2_full_openssh_and_mock_auth_known_hosts_proxy_reconnect_and_100x_stre
     );
     let net_info = mgr.get_session(&s_net.session_id).unwrap();
     assert_eq!(net_info.reconnect_attempt, MAX_AUTO_RECONNECT_ATTEMPTS);
-    assert_eq!(net_info.error_payload.as_ref().unwrap().code, "NETWORK_ERROR");
+    assert_eq!(
+        net_info.error_payload.as_ref().unwrap().code,
+        "NETWORK_ERROR"
+    );
     assert!(net_info.error_payload.as_ref().unwrap().retryable);
     let net_logs = mgr.get_connection_logs(&s_net.session_id).unwrap();
     assert!(
-        net_logs.iter().any(|l| l.stage == ConnectionStage::Reconnecting),
+        net_logs
+            .iter()
+            .any(|l| l.stage == ConnectionStage::Reconnecting),
         "expected Reconnecting log entries"
     );
     mgr.close_session(&s_net.session_id).unwrap();
@@ -1085,7 +1233,9 @@ async fn m2_full_openssh_and_mock_auth_known_hosts_proxy_reconnect_and_100x_stre
     );
     let _ = r6b.await;
     assert_eq!(
-        mgr.get_session(&s_auth_fail.session_id).unwrap().reconnect_attempt,
+        mgr.get_session(&s_auth_fail.session_id)
+            .unwrap()
+            .reconnect_attempt,
         0,
         "Auth failure MUST NOT trigger auto-reconnect"
     );
@@ -1112,12 +1262,14 @@ async fn m2_full_openssh_and_mock_auth_known_hosts_proxy_reconnect_and_100x_stre
         wait_for_session_state(&mgr, &s_rec.session_id, &[SessionState::Running], 8).await,
         SessionState::Running
     );
-    mgr.send_input(&s_rec.session_id, b"exit\n".to_vec()).unwrap();
+    mgr.send_input(&s_rec.session_id, b"exit\n".to_vec())
+        .unwrap();
     assert_eq!(
         wait_for_session_state(&mgr, &s_rec.session_id, &[SessionState::Exited], 8).await,
         SessionState::Exited
     );
-    mgr.reconnect_ssh_session(Arc::clone(&store), &s_rec.session_id).unwrap();
+    mgr.reconnect_ssh_session(Arc::clone(&store), &s_rec.session_id)
+        .unwrap();
     assert_eq!(
         wait_for_session_state(&mgr, &s_rec.session_id, &[SessionState::Running], 8).await,
         SessionState::Running
@@ -1148,12 +1300,27 @@ async fn m2_full_openssh_and_mock_auth_known_hosts_proxy_reconnect_and_100x_stre
                 },
             )
             .unwrap();
-        let st = wait_for_session_state(&mgr, &s.session_id, &[SessionState::Running, SessionState::Failed], 8).await;
-        assert_eq!(st, SessionState::Running, "stress iteration {i} failed: {:?}", mgr.get_session(&s.session_id));
+        let st = wait_for_session_state(
+            &mgr,
+            &s.session_id,
+            &[SessionState::Running, SessionState::Failed],
+            8,
+        )
+        .await;
+        assert_eq!(
+            st,
+            SessionState::Running,
+            "stress iteration {i} failed: {:?}",
+            mgr.get_session(&s.session_id)
+        );
         mgr.close_session(&s.session_id).unwrap();
     }
     tokio::time::sleep(Duration::from_millis(250)).await;
-    assert_eq!(mgr.list_sessions().len(), 0, "leaked sessions after 100x connect/disconnect!");
+    assert_eq!(
+        mgr.list_sessions().len(),
+        0,
+        "leaked sessions after 100x connect/disconnect!"
+    );
 
     #[cfg(unix)]
     {
@@ -1193,9 +1360,8 @@ async fn plan2_transport_pool_reuse_survives_first_tab_close_and_isolates_privat
     );
     let pub_key = fs::read_to_string(base_dir.join("id_ed25519.pub")).unwrap();
     let sshd = OpenSshdInstance::spawn(&base_dir, "sshd", &pub_key, None);
-    let user = std::env::var("USER").unwrap_or_else(|_| {
-        run_cmd("/usr/bin/id", &["-un"]).trim().to_string()
-    });
+    let user = std::env::var("USER")
+        .unwrap_or_else(|_| run_cmd("/usr/bin/id", &["-un"]).trim().to_string());
     let sys_kh = base_dir.join("sys_known_hosts");
     fs::write(&sys_kh, "").unwrap();
 

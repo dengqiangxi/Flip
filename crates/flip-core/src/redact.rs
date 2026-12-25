@@ -136,11 +136,7 @@ fn re_kv_secret() -> &'static Regex {
 }
 
 fn is_safe_placeholder_value(raw_val: &str) -> bool {
-    let unquoted = raw_val
-        .trim()
-        .trim_matches('"')
-        .trim_matches('\'')
-        .trim();
+    let unquoted = raw_val.trim().trim_matches('"').trim_matches('\'').trim();
     if unquoted.is_empty() {
         return true;
     }
@@ -435,10 +431,14 @@ mod tests {
         assert_eq!(r.redacted_text, "before\n[REDACTED:PRIVATE_KEY]\nafter");
         assert!(!r.redacted_text.contains("secretline"));
 
-        let truncated = "log header\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEApartialtruncated";
+        let truncated =
+            "log header\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEApartialtruncated";
         let rt = redact_text(truncated, &[]);
         assert!(rt.had_secrets);
-        assert_eq!(rt.redacted_text, "log header\n[REDACTED:PRIVATE_KEY_TRUNCATED]");
+        assert_eq!(
+            rt.redacted_text,
+            "log header\n[REDACTED:PRIVATE_KEY_TRUNCATED]"
+        );
         assert!(!rt.redacted_text.contains("MIIEpA"));
     }
 
@@ -485,8 +485,14 @@ mod tests {
                 r.redacted_text
             );
         }
-        assert!(r.redacted_text.contains("postgres://admin:[REDACTED:URL_PASS]@db.internal:5432/prod"));
-        assert!(r.redacted_text.contains("curl -s -u ops:[REDACTED:CLI_SECRET]"));
+        assert!(
+            r.redacted_text
+                .contains("postgres://admin:[REDACTED:URL_PASS]@db.internal:5432/prod")
+        );
+        assert!(
+            r.redacted_text
+                .contains("curl -s -u ops:[REDACTED:CLI_SECRET]")
+        );
     }
 
     #[test]
@@ -499,10 +505,25 @@ mod tests {
 
     #[test]
     fn sensitive_var_names_detected_without_false_positives() {
-        for s in ["password", "db_pass", "apiKey", "auth_token", "MY_SECRET", "cookie", "ssh_key"] {
+        for s in [
+            "password",
+            "db_pass",
+            "apiKey",
+            "auth_token",
+            "MY_SECRET",
+            "cookie",
+            "ssh_key",
+        ] {
             assert!(is_sensitive_var_name(s), "expected sensitive: {s}");
         }
-        for ok in ["namespace", "service", "port", "hostname", "keyboard_layout", "lines"] {
+        for ok in [
+            "namespace",
+            "service",
+            "port",
+            "hostname",
+            "keyboard_layout",
+            "lines",
+        ] {
             assert!(!is_sensitive_var_name(ok), "unexpected sensitive: {ok}");
         }
     }

@@ -65,12 +65,7 @@ impl Default for WaitForSessionOptions {
 /// Detect whether the last non-empty line of terminal output looks like an interactive
 /// password, passphrase, or MFA/OTP prompt where human input in the terminal is recommended.
 pub fn detect_secret_input_prompt(text: &str) -> bool {
-    let Some(last_line) = text
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-    else {
+    let Some(last_line) = text.lines().rev().map(str::trim).find(|l| !l.is_empty()) else {
         return false;
     };
     if last_line.len() > 200 {
@@ -427,5 +422,3 @@ pub struct LiveWindowLayoutSaveResult {
     pub closed: bool,
     pub pruned_session_ids: Vec<String>,
 }
-
-

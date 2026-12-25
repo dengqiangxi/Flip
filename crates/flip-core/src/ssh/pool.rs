@@ -67,7 +67,16 @@ impl TransportPoolKey {
         h.update(target.proxy_command.as_deref().unwrap_or("").as_bytes());
         h.update(b"|proxy:");
         if let Some(ref p) = target.proxy {
-            h.update(format!("{:?}:{}:{}:{}", p.proxy_type, p.host, p.port, p.username.as_deref().unwrap_or("")).as_bytes());
+            h.update(
+                format!(
+                    "{:?}:{}:{}:{}",
+                    p.proxy_type,
+                    p.host,
+                    p.port,
+                    p.username.as_deref().unwrap_or("")
+                )
+                .as_bytes(),
+            );
         }
         h.update(b"|kh_override:");
         let kh_path_owned: Option<std::path::PathBuf> = target
@@ -467,11 +476,7 @@ impl SshTransportPool {
             .sum()
     }
 
-    fn release_entry(
-        self: &Arc<Self>,
-        key: &TransportPoolKey,
-        entry: &Arc<PooledTransportEntry>,
-    ) {
+    fn release_entry(self: &Arc<Self>, key: &TransportPoolKey, entry: &Arc<PooledTransportEntry>) {
         let prev = entry.active_leases.fetch_sub(1, Ordering::AcqRel);
         if prev > 1 {
             return;
@@ -511,7 +516,12 @@ impl SshTransportPool {
 mod tests {
     use super::*;
 
-    fn sample_target(addr: &str, port: u16, user: &str, private_mode: bool) -> ResolvedConnectTarget {
+    fn sample_target(
+        addr: &str,
+        port: u16,
+        user: &str,
+        private_mode: bool,
+    ) -> ResolvedConnectTarget {
         ResolvedConnectTarget {
             host_id: Some("h1".into()),
             label: "web-01".into(),

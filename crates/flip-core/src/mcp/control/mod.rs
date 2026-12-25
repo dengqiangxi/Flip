@@ -3,11 +3,9 @@ pub(crate) mod cluster;
 mod http;
 mod tools;
 
-pub use http::{ParsedHttpRequest, read_http_request, write_http_json_response};
-use cluster::{
-    sanitize_host_for_mcp, summarize_groups_for_mcp, summarize_pf_rules_for_mcp,
-};
+use cluster::{sanitize_host_for_mcp, summarize_groups_for_mcp, summarize_pf_rules_for_mcp};
 use http::handle_control_http_conn;
+pub use http::{ParsedHttpRequest, read_http_request, write_http_json_response};
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -138,7 +136,11 @@ pub struct McpPromptRendered {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum McpApprovalKind {
     ClientAuthorize {
         caller: McpCallerIdentity,
@@ -477,9 +479,7 @@ impl McpRuntime {
         Arc::clone(&self.runtime_diffs)
     }
 
-    pub fn session_write_locks(
-        &self,
-    ) -> Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> {
+    pub fn session_write_locks(&self) -> Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> {
         Arc::clone(&self.session_write_locks)
     }
 
@@ -509,11 +509,8 @@ impl McpRuntime {
     /// Return the authoritative pending approval queue sorted ascending by `queue_seq` (P2-1).
     pub fn list_pending_approvals(&self) -> PendingApprovalSnapshot {
         let state = self.pending_approvals.lock().unwrap();
-        let mut items: Vec<McpApprovalRequest> = state
-            .entries
-            .values()
-            .map(|e| e.request.clone())
-            .collect();
+        let mut items: Vec<McpApprovalRequest> =
+            state.entries.values().map(|e| e.request.clone()).collect();
         items.sort_by_key(|r| r.queue_seq);
         PendingApprovalSnapshot {
             snapshot_version: state.snapshot_version,
@@ -1155,14 +1152,20 @@ impl McpRuntime {
                     .cloned()
                     .unwrap_or_else(|| serde_json::json!({}));
                 match self.render_prompt(name, &args) {
-                    Ok(rendered) => {
-                        McpControlRpcResponse::success(serde_json::to_value(rendered).unwrap_or_default())
-                    }
+                    Ok(rendered) => McpControlRpcResponse::success(
+                        serde_json::to_value(rendered).unwrap_or_default(),
+                    ),
                     Err((code, msg)) => McpControlRpcResponse::err(code, msg),
                 }
             }
-            "resources/read" => self.handle_resource_read(&req.caller, &req.params, &settings).await,
-            "tools/call" => self.handle_tool_call(&req.caller, &req.params, &settings).await,
+            "resources/read" => {
+                self.handle_resource_read(&req.caller, &req.params, &settings)
+                    .await
+            }
+            "tools/call" => {
+                self.handle_tool_call(&req.caller, &req.params, &settings)
+                    .await
+            }
             other => McpControlRpcResponse::err(
                 "METHOD_NOT_FOUND",
                 format!("unknown control RPC method '{other}'"),
@@ -1181,25 +1184,23 @@ impl McpRuntime {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .trim();
-        let required_scope = if uri == "flip://hosts"
-            || uri == "flip://groups"
-            || uri == "flip://port-forwards"
-        {
-            "hosts:read"
-        } else if uri == "flip://sessions" {
-            "sessions:read"
-        } else if uri == "flip://sftp" {
-            "sftp:read"
-        } else if uri.starts_with("flip://history/") {
-            "history:read"
-        } else if uri.starts_with("flip://knowledge/") {
-            "knowledge:read"
-        } else {
-            return McpControlRpcResponse::err(
-                "NOT_FOUND",
-                format!("unknown MCP resource URI '{uri}'"),
-            );
-        };
+        let required_scope =
+            if uri == "flip://hosts" || uri == "flip://groups" || uri == "flip://port-forwards" {
+                "hosts:read"
+            } else if uri == "flip://sessions" {
+                "sessions:read"
+            } else if uri == "flip://sftp" {
+                "sftp:read"
+            } else if uri.starts_with("flip://history/") {
+                "history:read"
+            } else if uri.starts_with("flip://knowledge/") {
+                "knowledge:read"
+            } else {
+                return McpControlRpcResponse::err(
+                    "NOT_FOUND",
+                    format!("unknown MCP resource URI '{uri}'"),
+                );
+            };
 
         let started_at = Instant::now();
         let rpc_deadline = started_at + Duration::from_secs(MCP_TOTAL_TOOL_BUDGET_SECS);
@@ -1320,7 +1321,10 @@ impl McpRuntime {
         } else if let Some(host_id_raw) = uri.strip_prefix("flip://knowledge/") {
             let hid = host_id_raw.trim();
             if hid.is_empty() {
-                Err(("INVALID_ARGUMENT", "missing hostId in flip://knowledge/{hostId}".into()))
+                Err((
+                    "INVALID_ARGUMENT",
+                    "missing hostId in flip://knowledge/{hostId}".into(),
+                ))
             } else {
                 match ctx.hosts_by_id.get(hid) {
                     Some(host) => {
@@ -1344,7 +1348,9 @@ impl McpRuntime {
                         self.store
                             .resolve_host_ops_knowledge(hid)
                             .map(|mut resolved_k| {
-                                crate::store::knowledge::redact_resolved_host_knowledge(&mut resolved_k);
+                                crate::store::knowledge::redact_resolved_host_knowledge(
+                                    &mut resolved_k,
+                                );
                                 serde_json::to_value(resolved_k).unwrap_or_default()
                             })
                             .map_err(|e| ("TOOL_ERROR", e.to_string()))
@@ -1407,8 +1413,9 @@ impl McpRuntime {
                                 .store
                                 .search_command_history(None, Some(hid), 50)
                                 .map(|rows| {
-                                    rows.iter()
-                                        .any(|r| !is_history_record_visible_to_deny(r, &ctx.host_gov))
+                                    rows.iter().any(|r| {
+                                        !is_history_record_visible_to_deny(r, &ctx.host_gov)
+                                    })
                                 })
                                 .unwrap_or(true);
                             if has_restricted {
@@ -1563,7 +1570,11 @@ impl McpRuntime {
             .map(str::to_string);
         let early_private = self.compute_involves_private(&args, None, None);
 
-        let Some(spec) = self.tool_catalog().into_iter().find(|t| t.name == tool_name) else {
+        let Some(spec) = self
+            .tool_catalog()
+            .into_iter()
+            .find(|t| t.name == tool_name)
+        else {
             let _ = self.store.append_rich_mcp_audit_log(McpAuditInsert {
                 actor_kind: "mcp".into(),
                 client_id: caller.client_name.clone(),
@@ -1630,7 +1641,7 @@ impl McpRuntime {
         // Secondary least-privilege scope checks for composite cluster operations
         let mut required_scopes: Vec<&str> = vec![spec.scope.as_str()];
         let mut secondary_scopes: Vec<&str> = Vec::new();
-        if tool_name == "broadcast_command"
+        let needs_cluster_session_write = (tool_name == "broadcast_command"
             && args
                 .get("sessionIds")
                 .and_then(|v| v.as_array())
@@ -1639,20 +1650,18 @@ impl McpRuntime {
             && args
                 .get("autoConnect")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(true)
-        {
-            secondary_scopes.push("sessions:write");
-        } else if tool_name == "get_group_stats"
-            && args
-                .get("sessionIds")
-                .and_then(|v| v.as_array())
-                .is_none_or(|a| a.is_empty())
-            && (args.get("group").is_some() || args.get("hostIds").is_some())
-            && args
-                .get("onDemandConnect")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-        {
+                .unwrap_or(true))
+            || (tool_name == "get_group_stats"
+                && args
+                    .get("sessionIds")
+                    .and_then(|v| v.as_array())
+                    .is_none_or(|a| a.is_empty())
+                && (args.get("group").is_some() || args.get("hostIds").is_some())
+                && args
+                    .get("onDemandConnect")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false));
+        if needs_cluster_session_write {
             secondary_scopes.push("sessions:write");
         } else if tool_name == "broadcast_sftp_patch" {
             secondary_scopes.push("sftp:read");
@@ -1819,8 +1828,11 @@ impl McpRuntime {
                 Some(&resolved_targets),
                 eff_session_id.as_deref(),
             );
-        let execution_outcome = call_ctx.audit.execution_outcome_override.clone().unwrap_or_else(
-            || {
+        let execution_outcome = call_ctx
+            .audit
+            .execution_outcome_override
+            .clone()
+            .unwrap_or_else(|| {
                 if !outcome.ok {
                     match outcome.error_code.as_deref() {
                         Some("USER_DECLINED")
@@ -1836,8 +1848,7 @@ impl McpRuntime {
                 } else {
                     "succeeded".into()
                 }
-            },
-        );
+            });
         let duration_ms = started_at.elapsed().as_millis() as u64;
 
         let audit_saved = self.store.append_rich_mcp_audit_log(McpAuditInsert {
@@ -1957,49 +1968,54 @@ impl McpRuntime {
             }
         }
 
-        let (dangerous, has_meta, can_allow_prefix, suggested_prefix) =
-            if tool == "run_command"
-                && let Some(cmd) = raw_command_for_allowlist
-            {
-                let meta = has_shell_metacharacters(cmd);
-                let dang = is_dangerous_command(cmd);
-                let blocked_bin = is_allowlist_blocked_binary(cmd);
-                let first_tok = cmd
-                    .split_whitespace()
-                    .next()
-                    .map(str::to_string)
-                    .filter(|s| !s.is_empty());
-                // PROD, Unknown, and forced-Approve targets NEVER qualify for session prefix allowlist!
-                let eligible = !is_prod
-                    && !is_unknown
-                    && !has_forced_approve
-                    && !meta
-                    && !dang
-                    && !blocked_bin
-                    && first_tok.is_some();
+        let (dangerous, has_meta, can_allow_prefix, suggested_prefix) = if tool == "run_command"
+            && let Some(cmd) = raw_command_for_allowlist
+        {
+            let meta = has_shell_metacharacters(cmd);
+            let dang = is_dangerous_command(cmd);
+            let blocked_bin = is_allowlist_blocked_binary(cmd);
+            let first_tok = cmd
+                .split_whitespace()
+                .next()
+                .map(str::to_string)
+                .filter(|s| !s.is_empty());
+            // PROD, Unknown, and forced-Approve targets NEVER qualify for session prefix allowlist!
+            let eligible = !is_prod
+                && !is_unknown
+                && !has_forced_approve
+                && !meta
+                && !dang
+                && !blocked_bin
+                && first_tok.is_some();
 
-                // Check session prefix allowlist ONLY for clean, non-dangerous, non-blocked, non-PROD/Unknown `run_command` (§6.16A)!
-                if eligible && let Some(ref sid) = session_id {
-                    let map = self.session_prefix_allowlist.lock().unwrap();
-                    if let Some(prefixes) = map.get(&(client_id.to_string(), sid.clone())) {
-                        let cmd_trim = cmd.trim();
-                        if prefixes.iter().any(|p| {
-                            cmd_trim == p || cmd_trim.starts_with(&format!("{p} "))
-                        }) {
-                            call_ctx.audit.approval_outcome = Some("auto".into());
-                            return Ok(());
-                        }
+            // Check session prefix allowlist ONLY for clean, non-dangerous, non-blocked, non-PROD/Unknown `run_command` (§6.16A)!
+            if eligible && let Some(ref sid) = session_id {
+                let map = self.session_prefix_allowlist.lock().unwrap();
+                if let Some(prefixes) = map.get(&(client_id.to_string(), sid.clone())) {
+                    let cmd_trim = cmd.trim();
+                    if prefixes
+                        .iter()
+                        .any(|p| cmd_trim == p || cmd_trim.starts_with(&format!("{p} ")))
+                    {
+                        call_ctx.audit.approval_outcome = Some("auto".into());
+                        return Ok(());
                     }
                 }
-                (dang, meta, eligible, if eligible { first_tok } else { None })
-            } else {
-                // `send_input` & `tmux_send_keys` NEVER share `run_command`'s allowlist;
-                // sensitive SFTP reads & `tmux_send_keys` escalate to high priority.
-                let dang = high_risk_approval_required
-                    || raw_command_for_allowlist.is_some_and(is_dangerous_command);
-                let meta = raw_command_for_allowlist.is_some_and(has_shell_metacharacters);
-                (dang, meta, false, None)
-            };
+            }
+            (
+                dang,
+                meta,
+                eligible,
+                if eligible { first_tok } else { None },
+            )
+        } else {
+            // `send_input` & `tmux_send_keys` NEVER share `run_command`'s allowlist;
+            // sensitive SFTP reads & `tmux_send_keys` escalate to high priority.
+            let dang = high_risk_approval_required
+                || raw_command_for_allowlist.is_some_and(is_dangerous_command);
+            let meta = raw_command_for_allowlist.is_some_and(has_shell_metacharacters);
+            (dang, meta, false, None)
+        };
 
         let is_interactive_tool = matches!(tool, "send_input" | "send_and_expect");
         let dangerous_input = raw_command_for_allowlist.is_some_and(is_dangerous_command);
@@ -2009,9 +2025,7 @@ impl McpRuntime {
         // Time-limited single-session interactive input lease (ALL environments including PROD/UNKNOWN).
         // Still respects host protection modes and prod_access=deny/readonly (enforced before entry),
         // and drops back to interactive approval on dangerous or catastrophic input.
-        if can_grant_interactive_lease
-            && let Some(ref sid) = session_id
-        {
+        if can_grant_interactive_lease && let Some(ref sid) = session_id {
             let now = now_unix_ms();
             let mut leases = self.interactive_session_leases.lock().unwrap();
             let key = (client_id.to_string(), sid.clone());
@@ -2207,7 +2221,8 @@ mod tests {
         let before_ms = now_unix_ms();
         let rt_c = Arc::clone(&rt);
         let waiter = tokio::spawn(async move {
-            rt_c.request_ui_approval(sample_tool_confirm(), 1, None).await
+            rt_c.request_ui_approval(sample_tool_confirm(), 1, None)
+                .await
         });
 
         let req = tokio::time::timeout(Duration::from_secs(2), rx_req.recv())
@@ -2248,7 +2263,8 @@ mod tests {
         // 1. Normal response emits `Responded` and rejects duplicate clicks
         let rt_c = Arc::clone(&rt);
         let w1 = tokio::spawn(async move {
-            rt_c.request_ui_approval(sample_tool_confirm(), 30, None).await
+            rt_c.request_ui_approval(sample_tool_confirm(), 30, None)
+                .await
         });
         let req1 = rx_req.recv().await.unwrap();
         assert!(rt.respond_approval(
@@ -2273,7 +2289,8 @@ mod tests {
         // 2. Stopping MCP control server emits `ServerStopped` and fails waiter
         let rt_c = Arc::clone(&rt);
         let w2 = tokio::spawn(async move {
-            rt_c.request_ui_approval(sample_tool_confirm(), 30, None).await
+            rt_c.request_ui_approval(sample_tool_confirm(), 30, None)
+                .await
         });
         let req2 = rx_req.recv().await.unwrap();
         rt.stop_control_server();
@@ -2292,7 +2309,8 @@ mod tests {
         // 3. Dropping/aborting waiter task emits `Cancelled` via Drop guard
         let rt_c = Arc::clone(&rt);
         let w3 = tokio::spawn(async move {
-            rt_c.request_ui_approval(sample_tool_confirm(), 30, None).await
+            rt_c.request_ui_approval(sample_tool_confirm(), 30, None)
+                .await
         });
         let req3 = rx_req.recv().await.unwrap();
         w3.abort();
@@ -2371,32 +2389,41 @@ mod tests {
 
         let rt1 = Arc::clone(&rt);
         let w_n1 = tokio::spawn(async move {
-            rt1.request_ui_approval(make_normal("echo one"), 30, None).await
+            rt1.request_ui_approval(make_normal("echo one"), 30, None)
+                .await
         });
         let rt2 = Arc::clone(&rt);
         let w_n2 = tokio::spawn(async move {
-            rt2.request_ui_approval(make_normal("echo two"), 30, None).await
+            rt2.request_ui_approval(make_normal("echo two"), 30, None)
+                .await
         });
         let rt3 = Arc::clone(&rt);
         let w_unrequested = tokio::spawn(async move {
-            rt3.request_ui_approval(make_normal("echo three"), 30, None).await
+            rt3.request_ui_approval(make_normal("echo three"), 30, None)
+                .await
         });
         let rt4 = Arc::clone(&rt);
         let w_prod = tokio::spawn(async move {
-            rt4.request_ui_approval(sample_tool_confirm(), 30, None).await
+            rt4.request_ui_approval(sample_tool_confirm(), 30, None)
+                .await
         });
         let rt5 = Arc::clone(&rt);
-        let w_danger = tokio::spawn(async move {
-            rt5.request_ui_approval(make_dangerous(), 30, None).await
-        });
+        let w_danger =
+            tokio::spawn(async move { rt5.request_ui_approval(make_dangerous(), 30, None).await });
         let rt6 = Arc::clone(&rt);
-        let w_auth = tokio::spawn(async move {
-            rt6.request_ui_approval(make_client_auth(), 30, None).await
-        });
+        let w_auth =
+            tokio::spawn(
+                async move { rt6.request_ui_approval(make_client_auth(), 30, None).await },
+            );
 
         let mut reqs = Vec::new();
         for _ in 0..6 {
-            reqs.push(tokio::time::timeout(Duration::from_secs(2), rx_req.recv()).await.unwrap().unwrap());
+            reqs.push(
+                tokio::time::timeout(Duration::from_secs(2), rx_req.recv())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
         }
         let find_id = |pred: &dyn Fn(&McpApprovalKind) -> bool| {
             reqs.iter()
@@ -2405,11 +2432,33 @@ mod tests {
                 .request_id
                 .clone()
         };
-        let id_n1 = find_id(&|d| matches!(d, McpApprovalKind::ToolConfirm { summary, .. } if summary == "echo one"));
-        let id_n2 = find_id(&|d| matches!(d, McpApprovalKind::ToolConfirm { summary, .. } if summary == "echo two"));
-        let id_unreq = find_id(&|d| matches!(d, McpApprovalKind::ToolConfirm { summary, .. } if summary == "echo three"));
-        let id_prod = find_id(&|d| matches!(d, McpApprovalKind::ToolConfirm { is_prod_target: true, .. }));
-        let id_danger = find_id(&|d| matches!(d, McpApprovalKind::ToolConfirm { dangerous: true, .. }));
+        let id_n1 = find_id(
+            &|d| matches!(d, McpApprovalKind::ToolConfirm { summary, .. } if summary == "echo one"),
+        );
+        let id_n2 = find_id(
+            &|d| matches!(d, McpApprovalKind::ToolConfirm { summary, .. } if summary == "echo two"),
+        );
+        let id_unreq = find_id(
+            &|d| matches!(d, McpApprovalKind::ToolConfirm { summary, .. } if summary == "echo three"),
+        );
+        let id_prod = find_id(&|d| {
+            matches!(
+                d,
+                McpApprovalKind::ToolConfirm {
+                    is_prod_target: true,
+                    ..
+                }
+            )
+        });
+        let id_danger = find_id(&|d| {
+            matches!(
+                d,
+                McpApprovalKind::ToolConfirm {
+                    dangerous: true,
+                    ..
+                }
+            )
+        });
         let id_auth = find_id(&|d| matches!(d, McpApprovalKind::ClientAuthorize { .. }));
 
         // Attempt to batch-approve two normal items (with duplicate), plus PROD, dangerous, clientAuth, and missing ID.
@@ -2440,7 +2489,10 @@ mod tests {
         // Verify resolution events fired for both
         let mut resolved_ids = Vec::new();
         for _ in 0..2 {
-            let ev = tokio::time::timeout(Duration::from_secs(2), rx_res.recv()).await.unwrap().unwrap();
+            let ev = tokio::time::timeout(Duration::from_secs(2), rx_res.recv())
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(ev.reason, McpApprovalResolutionReason::Responded);
             resolved_ids.push(ev.request_id);
         }
@@ -2449,7 +2501,11 @@ mod tests {
 
         // Unrequested normal + PROD + dangerous + client auth must still be pending!
         let remaining = rt.list_pending_approvals();
-        let rem_ids: Vec<&str> = remaining.items.iter().map(|r| r.request_id.as_str()).collect();
+        let rem_ids: Vec<&str> = remaining
+            .items
+            .iter()
+            .map(|r| r.request_id.as_str())
+            .collect();
         assert_eq!(rem_ids.len(), 4);
         assert!(rem_ids.contains(&id_unreq.as_str()));
         assert!(rem_ids.contains(&id_prod.as_str()));
@@ -2469,7 +2525,9 @@ mod tests {
     async fn interactive_session_lease_works_on_prod_skips_dangerous_and_revokes() {
         use crate::cluster::ConnectionIdentitySnapshot;
         use crate::mcp::policy::{ResolvedMcpTarget, TargetRiskEnv};
-        use crate::store::entities::{HostEnvironment, HostInput, HostProtectionMode, SshConfigData};
+        use crate::store::entities::{
+            HostEnvironment, HostInput, HostProtectionMode, SshConfigData,
+        };
 
         let (rt, dir) = make_test_runtime();
         let mut rx_req = rt.subscribe_approvals();
@@ -2592,7 +2650,9 @@ mod tests {
         assert_eq!(o1.as_deref(), Some("approved"));
         assert_eq!(rt.list_interactive_leases().len(), 1);
         assert_eq!(
-            rt.list_interactive_leases()[0].target_environment.as_deref(),
+            rt.list_interactive_leases()[0]
+                .target_environment
+                .as_deref(),
             Some("prod")
         );
 
@@ -2614,7 +2674,10 @@ mod tests {
             )
             .await;
         assert!(r2.is_ok());
-        assert_eq!(ctx2.audit.approval_outcome.as_deref(), Some("interactive_lease"));
+        assert_eq!(
+            ctx2.audit.approval_outcome.as_deref(),
+            Some("interactive_lease")
+        );
 
         // 3. Dangerous input on the leased PROD session still drops back to UI approval!
         let rt3 = Arc::clone(&rt);
@@ -2725,7 +2788,9 @@ mod tests {
         assert!(crate::session::detect_secret_input_prompt(
             "Enter passphrase for key '/Users/a/.ssh/id_ed25519':"
         ));
-        assert!(crate::session::detect_secret_input_prompt("Verification code:"));
+        assert!(crate::session::detect_secret_input_prompt(
+            "Verification code:"
+        ));
         assert!(crate::session::detect_secret_input_prompt("OTP:"));
         assert!(!crate::session::detect_secret_input_prompt(
             "INFO password rotated successfully"
@@ -2813,7 +2878,10 @@ mod tests {
                 },
             )
             .await;
-        assert!(matches!(bad, Err(crate::error::FlipError::InvalidArgument(_))));
+        assert!(matches!(
+            bad,
+            Err(crate::error::FlipError::InvalidArgument(_))
+        ));
 
         let _ = mgr.close_session(&sid);
     }
@@ -2973,7 +3041,10 @@ mod tests {
             )
             .await;
         assert!(r1.is_ok());
-        assert_eq!(ctx1.audit.approval_outcome.as_deref(), Some("host_allowlist"));
+        assert_eq!(
+            ctx1.audit.approval_outcome.as_deref(),
+            Some("host_allowlist")
+        );
 
         // 1b. ...but NEVER bypasses catastrophic commands even on an allowlisted PROD host!
         let rt_cat = Arc::clone(&rt);
@@ -3036,7 +3107,10 @@ mod tests {
             )
             .await;
         assert!(r2.is_ok());
-        assert_eq!(ctx2.audit.approval_outcome.as_deref(), Some("host_allowlist"));
+        assert_eq!(
+            ctx2.audit.approval_outcome.as_deref(),
+            Some("host_allowlist")
+        );
 
         // 3. Another client (c2) is NOT covered by c1's allowlist -> still prompts!
         let rt_c2 = Arc::clone(&rt);

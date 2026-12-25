@@ -230,7 +230,10 @@ pub fn evaluate_health_alerts(
                 target: None,
                 value: mp,
                 level: HealthAlertLevel::Danger,
-                message: format!("Memory usage {mp:.1}% (>= {:.0}%)", thresholds.mem_danger_pct),
+                message: format!(
+                    "Memory usage {mp:.1}% (>= {:.0}%)",
+                    thresholds.mem_danger_pct
+                ),
             });
         } else if mp >= thresholds.mem_warn_pct {
             alerts.push(HealthAlert {
@@ -278,7 +281,10 @@ pub fn evaluate_health_alerts(
                 target: None,
                 value: cp,
                 level: HealthAlertLevel::Danger,
-                message: format!("CPU utilization {cp:.1}% (>= {:.0}%)", thresholds.cpu_danger_pct),
+                message: format!(
+                    "CPU utilization {cp:.1}% (>= {:.0}%)",
+                    thresholds.cpu_danger_pct
+                ),
             });
         } else if cp >= thresholds.cpu_warn_pct {
             alerts.push(HealthAlert {
@@ -286,7 +292,10 @@ pub fn evaluate_health_alerts(
                 target: None,
                 value: cp,
                 level: HealthAlertLevel::Warn,
-                message: format!("CPU utilization {cp:.1}% (>= {:.0}%)", thresholds.cpu_warn_pct),
+                message: format!(
+                    "CPU utilization {cp:.1}% (>= {:.0}%)",
+                    thresholds.cpu_warn_pct
+                ),
             });
         }
     }
@@ -334,10 +343,7 @@ pub fn evaluate_health_alerts(
                 target: Some("/".into()),
                 value: root_pct as f64,
                 level: HealthAlertLevel::Danger,
-                message: format!(
-                    "Disk / at {root_pct}% (>= {}%)",
-                    thresholds.disk_danger_pct
-                ),
+                message: format!("Disk / at {root_pct}% (>= {}%)", thresholds.disk_danger_pct),
             });
         } else if root_pct >= thresholds.disk_warn_pct {
             alerts.push(HealthAlert {
@@ -450,7 +456,9 @@ pub async fn collect_cluster_health(
                             max_disk_mount: None,
                             alerts: Vec::new(),
                             duration_ms: 0,
-                            error: Some(format!("health probe worker terminated abnormally: {join_err}")),
+                            error: Some(format!(
+                                "health probe worker terminated abnormally: {join_err}"
+                            )),
                         },
                     );
                 }
@@ -460,8 +468,9 @@ pub async fn collect_cluster_health(
 
     let mut rows: Vec<ClusterHealthHostRow> = Vec::with_capacity(frozen_set.targets.len());
     for target in &frozen_set.targets {
-        let row = rows_by_key.remove(&target.target_key).unwrap_or_else(|| {
-            ClusterHealthHostRow {
+        let row = rows_by_key
+            .remove(&target.target_key)
+            .unwrap_or_else(|| ClusterHealthHostRow {
                 index: target.index,
                 target_key: target.target_key.clone(),
                 host_id: target.host_id.clone(),
@@ -478,8 +487,7 @@ pub async fn collect_cluster_health(
                 alerts: Vec::new(),
                 duration_ms: 0,
                 error: Some("internal error: missing health probe row".into()),
-            }
-        });
+            });
         rows.push(row);
     }
 
@@ -601,7 +609,11 @@ async fn probe_single_health_target(
                     && let crate::mcp::policy::HostTargetAccess::Allowed {
                         forced_rule: Some(crate::mcp::store::ProdAccessPolicy::Readonly),
                         readonly_from_prod,
-                    } = crate::mcp::policy::evaluate_host_target_access(&fresh_client, host_rec, &ctx)
+                    } = crate::mcp::policy::evaluate_host_target_access(
+                        &fresh_client,
+                        host_rec,
+                        &ctx,
+                    )
                 {
                     let code = if readonly_from_prod {
                         "PROD_ACCESS_DENIED"
@@ -738,16 +750,15 @@ async fn probe_single_health_target(
                 error: None,
             }
         }
-        Err(FlipError::SshProtocol { ref stage, ref message })
-            if stage == "stats_exec_restricted" =>
-        {
-            mk_row(
-                ClusterHealthStatus::ExecRestricted,
-                used_sid,
-                on_demand_connected,
-                Some(message.clone()),
-            )
-        }
+        Err(FlipError::SshProtocol {
+            ref stage,
+            ref message,
+        }) if stage == "stats_exec_restricted" => mk_row(
+            ClusterHealthStatus::ExecRestricted,
+            used_sid,
+            on_demand_connected,
+            Some(message.clone()),
+        ),
         Err(e) => mk_row(
             ClusterHealthStatus::Failed,
             used_sid,

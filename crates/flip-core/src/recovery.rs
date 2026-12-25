@@ -519,14 +519,16 @@ impl RecoveryOrchestrator {
                 ),
                 None => (format!("qc-ssh:{}", s.session_id), s.title.clone()),
             };
-            let entry = by_key.entry(group_key.clone()).or_insert_with(|| HostRecoveryPlan {
-                group_key,
-                host_id: s.host_id.clone(),
-                label,
-                ssh_session_ids: Vec::new(),
-                sftp_ids: Vec::new(),
-                pf_rule_ids: Vec::new(),
-            });
+            let entry = by_key
+                .entry(group_key.clone())
+                .or_insert_with(|| HostRecoveryPlan {
+                    group_key,
+                    host_id: s.host_id.clone(),
+                    label,
+                    ssh_session_ids: Vec::new(),
+                    sftp_ids: Vec::new(),
+                    pf_rule_ids: Vec::new(),
+                });
             entry.ssh_session_ids.push(s.session_id);
         }
 
@@ -540,16 +542,21 @@ impl RecoveryOrchestrator {
                         .cloned()
                         .unwrap_or_else(|| sftp_info.label.clone()),
                 ),
-                None => (format!("qc-sftp:{}", sftp_info.sftp_id), sftp_info.label.clone()),
+                None => (
+                    format!("qc-sftp:{}", sftp_info.sftp_id),
+                    sftp_info.label.clone(),
+                ),
             };
-            let entry = by_key.entry(group_key.clone()).or_insert_with(|| HostRecoveryPlan {
-                group_key,
-                host_id: sftp_info.host_id.clone(),
-                label,
-                ssh_session_ids: Vec::new(),
-                sftp_ids: Vec::new(),
-                pf_rule_ids: Vec::new(),
-            });
+            let entry = by_key
+                .entry(group_key.clone())
+                .or_insert_with(|| HostRecoveryPlan {
+                    group_key,
+                    host_id: sftp_info.host_id.clone(),
+                    label,
+                    ssh_session_ids: Vec::new(),
+                    sftp_ids: Vec::new(),
+                    pf_rule_ids: Vec::new(),
+                });
             entry.sftp_ids.push(sftp_info.sftp_id);
         }
 
@@ -561,14 +568,16 @@ impl RecoveryOrchestrator {
                 .get(&hid)
                 .cloned()
                 .unwrap_or_else(|| hid.clone());
-            let entry = by_key.entry(hid.clone()).or_insert_with(|| HostRecoveryPlan {
-                group_key: hid.clone(),
-                host_id: Some(hid),
-                label,
-                ssh_session_ids: Vec::new(),
-                sftp_ids: Vec::new(),
-                pf_rule_ids: Vec::new(),
-            });
+            let entry = by_key
+                .entry(hid.clone())
+                .or_insert_with(|| HostRecoveryPlan {
+                    group_key: hid.clone(),
+                    host_id: Some(hid),
+                    label,
+                    ssh_session_ids: Vec::new(),
+                    sftp_ids: Vec::new(),
+                    pf_rule_ids: Vec::new(),
+                });
             if !entry.pf_rule_ids.contains(&st.rule_id) {
                 entry.pf_rule_ids.push(st.rule_id);
             }
@@ -583,14 +592,16 @@ impl RecoveryOrchestrator {
                 .get(&hid)
                 .cloned()
                 .unwrap_or_else(|| hid.clone());
-            let entry = by_key.entry(hid.clone()).or_insert_with(|| HostRecoveryPlan {
-                group_key: hid.clone(),
-                host_id: Some(hid),
-                label,
-                ssh_session_ids: Vec::new(),
-                sftp_ids: Vec::new(),
-                pf_rule_ids: Vec::new(),
-            });
+            let entry = by_key
+                .entry(hid.clone())
+                .or_insert_with(|| HostRecoveryPlan {
+                    group_key: hid.clone(),
+                    host_id: Some(hid),
+                    label,
+                    ssh_session_ids: Vec::new(),
+                    sftp_ids: Vec::new(),
+                    pf_rule_ids: Vec::new(),
+                });
             for rid in suspended_ids {
                 if !entry.pf_rule_ids.contains(&rid) {
                     entry.pf_rule_ids.push(rid);
@@ -1102,7 +1113,8 @@ async fn reconnect_and_await_ssh(
     wait_timeout: Duration,
 ) -> Result<(), SshRecoveryError> {
     let mut rx = sessions.subscribe_events();
-    if let Err(e) = sessions.reconnect_ssh_session_with_options(store, session_id, non_interactive) {
+    if let Err(e) = sessions.reconnect_ssh_session_with_options(store, session_id, non_interactive)
+    {
         return Err(classify_flip_error(&e));
     }
 
@@ -1245,7 +1257,10 @@ fn build_progress_event(
     hosts: Vec<HostRecoveryItem>,
     total_hosts: usize,
 ) -> RecoveryProgressEvent {
-    let completed_hosts = hosts.iter().filter(|h| is_terminal_status(h.overall)).count();
+    let completed_hosts = hosts
+        .iter()
+        .filter(|h| is_terminal_status(h.overall))
+        .count();
     let needs_manual_auth_count = hosts
         .iter()
         .filter(|h| h.overall == RecoveryStageStatus::NeedsManualAuth)

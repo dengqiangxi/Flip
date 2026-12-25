@@ -20,9 +20,7 @@ use flip_core::mcp::store::{McpClientPolicy, ProdAccessPolicy};
 use flip_core::paths::FlipPaths;
 use flip_core::pf::PortForwardManager;
 use flip_core::pty::LocalPtyOptions;
-use flip_core::session::{
-    AutomatedInputOrigin, SessionInputActor, SessionManager, SessionState,
-};
+use flip_core::session::{AutomatedInputOrigin, SessionInputActor, SessionManager, SessionState};
 use flip_core::sftp::{SftpManager, SftpSafeWriteOptions, SftpWriteCaller};
 use flip_core::shell_integration::osc::{CommandBlock, CommandSource};
 use flip_core::ssh::types::{AuthPromptKind, AuthPromptResponse, SshConnectRequest};
@@ -163,11 +161,12 @@ async fn start_mock_ssh_server(dir: &Path) -> (u16, Arc<Mutex<Vec<u8>>>) {
     assert!(out.status.success());
     let key = russh::keys::load_secret_key(&key_path, None).unwrap();
 
-    let mut config = server::Config::default();
-    config.auth_rejection_time = Duration::from_millis(5);
-    config.auth_rejection_time_initial = Some(Duration::from_millis(0));
-    config.keys.push(key);
-    let config = Arc::new(config);
+    let config = Arc::new(server::Config {
+        auth_rejection_time: Duration::from_millis(5),
+        auth_rejection_time_initial: Some(Duration::from_millis(0)),
+        keys: vec![key],
+        ..Default::default()
+    });
 
     let received = Arc::new(Mutex::new(Vec::new()));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -370,7 +369,11 @@ impl SftpHandler for SimpleMockSftpHandler {
     }
 
     async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Result<Attrs, Self::Error> {
-        let (path, _) = self.handles.get(&handle).cloned().ok_or(StatusCode::Failure)?;
+        let (path, _) = self
+            .handles
+            .get(&handle)
+            .cloned()
+            .ok_or(StatusCode::Failure)?;
         self.stat(id, SftpString::from(path)).await
     }
 
@@ -422,7 +425,11 @@ impl SftpHandler for SimpleMockSftpHandler {
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
-        let (path, _) = self.handles.get(&handle).cloned().ok_or(StatusCode::Failure)?;
+        let (path, _) = self
+            .handles
+            .get(&handle)
+            .cloned()
+            .ok_or(StatusCode::Failure)?;
         let st = self.fs.lock().unwrap();
         let data = st.files.get(&path).ok_or(StatusCode::NoSuchFile)?;
         let start = offset as usize;
@@ -443,7 +450,11 @@ impl SftpHandler for SimpleMockSftpHandler {
         offset: u64,
         data: Vec<u8>,
     ) -> Result<Status, Self::Error> {
-        let (path, _) = self.handles.get(&handle).cloned().ok_or(StatusCode::Failure)?;
+        let (path, _) = self
+            .handles
+            .get(&handle)
+            .cloned()
+            .ok_or(StatusCode::Failure)?;
         let mut st = self.fs.lock().unwrap();
         let buf = st.files.entry(path).or_default();
         let start = offset as usize;
@@ -592,11 +603,11 @@ where
         if name == "manifest.json" {
             manifest = serde_json::from_slice(&buf).unwrap();
         } else {
-            if name.ends_with(".json") {
-                if let Ok(mut parsed) = serde_json::from_slice::<serde_json::Value>(&buf) {
-                    mutate(&name, &mut parsed);
-                    buf = serde_json::to_vec_pretty(&parsed).unwrap();
-                }
+            if name.ends_with(".json")
+                && let Ok(mut parsed) = serde_json::from_slice::<serde_json::Value>(&buf)
+            {
+                mutate(&name, &mut parsed);
+                buf = serde_json::to_vec_pretty(&parsed).unwrap();
             }
             entries.insert(name, buf);
         }
@@ -694,7 +705,10 @@ fn t1_bundle_and_sync_governance_guards() {
         })
         .unwrap();
     assert_eq!(inherited_host.effective_environment, HostEnvironment::Prod);
-    assert_eq!(inherited_host.effective_protection_mode, HostProtectionMode::Guarded);
+    assert_eq!(
+        inherited_host.effective_protection_mode,
+        HostProtectionMode::Guarded
+    );
 
     // 1. Simulate legacy v0.1 .flip zip archive (data/groups.json & data/hosts.json without governance keys)
     let legacy_path = tmp.0.join("legacy-v01.flip");
@@ -712,22 +726,26 @@ fn t1_bundle_and_sync_governance_guards() {
     )
     .unwrap();
     rewrite_flip_bundle_json(&legacy_path, |name, val| {
-        if name == "data/groups.json" || name == "data/hosts.json" {
-            if let Some(arr) = val.as_array_mut() {
-                for obj in arr {
-                    if let Some(m) = obj.as_object_mut() {
-                        m.remove("environment");
-                        m.remove("protectionMode");
-                        m.remove("effectiveEnvironment");
-                        m.remove("effectiveProtectionMode");
-                    }
+        if (name == "data/groups.json" || name == "data/hosts.json")
+            && let Some(arr) = val.as_array_mut()
+        {
+            for obj in arr {
+                if let Some(m) = obj.as_object_mut() {
+                    m.remove("environment");
+                    m.remove("protectionMode");
+                    m.remove("effectiveEnvironment");
+                    m.remove("effectiveProtectionMode");
                 }
             }
         }
     });
 
     // Legacy bundle imported via Skip / Merge / Replace must NEVER wipe local governance
-    for strategy in [ImportStrategy::Skip, ImportStrategy::Merge, ImportStrategy::Replace] {
+    for strategy in [
+        ImportStrategy::Skip,
+        ImportStrategy::Merge,
+        ImportStrategy::Replace,
+    ] {
         let preview = preview_import_bundle(&store_a, &legacy_path, strategy, None).unwrap();
         assert!(
             !preview.requires_governance_downgrade_confirm,
@@ -752,7 +770,10 @@ fn t1_bundle_and_sync_governance_guards() {
         let reloaded_host = store_a.get_host(&prod_host.id).unwrap();
         let reloaded_inh = store_a.get_host(&inherited_host.id).unwrap();
         assert_eq!(reloaded_group.environment, Some(HostEnvironment::Prod));
-        assert_eq!(reloaded_group.protection_mode, Some(HostProtectionMode::Guarded));
+        assert_eq!(
+            reloaded_group.protection_mode,
+            Some(HostProtectionMode::Guarded)
+        );
         assert_eq!(reloaded_host.environment, Some(HostEnvironment::Prod));
         assert_eq!(
             reloaded_host.protection_mode,
@@ -839,10 +860,7 @@ fn t1_bundle_and_sync_governance_guards() {
         Some(HostEnvironment::Staging)
     );
     assert_eq!(
-        store_a
-            .get_host(&prod_host.id)
-            .unwrap()
-            .protection_mode,
+        store_a.get_host(&prod_host.id).unwrap().protection_mode,
         Some(HostProtectionMode::Guarded)
     );
 
@@ -929,8 +947,13 @@ fn t1_bundle_and_sync_governance_guards() {
     .unwrap();
 
     // Pull store_2 -> store_1
-    let res1 = import_bundle_for_sync(&store_1, &paths_1.data_dir, &bundle_from_2, Some("sync-pass-123"))
-        .unwrap();
+    let res1 = import_bundle_for_sync(
+        &store_1,
+        &paths_1.data_dir,
+        &bundle_from_2,
+        Some("sync-pass-123"),
+    )
+    .unwrap();
     assert!(
         res1.preview
             .warnings
@@ -941,11 +964,19 @@ fn t1_bundle_and_sync_governance_guards() {
     );
     let after1 = store_1.get_host(&h1.id).unwrap();
     assert_eq!(after1.environment, Some(HostEnvironment::Prod));
-    assert_eq!(after1.protection_mode, Some(HostProtectionMode::StrictReadonly));
+    assert_eq!(
+        after1.protection_mode,
+        Some(HostProtectionMode::StrictReadonly)
+    );
 
     // Pull store_1 -> store_2
-    let res2 = import_bundle_for_sync(&store_2, &paths_2.data_dir, &bundle_from_1, Some("sync-pass-123"))
-        .unwrap();
+    let res2 = import_bundle_for_sync(
+        &store_2,
+        &paths_2.data_dir,
+        &bundle_from_1,
+        Some("sync-pass-123"),
+    )
+    .unwrap();
     assert!(
         res2.preview
             .warnings
@@ -954,7 +985,10 @@ fn t1_bundle_and_sync_governance_guards() {
     );
     let after2 = store_2.get_host(&h2.id).unwrap();
     assert_eq!(after2.environment, Some(HostEnvironment::Prod));
-    assert_eq!(after2.protection_mode, Some(HostProtectionMode::StrictReadonly));
+    assert_eq!(
+        after2.protection_mode,
+        Some(HostProtectionMode::StrictReadonly)
+    );
 
     // 4. Verify `bundle_contains_prod_inventory` inspects explicit PROD hosts/groups accurately
     assert!(bundle_contains_prod_inventory(&bundle_from_1, Some("sync-pass-123")).unwrap());
@@ -1051,9 +1085,9 @@ async fn t4_dual_protection_modes_and_subject_scoped_temp_unlock() {
     }
     let guarded_logs = sessions.get_connection_logs(&guarded_sid).unwrap();
     assert!(
-        guarded_logs
-            .iter()
-            .any(|l| l.level == "warn" && l.message.contains("Startup snippet") && l.message.contains("skipped")),
+        guarded_logs.iter().any(|l| l.level == "warn"
+            && l.message.contains("Startup snippet")
+            && l.message.contains("skipped")),
         "expected warning log for skipped startup snippet: {guarded_logs:?}"
     );
 
@@ -1063,7 +1097,7 @@ async fn t4_dual_protection_modes_and_subject_scoped_temp_unlock() {
         .expect("Guarded mode must allow human GUI typing");
     let auto_err = sessions
         .dispatch_automated_input(
-            &[guarded_sid.clone()],
+            std::slice::from_ref(&guarded_sid),
             b"AUTO_BLOCKED\r",
             AutomatedInputOrigin::BatchCommand,
             Some("AUTO_BLOCKED"),
@@ -1086,7 +1120,7 @@ async fn t4_dual_protection_modes_and_subject_scoped_temp_unlock() {
     assert_eq!(err_code(&human_strict_err), "HOST_STRICT_READONLY_DENIED");
     let auto_strict_err = sessions
         .dispatch_automated_input(
-            &[strict_sid.clone()],
+            std::slice::from_ref(&strict_sid),
             b"AUTO_STRICT_BLOCKED\r",
             AutomatedInputOrigin::Snippet,
             None,
@@ -1114,7 +1148,7 @@ async fn t4_dual_protection_modes_and_subject_scoped_temp_unlock() {
         .expect("HumanGui unlocked");
     let auto_res = sessions
         .dispatch_automated_input(
-            &[strict_sid.clone()],
+            std::slice::from_ref(&strict_sid),
             b"AUTO_STRICT_UNLOCKED\r",
             AutomatedInputOrigin::BatchCommand,
             Some("AUTO_STRICT_UNLOCKED"),
@@ -1150,7 +1184,10 @@ async fn t4_dual_protection_modes_and_subject_scoped_temp_unlock() {
             protection_mode: Some(HostProtectionMode::Standard),
         }])
         .unwrap();
-    assert!(store.governance_epoch() > epoch_before, "host write must bump governance epoch");
+    assert!(
+        store.governance_epoch() > epoch_before,
+        "host write must bump governance epoch"
+    );
     sessions
         .send_input(&strict_sid, b"HUMAN_AFTER_DOWNGRADE\r".to_vec())
         .expect("downgrade to Standard must apply immediately");
@@ -1425,14 +1462,32 @@ async fn t4_mcp_full_entry_prod_policies_history_isolation_and_toctou() {
             secret_filtered: false,
             ..Default::default()
         };
-        store
-            .record_command_block_with_env(&blk, env_snap)
-            .unwrap();
+        store.record_command_block_with_env(&blk, env_snap).unwrap();
     };
-    seed_hist("DEV_CMD_VISIBLE_123", Some(&dev_host.id), "/tmp", Some("dev"));
-    seed_hist("PROD_CMD_SECRET_999", Some(&prod_host.id), "/etc", Some("prod"));
-    seed_hist("DEMOTED_HISTORICAL_PROD_CMD", Some(&demoted_host.id), "/var", Some("prod"));
-    seed_hist("LEGACY_DELETED_HOST_NULL_ENV_CMD", Some("deleted-host-id-xyz"), "/root", None);
+    seed_hist(
+        "DEV_CMD_VISIBLE_123",
+        Some(&dev_host.id),
+        "/tmp",
+        Some("dev"),
+    );
+    seed_hist(
+        "PROD_CMD_SECRET_999",
+        Some(&prod_host.id),
+        "/etc",
+        Some("prod"),
+    );
+    seed_hist(
+        "DEMOTED_HISTORICAL_PROD_CMD",
+        Some(&demoted_host.id),
+        "/var",
+        Some("prod"),
+    );
+    seed_hist(
+        "LEGACY_DELETED_HOST_NULL_ENV_CMD",
+        Some("deleted-host-id-xyz"),
+        "/root",
+        None,
+    );
 
     // Seed session_logs rows (prod, demoted-prod, legacy NULL SSH, dev)
     let prod_log_id = new_uuid_v7();
@@ -1442,10 +1497,28 @@ async fn t4_mcp_full_entry_prod_policies_history_isolation_and_toctou() {
     {
         let conn = rusqlite::Connection::open(&paths.db_path).unwrap();
         for (lid, hlabel, hid, env_snap, kind) in [
-            (&prod_log_id, "prod-web-01", Some(prod_host.id.as_str()), Some("prod"), "ssh"),
-            (&demoted_log_id, "demoted-box", Some(demoted_host.id.as_str()), Some("prod"), "ssh"),
+            (
+                &prod_log_id,
+                "prod-web-01",
+                Some(prod_host.id.as_str()),
+                Some("prod"),
+                "ssh",
+            ),
+            (
+                &demoted_log_id,
+                "demoted-box",
+                Some(demoted_host.id.as_str()),
+                Some("prod"),
+                "ssh",
+            ),
             (&legacy_ssh_log_id, "old-mystery-host", None, None, "ssh"),
-            (&dev_log_id, "dev-app-01", Some(dev_host.id.as_str()), Some("dev"), "ssh"),
+            (
+                &dev_log_id,
+                "dev-app-01",
+                Some(dev_host.id.as_str()),
+                Some("dev"),
+                "ssh",
+            ),
         ] {
             conn.execute(
                 "INSERT INTO session_logs
@@ -1532,12 +1605,22 @@ async fn t4_mcp_full_entry_prod_policies_history_isolation_and_toctou() {
         .unwrap()
         .files
         .insert("/etc/dev.conf".into(), b"dev=1\n".to_vec());
-    let prod_sftp_id =
-        spawn_simple_mock_sftp(&sftp, Arc::clone(&store), &prod_host.id, "prod-web-01", prod_fs)
-            .await;
-    let dev_sftp_id =
-        spawn_simple_mock_sftp(&sftp, Arc::clone(&store), &dev_host.id, "dev-app-01", dev_fs)
-            .await;
+    let prod_sftp_id = spawn_simple_mock_sftp(
+        &sftp,
+        Arc::clone(&store),
+        &prod_host.id,
+        "prod-web-01",
+        prod_fs,
+    )
+    .await;
+    let dev_sftp_id = spawn_simple_mock_sftp(
+        &sftp,
+        Arc::clone(&store),
+        &dev_host.id,
+        "dev-app-01",
+        dev_fs,
+    )
+    .await;
 
     let pf = Arc::new(PortForwardManager::new());
     let mcp = McpRuntime::new(
@@ -1590,7 +1673,10 @@ async fn t4_mcp_full_entry_prod_policies_history_isolation_and_toctou() {
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(matches!(req.detail, McpApprovalKind::ClientAuthorize { .. }));
+            assert!(matches!(
+                req.detail,
+                McpApprovalKind::ClientAuthorize { .. }
+            ));
             mcp_a.respond_approval(
                 &req.request_id,
                 McpApprovalDecision {
@@ -1679,7 +1765,10 @@ async fn t4_mcp_full_entry_prod_policies_history_isolation_and_toctou() {
             prod_host.id
         )))
         .await;
-    assert!(prod_hist_res.is_err(), "flip://history/{{prod_id}} must deny");
+    assert!(
+        prod_hist_res.is_err(),
+        "flip://history/{{prod_id}} must deny"
+    );
 
     // Targeted demoted host history resource must filter out its historical PROD command
     let demoted_hist_res = client
@@ -1771,37 +1860,115 @@ async fn t4_mcp_full_entry_prod_policies_history_isolation_and_toctou() {
     // 1C. Every PROD-targeted tool (including explicit `sessionIds` arrays!) MUST fail with PROD_ACCESS_DENIED
     let deny_calls: Vec<(&str, serde_json::Value)> = vec![
         ("get_host", serde_json::json!({ "hostId": prod_host.id })),
-        ("read_terminal_output", serde_json::json!({ "sessionId": prod_sid })),
-        ("get_host_stats", serde_json::json!({ "sessionId": prod_sid })),
-        ("get_group_stats", serde_json::json!({ "sessionIds": [dev_sid, prod_sid] })),
-        ("get_group_stats", serde_json::json!({ "group": "prod-group" })),
-        ("focus_session", serde_json::json!({ "sessionId": prod_sid })),
-        ("connect_host", serde_json::json!({ "hostId": prod_host.id })),
-        ("open_group_split", serde_json::json!({ "group": "prod-group" })),
-        ("close_session", serde_json::json!({ "sessionId": prod_sid })),
-        ("run_command", serde_json::json!({ "sessionId": prod_sid, "command": "ls" })),
-        ("broadcast_command", serde_json::json!({ "sessionIds": [dev_sid, prod_sid], "command": "echo x" })),
-        ("broadcast_command", serde_json::json!({ "group": "prod-group", "command": "echo x" })),
-        ("send_input", serde_json::json!({ "sessionId": prod_sid, "data": "ls\r" })),
-        ("resize_session", serde_json::json!({ "sessionId": prod_sid, "cols": 100, "rows": 30 })),
+        (
+            "read_terminal_output",
+            serde_json::json!({ "sessionId": prod_sid }),
+        ),
+        (
+            "get_host_stats",
+            serde_json::json!({ "sessionId": prod_sid }),
+        ),
+        (
+            "get_group_stats",
+            serde_json::json!({ "sessionIds": [dev_sid, prod_sid] }),
+        ),
+        (
+            "get_group_stats",
+            serde_json::json!({ "group": "prod-group" }),
+        ),
+        (
+            "focus_session",
+            serde_json::json!({ "sessionId": prod_sid }),
+        ),
+        (
+            "connect_host",
+            serde_json::json!({ "hostId": prod_host.id }),
+        ),
+        (
+            "open_group_split",
+            serde_json::json!({ "group": "prod-group" }),
+        ),
+        (
+            "close_session",
+            serde_json::json!({ "sessionId": prod_sid }),
+        ),
+        (
+            "run_command",
+            serde_json::json!({ "sessionId": prod_sid, "command": "ls" }),
+        ),
+        (
+            "broadcast_command",
+            serde_json::json!({ "sessionIds": [dev_sid, prod_sid], "command": "echo x" }),
+        ),
+        (
+            "broadcast_command",
+            serde_json::json!({ "group": "prod-group", "command": "echo x" }),
+        ),
+        (
+            "send_input",
+            serde_json::json!({ "sessionId": prod_sid, "data": "ls\r" }),
+        ),
+        (
+            "resize_session",
+            serde_json::json!({ "sessionId": prod_sid, "cols": 100, "rows": 30 }),
+        ),
         ("open_sftp", serde_json::json!({ "hostId": prod_host.id })),
         ("close_sftp", serde_json::json!({ "sftpId": prod_sftp_id })),
-        ("sftp_list", serde_json::json!({ "sftpId": prod_sftp_id, "path": "/etc" })),
-        ("sftp_read_file", serde_json::json!({ "sftpId": prod_sftp_id, "remotePath": "/etc/prod.conf" })),
-        ("sftp_write_file", serde_json::json!({ "sftpId": prod_sftp_id, "remotePath": "/etc/prod.conf", "content": "x" })),
-        ("sftp_patch_file", serde_json::json!({ "sftpId": prod_sftp_id, "remotePath": "/etc/prod.conf", "oldText": "prod=1", "newText": "prod=2" })),
-        ("broadcast_sftp_patch", serde_json::json!({ "group": "prod-group", "remotePath": "/etc/prod.conf", "oldText": "prod=1", "newText": "prod=2" })),
-        ("start_port_forward", serde_json::json!({ "ruleId": prod_pf.id })),
-        ("stop_port_forward", serde_json::json!({ "ruleId": prod_pf.id })),
-        ("read_session_log", serde_json::json!({ "logId": prod_log_id })),
-        ("read_session_log", serde_json::json!({ "logId": legacy_ssh_log_id })),
-        ("search_command_history", serde_json::json!({ "hostId": prod_host.id })),
-        ("export_config", serde_json::json!({ "destPath": tmp.0.join("denied.flip").to_str().unwrap() })),
-        ("import_config", serde_json::json!({ "bundlePath": tmp.0.join("nonexistent-uninspectable.flip").to_str().unwrap() })),
+        (
+            "sftp_list",
+            serde_json::json!({ "sftpId": prod_sftp_id, "path": "/etc" }),
+        ),
+        (
+            "sftp_read_file",
+            serde_json::json!({ "sftpId": prod_sftp_id, "remotePath": "/etc/prod.conf" }),
+        ),
+        (
+            "sftp_write_file",
+            serde_json::json!({ "sftpId": prod_sftp_id, "remotePath": "/etc/prod.conf", "content": "x" }),
+        ),
+        (
+            "sftp_patch_file",
+            serde_json::json!({ "sftpId": prod_sftp_id, "remotePath": "/etc/prod.conf", "oldText": "prod=1", "newText": "prod=2" }),
+        ),
+        (
+            "broadcast_sftp_patch",
+            serde_json::json!({ "group": "prod-group", "remotePath": "/etc/prod.conf", "oldText": "prod=1", "newText": "prod=2" }),
+        ),
+        (
+            "start_port_forward",
+            serde_json::json!({ "ruleId": prod_pf.id }),
+        ),
+        (
+            "stop_port_forward",
+            serde_json::json!({ "ruleId": prod_pf.id }),
+        ),
+        (
+            "read_session_log",
+            serde_json::json!({ "logId": prod_log_id }),
+        ),
+        (
+            "read_session_log",
+            serde_json::json!({ "logId": legacy_ssh_log_id }),
+        ),
+        (
+            "search_command_history",
+            serde_json::json!({ "hostId": prod_host.id }),
+        ),
+        (
+            "export_config",
+            serde_json::json!({ "destPath": tmp.0.join("denied.flip").to_str().unwrap() }),
+        ),
+        (
+            "import_config",
+            serde_json::json!({ "bundlePath": tmp.0.join("nonexistent-uninspectable.flip").to_str().unwrap() }),
+        ),
     ];
 
     for (tool_name, args) in deny_calls {
-        let resp = client.call_tool(tool_params(tool_name, args)).await.unwrap();
+        let resp = client
+            .call_tool(tool_params(tool_name, args))
+            .await
+            .unwrap();
         let (is_err, body) = extract_tool_json(&resp);
         assert!(
             is_err && body["code"] == "PROD_ACCESS_DENIED",
@@ -1824,25 +1991,64 @@ async fn t4_mcp_full_entry_prod_policies_history_isolation_and_toctou() {
 
     for (tool_name, args) in [
         ("get_host", serde_json::json!({ "hostId": prod_host.id })),
-        ("read_terminal_output", serde_json::json!({ "sessionId": prod_sid })),
-        ("sftp_list", serde_json::json!({ "sftpId": prod_sftp_id, "path": "/etc" })),
-        ("sftp_read_file", serde_json::json!({ "sftpId": prod_sftp_id, "remotePath": "/etc/prod.conf" })),
+        (
+            "read_terminal_output",
+            serde_json::json!({ "sessionId": prod_sid }),
+        ),
+        (
+            "sftp_list",
+            serde_json::json!({ "sftpId": prod_sftp_id, "path": "/etc" }),
+        ),
+        (
+            "sftp_read_file",
+            serde_json::json!({ "sftpId": prod_sftp_id, "remotePath": "/etc/prod.conf" }),
+        ),
     ] {
-        let resp = client.call_tool(tool_params(tool_name, args)).await.unwrap();
+        let resp = client
+            .call_tool(tool_params(tool_name, args))
+            .await
+            .unwrap();
         let (is_err, body) = extract_tool_json(&resp);
-        assert!(!is_err, "read tool `{tool_name}` failed under Readonly: {body}");
+        assert!(
+            !is_err,
+            "read tool `{tool_name}` failed under Readonly: {body}"
+        );
     }
 
     for (tool_name, args) in [
-        ("run_command", serde_json::json!({ "sessionId": prod_sid, "command": "ls" })),
-        ("broadcast_command", serde_json::json!({ "sessionIds": [prod_sid], "command": "ls" })),
-        ("send_input", serde_json::json!({ "sessionId": prod_sid, "data": "ls\r" })),
-        ("sftp_write_file", serde_json::json!({ "sftpId": prod_sftp_id, "remotePath": "/etc/prod.conf", "content": "x" })),
-        ("sftp_patch_file", serde_json::json!({ "sftpId": prod_sftp_id, "remotePath": "/etc/prod.conf", "oldText": "prod=1", "newText": "prod=2" })),
-        ("connect_host", serde_json::json!({ "hostId": prod_host.id })),
-        ("start_port_forward", serde_json::json!({ "ruleId": prod_pf.id })),
+        (
+            "run_command",
+            serde_json::json!({ "sessionId": prod_sid, "command": "ls" }),
+        ),
+        (
+            "broadcast_command",
+            serde_json::json!({ "sessionIds": [prod_sid], "command": "ls" }),
+        ),
+        (
+            "send_input",
+            serde_json::json!({ "sessionId": prod_sid, "data": "ls\r" }),
+        ),
+        (
+            "sftp_write_file",
+            serde_json::json!({ "sftpId": prod_sftp_id, "remotePath": "/etc/prod.conf", "content": "x" }),
+        ),
+        (
+            "sftp_patch_file",
+            serde_json::json!({ "sftpId": prod_sftp_id, "remotePath": "/etc/prod.conf", "oldText": "prod=1", "newText": "prod=2" }),
+        ),
+        (
+            "connect_host",
+            serde_json::json!({ "hostId": prod_host.id }),
+        ),
+        (
+            "start_port_forward",
+            serde_json::json!({ "ruleId": prod_pf.id }),
+        ),
     ] {
-        let resp = client.call_tool(tool_params(tool_name, args)).await.unwrap();
+        let resp = client
+            .call_tool(tool_params(tool_name, args))
+            .await
+            .unwrap();
         let (is_err, body) = extract_tool_json(&resp);
         assert!(
             is_err && body["code"] == "PROD_ACCESS_DENIED",
@@ -1922,7 +2128,10 @@ async fn t4_mcp_full_entry_prod_policies_history_isolation_and_toctou() {
                             .any(|h| h.contains("prod-web-01") && h.contains("[PROD]")),
                         "expected prod-web-01 [PROD] in affected_hosts: {affected_hosts:?}"
                     );
-                    assert!(!allow_trust_client, "round {round}: allow_trust_client must be false");
+                    assert!(
+                        !allow_trust_client,
+                        "round {round}: allow_trust_client must be false"
+                    );
                     assert!(
                         !can_allow_session_prefix,
                         "round {round}: can_allow_session_prefix must be false for PROD"

@@ -125,7 +125,7 @@ impl OpenSshdInstance {
                 });
             }
         }
-        let child = cmd.spawn().expect("failed to spawn /usr/sbin/sshd");
+        let mut child = cmd.spawn().expect("failed to spawn /usr/sbin/sshd");
 
         for _ in 0..60 {
             if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
@@ -137,6 +137,8 @@ impl OpenSshdInstance {
             }
             std::thread::sleep(Duration::from_millis(40));
         }
+        let _ = child.kill();
+        let _ = child.wait();
         let log = fs::read_to_string(dir.join("sshd.log")).unwrap_or_default();
         panic!("sshd {name} failed to start:\n{log}");
     }
@@ -147,7 +149,10 @@ impl OpenSshdInstance {
             let root_pid = self.child.id();
             // OpenSSH 10.x forks sshd -> sshd-session [priv] -> sshd-session [user] with setsid().
             // Walk the full descendant tree from `ps -axo pid=,ppid=` and SIGKILL all of them!
-            if let Ok(out) = Command::new("/bin/ps").args(["-axo", "pid=,ppid="]).output() {
+            if let Ok(out) = Command::new("/bin/ps")
+                .args(["-axo", "pid=,ppid="])
+                .output()
+            {
                 let text = String::from_utf8_lossy(&out.stdout);
                 let mut pairs: Vec<(u32, u32)> = Vec::new();
                 for line in text.lines() {
@@ -313,7 +318,11 @@ async fn m4_3hop_jump_chain_logical_known_hosts_sftp_pf_error_attribution_and_ca
         .unwrap();
 
     let chain = store
-        .save_host_chain(None, "Two-Bastion Chain", &[host1.id.clone(), host2.id.clone()])
+        .save_host_chain(
+            None,
+            "Two-Bastion Chain",
+            &[host1.id.clone(), host2.id.clone()],
+        )
         .unwrap();
 
     // Pre-register target's host key under logical HostKeyAlias with strictHostKeyChecking=TRUE!
@@ -404,7 +413,8 @@ async fn m4_3hop_jump_chain_logical_known_hosts_sftp_pf_error_attribution_and_ca
 
     let logs = sessions.get_connection_logs(&sess.session_id).unwrap();
     assert!(
-        logs.iter().any(|l| l.message.contains("ChainReady (3 hops")),
+        logs.iter()
+            .any(|l| l.message.contains("ChainReady (3 hops")),
         "expected ChainReady (3 hops) log in {logs:?}"
     );
 
@@ -423,7 +433,10 @@ async fn m4_3hop_jump_chain_logical_known_hosts_sftp_pf_error_attribution_and_ca
             }
         }
     }
-    assert!(acc.contains("HOP3_OK"), "3-hop shell command output missing: {acc}");
+    assert!(
+        acc.contains("HOP3_OK"),
+        "3-hop shell command output missing: {acc}"
+    );
 
     // 2. SFTP reusing final-hop connection over 3-hop chain!
     let sftp = Arc::new(SftpManager::new());
@@ -499,7 +512,10 @@ async fn m4_3hop_jump_chain_logical_known_hosts_sftp_pf_error_attribution_and_ca
         }
         tokio::time::sleep(Duration::from_millis(60)).await;
     }
-    assert!(cascaded, "killing intermediate hop2 did not cascade-close final session");
+    assert!(
+        cascaded,
+        "killing intermediate hop2 did not cascade-close final session"
+    );
     sessions.close_session(&sess.session_id).unwrap();
 
     // 5. Error attribution to exact hop: restart sshd2 with WRONG key on host2 -> error MUST point to Jump hop 2/3!
@@ -626,7 +642,10 @@ fn m4_encrypted_recording_10mib_byte_exact_random_seek_truncation_and_asciicast_
     // Verify privacy-first defaults (§6.10)
     let defaults = AppSettings::default();
     assert!(!defaults.recording.enabled, "recording MUST default to OFF");
-    assert!(!defaults.recording.record_input, "input capture MUST default to OFF");
+    assert!(
+        !defaults.recording.record_input,
+        "input capture MUST default to OFF"
+    );
     assert!(defaults.recording.encrypt, "encryption MUST default to ON");
 
     let dir = PathBuf::from(format!("/tmp/fl-m4-rec10m-{}", std::process::id()));
@@ -668,7 +687,10 @@ fn m4_encrypted_recording_10mib_byte_exact_random_seek_truncation_and_asciicast_
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        assert_eq!(fs::metadata(&cast_file).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(&cast_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
     let raw_enc = fs::read(&cast_file).unwrap();
     assert!(
@@ -717,13 +739,19 @@ fn m4_encrypted_recording_10mib_byte_exact_random_seek_truncation_and_asciicast_
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        assert_eq!(fs::metadata(&export_path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(&export_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
     let cast_text = fs::read_to_string(&export_path).unwrap();
     let mut lines = cast_text.lines();
     let hdr_val: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
     assert_eq!(hdr_val["version"], 3);
-    assert!(hdr_val.get("nonce_prefix").is_none(), "exported .cast must strip encryption metadata");
+    assert!(
+        hdr_val.get("nonce_prefix").is_none(),
+        "exported .cast must strip encryption metadata"
+    );
     let mut export_reconstructed = Vec::with_capacity(expected_all.len());
     for l in lines {
         let tup: (f64, String, String) = serde_json::from_str(l).unwrap();
@@ -773,8 +801,11 @@ async fn m4_ui_reload_attach_recovery_and_100mib_output_stress() {
 
     // 1. UI reload detach -> background output -> atomic re-attach recovery
     let mut h1 = mgr.attach_session(&info.session_id).unwrap();
-    mgr.send_input(&info.session_id, b"printf 'BEFORE_DETACH_%s\\n' 99\n".to_vec())
-        .unwrap();
+    mgr.send_input(
+        &info.session_id,
+        b"printf 'BEFORE_DETACH_%s\\n' 99\n".to_vec(),
+    )
+    .unwrap();
     let mut buf1 = String::new();
     let dl1 = tokio::time::Instant::now() + Duration::from_secs(3);
     while tokio::time::Instant::now() < dl1 {
@@ -792,8 +823,11 @@ async fn m4_ui_reload_attach_recovery_and_100mib_output_stress() {
     // Simulate UI reload: detach, produce output while detached, then re-attach!
     mgr.detach_session(&info.session_id).unwrap();
     drop(h1);
-    mgr.send_input(&info.session_id, b"printf 'WHILE_DETACHED_%s\\n' 100\n".to_vec())
-        .unwrap();
+    mgr.send_input(
+        &info.session_id,
+        b"printf 'WHILE_DETACHED_%s\\n' 100\n".to_vec(),
+    )
+    .unwrap();
     tokio::time::sleep(Duration::from_millis(250)).await;
 
     let mut h2 = mgr.attach_session(&info.session_id).unwrap();
@@ -802,8 +836,11 @@ async fn m4_ui_reload_attach_recovery_and_100mib_output_stress() {
         snap_text.contains("BEFORE_DETACH_99") && snap_text.contains("WHILE_DETACHED_100"),
         "re-attach snapshot missed pre/during-detach output: {snap_text}"
     );
-    mgr.send_input(&info.session_id, b"printf 'AFTER_REATTACH_%s\\n' 101\n".to_vec())
-        .unwrap();
+    mgr.send_input(
+        &info.session_id,
+        b"printf 'AFTER_REATTACH_%s\\n' 101\n".to_vec(),
+    )
+    .unwrap();
     let mut buf2 = String::new();
     let dl2 = tokio::time::Instant::now() + Duration::from_secs(3);
     while tokio::time::Instant::now() < dl2 {
@@ -881,5 +918,9 @@ async fn m4_ui_reload_attach_recovery_and_100mib_output_stress() {
     mgr.close_session(&info.session_id).unwrap();
     assert!(saw_start, "did not observe 100 MiB start marker");
     assert!(saw_end, "did not observe 100 MiB completion marker");
-    assert_eq!(total_q, 1600 * 65536, "expected exact 100 MiB zero-loss output");
+    assert_eq!(
+        total_q,
+        1600 * 65536,
+        "expected exact 100 MiB zero-loss output"
+    );
 }

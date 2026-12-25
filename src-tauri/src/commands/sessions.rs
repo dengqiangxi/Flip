@@ -1,7 +1,6 @@
 #[allow(unused_imports)]
 use super::*;
 
-
 // =========================================================================
 // Sessions: Local PTY & SSH Connect / Reconnect / Auth Prompts / Logs
 // =========================================================================
@@ -132,7 +131,9 @@ pub async fn session_attach(
         while offset < snapshot_bytes.len() {
             let end = (offset + MAX_FRAME_BYTES).min(snapshot_bytes.len());
             if on_output
-                .send(InvokeResponseBody::Raw(snapshot_bytes[offset..end].to_vec()))
+                .send(InvokeResponseBody::Raw(
+                    snapshot_bytes[offset..end].to_vec(),
+                ))
                 .is_err()
             {
                 let _ = state
@@ -152,7 +153,10 @@ pub async fn session_attach(
     let sid = session_id.clone();
     tauri::async_runtime::spawn(async move {
         while let Some(chunk) = rx.recv().await {
-            if on_output.send(InvokeResponseBody::Raw(chunk.bytes.to_vec())).is_err() {
+            if on_output
+                .send(InvokeResponseBody::Raw(chunk.bytes.to_vec()))
+                .is_err()
+            {
                 let _ = sessions.detach_session_with_token(&sid, Some(attach_token));
                 break;
             }
@@ -202,7 +206,10 @@ pub fn send_terminal_input(
     data: Vec<u8>,
     state: State<'_, AppState>,
 ) -> Result<(), FlipErrorPayload> {
-    state.sessions.send_input(&session_id, data).map_err(map_err)
+    state
+        .sessions
+        .send_input(&session_id, data)
+        .map_err(map_err)
 }
 
 #[tauri::command]
@@ -354,7 +361,9 @@ pub async fn read_local_text_preview(
     let limit = max_bytes.unwrap_or(DEFAULT_EDITOR_MAX_BYTES);
     tokio::task::spawn_blocking(move || read_local_text_preview_file(&path, limit))
         .await
-        .map_err(|e| FlipError::InvalidArgument(format!("local preview task failed: {e}")).to_payload())?
+        .map_err(|e| {
+            FlipError::InvalidArgument(format!("local preview task failed: {e}")).to_payload()
+        })?
         .map_err(map_err)
 }
 
@@ -387,7 +396,11 @@ pub async fn set_session_private_mode(
 ) -> Result<SessionInfo, FlipErrorPayload> {
     state
         .sessions
-        .set_session_private_mode_async(&session_id, enabled, delete_prior_recording.unwrap_or(false))
+        .set_session_private_mode_async(
+            &session_id,
+            enabled,
+            delete_prior_recording.unwrap_or(false),
+        )
         .await
         .map_err(map_err)
 }
@@ -541,7 +554,10 @@ pub fn search_command_history(
     use flip_core::store::history::HistoryScope;
     let q = query.trim();
     let host_trim = host_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let sess_trim = session_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let sess_trim = session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let scope = if let Some(hid) = host_trim {
         HistoryScope::Host(hid)
     } else if local_only == Some(true) {
@@ -600,7 +616,6 @@ pub fn redact_check_text(text: String) -> RedactionResult {
     redact_text(&text, &[])
 }
 
-
 // =========================================================================
 // M4 Encrypted Session Recording, Sidecar Index, Playback & asciicast v3 Export
 // =========================================================================
@@ -623,7 +638,11 @@ pub async fn stop_session_recording(
     session_id: String,
     state: State<'_, AppState>,
 ) -> Result<Option<SessionLogRecord>, FlipErrorPayload> {
-    state.sessions.stop_recording_async(&session_id).await.map_err(map_err)
+    state
+        .sessions
+        .stop_recording_async(&session_id)
+        .await
+        .map_err(map_err)
 }
 
 #[tauri::command]
@@ -681,7 +700,9 @@ pub async fn export_session_log_asciicast_cmd(
     let data_dir = state.paths.data_dir.clone();
     let dest = PathBuf::from(dest_path.trim());
     if dest_path.trim().is_empty() {
-        return Err(FlipError::InvalidArgument("destination path cannot be empty".into()).to_payload());
+        return Err(
+            FlipError::InvalidArgument("destination path cannot be empty".into()).to_payload(),
+        );
     }
     tauri::async_runtime::spawn_blocking(move || {
         export_asciicast_v3(&store, &data_dir, &log_id, &dest)
@@ -779,7 +800,6 @@ pub async fn export_recording_group_html_cmd(
     .map_err(map_err)
 }
 
-
 // =========================================================================
 // M7 & M8 Commands: Mosh, SSH Agents & Certs, Containers, Serial,
 // Workspace Presets, Remote Host Stats, Text Export, iCloud Drive Sync
@@ -800,26 +820,32 @@ pub fn connect_mosh_session_cmd(
     window: tauri::WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<SessionInfo, FlipErrorPayload> {
-    let info = state.sessions.create_mosh_session(request).map_err(map_err)?;
+    let info = state
+        .sessions
+        .create_mosh_session(request)
+        .map_err(map_err)?;
     Ok(state
         .sessions
         .set_initial_session_owner(&info.session_id, window.label())
         .unwrap_or(info))
 }
 
-
 #[tauri::command]
 pub async fn discover_containers_cmd() -> Result<ContainerDiscoveryResult, FlipErrorPayload> {
     tauri::async_runtime::spawn_blocking(discover_containers)
         .await
-        .map_err(|e| FlipError::Storage(format!("container discovery task failed: {e}")).to_payload())
+        .map_err(|e| {
+            FlipError::Storage(format!("container discovery task failed: {e}")).to_payload()
+        })
 }
 
 #[tauri::command]
 pub async fn discover_tailscale_cmd() -> Result<TailscaleDiscoveryResult, FlipErrorPayload> {
     tauri::async_runtime::spawn_blocking(discover_tailscale_peers)
         .await
-        .map_err(|e| FlipError::Storage(format!("Tailscale discovery task failed: {e}")).to_payload())
+        .map_err(|e| {
+            FlipError::Storage(format!("Tailscale discovery task failed: {e}")).to_payload()
+        })
 }
 
 #[tauri::command]
@@ -868,7 +894,10 @@ pub fn connect_serial_session_cmd(
     #[cfg(not(unix))]
     {
         let _ = (request, window, state);
-        Err(FlipError::InvalidArgument("Serial console is supported on Unix/macOS only".into()).to_payload())
+        Err(
+            FlipError::InvalidArgument("Serial console is supported on Unix/macOS only".into())
+                .to_payload(),
+        )
     }
 }
 
@@ -883,7 +912,6 @@ pub async fn get_session_host_stats_cmd(
         .await
         .map_err(map_err)
 }
-
 
 #[tauri::command]
 pub fn respond_trzsz_cmd(
@@ -908,7 +936,6 @@ pub fn cancel_trzsz_cmd(
         .cancel_trzsz_session(&session_id)
         .map_err(map_err)
 }
-
 
 // =========================================================================
 // v0.3 M1: Sleep/Wake & Unified 3-Stage Connection Recovery
@@ -949,4 +976,3 @@ pub fn get_recovery_status_cmd(state: State<'_, AppState>) -> Option<RecoveryPro
 pub fn dismiss_recovery_status_cmd(state: State<'_, AppState>) {
     state.recovery.clear_status();
 }
-

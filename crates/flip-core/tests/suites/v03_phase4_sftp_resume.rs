@@ -2,8 +2,8 @@ use std::fs;
 use std::net::TcpListener as StdTcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use flip_core::keychain::InMemoryKeychain;
@@ -55,7 +55,9 @@ fn make_deterministic_bytes(size: usize, seed: u8) -> Vec<u8> {
     let mut out = vec![0u8; size];
     let mut state: u64 = 0x9e37_79b9_7f4a_7c15 ^ (seed as u64);
     for chunk in out.chunks_mut(8) {
-        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         let bytes = state.to_le_bytes();
         let len = chunk.len();
         chunk.copy_from_slice(&bytes[..len]);
@@ -132,7 +134,7 @@ impl OpenSshdInstance {
         fs::write(&cfg_path, cfg).unwrap();
 
         let stderr_file = fs::File::create(dir.join("sshd.log")).unwrap();
-        let child = Command::new("/usr/sbin/sshd")
+        let mut child = Command::new("/usr/sbin/sshd")
             .args(["-D", "-e", "-f", cfg_path.to_str().unwrap()])
             .stdout(Stdio::null())
             .stderr(Stdio::from(stderr_file))
@@ -145,6 +147,8 @@ impl OpenSshdInstance {
             }
             std::thread::sleep(Duration::from_millis(40));
         }
+        let _ = child.kill();
+        let _ = child.wait();
         let log = fs::read_to_string(dir.join("sshd.log")).unwrap_or_default();
         panic!("sshd {name} on port {port} failed to start:\n{log}");
     }
@@ -191,7 +195,8 @@ impl TcpFaultProxy {
                 let lim = Arc::clone(&limit_ref);
                 let sd_c = Arc::clone(&sd_n);
                 tokio::spawn(async move {
-                    let Ok(upstream) = TcpStream::connect(("127.0.0.1", upstream_port)).await else {
+                    let Ok(upstream) = TcpStream::connect(("127.0.0.1", upstream_port)).await
+                    else {
                         return;
                     };
                     let (mut cr, mut cw) = client.into_split();
@@ -395,8 +400,14 @@ async fn v3_t5_resumable_upload_and_download_mid_transfer_drop_and_sha256_integr
     );
 
     // Verify checkpoint exists in SQLite with committed >= 256 KiB & 0600 temp file on disk
-    let up_ckpts = sftp.list_resume_checkpoints(&store, Some(&host.id)).unwrap();
-    assert_eq!(up_ckpts.len(), 1, "expected 1 upload checkpoint: {up_ckpts:?}");
+    let up_ckpts = sftp
+        .list_resume_checkpoints(&store, Some(&host.id))
+        .unwrap();
+    assert_eq!(
+        up_ckpts.len(),
+        1,
+        "expected 1 upload checkpoint: {up_ckpts:?}"
+    );
     let up_ckpt = &up_ckpts[0];
     assert_eq!(up_ckpt.direction, "upload");
     assert!(up_ckpt.transferred_bytes >= RESUME_MIN_COMMIT_BYTES);
@@ -418,7 +429,10 @@ async fn v3_t5_resumable_upload_and_download_mid_transfer_drop_and_sha256_integr
             saw_resumable_fail = true;
         }
     }
-    assert!(saw_resumable_fail, "expected resumable Failed progress event");
+    assert!(
+        saw_resumable_fail,
+        "expected resumable Failed progress event"
+    );
 
     // Restore network and resume upload on a fresh SFTP session
     proxy.set_drop_after_bytes(0);
@@ -439,8 +453,12 @@ async fn v3_t5_resumable_upload_and_download_mid_transfer_drop_and_sha256_integr
     let mut wrong_host_ckpt = up_ckpt.clone();
     wrong_host_ckpt.id = "wrong-host-ckpt".into();
     wrong_host_ckpt.host_id = None;
-    store.upsert_sftp_resume_checkpoint(&wrong_host_ckpt).unwrap();
-    let mismatch_err = sftp.resume_transfer(&store, "wrong-host-ckpt", &s2.sftp_id).await;
+    store
+        .upsert_sftp_resume_checkpoint(&wrong_host_ckpt)
+        .unwrap();
+    let mismatch_err = sftp
+        .resume_transfer(&store, "wrong-host-ckpt", &s2.sftp_id)
+        .await;
     assert!(
         mismatch_err.is_err(),
         "resume_transfer MUST reject mismatched host_id (Some vs None)"
@@ -501,7 +519,9 @@ async fn v3_t5_resumable_upload_and_download_mid_transfer_drop_and_sha256_integr
         b"ORIGINAL_LOCAL_DO_NOT_CORRUPT"
     );
 
-    let dn_ckpts = sftp.list_resume_checkpoints(&store, Some(&host.id)).unwrap();
+    let dn_ckpts = sftp
+        .list_resume_checkpoints(&store, Some(&host.id))
+        .unwrap();
     assert_eq!(dn_ckpts.len(), 1);
     let dn_ckpt = &dn_ckpts[0];
     assert_eq!(dn_ckpt.direction, "download");
@@ -848,7 +868,8 @@ async fn v3_t5_cancel_private_mcp_exclusions_and_7day_ttl_gc() {
     let sftp_cancel_ref = Arc::clone(&sftp);
     let canceller = tokio::spawn(async move {
         while let Ok(ev) = rx.recv().await {
-            if ev.status == TransferStatus::Running && ev.remote_path.ends_with("cancel-target.bin") {
+            if ev.status == TransferStatus::Running && ev.remote_path.ends_with("cancel-target.bin")
+            {
                 sftp_cancel_ref.cancel_transfer(&ev.transfer_id);
                 break;
             }
@@ -920,7 +941,12 @@ async fn v3_t5_cancel_private_mcp_exclusions_and_7day_ttl_gc() {
     };
 
     store
-        .upsert_sftp_resume_checkpoint(&mk_ckpt("exp-dn", "download", &expired_local_part, now - 60))
+        .upsert_sftp_resume_checkpoint(&mk_ckpt(
+            "exp-dn",
+            "download",
+            &expired_local_part,
+            now - 60,
+        ))
         .unwrap();
     store
         .upsert_sftp_resume_checkpoint(&mk_ckpt("exp-up", "upload", &expired_remote_tmp, now - 60))
@@ -947,7 +973,9 @@ async fn v3_t5_cancel_private_mcp_exclusions_and_7day_ttl_gc() {
     assert!(!expired_remote_tmp.exists());
 
     // Only the fresh unexpired checkpoint remains
-    let remaining = sftp.list_resume_checkpoints(&store, Some(&host.id)).unwrap();
+    let remaining = sftp
+        .list_resume_checkpoints(&store, Some(&host.id))
+        .unwrap();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].id, "fresh-dn");
 
@@ -958,7 +986,11 @@ async fn v3_t5_cancel_private_mcp_exclusions_and_7day_ttl_gc() {
             .unwrap()
     );
     assert!(!fresh_local_part.exists());
-    assert!(sftp.list_resume_checkpoints(&store, None).unwrap().is_empty());
+    assert!(
+        sftp.list_resume_checkpoints(&store, None)
+            .unwrap()
+            .is_empty()
+    );
 
     sftp.close_all();
     sessions.close_all();

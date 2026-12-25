@@ -19,8 +19,8 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::error::{FlipError, FlipResult};
 use crate::mcp::control::{
-    McpControlRpcRequest, McpControlRpcResponse, McpPromptRendered, McpPromptSpec,
-    McpResourceSpec, McpToolSpec, read_http_request, write_http_json_response,
+    McpControlRpcRequest, McpControlRpcResponse, McpPromptRendered, McpPromptSpec, McpResourceSpec,
+    McpToolSpec, read_http_request, write_http_json_response,
 };
 use crate::mcp::{
     ControlFile, McpCallerIdentity, build_http_client_identity, ct_eq,
@@ -48,7 +48,9 @@ async fn loopback_http_request(
     let addr = format!("127.0.0.1:{port}");
     let mut stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(&addr))
         .await
-        .map_err(|_| FlipError::NotFound("FLIP_NOT_RUNNING: control port connect timed out".into()))?
+        .map_err(|_| {
+            FlipError::NotFound("FLIP_NOT_RUNNING: control port connect timed out".into())
+        })?
         .map_err(|e| {
             FlipError::NotFound(format!(
                 "FLIP_NOT_RUNNING: cannot connect to flip control port {port} ({e})"
@@ -79,7 +81,9 @@ async fn loopback_http_request(
     let split = resp
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| FlipError::Storage("malformed HTTP response from flip control server".into()))?;
+        .ok_or_else(|| {
+            FlipError::Storage("malformed HTTP response from flip control server".into())
+        })?;
     let head = String::from_utf8_lossy(&resp[..split]);
     let status_code: u16 = head
         .lines()
@@ -91,9 +95,12 @@ async fn loopback_http_request(
 }
 
 /// Verify `control.json` by running an authenticated `/v1/health` handshake (blocks stale port reuse, §6.16A).
-pub async fn probe_running_control(data_dir: &Path) -> FlipResult<(ControlFile, ControlHealthResponse)> {
+pub async fn probe_running_control(
+    data_dir: &Path,
+) -> FlipResult<(ControlFile, ControlHealthResponse)> {
     let ctrl = ControlFile::read_from(data_dir)?;
-    let (status, body) = loopback_http_request(ctrl.port, &ctrl.token, "GET", "/v1/health", None).await?;
+    let (status, body) =
+        loopback_http_request(ctrl.port, &ctrl.token, "GET", "/v1/health", None).await?;
     if status != 200 {
         return Err(FlipError::NotFound(format!(
             "FLIP_NOT_RUNNING: control handshake failed (HTTP {status}) — stale control.json?"
@@ -102,7 +109,9 @@ pub async fn probe_running_control(data_dir: &Path) -> FlipResult<(ControlFile, 
     let health: ControlHealthResponse = serde_json::from_slice(&body)
         .map_err(|e| FlipError::Storage(format!("invalid control health JSON: {e}")))?;
     if !health.ok {
-        return Err(FlipError::NotFound("FLIP_NOT_RUNNING: health check returned ok=false".into()));
+        return Err(FlipError::NotFound(
+            "FLIP_NOT_RUNNING: health check returned ok=false".into(),
+        ));
     }
     Ok((ctrl, health))
 }
@@ -172,10 +181,8 @@ impl ServerHandler for FlipMcpProxy {
         request: InitializeRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<InitializeResult, McpError> {
-        let updated = resolve_stdio_client_identity(
-            &request.client_info.name,
-            &request.client_info.version,
-        );
+        let updated =
+            resolve_stdio_client_identity(&request.client_info.name, &request.client_info.version);
         *self.caller.lock().unwrap() = updated;
         context.peer.set_peer_info(request.clone());
         self.negotiate_initialize(&request)
@@ -210,11 +217,7 @@ impl ServerHandler for FlipMcpProxy {
         let tools: Vec<Tool> = specs
             .into_iter()
             .map(|s| {
-                let schema_obj = s
-                    .input_schema
-                    .as_object()
-                    .cloned()
-                    .unwrap_or_default();
+                let schema_obj = s.input_schema.as_object().cloned().unwrap_or_default();
                 let mut tool = Tool::new(s.name, s.description, Arc::new(schema_obj));
                 tool.annotations = Some(
                     ToolAnnotations::new()
@@ -248,10 +251,9 @@ impl ServerHandler for FlipMcpProxy {
                     "code": "FLIP_NOT_RUNNING",
                     "message": e.to_string()
                 });
-                return Ok(CallToolResult::error(vec![ContentBlock::text(
-                    err_json.to_string(),
-                )])
-                .into());
+                return Ok(
+                    CallToolResult::error(vec![ContentBlock::text(err_json.to_string())]).into(),
+                );
             }
         };
 
@@ -264,10 +266,7 @@ impl ServerHandler for FlipMcpProxy {
                 "code": resp.error_code.unwrap_or_else(|| "MCP_ERROR".into()),
                 "message": resp.error_message.unwrap_or_else(|| "tool call failed".into())
             });
-            Ok(CallToolResult::error(vec![ContentBlock::text(
-                err_json.to_string(),
-            )])
-            .into())
+            Ok(CallToolResult::error(vec![ContentBlock::text(err_json.to_string())]).into())
         }
     }
 
@@ -286,12 +285,14 @@ impl ServerHandler for FlipMcpProxy {
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         if !resp.ok {
             return Err(McpError::internal_error(
-                resp.error_message.unwrap_or_else(|| "resources/list failed".into()),
+                resp.error_message
+                    .unwrap_or_else(|| "resources/list failed".into()),
                 None,
             ));
         }
-        let specs: Vec<McpResourceSpec> = serde_json::from_value(resp.result.unwrap_or_default())
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        let specs: Vec<McpResourceSpec> =
+            serde_json::from_value(resp.result.unwrap_or_default())
+                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         let resources: Vec<Resource> = specs
             .into_iter()
             .map(|s| {
@@ -321,7 +322,9 @@ impl ServerHandler for FlipMcpProxy {
                 format!(
                     "{}: {}",
                     resp.error_code.as_deref().unwrap_or("MCP_ERROR"),
-                    resp.error_message.as_deref().unwrap_or("resources/read failed")
+                    resp.error_message
+                        .as_deref()
+                        .unwrap_or("resources/read failed")
                 ),
                 None,
             ));
@@ -342,10 +345,10 @@ impl ServerHandler for FlipMcpProxy {
             .and_then(|v| v.as_str())
             .unwrap_or("application/json")
             .to_string();
-        Ok(ReadResourceResult::new(vec![
-            ResourceContents::text(text, uri).with_mime_type(mime),
-        ])
-        .into())
+        Ok(
+            ReadResourceResult::new(vec![ResourceContents::text(text, uri).with_mime_type(mime)])
+                .into(),
+        )
     }
 
     async fn list_prompts(
@@ -416,8 +419,9 @@ impl ServerHandler for FlipMcpProxy {
                 None,
             ));
         }
-        let rendered: McpPromptRendered = serde_json::from_value(resp.result.unwrap_or_default())
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        let rendered: McpPromptRendered =
+            serde_json::from_value(resp.result.unwrap_or_default())
+                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         Ok(GetPromptResult::new(vec![PromptMessage::new_text(
             Role::User,
             rendered.user_message,
@@ -481,15 +485,19 @@ pub async fn run_mcp_http_proxy(data_dir: PathBuf, bind_addr: &str) -> FlipResul
                         "error": { "code": -32000, "message": "FLIP_NOT_RUNNING" }
                     }))
                     .unwrap_or_default();
-                    let _ = write_http_json_response(&mut stream, 503, "Service Unavailable", &body)
-                        .await;
+                    let _ =
+                        write_http_json_response(&mut stream, 503, "Service Unavailable", &body)
+                            .await;
                     return;
                 }
             };
             let auth_ok = req
                 .headers
                 .get("authorization")
-                .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+                .and_then(|v| {
+                    v.strip_prefix("Bearer ")
+                        .or_else(|| v.strip_prefix("bearer "))
+                })
                 .is_some_and(|tok| ct_eq(tok.trim().as_bytes(), expected_token.as_bytes()));
             if !auth_ok {
                 let body = serde_json::to_vec(&serde_json::json!({
@@ -513,7 +521,10 @@ pub async fn run_mcp_http_proxy(data_dir: PathBuf, bind_addr: &str) -> FlipResul
                     return;
                 }
             };
-            let id = rpc_val.get("id").cloned().unwrap_or(serde_json::Value::Null);
+            let id = rpc_val
+                .get("id")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
             let method = rpc_val.get("method").and_then(|v| v.as_str()).unwrap_or("");
             let params = rpc_val
                 .get("params")

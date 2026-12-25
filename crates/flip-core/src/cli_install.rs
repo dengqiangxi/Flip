@@ -365,7 +365,9 @@ fn run_elevated_shell(shell_cmd: &str) -> FlipResult<()> {
         let out = Command::new("/usr/bin/osascript")
             .args(["-e", &script])
             .output()
-            .map_err(|e| FlipError::Storage(format!("failed to invoke macOS authorization: {e}")))?;
+            .map_err(|e| {
+                FlipError::Storage(format!("failed to invoke macOS authorization: {e}"))
+            })?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
             if stderr.contains("User canceled") || stderr.contains("-128") {
@@ -388,7 +390,11 @@ fn run_elevated_shell(shell_cmd: &str) -> FlipResult<()> {
     }
 }
 
-pub fn install_symlink_at(target_link: &Path, exe_path: &Path, allow_elevation: bool) -> FlipResult<()> {
+pub fn install_symlink_at(
+    target_link: &Path,
+    exe_path: &Path,
+    allow_elevation: bool,
+) -> FlipResult<()> {
     if !exe_path.is_file() {
         return Err(FlipError::InvalidArgument(format!(
             "executable does not exist: {}",
@@ -492,7 +498,10 @@ pub fn uninstall_symlink_at(target_link: &Path, allow_elevation: bool) -> FlipRe
         )));
     }
 
-    let cmd = format!("/bin/rm -f {}", posix_single_quote(&target_link.display().to_string()));
+    let cmd = format!(
+        "/bin/rm -f {}",
+        posix_single_quote(&target_link.display().to_string())
+    );
     run_elevated_shell(&cmd)
 }
 
@@ -508,7 +517,11 @@ pub fn install_cli_entry(
         CliInstallScope::System => PathBuf::from(SYSTEM_CLI_PATH),
         CliInstallScope::User => user_cli_path()?,
     };
-    install_symlink_at(&target_link, &source_exe, matches!(scope, CliInstallScope::System))?;
+    install_symlink_at(
+        &target_link,
+        &source_exe,
+        matches!(scope, CliInstallScope::System),
+    )?;
     get_cli_install_status()
 }
 
@@ -527,15 +540,25 @@ mod tests {
 
     #[test]
     fn symlink_install_update_and_uninstall_guard_regular_files() {
-        let tmp = std::env::temp_dir().join(format!("flip-cli-inst-{}", crate::store::new_uuid_v7()));
+        let tmp =
+            std::env::temp_dir().join(format!("flip-cli-inst-{}", crate::store::new_uuid_v7()));
         fs::create_dir_all(&tmp).unwrap();
-        let fake_exe = tmp.join("Flip.app").join("Contents").join("MacOS").join("Flip");
+        let fake_exe = tmp
+            .join("Flip.app")
+            .join("Contents")
+            .join("MacOS")
+            .join("Flip");
         fs::create_dir_all(fake_exe.parent().unwrap()).unwrap();
         fs::write(&fake_exe, b"#!/bin/sh\necho ok\n").unwrap();
 
         let link_path = tmp.join("bin").join("flip");
         install_symlink_at(&link_path, &fake_exe, false).unwrap();
-        assert!(fs::symlink_metadata(&link_path).unwrap().file_type().is_symlink());
+        assert!(
+            fs::symlink_metadata(&link_path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         assert_eq!(
             fs::canonicalize(&link_path).unwrap(),
             fs::canonicalize(&fake_exe).unwrap()
@@ -561,7 +584,10 @@ mod tests {
         let s1 = parse_codesign_outputs(adhoc_dv, adhoc_dr, true);
         assert!(s1.signed);
         assert_eq!(s1.kind, "ad_hoc");
-        assert_eq!(s1.designated_requirement.as_deref(), Some("cdhash H\"deadbeef\""));
+        assert_eq!(
+            s1.designated_requirement.as_deref(),
+            Some("cdhash H\"deadbeef\"")
+        );
         assert!(!s1.keychain_acl_stable);
 
         let fixed_dv = "Executable=/Applications/Flip.app/Contents/MacOS/Flip\nIdentifier=com.flip.terminal\nAuthority=Flip Code Signing\nTeamIdentifier=not set\n";

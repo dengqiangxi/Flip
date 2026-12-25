@@ -1,7 +1,6 @@
 #[allow(unused_imports)]
 use super::*;
 
-
 // =========================================================================
 // Bootstrap, Settings, Vault & Workspace
 // =========================================================================
@@ -52,8 +51,10 @@ pub fn save_settings(
     };
     normalized.terminal.autocomplete_mode = Some(ac_mode.to_string());
     normalized.terminal.autocomplete_enabled = ac_mode != "off";
-    normalized.terminal.paste_confirm_bytes =
-        normalized.terminal.paste_confirm_bytes.clamp(256, 1_048_576);
+    normalized.terminal.paste_confirm_bytes = normalized
+        .terminal
+        .paste_confirm_bytes
+        .clamp(256, 1_048_576);
     normalized.appearance.ui_font_size = normalized.appearance.ui_font_size.clamp(12, 16);
     normalized.highlight.rules.truncate(64);
     if !matches!(
@@ -76,8 +77,7 @@ pub fn save_settings(
     }
     normalized.ssh.keepalive_interval_secs = normalized.ssh.keepalive_interval_secs.min(600);
     normalized.ssh.keepalive_count_max = normalized.ssh.keepalive_count_max.clamp(1, 30);
-    normalized.sftp.max_concurrent_transfers =
-        normalized.sftp.max_concurrent_transfers.clamp(1, 8);
+    normalized.sftp.max_concurrent_transfers = normalized.sftp.max_concurrent_transfers.clamp(1, 8);
     normalized.recording.retention_days = normalized.recording.retention_days.clamp(1, 3650);
     normalized.recording.max_total_mib = normalized.recording.max_total_mib.clamp(64, 102_400);
     if !matches!(
@@ -137,9 +137,10 @@ pub async fn rotate_vault_kek(state: State<'_, AppState>) -> Result<VaultStatus,
         .map_err(map_err)
 }
 
-
 #[tauri::command]
-pub fn list_themes_cmd(state: State<'_, AppState>) -> Result<Vec<ThemeDefinition>, FlipErrorPayload> {
+pub fn list_themes_cmd(
+    state: State<'_, AppState>,
+) -> Result<Vec<ThemeDefinition>, FlipErrorPayload> {
     state.store.list_themes().map_err(map_err)
 }
 
@@ -186,7 +187,6 @@ pub fn export_theme_json_cmd(
     write_atomic_0600(&dest, &bytes).map_err(map_err)
 }
 
-
 // =========================================================================
 // Safe OS Utilities & Runtime Metrics
 // =========================================================================
@@ -219,7 +219,9 @@ pub fn get_uptime_ms(state: State<'_, AppState>) -> f64 {
 }
 
 #[tauri::command]
-pub async fn get_runtime_metrics(state: State<'_, AppState>) -> Result<RuntimeMetrics, FlipErrorPayload> {
+pub async fn get_runtime_metrics(
+    state: State<'_, AppState>,
+) -> Result<RuntimeMetrics, FlipErrorPayload> {
     let uptime_ms = (state.boot_time.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
     let baseline = state.baseline_webkit_pids.clone();
     let (rust_rss, webkit_rss, wk_count) = tauri::async_runtime::spawn_blocking(move || {
@@ -265,7 +267,6 @@ pub fn finish_smoke_test(
     Ok(())
 }
 
-
 #[tauri::command]
 pub fn list_workspace_presets_cmd(
     state: State<'_, AppState>,
@@ -295,13 +296,12 @@ pub fn delete_workspace_preset_cmd(
 }
 
 #[tauri::command]
-pub fn export_text_file_cmd(
-    dest_path: String,
-    content: String,
-) -> Result<usize, FlipErrorPayload> {
+pub fn export_text_file_cmd(dest_path: String, content: String) -> Result<usize, FlipErrorPayload> {
     let trimmed = dest_path.trim();
     if trimmed.is_empty() {
-        return Err(FlipError::InvalidArgument("destination path cannot be empty".into()).to_payload());
+        return Err(
+            FlipError::InvalidArgument("destination path cannot be empty".into()).to_payload(),
+        );
     }
     let expanded = if let Some(rest) = trimmed.strip_prefix("~/")
         && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
@@ -314,12 +314,17 @@ pub fn export_text_file_cmd(
         .components()
         .any(|c| matches!(c, std::path::Component::ParentDir))
     {
-        return Err(FlipError::InvalidArgument("destination path cannot contain '..'".into()).to_payload());
+        return Err(
+            FlipError::InvalidArgument("destination path cannot contain '..'".into()).to_payload(),
+        );
     }
     if let Ok(meta) = std::fs::symlink_metadata(&expanded)
         && meta.file_type().is_symlink()
     {
-        return Err(FlipError::InvalidArgument("refusing to overwrite symlink destination".into()).to_payload());
+        return Err(
+            FlipError::InvalidArgument("refusing to overwrite symlink destination".into())
+                .to_payload(),
+        );
     }
     if let Some(parent) = expanded.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -328,7 +333,6 @@ pub fn export_text_file_cmd(
     write_atomic_0600(&expanded, bytes).map_err(map_err)?;
     Ok(bytes.len())
 }
-
 
 /// Open a native OS file/folder picker dialog with explicit hidden-files visibility (default `true`
 /// so dotfiles & `~/.ssh/` private keys are immediately selectable without `Cmd+Shift+.`).
@@ -414,9 +418,9 @@ pub async fn pick_local_paths_cmd(
             }
         });
 
-    crate::platform::pick_local_paths(&app, title, resolved_dir, dir_only, both, multiple, hidden).await
+    crate::platform::pick_local_paths(&app, title, resolved_dir, dir_only, both, multiple, hidden)
+        .await
 }
-
 
 pub fn parse_hex_rgb(raw: &str) -> Option<(u8, u8, u8)> {
     let cleaned = raw.trim().trim_start_matches('#');
@@ -471,7 +475,10 @@ pub fn apply_native_window_chrome(
 pub fn show_main_window(window: tauri::WebviewWindow, state: State<'_, AppState>) {
     if !window.is_visible().unwrap_or(false) {
         let uptime_ms = state.boot_time.elapsed().as_secs_f64() * 1000.0;
-        tracing::info!(uptime_ms = format_args!("{uptime_ms:.1}"), "ipc: show_main_window");
+        tracing::info!(
+            uptime_ms = format_args!("{uptime_ms:.1}"),
+            "ipc: show_main_window"
+        );
         let _ = window.show();
         let _ = window.set_focus();
     }
@@ -570,12 +577,18 @@ pub fn spawn_secondary_window(
     if let Some(ref sid) = detach_session_id
         && !sid.trim().is_empty()
     {
-        qs.push(format!("detachSession={}", encode_url_query_value(sid.trim())));
+        qs.push(format!(
+            "detachSession={}",
+            encode_url_query_value(sid.trim())
+        ));
     }
     if let Some(ref ttl) = title
         && !ttl.trim().is_empty()
     {
-        qs.push(format!("detachTitle={}", encode_url_query_value(ttl.trim())));
+        qs.push(format!(
+            "detachTitle={}",
+            encode_url_query_value(ttl.trim())
+        ));
     }
 
     let url = tauri::WebviewUrl::App(PathBuf::from(format!("index.html?{}", qs.join("&"))));
@@ -684,7 +697,6 @@ pub fn get_live_window_layout(
 ) -> LiveWindowLayoutSnapshot {
     state.sessions.get_live_window_layout(window.label())
 }
-
 
 // =========================================================================
 // CLI Installation, Code Signing Diagnostics & Signed Update Check (V1)
@@ -848,7 +860,6 @@ pub fn reveal_in_finder_cmd(path: String) -> Result<(), FlipErrorPayload> {
     crate::platform::reveal_in_file_manager(&p)
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::is_cursor_outside_rect;
@@ -856,17 +867,35 @@ mod tests {
     #[test]
     fn cursor_outside_rect_respects_margin_and_negative_monitors() {
         // Window at (200, 100), size 1200x740, margin 48px
-        assert!(!is_cursor_outside_rect(600.0, 400.0, 200.0, 100.0, 1200.0, 740.0, 48.0));
+        assert!(!is_cursor_outside_rect(
+            600.0, 400.0, 200.0, 100.0, 1200.0, 740.0, 48.0
+        ));
         // Slight overshoot within margin should NOT tear off
-        assert!(!is_cursor_outside_rect(170.0, 400.0, 200.0, 100.0, 1200.0, 740.0, 48.0));
-        assert!(!is_cursor_outside_rect(600.0, 70.0, 200.0, 100.0, 1200.0, 740.0, 48.0));
+        assert!(!is_cursor_outside_rect(
+            170.0, 400.0, 200.0, 100.0, 1200.0, 740.0, 48.0
+        ));
+        assert!(!is_cursor_outside_rect(
+            600.0, 70.0, 200.0, 100.0, 1200.0, 740.0, 48.0
+        ));
         // Clearly dragged outside any edge -> tear off
-        assert!(is_cursor_outside_rect(100.0, 400.0, 200.0, 100.0, 1200.0, 740.0, 48.0));
-        assert!(is_cursor_outside_rect(1500.0, 400.0, 200.0, 100.0, 1200.0, 740.0, 48.0));
-        assert!(is_cursor_outside_rect(600.0, 20.0, 200.0, 100.0, 1200.0, 740.0, 48.0));
-        assert!(is_cursor_outside_rect(600.0, 920.0, 200.0, 100.0, 1200.0, 740.0, 48.0));
+        assert!(is_cursor_outside_rect(
+            100.0, 400.0, 200.0, 100.0, 1200.0, 740.0, 48.0
+        ));
+        assert!(is_cursor_outside_rect(
+            1500.0, 400.0, 200.0, 100.0, 1200.0, 740.0, 48.0
+        ));
+        assert!(is_cursor_outside_rect(
+            600.0, 20.0, 200.0, 100.0, 1200.0, 740.0, 48.0
+        ));
+        assert!(is_cursor_outside_rect(
+            600.0, 920.0, 200.0, 100.0, 1200.0, 740.0, 48.0
+        ));
         // Negative X secondary monitor to the left of primary display
-        assert!(is_cursor_outside_rect(-300.0, 300.0, 200.0, 100.0, 1200.0, 740.0, 48.0));
-        assert!(!is_cursor_outside_rect(-500.0, 300.0, -1000.0, 100.0, 1200.0, 740.0, 48.0));
+        assert!(is_cursor_outside_rect(
+            -300.0, 300.0, 200.0, 100.0, 1200.0, 740.0, 48.0
+        ));
+        assert!(!is_cursor_outside_rect(
+            -500.0, 300.0, -1000.0, 100.0, 1200.0, 740.0, 48.0
+        ));
     }
 }

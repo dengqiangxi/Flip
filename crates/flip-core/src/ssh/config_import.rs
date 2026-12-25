@@ -123,9 +123,8 @@ pub fn preview_ssh_config(
 ) -> FlipResult<SshConfigImportPreview> {
     let path = match config_path {
         Some(p) => p.to_path_buf(),
-        None => default_ssh_config_path().ok_or_else(|| {
-            FlipError::NotFound("cannot locate ~/.ssh/config".into())
-        })?,
+        None => default_ssh_config_path()
+            .ok_or_else(|| FlipError::NotFound("cannot locate ~/.ssh/config".into()))?,
     };
     if !path.is_file() {
         return Err(FlipError::NotFound(format!(
@@ -249,9 +248,9 @@ pub fn preview_ssh_config(
             }
         }
 
-        let strict_host_key_checking = params.strict_host_key_checking.map(|mode| {
-            !matches!(mode, ssh2_config::StrictHostKeyChecking::No)
-        });
+        let strict_host_key_checking = params
+            .strict_host_key_checking
+            .map(|mode| !matches!(mode, ssh2_config::StrictHostKeyChecking::No));
 
         let keepalive_interval_secs = params
             .server_alive_interval
@@ -360,16 +359,12 @@ fn find_duplicate_match(
         match_kind: kind.to_string(),
         existing_address: ex.address.clone(),
         existing_port: ex.port,
-        existing_username: ex
-            .ssh_config
-            .username
-            .clone()
-            .or_else(|| {
-                ex.ssh_config
-                    .identity_id
-                    .as_deref()
-                    .and_then(|iid| identity_usernames.get(iid).cloned())
-            }),
+        existing_username: ex.ssh_config.username.clone().or_else(|| {
+            ex.ssh_config
+                .identity_id
+                .as_deref()
+                .and_then(|iid| identity_usernames.get(iid).cloned())
+        }),
         diff_fields,
     })
 }
@@ -497,22 +492,28 @@ pub fn apply_ssh_config_import_with_options(
     let mut forwards_created = 0usize;
     let mut skipped_aliases: BTreeSet<String> = BTreeSet::new();
     let mut merged_aliases: BTreeSet<String> = BTreeSet::new();
-    let mut existing_forwards: BTreeSet<(String, String, String, u16, Option<String>, Option<u16>)> =
-        store
-            .list_port_forward_rules()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|r| {
-                (
-                    r.host_id,
-                    r.rule_type,
-                    r.bind_address,
-                    r.local_port,
-                    r.target_host,
-                    r.target_port,
-                )
-            })
-            .collect();
+    let mut existing_forwards: BTreeSet<(
+        String,
+        String,
+        String,
+        u16,
+        Option<String>,
+        Option<u16>,
+    )> = store
+        .list_port_forward_rules()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| {
+            (
+                r.host_id,
+                r.rule_type,
+                r.bind_address,
+                r.local_port,
+                r.target_host,
+                r.target_port,
+            )
+        })
+        .collect();
 
     for h in &chosen_hosts {
         let ssh_key_id = h
@@ -843,12 +844,21 @@ mod tests {
 
         let preview = preview_ssh_config(Some(&main_cfg), Some(&home)).unwrap();
         assert!(preview.warnings.iter().any(|w| w.directive == "Match"));
-        assert!(!preview.warnings.iter().any(|w| w.directive == "ProxyCommand"));
+        assert!(
+            !preview
+                .warnings
+                .iter()
+                .any(|w| w.directive == "ProxyCommand")
+        );
 
         let legacy = preview.hosts.iter().find(|h| h.alias == "legacy").unwrap();
         assert_eq!(legacy.proxy_command.as_deref(), Some("nc %h %p"));
 
-        let prod = preview.hosts.iter().find(|h| h.alias == "prod-web").unwrap();
+        let prod = preview
+            .hosts
+            .iter()
+            .find(|h| h.alias == "prod-web")
+            .unwrap();
         assert_eq!(prod.address, "10.0.1.10");
         assert_eq!(prod.username.as_deref(), Some("deploy")); // Include first-match won!
         assert_eq!(prod.port, 2222);

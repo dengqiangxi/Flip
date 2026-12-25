@@ -40,7 +40,10 @@ pub fn discover_ssh_agents() -> Vec<SshAgentOption> {
         id: "auto".into(),
         label: "System Default (SSH_AUTH_SOCK)".into(),
         path: env_sock.clone(),
-        available: env_sock.as_deref().map(|p| Path::new(p).exists()).unwrap_or(false),
+        available: env_sock
+            .as_deref()
+            .map(|p| Path::new(p).exists())
+            .unwrap_or(false),
         kind: "system".into(),
     });
 
@@ -92,7 +95,10 @@ pub fn resolve_identity_agent_path(pref: Option<&str>) -> Option<PathBuf> {
     if trimmed.eq_ignore_ascii_case("none") {
         return None;
     }
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("macos") {
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("auto")
+        || trimmed.eq_ignore_ascii_case("macos")
+    {
         return std::env::var("SSH_AUTH_SOCK")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -283,7 +289,11 @@ pub fn discover_containers() -> ContainerDiscoveryResult {
     let docker_bin = find_cli_binary("docker");
     let docker_available = docker_bin.is_some();
     if let Some(ref bin) = docker_bin {
-        match run_command_bounded(bin, &["ps", "--format", "{{json .}}"], Duration::from_secs(3)) {
+        match run_command_bounded(
+            bin,
+            &["ps", "--format", "{{json .}}"],
+            Duration::from_secs(3),
+        ) {
             Ok(stdout) => {
                 for line in stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(line) {
@@ -313,14 +323,22 @@ pub fn discover_containers() -> ContainerDiscoveryResult {
     let kubectl_bin = find_cli_binary("kubectl");
     let kubectl_available = kubectl_bin.is_some();
     if let Some(ref bin) = kubectl_bin {
-        let current_ctx = run_command_bounded(bin, &["config", "current-context"], Duration::from_secs(2))
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let current_ctx =
+            run_command_bounded(bin, &["config", "current-context"], Duration::from_secs(2))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
 
         match run_command_bounded(
             bin,
-            &["get", "pods", "-A", "--field-selector=status.phase=Running", "-o", "json"],
+            &[
+                "get",
+                "pods",
+                "-A",
+                "--field-selector=status.phase=Running",
+                "-o",
+                "json",
+            ],
             Duration::from_secs(4),
         ) {
             Ok(stdout) => {
@@ -329,14 +347,22 @@ pub fn discover_containers() -> ContainerDiscoveryResult {
                 {
                     for pod in items.iter().take(120) {
                         let pod_name = pod["metadata"]["name"].as_str().unwrap_or("").to_string();
-                        let ns = pod["metadata"]["namespace"].as_str().unwrap_or("default").to_string();
-                        let phase = pod["status"]["phase"].as_str().unwrap_or("Running").to_string();
+                        let ns = pod["metadata"]["namespace"]
+                            .as_str()
+                            .unwrap_or("default")
+                            .to_string();
+                        let phase = pod["status"]["phase"]
+                            .as_str()
+                            .unwrap_or("Running")
+                            .to_string();
                         if pod_name.is_empty() {
                             continue;
                         }
                         let containers = pod["spec"]["containers"].as_array();
                         let first_c = containers.and_then(|arr| arr.first());
-                        let cname = first_c.and_then(|c| c["name"].as_str()).map(|s| s.to_string());
+                        let cname = first_c
+                            .and_then(|c| c["name"].as_str())
+                            .map(|s| s.to_string());
                         let image = first_c
                             .and_then(|c| c["image"].as_str())
                             .unwrap_or("")
@@ -372,7 +398,9 @@ fn validate_safe_cli_token(val: &str, label: &str) -> FlipResult<String> {
         || trimmed.starts_with('-')
         || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
     {
-        return Err(FlipError::InvalidArgument(format!("invalid {label}: {val}")));
+        return Err(FlipError::InvalidArgument(format!(
+            "invalid {label}: {val}"
+        )));
     }
     Ok(trimmed.to_string())
 }
@@ -380,7 +408,12 @@ fn validate_safe_cli_token(val: &str, label: &str) -> FlipResult<String> {
 pub fn build_container_exec_command(
     req: &ContainerExecRequest,
 ) -> FlipResult<(String, Vec<String>, String)> {
-    let shell_cmd = match req.shell.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let shell_cmd = match req
+        .shell
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(sh) => vec![validate_safe_cli_token(sh, "shell")?],
         None => vec![
             "sh".into(),
@@ -391,9 +424,8 @@ pub fn build_container_exec_command(
 
     match req.runtime.as_str() {
         "docker" => {
-            let bin = find_cli_binary("docker").ok_or_else(|| {
-                FlipError::NotFound("`docker` CLI not found in PATH".into())
-            })?;
+            let bin = find_cli_binary("docker")
+                .ok_or_else(|| FlipError::NotFound("`docker` CLI not found in PATH".into()))?;
             let raw_target = req
                 .container_name
                 .as_deref()
@@ -409,32 +441,48 @@ pub fn build_container_exec_command(
             ))
         }
         "k8s" => {
-            let bin = find_cli_binary("kubectl").ok_or_else(|| {
-                FlipError::NotFound("`kubectl` CLI not found in PATH".into())
-            })?;
+            let bin = find_cli_binary("kubectl")
+                .ok_or_else(|| FlipError::NotFound("`kubectl` CLI not found in PATH".into()))?;
             let pod = validate_safe_cli_token(&req.name, "Kubernetes pod name")?;
-            let ns = match req.namespace.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let ns = match req
+                .namespace
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 Some(raw_ns) => validate_safe_cli_token(raw_ns, "Kubernetes namespace")?,
                 None => "default".to_string(),
             };
-            let mut args = vec!["exec".into(), "-it".into(), "-n".into(), ns.clone(), pod.clone()];
-            if let Some(ctx) = req.context.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let mut args = vec![
+                "exec".into(),
+                "-it".into(),
+                "-n".into(),
+                ns.clone(),
+                pod.clone(),
+            ];
+            if let Some(ctx) = req
+                .context
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 let safe_ctx = validate_safe_cli_token(ctx, "Kubernetes context")?;
                 args.insert(0, safe_ctx);
                 args.insert(0, "--context".into());
             }
-            if let Some(c) = req.container_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(c) = req
+                .container_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 let safe_c = validate_safe_cli_token(c, "Kubernetes container name")?;
                 args.push("-c".into());
                 args.push(safe_c);
             }
             args.push("--".into());
             args.extend(shell_cmd);
-            Ok((
-                bin.display().to_string(),
-                args,
-                format!("k8s: {ns}/{pod}"),
-            ))
+            Ok((bin.display().to_string(), args, format!("k8s: {ns}/{pod}")))
         }
         other => Err(FlipError::InvalidArgument(format!(
             "unsupported container runtime: {other}"
@@ -489,11 +537,7 @@ fn parse_tailscale_peer_node(
     node: &serde_json::Value,
     is_self: bool,
 ) -> Option<TailscalePeer> {
-    let host_name = node["HostName"]
-        .as_str()
-        .unwrap_or("")
-        .trim()
-        .to_string();
+    let host_name = node["HostName"].as_str().unwrap_or("").trim().to_string();
     let dns_name = node["DNSName"]
         .as_str()
         .unwrap_or("")
@@ -575,7 +619,9 @@ pub fn parse_tailscale_status_json(raw: &str) -> FlipResult<TailscaleDiscoveryRe
     if let Some(ref st) = backend_state
         && st != "Running"
     {
-        warnings.push(format!("Tailscale backend state is '{st}' (expected Running)."));
+        warnings.push(format!(
+            "Tailscale backend state is '{st}' (expected Running)."
+        ));
     }
 
     let self_host = val["Self"]["HostName"]

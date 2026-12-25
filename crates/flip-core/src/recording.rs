@@ -1,8 +1,8 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -471,7 +471,9 @@ impl SessionRecorder {
                 Err(e) => {
                     let valid_up_to = e.valid_up_to();
                     if valid_up_to > 0 {
-                        out.push_str(unsafe { std::str::from_utf8_unchecked(&slice[..valid_up_to]) });
+                        out.push_str(unsafe {
+                            std::str::from_utf8_unchecked(&slice[..valid_up_to])
+                        });
                     }
                     match e.error_len() {
                         Some(bad_len) => {
@@ -659,7 +661,8 @@ impl SessionRecorder {
         .to_string();
         self.push_event_at("m", &marker_json, at)?;
         self.flush_frame(false)?;
-        let preview = (!self.preview_commands.is_empty()).then(|| self.preview_commands.join(" · "));
+        let preview =
+            (!self.preview_commands.is_empty()).then(|| self.preview_commands.join(" · "));
         let live_size = fs::metadata(&self.file_path)
             .map(|m| m.len())
             .unwrap_or(0)
@@ -789,7 +792,7 @@ impl SessionRecorder {
         }
 
         // Periodic keyframe every 4 frames (256 KiB) for fast random seek in large logs
-        if seq > 0 && seq % 4 == 0 && !is_final {
+        if seq > 0 && seq.is_multiple_of(4) && !is_final {
             let elapsed_ms = self
                 .last_event_instant
                 .saturating_duration_since(self.started_instant)
@@ -817,8 +820,8 @@ impl SessionRecorder {
     fn write_sidecar(&self) -> FlipResult<()> {
         let mut ndjson = String::new();
         for entry in &self.index_entries {
-            let line = serde_json::to_string(entry)
-                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            let line =
+                serde_json::to_string(entry).map_err(|e| FlipError::Storage(e.to_string()))?;
             ndjson.push_str(&line);
             ndjson.push('\n');
         }
@@ -881,6 +884,7 @@ impl RecorderFinishReply {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum RecorderCommand {
     Output {
         bytes: Vec<u8>,
@@ -930,7 +934,9 @@ impl RecorderBacklog {
 
     fn push(&mut self, cmd: RecorderCommand) -> bool {
         if let RecorderCommand::Input { bytes, .. } = &cmd {
-            if self.events.len() >= RECORDER_QUEUE_CAPACITY || self.input_bytes + bytes.len() > 64 * 1024 {
+            if self.events.len() >= RECORDER_QUEUE_CAPACITY
+                || self.input_bytes + bytes.len() > 64 * 1024
+            {
                 return false;
             }
             self.input_bytes += bytes.len();
@@ -967,7 +973,10 @@ impl AsyncSessionRecorder {
         Self::spawn(recorder, capacity, None)
     }
 
-    pub(crate) fn tracked(recorder: SessionRecorder, guard: tokio::sync::watch::Receiver<bool>) -> Self {
+    pub(crate) fn tracked(
+        recorder: SessionRecorder,
+        guard: tokio::sync::watch::Receiver<bool>,
+    ) -> Self {
         Self::spawn(recorder, RECORDER_QUEUE_CAPACITY, Some(guard))
     }
 
@@ -1008,7 +1017,10 @@ impl AsyncSessionRecorder {
         self.dropped_events.load(Ordering::Relaxed)
     }
 
-    fn try_queue(&self, cmd: RecorderCommand) -> Result<(), mpsc::error::TrySendError<RecorderPacket>> {
+    fn try_queue(
+        &self,
+        cmd: RecorderCommand,
+    ) -> Result<(), mpsc::error::TrySendError<RecorderPacket>> {
         let mut backlog = self.backlog.lock().unwrap();
         self.tx.try_send(backlog.packet(cmd))
     }
@@ -1201,13 +1213,22 @@ fn run_recorder_worker(
                 RecorderCommand::Input { bytes, is_ssh, at } => {
                     recorder.record_input_at(&bytes, false, is_ssh, at)
                 }
-                RecorderCommand::Resize { cols, rows, at } => recorder.record_resize_at(cols, rows, at),
+                RecorderCommand::Resize { cols, rows, at } => {
+                    recorder.record_resize_at(cols, rows, at)
+                }
                 RecorderCommand::UpdateCwd { cwd } => {
                     recorder.update_cwd(&cwd);
                     continue;
                 }
-                RecorderCommand::CommandMarker { block, at } => recorder.record_command_marker_at(&block, at),
-                RecorderCommand::Finish { exit_code, at, retention, reply } => {
+                RecorderCommand::CommandMarker { block, at } => {
+                    recorder.record_command_marker_at(&block, at)
+                }
+                RecorderCommand::Finish {
+                    exit_code,
+                    at,
+                    retention,
+                    reply,
+                } => {
                     recorder.incomplete |= dropped.load(Ordering::Relaxed) != 0;
                     let res = recorder.finish_at(exit_code, at);
                     if res.is_err() {
@@ -1301,13 +1322,21 @@ pub fn list_session_logs(store: &Store) -> FlipResult<Vec<SessionLogRecord>> {
     Ok(out)
 }
 
-pub fn rename_session_log(store: &Store, log_id: &str, host_label: &str) -> FlipResult<SessionLogRecord> {
+pub fn rename_session_log(
+    store: &Store,
+    log_id: &str,
+    host_label: &str,
+) -> FlipResult<SessionLogRecord> {
     let clean = host_label.trim();
     if clean.is_empty() {
-        return Err(FlipError::InvalidArgument("recording title cannot be empty".into()));
+        return Err(FlipError::InvalidArgument(
+            "recording title cannot be empty".into(),
+        ));
     }
     if clean.chars().count() > 120 {
-        return Err(FlipError::InvalidArgument("recording title must be <= 120 characters".into()));
+        return Err(FlipError::InvalidArgument(
+            "recording title must be <= 120 characters".into(),
+        ));
     }
     {
         let conn = store.conn_lock();
@@ -1318,7 +1347,9 @@ pub fn rename_session_log(store: &Store, log_id: &str, host_label: &str) -> Flip
             )
             .map_err(|e| FlipError::Storage(e.to_string()))?;
         if affected == 0 {
-            return Err(FlipError::NotFound(format!("session log not found: {log_id}")));
+            return Err(FlipError::NotFound(format!(
+                "session log not found: {log_id}"
+            )));
         }
     }
     get_session_log(store, log_id)
@@ -1376,11 +1407,15 @@ pub fn load_session_key(store: &Store, log_id: &str) -> FlipResult<Zeroizing<[u8
         .optional()
         .map_err(|e| FlipError::Storage(e.to_string()))?
         .flatten()
-        .ok_or_else(|| FlipError::Crypto(format!("missing encrypted key for session log {log_id}")))?
+        .ok_or_else(|| {
+            FlipError::Crypto(format!("missing encrypted key for session log {log_id}"))
+        })?
     };
     let pt = decrypt_db_field(&dek, "session_logs", log_id, "key_enc", &key_enc)?;
     if pt.len() != 32 {
-        return Err(FlipError::Crypto("invalid decrypted session key length".into()));
+        return Err(FlipError::Crypto(
+            "invalid decrypted session key length".into(),
+        ));
     }
     let mut out = Zeroizing::new([0u8; 32]);
     out.copy_from_slice(&pt);
@@ -1422,10 +1457,9 @@ fn parse_flipcast_header(file: &mut File) -> FlipResult<(AsciicastHeader, [u8; 3
 }
 
 fn decode_nonce_prefix(header: &AsciicastHeader) -> FlipResult<[u8; 16]> {
-    let b64 = header
-        .nonce_prefix
-        .as_deref()
-        .ok_or_else(|| FlipError::Crypto("encrypted FLIPCAST header missing nonce_prefix".into()))?;
+    let b64 = header.nonce_prefix.as_deref().ok_or_else(|| {
+        FlipError::Crypto("encrypted FLIPCAST header missing nonce_prefix".into())
+    })?;
     let raw = BASE64
         .decode(b64.as_bytes())
         .map_err(|_| FlipError::Crypto("invalid nonce_prefix base64".into()))?;
@@ -1480,7 +1514,9 @@ pub fn read_session_log_index(
             if raw.len() < FLIPSIDECAR_MAGIC.len() + 24 + 16
                 || &raw[..FLIPSIDECAR_MAGIC.len()] != FLIPSIDECAR_MAGIC
             {
-                return Err(FlipError::Crypto("invalid encrypted index sidecar header".into()));
+                return Err(FlipError::Crypto(
+                    "invalid encrypted index sidecar header".into(),
+                ));
             }
             let subkey = derive_sidecar_key(&sk)?;
             let cipher = XChaCha20Poly1305::new((&*subkey).into());
@@ -1641,7 +1677,7 @@ pub fn read_session_log_events(
                 "FLIPCAST frame sequence mismatch: expected {expected_seq}, got {seq}"
             )));
         }
-        if is_final > 1 || ct_len < 16 || ct_len > 16 * 1024 * 1024 {
+        if is_final > 1 || !(16..=16 * 1024 * 1024).contains(&ct_len) {
             return Err(FlipError::Crypto(format!(
                 "invalid FLIPCAST frame metadata at seq {seq}"
             )));
@@ -1656,7 +1692,13 @@ pub fn read_session_log_events(
         let nonce = frame_nonce(&prefix, seq);
         let aad = frame_aad(&header_hash, seq, is_final);
         let pt = cipher
-            .decrypt(&nonce, Payload { msg: &ct, aad: &aad })
+            .decrypt(
+                &nonce,
+                Payload {
+                    msg: &ct,
+                    aad: &aad,
+                },
+            )
             .map_err(|_| {
                 FlipError::Crypto(format!(
                     "FLIPCAST AEAD decryption failed at frame {seq} (wrong key or tampered data)"
@@ -1846,7 +1888,10 @@ fn prune_layout_node(
     }
 }
 
-fn reconcile_layout_value(layout_json: &str, valid_panes: &[(String, String)]) -> serde_json::Value {
+fn reconcile_layout_value(
+    layout_json: &str,
+    valid_panes: &[(String, String)],
+) -> serde_json::Value {
     let valid_ids: std::collections::HashSet<&str> =
         valid_panes.iter().map(|(id, _)| id.as_str()).collect();
     let mut seen = std::collections::HashSet::<String>::new();
@@ -2055,7 +2100,10 @@ pub fn upsert_recording_group(
                     "UPDATE session_logs SET recording_group_id = NULL WHERE recording_group_id = ?1",
                     params![old_gid],
                 );
-                let _ = conn.execute("DELETE FROM recording_groups WHERE id = ?1", params![old_gid]);
+                let _ = conn.execute(
+                    "DELETE FROM recording_groups WHERE id = ?1",
+                    params![old_gid],
+                );
             }
         }
     }
@@ -2258,7 +2306,11 @@ fn read_all_events_for_export(
     store: &Store,
     data_dir: &Path,
     log_id: &str,
-) -> FlipResult<(AsciicastHeader, Vec<RecordingEvent>, Vec<RecordingIndexEntry>)> {
+) -> FlipResult<(
+    AsciicastHeader,
+    Vec<RecordingEvent>,
+    Vec<RecordingIndexEntry>,
+)> {
     let idx = read_session_log_index(store, data_dir, log_id)?;
     let mut all_events = Vec::new();
     let mut next_seq: Option<u64> = Some(0);
@@ -2799,14 +2851,25 @@ mod tests {
 
         // Zero plaintext leakage in .flipcast or .index.enc
         let raw_cast = fs::read(recordings_dir(&dir).join(&meta.file_name)).unwrap();
-        let raw_idx = fs::read(recordings_dir(&dir).join(format!("{}.index.enc", meta.id))).unwrap();
-        for needle in ["TOP_SECRET_PW", "LOCAL_SECRET", "Linux prod 6.8", "uname -a", "/home/ops"] {
+        let raw_idx =
+            fs::read(recordings_dir(&dir).join(format!("{}.index.enc", meta.id))).unwrap();
+        for needle in [
+            "TOP_SECRET_PW",
+            "LOCAL_SECRET",
+            "Linux prod 6.8",
+            "uname -a",
+            "/home/ops",
+        ] {
             assert!(
-                !raw_cast.windows(needle.len()).any(|w| w == needle.as_bytes()),
+                !raw_cast
+                    .windows(needle.len())
+                    .any(|w| w == needle.as_bytes()),
                 "plaintext {needle} leaked in .flipcast"
             );
             assert!(
-                !raw_idx.windows(needle.len()).any(|w| w == needle.as_bytes()),
+                !raw_idx
+                    .windows(needle.len())
+                    .any(|w| w == needle.as_bytes()),
                 "plaintext {needle} leaked in .index.enc"
             );
         }
@@ -2826,8 +2889,18 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(seeked.events.iter().any(|e| e.kind == "m" && e.data.contains("uname -a")));
-        assert!(seeked.events.iter().any(|e| e.data.contains("Linux prod 6.8")));
+        assert!(
+            seeked
+                .events
+                .iter()
+                .any(|e| e.kind == "m" && e.data.contains("uname -a"))
+        );
+        assert!(
+            seeked
+                .events
+                .iter()
+                .any(|e| e.data.contains("Linux prod 6.8"))
+        );
 
         // Full playback & asciicast v3 export (0600, no leaked passwords)
         let export_path = dir.join("export.cast");
@@ -2848,7 +2921,10 @@ mod tests {
 
         let tampered_export = dir.join("tampered.cast");
         assert!(export_asciicast_v3(&store, &dir, &meta.id, &tampered_export).is_err());
-        assert!(!tampered_export.exists(), "failed export must not write partial file");
+        assert!(
+            !tampered_export.exists(),
+            "failed export must not write partial file"
+        );
 
         // Regression test: split multi-byte UTF-8 across chunks + trailing garbage detection
         let mut rec_utf8 = SessionRecorder::start(
@@ -2874,7 +2950,10 @@ mod tests {
             .filter(|e| e.kind == "o")
             .map(|e| e.data.as_str())
             .collect();
-        assert_eq!(joined, utf8_sample, "split UTF-8 bytes must reconstruct losslessly");
+        assert_eq!(
+            joined, utf8_sample,
+            "split UTF-8 bytes must reconstruct losslessly"
+        );
 
         // Appending trailing garbage after is_final=1 MUST be rejected!
         let upath = recordings_dir(&dir).join(&umeta.file_name);
@@ -2898,13 +2977,18 @@ mod tests {
             false,
         )
         .unwrap();
-        rec_orphan.record_output(b"before crash\r\n", false).unwrap();
+        rec_orphan
+            .record_output(b"before crash\r\n", false)
+            .unwrap();
         rec_orphan.flush_frame(false).unwrap();
         let orphan_id = rec_orphan.log_id.clone();
         std::mem::forget(rec_orphan); // simulate SIGKILL (no Drop)
         let recovered = recover_orphaned_recordings(&store, &dir).unwrap();
         assert_eq!(recovered, 1);
-        assert_eq!(get_session_log(&store, &orphan_id).unwrap().status, "incomplete");
+        assert_eq!(
+            get_session_log(&store, &orphan_id).unwrap().status,
+            "incomplete"
+        );
 
         // Export destination symlink MUST be rejected
         #[cfg(unix)]
@@ -3070,7 +3154,8 @@ mod tests {
             false,
         )
         .unwrap();
-        r1.record_output(b"hello </script> world\r\n", true).unwrap();
+        r1.record_output(b"hello </script> world\r\n", true)
+            .unwrap();
         r1.record_command_marker(&CommandBlock {
             id: new_uuid_v7(),
             block_seq: 1,
@@ -3247,14 +3332,9 @@ mod tests {
                 "second": { "kind": "pane", "logId": m_ids[1], "title": "p1" }
             })
             .to_string();
-            let grp = upsert_recording_group(
-                &store,
-                None,
-                &format!("group-{g_idx}"),
-                &layout,
-                &m_ids,
-            )
-            .unwrap();
+            let grp =
+                upsert_recording_group(&store, None, &format!("group-{g_idx}"), &layout, &m_ids)
+                    .unwrap();
             group_ids.push(grp.id);
         }
 
@@ -3267,7 +3347,9 @@ mod tests {
 
         // Orphan cleanup: unlink one pane directly so group has < 2 panes
         let orphan_gid = &group_ids[0];
-        let surviving_pane_id = get_recording_group(&store, orphan_gid).unwrap().panes[0].id.clone();
+        let surviving_pane_id = get_recording_group(&store, orphan_gid).unwrap().panes[0]
+            .id
+            .clone();
         {
             let conn = store.conn_lock();
             conn.execute(

@@ -17,7 +17,9 @@ pub const MAX_GROUP_DEPTH: usize = 16;
 pub const MAX_CHAIN_HOPS: usize = 8;
 
 /// Formal deployment environment classification ordered by ascending risk (`Dev < Staging < Unknown < Prod`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum HostEnvironment {
     Dev,
@@ -53,7 +55,9 @@ impl HostEnvironment {
 }
 
 /// Dual-tier host protection mode ordered by ascending strictness (`Standard < Guarded < StrictReadonly`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum HostProtectionMode {
     #[default]
@@ -772,8 +776,9 @@ fn parse_key_metadata(
     path_hint: Option<&Path>,
     passphrase: Option<&str>,
 ) -> FlipResult<(String, String, bool)> {
-    let raw_str = std::str::from_utf8(pem_bytes)
-        .map_err(|_| FlipError::InvalidArgument("private key file is not valid UTF-8 PEM".into()))?;
+    let raw_str = std::str::from_utf8(pem_bytes).map_err(|_| {
+        FlipError::InvalidArgument("private key file is not valid UTF-8 PEM".into())
+    })?;
     let is_encrypted = is_private_key_encrypted(raw_str);
     let pw = passphrase.filter(|s| !s.is_empty());
 
@@ -930,7 +935,10 @@ fn resolve_governance_by_walking_ancestors(
     })
 }
 
-fn load_group_with_governance(conn: &Connection, group_id: &str) -> FlipResult<Option<GroupRecord>> {
+fn load_group_with_governance(
+    conn: &Connection,
+    group_id: &str,
+) -> FlipResult<Option<GroupRecord>> {
     let Some(mut group) = load_group_row_by_id(conn, group_id)? else {
         return Ok(None);
     };
@@ -1031,7 +1039,14 @@ impl Store {
         drop(conn);
 
         // Compute inherited effective_environment & effective_protection_mode for each group
-        let by_id: BTreeMap<String, (Option<String>, Option<HostEnvironment>, Option<HostProtectionMode>)> = out
+        let by_id: BTreeMap<
+            String,
+            (
+                Option<String>,
+                Option<HostEnvironment>,
+                Option<HostProtectionMode>,
+            ),
+        > = out
             .iter()
             .map(|g| {
                 (
@@ -1074,7 +1089,9 @@ impl Store {
     pub fn save_group(&self, input: &GroupInput) -> FlipResult<GroupRecord> {
         let label = input.label.trim();
         if label.is_empty() {
-            return Err(FlipError::InvalidArgument("group label cannot be empty".into()));
+            return Err(FlipError::InvalidArgument(
+                "group label cannot be empty".into(),
+            ));
         }
         if let Some(ref tmux_cfg) = input.ssh_config.tmux {
             flip_primitives::tmux::validate_tmux_host_config(tmux_cfg)?;
@@ -1090,7 +1107,9 @@ impl Store {
         // Enforce cycle detection & max hierarchy depth <= 16 (§7.5)
         if let Some(ref pid) = parent_id {
             if pid == &id {
-                return Err(FlipError::Constraint("group cannot be its own parent".into()));
+                return Err(FlipError::Constraint(
+                    "group cannot be its own parent".into(),
+                ));
             }
             let conn = self.conn.lock().unwrap();
             let mut cursor = Some(pid.clone());
@@ -1123,7 +1142,9 @@ impl Store {
                         depth += 1;
                     }
                     None => {
-                        return Err(FlipError::NotFound(format!("parent group not found: {cur}")));
+                        return Err(FlipError::NotFound(format!(
+                            "parent group not found: {cur}"
+                        )));
                     }
                 }
             }
@@ -1169,7 +1190,9 @@ impl Store {
         {
             let conn = self.conn.lock().unwrap();
             let exists: bool = conn
-                .query_row("SELECT 1 FROM groups WHERE id = ?1", params![id], |_| Ok(true))
+                .query_row("SELECT 1 FROM groups WHERE id = ?1", params![id], |_| {
+                    Ok(true)
+                })
                 .optional()
                 .map_err(|e| FlipError::Storage(e.to_string()))?
                 .unwrap_or(false);
@@ -1220,7 +1243,11 @@ impl Store {
     pub fn delete_group(&self, group_id: &str) -> FlipResult<()> {
         let mut conn = self.conn.lock().unwrap();
         let label: Option<String> = conn
-            .query_row("SELECT label FROM groups WHERE id = ?1", params![group_id], |r| r.get(0))
+            .query_row(
+                "SELECT label FROM groups WHERE id = ?1",
+                params![group_id],
+                |r| r.get(0),
+            )
             .optional()
             .map_err(|e| FlipError::Storage(e.to_string()))?;
         let tx = conn
@@ -1238,8 +1265,7 @@ impl Store {
             let nkey = label.as_deref().map(str::trim).unwrap_or("");
             crate::store::record_tombstone_conn(&tx, "groups", group_id, nkey, &now_iso_utc())?;
         }
-        tx.commit()
-            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        tx.commit().map_err(|e| FlipError::Storage(e.to_string()))?;
         Ok(())
     }
 
@@ -1404,7 +1430,7 @@ impl Store {
         for row in rows {
             favorites.push(row.map_err(|e| FlipError::Storage(e.to_string()))?);
         }
-        favorites.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+        favorites.sort_by_key(|a| a.1.to_lowercase());
         Ok(favorites)
     }
 
@@ -1434,7 +1460,8 @@ impl Store {
             .query_map(params![host.id], |r| r.get::<_, String>(0))
             .map_err(|e| FlipError::Storage(e.to_string()))?;
         for tr in trows {
-            host.tags.push(tr.map_err(|e| FlipError::Storage(e.to_string()))?);
+            host.tags
+                .push(tr.map_err(|e| FlipError::Storage(e.to_string()))?);
         }
 
         let resolved = resolve_governance_by_walking_ancestors(
@@ -1457,9 +1484,7 @@ impl Store {
                 "host label and address cannot be empty".into(),
             ));
         }
-        if input.address.chars().any(char::is_control)
-            || address.chars().any(char::is_whitespace)
-        {
+        if input.address.chars().any(char::is_control) || address.chars().any(char::is_whitespace) {
             return Err(FlipError::InvalidArgument(
                 "host address cannot contain whitespace or control characters".into(),
             ));
@@ -1525,7 +1550,9 @@ impl Store {
         {
             let conn = self.conn.lock().unwrap();
             let exists: bool = conn
-                .query_row("SELECT 1 FROM hosts WHERE id = ?1", params![id], |_| Ok(true))
+                .query_row("SELECT 1 FROM hosts WHERE id = ?1", params![id], |_| {
+                    Ok(true)
+                })
                 .optional()
                 .map_err(|e| FlipError::Storage(e.to_string()))?
                 .unwrap_or(false);
@@ -1661,7 +1688,8 @@ impl Store {
         let saved = self.get_host(&id)?;
         {
             let conn = self.conn.lock().unwrap();
-            let nkey = crate::store::host_sync_natural_key(&saved.address, saved.port, &saved.label);
+            let nkey =
+                crate::store::host_sync_natural_key(&saved.address, saved.port, &saved.label);
             let _ = crate::store::clear_tombstone_conn(&conn, "hosts", &saved.id, &nkey);
         }
         Ok(saved)
@@ -1720,12 +1748,13 @@ impl Store {
         if deleted > 0 {
             let nkey = host_meta
                 .as_ref()
-                .map(|(addr, port, lbl)| crate::store::host_sync_natural_key(addr, *port as u16, lbl))
+                .map(|(addr, port, lbl)| {
+                    crate::store::host_sync_natural_key(addr, *port as u16, lbl)
+                })
                 .unwrap_or_default();
             crate::store::record_tombstone_conn(&tx, "hosts", host_id, &nkey, &now_iso_utc())?;
         }
-        tx.commit()
-            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        tx.commit().map_err(|e| FlipError::Storage(e.to_string()))?;
         Ok(())
     }
 
@@ -1854,16 +1883,20 @@ impl Store {
 
         // IdentitiesOnly defaults to true when an explicit key/identity is configured (§6.2)
         let has_explicit_key = ssh_key_id.is_some() || identity_id.is_some();
-        let identities_only = merge_opt!(identities_only, "identitiesOnly").unwrap_or(has_explicit_key);
+        let identities_only =
+            merge_opt!(identities_only, "identitiesOnly").unwrap_or(has_explicit_key);
         let agent_forwarding = merge_opt!(agent_forwarding, "agentForwarding").unwrap_or(false);
-        let strict_host_key_checking = merge_opt!(strict_host_key_checking, "strictHostKeyChecking")
-            .unwrap_or(global.strict_host_key_checking);
+        let strict_host_key_checking =
+            merge_opt!(strict_host_key_checking, "strictHostKeyChecking")
+                .unwrap_or(global.strict_host_key_checking);
         let keepalive_interval_secs = merge_opt!(keepalive_interval_secs, "keepaliveIntervalSecs")
             .unwrap_or(global.keepalive_interval_secs);
         let keepalive_count_max = merge_opt!(keepalive_count_max, "keepaliveCountMax")
             .unwrap_or(global.keepalive_count_max);
-        let auto_reconnect = merge_opt!(auto_reconnect, "autoReconnect").unwrap_or(global.auto_reconnect);
-        let multiplexing_enabled = merge_opt!(multiplexing_enabled, "multiplexingEnabled").unwrap_or(true);
+        let auto_reconnect =
+            merge_opt!(auto_reconnect, "autoReconnect").unwrap_or(global.auto_reconnect);
+        let multiplexing_enabled =
+            merge_opt!(multiplexing_enabled, "multiplexingEnabled").unwrap_or(true);
 
         let (has_proxy_password, proxy_password_source_table) = if host.has_proxy_password {
             sources.insert("proxyPassword".into(), "host".into());
@@ -1948,7 +1981,13 @@ impl Store {
         };
         let host_env = HostEnvironment::from_db_str(env_raw.as_deref());
         let host_prot = HostProtectionMode::from_db_str(prot_raw.as_deref());
-        resolve_governance_by_walking_ancestors(&conn, host_env, host_prot, group_id.as_deref(), None)
+        resolve_governance_by_walking_ancestors(
+            &conn,
+            host_env,
+            host_prot,
+            group_id.as_deref(),
+            None,
+        )
     }
 
     /// Resolve effective `(environment, protection_mode)` for a group (walking ancestor groups).
@@ -1971,11 +2010,8 @@ impl Store {
     /// migration wizard.
     pub fn list_unclassified_hosts_with_suggestions(&self) -> FlipResult<Vec<HostEnvSuggestion>> {
         let groups = self.list_groups()?;
-        let groups_by_id: BTreeMap<String, GroupRecord> = groups
-            .iter()
-            .cloned()
-            .map(|g| (g.id.clone(), g))
-            .collect();
+        let groups_by_id: BTreeMap<String, GroupRecord> =
+            groups.iter().cloned().map(|g| (g.id.clone(), g)).collect();
 
         // Build readable group path map (`parent/child`)
         let mut group_paths: BTreeMap<String, String> = BTreeMap::new();
@@ -2083,8 +2119,7 @@ impl Store {
             };
             updated += changed;
         }
-        tx.commit()
-            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        tx.commit().map_err(|e| FlipError::Storage(e.to_string()))?;
         Ok(updated)
     }
 
@@ -2183,7 +2218,9 @@ impl Store {
                 continue;
             }
             let exists: bool = tx
-                .query_row("SELECT 1 FROM hosts WHERE id = ?1", params![hid], |_| Ok(true))
+                .query_row("SELECT 1 FROM hosts WHERE id = ?1", params![hid], |_| {
+                    Ok(true)
+                })
                 .optional()
                 .map_err(|e| FlipError::Storage(e.to_string()))?
                 .unwrap_or(false);
@@ -2212,8 +2249,7 @@ impl Store {
             touched_hosts += 1;
         }
 
-        tx.commit()
-            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        tx.commit().map_err(|e| FlipError::Storage(e.to_string()))?;
         Ok(touched_hosts)
     }
 
@@ -2223,7 +2259,9 @@ impl Store {
         row_id: &str,
     ) -> FlipResult<Option<Zeroizing<String>>> {
         if table != "hosts" && table != "groups" {
-            return Err(FlipError::InvalidArgument("invalid login password table".into()));
+            return Err(FlipError::InvalidArgument(
+                "invalid login password table".into(),
+            ));
         }
         let dek = self.require_dek()?;
         let sql = format!("SELECT password_enc FROM {table} WHERE id = ?1");
@@ -2249,7 +2287,9 @@ impl Store {
         row_id: &str,
     ) -> FlipResult<Option<Zeroizing<String>>> {
         if table != "hosts" && table != "groups" {
-            return Err(FlipError::InvalidArgument("invalid proxy password table".into()));
+            return Err(FlipError::InvalidArgument(
+                "invalid proxy password table".into(),
+            ));
         }
         let dek = self.require_dek()?;
         let sql = format!("SELECT proxy_password_enc FROM {table} WHERE id = ?1");
@@ -2339,7 +2379,11 @@ impl Store {
         {
             let conn = self.conn.lock().unwrap();
             let exists: bool = conn
-                .query_row("SELECT 1 FROM identities WHERE id = ?1", params![id], |_| Ok(true))
+                .query_row(
+                    "SELECT 1 FROM identities WHERE id = ?1",
+                    params![id],
+                    |_| Ok(true),
+                )
                 .optional()
                 .map_err(|e| FlipError::Storage(e.to_string()))?
                 .unwrap_or(false);
@@ -2373,7 +2417,12 @@ impl Store {
         let saved = self.get_identity(&id)?;
         {
             let conn = self.conn.lock().unwrap();
-            let _ = crate::store::clear_tombstone_conn(&conn, "identities", &saved.id, saved.label.trim());
+            let _ = crate::store::clear_tombstone_conn(
+                &conn,
+                "identities",
+                &saved.id,
+                saved.label.trim(),
+            );
         }
         Ok(saved)
     }
@@ -2381,7 +2430,11 @@ impl Store {
     pub fn delete_identity(&self, id: &str) -> FlipResult<()> {
         let conn = self.conn.lock().unwrap();
         let label: Option<String> = conn
-            .query_row("SELECT label FROM identities WHERE id = ?1", params![id], |r| r.get(0))
+            .query_row(
+                "SELECT label FROM identities WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
             .optional()
             .map_err(|e| FlipError::Storage(e.to_string()))?;
         let deleted = conn
@@ -2467,7 +2520,9 @@ impl Store {
     pub fn import_ssh_key(&self, input: &SshKeyImportInput) -> FlipResult<SshKeyRecord> {
         let label = input.label.trim();
         if label.is_empty() {
-            return Err(FlipError::InvalidArgument("key label cannot be empty".into()));
+            return Err(FlipError::InvalidArgument(
+                "key label cannot be empty".into(),
+            ));
         }
         let id = new_uuid_v7();
         let now = now_iso_utc();
@@ -2480,7 +2535,9 @@ impl Store {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| {
-                        FlipError::InvalidArgument("privateKeyPath is required for file_ref mode".into())
+                        FlipError::InvalidArgument(
+                            "privateKeyPath is required for file_ref mode".into(),
+                        )
                     })?;
                 let expanded = expand_tilde(raw_path);
                 let bytes = Zeroizing::new(fs::read(&expanded).map_err(|e| {
@@ -2570,7 +2627,9 @@ impl Store {
     pub fn generate_ssh_key(&self, input: &SshKeyGenerateInput) -> FlipResult<SshKeyRecord> {
         let label = input.label.trim();
         if label.is_empty() {
-            return Err(FlipError::InvalidArgument("key label cannot be empty".into()));
+            return Err(FlipError::InvalidArgument(
+                "key label cannot be empty".into(),
+            ));
         }
         let (alg_arg, bits_arg): (&str, Option<&str>) = match input.key_type.as_str() {
             "ed25519" => ("ed25519", None),
@@ -2738,7 +2797,9 @@ impl Store {
     pub fn export_ssh_private_key(&self, key_id: &str, dest_path: &str) -> FlipResult<String> {
         let trimmed = dest_path.trim();
         if trimmed.is_empty() {
-            return Err(FlipError::InvalidArgument("destination path cannot be empty".into()));
+            return Err(FlipError::InvalidArgument(
+                "destination path cannot be empty".into(),
+            ));
         }
         let rec = self.get_ssh_key(key_id)?;
         if rec.storage_mode != KeyStorageMode::Embedded {
@@ -2828,7 +2889,10 @@ impl Store {
         Ok(deleted)
     }
 
-    pub fn list_certificates_for_key(&self, ssh_key_id: &str) -> FlipResult<Vec<SshCertificateRecord>> {
+    pub fn list_certificates_for_key(
+        &self,
+        ssh_key_id: &str,
+    ) -> FlipResult<Vec<SshCertificateRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(
@@ -3182,8 +3246,7 @@ impl Store {
                 )
                 .map_err(|e| FlipError::Storage(e.to_string()))?;
             }
-            tx.commit()
-                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            tx.commit().map_err(|e| FlipError::Storage(e.to_string()))?;
             let _ = crate::store::clear_tombstone_conn(&conn, "host_chains", &chain_id, label);
         }
         self.get_host_chain(&chain_id).map_err(|err| match err {
@@ -3243,7 +3306,11 @@ impl Store {
         }
         let conn = self.conn.lock().unwrap();
         let label: Option<String> = conn
-            .query_row("SELECT label FROM host_chains WHERE id = ?1", params![id], |r| r.get(0))
+            .query_row(
+                "SELECT label FROM host_chains WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
             .optional()
             .map_err(|e| FlipError::Storage(e.to_string()))?;
         let deleted = conn
@@ -3429,7 +3496,10 @@ impl Store {
             .map_err(|e| FlipError::Storage(e.to_string()))?;
         for tr in trows {
             let (snippet_id, tag_name) = tr.map_err(|e| FlipError::Storage(e.to_string()))?;
-            tags_by_snippet.entry(snippet_id).or_default().push(tag_name);
+            tags_by_snippet
+                .entry(snippet_id)
+                .or_default()
+                .push(tag_name);
         }
         for snip in &mut out {
             if let Some(tags) = tags_by_snippet.remove(&snip.id) {
@@ -3468,15 +3538,22 @@ impl Store {
                 params![id, label, input.script, folder, if input.confirm_before_run { 1i64 } else { 0i64 }, now],
             )
             .map_err(|e| FlipError::Storage(e.to_string()))?;
-            conn.execute("DELETE FROM snippet_tags WHERE snippet_id = ?1", params![id])
-                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            conn.execute(
+                "DELETE FROM snippet_tags WHERE snippet_id = ?1",
+                params![id],
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
             for raw_tag in &input.tags {
                 let tag_name = raw_tag.trim();
                 if tag_name.is_empty() {
                     continue;
                 }
                 let tag_id: String = match conn
-                    .query_row("SELECT id FROM tags WHERE name = ?1", params![tag_name], |r| r.get(0))
+                    .query_row(
+                        "SELECT id FROM tags WHERE name = ?1",
+                        params![tag_name],
+                        |r| r.get(0),
+                    )
                     .optional()
                     .map_err(|e| FlipError::Storage(e.to_string()))?
                 {
@@ -3506,7 +3583,11 @@ impl Store {
     pub fn delete_snippet(&self, id: &str) -> FlipResult<()> {
         let conn = self.conn.lock().unwrap();
         let label: Option<String> = conn
-            .query_row("SELECT label FROM snippets WHERE id = ?1", params![id], |r| r.get(0))
+            .query_row(
+                "SELECT label FROM snippets WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
             .optional()
             .map_err(|e| FlipError::Storage(e.to_string()))?;
         let deleted = conn
@@ -3696,8 +3777,11 @@ impl Store {
         let existing = self.get_sftp_resume_checkpoint(id)?;
         if existing.is_some() {
             let conn = self.conn.lock().unwrap();
-            conn.execute("DELETE FROM sftp_resume_checkpoints WHERE id = ?1", params![id])
-                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            conn.execute(
+                "DELETE FROM sftp_resume_checkpoints WHERE id = ?1",
+                params![id],
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
         }
         Ok(existing)
     }
@@ -3724,7 +3808,9 @@ pub struct SftpResumeCheckpointRecord {
     pub expires_at: String,
 }
 
-fn map_resume_checkpoint_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SftpResumeCheckpointRecord> {
+fn map_resume_checkpoint_row(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<SftpResumeCheckpointRecord> {
     Ok(SftpResumeCheckpointRecord {
         id: r.get(0)?,
         host_id: r.get(1)?,
@@ -3839,7 +3925,11 @@ mod tests {
             .unwrap();
         assert!(ident.has_password);
         assert_eq!(
-            store.decrypt_identity_password(&ident.id).unwrap().unwrap().as_str(),
+            store
+                .decrypt_identity_password(&ident.id)
+                .unwrap()
+                .unwrap()
+                .as_str(),
             "IDENT_PASS_88"
         );
 
@@ -3867,24 +3957,37 @@ mod tests {
         // Verify inheritance merge & provenance
         let merged = store.resolve_merged_host_config(&host.id).unwrap();
         assert_eq!(merged.username.as_deref(), Some("deploy"));
-        assert_eq!(merged.field_sources.get("username").map(String::as_str), Some("group:Prod"));
+        assert_eq!(
+            merged.field_sources.get("username").map(String::as_str),
+            Some("group:Prod")
+        );
         assert_eq!(merged.keepalive_interval_secs, 20);
         assert_eq!(
-            merged.field_sources.get("keepaliveIntervalSecs").map(String::as_str),
+            merged
+                .field_sources
+                .get("keepaliveIntervalSecs")
+                .map(String::as_str),
             Some("group:Prod-US")
         );
         assert!(merged.has_proxy_password);
         let (tbl, rid) = merged.proxy_password_source_table.unwrap();
         assert_eq!(
-            store.decrypt_proxy_password(&tbl, &rid).unwrap().unwrap().as_str(),
+            store
+                .decrypt_proxy_password(&tbl, &rid)
+                .unwrap()
+                .unwrap()
+                .as_str(),
             "GROUP_PROXY_SECRET_42"
         );
 
         // Verify host chain ON DELETE RESTRICT (both hop->host and host/group->chain)
         let chain = store
-            .save_host_chain(None, "Prod Bastion", &[host.id.clone()])
+            .save_host_chain(None, "Prod Bastion", std::slice::from_ref(&host.id))
             .unwrap();
-        assert!(matches!(store.delete_host(&host.id), Err(FlipError::Constraint(_))));
+        assert!(matches!(
+            store.delete_host(&host.id),
+            Err(FlipError::Constraint(_))
+        ));
         let bound_target = store
             .save_host(&HostInput {
                 id: None,
@@ -3916,7 +4019,9 @@ mod tests {
         let db_bytes = fs::read(dir.join("flip.db")).unwrap();
         for secret in ["GROUP_PROXY_SECRET_42", "KEY_PASS_99", "IDENT_PASS_88"] {
             assert!(
-                !db_bytes.windows(secret.len()).any(|w| w == secret.as_bytes()),
+                !db_bytes
+                    .windows(secret.len())
+                    .any(|w| w == secret.as_bytes()),
                 "plaintext secret {secret} leaked in SQLite!"
             );
         }
@@ -3983,7 +4088,11 @@ mod tests {
         let (tbl, rid) = merged.password_source_table.unwrap();
         assert_eq!(tbl, "groups");
         assert_eq!(
-            store.decrypt_entity_password(&tbl, &rid).unwrap().unwrap().as_str(),
+            store
+                .decrypt_entity_password(&tbl, &rid)
+                .unwrap()
+                .unwrap()
+                .as_str(),
             "GROUP_UNIFIED_PASS_777"
         );
 
@@ -3996,15 +4105,20 @@ mod tests {
         let merged_after = store.resolve_merged_host_config(&h_es.id).unwrap();
         assert_eq!(merged_after.username.as_deref(), Some("ops-unified"));
         assert_eq!(
-            merged_after.field_sources.get("username").map(String::as_str),
+            merged_after
+                .field_sources
+                .get("username")
+                .map(String::as_str),
             Some("group:ts")
         );
 
         // Verify zero plaintext secret in SQLite file
         let db_bytes = fs::read(dir.join("flip.db")).unwrap();
-        assert!(!db_bytes
-            .windows(b"GROUP_UNIFIED_PASS_777".len())
-            .any(|w| w == b"GROUP_UNIFIED_PASS_777"));
+        assert!(
+            !db_bytes
+                .windows(b"GROUP_UNIFIED_PASS_777".len())
+                .any(|w| w == b"GROUP_UNIFIED_PASS_777")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -4093,7 +4207,10 @@ mod tests {
             .batch_move_hosts_to_group(&[h1.id.clone(), h2.id.clone()], Some(&g.id))
             .unwrap();
         assert_eq!(moved, 2);
-        assert_eq!(store.get_host(&h1.id).unwrap().group_id.as_deref(), Some(g.id.as_str()));
+        assert_eq!(
+            store.get_host(&h1.id).unwrap().group_id.as_deref(),
+            Some(g.id.as_str())
+        );
         let deleted = store.batch_delete_hosts(&[h1.id, h2.id]).unwrap();
         assert_eq!(deleted, 2);
         assert!(store.list_hosts().unwrap().is_empty());
@@ -4104,19 +4221,43 @@ mod tests {
     #[test]
     fn formal_environment_word_boundaries_inheritance_and_migration_suggestions() {
         // 1. Word-boundary suggestion accuracy
-        assert_eq!(suggest_environment_from_text("prod-api-01"), Some(HostEnvironment::Prod));
-        assert_eq!(suggest_environment_from_text("us-east-prd-db"), Some(HostEnvironment::Prod));
-        assert_eq!(suggest_environment_from_text("online-gateway"), Some(HostEnvironment::Prod));
-        assert_eq!(suggest_environment_from_text("生产服务器01"), Some(HostEnvironment::Prod));
-        assert_eq!(suggest_environment_from_text("正式环境-支付"), Some(HostEnvironment::Prod));
+        assert_eq!(
+            suggest_environment_from_text("prod-api-01"),
+            Some(HostEnvironment::Prod)
+        );
+        assert_eq!(
+            suggest_environment_from_text("us-east-prd-db"),
+            Some(HostEnvironment::Prod)
+        );
+        assert_eq!(
+            suggest_environment_from_text("online-gateway"),
+            Some(HostEnvironment::Prod)
+        );
+        assert_eq!(
+            suggest_environment_from_text("生产服务器01"),
+            Some(HostEnvironment::Prod)
+        );
+        assert_eq!(
+            suggest_environment_from_text("正式环境-支付"),
+            Some(HostEnvironment::Prod)
+        );
         assert_eq!(
             suggest_environment_from_text("product-test"),
             Some(HostEnvironment::Dev),
             "product-test must NOT be misclassified as Prod"
         );
-        assert_eq!(suggest_environment_from_text("staging-worker"), Some(HostEnvironment::Staging));
-        assert_eq!(suggest_environment_from_text("preprod-web"), Some(HostEnvironment::Staging));
-        assert_eq!(suggest_environment_from_text("预发支付"), Some(HostEnvironment::Staging));
+        assert_eq!(
+            suggest_environment_from_text("staging-worker"),
+            Some(HostEnvironment::Staging)
+        );
+        assert_eq!(
+            suggest_environment_from_text("preprod-web"),
+            Some(HostEnvironment::Staging)
+        );
+        assert_eq!(
+            suggest_environment_from_text("预发支付"),
+            Some(HostEnvironment::Staging)
+        );
         assert_eq!(suggest_environment_from_text("web-01"), None);
 
         // 2. Multi-level group -> host inheritance (Host > nearest Group > ancestor Group > Unknown/Standard)
@@ -4138,7 +4279,10 @@ mod tests {
             })
             .unwrap();
         assert_eq!(g_sub.effective_environment, HostEnvironment::Prod);
-        assert_eq!(g_sub.effective_protection_mode, HostProtectionMode::StrictReadonly);
+        assert_eq!(
+            g_sub.effective_protection_mode,
+            HostProtectionMode::StrictReadonly
+        );
 
         let h_inherit = store
             .save_host(&HostInput {
@@ -4150,7 +4294,10 @@ mod tests {
             })
             .unwrap();
         assert_eq!(h_inherit.effective_environment, HostEnvironment::Prod);
-        assert_eq!(h_inherit.effective_protection_mode, HostProtectionMode::StrictReadonly);
+        assert_eq!(
+            h_inherit.effective_protection_mode,
+            HostProtectionMode::StrictReadonly
+        );
         let gov = store.resolve_host_governance(&h_inherit.id).unwrap();
         assert_eq!(gov.environment, HostEnvironment::Prod);
         assert_eq!(gov.environment_source, "group:Business-Prod");
@@ -4171,7 +4318,10 @@ mod tests {
             })
             .unwrap();
         assert_eq!(h_override.effective_environment, HostEnvironment::Staging);
-        assert_eq!(h_override.effective_protection_mode, HostProtectionMode::Standard);
+        assert_eq!(
+            h_override.effective_protection_mode,
+            HostProtectionMode::Standard
+        );
 
         // Unclassified legacy hosts show up in suggestions wizard
         let h_legacy_cn = store
@@ -4191,13 +4341,22 @@ mod tests {
             })
             .unwrap();
         assert_eq!(h_legacy_cn.effective_environment, HostEnvironment::Unknown);
-        assert_eq!(h_legacy_ambig.effective_environment, HostEnvironment::Unknown);
+        assert_eq!(
+            h_legacy_ambig.effective_environment,
+            HostEnvironment::Unknown
+        );
 
         let suggestions = store.list_unclassified_hosts_with_suggestions().unwrap();
         assert_eq!(suggestions.len(), 2);
-        let s_cn = suggestions.iter().find(|s| s.host_id == h_legacy_cn.id).unwrap();
+        let s_cn = suggestions
+            .iter()
+            .find(|s| s.host_id == h_legacy_cn.id)
+            .unwrap();
         assert_eq!(s_cn.suggested_environment, HostEnvironment::Prod);
-        let s_ambig = suggestions.iter().find(|s| s.host_id == h_legacy_ambig.id).unwrap();
+        let s_ambig = suggestions
+            .iter()
+            .find(|s| s.host_id == h_legacy_ambig.id)
+            .unwrap();
         assert_eq!(s_ambig.suggested_environment, HostEnvironment::Unknown);
 
         // Batch confirm removes both from unclassified list
@@ -4216,9 +4375,17 @@ mod tests {
             ])
             .unwrap();
         assert_eq!(count, 2);
-        assert!(store.list_unclassified_hosts_with_suggestions().unwrap().is_empty());
+        assert!(
+            store
+                .list_unclassified_hosts_with_suggestions()
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
-            store.get_host(&h_legacy_cn.id).unwrap().effective_protection_mode,
+            store
+                .get_host(&h_legacy_cn.id)
+                .unwrap()
+                .effective_protection_mode,
             HostProtectionMode::Guarded
         );
 
@@ -4248,14 +4415,23 @@ mod tests {
             );
         }
 
-        for good_addr in ["example.com", "10.0.0.1", "[::1]", "[2001:db8::1]", "2001:db8::1"] {
+        for good_addr in [
+            "example.com",
+            "10.0.0.1",
+            "[::1]",
+            "[2001:db8::1]",
+            "2001:db8::1",
+        ] {
             let res = store.save_host(&HostInput {
                 label: format!("ok-{good_addr}"),
                 address: good_addr.into(),
                 port: 22,
                 ..Default::default()
             });
-            assert!(res.is_ok(), "expected valid address={good_addr:?} to succeed");
+            assert!(
+                res.is_ok(),
+                "expected valid address={good_addr:?} to succeed"
+            );
         }
         let _ = fs::remove_dir_all(&dir);
     }
@@ -4380,26 +4556,42 @@ mod tests {
         // Assert constant query counts for list calls (would be 102, 51, 21 with N+1!)
         let (q_list_hosts, hosts) = store.count_sql_queries(|| store.list_hosts().unwrap());
         assert_eq!(hosts.len(), 100);
-        assert_eq!(q_list_hosts, 3, "list_hosts must execute exactly 3 queries (groups, hosts, batched host_tags)");
+        assert_eq!(
+            q_list_hosts, 3,
+            "list_hosts must execute exactly 3 queries (groups, hosts, batched host_tags)"
+        );
 
-        let (q_list_snippets, snippets) = store.count_sql_queries(|| store.list_snippets().unwrap());
+        let (q_list_snippets, snippets) =
+            store.count_sql_queries(|| store.list_snippets().unwrap());
         assert_eq!(snippets.len(), 50);
-        assert_eq!(q_list_snippets, 2, "list_snippets must execute exactly 2 queries (snippets, batched snippet_tags)");
+        assert_eq!(
+            q_list_snippets, 2,
+            "list_snippets must execute exactly 2 queries (snippets, batched snippet_tags)"
+        );
 
         let (q_list_chains, chains) = store.count_sql_queries(|| store.list_host_chains().unwrap());
         assert_eq!(chains.len(), 20);
-        assert_eq!(q_list_chains, 2, "list_host_chains must execute exactly 2 queries (chains, batched hops)");
+        assert_eq!(
+            q_list_chains, 2,
+            "list_host_chains must execute exactly 2 queries (chains, batched hops)"
+        );
 
         // Assert O(1) indexed queries for point lookups
         let (q_get_ungrouped, h_ungrouped) =
             store.count_sql_queries(|| store.get_host(&host_ids[1]).unwrap());
         assert_eq!(h_ungrouped.id, host_ids[1]);
-        assert_eq!(q_get_ungrouped, 2, "get_host (ungrouped) must execute 2 queries (host + tags)");
+        assert_eq!(
+            q_get_ungrouped, 2,
+            "get_host (ungrouped) must execute 2 queries (host + tags)"
+        );
 
         let (q_get_grouped, h_grouped) =
             store.count_sql_queries(|| store.get_host(&host_ids[0]).unwrap());
         assert_eq!(h_grouped.effective_environment, HostEnvironment::Prod);
-        assert_eq!(h_grouped.effective_protection_mode, HostProtectionMode::StrictReadonly);
+        assert_eq!(
+            h_grouped.effective_protection_mode,
+            HostProtectionMode::StrictReadonly
+        );
         assert!(
             q_get_grouped <= 5,
             "get_host (3-level group) must only walk ancestors, got {q_get_grouped} queries"
@@ -4408,21 +4600,26 @@ mod tests {
         let (q_get_snippet, snip) =
             store.count_sql_queries(|| store.get_snippet(&snippet_ids[0]).unwrap().unwrap());
         assert_eq!(snip.id, snippet_ids[0]);
-        assert_eq!(q_get_snippet, 2, "get_snippet must execute 2 queries (snippet + tags)");
+        assert_eq!(
+            q_get_snippet, 2,
+            "get_snippet must execute 2 queries (snippet + tags)"
+        );
 
         let (q_get_chain, chain) =
             store.count_sql_queries(|| store.get_host_chain(&chain_ids[0]).unwrap());
         assert_eq!(chain.id, chain_ids[0]);
         assert_eq!(chain.hop_host_ids.len(), 3);
-        assert_eq!(q_get_chain, 2, "get_host_chain must execute 2 queries (chain + hops)");
+        assert_eq!(
+            q_get_chain, 2,
+            "get_host_chain must execute 2 queries (chain + hops)"
+        );
 
         let (q_get_ident, ident) =
             store.count_sql_queries(|| store.get_identity(&identity_ids[0]).unwrap());
         assert_eq!(ident.id, identity_ids[0]);
         assert_eq!(q_get_ident, 1, "get_identity must execute 1 query");
 
-        let (q_favs, favs) =
-            store.count_sql_queries(|| store.list_favorite_host_labels().unwrap());
+        let (q_favs, favs) = store.count_sql_queries(|| store.list_favorite_host_labels().unwrap());
         assert_eq!(favs.len(), 5);
         assert_eq!(q_favs, 1, "list_favorite_host_labels must execute 1 query");
 
@@ -4510,7 +4707,10 @@ mod tests {
         let listed_hosts = store.list_hosts().unwrap();
         let listed_h1 = listed_hosts.iter().find(|h| h.id == h1.id).unwrap();
         assert_eq!(listed_h1.tags, vec!["alpha", "middle", "zeta"]);
-        assert_eq!(store.get_host(&h1.id).unwrap().tags, vec!["alpha", "middle", "zeta"]);
+        assert_eq!(
+            store.get_host(&h1.id).unwrap().tags,
+            vec!["alpha", "middle", "zeta"]
+        );
 
         // Favorite host labels: only favorites, sorted case-insensitively
         let favs = store.list_favorite_host_labels().unwrap();
@@ -4538,7 +4738,10 @@ mod tests {
             store.get_snippet(&snip.id).unwrap().unwrap().tags,
             vec!["ci", "ops", "prod"]
         );
-        assert_eq!(store.list_snippets().unwrap()[0].tags, vec!["ci", "ops", "prod"]);
+        assert_eq!(
+            store.list_snippets().unwrap()[0].tags,
+            vec!["ci", "ops", "prod"]
+        );
 
         // Host chain hop ordering (ORDER BY seq ASC, independent of host_id lexicographical order)
         let expected_hops = vec![h3.id.clone(), h1.id.clone(), h2.id.clone()];
@@ -4546,8 +4749,14 @@ mod tests {
             .save_host_chain(None, "custom-hop-order", &expected_hops)
             .unwrap();
         assert_eq!(chain.hop_host_ids, expected_hops);
-        assert_eq!(store.get_host_chain(&chain.id).unwrap().hop_host_ids, expected_hops);
-        assert_eq!(store.list_host_chains().unwrap()[0].hop_host_ids, expected_hops);
+        assert_eq!(
+            store.get_host_chain(&chain.id).unwrap().hop_host_ids,
+            expected_hops
+        );
+        assert_eq!(
+            store.list_host_chains().unwrap()[0].hop_host_ids,
+            expected_hops
+        );
 
         // Cycle safety when walking ancestors on corrupted/cyclic DB rows
         let g1 = store

@@ -247,8 +247,8 @@ fn detect_trigger_with_end(buf: &[u8]) -> Option<(TrzszTrigger, usize)> {
     } else {
         format!(":{unique_raw}")
     };
-    let remote_is_windows = unique_id == ":1"
-        || (unique_id.len() == 14 && unique_id.ends_with("10"));
+    let remote_is_windows =
+        unique_id == ":1" || (unique_id.len() == 14 && unique_id.ends_with("10"));
 
     // Consume trailing `\r\n` or `\n`
     let mut next_idx = after_start + line_end + 1;
@@ -281,11 +281,16 @@ fn is_semver_like(s: &str) -> bool {
 /// Encode bytes with RFC 1950 zlib + standard Base64 (exact match with `trzsz` `encodeBuffer`).
 pub fn encode_buffer(data: &[u8]) -> FlipResult<String> {
     let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
-    enc.write_all(data)
-        .map_err(|e| FlipError::Io(std::io::Error::other(format!("trzsz zlib encode failed: {e}"))))?;
-    let compressed = enc
-        .finish()
-        .map_err(|e| FlipError::Io(std::io::Error::other(format!("trzsz zlib finish failed: {e}"))))?;
+    enc.write_all(data).map_err(|e| {
+        FlipError::Io(std::io::Error::other(format!(
+            "trzsz zlib encode failed: {e}"
+        )))
+    })?;
+    let compressed = enc.finish().map_err(|e| {
+        FlipError::Io(std::io::Error::other(format!(
+            "trzsz zlib finish failed: {e}"
+        )))
+    })?;
     Ok(BASE64.encode(&compressed))
 }
 
@@ -402,7 +407,9 @@ pub fn unescape_binary_data(data: &[u8], codes: &[[u8; 3]]) -> Vec<u8> {
     let mut i = 0;
     while i < data.len() {
         if i + 1 < data.len()
-            && let Some(entry) = codes.iter().find(|c| c[1] == data[i] && c[2] == data[i + 1])
+            && let Some(entry) = codes
+                .iter()
+                .find(|c| c[1] == data[i] && c[2] == data[i + 1])
         {
             out.push(entry[0]);
             i += 2;
@@ -447,7 +454,10 @@ pub fn collect_upload_entries(
         if meta.file_type().is_symlink() {
             // Resolve symlink target only for explicit top-level user pick
             let target_meta = fs::metadata(root).map_err(|e| {
-                FlipError::NotFound(format!("cannot read symlink target {}: {e}", root.display()))
+                FlipError::NotFound(format!(
+                    "cannot read symlink target {}: {e}",
+                    root.display()
+                ))
             })?;
             if target_meta.is_dir() && !allow_directory {
                 return Err(FlipError::InvalidArgument(format!(
@@ -836,12 +846,13 @@ where
         message: Option<String>,
     ) {
         // Throttle mid-file transferring ticks to <= ~16 Hz while always emitting start/end/state changes.
-        if state == "transferring" && bytes_done > 0 && bytes_done < bytes_total {
-            if let Some(prev) = self.last_progress_emit
-                && prev.elapsed() < Duration::from_millis(60)
-            {
-                return;
-            }
+        if state == "transferring"
+            && bytes_done > 0
+            && bytes_done < bytes_total
+            && let Some(prev) = self.last_progress_emit
+            && prev.elapsed() < Duration::from_millis(60)
+        {
+            return;
         }
         self.last_progress_emit = Some(Instant::now());
         (self.progress)(TrzszProgressEvent {
@@ -1030,7 +1041,15 @@ where
     pub async fn send_cancel(&mut self, remote_is_windows: bool) -> FlipResult<()> {
         let _ = self.send_action(false, remote_is_windows).await;
         self.drain_trailing_junk(Duration::from_millis(120)).await;
-        self.emit_progress("cancelled", 0, 0, "", 0, 0, Some("Transfer cancelled".into()));
+        self.emit_progress(
+            "cancelled",
+            0,
+            0,
+            "",
+            0,
+            0,
+            Some("Transfer cancelled".into()),
+        );
         Ok(())
     }
 
@@ -1267,15 +1286,7 @@ where
 
             let mut received: u64 = 0;
             let mut hasher = md5::Context::new();
-            self.emit_progress(
-                "transferring",
-                idx + 1,
-                total,
-                &display_name,
-                0,
-                size,
-                None,
-            );
+            self.emit_progress("transferring", idx + 1, total, &display_name, 0, size, None);
 
             while received < size {
                 let chunk = self.recv_data_chunk(cfg.binary, &escape_codes).await?;
@@ -1299,8 +1310,7 @@ where
             let digest: [u8; 16] = hasher.finalize().into();
             let expected_md5 = self.recv_binary("MD5", false).await?;
             if expected_md5.as_slice() != digest.as_slice() {
-                if fs::symlink_metadata(&local_path).is_ok_and(|m| m.is_file())
-                {
+                if fs::symlink_metadata(&local_path).is_ok_and(|m| m.is_file()) {
                     let _ = fs::remove_file(&local_path);
                 }
                 let msg = format!("MD5 verification failed for '{display_name}'");
@@ -1342,7 +1352,10 @@ mod tests {
         assert_eq!(trailing, b"#EXTRA");
 
         // Same unique_id replayed in scrollback must be ignored
-        assert!(det.feed(b"::TRZSZ:TRANSFER:S:1.1.8:1700000000123\n").is_none());
+        assert!(
+            det.feed(b"::TRZSZ:TRANSFER:S:1.1.8:1700000000123\n")
+                .is_none()
+        );
 
         // Windows marker (`:1` or 14-char ending in `10`)
         let (w, _) = det
@@ -1406,7 +1419,13 @@ mod tests {
             // Send CFG
             let cfg = serde_json::json!({ "lang": "py", "binary": false, "bufsize": 16384 });
             s2c_tx
-                .send(format!("#CFG:{}\n", encode_buffer(cfg.to_string().as_bytes()).unwrap()).into_bytes())
+                .send(
+                    format!(
+                        "#CFG:{}\n",
+                        encode_buffer(cfg.to_string().as_bytes()).unwrap()
+                    )
+                    .into_bytes(),
+                )
                 .unwrap();
 
             // Receive NUM -> SUCC
@@ -1425,7 +1444,9 @@ mod tests {
             // Receive SIZE -> SUCC
             let size_line = srv_buf.read_line(Duration::from_secs(5)).await.unwrap();
             let total_sz: usize = size_line[6..].parse().unwrap();
-            s2c_tx.send(format!("#SUCC:{total_sz}\n").into_bytes()).unwrap();
+            s2c_tx
+                .send(format!("#SUCC:{total_sz}\n").into_bytes())
+                .unwrap();
 
             // Receive DATA chunks -> SUCC
             let mut got = Vec::new();
@@ -1461,7 +1482,9 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             false,
             move |bytes| {
-                c2s_tx.send(bytes).map_err(|e| FlipError::Storage(e.to_string()))
+                c2s_tx
+                    .send(bytes)
+                    .map_err(|e| FlipError::Storage(e.to_string()))
             },
             |ev| progress_states.push(ev.state),
         );
@@ -1491,11 +1514,20 @@ mod tests {
                 "escape_chars": esc,
             });
             s2c_tx2
-                .send(format!("#CFG:{}\n", encode_buffer(cfg.to_string().as_bytes()).unwrap()).into_bytes())
+                .send(
+                    format!(
+                        "#CFG:{}\n",
+                        encode_buffer(cfg.to_string().as_bytes()).unwrap()
+                    )
+                    .into_bytes(),
+                )
                 .unwrap();
 
             s2c_tx2.send(b"#NUM:1\n".to_vec()).unwrap();
-            assert_eq!(srv_buf.read_line(Duration::from_secs(5)).await.unwrap(), "#SUCC:1");
+            assert_eq!(
+                srv_buf.read_line(Duration::from_secs(5)).await.unwrap(),
+                "#SUCC:1"
+            );
 
             s2c_tx2
                 .send(format!("#NAME:{}\n", encode_buffer(b"dl.bin").unwrap()).into_bytes())
@@ -1529,7 +1561,10 @@ mod tests {
                 .send(format!("#MD5:{}\n", encode_buffer(&digest).unwrap()).into_bytes())
                 .unwrap();
             let md5_ack = srv_buf.read_line(Duration::from_secs(5)).await.unwrap();
-            assert_eq!(decode_buffer(&md5_ack[6..]).unwrap().as_slice(), digest.as_slice());
+            assert_eq!(
+                decode_buffer(&md5_ack[6..]).unwrap().as_slice(),
+                digest.as_slice()
+            );
 
             let exit_line = srv_buf.read_line(Duration::from_secs(5)).await.unwrap();
             assert!(exit_line.starts_with("#EXIT:"));
@@ -1543,7 +1578,9 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             false,
             move |bytes| {
-                c2s_tx2.send(bytes).map_err(|e| FlipError::Storage(e.to_string()))
+                c2s_tx2
+                    .send(bytes)
+                    .map_err(|e| FlipError::Storage(e.to_string()))
             },
             |_| {},
         );
@@ -1644,7 +1681,11 @@ mod tests {
             s2c_rx,
             Arc::new(AtomicBool::new(false)),
             false,
-            move |bytes| c2s_tx.send(bytes).map_err(|e| FlipError::Storage(e.to_string())),
+            move |bytes| {
+                c2s_tx
+                    .send(bytes)
+                    .map_err(|e| FlipError::Storage(e.to_string()))
+            },
             |_| {},
         );
         let result = client.run_download(save_dir, false).await;
@@ -1666,8 +1707,8 @@ mod tests {
 
         // 1. Dangling symlink with overwrite: false must not create target outside save_dir
         symlink(
-            &outside_dir.join("dangling_target.txt"),
-            &save_dir.join("dangling_link"),
+            outside_dir.join("dangling_target.txt"),
+            save_dir.join("dangling_link"),
         )
         .unwrap();
         let saved_dangling = run_mock_download(
@@ -1692,10 +1733,14 @@ mod tests {
         );
 
         // 2. Existing symlink with overwrite: true must not overwrite outside target
-        fs::write(outside_dir.join("existing_target.txt"), "ORIGINAL_SAFE_CONTENT").unwrap();
+        fs::write(
+            outside_dir.join("existing_target.txt"),
+            "ORIGINAL_SAFE_CONTENT",
+        )
+        .unwrap();
         symlink(
-            &outside_dir.join("existing_target.txt"),
-            &save_dir.join("existing_link"),
+            outside_dir.join("existing_target.txt"),
+            save_dir.join("existing_link"),
         )
         .unwrap();
         let saved_existing_link = run_mock_download(
@@ -1802,7 +1847,7 @@ mod tests {
             assert!(ack1.starts_with("#SUCC:"));
 
             // Place an intermediate symlink `pkg/sub -> outside_dir`
-            symlink(&outside_dir_clone, &save_dir_clone.join("pkg").join("sub")).unwrap();
+            symlink(&outside_dir_clone, save_dir_clone.join("pkg").join("sub")).unwrap();
 
             // Entry 2: attempt to write `pkg/sub/escape.txt` through the symlink
             let file_meta = serde_json::json!({
@@ -1829,7 +1874,11 @@ mod tests {
             s2c_rx,
             Arc::new(AtomicBool::new(false)),
             false,
-            move |bytes| c2s_tx.send(bytes).map_err(|e| FlipError::Storage(e.to_string())),
+            move |bytes| {
+                c2s_tx
+                    .send(bytes)
+                    .map_err(|e| FlipError::Storage(e.to_string()))
+            },
             |_| {},
         );
         let err = client.run_download(&save_dir, false).await.unwrap_err();
@@ -1935,7 +1984,11 @@ mod tests {
             s2c_rx2,
             Arc::new(AtomicBool::new(false)),
             false,
-            move |bytes| c2s_tx2.send(bytes).map_err(|e| FlipError::Storage(e.to_string())),
+            move |bytes| {
+                c2s_tx2
+                    .send(bytes)
+                    .map_err(|e| FlipError::Storage(e.to_string()))
+            },
             |_| {},
         );
         let err2 = client2.run_download(&save_dir, false).await.unwrap_err();
@@ -1958,7 +2011,8 @@ mod tests {
     async fn download_succeeds_when_save_dir_has_symlinked_parent() {
         use std::os::unix::fs::symlink;
 
-        let root = std::env::temp_dir().join(format!("flip-trzsz-symlink-parent-{}", new_uuid_v7()));
+        let root =
+            std::env::temp_dir().join(format!("flip-trzsz-symlink-parent-{}", new_uuid_v7()));
         let real_parent = root.join("real_parent");
         let real_save = real_parent.join("downloads");
         fs::create_dir_all(&real_save).unwrap();

@@ -116,14 +116,16 @@ pub fn builtin_cluster_presets() -> Vec<BuiltInClusterPreset> {
             id: "docker_ps".into(),
             label: "Docker Containers".into(),
             command: "docker ps -a --format '{{json .}}'".into(),
-            description: "Machine-readable Docker container list with health/exit anomaly flags".into(),
+            description: "Machine-readable Docker container list with health/exit anomaly flags"
+                .into(),
             lens: Some(ClusterLensKind::DockerPs),
         },
         BuiltInClusterPreset {
             id: "kubectl_pods".into(),
             label: "K8s Pods".into(),
             command: "kubectl get pods -A -o json".into(),
-            description: "Machine-readable Kubernetes pod status, readiness, and restart counts".into(),
+            description: "Machine-readable Kubernetes pod status, readiness, and restart counts"
+                .into(),
             lens: Some(ClusterLensKind::KubectlPods),
         },
         BuiltInClusterPreset {
@@ -172,7 +174,8 @@ pub fn builtin_cluster_presets() -> Vec<BuiltInClusterPreset> {
             id: "helm_releases".into(),
             label: "Helm Releases".into(),
             command: "helm list -A -o json".into(),
-            description: "Machine-readable Helm release list highlighting failed/pending charts".into(),
+            description: "Machine-readable Helm release list highlighting failed/pending charts"
+                .into(),
             lens: Some(ClusterLensKind::HelmReleases),
         },
         BuiltInClusterPreset {
@@ -252,7 +255,10 @@ fn format_kib_human(kib: u64) -> String {
     }
 }
 
-type ParsedHostResult = Option<(Vec<StructuredColumn>, Vec<(StructuredRowSeverity, Option<String>, Vec<String>)>)>;
+type ParsedHostResult = Option<(
+    Vec<StructuredColumn>,
+    Vec<(StructuredRowSeverity, Option<String>, Vec<String>)>,
+)>;
 
 fn parse_df_output(stdout: &str) -> ParsedHostResult {
     let raw_lines: Vec<&str> = stdout
@@ -306,9 +312,9 @@ fn parse_df_output(stdout: &str) -> ParsedHostResult {
         if tokens.len() < min_cols {
             continue;
         }
-        let pct_idx = tokens.iter().position(|t| {
-            t.ends_with('%') && t[..t.len().saturating_sub(1)].parse::<u8>().is_ok()
-        });
+        let pct_idx = tokens
+            .iter()
+            .position(|t| t.ends_with('%') && t[..t.len().saturating_sub(1)].parse::<u8>().is_ok());
         let Some(pidx) = pct_idx else {
             continue;
         };
@@ -343,7 +349,10 @@ fn parse_df_output(stdout: &str) -> ParsedHostResult {
         let total_tok = tokens[pidx - 3];
         let used_tok = tokens[pidx - 2];
         let avail_tok = tokens[pidx - 1];
-        let pct_val = tokens[pidx].trim_end_matches('%').parse::<u8>().unwrap_or(0);
+        let pct_val = tokens[pidx]
+            .trim_end_matches('%')
+            .parse::<u8>()
+            .unwrap_or(0);
 
         let fmt_sz = |tok: &str| {
             if is_kib_blocks {
@@ -402,12 +411,18 @@ fn docker_severity(state: &str, status: &str) -> (StructuredRowSeverity, Option<
     {
         (
             StructuredRowSeverity::Danger,
-            Some(format!("Container status: {}", if status.is_empty() { state } else { status })),
+            Some(format!(
+                "Container status: {}",
+                if status.is_empty() { state } else { status }
+            )),
         )
     } else if st_l == "paused" || st_l == "created" || status_l.contains("starting") {
         (
             StructuredRowSeverity::Warn,
-            Some(format!("Container state: {}", if status.is_empty() { state } else { status })),
+            Some(format!(
+                "Container state: {}",
+                if status.is_empty() { state } else { status }
+            )),
         )
     } else {
         (StructuredRowSeverity::Normal, None)
@@ -601,7 +616,9 @@ fn parse_docker_ps_output(stdout: &str) -> ParsedHostResult {
     Some((columns, rows))
 }
 
-fn parse_kubectl_pod_object(pod: &Value) -> Option<(StructuredRowSeverity, Option<String>, Vec<String>)> {
+fn parse_kubectl_pod_object(
+    pod: &Value,
+) -> Option<(StructuredRowSeverity, Option<String>, Vec<String>)> {
     let meta = pod.get("metadata")?;
     let name = meta.get("name")?.as_str()?;
     let ns = meta
@@ -660,9 +677,7 @@ fn parse_kubectl_pod_object(pod: &Value) -> Option<(StructuredRowSeverity, Optio
     let effective_status = waiting_reason.as_deref().unwrap_or(phase);
     let ready_str = format!("{ready_c}/{total_c}");
 
-    let (sev, reason) = if waiting_reason.is_some()
-        || matches!(phase, "Failed" | "Unknown")
-    {
+    let (sev, reason) = if waiting_reason.is_some() || matches!(phase, "Failed" | "Unknown") {
         (
             StructuredRowSeverity::Danger,
             Some(format!("Pod {ns}/{name} in {effective_status}")),
@@ -670,7 +685,9 @@ fn parse_kubectl_pod_object(pod: &Value) -> Option<(StructuredRowSeverity, Optio
     } else if phase == "Pending" || (phase == "Running" && total_c > 0 && ready_c < total_c) {
         (
             StructuredRowSeverity::Warn,
-            Some(format!("Pod {ns}/{name} {effective_status} ({ready_str} ready)")),
+            Some(format!(
+                "Pod {ns}/{name} {effective_status} ({ready_str} ready)"
+            )),
         )
     } else if restarts >= 5 {
         (
@@ -752,7 +769,10 @@ fn parse_kubectl_output(stdout: &str, expect_pods: bool) -> ParsedHostResult {
             let k = item.get("kind").and_then(|v| v.as_str()).unwrap_or(kind);
             let meta = item.get("metadata").unwrap_or(&Value::Null);
             let name = meta.get("name").and_then(|v| v.as_str()).unwrap_or("-");
-            let ns = meta.get("namespace").and_then(|v| v.as_str()).unwrap_or("-");
+            let ns = meta
+                .get("namespace")
+                .and_then(|v| v.as_str())
+                .unwrap_or("-");
             let created = meta
                 .get("creationTimestamp")
                 .and_then(|v| v.as_str())
@@ -805,13 +825,21 @@ fn parse_kubectl_output(stdout: &str, expect_pods: bool) -> ParsedHostResult {
             .iter()
             .map(|(_, s, e)| safe_cell(slice_column(line, *s, *e)))
             .collect();
-        let st = status_idx.and_then(|i| cells.get(i)).map(String::as_str).unwrap_or("");
-        let rdy = ready_idx.and_then(|i| cells.get(i)).map(String::as_str).unwrap_or("");
+        let st = status_idx
+            .and_then(|i| cells.get(i))
+            .map(String::as_str)
+            .unwrap_or("");
+        let rdy = ready_idx
+            .and_then(|i| cells.get(i))
+            .map(String::as_str)
+            .unwrap_or("");
         let nm = cells.get(name_idx).map(String::as_str).unwrap_or("");
 
         let (sev, reason) = if !st.is_empty()
-            && !matches!(st, "Running" | "Completed" | "Succeeded" | "Ready" | "Active" | "Bound")
-        {
+            && !matches!(
+                st,
+                "Running" | "Completed" | "Succeeded" | "Ready" | "Active" | "Bound"
+            ) {
             let level = if st.contains("CrashLoop")
                 || st.contains("Error")
                 || st.contains("Failed")
@@ -828,7 +856,10 @@ fn parse_kubectl_output(stdout: &str, expect_pods: bool) -> ParsedHostResult {
             && a != b
             && st == "Running"
         {
-            (StructuredRowSeverity::Warn, Some(format!("{nm}: Ready {rdy}")))
+            (
+                StructuredRowSeverity::Warn,
+                Some(format!("{nm}: Ready {rdy}")),
+            )
         } else {
             (StructuredRowSeverity::Normal, None)
         };
@@ -842,9 +873,15 @@ fn systemctl_severity(active: &str, sub: &str) -> (StructuredRowSeverity, Option
     let a = active.to_ascii_lowercase();
     let s = sub.to_ascii_lowercase();
     if a == "failed" || s == "failed" {
-        (StructuredRowSeverity::Danger, Some(format!("Service {a}/{s}")))
+        (
+            StructuredRowSeverity::Danger,
+            Some(format!("Service {a}/{s}")),
+        )
     } else if matches!(a.as_str(), "activating" | "deactivating" | "reloading") {
-        (StructuredRowSeverity::Warn, Some(format!("Service {a}/{s}")))
+        (
+            StructuredRowSeverity::Warn,
+            Some(format!("Service {a}/{s}")),
+        )
     } else if a == "inactive" {
         (StructuredRowSeverity::Muted, None)
     } else {
@@ -909,9 +946,7 @@ fn parse_systemctl_output(stdout: &str) -> ParsedHostResult {
             break;
         }
         // Strip leading failure bullet (`●`, `×`, `*`)
-        let clean = t
-            .trim_start_matches(['●', '×', '*', ' '])
-            .trim_start();
+        let clean = t.trim_start_matches(['●', '×', '*', ' ']).trim_start();
         let parts: Vec<&str> = clean.split_whitespace().collect();
         if parts.len() < 4 {
             continue;
@@ -1082,7 +1117,8 @@ fn parse_free_output(stdout: &str) -> ParsedHostResult {
                 safe_cell(used),
                 safe_cell(free),
                 safe_cell(avail),
-                pct.map(|p| format!("{p:.1}%")).unwrap_or_else(|| "-".into()),
+                pct.map(|p| format!("{p:.1}%"))
+                    .unwrap_or_else(|| "-".into()),
             ],
         ));
     }
@@ -1141,7 +1177,10 @@ fn parse_ps_output(stdout: &str) -> ParsedHostResult {
             let stat = segs[7];
             let cpu_v = cpu_s.parse::<f64>().unwrap_or(0.0);
             let (sev, reason) = if stat.starts_with('Z') {
-                (StructuredRowSeverity::Danger, Some(format!("Zombie process PID {pid}")))
+                (
+                    StructuredRowSeverity::Danger,
+                    Some(format!("Zombie process PID {pid}")),
+                )
             } else if cpu_v >= 90.0 {
                 (
                     StructuredRowSeverity::Warn,
@@ -1262,7 +1301,11 @@ fn parse_json_auto_output(stdout: &str) -> ParsedHostResult {
         }
     } else {
         // Try strict NDJSON lines of JSON objects
-        let lines: Vec<&str> = trimmed.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        let lines: Vec<&str> = trimmed
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
         if lines.len() < 2 {
             return None;
         }
@@ -1390,14 +1433,38 @@ fn parse_journalctl_output(stdout: &str) -> ParsedHostResult {
                 .unwrap_or("-");
             let prio_num = obj
                 .get("PRIORITY")
-                .and_then(|p| p.as_str().and_then(|s| s.parse::<u8>().ok()).or_else(|| p.as_u64().map(|n| n as u8)))
+                .and_then(|p| {
+                    p.as_str()
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .or_else(|| p.as_u64().map(|n| n as u8))
+                })
                 .unwrap_or(6);
             let (level_label, sev, reason) = match prio_num {
-                0 => ("EMERG", StructuredRowSeverity::Danger, Some(format!("{unit}: EMERG"))),
-                1 => ("ALERT", StructuredRowSeverity::Danger, Some(format!("{unit}: ALERT"))),
-                2 => ("CRIT", StructuredRowSeverity::Danger, Some(format!("{unit}: CRIT"))),
-                3 => ("ERR", StructuredRowSeverity::Danger, Some(format!("{unit}: ERR"))),
-                4 => ("WARNING", StructuredRowSeverity::Warn, Some(format!("{unit}: WARNING"))),
+                0 => (
+                    "EMERG",
+                    StructuredRowSeverity::Danger,
+                    Some(format!("{unit}: EMERG")),
+                ),
+                1 => (
+                    "ALERT",
+                    StructuredRowSeverity::Danger,
+                    Some(format!("{unit}: ALERT")),
+                ),
+                2 => (
+                    "CRIT",
+                    StructuredRowSeverity::Danger,
+                    Some(format!("{unit}: CRIT")),
+                ),
+                3 => (
+                    "ERR",
+                    StructuredRowSeverity::Danger,
+                    Some(format!("{unit}: ERR")),
+                ),
+                4 => (
+                    "WARNING",
+                    StructuredRowSeverity::Warn,
+                    Some(format!("{unit}: WARNING")),
+                ),
                 5 => ("NOTICE", StructuredRowSeverity::Normal, None),
                 6 => ("INFO", StructuredRowSeverity::Normal, None),
                 _ => ("DEBUG", StructuredRowSeverity::Muted, None),
@@ -1411,7 +1478,12 @@ fn parse_journalctl_output(stdout: &str) -> ParsedHostResult {
             rows.push((
                 sev,
                 reason,
-                vec![safe_cell(&ts_raw), safe_cell(unit), level_label.into(), safe_cell(&msg)],
+                vec![
+                    safe_cell(&ts_raw),
+                    safe_cell(unit),
+                    level_label.into(),
+                    safe_cell(&msg),
+                ],
             ));
         }
         if !rows.is_empty() {
@@ -1454,16 +1526,29 @@ fn parse_journalctl_output(stdout: &str) -> ParsedHostResult {
             || msg_upper.contains("ERR:")
             || msg_upper.contains("FAILED")
         {
-            ("ERR", StructuredRowSeverity::Danger, Some(format!("{unit}: error log")))
+            (
+                "ERR",
+                StructuredRowSeverity::Danger,
+                Some(format!("{unit}: error log")),
+            )
         } else if msg_upper.contains("WARN") {
-            ("WARNING", StructuredRowSeverity::Warn, Some(format!("{unit}: warning log")))
+            (
+                "WARNING",
+                StructuredRowSeverity::Warn,
+                Some(format!("{unit}: warning log")),
+            )
         } else {
             ("INFO", StructuredRowSeverity::Normal, None)
         };
         rows.push((
             sev,
             reason,
-            vec![safe_cell(&ts), safe_cell(unit), level.into(), safe_cell(msg)],
+            vec![
+                safe_cell(&ts),
+                safe_cell(unit),
+                level.into(),
+                safe_cell(msg),
+            ],
         ));
     }
     if rows.is_empty() {
@@ -1626,7 +1711,11 @@ fn parse_git_status_output(stdout: &str) -> ParsedHostResult {
                 Some(format!("Modified in index & worktree ({xy}): {path}")),
             )
         };
-        porcelain_rows.push((sev, reason, vec![xy.trim().to_string(), area.into(), safe_cell(path)]));
+        porcelain_rows.push((
+            sev,
+            reason,
+            vec![xy.trim().to_string(), area.into(), safe_cell(path)],
+        ));
     }
     if looks_porcelain && !porcelain_rows.is_empty() {
         return Some((columns, porcelain_rows));
@@ -1649,7 +1738,11 @@ fn parse_git_status_output(stdout: &str) -> ParsedHostResult {
         } else if t.starts_with("Untracked files:") {
             section = "untracked";
             continue;
-        } else if t.starts_with('(') || t.starts_with("On branch ") || t.starts_with("Your branch ") || t.starts_with("no changes added") {
+        } else if t.starts_with('(')
+            || t.starts_with("On branch ")
+            || t.starts_with("Your branch ")
+            || t.starts_with("no changes added")
+        {
             continue;
         }
         if section.is_empty() {
@@ -1682,7 +1775,11 @@ fn parse_git_status_output(stdout: &str) -> ParsedHostResult {
                     Some(format!("{section} {st}: {p}")),
                 )
             };
-            rows.push((sev, reason, vec![safe_cell(st), section.into(), safe_cell(p)]));
+            rows.push((
+                sev,
+                reason,
+                vec![safe_cell(st), section.into(), safe_cell(p)],
+            ));
         }
     }
     if rows.is_empty() {
@@ -1692,10 +1789,7 @@ fn parse_git_status_output(stdout: &str) -> ParsedHostResult {
 }
 
 fn parse_git_log_output(stdout: &str) -> ParsedHostResult {
-    let lines: Vec<&str> = stdout
-        .lines()
-        .map(|l| l.trim_end_matches('\r'))
-        .collect();
+    let lines: Vec<&str> = stdout.lines().map(|l| l.trim_end_matches('\r')).collect();
     if lines.iter().all(|l| l.trim().is_empty()) {
         return None;
     }
@@ -1714,28 +1808,29 @@ fn parse_git_log_output(stdout: &str) -> ParsedHostResult {
         let mut cur_date = String::new();
         let mut cur_subject = String::new();
 
-        let flush = |hash: &mut Option<String>,
-                     author: &mut String,
-                     date: &mut String,
-                     subject: &mut String,
-                     out: &mut Vec<(StructuredRowSeverity, Option<String>, Vec<String>)>| {
-            if let Some(h) = hash.take() {
-                let short_h: String = h.chars().take(10).collect();
-                out.push((
-                    StructuredRowSeverity::Normal,
-                    None,
-                    vec![
-                        safe_cell(&short_h),
-                        safe_cell(author),
-                        safe_cell(date),
-                        safe_cell(subject),
-                    ],
-                ));
-                author.clear();
-                date.clear();
-                subject.clear();
-            }
-        };
+        let flush =
+            |hash: &mut Option<String>,
+             author: &mut String,
+             date: &mut String,
+             subject: &mut String,
+             out: &mut Vec<(StructuredRowSeverity, Option<String>, Vec<String>)>| {
+                if let Some(h) = hash.take() {
+                    let short_h: String = h.chars().take(10).collect();
+                    out.push((
+                        StructuredRowSeverity::Normal,
+                        None,
+                        vec![
+                            safe_cell(&short_h),
+                            safe_cell(author),
+                            safe_cell(date),
+                            safe_cell(subject),
+                        ],
+                    ));
+                    author.clear();
+                    date.clear();
+                    subject.clear();
+                }
+            };
 
         for &line in &lines {
             if let Some(rest) = line.strip_prefix("commit ") {
@@ -1744,7 +1839,13 @@ fn parse_git_log_output(stdout: &str) -> ParsedHostResult {
                     if rows.len() >= MAX_ROWS_PER_HOST {
                         break;
                     }
-                    flush(&mut cur_hash, &mut cur_author, &mut cur_date, &mut cur_subject, &mut rows);
+                    flush(
+                        &mut cur_hash,
+                        &mut cur_author,
+                        &mut cur_date,
+                        &mut cur_subject,
+                        &mut rows,
+                    );
                     cur_hash = Some(tok.to_string());
                     continue;
                 }
@@ -1756,11 +1857,20 @@ fn parse_git_log_output(stdout: &str) -> ParsedHostResult {
                 cur_author = a.trim().to_string();
             } else if let Some(d) = line.strip_prefix("Date:") {
                 cur_date = d.trim().to_string();
-            } else if cur_subject.is_empty() && !line.trim().is_empty() && !line.starts_with("Merge:") {
+            } else if cur_subject.is_empty()
+                && !line.trim().is_empty()
+                && !line.starts_with("Merge:")
+            {
                 cur_subject = line.trim().to_string();
             }
         }
-        flush(&mut cur_hash, &mut cur_author, &mut cur_date, &mut cur_subject, &mut rows);
+        flush(
+            &mut cur_hash,
+            &mut cur_author,
+            &mut cur_date,
+            &mut cur_subject,
+            &mut rows,
+        );
         if !rows.is_empty() {
             return Some((columns, rows));
         }
@@ -1775,9 +1885,7 @@ fn parse_git_log_output(stdout: &str) -> ParsedHostResult {
         .filter(|l| !l.is_empty())
         .take(MAX_ROWS_PER_HOST)
     {
-        let Some((h, subj)) = line.split_once(char::is_whitespace) else {
-            return None;
-        };
+        let (h, subj) = line.split_once(char::is_whitespace)?;
         if !(7..=40).contains(&h.len()) || !h.chars().all(|c| c.is_ascii_hexdigit()) {
             return None;
         }
@@ -1919,7 +2027,10 @@ fn parse_helm_list_output(stdout: &str) -> ParsedHostResult {
                 .unwrap_or_else(|| "-".into());
             let status = obj.get("status").and_then(Value::as_str).unwrap_or("-");
             let chart = obj.get("chart").and_then(Value::as_str).unwrap_or("-");
-            let app_ver = obj.get("app_version").and_then(Value::as_str).unwrap_or("-");
+            let app_ver = obj
+                .get("app_version")
+                .and_then(Value::as_str)
+                .unwrap_or("-");
             let (sev, reason) = classify_helm_status(name, status);
             rows.push((
                 sev,
@@ -2022,7 +2133,6 @@ fn parse_network_diag_output(stdout: &str) -> ParsedHostResult {
                 && let Some((_, rhs)) = t.split_once('=')
             {
                 let vals: Vec<&str> = rhs
-                    .trim()
                     .split_whitespace()
                     .next()
                     .unwrap_or("")
@@ -2077,7 +2187,10 @@ fn parse_network_diag_output(stdout: &str) -> ParsedHostResult {
     }
 
     // 2. `dig` ANSWER SECTION + HEADER status parser
-    if trimmed.contains(";; ->>HEADER<<-") || trimmed.contains(";; ANSWER SECTION:") || trimmed.contains("timed out") {
+    if trimmed.contains(";; ->>HEADER<<-")
+        || trimmed.contains(";; ANSWER SECTION:")
+        || trimmed.contains("timed out")
+    {
         let columns = vec![
             col("name", "Name", false),
             col("ttl", "TTL", true),
@@ -2092,12 +2205,7 @@ fn parse_network_diag_output(stdout: &str) -> ParsedHostResult {
             if t.contains("status:")
                 && let Some((_, rest)) = t.split_once("status:")
             {
-                status = rest
-                    .split(',')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
+                status = rest.split(',').next().unwrap_or("").trim().to_string();
             }
             if t == ";; ANSWER SECTION:" {
                 in_answer = true;
@@ -2191,10 +2299,11 @@ fn parse_git_diff_output(stdout: &str) -> ParsedHostResult {
     let mut cur: Option<FileAcc> = None;
 
     let flush_cur = |cur: &mut Option<FileAcc>, files: &mut Vec<FileAcc>| {
-        if let Some(f) = cur.take() {
-            if !f.path.is_empty() && files.len() < MAX_ROWS_PER_HOST {
-                files.push(f);
-            }
+        if let Some(f) = cur.take()
+            && !f.path.is_empty()
+            && files.len() < MAX_ROWS_PER_HOST
+        {
+            files.push(f);
         }
     };
 
@@ -2230,10 +2339,10 @@ fn parse_git_diff_output(stdout: &str) -> ParsedHostResult {
                     hunks: 0,
                     in_hunk: false,
                 });
-            } else if rest.trim() == "/dev/null" {
-                if let Some(ref mut c) = cur {
-                    c.status = "added".into();
-                }
+            } else if rest.trim() == "/dev/null"
+                && let Some(ref mut c) = cur
+            {
+                c.status = "added".into();
             }
             continue;
         }
@@ -2447,7 +2556,12 @@ pub fn parse_cluster_results_structured_with_custom(
     {
         let anomaly_row_count = rows
             .iter()
-            .filter(|r| matches!(r.severity, StructuredRowSeverity::Warn | StructuredRowSeverity::Danger))
+            .filter(|r| {
+                matches!(
+                    r.severity,
+                    StructuredRowSeverity::Warn | StructuredRowSeverity::Danger
+                )
+            })
             .count();
         let title = if lens == ClusterLensKind::Custom
             && let Some(rule) = active_custom
@@ -2473,7 +2587,11 @@ pub fn parse_cluster_results_structured_with_custom(
         return (ClusterParseStatus::SkippedIncomplete, None);
     }
 
-    if detected_lens.is_some() || active_custom.is_some() || any_non_empty_complete || fallback_host_count > 0 {
+    if detected_lens.is_some()
+        || active_custom.is_some()
+        || any_non_empty_complete
+        || fallback_host_count > 0
+    {
         return (ClusterParseStatus::FallbackRaw, None);
     }
 
@@ -2545,7 +2663,9 @@ pub fn parse_single_command_lens_with_custom(
             parse_single_host_with_custom_rule(rule, redacted_output),
         )
     } else {
-        if let Some(json_parsed) = parse_single_host_for_lens(ClusterLensKind::JsonDocument, redacted_output) {
+        if let Some(json_parsed) =
+            parse_single_host_for_lens(ClusterLensKind::JsonDocument, redacted_output)
+        {
             (
                 ClusterLensKind::JsonDocument,
                 ClusterLensKind::JsonDocument.title().to_string(),
@@ -2586,7 +2706,12 @@ pub fn parse_single_command_lens_with_custom(
             .collect();
         let anomaly_row_count = rows
             .iter()
-            .filter(|r| matches!(r.severity, StructuredRowSeverity::Warn | StructuredRowSeverity::Danger))
+            .filter(|r| {
+                matches!(
+                    r.severity,
+                    StructuredRowSeverity::Warn | StructuredRowSeverity::Danger
+                )
+            })
             .count();
         let table = StructuredTable {
             lens: target_lens,
@@ -2608,10 +2733,7 @@ pub fn parse_single_command_lens_with_custom(
 /// sanitization (`=`, `+`, `-`, `@`, `\t`, `\r`) on every cell.
 pub fn export_single_table_csv(table: &StructuredTable) -> String {
     let mut lines: Vec<String> = Vec::with_capacity(table.rows.len() + 1);
-    let mut header: Vec<String> = vec![
-        sanitize_csv_cell("Severity"),
-        sanitize_csv_cell("Anomaly"),
-    ];
+    let mut header: Vec<String> = vec![sanitize_csv_cell("Severity"), sanitize_csv_cell("Anomaly")];
     for col in &table.columns {
         header.push(sanitize_csv_cell(&col.label));
     }
@@ -2736,7 +2858,12 @@ mod tests {
     use super::*;
     use crate::cluster::ClusterChannelUsed;
 
-    fn mk_host_result(label: &str, status: ClusterHostStatus, truncated: bool, stdout: &str) -> ClusterHostResult {
+    fn mk_host_result(
+        label: &str,
+        status: ClusterHostStatus,
+        truncated: bool,
+        stdout: &str,
+    ) -> ClusterHostResult {
         ClusterHostResult {
             index: 0,
             target_key: format!("host:{label}"),
@@ -2746,7 +2873,11 @@ mod tests {
             environment: HostEnvironment::Prod,
             status,
             channel_used: ClusterChannelUsed::Exec,
-            exit_code: if status == ClusterHostStatus::Succeeded { Some(0) } else { Some(1) },
+            exit_code: if status == ClusterHostStatus::Succeeded {
+                Some(0)
+            } else {
+                Some(1)
+            },
             exit_signal: None,
             stdout: stdout.into(),
             stderr: String::new(),
@@ -2775,7 +2906,10 @@ tmpfs              4096000   4055040     40960      99% /run
         let (status, table_opt) = parse_cluster_results_structured("df -Pk", &mut results);
         assert_eq!(status, ClusterParseStatus::Parsed);
         assert_eq!(results[0].parse_status, ClusterParseStatus::Parsed);
-        assert_eq!(results[1].parse_status, ClusterParseStatus::SkippedIncomplete);
+        assert_eq!(
+            results[1].parse_status,
+            ClusterParseStatus::SkippedIncomplete
+        );
 
         let table = table_opt.expect("structured table");
         assert_eq!(table.parsed_host_count, 1);
@@ -2793,8 +2927,14 @@ tmpfs              4096000   4055040     40960      99% /run
 {\"ID\":\"abc1234567890000\",\"Names\":\"api\",\"Image\":\"nginx:1.25\",\"State\":\"running\",\"Status\":\"Up 2 hours (healthy)\",\"Ports\":\"80/tcp\"}
 {\"ID\":\"def9876543210000\",\"Names\":\"worker\",\"Image\":\"app:v2\",\"State\":\"exited\",\"Status\":\"Exited (137) 3 minutes ago\",\"Ports\":\"\"}
 ";
-        let mut res = vec![mk_host_result("app-01", ClusterHostStatus::Succeeded, false, ndjson)];
-        let (st, tbl) = parse_cluster_results_structured("docker ps -a --format '{{json .}}'", &mut res);
+        let mut res = vec![mk_host_result(
+            "app-01",
+            ClusterHostStatus::Succeeded,
+            false,
+            ndjson,
+        )];
+        let (st, tbl) =
+            parse_cluster_results_structured("docker ps -a --format '{{json .}}'", &mut res);
         assert_eq!(st, ClusterParseStatus::Parsed);
         let tbl = tbl.unwrap();
         assert_eq!(tbl.rows.len(), 2);
@@ -2824,8 +2964,14 @@ tmpfs              4096000   4055040     40960      99% /run
                 }
             ]
         }"#;
-        let mut kres = vec![mk_host_result("k8s-cp", ClusterHostStatus::Succeeded, false, k8s)];
-        let (kst, ktbl) = parse_cluster_results_structured("kubectl get pods -A -o json", &mut kres);
+        let mut kres = vec![mk_host_result(
+            "k8s-cp",
+            ClusterHostStatus::Succeeded,
+            false,
+            k8s,
+        )];
+        let (kst, ktbl) =
+            parse_cluster_results_structured("kubectl get pods -A -o json", &mut kres);
         assert_eq!(kst, ClusterParseStatus::Parsed);
         let ktbl = ktbl.unwrap();
         assert_eq!(ktbl.rows.len(), 2);
@@ -2856,12 +3002,20 @@ root         1  0.0  0.1 169316 11200 ?        Ss   Dec01   0:12 /sbin/init spla
 app       4242 95.3  4.2 512000 42000 ?        R    10:00   5:12 python3 /opt/app/worker.py --threads 8
 app       9999  0.0  0.0      0     0 ?        Z    10:05   0:00 [defunct] <defunct>
 ";
-        let mut res = vec![mk_host_result("srv-01", ClusterHostStatus::Succeeded, false, ps_out)];
+        let mut res = vec![mk_host_result(
+            "srv-01",
+            ClusterHostStatus::Succeeded,
+            false,
+            ps_out,
+        )];
         let (st, tbl) = parse_cluster_results_structured("ps aux", &mut res);
         assert_eq!(st, ClusterParseStatus::Parsed);
         let tbl = tbl.unwrap();
         assert_eq!(tbl.rows.len(), 3);
-        assert_eq!(tbl.rows[1].cells[5], "python3 /opt/app/worker.py --threads 8");
+        assert_eq!(
+            tbl.rows[1].cells[5],
+            "python3 /opt/app/worker.py --threads 8"
+        );
         assert_eq!(tbl.rows[1].severity, StructuredRowSeverity::Warn);
         assert_eq!(tbl.rows[2].severity, StructuredRowSeverity::Danger);
     }
@@ -2919,21 +3073,37 @@ app       9999  0.0  0.0      0     0 ?        Z    10:05   0:00 [defunct] <defu
     fn parser_edge_cases_utf8_docker_id_free_wide_and_ss_without_netid() {
         // 1. Docker JSON with multi-byte UTF-8 ID must never panic on char boundary
         let utf8_docker = "{\"ID\":\"容器编号一二三四五六七八九十\",\"Names\":\"cn-app\",\"Image\":\"nginx\",\"State\":\"running\",\"Status\":\"Up 1m\",\"Ports\":\"\"}";
-        let mut dres = vec![mk_host_result("cn-01", ClusterHostStatus::Succeeded, false, utf8_docker)];
-        let (dst, dtbl) = parse_cluster_results_structured("docker ps --format '{{json .}}'", &mut dres);
+        let mut dres = vec![mk_host_result(
+            "cn-01",
+            ClusterHostStatus::Succeeded,
+            false,
+            utf8_docker,
+        )];
+        let (dst, dtbl) =
+            parse_cluster_results_structured("docker ps --format '{{json .}}'", &mut dres);
         assert_eq!(dst, ClusterParseStatus::Parsed);
         assert_eq!(dtbl.unwrap().rows[0].cells[5].chars().count(), 12);
 
         // 2. `ss -ulnp` without Netid column should report `-` rather than mislabeling as `tcp`
         let ss_udp = "State   Recv-Q Send-Q Local Address:Port Peer Address:Port Process\nUNCONN  0      0      0.0.0.0:53         0.0.0.0:*         users:((\"dnsmasq\",pid=99,fd=4))\n";
-        let mut sres = vec![mk_host_result("dns-01", ClusterHostStatus::Succeeded, false, ss_udp)];
+        let mut sres = vec![mk_host_result(
+            "dns-01",
+            ClusterHostStatus::Succeeded,
+            false,
+            ss_udp,
+        )];
         let (sst, stbl) = parse_cluster_results_structured("ss -ulnp", &mut sres);
         assert_eq!(sst, ClusterParseStatus::Parsed);
         assert_eq!(stbl.unwrap().rows[0].cells[0], "-");
 
         // 3. `free -w` splits buffers and cache into two columns, shifting `available` to index 7
         let free_w = "              total        used        free      shared     buffers       cache   available\nMem:          16000        4000        8000         100         500        3500       11500\n";
-        let mut fres = vec![mk_host_result("mem-01", ClusterHostStatus::Succeeded, false, free_w)];
+        let mut fres = vec![mk_host_result(
+            "mem-01",
+            ClusterHostStatus::Succeeded,
+            false,
+            free_w,
+        )];
         let (fst, ftbl) = parse_cluster_results_structured("free -w", &mut fres);
         assert_eq!(fst, ClusterParseStatus::Parsed);
         assert_eq!(ftbl.unwrap().rows[0].cells[4], "11500");
@@ -2971,12 +3141,20 @@ app       9999  0.0  0.0      0     0 ?        Z    10:05   0:00 [defunct] <defu
 
         // 3. Auto JSON lens + CSV formula neutralization
         let json_out = "[{\"service\":\"=cmd|' /C calc'!A0\",\"status\":\"ok\",\"port\":8080}]";
-        let (jst, jtbl) = parse_single_command_lens("curl -s http://localhost/health | jq .", json_out, Some(0), false);
+        let (jst, jtbl) = parse_single_command_lens(
+            "curl -s http://localhost/health | jq .",
+            json_out,
+            Some(0),
+            false,
+        );
         assert_eq!(jst, ClusterParseStatus::Parsed);
         let jtbl = jtbl.unwrap();
         assert_eq!(jtbl.lens, ClusterLensKind::JsonDocument);
         let csv = export_single_table_csv(&jtbl);
         assert!(csv.contains("'=cmd|' /C calc'!A0"));
-        assert!(!csv.starts_with("Host,"), "single-pane CSV omits Host column");
+        assert!(
+            !csv.starts_with("Host,"),
+            "single-pane CSV omits Host column"
+        );
     }
 }

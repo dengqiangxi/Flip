@@ -1,7 +1,6 @@
 #[allow(unused_imports)]
 use super::*;
 
-
 // =========================================================================
 // M2 CRUD: Hosts, Groups, Identities, SSH Keys, Known Hosts, Chains, Snippets
 // =========================================================================
@@ -84,7 +83,9 @@ pub fn batch_update_host_governance_cmd(
 }
 
 #[tauri::command]
-pub fn list_identities(state: State<'_, AppState>) -> Result<Vec<IdentityRecord>, FlipErrorPayload> {
+pub fn list_identities(
+    state: State<'_, AppState>,
+) -> Result<Vec<IdentityRecord>, FlipErrorPayload> {
     state.store.list_identities().map_err(map_err)
 }
 
@@ -136,7 +137,9 @@ pub fn delete_ssh_key(id: String, state: State<'_, AppState>) -> Result<(), Flip
 }
 
 #[tauri::command]
-pub fn list_known_hosts(state: State<'_, AppState>) -> Result<Vec<KnownHostRecord>, FlipErrorPayload> {
+pub fn list_known_hosts(
+    state: State<'_, AppState>,
+) -> Result<Vec<KnownHostRecord>, FlipErrorPayload> {
     let sys_path = default_system_known_hosts_path();
     list_combined_known_hosts(&state.store, sys_path.as_deref()).map_err(map_err)
 }
@@ -153,7 +156,9 @@ pub fn delete_known_host(id: String, state: State<'_, AppState>) -> Result<(), F
 }
 
 #[tauri::command]
-pub fn list_host_chains(state: State<'_, AppState>) -> Result<Vec<HostChainRecord>, FlipErrorPayload> {
+pub fn list_host_chains(
+    state: State<'_, AppState>,
+) -> Result<Vec<HostChainRecord>, FlipErrorPayload> {
     state.store.list_host_chains().map_err(map_err)
 }
 
@@ -246,7 +251,6 @@ pub async fn apply_ssh_config_import_cmd(
     .map_err(|e| FlipError::Io(std::io::Error::other(e.to_string())).to_payload())?
     .map_err(map_err)
 }
-
 
 #[tauri::command]
 pub fn preview_putty_import_cmd(
@@ -385,7 +389,6 @@ pub fn expand_snippet_preview_cmd(
     }
 }
 
-
 #[tauri::command]
 pub async fn list_ssh_agents_cmd() -> Result<Vec<SshAgentOption>, FlipErrorPayload> {
     tauri::async_runtime::spawn_blocking(discover_ssh_agents)
@@ -400,7 +403,6 @@ pub fn list_ssh_certificate_summaries_cmd(
     let certs = state.store.list_all_ssh_certificates().map_err(map_err)?;
     Ok(certs.iter().map(summarize_certificate).collect())
 }
-
 
 #[tauri::command]
 pub fn apply_group_defaults_to_members_cmd(
@@ -424,7 +426,6 @@ pub fn apply_group_defaults_to_members_cmd(
         )
         .map_err(map_err)
 }
-
 
 #[tauri::command]
 pub fn preview_termius_csv_import_cmd(
@@ -508,7 +509,6 @@ pub fn batch_update_host_tags_cmd(
         .map_err(map_err)
 }
 
-
 #[tauri::command]
 pub fn get_ops_knowledge_cmd(
     scope_type: String,
@@ -516,7 +516,10 @@ pub fn get_ops_knowledge_cmd(
     state: State<'_, AppState>,
 ) -> Result<Option<OpsKnowledgeRecord>, FlipErrorPayload> {
     let st = OpsKnowledgeScopeType::parse(&scope_type).map_err(map_err)?;
-    state.store.get_ops_knowledge(st, &scope_id).map_err(map_err)
+    state
+        .store
+        .get_ops_knowledge(st, &scope_id)
+        .map_err(map_err)
 }
 
 #[tauri::command]
@@ -550,4 +553,3 @@ pub fn resolve_host_ops_knowledge_cmd(
         .resolve_host_ops_knowledge(&host_id)
         .map_err(map_err)
 }
-

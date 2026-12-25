@@ -21,16 +21,19 @@ impl SessionManager {
         let cols = req.cols.clamp(2, 1000);
         let rows = req.rows.clamp(1, 500);
 
-        let initial_tmux_binding = req.tmux_attach.as_ref().map(|ta| crate::tmux::TmuxSessionBinding {
-            session_name: ta.session_name.clone(),
-            session_id: ta.session_id.clone(),
-            socket_name: ta.socket_name.clone(),
-            read_only: ta.read_only,
-            identity: ta.expected_identity.clone(),
-            post_exit_state: crate::tmux::TmuxPostExitState::Active,
-            post_exit_detail: None,
-            tmux_version: ta.tmux_version.map(|(ma, mi)| format!("tmux {ma}.{mi}")),
-        });
+        let initial_tmux_binding =
+            req.tmux_attach
+                .as_ref()
+                .map(|ta| crate::tmux::TmuxSessionBinding {
+                    session_name: ta.session_name.clone(),
+                    session_id: ta.session_id.clone(),
+                    socket_name: ta.socket_name.clone(),
+                    read_only: ta.read_only,
+                    identity: ta.expected_identity.clone(),
+                    post_exit_state: crate::tmux::TmuxPostExitState::Active,
+                    post_exit_detail: None,
+                    tmux_version: ta.tmux_version.map(|(ma, mi)| format!("tmux {ma}.{mi}")),
+                });
 
         let initial_si_status = if req.tmux_attach.is_some() {
             ShellIntegrationStatus::Disabled
@@ -141,7 +144,15 @@ impl SessionManager {
             let _ = self.start_recording(&session_id, None, None);
         }
 
-        self.spawn_ssh_task(store, Arc::clone(&rt), input_rx, resize_rx, cancel, 1, false);
+        self.spawn_ssh_task(
+            store,
+            Arc::clone(&rt),
+            input_rx,
+            resize_rx,
+            cancel,
+            1,
+            false,
+        );
         Ok(rt.info.lock().unwrap().clone())
     }
 
@@ -403,7 +414,9 @@ impl SessionManager {
                     {
                         Ok(connected) => {
                             let active_lease = connected.pool_lease.clone();
-                            if is_superseded() || rt.info.lock().unwrap().state == SessionState::Closed {
+                            if is_superseded()
+                                || rt.info.lock().unwrap().state == SessionState::Closed
+                            {
                                 if let Some(l) = active_lease {
                                     l.release_now();
                                 } else {
@@ -573,7 +586,8 @@ impl SessionManager {
                                             ta.expected_identity = Some(identity);
                                             ta.tmux_version = version;
                                             ta.create_if_missing = false;
-                                            ta.intent = crate::tmux::TmuxAttachIntent::AutoReconnect;
+                                            ta.intent =
+                                                crate::tmux::TmuxAttachIntent::AutoReconnect;
                                         }
                                         let cur_state = probe_rt.info.lock().unwrap().state;
                                         if cur_state == SessionState::Running {
@@ -591,7 +605,9 @@ impl SessionManager {
                                 });
                             }
 
-                            if !is_tmux_attached && init_si_status == ShellIntegrationStatus::Unsupported {
+                            if !is_tmux_attached
+                                && init_si_status == ShellIntegrationStatus::Unsupported
+                            {
                                 emit_shell_event(
                                     &shell_events_tx,
                                     &rt,
@@ -651,7 +667,8 @@ impl SessionManager {
                             let mut init_probe_tail: Vec<u8> = Vec::with_capacity(32);
                             let mut saw_bracketed_paste = false;
                             let mut suppress_bootstrap_echo = false;
-                            let mut suppress_bootstrap_deadline: Option<tokio::time::Instant> = None;
+                            let mut suppress_bootstrap_deadline: Option<tokio::time::Instant> =
+                                None;
                             let mut suppress_bootstrap_buf: Vec<u8> = Vec::new();
                             let mut suppress_bootstrap_tail: Vec<u8> = Vec::with_capacity(32);
                             let mut suppress_bootstrap_overflowed = false;
@@ -682,7 +699,9 @@ impl SessionManager {
                                         }
                                         offset = end;
                                     }
-                                    writer_rt.input_queued_bytes.fetch_sub(len, Ordering::AcqRel);
+                                    writer_rt
+                                        .input_queued_bytes
+                                        .fetch_sub(len, Ordering::AcqRel);
                                     writer_rt
                                         .metrics
                                         .bytes_in
@@ -1433,8 +1452,12 @@ impl SessionManager {
 
                             // Emit terminal state reset sequence on disconnect (§6.4)
                             push_batched_output(&rt, &shell_events_tx, DISCONNECT_RESET_SEQ).await;
-                            let _ = tokio::time::timeout(Duration::from_millis(500), ch_write.close()).await;
-                            if let Some(l) = deferred_pool_lease.take().or_else(|| active_lease.clone()) {
+                            let _ =
+                                tokio::time::timeout(Duration::from_millis(500), ch_write.close())
+                                    .await;
+                            if let Some(l) =
+                                deferred_pool_lease.take().or_else(|| active_lease.clone())
+                            {
                                 if unexpected_drop {
                                     l.invalidate_transport();
                                 }
@@ -1454,7 +1477,9 @@ impl SessionManager {
                                 }
                             }
 
-                            if is_superseded() || rt.info.lock().unwrap().state == SessionState::Closed {
+                            if is_superseded()
+                                || rt.info.lock().unwrap().state == SessionState::Closed
+                            {
                                 return;
                             }
 
@@ -1604,7 +1629,9 @@ impl SessionManager {
                             }
                         }
                         Err(err) => {
-                            if is_superseded() || rt.info.lock().unwrap().state == SessionState::Closed {
+                            if is_superseded()
+                                || rt.info.lock().unwrap().state == SessionState::Closed
+                            {
                                 return;
                             }
 
@@ -1613,7 +1640,8 @@ impl SessionManager {
                             let tmux_allows_auto_retry = match &req.tmux_attach {
                                 None => true,
                                 Some(ta) => ta.expected_identity.as_ref().is_some_and(|exp| {
-                                    exp.identity_strength == crate::tmux::TmuxIdentityStrength::Strong
+                                    exp.identity_strength
+                                        == crate::tmux::TmuxIdentityStrength::Strong
                                 }),
                             };
                             if auto_reconnect
@@ -1709,8 +1737,6 @@ impl SessionManager {
             }
         });
     }
-
-
 }
 
 /// Returns true once remote SSH output indicates the shell has finished startup banners (`Last login`,

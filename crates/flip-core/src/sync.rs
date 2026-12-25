@@ -57,8 +57,12 @@ fn expand_tilde(path: &str) -> PathBuf {
 }
 
 fn sha256_file(path: &Path) -> FlipResult<(String, u64)> {
-    let data = fs::read(path)
-        .map_err(|e| FlipError::Storage(format!("failed to read sync bundle {}: {e}", path.display())))?;
+    let data = fs::read(path).map_err(|e| {
+        FlipError::Storage(format!(
+            "failed to read sync bundle {}: {e}",
+            path.display()
+        ))
+    })?;
     let len = data.len() as u64;
     let mut h = Sha256::new();
     h.update(&data);
@@ -101,8 +105,7 @@ fn load_sync_passphrase(store: &Store, explicit: Option<&str>) -> FlipResult<Str
         .get_secret(ICLOUD_SYNC_PASSPHRASE_SECRET)?
         .ok_or_else(|| {
             FlipError::InvalidArgument(
-                "iCloud sync passphrase is not configured yet (set a sync passphrase first)"
-                    .into(),
+                "iCloud sync passphrase is not configured yet (set a sync passphrase first)".into(),
             )
         })?;
     String::from_utf8(raw.to_vec())
@@ -112,8 +115,11 @@ fn load_sync_passphrase(store: &Store, explicit: Option<&str>) -> FlipResult<Str
 pub fn inspect_icloud_sync(store: &Store) -> FlipResult<IcloudSyncStatus> {
     let cfg = store.get_settings()?.icloud_sync;
     let folder = expand_tilde(&cfg.folder_path);
-    let icloud_root = dirs::home_dir()
-        .map(|h| h.join("Library").join("Mobile Documents").join("com~apple~CloudDocs"));
+    let icloud_root = dirs::home_dir().map(|h| {
+        h.join("Library")
+            .join("Mobile Documents")
+            .join("com~apple~CloudDocs")
+    });
     let icloud_drive_available = icloud_root.as_ref().map(|p| p.is_dir()).unwrap_or(false);
     let bundle_path = folder.join(SYNC_BUNDLE_FILENAME);
     let (remote_bundle_exists, remote_bundle_bytes, remote_bundle_sha256, remote_updated_at) =
@@ -161,8 +167,12 @@ pub fn icloud_sync_push(
 ) -> FlipResult<IcloudSyncReport> {
     let cfg = store.get_settings()?.icloud_sync;
     let folder = expand_tilde(&cfg.folder_path);
-    fs::create_dir_all(&folder)
-        .map_err(|e| FlipError::Storage(format!("failed to create iCloud sync folder {}: {e}", folder.display())))?;
+    fs::create_dir_all(&folder).map_err(|e| {
+        FlipError::Storage(format!(
+            "failed to create iCloud sync folder {}: {e}",
+            folder.display()
+        ))
+    })?;
 
     let pass = load_sync_passphrase(store, passphrase_override)?;
     let dest = folder.join(SYNC_BUNDLE_FILENAME);
@@ -430,7 +440,10 @@ mod tests {
             Some("super-secret-icloud-sync-pass-2035"),
         )
         .unwrap();
-        assert_eq!(validation.format_version, crate::bundle::BUNDLE_FORMAT_VERSION_V2);
+        assert_eq!(
+            validation.format_version,
+            crate::bundle::BUNDLE_FORMAT_VERSION_V2
+        );
         assert!(validation.encrypted);
         assert!(validation.authenticated);
 
@@ -450,7 +463,11 @@ mod tests {
         let sync_b_del = icloud_sync_now(&store_b, &mac_b_dir, None).unwrap();
         assert_eq!(sync_b_del.direction, "merged");
         assert!(
-            !store_b.list_hosts().unwrap().iter().any(|h| h.label == "prod-web-01"),
+            !store_b
+                .list_hosts()
+                .unwrap()
+                .iter()
+                .any(|h| h.label == "prod-web-01"),
             "deleted host resurrected on Mac B during sync!"
         );
 
@@ -475,11 +492,9 @@ mod tests {
             Some("super-secret-icloud-sync-pass-2035"),
         )
         .unwrap();
-        let v1_val = crate::bundle::validate_bundle(
-            &v1_path,
-            Some("super-secret-icloud-sync-pass-2035"),
-        )
-        .unwrap();
+        let v1_val =
+            crate::bundle::validate_bundle(&v1_path, Some("super-secret-icloud-sync-pass-2035"))
+                .unwrap();
         assert_eq!(v1_val.format_version, crate::bundle::BUNDLE_FORMAT_VERSION);
         let pull_v1 = icloud_sync_pull(&store_b, &mac_b_dir, None).unwrap();
         assert_eq!(pull_v1.direction, "pulled");

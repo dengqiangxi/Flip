@@ -131,14 +131,11 @@ impl McpClientPolicy {
         self.allowed_host_ids = clean_id_list(std::mem::take(&mut self.allowed_host_ids));
         self.denied_group_ids = clean_id_list(std::mem::take(&mut self.denied_group_ids));
         self.denied_host_ids = clean_id_list(std::mem::take(&mut self.denied_host_ids));
-        self.group_overrides
-            .retain(|k, _| !k.trim().is_empty());
-        self.host_overrides
-            .retain(|k, _| !k.trim().is_empty());
+        self.group_overrides.retain(|k, _| !k.trim().is_empty());
+        self.host_overrides.retain(|k, _| !k.trim().is_empty());
         self.auto_approve_group_ids =
             clean_id_list(std::mem::take(&mut self.auto_approve_group_ids));
-        self.auto_approve_host_ids =
-            clean_id_list(std::mem::take(&mut self.auto_approve_host_ids));
+        self.auto_approve_host_ids = clean_id_list(std::mem::take(&mut self.auto_approve_host_ids));
     }
 
     pub fn apply_patch(&mut self, patch: McpClientPolicyPatch) {
@@ -511,8 +508,8 @@ impl Store {
         explicit_policy: Option<&McpClientPolicy>,
     ) -> FlipResult<McpClientRecord> {
         let now = now_iso_utc();
-        let scopes_json = serde_json::to_string(scopes)
-            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let scopes_json =
+            serde_json::to_string(scopes).map_err(|e| FlipError::Storage(e.to_string()))?;
         let existing = self.get_active_mcp_client_by_fingerprint(fingerprint)?;
         let (final_policy, final_corrupted, update_policy_col) = match explicit_policy {
             Some(p) => {
@@ -525,8 +522,8 @@ impl Store {
                 None => (McpClientPolicy::default(), false, true),
             },
         };
-        let policy_json = serde_json::to_string(&final_policy)
-            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let policy_json =
+            serde_json::to_string(&final_policy).map_err(|e| FlipError::Storage(e.to_string()))?;
         let id = existing.map(|c| c.id).unwrap_or_else(new_uuid_v7);
         {
             let conn = self.conn_lock();
@@ -577,8 +574,8 @@ impl Store {
     ) -> FlipResult<McpClientRecord> {
         let mut normalized = policy.clone();
         normalized.normalize();
-        let policy_json = serde_json::to_string(&normalized)
-            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let policy_json =
+            serde_json::to_string(&normalized).map_err(|e| FlipError::Storage(e.to_string()))?;
         {
             let conn = self.conn_lock();
             let changed = conn
@@ -622,8 +619,8 @@ impl Store {
     }
 
     pub fn update_mcp_client_scopes(&self, client_id: &str, scopes: &[String]) -> FlipResult<()> {
-        let scopes_json = serde_json::to_string(scopes)
-            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let scopes_json =
+            serde_json::to_string(scopes).map_err(|e| FlipError::Storage(e.to_string()))?;
         let conn = self.conn_lock();
         conn.execute(
             "UPDATE mcp_clients SET scopes_json = ?1 WHERE id = ?2",
@@ -695,31 +692,32 @@ impl Store {
 
         // Enforce strict privacy skeleton (P1-5): zero target details, zero change stats, zero
         // rollback/verify pointers when private session is involved.
-        let (safe_summary, target_hosts, change_stats, rollback_id, pending_verify_ids) =
-            if entry.private_session {
-                (
-                    "[PRIVATE SESSION REDACTED]".to_string(),
-                    Vec::new(),
-                    None,
-                    None,
-                    Vec::new(),
-                )
+        let (safe_summary, target_hosts, change_stats, rollback_id, pending_verify_ids) = if entry
+            .private_session
+        {
+            (
+                "[PRIVATE SESSION REDACTED]".to_string(),
+                Vec::new(),
+                None,
+                None,
+                Vec::new(),
+            )
+        } else {
+            let summary = if entry.params_summary.len() <= super::MAX_AUDIT_ALLOWLIST_SUMMARY_BYTES
+                && entry.params_summary.starts_with('{')
+            {
+                crate::redact::redact_text(&entry.params_summary, &[]).redacted_text
             } else {
-                let summary = if entry.params_summary.len() <= super::MAX_AUDIT_ALLOWLIST_SUMMARY_BYTES
-                    && entry.params_summary.starts_with('{')
-                {
-                    crate::redact::redact_text(&entry.params_summary, &[]).redacted_text
-                } else {
-                    super::redact_audit_summary(&entry.params_summary)
-                };
-                (
-                    summary,
-                    entry.target_hosts,
-                    entry.change_stats,
-                    entry.rollback_id,
-                    entry.pending_verify_ids,
-                )
+                super::redact_audit_summary(&entry.params_summary)
             };
+            (
+                summary,
+                entry.target_hosts,
+                entry.change_stats,
+                entry.rollback_id,
+                entry.pending_verify_ids,
+            )
+        };
 
         let target_hosts_json = if target_hosts.is_empty() {
             None
@@ -730,9 +728,9 @@ impl Store {
             )
         };
         let change_stats_json = match &change_stats {
-            Some(cs) => Some(
-                serde_json::to_string(cs).map_err(|e| FlipError::Storage(e.to_string()))?,
-            ),
+            Some(cs) => {
+                Some(serde_json::to_string(cs).map_err(|e| FlipError::Storage(e.to_string()))?)
+            }
             None => None,
         };
         let pending_verify_ids_json = if pending_verify_ids.is_empty() {
@@ -995,9 +993,7 @@ impl Store {
                 let lower = url.to_ascii_lowercase();
                 let https_ok = lower.starts_with("https://")
                     && url.len() > "https://".len()
-                    && !url
-                        .chars()
-                        .any(|c| c.is_whitespace() || c.is_control());
+                    && !url.chars().any(|c| c.is_whitespace() || c.is_control());
                 let ok = https_ok || super::is_strict_loopback_http_url(url);
                 if !ok {
                     return Err(FlipError::InvalidArgument(
@@ -1085,7 +1081,11 @@ impl Store {
     pub fn delete_mcp_server(&self, id: &str) -> FlipResult<()> {
         let conn = self.conn_lock();
         let name: Option<String> = conn
-            .query_row("SELECT name FROM mcp_servers WHERE id = ?1", params![id], |r| r.get(0))
+            .query_row(
+                "SELECT name FROM mcp_servers WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
             .optional()
             .map_err(|e| FlipError::Storage(e.to_string()))?;
         let deleted = conn

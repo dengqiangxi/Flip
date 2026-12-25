@@ -15,6 +15,8 @@ use russh_sftp::protocol::{FileAttributes, OpenFlags, SftpHandle, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
+use crate::cluster::custom_lens::CustomLensRule;
+use crate::cluster::structured::export_single_table_csv;
 use crate::discovery::{ContainerExecRequest, build_container_exec_command};
 use crate::error::{FlipError, FlipErrorPayload, FlipResult};
 use crate::mosh::{MoshConnectRequest, build_mosh_launch_spec};
@@ -24,8 +26,6 @@ use crate::recording::{
     AsyncSessionRecorder, SessionLogRecord, SessionRecorder, delete_session_log,
 };
 use crate::serial::{SerialConnectRequest, open_serial_port};
-use crate::cluster::custom_lens::CustomLensRule;
-use crate::cluster::structured::export_single_table_csv;
 use crate::shell_integration::osc::{
     CommandBlock, CommandBlockDetail, CoreOscTracker, DeferredOscItem, ProgramStatusKind,
     ShellEvent, ShellIntegrationStatus,
@@ -51,16 +51,15 @@ use crate::trzsz::{
     TrzszClient, TrzszDetector, TrzszMode, TrzszProgressEvent, TrzszTransferRequest, TrzszTrigger,
 };
 
-
 mod aux_preview;
 mod ssh_runner;
-mod types;
 #[cfg(test)]
 mod tests;
+mod types;
 
-pub use types::*;
 use aux_preview::*;
 use ssh_runner::*;
+pub use types::*;
 
 /// Read-only auxiliary SFTP channel bound strictly to a single `(session_id, ssh_conn_epoch)` (v0.6.1 P1-02 / P1-04 / P2-01).
 struct EphemeralAuxSftp {
@@ -114,6 +113,7 @@ impl Drop for RawHandleGuard {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum SessionTransport {
     Local {
         master: Mutex<Box<dyn MasterPty + Send>>,
@@ -139,8 +139,6 @@ enum SessionTransport {
         pool_lease: Mutex<Option<Arc<PooledSshLease>>>,
     },
 }
-
-
 
 struct ActiveTrzsz {
     rx_tx: mpsc::UnboundedSender<Vec<u8>>,
@@ -168,6 +166,7 @@ impl TrzszHub {
 
 const SHELL_PERSISTENCE_QUEUE_CAPACITY: usize = 512;
 
+#[allow(clippy::large_enum_variant)]
 enum ShellPersistenceJob {
     CommandFinished {
         store: Arc<Store>,
@@ -205,11 +204,18 @@ impl ShellPersistenceHandle {
                             environment,
                             block,
                         } => {
-                            if store.record_command_block_with_env(&block, Some(&environment)).is_err() {
+                            if store
+                                .record_command_block_with_env(&block, Some(&environment))
+                                .is_err()
+                            {
                                 tracing::warn!("failed to persist command history");
                             }
                         }
-                        ShellPersistenceJob::Clear { store, scope, reply } => {
+                        ShellPersistenceJob::Clear {
+                            store,
+                            scope,
+                            reply,
+                        } => {
                             let _ = reply.send(store.clear_command_history(&scope));
                         }
                         ShellPersistenceJob::Flush(reply) => {
@@ -223,7 +229,10 @@ impl ShellPersistenceHandle {
                 }
             })
             .expect("spawn shell persistence worker");
-        Self { tx, closed: Arc::new(tokio::sync::RwLock::new(false)) }
+        Self {
+            tx,
+            closed: Arc::new(tokio::sync::RwLock::new(false)),
+        }
     }
 
     async fn enqueue_command_finished(
@@ -248,7 +257,11 @@ impl ShellPersistenceHandle {
         } else {
             resolve_session_env_snapshot(None, kind, None, &title)
         };
-        let job = ShellPersistenceJob::CommandFinished { store, environment, block };
+        let job = ShellPersistenceJob::CommandFinished {
+            store,
+            environment,
+            block,
+        };
         // Backpressure keeps command history intact during bursts without blocking Tokio.
         if self.tx.send(job).await.is_err() {
             tracing::warn!("shell persistence worker stopped");
@@ -256,6 +269,7 @@ impl ShellPersistenceHandle {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum OscPostJob {
     Item {
         rt: Arc<SessionRuntime>,
@@ -343,7 +357,6 @@ struct SessionRuntime {
     trzsz_active: Mutex<Option<ActiveTrzsz>>,
     trzsz_hub: Arc<TrzszHub>,
 }
-
 
 struct LiveWindowLayoutEntry {
     seq: u64,
@@ -583,7 +596,11 @@ impl SessionManager {
         }
         let (tx, rx) = oneshot::channel();
         let stopped = || FlipError::Storage("shell persistence worker stopped".into());
-        self.shell_persistence.tx.send(ShellPersistenceJob::Flush(tx)).await.map_err(|_| stopped())?;
+        self.shell_persistence
+            .tx
+            .send(ShellPersistenceJob::Flush(tx))
+            .await
+            .map_err(|_| stopped())?;
         rx.await.map_err(|_| stopped())
     }
 
@@ -595,9 +612,15 @@ impl SessionManager {
             if *closed {
                 return Err(stopped());
             }
-            self.shell_persistence.tx.send(ShellPersistenceJob::Clear {
-                store, scope: scope.to_owned(), reply,
-            }).await.map_err(|_| stopped())?;
+            self.shell_persistence
+                .tx
+                .send(ShellPersistenceJob::Clear {
+                    store,
+                    scope: scope.to_owned(),
+                    reply,
+                })
+                .await
+                .map_err(|_| stopped())?;
         }
         result.await.map_err(|_| stopped())?
     }
@@ -692,7 +715,11 @@ impl SessionManager {
     /// Same protection result as `resolve_session_governance(..).1`, but served from an
     /// in-memory cache that is invalidated whenever the backing store reports a host/group
     /// write (`Store::governance_epoch`) or the session's `host_id` changes.
-    fn cached_session_protection(&self, rt: &SessionRuntime, session_id: &str) -> HostProtectionMode {
+    fn cached_session_protection(
+        &self,
+        rt: &SessionRuntime,
+        session_id: &str,
+    ) -> HostProtectionMode {
         let (kind, host_id, title) = {
             let info = rt.info.lock().unwrap();
             (info.kind, info.host_id.clone(), info.title.clone())
@@ -860,7 +887,9 @@ impl SessionManager {
         self.get_runtime(session_id)?;
         let worker = self.recording_workers.subscribe();
         if *worker.borrow() {
-            return Err(FlipError::Storage("session manager is shutting down".into()));
+            return Err(FlipError::Storage(
+                "session manager is shutting down".into(),
+            ));
         }
         {
             let info = rt.info.lock().unwrap();
@@ -880,13 +909,13 @@ impl SessionManager {
             .clone()
             .or_else(|| self.store.lock().unwrap().clone())
             .ok_or_else(|| FlipError::Storage("store not configured on SessionManager".into()))?;
-        let data_dir = self
-            .data_dir
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| FlipError::Storage("data_dir not configured on SessionManager".into()))?;
-        let rec_settings = store.get_settings().map(|s| s.recording).unwrap_or_default();
+        let data_dir = self.data_dir.lock().unwrap().clone().ok_or_else(|| {
+            FlipError::Storage("data_dir not configured on SessionManager".into())
+        })?;
+        let rec_settings = store
+            .get_settings()
+            .map(|s| s.recording)
+            .unwrap_or_default();
         let encrypted = encrypted_override.unwrap_or(rec_settings.encrypt);
         let record_input = record_input_override.unwrap_or(rec_settings.record_input);
         let (label, kind_str, initial_cwd, host_id, cols, rows, env_snap) = {
@@ -1050,7 +1079,8 @@ impl SessionManager {
 
     /// Override base backoff delay (used by automated reconnect tests for sub-second verification).
     pub fn set_reconnect_base_delay_ms(&self, ms: u64) {
-        self.reconnect_base_delay_ms.store(ms.max(1), Ordering::Release);
+        self.reconnect_base_delay_ms
+            .store(ms.max(1), Ordering::Release);
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<SessionEvent> {
@@ -1139,11 +1169,7 @@ impl SessionManager {
             .ok_or_else(|| FlipError::NotFound(format!("command block {block_id}")))
     }
 
-    pub fn export_command_block_csv(
-        &self,
-        session_id: &str,
-        block_id: &str,
-    ) -> FlipResult<String> {
+    pub fn export_command_block_csv(&self, session_id: &str, block_id: &str) -> FlipResult<String> {
         let detail = self.get_command_block_detail(session_id, block_id)?;
         let Some(ref table) = detail.structured else {
             return Err(FlipError::InvalidArgument(
@@ -1167,13 +1193,8 @@ impl SessionManager {
     ) -> Vec<LiveBlockSearchHit> {
         let q_lower = req.query.trim().to_lowercase();
         let limit = req.limit.unwrap_or(50).clamp(1, 100);
-        let runtimes: Vec<Arc<SessionRuntime>> = self
-            .sessions
-            .lock()
-            .unwrap()
-            .values()
-            .cloned()
-            .collect();
+        let runtimes: Vec<Arc<SessionRuntime>> =
+            self.sessions.lock().unwrap().values().cloned().collect();
 
         let mut all_hits: Vec<LiveBlockSearchHit> = Vec::new();
 
@@ -1306,12 +1327,9 @@ impl SessionManager {
             SessionTransport::Local { .. } | SessionTransport::Serial { .. } => None,
         }
     }
-
-
 }
 
 impl SessionManager {
-
     /// Safely send `cd -- '<escaped>'\n` to a terminal session (v0.6.1 P1-03).
     /// Enforces:
     /// 1. No empty path, no NUL / CR / LF / ESC / C0 / C1 control characters;
@@ -1369,7 +1387,11 @@ impl SessionManager {
         }
 
         let cmd = format!("cd -- {}\n", posix_single_quote(target_dir));
-        self.send_input_with_actor(session_id, cmd.into_bytes(), SessionInputActor::AutomatedGui)
+        self.send_input_with_actor(
+            session_id,
+            cmd.into_bytes(),
+            SessionInputActor::AutomatedGui,
+        )
     }
 
     /// Strict idle-prompt check for `Auto` mode PTY fallback (v0.4.0 P1-2):
@@ -1523,7 +1545,8 @@ impl SessionManager {
                     generation,
                     ..
                 } = &rt.transport
-                && connected_identity_hash.lock().unwrap().as_deref() == Some(expected_identity_hash)
+                && connected_identity_hash.lock().unwrap().as_deref()
+                    == Some(expected_identity_hash)
                 && let Some(h) = ssh_handle.lock().unwrap().clone()
                 && !h.is_closed()
             {
@@ -1546,7 +1569,11 @@ impl SessionManager {
     /// Increments the worker generation, signals the old SSH worker to exit cleanly without
     /// mutating state, tears down stale handles with a bounded timeout, and transitions state
     /// to `Starting / Reconnecting` so the recovery orchestrator can immediately reconnect.
-    pub fn force_disconnect_zombie_session(&self, session_id: &str, reason: &str) -> FlipResult<()> {
+    pub fn force_disconnect_zombie_session(
+        &self,
+        session_id: &str,
+        reason: &str,
+    ) -> FlipResult<()> {
         let rt = self.get_runtime(session_id)?;
         let stale_handle = match &rt.transport {
             SessionTransport::Ssh {
@@ -1796,7 +1823,15 @@ impl SessionManager {
         }
 
         let events_tx = self.events_tx.clone();
-        emit_state_event(&events_tx, &rt, SessionState::Running, None, None, None, None);
+        emit_state_event(
+            &events_tx,
+            &rt,
+            SessionState::Running,
+            None,
+            None,
+            None,
+            None,
+        );
 
         // Runtime injection for sh/tcsh after prompt settles (§6.5)
         if let Some(init_cmd) = spawned.runtime_init_cmd {
@@ -1887,7 +1922,11 @@ impl SessionManager {
 
             let panic_msg = [&io_res, &pump_res, &writer_res]
                 .into_iter()
-                .find_map(|r| r.as_ref().err().map(|e| format!("session task failed: {e}")))
+                .find_map(|r| {
+                    r.as_ref()
+                        .err()
+                        .map(|e| format!("session task failed: {e}"))
+                })
                 .or_else(|| {
                     exit_res
                         .as_ref()
@@ -1915,7 +1954,15 @@ impl SessionManager {
             } else {
                 let code = exit_res.ok().flatten();
                 finalize_session_recorder(&sup_rt, None, sup_data_dir.as_ref(), code);
-                emit_state_event(&sup_events, &sup_rt, SessionState::Exited, None, code, None, None);
+                emit_state_event(
+                    &sup_events,
+                    &sup_rt,
+                    SessionState::Exited,
+                    None,
+                    code,
+                    None,
+                    None,
+                );
             }
         });
 
@@ -2072,7 +2119,15 @@ impl SessionManager {
         }
 
         let events_tx = self.events_tx.clone();
-        emit_state_event(&events_tx, &rt, SessionState::Running, None, None, None, None);
+        emit_state_event(
+            &events_tx,
+            &rt,
+            SessionState::Running,
+            None,
+            None,
+            None,
+            None,
+        );
 
         let mut pty_writer = spawned.writer;
         let writer_queued = Arc::clone(&input_queued_bytes);
@@ -2141,7 +2196,15 @@ impl SessionManager {
             }
             let code = exit_res.ok().flatten();
             finalize_session_recorder(&sup_rt, None, sup_data_dir.as_ref(), code);
-            emit_state_event(&sup_events, &sup_rt, SessionState::Exited, None, code, None, None);
+            emit_state_event(
+                &sup_events,
+                &sup_rt,
+                SessionState::Exited,
+                None,
+                code,
+                None,
+                None,
+            );
         });
 
         Ok(rt.info.lock().unwrap().clone())
@@ -2250,7 +2313,15 @@ impl SessionManager {
         }
 
         let events_tx = self.events_tx.clone();
-        emit_state_event(&events_tx, &rt, SessionState::Running, None, None, None, None);
+        emit_state_event(
+            &events_tx,
+            &rt,
+            SessionState::Running,
+            None,
+            None,
+            None,
+            None,
+        );
 
         let writer_queued = Arc::clone(&input_queued_bytes);
         let writer_metrics = Arc::clone(&metrics);
@@ -2332,12 +2403,19 @@ impl SessionManager {
                 return;
             }
             finalize_session_recorder(&sup_rt, None, sup_data_dir.as_ref(), Some(0));
-            emit_state_event(&sup_events, &sup_rt, SessionState::Exited, None, Some(0), None, None);
+            emit_state_event(
+                &sup_events,
+                &sup_rt,
+                SessionState::Exited,
+                None,
+                Some(0),
+                None,
+                None,
+            );
         });
 
         Ok(rt.info.lock().unwrap().clone())
     }
-
 
     // =========================================================================
     // Unified Session Control (Local + SSH)
@@ -2364,7 +2442,11 @@ impl SessionManager {
         Ok(rt.buffer.total_bytes_written())
     }
 
-    pub fn read_output_since(&self, session_id: &str, offset: u64) -> FlipResult<(Vec<u8>, u64, bool)> {
+    pub fn read_output_since(
+        &self,
+        session_id: &str,
+        offset: u64,
+    ) -> FlipResult<(Vec<u8>, u64, bool)> {
         let rt = self.get_runtime(session_id)?;
         Ok(rt.buffer.peek_since_offset(offset))
     }
@@ -2478,7 +2560,12 @@ impl SessionManager {
                 "session '{session_id}' not found"
             )));
         }
-        let compiled_pattern = match options.pattern.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let compiled_pattern = match options
+            .pattern
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(pat) => {
                 let re = regex::RegexBuilder::new(pat)
                     .size_limit(128 * 1024)
@@ -2508,7 +2595,10 @@ impl SessionManager {
 
         let (initial_finished_seq, initial_prog_seq) = {
             let tracker = lock_osc_tracker(&rt);
-            (tracker.last_finished_block_seq(), tracker.program_status_seq())
+            (
+                tracker.last_finished_block_seq(),
+                tracker.program_status_seq(),
+            )
         };
 
         let status_notify = Arc::clone(&rt.status_notify);
@@ -2558,16 +2648,15 @@ impl SessionManager {
                     let raw = String::from_utf8_lossy(scan);
                     let cleaned = crate::mcp::strip_ansi_and_osc(&raw);
                     if let Some(m) = re.find(&cleaned) {
-                        let line_start = cleaned[..m.start()].rfind('\n').map(|i| i + 1).unwrap_or(0);
+                        let line_start =
+                            cleaned[..m.start()].rfind('\n').map(|i| i + 1).unwrap_or(0);
                         let line_end = cleaned[m.end()..]
                             .find('\n')
                             .map(|i| m.end() + i)
                             .unwrap_or(cleaned.len());
-                        let line_redacted = crate::redact::redact_text(
-                            cleaned[line_start..line_end].trim(),
-                            &[],
-                        )
-                        .redacted_text;
+                        let line_redacted =
+                            crate::redact::redact_text(cleaned[line_start..line_end].trim(), &[])
+                                .redacted_text;
                         let capped: String = line_redacted.chars().take(256).collect();
                         matched_pattern = true;
                         matched_line = Some(capped);
@@ -2688,7 +2777,8 @@ impl SessionManager {
             )
         };
 
-        let return_delta = options.since_offset.is_some() || condition == WaitForSessionCondition::Pattern;
+        let return_delta =
+            options.since_offset.is_some() || condition == WaitForSessionCondition::Pattern;
         let (raw_bytes, next_offset, buf_trunc, delta_truncated) = if return_delta {
             let (delta, total, gap) = rt.buffer.peek_since_offset(base_offset);
             let max_raw = tail_cap + 4096;
@@ -2891,7 +2981,9 @@ impl SessionManager {
     ) -> FlipResult<LiveWindowLayoutSaveResult> {
         let lbl = window_label.trim();
         if lbl.is_empty() {
-            return Err(FlipError::InvalidArgument("window_label cannot be empty".into()));
+            return Err(FlipError::InvalidArgument(
+                "window_label cannot be empty".into(),
+            ));
         }
         if layout_json.len() > MAX_LIVE_LAYOUT_JSON_BYTES {
             return Err(FlipError::InvalidArgument(format!(
@@ -2909,11 +3001,13 @@ impl SessionManager {
 
         // Strict lock order: live_window_layouts -> sessions -> rt.owner_window
         let mut layouts = self.live_window_layouts.lock().unwrap();
-        let entry = layouts.entry(lbl.to_string()).or_insert_with(|| LiveWindowLayoutEntry {
-            seq: 0,
-            layout_json: String::new(),
-            closed: false,
-        });
+        let entry = layouts
+            .entry(lbl.to_string())
+            .or_insert_with(|| LiveWindowLayoutEntry {
+                seq: 0,
+                layout_json: String::new(),
+                closed: false,
+            });
 
         if entry.closed {
             return Ok(LiveWindowLayoutSaveResult {
@@ -2996,11 +3090,13 @@ impl SessionManager {
             return;
         }
         let mut layouts = self.live_window_layouts.lock().unwrap();
-        let entry = layouts.entry(lbl.to_string()).or_insert_with(|| LiveWindowLayoutEntry {
-            seq: 0,
-            layout_json: String::new(),
-            closed: true,
-        });
+        let entry = layouts
+            .entry(lbl.to_string())
+            .or_insert_with(|| LiveWindowLayoutEntry {
+                seq: 0,
+                layout_json: String::new(),
+                closed: true,
+            });
         entry.seq = entry.seq.saturating_add(1);
         entry.layout_json.clear();
         entry.closed = true;
@@ -3170,9 +3266,7 @@ impl SessionManager {
             } else {
                 max_remote_env.unwrap_or(HostEnvironment::Unknown).as_str()
             };
-            if let Ok((rec_id, had_secrets)) =
-                store.record_batch_command(cmd_raw, Some(env_snap))
-            {
+            if let Ok((rec_id, had_secrets)) = store.record_batch_command(cmd_raw, Some(env_snap)) {
                 recorded_history = rec_id.is_some();
                 redacted_history = had_secrets;
             }
@@ -3211,15 +3305,15 @@ impl SessionManager {
         }
         rt.prompt_input_dirty.store(true, Ordering::Release);
         let len = data.len();
-        let reserved = rt
-            .input_queued_bytes
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                if cur.saturating_add(len) > MAX_INPUT_QUEUE_BYTES {
-                    None
-                } else {
-                    Some(cur + len)
-                }
-            });
+        let reserved =
+            rt.input_queued_bytes
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    if cur.saturating_add(len) > MAX_INPUT_QUEUE_BYTES {
+                        None
+                    } else {
+                        Some(cur + len)
+                    }
+                });
         if reserved.is_err() {
             return Err(FlipError::InputQueueFull(format!(
                 "session {session_id} input queue exceeded {MAX_INPUT_QUEUE_BYTES} bytes"
@@ -3584,9 +3678,7 @@ async fn dispatch_shell_event(
                     info.title.clone(),
                 )
             };
-            if !is_private
-                && let Some(ref store) = rt.store
-            {
+            if !is_private && let Some(ref store) = rt.store {
                 rt.shell_persistence
                     .enqueue_command_finished(
                         Arc::clone(store),
@@ -3780,7 +3872,11 @@ fn start_trzsz_transfer_task(
             };
 
             let result = match trigger.mode {
-                TrzszMode::Download => client.run_download(&paths[0], trigger.remote_is_windows).await,
+                TrzszMode::Download => {
+                    client
+                        .run_download(&paths[0], trigger.remote_is_windows)
+                        .await
+                }
                 TrzszMode::Upload | TrzszMode::UploadDir => {
                     client.run_upload(&paths, trigger.remote_is_windows).await
                 }
@@ -3791,7 +3887,11 @@ fn start_trzsz_transfer_task(
         });
     } else {
         *rt.trzsz_active.lock().unwrap() = None;
-        rt.trzsz_hub.pending_requests.lock().unwrap().remove(&request_id);
+        rt.trzsz_hub
+            .pending_requests
+            .lock()
+            .unwrap()
+            .remove(&request_id);
     }
 }
 
@@ -4294,9 +4394,7 @@ fn sniff_media_magic(
         return Some((MediaPreviewKind::Image, "image/x-icon"));
     }
     // TIFF: II*\0 or MM\0*
-    if bytes.len() >= 4
-        && ((&bytes[0..4] == b"II*\x00") || (&bytes[0..4] == b"MM\x00*"))
-    {
+    if bytes.len() >= 4 && ((&bytes[0..4] == b"II*\x00") || (&bytes[0..4] == b"MM\x00*")) {
         return Some((MediaPreviewKind::Image, "image/tiff"));
     }
     // ISO BMFF (AVIF / HEIC / HEIF): `....ftyp<brand>`
@@ -4307,14 +4405,23 @@ fn sniff_media_magic(
         }
         if matches!(
             major,
-            b"heic" | b"heix" | b"hevc" | b"hevx" | b"heim" | b"heis" | b"hevm" | b"hevs"
-                | b"mif1" | b"msf1" | b"heif"
+            b"heic"
+                | b"heix"
+                | b"hevc"
+                | b"hevx"
+                | b"heim"
+                | b"heis"
+                | b"hevm"
+                | b"hevs"
+                | b"mif1"
+                | b"msf1"
+                | b"heif"
         ) {
             return Some((MediaPreviewKind::Image, "image/heic"));
         }
         // Check compatible brands inside the ftyp box header (first 64 bytes)
         let box_end = bytes.len().min(64);
-        for chunk in bytes[12..box_end].chunks_exact(4) {
+        for chunk in bytes[12..box_end].as_chunks::<4>().0 {
             if matches!(chunk, b"avif" | b"avis") {
                 return Some((MediaPreviewKind::Image, "image/avif"));
             }
@@ -4514,7 +4621,9 @@ const DANGEROUS_LOCAL_OPEN_EXTENSIONS: &[&str] = &[
 pub fn validate_local_file_open_safe(raw_path: &str) -> FlipResult<PathBuf> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
-        return Err(FlipError::InvalidArgument("local path cannot be empty".into()));
+        return Err(FlipError::InvalidArgument(
+            "local path cannot be empty".into(),
+        ));
     }
     let expanded = expand_local_path(trimmed, None);
     let resolved = std::fs::canonicalize(&expanded).map_err(|e| {
@@ -4615,5 +4724,3 @@ fn emit_state_event(
     });
     rt.status_notify.notify_waiters();
 }
-
-

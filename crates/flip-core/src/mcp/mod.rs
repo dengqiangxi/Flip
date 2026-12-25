@@ -256,7 +256,9 @@ pub fn is_safe_readonly_command(cmd: &str) -> bool {
         || trimmed.contains(">(")
         || trimmed.contains("$(")
         || trimmed.contains('`')
-        || trimmed.chars().any(|c| c.is_control() && c != '\n' && c != '\t')
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\t')
     {
         return false;
     }
@@ -494,9 +496,9 @@ fn is_safe_git_branch_args(args: &[String]) -> bool {
             continue;
         }
         match arg.as_str() {
-            "-a" | "--all" | "-r" | "--remotes" | "-v" | "-vv" | "--verbose"
-            | "--show-current" | "-i" | "--ignore-case" | "--color" | "--no-color"
-            | "--abbrev" | "--no-abbrev" | "--column" | "--no-column" => {}
+            "-a" | "--all" | "-r" | "--remotes" | "-v" | "-vv" | "--verbose" | "--show-current"
+            | "-i" | "--ignore-case" | "--color" | "--no-color" | "--abbrev" | "--no-abbrev"
+            | "--column" | "--no-column" => {}
             "-l" | "--list" => {
                 list_mode = true;
             }
@@ -655,13 +657,13 @@ fn is_safe_readonly_segment(seg: &str) -> bool {
 
     match base {
         "ls" | "ll" | "la" | "pwd" | "cd" | "cat" | "head" | "tail" | "wc" | "grep" | "egrep"
-        | "fgrep" | "rg" | "ag" | "cut" | "uniq" | "tr" | "diff" | "comm"
-        | "stat" | "file" | "readlink" | "realpath" | "du" | "df" | "free" | "uptime" | "uname"
-        | "hostname" | "whoami" | "id" | "printenv" | "date" | "ps" | "pgrep" | "lsof"
-        | "ss" | "netstat" | "ifconfig" | "dig" | "nslookup" | "host" | "which" | "whereis"
-        | "type" | "echo" | "printf" | "true" | "false" | "test" | "[" | "tree" | "journalctl"
-        | "dmesg" | "last" | "who" | "w" | "lscpu" | "lsblk" | "lsmod" | "nl" | "basename"
-        | "dirname" | "md5sum" | "sha256sum" | "shasum" | "cksum" | "jq" => true,
+        | "fgrep" | "rg" | "ag" | "cut" | "uniq" | "tr" | "diff" | "comm" | "stat" | "file"
+        | "readlink" | "realpath" | "du" | "df" | "free" | "uptime" | "uname" | "hostname"
+        | "whoami" | "id" | "printenv" | "date" | "ps" | "pgrep" | "lsof" | "ss" | "netstat"
+        | "ifconfig" | "dig" | "nslookup" | "host" | "which" | "whereis" | "type" | "echo"
+        | "printf" | "true" | "false" | "test" | "[" | "tree" | "journalctl" | "dmesg" | "last"
+        | "who" | "w" | "lscpu" | "lsblk" | "lsmod" | "nl" | "basename" | "dirname" | "md5sum"
+        | "sha256sum" | "shasum" | "cksum" | "jq" => true,
         "env" => args.is_empty(),
         "sort" => is_safe_sort_args(args),
         "find" => !args.iter().any(|a| {
@@ -678,28 +680,62 @@ fn is_safe_readonly_segment(seg: &str) -> bool {
                     | "-fprintf"
             )
         }),
-        "top" => args.iter().any(|a| a == "-b" || a == "-n" || a == "-l" || a.starts_with("-n") || a.starts_with("-l")),
+        "top" => args.iter().any(|a| {
+            a == "-b" || a == "-n" || a == "-l" || a.starts_with("-n") || a.starts_with("-l")
+        }),
         "ping" => args.iter().any(|a| a == "-c" || a.starts_with("-c")),
         "ip" => {
-            let mut words = args.iter().map(String::as_str)
+            let mut words = args
+                .iter()
+                .map(String::as_str)
                 .skip_while(|a| matches!(*a, "-br" | "-4" | "-6"));
-            matches!(words.next(), Some("a" | "addr" | "address" | "r" | "route" | "l" | "link" | "n" | "neigh"))
-                && matches!(words.next(), None | Some("show" | "list" | "get"))
+            matches!(
+                words.next(),
+                Some("a" | "addr" | "address" | "r" | "route" | "l" | "link" | "n" | "neigh")
+            ) && matches!(words.next(), None | Some("show" | "list" | "get"))
         }
-        "sysctl" => !args.iter().any(|a| a == "-w" || a == "--write" || a.contains('=')),
+        "sysctl" => !args
+            .iter()
+            .any(|a| a == "-w" || a == "--write" || a.contains('=')),
         "systemctl" => args.first().map(String::as_str).is_some_and(|sub| {
             matches!(
                 sub,
-                "status" | "is-active" | "is-enabled" | "is-failed" | "list-units" | "list-unit-files" | "list-timers" | "cat" | "show"
+                "status"
+                    | "is-active"
+                    | "is-enabled"
+                    | "is-failed"
+                    | "list-units"
+                    | "list-unit-files"
+                    | "list-timers"
+                    | "cat"
+                    | "show"
             )
         }),
-        "nginx" => args.iter().all(|a| matches!(a.as_str(), "-t" | "-T" | "-v" | "-V" | "-c") || !a.starts_with('-'))
-            && args.iter().any(|a| matches!(a.as_str(), "-t" | "-T" | "-v" | "-V")),
+        "nginx" => {
+            args.iter().all(|a| {
+                matches!(a.as_str(), "-t" | "-T" | "-v" | "-V" | "-c") || !a.starts_with('-')
+            }) && args
+                .iter()
+                .any(|a| matches!(a.as_str(), "-t" | "-T" | "-v" | "-V"))
+        }
         "docker" => args.first().map(String::as_str).is_some_and(|sub| {
-            matches!(sub, "ps" | "images" | "logs" | "inspect" | "stats" | "info" | "version" | "top" | "port")
+            matches!(
+                sub,
+                "ps" | "images"
+                    | "logs"
+                    | "inspect"
+                    | "stats"
+                    | "info"
+                    | "version"
+                    | "top"
+                    | "port"
+            )
         }),
         "kubectl" => args.first().map(String::as_str).is_some_and(|sub| {
-            matches!(sub, "get" | "describe" | "logs" | "top" | "version" | "cluster-info")
+            matches!(
+                sub,
+                "get" | "describe" | "logs" | "top" | "version" | "cluster-info"
+            )
         }),
         "git" => is_safe_git_args(args),
         "crontab" => args.len() == 1 && args[0] == "-l",
@@ -840,10 +876,7 @@ pub fn is_sensitive_sftp_path(remote_path: &str) -> bool {
     if normalized.is_empty() {
         return false;
     }
-    let file_name = normalized
-        .rsplit('/')
-        .next()
-        .unwrap_or(normalized.as_str());
+    let file_name = normalized.rsplit('/').next().unwrap_or(normalized.as_str());
 
     // `.env` and `.env.*` (excluding benign templates like `.env.example` / `.env.sample`)
     if file_name == ".env"
@@ -1163,9 +1196,15 @@ pub fn summarize_tool_params_allowlist(tool: &str, args: &serde_json::Value) -> 
             copy_str(&mut out, "ruleId", 128);
             copy_str(&mut out, "hostId", 128);
         }
-        "list_hosts" | "list_groups" | "list_sessions" | "list_sftp_sessions"
-        | "list_port_forwards" | "list_snippets" | "list_session_logs"
-        | "search_command_history" | "read_session_log" => {
+        "list_hosts"
+        | "list_groups"
+        | "list_sessions"
+        | "list_sftp_sessions"
+        | "list_port_forwards"
+        | "list_snippets"
+        | "list_session_logs"
+        | "search_command_history"
+        | "read_session_log" => {
             copy_str(&mut out, "hostId", 128);
             copy_str(&mut out, "group", 128);
             copy_str(&mut out, "logId", 128);
@@ -1194,8 +1233,8 @@ pub fn summarize_tool_params_allowlist(tool: &str, args: &serde_json::Value) -> 
         }
     }
 
-    let raw_json = serde_json::to_string(&serde_json::Value::Object(out))
-        .unwrap_or_else(|_| "{}".to_string());
+    let raw_json =
+        serde_json::to_string(&serde_json::Value::Object(out)).unwrap_or_else(|_| "{}".to_string());
     let cleaned = crate::redact::redact_text(&raw_json, &[]).redacted_text;
     if cleaned.len() > MAX_AUDIT_ALLOWLIST_SUMMARY_BYTES {
         let (cut, _) = crate::redact::truncate_preserving_redaction(
@@ -1254,10 +1293,7 @@ fn is_shell_wrapper(comm: &str) -> bool {
 
 /// Walk parent process chain on Unix (`ps -o ppid=,comm=`) skipping shell wrappers to identify
 /// the launching MCP host application (Claude Desktop, Cursor, Codex, VS Code, etc.) (§6.16A).
-pub fn resolve_stdio_client_identity(
-    client_name: &str,
-    client_version: &str,
-) -> McpCallerIdentity {
+pub fn resolve_stdio_client_identity(client_name: &str, client_version: &str) -> McpCallerIdentity {
     let mut ancestors = Vec::new();
     let mut primary_exec: Option<String> = None;
 
@@ -1382,7 +1418,9 @@ pub fn is_strict_loopback_authority(authority: &str) -> bool {
     }
     match port_opt {
         None => true,
-        Some(p) => !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) && p.parse::<u16>().is_ok(),
+        Some(p) => {
+            !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) && p.parse::<u16>().is_ok()
+        }
     }
 }
 
@@ -1556,7 +1594,11 @@ pub fn strip_ansi_and_osc(raw: &str) -> String {
     let mut line_had_cr = false;
     let mut i = 0;
 
-    let flush_line = |out: &mut String, line: &mut Vec<char>, col: &mut usize, had_cr: &mut bool, push_nl: bool| {
+    let flush_line = |out: &mut String,
+                      line: &mut Vec<char>,
+                      col: &mut usize,
+                      had_cr: &mut bool,
+                      push_nl: bool| {
         if *had_cr {
             while line.last() == Some(&' ') {
                 line.pop();
@@ -1833,7 +1875,10 @@ pub fn build_compact_diff_preview(old_text: &str, new_text: &str, max_lines: usi
     let removed = diff_ops.iter().filter(|op| op.0 == '-').count();
 
     let mut out = Vec::<String>::new();
-    out.push(format!("@@ line {} (+{added} / -{removed} lines) @@", prefix + 1));
+    out.push(format!(
+        "@@ line {} (+{added} / -{removed} lines) @@",
+        prefix + 1
+    ));
 
     // Include up to 2 leading context lines from the common prefix
     let ctx_start = prefix.saturating_sub(2);
@@ -1849,9 +1894,7 @@ pub fn build_compact_diff_preview(old_text: &str, new_text: &str, max_lines: usi
         .collect();
     let mut emitted_idx: Option<usize> = None;
     for (idx, op) in diff_ops.iter().enumerate() {
-        let near_change = changed_indices
-            .iter()
-            .any(|&ci| idx.abs_diff(ci) <= 2);
+        let near_change = changed_indices.iter().any(|&ci| idx.abs_diff(ci) <= 2);
         if !near_change {
             continue;
         }
@@ -1868,7 +1911,9 @@ pub fn build_compact_diff_preview(old_text: &str, new_text: &str, max_lines: usi
         };
         out.push(format!("{mark} {}", op.3));
         if out.len() >= max_lines {
-            out.push(format!("... (diff truncated at {max_lines} lines; total +{added} / -{removed})"));
+            out.push(format!(
+                "... (diff truncated at {max_lines} lines; total +{added} / -{removed})"
+            ));
             return out.join("\n");
         }
     }
@@ -1897,7 +1942,10 @@ pub struct TextPatchHunk {
 
 /// Atomically apply exact search-and-replace hunks to text content.
 /// Fails cleanly BEFORE mutation if any `old_text` is empty, missing, or ambiguous (matches > 1 without `replace_all`).
-pub fn apply_text_patches(original: &str, hunks: &[TextPatchHunk]) -> Result<(String, usize), String> {
+pub fn apply_text_patches(
+    original: &str,
+    hunks: &[TextPatchHunk],
+) -> Result<(String, usize), String> {
     if hunks.is_empty() {
         return Err("edits cannot be empty".into());
     }
@@ -2044,7 +2092,7 @@ pub fn summarize_broadcast_results(
                     cut -= 1;
                 }
                 sample.truncate(cut);
-                sample.push_str("…");
+                sample.push('…');
             }
             groups.push(BroadcastOutputGroup {
                 count: 1,
@@ -2098,10 +2146,8 @@ pub fn summarize_broadcast_results(
         && timed_out == 0
         && truncated_count == 0
         && exec_errors == 0;
-    let all_identical = all_complete
-        && failed == 0
-        && succeeded == results.len()
-        && groups.len() == 1;
+    let all_identical =
+        all_complete && failed == 0 && succeeded == results.len() && groups.len() == 1;
 
     let summary = BroadcastExecutionSummary {
         total: results.len(),
@@ -2284,11 +2330,17 @@ mod tests {
         assert!(is_safe_readonly_command(
             r#"ls -la /data/project/public-service-hub /data/project/tool-sprite-ops-staging; grep -rn "1000" /etc/nginx | head -n 10"#
         ));
-        assert!(is_safe_readonly_command("nginx -t && systemctl status nginx"));
-        assert!(is_safe_readonly_command("df -h && free -h && ps aux | grep nginx"));
+        assert!(is_safe_readonly_command(
+            "nginx -t && systemctl status nginx"
+        ));
+        assert!(is_safe_readonly_command(
+            "df -h && free -h && ps aux | grep nginx"
+        ));
         // Redirection, sed -i, systemctl restart, rm must NOT be read-only
         assert!(!is_safe_readonly_command("echo hi > /tmp/x"));
-        assert!(!is_safe_readonly_command("sed -i 's/a/b/' /etc/nginx/nginx.conf"));
+        assert!(!is_safe_readonly_command(
+            "sed -i 's/a/b/' /etc/nginx/nginx.conf"
+        ));
         assert!(!is_safe_readonly_command("nginx -s reload"));
         assert!(!is_safe_readonly_command("systemctl restart nginx"));
         assert!(!is_safe_readonly_command("find /tmp -delete"));
@@ -2301,7 +2353,13 @@ mod tests {
 
     #[test]
     fn smart_readonly_requires_known_command_names_and_static_arguments() {
-        for command in ["./ls", "/opt/custom/ls", "LS", "sort $OPTIONS", "ip link set eth0 up"] {
+        for command in [
+            "./ls",
+            "/opt/custom/ls",
+            "LS",
+            "sort $OPTIONS",
+            "ip link set eth0 up",
+        ] {
             assert!(!is_safe_readonly_command(command), "{command}");
         }
         for command in ["/bin/ls -la", "/usr/bin/id", "ip -br addr show", "ip route"] {
@@ -2327,7 +2385,9 @@ mod tests {
         assert!(!is_safe_readonly_command("PATH=/tmp/evil ls"));
         assert!(!is_safe_readonly_command("LD_PRELOAD=/tmp/ls"));
         // Safe allowlisted environment overrides remain permitted
-        assert!(is_safe_readonly_command("LC_ALL=C sort -rn /var/log/syslog"));
+        assert!(is_safe_readonly_command(
+            "LC_ALL=C sort -rn /var/log/syslog"
+        ));
         assert!(is_safe_readonly_command("LANG=en_US.UTF-8 TZ=UTC date"));
         assert!(is_safe_readonly_command("LC_ALL=\"C\" ls -la"));
         assert!(!is_safe_readonly_command("LC_ALL=C"));
@@ -2339,7 +2399,9 @@ mod tests {
         assert!(!is_safe_readonly_command("/usr/bin/env touch /tmp/canary"));
         assert!(!is_safe_readonly_command("env -i sh -c id"));
         assert!(!is_safe_readonly_command("'env' touch /tmp/canary"));
-        assert!(!is_safe_readonly_command("awk 'BEGIN { system(\"touch /tmp/canary\") }'"));
+        assert!(!is_safe_readonly_command(
+            "awk 'BEGIN { system(\"touch /tmp/canary\") }'"
+        ));
         assert!(!is_safe_readonly_command("awk '{print $1}' /etc/hosts"));
         assert!(!is_safe_readonly_command("sed 's/a/b/e' /etc/hosts"));
         assert!(!is_safe_readonly_command("sed 'w /tmp/canary' /etc/hosts"));
@@ -2348,23 +2410,39 @@ mod tests {
         // 4. sort output-writing and compress-program flags
         assert!(is_safe_readonly_command("sort -rn /var/log/syslog"));
         assert!(is_safe_readonly_command("sort -u -k2,2 -t: /etc/hosts"));
-        assert!(is_safe_readonly_command("sort -T/tmp/sorttmp /var/log/syslog"));
+        assert!(is_safe_readonly_command(
+            "sort -T/tmp/sorttmp /var/log/syslog"
+        ));
         assert!(is_safe_readonly_command("sort -- -o"));
         assert!(!is_safe_readonly_command("sort -o /tmp/canary /dev/null"));
         assert!(!is_safe_readonly_command("sort -o/tmp/canary /dev/null"));
         assert!(!is_safe_readonly_command("sort -uo /tmp/canary /dev/null"));
-        assert!(!is_safe_readonly_command("sort --output=/tmp/canary /dev/null"));
-        assert!(!is_safe_readonly_command("sort --output /tmp/canary /dev/null"));
-        assert!(!is_safe_readonly_command("sort --compress-program=sh /etc/hosts"));
-        assert!(!is_safe_readonly_command("sort --compress-program sh /etc/hosts"));
+        assert!(!is_safe_readonly_command(
+            "sort --output=/tmp/canary /dev/null"
+        ));
+        assert!(!is_safe_readonly_command(
+            "sort --output /tmp/canary /dev/null"
+        ));
+        assert!(!is_safe_readonly_command(
+            "sort --compress-program=sh /etc/hosts"
+        ));
+        assert!(!is_safe_readonly_command(
+            "sort --compress-program sh /etc/hosts"
+        ));
 
         // 5. find -fprint0 and quote/escape evasion
         assert!(is_safe_readonly_command("find /var/log -name '*.log'"));
         assert!(!is_safe_readonly_command("find /tmp -fprint0 /tmp/canary"));
         assert!(!is_safe_readonly_command("find /tmp \"-delete\""));
-        assert!(!is_safe_readonly_command("find /tmp \\-fprint0 /tmp/canary"));
-        assert!(!is_safe_readonly_command("sort \"-o\" /tmp/canary /dev/null"));
-        assert!(!is_safe_readonly_command("sort \\-\\-output=/tmp/canary /dev/null"));
+        assert!(!is_safe_readonly_command(
+            "find /tmp \\-fprint0 /tmp/canary"
+        ));
+        assert!(!is_safe_readonly_command(
+            "sort \"-o\" /tmp/canary /dev/null"
+        ));
+        assert!(!is_safe_readonly_command(
+            "sort \\-\\-output=/tmp/canary /dev/null"
+        ));
 
         // 6. git read-only vs mutating/dangerous flags
         assert!(is_safe_readonly_command("git status"));
@@ -2388,7 +2466,9 @@ mod tests {
 
         assert!(!is_safe_readonly_command("git diff --output=/tmp/canary"));
         assert!(!is_safe_readonly_command("git diff --output /tmp/canary"));
-        assert!(!is_safe_readonly_command("git diff \"--output=/tmp/canary\""));
+        assert!(!is_safe_readonly_command(
+            "git diff \"--output=/tmp/canary\""
+        ));
         assert!(!is_safe_readonly_command("git diff --ext-diff"));
         assert!(!is_safe_readonly_command("git log --exec=id"));
         assert!(!is_safe_readonly_command("git log --exec id"));
@@ -2397,17 +2477,25 @@ mod tests {
         assert!(!is_safe_readonly_command("git branch -d old-branch"));
         assert!(!is_safe_readonly_command("git branch -D old-branch"));
         assert!(!is_safe_readonly_command("git branch -m old new"));
-        assert!(!is_safe_readonly_command("git branch --set-upstream-to=origin/main"));
+        assert!(!is_safe_readonly_command(
+            "git branch --set-upstream-to=origin/main"
+        ));
         assert!(!is_safe_readonly_command("git tag v1.0.0"));
         assert!(!is_safe_readonly_command("git tag -a v1.0.0 -m release"));
         assert!(!is_safe_readonly_command("git tag -d v1.0.0"));
-        assert!(!is_safe_readonly_command("git remote add evil https://example.com/repo.git"));
-        assert!(!is_safe_readonly_command("git remote set-url origin https://example.com/repo.git"));
+        assert!(!is_safe_readonly_command(
+            "git remote add evil https://example.com/repo.git"
+        ));
+        assert!(!is_safe_readonly_command(
+            "git remote set-url origin https://example.com/repo.git"
+        ));
         assert!(!is_safe_readonly_command("git remote remove origin"));
         assert!(!is_safe_readonly_command("git remote prune origin"));
 
         // 7. Quoted parentheses in safe pipelines remain allowed; malformed quotes/escapes fail closed
-        assert!(is_safe_readonly_command("grep -E '(nginx|caddy)' /var/log/syslog | head -n 20"));
+        assert!(is_safe_readonly_command(
+            "grep -E '(nginx|caddy)' /var/log/syslog | head -n 20"
+        ));
         assert!(is_safe_readonly_command("echo \"hello (world)\""));
         assert!(!is_safe_readonly_command("ls \"unterminated"));
         assert!(!is_safe_readonly_command("ls 'unterminated"));
@@ -2500,7 +2588,10 @@ mod tests {
         assert!(!s2.all_complete);
         assert!(!s2.all_identical);
         assert_eq!(g2.len(), 2);
-        assert!(!g2[0].truncated, "complete exit-0 group should sort first on tie");
+        assert!(
+            !g2[0].truncated,
+            "complete exit-0 group should sort first on tie"
+        );
         assert_eq!(g2[0].hosts, vec!["prod-01"]);
         assert_eq!(o2, vec!["prod-02"]);
         assert_eq!(th2, vec!["prod-02"]);
@@ -2540,7 +2631,9 @@ mod tests {
     fn strict_loopback_http_url_rejects_crlf_whitespace_and_control_chars() {
         // Valid loopback URLs (IPv4, localhost, bracketed IPv6, percent-encoded path & query)
         assert!(is_strict_loopback_http_url("http://127.0.0.1:8080/mcp"));
-        assert!(is_strict_loopback_http_url("http://127.0.0.1/mcp%20v1?foo=bar#frag"));
+        assert!(is_strict_loopback_http_url(
+            "http://127.0.0.1/mcp%20v1?foo=bar#frag"
+        ));
         assert!(is_strict_loopback_http_url("http://localhost:3000/rpc"));
         assert!(is_strict_loopback_http_url("http://[::1]:8080/mcp"));
         assert!(is_strict_loopback_http_url("http://[::1]/"));
@@ -2549,13 +2642,19 @@ mod tests {
         assert!(!is_strict_loopback_http_url(
             "http://127.0.0.1:8080/mcp HTTP/1.1\r\nX-Injected-Marker: flip-crlf-mcp-url\r\nX-Trail: "
         ));
-        assert!(!is_strict_loopback_http_url("http://127.0.0.1:8080/mcp\r\n"));
+        assert!(!is_strict_loopback_http_url(
+            "http://127.0.0.1:8080/mcp\r\n"
+        ));
         assert!(!is_strict_loopback_http_url("http://127.0.0.1:8080/mcp\n"));
         assert!(!is_strict_loopback_http_url("http://127.0.0.1:8080/mcp\0"));
         assert!(!is_strict_loopback_http_url("http://127.0.0.1:8080/mcp v1"));
-        assert!(!is_strict_loopback_http_url("http://localhost:3000/mcp?a=1\t2"));
+        assert!(!is_strict_loopback_http_url(
+            "http://localhost:3000/mcp?a=1\t2"
+        ));
         assert!(!is_strict_loopback_http_url("http://[::1]:8080/mcp\x7f"));
-        assert!(!is_strict_loopback_http_url("http://127.0.0.1.evil.com/mcp"));
+        assert!(!is_strict_loopback_http_url(
+            "http://127.0.0.1.evil.com/mcp"
+        ));
     }
 
     #[test]

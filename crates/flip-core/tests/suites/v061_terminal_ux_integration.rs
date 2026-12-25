@@ -16,9 +16,7 @@ use flip_core::session::{
 };
 use flip_core::sftp::SftpManager;
 use flip_core::ssh::types::{AuthPromptKind, AuthPromptResponse, SshConnectRequest};
-use flip_core::store::entities::{
-    HostEnvironment, HostInput, HostProtectionMode, SshConfigData,
-};
+use flip_core::store::entities::{HostEnvironment, HostInput, HostProtectionMode, SshConfigData};
 use flip_core::store::{Store, new_uuid_v7};
 use russh::server::{self, Auth, ChannelOpenHandle, Msg, Server as _, Session};
 use russh::{Channel, ChannelId};
@@ -556,7 +554,11 @@ impl server::Handler for MockSshSftpHandler {
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
         if self.shell_channel == Some(channel) {
-            self.shared.pty_received.lock().unwrap().extend_from_slice(data);
+            self.shared
+                .pty_received
+                .lock()
+                .unwrap()
+                .extend_from_slice(data);
         }
         Ok(())
     }
@@ -601,11 +603,12 @@ async fn spawn_mock_ssh_sftp_server(dir: &Path, tag: &str, shared: Arc<MockSshSf
         ],
     );
     let key = russh::keys::load_secret_key(&key_path, None).unwrap();
-    let mut config = server::Config::default();
-    config.auth_rejection_time = Duration::from_millis(5);
-    config.auth_rejection_time_initial = Some(Duration::from_millis(0));
-    config.keys.push(key);
-    let config = Arc::new(config);
+    let config = Arc::new(server::Config {
+        auth_rejection_time: Duration::from_millis(5),
+        auth_rejection_time_initial: Some(Duration::from_millis(0)),
+        keys: vec![key],
+        ..Default::default()
+    });
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -733,13 +736,7 @@ async fn m1_local_path_completion_truncation_dirs_only_and_symlinks() {
 
     // dirs_only = true returns real dir + symlink-to-dir only
     let r_dirs = mgr
-        .complete_session_path(
-            &sess.session_id,
-            mix_dir.to_str().unwrap(),
-            true,
-            512,
-            2000,
-        )
+        .complete_session_path(&sess.session_id, mix_dir.to_str().unwrap(), true, 512, 2000)
         .await
         .unwrap();
     let dir_names: Vec<&str> = r_dirs.entries.iter().map(|e| e.name.as_str()).collect();
@@ -1100,7 +1097,9 @@ async fn m2_safe_send_terminal_cd_and_local_file_open_and_preview_guards() {
         .create_ssh_session(Arc::clone(&store), ssh_req_for_host(&ro_host))
         .unwrap();
     wait_for_ssh_running(&mgr, &ro_sess.session_id).await;
-    let err_ro = mgr.send_terminal_cd(&ro_sess.session_id, "/tmp").unwrap_err();
+    let err_ro = mgr
+        .send_terminal_cd(&ro_sess.session_id, "/tmp")
+        .unwrap_err();
     assert!(
         matches!(err_ro, FlipError::PolicyDenied { ref code, .. } if code == "HOST_STRICT_READONLY_DENIED"),
         "expected HOST_STRICT_READONLY_DENIED, got {err_ro:?}"
@@ -1129,7 +1128,9 @@ async fn m2_safe_send_terminal_cd_and_local_file_open_and_preview_guards() {
     ));
 
     // Un-unlocked Guarded rejected
-    let err_guarded = mgr.send_terminal_cd(&g_sess.session_id, "/tmp").unwrap_err();
+    let err_guarded = mgr
+        .send_terminal_cd(&g_sess.session_id, "/tmp")
+        .unwrap_err();
     assert!(
         matches!(err_guarded, FlipError::PolicyDenied { ref code, .. } if code == "HOST_PROTECTED_DENIED"),
         "expected HOST_PROTECTED_DENIED, got {err_guarded:?}"
@@ -1137,7 +1138,9 @@ async fn m2_safe_send_terminal_cd_and_local_file_open_and_preview_guards() {
 
     // Unlock Guarded session -> still rejected because OSC 133;A hasn't arrived yet!
     mgr.grant_temp_unlock(&g_sess.session_id, 600).unwrap();
-    let err_not_idle = mgr.send_terminal_cd(&g_sess.session_id, "/tmp").unwrap_err();
+    let err_not_idle = mgr
+        .send_terminal_cd(&g_sess.session_id, "/tmp")
+        .unwrap_err();
     assert!(
         matches!(err_not_idle, FlipError::PolicyDenied { ref code, .. } if code == "TERMINAL_CD_NOT_IDLE"),
         "expected TERMINAL_CD_NOT_IDLE before OSC 133;A, got {err_not_idle:?}"
@@ -1160,7 +1163,9 @@ async fn m2_safe_send_terminal_cd_and_local_file_open_and_preview_guards() {
     tokio::time::sleep(Duration::from_millis(60)).await;
     mgr.send_input(&g_sess.session_id, b"echo hello".to_vec())
         .unwrap();
-    let err_dirty = mgr.send_terminal_cd(&g_sess.session_id, "/tmp").unwrap_err();
+    let err_dirty = mgr
+        .send_terminal_cd(&g_sess.session_id, "/tmp")
+        .unwrap_err();
     assert!(
         matches!(err_dirty, FlipError::PolicyDenied { ref code, .. } if code == "TERMINAL_CD_NOT_IDLE"),
         "dirty prompt must block send_terminal_cd, got {err_dirty:?}"
@@ -1169,7 +1174,9 @@ async fn m2_safe_send_terminal_cd_and_local_file_open_and_preview_guards() {
     // Emit fresh prompt then enter alternate screen (\x1b[?1049h) -> send_terminal_cd blocked!
     shared.send_shell_output(b"\x1b]133;A\x07\x1b[?1049h");
     tokio::time::sleep(Duration::from_millis(80)).await;
-    let err_alt = mgr.send_terminal_cd(&g_sess.session_id, "/tmp").unwrap_err();
+    let err_alt = mgr
+        .send_terminal_cd(&g_sess.session_id, "/tmp")
+        .unwrap_err();
     assert!(
         matches!(err_alt, FlipError::PolicyDenied { ref code, .. } if code == "TERMINAL_CD_NOT_IDLE"),
         "alt screen must block send_terminal_cd, got {err_alt:?}"
@@ -1358,12 +1365,17 @@ async fn m2_ephemeral_loopback_forward_borrowed_handle_isolation_and_reaper() {
         let n = s.read(&mut buf).await.unwrap();
         buf[..n].to_vec()
     }
-    assert_eq!(probe_echo(fw_a1.local_port, b"PING_A").await, b"ECHO:PING_A");
+    assert_eq!(
+        probe_echo(fw_a1.local_port, b"PING_A").await,
+        b"ECHO:PING_A"
+    );
     assert_eq!(probe_echo(fw_b.local_port, b"PING_B").await, b"ECHO:PING_B");
 
     // Excluded from persistent `list_states()` and `suspend_rules_for_host()`
     assert!(pf_mgr.list_states().is_empty());
-    let suspended = pf_mgr.suspend_rules_for_host(&host_id, "test suspend").await;
+    let suspended = pf_mgr
+        .suspend_rules_for_host(&host_id, "test suspend")
+        .await;
     assert!(suspended.is_empty());
     assert_eq!(
         pf_mgr
@@ -1392,7 +1404,11 @@ async fn m2_ephemeral_loopback_forward_borrowed_handle_isolation_and_reaper() {
         !handle_a.is_closed(),
         "Stopping borrowed ephemeral PF MUST NEVER disconnect the terminal's SSH handle!"
     );
-    assert!(TcpStream::connect(("127.0.0.1", fw_a1.local_port)).await.is_err());
+    assert!(
+        TcpStream::connect(("127.0.0.1", fw_a1.local_port))
+            .await
+            .is_err()
+    );
     assert_eq!(
         probe_echo(fw_b.local_port, b"STILL_ALIVE").await,
         b"ECHO:STILL_ALIVE"
@@ -1413,7 +1429,11 @@ async fn m2_ephemeral_loopback_forward_borrowed_handle_isolation_and_reaper() {
             .is_empty()
     );
     assert!(!handle_b.is_closed());
-    assert!(TcpStream::connect(("127.0.0.1", fw_b.local_port)).await.is_err());
+    assert!(
+        TcpStream::connect(("127.0.0.1", fw_b.local_port))
+            .await
+            .is_err()
+    );
 
     echo_task.abort();
     let _ = sess_mgr.close_session(&sess_a.session_id);

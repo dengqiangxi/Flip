@@ -126,11 +126,12 @@ async fn start_mock_m4_server(
     assert!(out.status.success());
     let key = russh::keys::load_secret_key(&key_path, None).unwrap();
 
-    let mut config = server::Config::default();
-    config.auth_rejection_time = Duration::from_millis(5);
-    config.auth_rejection_time_initial = Some(Duration::from_millis(0));
-    config.keys.push(key);
-    let config = Arc::new(config);
+    let config = Arc::new(server::Config {
+        auth_rejection_time: Duration::from_millis(5),
+        auth_rejection_time_initial: Some(Duration::from_millis(0)),
+        keys: vec![key],
+        ..Default::default()
+    });
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -167,7 +168,8 @@ fn extract_tool_json(res: &rmcp::model::CallToolResult) -> (bool, serde_json::Va
 }
 
 #[tokio::test]
-async fn v4_m4_structured_parsing_decoupling_truncation_exclusion_redaction_and_history_isolation() {
+async fn v4_m4_structured_parsing_decoupling_truncation_exclusion_redaction_and_history_isolation()
+{
     let dir = TempDirGuard::new("v4m4-struct");
 
     let p1 = start_mock_m4_server(&dir.0, "n1", |cmd| {
@@ -206,7 +208,9 @@ async fn v4_m4_structured_parsing_decoupling_truncation_exclusion_redaction_and_
                  /dev/sda1 104857600 47185920 57671680 45% /\n",
             );
             for i in 0..80 {
-                s.push_str(&format!("/dev/loop{i} 10000 5000 5000 50% /mnt/vol-{i:03}\n"));
+                s.push_str(&format!(
+                    "/dev/loop{i} 10000 5000 5000 50% /mnt/vol-{i:03}\n"
+                ));
             }
             s
         } else {
@@ -243,7 +247,9 @@ async fn v4_m4_structured_parsing_decoupling_truncation_exclusion_redaction_and_
     let h3 = mk_host("node-trunc", p3);
 
     // 1. `df -Pk` with 1 truncated host -> truncated host excluded from structured table!
-    let set_3 = Arc::new(FrozenTargetSet::from_hosts(&store, &[h1.clone(), h2.clone(), h3.clone()]).unwrap());
+    let set_3 = Arc::new(
+        FrozenTargetSet::from_hosts(&store, &[h1.clone(), h2.clone(), h3.clone()]).unwrap(),
+    );
     let out_df = cluster
         .run_task(
             Arc::clone(&store),
@@ -275,14 +281,24 @@ async fn v4_m4_structured_parsing_decoupling_truncation_exclusion_redaction_and_
         .await;
 
     assert!(!out_df.report.summary.all_complete);
-    assert_eq!(out_df.report.summary.parse_status, ClusterParseStatus::Parsed);
-    assert_eq!(out_df.report.results[2].status, ClusterHostStatus::Succeeded);
+    assert_eq!(
+        out_df.report.summary.parse_status,
+        ClusterParseStatus::Parsed
+    );
+    assert_eq!(
+        out_df.report.results[2].status,
+        ClusterHostStatus::Succeeded
+    );
     assert!(out_df.report.results[2].truncated);
     assert_eq!(
         out_df.report.results[2].parse_status,
         ClusterParseStatus::SkippedIncomplete
     );
-    let table = out_df.report.structured.as_ref().expect("structured df table");
+    let table = out_df
+        .report
+        .structured
+        .as_ref()
+        .expect("structured df table");
     assert_eq!(table.lens, ClusterLensKind::DiskUsage);
     assert_eq!(table.parsed_host_count, 2);
     assert_eq!(table.skipped_incomplete_hosts, vec!["node-trunc"]);
@@ -378,7 +394,11 @@ async fn v4_m4_structured_parsing_decoupling_truncation_exclusion_redaction_and_
         .await;
     assert!(out_sec.report.summary.all_complete);
     assert!(!out_sec.report.summary.all_identical);
-    let sec_tbl = out_sec.report.structured.as_ref().expect("json structured table");
+    let sec_tbl = out_sec
+        .report
+        .structured
+        .as_ref()
+        .expect("json structured table");
     assert_eq!(sec_tbl.lens, ClusterLensKind::JsonDocument);
     let csv = export_cluster_report_csv(&out_sec.report, ClusterCsvExportMode::Structured);
     assert!(!csv.contains("sk-proj-AAAA"));
@@ -463,7 +483,10 @@ async fn v4_m4_mcp_broadcast_command_includes_structured_table_for_docker_ndjson
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(matches!(req.detail, McpApprovalKind::ClientAuthorize { .. }));
+            assert!(matches!(
+                req.detail,
+                McpApprovalKind::ClientAuthorize { .. }
+            ));
             mcp_a.respond_approval(
                 &req.request_id,
                 McpApprovalDecision {

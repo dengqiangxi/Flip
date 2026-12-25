@@ -278,7 +278,7 @@ mod tests {
             let start = line.find('\'').unwrap() + 1;
             let end = line[start..].find('\'').unwrap() + start;
             let decoded = data_encoding::BASE64
-                .decode(line[start..end].as_bytes())
+                .decode(&line.as_bytes()[start..end])
                 .expect("valid base64");
             let script = String::from_utf8(decoded).expect("valid utf8");
             let out = Command::new(bin)

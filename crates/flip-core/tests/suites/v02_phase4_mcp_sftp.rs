@@ -235,7 +235,10 @@ impl SftpHandler for MockSftpHandler {
 
     async fn lstat(&mut self, id: u32, path: SftpString) -> Result<Attrs, Self::Error> {
         let st = self.fs.lock().unwrap();
-        let node = st.nodes.get(&path.to_string()).ok_or(StatusCode::NoSuchFile)?;
+        let node = st
+            .nodes
+            .get(&path.to_string())
+            .ok_or(StatusCode::NoSuchFile)?;
         Ok(Attrs {
             id,
             attrs: node.to_attrs(),
@@ -299,7 +302,12 @@ impl SftpHandler for MockSftpHandler {
         let resolved = {
             let mut st = self.fs.lock().unwrap();
             let resolved = st.resolve(&raw);
-            if !is_write && st.unreadable_paths.iter().any(|u| u == &resolved || u == &raw) {
+            if !is_write
+                && st
+                    .unreadable_paths
+                    .iter()
+                    .any(|u| u == &resolved || u == &raw)
+            {
                 return Err(StatusCode::PermissionDenied);
             }
             if is_write {
@@ -336,7 +344,11 @@ impl SftpHandler for MockSftpHandler {
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
-        let (path, _, _) = self.handles.get(&handle).cloned().ok_or(StatusCode::Failure)?;
+        let (path, _, _) = self
+            .handles
+            .get(&handle)
+            .cloned()
+            .ok_or(StatusCode::Failure)?;
         let st = self.fs.lock().unwrap();
         let Some(MockNode::File { data, .. }) = st.nodes.get(&path) else {
             return Err(StatusCode::NoSuchFile);
@@ -359,7 +371,11 @@ impl SftpHandler for MockSftpHandler {
         offset: u64,
         data: Vec<u8>,
     ) -> Result<Status, Self::Error> {
-        let (path, _, _) = self.handles.get(&handle).cloned().ok_or(StatusCode::Failure)?;
+        let (path, _, _) = self
+            .handles
+            .get(&handle)
+            .cloned()
+            .ok_or(StatusCode::Failure)?;
         let mut st = self.fs.lock().unwrap();
         let mtime = st.tick();
         let Some(MockNode::File {
@@ -412,7 +428,10 @@ impl SftpHandler for MockSftpHandler {
         if st.nodes.contains_key(&new_s) {
             return Err(StatusCode::Failure);
         }
-        let node = st.nodes.remove(&oldpath.to_string()).ok_or(StatusCode::NoSuchFile)?;
+        let node = st
+            .nodes
+            .remove(&oldpath.to_string())
+            .ok_or(StatusCode::NoSuchFile)?;
         st.nodes.insert(new_s, node);
         Ok(ok_status(id))
     }
@@ -613,23 +632,29 @@ impl server::Handler for VerifyMockSshHandler {
     }
 }
 
-async fn start_verify_ssh_server(
-    dir: &Path,
-    cfg: Arc<Mutex<VerifyMockConfig>>,
-) -> u16 {
+async fn start_verify_ssh_server(dir: &Path, cfg: Arc<Mutex<VerifyMockConfig>>) -> u16 {
     let key_path = dir.join(format!("verify_ed25519_{}", new_uuid_v7()));
     let out = Command::new("/usr/bin/ssh-keygen")
-        .args(["-q", "-t", "ed25519", "-N", "", "-f", key_path.to_str().unwrap()])
+        .args([
+            "-q",
+            "-t",
+            "ed25519",
+            "-N",
+            "",
+            "-f",
+            key_path.to_str().unwrap(),
+        ])
         .output()
         .expect("ssh-keygen");
     assert!(out.status.success());
     let key = russh::keys::load_secret_key(&key_path, None).unwrap();
 
-    let mut config = server::Config::default();
-    config.auth_rejection_time = Duration::from_millis(5);
-    config.auth_rejection_time_initial = Some(Duration::from_millis(0));
-    config.keys.push(key);
-    let config = Arc::new(config);
+    let config = Arc::new(server::Config {
+        auth_rejection_time: Duration::from_millis(5),
+        auth_rejection_time_initial: Some(Duration::from_millis(0)),
+        keys: vec![key],
+        ..Default::default()
+    });
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -696,7 +721,10 @@ async fn connect_verify_ssh(
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     auth_task.abort();
-    assert_eq!(sessions.get_session(&sid).unwrap().state, SessionState::Running);
+    assert_eq!(
+        sessions.get_session(&sid).unwrap().state,
+        SessionState::Running
+    );
     sid
 }
 
@@ -836,7 +864,14 @@ async fn t3_1_sftp_write_file_bounds_and_five_point_integrity() {
         st.put_file("/etc/real.conf", b"real=1\n", 0o640);
         st.put_symlink("/etc/link.conf", "/etc/real.conf");
     }
-    let sftp_id = spawn_mock_sftp(&sftp, Arc::clone(&store), &host.id, "web-01", Arc::clone(&fs)).await;
+    let sftp_id = spawn_mock_sftp(
+        &sftp,
+        Arc::clone(&store),
+        &host.id,
+        "web-01",
+        Arc::clone(&fs),
+    )
+    .await;
 
     // A. Existing file > 4 MiB -> HARD BLOCK with FILE_TOO_LARGE_FOR_SAFE_OVERWRITE (no overwrite!)
     let (is_err, body) = extract_tool_json(
@@ -852,9 +887,16 @@ async fn t3_1_sftp_write_file_bounds_and_five_point_integrity() {
             .await
             .unwrap(),
     );
-    assert!(is_err && body["code"] == "FILE_TOO_LARGE_FOR_SAFE_OVERWRITE", "got {body}");
+    assert!(
+        is_err && body["code"] == "FILE_TOO_LARGE_FOR_SAFE_OVERWRITE",
+        "got {body}"
+    );
     assert_eq!(
-        fs.lock().unwrap().get_file_bytes("/etc/huge.conf").unwrap().len(),
+        fs.lock()
+            .unwrap()
+            .get_file_bytes("/etc/huge.conf")
+            .unwrap()
+            .len(),
         4 * 1024 * 1024 + 128
     );
 
@@ -872,9 +914,15 @@ async fn t3_1_sftp_write_file_bounds_and_five_point_integrity() {
             .await
             .unwrap(),
     );
-    assert!(is_err, "unreadable existing file MUST be blocked, got {body}");
+    assert!(
+        is_err,
+        "unreadable existing file MUST be blocked, got {body}"
+    );
     assert_eq!(
-        fs.lock().unwrap().get_file_bytes("/etc/secret.conf").unwrap(),
+        fs.lock()
+            .unwrap()
+            .get_file_bytes("/etc/secret.conf")
+            .unwrap(),
         b"top-secret\n"
     );
 
@@ -889,7 +937,9 @@ async fn t3_1_sftp_write_file_bounds_and_five_point_integrity() {
                 .unwrap()
                 .unwrap();
             // Concurrent external edit while approval dialog is open
-            fs_c.lock().unwrap().put_file("/etc/app.conf", b"version=2-external\n", 0o640);
+            fs_c.lock()
+                .unwrap()
+                .put_file("/etc/app.conf", b"version=2-external\n", 0o640);
             mcp_c.respond_approval(
                 &req.request_id,
                 McpApprovalDecision {
@@ -915,7 +965,10 @@ async fn t3_1_sftp_write_file_bounds_and_five_point_integrity() {
                 .unwrap(),
         );
         t.await.unwrap();
-        assert!(is_err && body["code"] == "CONFLICT_MODIFIED_DURING_APPROVAL", "got {body}");
+        assert!(
+            is_err && body["code"] == "CONFLICT_MODIFIED_DURING_APPROVAL",
+            "got {body}"
+        );
         assert_eq!(
             fs.lock().unwrap().get_file_bytes("/etc/app.conf").unwrap(),
             b"version=2-external\n"
@@ -960,17 +1013,25 @@ async fn t3_1_sftp_write_file_bounds_and_five_point_integrity() {
                 .unwrap(),
         );
         t.await.unwrap();
-        assert!(is_err && body["code"] == "CONFLICT_MODIFIED_DURING_APPROVAL", "got {body}");
+        assert!(
+            is_err && body["code"] == "CONFLICT_MODIFIED_DURING_APPROVAL",
+            "got {body}"
+        );
         assert_eq!(
-            fs.lock().unwrap().get_file_bytes("/etc/brand-new.conf").unwrap(),
+            fs.lock()
+                .unwrap()
+                .get_file_bytes("/etc/brand-new.conf")
+                .unwrap(),
             b"someone-created-first\n"
         );
     }
 
     // E. Checkpoint 3: Modified right before posix_rename (when temp file closes) -> CONFLICT_MODIFIED_BEFORE_REPLACE
     {
-        fs.lock().unwrap().mutate_on_temp_close =
-            Some(("/etc/app.conf".into(), b"version=2b-just-before-rename\n".to_vec()));
+        fs.lock().unwrap().mutate_on_temp_close = Some((
+            "/etc/app.conf".into(),
+            b"version=2b-just-before-rename\n".to_vec(),
+        ));
         let mut rx = mcp.subscribe_approvals();
         let mcp_c = Arc::clone(&mcp);
         let t = tokio::spawn(async move {
@@ -1003,7 +1064,10 @@ async fn t3_1_sftp_write_file_bounds_and_five_point_integrity() {
                 .unwrap(),
         );
         t.await.unwrap();
-        assert!(is_err && body["code"] == "CONFLICT_MODIFIED_BEFORE_REPLACE", "got {body}");
+        assert!(
+            is_err && body["code"] == "CONFLICT_MODIFIED_BEFORE_REPLACE",
+            "got {body}"
+        );
         let st = fs.lock().unwrap();
         assert_eq!(
             st.get_file_bytes("/etc/app.conf").unwrap(),
@@ -1053,7 +1117,10 @@ async fn t3_1_sftp_write_file_bounds_and_five_point_integrity() {
         let bak = body["backupPath"].as_str().expect("hidden backupPath");
         assert!(bak.contains("/.flip-bak.real.conf."), "got {bak}");
         let st = fs.lock().unwrap();
-        assert!(matches!(st.nodes.get("/etc/link.conf"), Some(MockNode::Symlink { .. })));
+        assert!(matches!(
+            st.nodes.get("/etc/link.conf"),
+            Some(MockNode::Symlink { .. })
+        ));
         assert_eq!(st.get_file_bytes("/etc/real.conf").unwrap(), b"real=2\n");
         assert_eq!(st.get_file_bytes(bak).unwrap(), b"real=1\n");
     }
@@ -1095,7 +1162,10 @@ async fn t3_1_sftp_write_file_bounds_and_five_point_integrity() {
                 .unwrap(),
         );
         t.await.unwrap();
-        assert!(is_err && body["code"] == "SFTP_POST_WRITE_VERIFY_FAILED", "got {body}");
+        assert!(
+            is_err && body["code"] == "SFTP_POST_WRITE_VERIFY_FAILED",
+            "got {body}"
+        );
     }
 
     // H. Oversized new payload > 4 MiB -> hard-blocked with FILE_TOO_LARGE_FOR_SAFE_OVERWRITE
@@ -1119,7 +1189,12 @@ async fn t3_1_sftp_write_file_bounds_and_five_point_integrity() {
             is_err && body["code"] == "FILE_TOO_LARGE_FOR_SAFE_OVERWRITE",
             "expected oversized payload rejection, got {body}"
         );
-        assert!(fs.lock().unwrap().get_file_bytes("/etc/new-huge.conf").is_none());
+        assert!(
+            fs.lock()
+                .unwrap()
+                .get_file_bytes("/etc/new-huge.conf")
+                .is_none()
+        );
     }
 
     drop(client);
@@ -1198,9 +1273,16 @@ async fn t3_2_sftp_patch_file_integrity_and_forbids_non_atomic_fallback() {
                 .unwrap(),
         );
         t.await.unwrap();
-        assert!(is_err && body["code"] == "SFTP_NON_ATOMIC_FORBIDDEN", "got {body}");
+        assert!(
+            is_err && body["code"] == "SFTP_NON_ATOMIC_FORBIDDEN",
+            "got {body}"
+        );
         assert_eq!(
-            fs_no_posix.lock().unwrap().get_file_bytes("/etc/nginx.conf").unwrap(),
+            fs_no_posix
+                .lock()
+                .unwrap()
+                .get_file_bytes("/etc/nginx.conf")
+                .unwrap(),
             b"worker_processes 2;\n"
         );
     }
@@ -1259,9 +1341,16 @@ async fn t3_2_sftp_patch_file_integrity_and_forbids_non_atomic_fallback() {
                 .unwrap(),
         );
         t.await.unwrap();
-        assert!(is_err && body["code"] == "CONFLICT_MODIFIED_DURING_APPROVAL", "got {body}");
+        assert!(
+            is_err && body["code"] == "CONFLICT_MODIFIED_DURING_APPROVAL",
+            "got {body}"
+        );
         assert_eq!(
-            fs_ok.lock().unwrap().get_file_bytes("/etc/nginx.conf").unwrap(),
+            fs_ok
+                .lock()
+                .unwrap()
+                .get_file_bytes("/etc/nginx.conf")
+                .unwrap(),
             b"worker_processes 8;\n"
         );
     }
@@ -1381,20 +1470,47 @@ async fn t3_3_broadcast_sftp_patch_multi_diff_precheck_and_rollback_conflict() {
     let fs1 = Arc::new(Mutex::new(MockFs::new()));
     let fs2 = Arc::new(Mutex::new(MockFs::new()));
     let fs3 = Arc::new(Mutex::new(MockFs::new()));
-    fs1.lock()
-        .unwrap()
-        .put_file("/etc/nginx.conf", b"server_name web;\nkeepalive_timeout 30;\n", 0o640);
-    fs2.lock()
-        .unwrap()
-        .put_file("/etc/nginx.conf", b"server_name web;\nkeepalive_timeout 30;\n", 0o640);
+    fs1.lock().unwrap().put_file(
+        "/etc/nginx.conf",
+        b"server_name web;\nkeepalive_timeout 30;\n",
+        0o640,
+    );
+    fs2.lock().unwrap().put_file(
+        "/etc/nginx.conf",
+        b"server_name web;\nkeepalive_timeout 30;\n",
+        0o640,
+    );
     // Node 3 initially fails pre-check (does not contain keepalive_timeout 30;)
-    fs3.lock()
-        .unwrap()
-        .put_file("/etc/nginx.conf", b"server_name edge;\nkeepalive_timeout 999;\n", 0o640);
+    fs3.lock().unwrap().put_file(
+        "/etc/nginx.conf",
+        b"server_name edge;\nkeepalive_timeout 999;\n",
+        0o640,
+    );
 
-    let _sftp1 = spawn_mock_sftp(&sftp, Arc::clone(&store), &hosts[0].id, "node-1", Arc::clone(&fs1)).await;
-    let _sftp2 = spawn_mock_sftp(&sftp, Arc::clone(&store), &hosts[1].id, "node-2", Arc::clone(&fs2)).await;
-    let _sftp3 = spawn_mock_sftp(&sftp, Arc::clone(&store), &hosts[2].id, "node-3", Arc::clone(&fs3)).await;
+    let _sftp1 = spawn_mock_sftp(
+        &sftp,
+        Arc::clone(&store),
+        &hosts[0].id,
+        "node-1",
+        Arc::clone(&fs1),
+    )
+    .await;
+    let _sftp2 = spawn_mock_sftp(
+        &sftp,
+        Arc::clone(&store),
+        &hosts[1].id,
+        "node-2",
+        Arc::clone(&fs2),
+    )
+    .await;
+    let _sftp3 = spawn_mock_sftp(
+        &sftp,
+        Arc::clone(&store),
+        &hosts[2].id,
+        "node-3",
+        Arc::clone(&fs3),
+    )
+    .await;
 
     // A. Default abortOnPrecheckFail=true aborts ENTIRE cluster before approval when node-3 fails precheck
     {
@@ -1412,10 +1528,16 @@ async fn t3_3_broadcast_sftp_patch_multi_diff_precheck_and_rollback_conflict() {
                 .await
                 .unwrap(),
         );
-        assert!(is_err && body["code"] == "PRECHECK_FAILED", "expected PRECHECK_FAILED, got {body}");
+        assert!(
+            is_err && body["code"] == "PRECHECK_FAILED",
+            "expected PRECHECK_FAILED, got {body}"
+        );
         // Zero hosts modified!
         assert_eq!(
-            fs1.lock().unwrap().get_file_bytes("/etc/nginx.conf").unwrap(),
+            fs1.lock()
+                .unwrap()
+                .get_file_bytes("/etc/nginx.conf")
+                .unwrap(),
             b"server_name web;\nkeepalive_timeout 30;\n"
         );
     }
@@ -1458,24 +1580,33 @@ async fn t3_3_broadcast_sftp_patch_multi_diff_precheck_and_rollback_conflict() {
                 .unwrap(),
         );
         t.await.unwrap();
-        assert!(!is_err, "partial_success broadcast returned RPC err: {body}");
+        assert!(
+            !is_err,
+            "partial_success broadcast returned RPC err: {body}"
+        );
         assert_eq!(body["rolloutStatus"], "partial_success", "got {body}");
         assert_eq!(body["summary"]["succeeded"], 2);
         assert_eq!(body["summary"]["precheckFailed"], 1);
         assert_eq!(body["failedHosts"].as_array().unwrap().len(), 1);
         // Reset node-1 & node-2 back to 30 for step B
-        fs1.lock()
-            .unwrap()
-            .put_file("/etc/nginx.conf", b"server_name web;\nkeepalive_timeout 30;\n", 0o640);
-        fs2.lock()
-            .unwrap()
-            .put_file("/etc/nginx.conf", b"server_name web;\nkeepalive_timeout 30;\n", 0o640);
+        fs1.lock().unwrap().put_file(
+            "/etc/nginx.conf",
+            b"server_name web;\nkeepalive_timeout 30;\n",
+            0o640,
+        );
+        fs2.lock().unwrap().put_file(
+            "/etc/nginx.conf",
+            b"server_name web;\nkeepalive_timeout 30;\n",
+            0o640,
+        );
     }
 
     // B. Multi-Diff Grouping: give node-3 different surrounding context so there are 2 distinct Diff groups!
-    fs3.lock()
-        .unwrap()
-        .put_file("/etc/nginx.conf", b"server_name canary-edge;\nkeepalive_timeout 30;\n", 0o640);
+    fs3.lock().unwrap().put_file(
+        "/etc/nginx.conf",
+        b"server_name canary-edge;\nkeepalive_timeout 30;\n",
+        0o640,
+    );
     {
         let mut rx = mcp.subscribe_approvals();
         let mcp_c = Arc::clone(&mcp);
@@ -1485,22 +1616,30 @@ async fn t3_3_broadcast_sftp_patch_multi_diff_precheck_and_rollback_conflict() {
                 .unwrap()
                 .unwrap();
             match req.detail {
-                McpApprovalKind::ToolConfirm { summary, is_prod_target, .. } => {
+                McpApprovalKind::ToolConfirm {
+                    summary,
+                    is_prod_target,
+                    ..
+                } => {
                     assert!(is_prod_target);
                     assert!(
                         summary.contains("2 distinct diff group(s)"),
                         "expected multi-diff header in summary:\n{summary}"
                     );
                     assert!(
-                        summary.contains("=== Diff Group 1/2") && summary.contains("=== Diff Group 2/2"),
+                        summary.contains("=== Diff Group 1/2")
+                            && summary.contains("=== Diff Group 2/2"),
                         "expected ALL distinct diff groups in summary:\n{summary}"
                     );
                     assert!(
-                        summary.contains("node-1") && summary.contains("node-2") && summary.contains("node-3"),
+                        summary.contains("node-1")
+                            && summary.contains("node-2")
+                            && summary.contains("node-3"),
                         "expected all host labels grouped in summary:\n{summary}"
                     );
                     assert!(
-                        summary.contains("server_name web;") && summary.contains("server_name canary-edge;"),
+                        summary.contains("server_name web;")
+                            && summary.contains("server_name canary-edge;"),
                         "expected BOTH distinct diff hunks in approval card:\n{summary}"
                     );
                 }
@@ -1539,7 +1678,10 @@ async fn t3_3_broadcast_sftp_patch_multi_diff_precheck_and_rollback_conflict() {
         assert_eq!(body["distinctDiffGroups"], 2);
         assert_eq!(body["summary"]["succeeded"], 3);
         assert_eq!(
-            fs3.lock().unwrap().get_file_bytes("/etc/nginx.conf").unwrap(),
+            fs3.lock()
+                .unwrap()
+                .get_file_bytes("/etc/nginx.conf")
+                .unwrap(),
             b"server_name canary-edge;\nkeepalive_timeout 65;\n"
         );
     }
@@ -1585,18 +1727,27 @@ async fn t3_3_broadcast_sftp_patch_multi_diff_precheck_and_rollback_conflict() {
         );
         t.await.unwrap();
         assert!(!is_err, "canary patch call returned RPC err: {body}");
-        assert_eq!(body["rolloutStatus"], "aborted_remaining_hosts", "got {body}");
+        assert_eq!(
+            body["rolloutStatus"], "aborted_remaining_hosts",
+            "got {body}"
+        );
         assert_eq!(body["summary"]["rolledBackSingleHost"], 1);
         assert_eq!(body["summary"]["abortedRemainingHosts"], 2);
         assert_eq!(body["results"][0]["status"], "rolled_back_single_host");
         assert_eq!(body["results"][0]["rolledBack"], true);
         // node-1 cleanly rolled back to keepalive_timeout 65; and node-2/node-3 untouched!
         assert_eq!(
-            fs1.lock().unwrap().get_file_bytes("/etc/nginx.conf").unwrap(),
+            fs1.lock()
+                .unwrap()
+                .get_file_bytes("/etc/nginx.conf")
+                .unwrap(),
             b"server_name web;\nkeepalive_timeout 65;\n"
         );
         assert_eq!(
-            fs2.lock().unwrap().get_file_bytes("/etc/nginx.conf").unwrap(),
+            fs2.lock()
+                .unwrap()
+                .get_file_bytes("/etc/nginx.conf")
+                .unwrap(),
             b"server_name web;\nkeepalive_timeout 65;\n"
         );
     }
@@ -1651,7 +1802,10 @@ async fn t3_3_broadcast_sftp_patch_multi_diff_precheck_and_rollback_conflict() {
         );
         t.await.unwrap();
         assert!(!is_err, "rollback conflict test RPC err: {body}");
-        assert_eq!(body["rolloutStatus"], "rollback_aborted_conflict", "got {body}");
+        assert_eq!(
+            body["rolloutStatus"], "rollback_aborted_conflict",
+            "got {body}"
+        );
         assert_eq!(body["summary"]["rollbackAbortedConflict"], 1);
         assert_eq!(body["results"][0]["status"], "rollback_aborted_conflict");
         assert_eq!(body["results"][0]["rolledBack"], false);
@@ -1659,25 +1813,26 @@ async fn t3_3_broadcast_sftp_patch_multi_diff_precheck_and_rollback_conflict() {
         assert!(body["results"][0]["backupPath"].as_str().is_some());
         // CRITICAL: V4 external hotfix was NOT clobbered by rollback!
         assert_eq!(
-            fs1.lock().unwrap().get_file_bytes("/etc/nginx.conf").unwrap(),
+            fs1.lock()
+                .unwrap()
+                .get_file_bytes("/etc/nginx.conf")
+                .unwrap(),
             b"server_name web;\n# V4_EXTERNAL_OPERATOR_HOTFIX\nkeepalive_timeout 120;\n"
         );
     }
 
     // E. Checkpoint 5 when external V4 edit grows remote file > 4 MiB -> MUST still report
     //    `rollback_aborted_conflict` (not `rollback_failed`) and preserve the oversized V4 file!
-    fs1.lock()
-        .unwrap()
-        .put_file("/etc/nginx.conf", b"server_name web;\nkeepalive_timeout 65;\n", 0o640);
+    fs1.lock().unwrap().put_file(
+        "/etc/nginx.conf",
+        b"server_name web;\nkeepalive_timeout 65;\n",
+        0o640,
+    );
     let huge_v4 = vec![b'V'; MAX_SAFE_INTEGRITY_BYTES + 128];
     {
         let mut vc = verify_cfg_1.lock().unwrap();
         vc.exit_code = 1;
-        vc.on_verify_mutate = Some((
-            Arc::clone(&fs1),
-            "/etc/nginx.conf".into(),
-            huge_v4.clone(),
-        ));
+        vc.on_verify_mutate = Some((Arc::clone(&fs1), "/etc/nginx.conf".into(), huge_v4.clone()));
     }
     {
         let mut rx = mcp.subscribe_approvals();
@@ -1718,11 +1873,18 @@ async fn t3_3_broadcast_sftp_patch_multi_diff_precheck_and_rollback_conflict() {
         );
         t.await.unwrap();
         assert!(!is_err, "oversized rollback conflict test RPC err: {body}");
-        assert_eq!(body["rolloutStatus"], "rollback_aborted_conflict", "got {body}");
+        assert_eq!(
+            body["rolloutStatus"], "rollback_aborted_conflict",
+            "got {body}"
+        );
         assert_eq!(body["results"][0]["status"], "rollback_aborted_conflict");
         assert_eq!(body["results"][0]["rollbackAbortedConflict"], true);
         assert_eq!(
-            fs1.lock().unwrap().get_file_bytes("/etc/nginx.conf").unwrap().len(),
+            fs1.lock()
+                .unwrap()
+                .get_file_bytes("/etc/nginx.conf")
+                .unwrap()
+                .len(),
             huge_v4.len()
         );
     }
@@ -1768,7 +1930,9 @@ async fn t3_4_editor_auto_hidden_backup_prod_and_unknown_with_rotation() {
             })
             .unwrap();
         let fs = Arc::new(Mutex::new(MockFs::new()));
-        fs.lock().unwrap().put_file("/etc/cfg.toml", b"v=0\n", 0o640);
+        fs.lock()
+            .unwrap()
+            .put_file("/etc/cfg.toml", b"v=0\n", 0o640);
         let sid = spawn_mock_sftp(&sftp, Arc::clone(&store), &h.id, label, Arc::clone(&fs)).await;
 
         let mut last_mtime;
@@ -1782,7 +1946,11 @@ async fn t3_4_editor_auto_hidden_backup_prod_and_unknown_with_rotation() {
         last_size = initial.original_size;
         last_sha = initial.original_sha256;
 
-        let rounds = if env == Some(HostEnvironment::Prod) { 7 } else { 1 };
+        let rounds = if env == Some(HostEnvironment::Prod) {
+            7
+        } else {
+            1
+        };
         for i in 1..=rounds {
             let res = sftp
                 .write_remote_text_file_with_options(

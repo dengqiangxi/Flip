@@ -132,8 +132,9 @@ fn local_media_preview_validates_png_pdf_svg_magic_and_enforces_size_limit() {
         let f = std::fs::File::create(&huge_pdf).unwrap();
         f.set_len((MAX_MEDIA_PREVIEW_BYTES as u64) + 1024).unwrap();
     }
-    let err_50m = read_local_media_preview_file(huge_pdf.to_str().unwrap(), MAX_MEDIA_PREVIEW_BYTES)
-        .expect_err("file > 50 MiB must be rejected");
+    let err_50m =
+        read_local_media_preview_file(huge_pdf.to_str().unwrap(), MAX_MEDIA_PREVIEW_BYTES)
+            .expect_err("file > 50 MiB must be rejected");
     assert!(
         err_50m.to_string().contains("50 MiB"),
         "expected 50 MiB error, got {err_50m}"

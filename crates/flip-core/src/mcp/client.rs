@@ -314,7 +314,9 @@ pub fn resolve_secret_placeholders(store: &Store, raw: &str) -> FlipResult<Zeroi
         };
         let name = after[..end].trim();
         let val_bytes = store.get_secret(name)?.ok_or_else(|| {
-            FlipError::NotFound(format!("referenced secret '${{secret:{name}}}' not found in vault"))
+            FlipError::NotFound(format!(
+                "referenced secret '${{secret:{name}}}' not found in vault"
+            ))
         })?;
         let val_str = String::from_utf8(val_bytes.to_vec())
             .map_err(|_| FlipError::Crypto(format!("secret '{name}' is not valid UTF-8")))?;
@@ -409,8 +411,11 @@ async fn health_check_stdio(
         }
     });
 
-    let transport = TokioChildProcess::new(cmd)
-        .map_err(|e| FlipError::Io(std::io::Error::other(format!("spawn stdio MCP server failed: {e}"))))?;
+    let transport = TokioChildProcess::new(cmd).map_err(|e| {
+        FlipError::Io(std::io::Error::other(format!(
+            "spawn stdio MCP server failed: {e}"
+        )))
+    })?;
 
     let client_cfg = ClientConfig::new(
         ClientCapabilities::default(),
@@ -451,11 +456,7 @@ async fn health_check_stdio(
 }
 
 fn validate_http_request_path(path: &str) -> FlipResult<()> {
-    if !path.starts_with('/')
-        || path
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control())
-    {
+    if !path.starts_with('/') || path.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(FlipError::InvalidArgument(
             "invalid HTTP request path: contains whitespace or control characters".into(),
         ));
@@ -641,7 +642,9 @@ pub fn import_mcp_servers_json(store: &Store, raw_json: &str) -> FlipResult<(usi
         .or_else(|| val.get("servers"))
         .and_then(|v| v.as_object())
         .ok_or_else(|| {
-            FlipError::InvalidArgument("JSON must contain an 'mcpServers' or 'servers' object".into())
+            FlipError::InvalidArgument(
+                "JSON must contain an 'mcpServers' or 'servers' object".into(),
+            )
         })?;
 
     let mut count = 0usize;
@@ -650,10 +653,7 @@ pub fn import_mcp_servers_json(store: &Store, raw_json: &str) -> FlipResult<(usi
         let Some(obj) = cfg.as_object() else {
             continue;
         };
-        let url = obj
-            .get("url")
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
+        let url = obj.get("url").and_then(|v| v.as_str()).map(str::to_string);
         let command = obj
             .get("command")
             .and_then(|v| v.as_str())
@@ -803,11 +803,7 @@ async fn post_streamable_http_rpc(
 
     let resp = tokio::time::timeout(Duration::from_secs(timeout_secs), req.send())
         .await
-        .map_err(|_| {
-            FlipError::Cancelled(format!(
-                "HTTP MCP request timed out ({timeout_secs}s)"
-            ))
-        })?
+        .map_err(|_| FlipError::Cancelled(format!("HTTP MCP request timed out ({timeout_secs}s)")))?
         .map_err(|e| FlipError::Storage(format!("HTTP MCP request failed: {e}")))?;
 
     let status_code = resp.status().as_u16();
@@ -1019,10 +1015,13 @@ async fn list_tools_for_prepared(
             let running = pool
                 .get_or_connect_stdio(server_id, &fingerprint, &cmd, &args, &env)
                 .await?;
-            let list_attempt = tokio::time::timeout(Duration::from_secs(10), running.list_tools(None))
-                .await
-                .map_err(|_| FlipError::Cancelled("MCP stdio tools/list timed out (10s)".into()))?
-                .map_err(|e| FlipError::Storage(format!("MCP stdio tools/list failed: {e}")));
+            let list_attempt =
+                tokio::time::timeout(Duration::from_secs(10), running.list_tools(None))
+                    .await
+                    .map_err(|_| {
+                        FlipError::Cancelled("MCP stdio tools/list timed out (10s)".into())
+                    })?
+                    .map_err(|e| FlipError::Storage(format!("MCP stdio tools/list failed: {e}")));
             let tools_res = match list_attempt {
                 Ok(r) => r,
                 Err(_) => {
@@ -1036,7 +1035,9 @@ async fn list_tools_for_prepared(
                         .map_err(|_| {
                             FlipError::Cancelled("MCP stdio tools/list timed out (10s)".into())
                         })?
-                        .map_err(|e| FlipError::Storage(format!("MCP stdio tools/list failed: {e}")))?
+                        .map_err(|e| {
+                            FlipError::Storage(format!("MCP stdio tools/list failed: {e}"))
+                        })?
                 }
             };
             let tools: Vec<ExternalMcpToolFull> = tools_res
@@ -1149,7 +1150,9 @@ async fn list_tools_for_prepared(
 /// Discover tools exposed by all currently enabled external MCP servers concurrently,
 /// reusing warm pooled sessions and cached tool schemas.
 /// Per-server failures are returned in `errors` rather than aborting other servers.
-pub async fn list_enabled_external_mcp_tools(store: &Store) -> FlipResult<ExternalMcpToolListResult> {
+pub async fn list_enabled_external_mcp_tools(
+    store: &Store,
+) -> FlipResult<ExternalMcpToolListResult> {
     let enabled_servers: Vec<McpServerRecord> = store
         .list_mcp_servers()?
         .into_iter()
@@ -1209,7 +1212,9 @@ pub async fn call_external_mcp_tool(
 ) -> FlipResult<ExternalMcpToolCallResult> {
     let tool_trimmed = tool_name.trim();
     if tool_trimmed.is_empty() {
-        return Err(FlipError::InvalidArgument("tool_name must not be empty".into()));
+        return Err(FlipError::InvalidArgument(
+            "tool_name must not be empty".into(),
+        ));
     }
     let server = store
         .list_mcp_servers()?
@@ -1280,14 +1285,9 @@ pub async fn call_external_mcp_tool(
             auth_header,
             fingerprint,
         } => {
-            let mcp_sid = ensure_http_session_id(
-                pool,
-                &server.id,
-                &fingerprint,
-                &url,
-                auth_header.as_ref(),
-            )
-            .await?;
+            let mcp_sid =
+                ensure_http_session_id(pool, &server.id, &fingerprint, &url, auth_header.as_ref())
+                    .await?;
             let call_payload = serde_json::json!({
                 "jsonrpc": "2.0",
                 "id": 2,
@@ -1368,7 +1368,8 @@ mod tests {
     use tokio::net::TcpListener;
 
     fn test_store() -> (Store, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("flip-mcp-client-test-{}", uuid::Uuid::now_v7()));
+        let dir =
+            std::env::temp_dir().join(format!("flip-mcp-client-test-{}", uuid::Uuid::now_v7()));
         let paths = crate::paths::FlipPaths::from_data_dir(dir.clone());
         let store = Store::open(
             &paths,
@@ -1469,7 +1470,10 @@ mod tests {
     async fn streamable_http_rejects_crlf_url_and_auth_before_connecting() {
         let (store, dir) = test_store();
         store
-            .set_secret("NEWLINE_TOKEN", b"secret-token\r\nX-Injected-Marker: from-vault")
+            .set_secret(
+                "NEWLINE_TOKEN",
+                b"secret-token\r\nX-Injected-Marker: from-vault",
+            )
             .expect("store secret");
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1522,14 +1526,7 @@ mod tests {
         ));
         let bad_auth_val = Zeroizing::new("tok\r\nX-Injected-Marker: flip-crlf-mcp-auth".into());
         assert!(matches!(
-            post_streamable_http_rpc(
-                &good_url,
-                Some(&bad_auth_val),
-                None,
-                payload,
-                5,
-            )
-            .await,
+            post_streamable_http_rpc(&good_url, Some(&bad_auth_val), None, payload, 5,).await,
             Err(FlipError::InvalidArgument(_))
         ));
 
@@ -1555,7 +1552,9 @@ mod tests {
         let server_task = tokio::spawn(async move {
             for _ in 0..2 {
                 let (mut sock, _) = listener.accept().await.unwrap();
-                let req = crate::mcp::control::read_http_request(&mut sock).await.unwrap();
+                let req = crate::mcp::control::read_http_request(&mut sock)
+                    .await
+                    .unwrap();
                 assert_eq!(req.method, "POST");
                 assert_eq!(req.path, "/mcp%20v1?mode=rpc");
                 assert!(req.headers["authorization"] == "Bearer valid-token-123");
@@ -1616,7 +1615,9 @@ mod tests {
             // Only 2 HTTP calls should hit the wire even across 2 discoveries (session + cache hit)!
             for _ in 0..2 {
                 let (mut sock, _) = listener.accept().await.unwrap();
-                let req = crate::mcp::control::read_http_request(&mut sock).await.unwrap();
+                let req = crate::mcp::control::read_http_request(&mut sock)
+                    .await
+                    .unwrap();
                 let payload: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
                 let (extra_hdr, ctype, body) = if payload["method"] == "initialize" {
                     init_c.fetch_add(1, Ordering::SeqCst);

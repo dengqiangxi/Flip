@@ -16,12 +16,12 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use zeroize::Zeroizing;
 
-use crate::paths::write_atomic_0600;
 use crate::crypto::random_bytes;
 use crate::error::{FlipError, FlipResult};
 use crate::http_client::{
     https_redirect_updater_client, loopback_updater_client, read_response_bytes_bounded,
 };
+use crate::paths::write_atomic_0600;
 use crate::store::now_iso_utc;
 
 const MANIFEST_DOMAIN_PREFIX: &[u8] = b"flip-update-manifest-v1\n";
@@ -175,7 +175,10 @@ pub fn save_update_keypair_files(
     public_path: &Path,
 ) -> FlipResult<UpdateKeypair> {
     let kp = generate_update_keypair()?;
-    write_atomic_0600(secret_path, format!("{}\n", kp.secret_key_base64).as_bytes())?;
+    write_atomic_0600(
+        secret_path,
+        format!("{}\n", kp.secret_key_base64).as_bytes(),
+    )?;
     if let Some(parent) = public_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -192,8 +195,7 @@ pub fn parse_public_key(raw: &str) -> FlipResult<VerifyingKey> {
     let candidate = raw
         .lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with("untrusted comment:"))
-        .next_back()
+        .rfind(|l| !l.is_empty() && !l.starts_with("untrusted comment:"))
         .unwrap_or("")
         .trim();
 
@@ -325,9 +327,9 @@ pub fn verify_manifest(manifest: &UpdateManifest, verifying_key: &VerifyingKey) 
         &manifest.notes,
         &manifest.platforms,
     )?;
-    verifying_key
-        .verify_strict(&msg, &sig)
-        .map_err(|_| FlipError::Crypto("update manifest Ed25519 signature verification failed".into()))
+    verifying_key.verify_strict(&msg, &sig).map_err(|_| {
+        FlipError::Crypto("update manifest Ed25519 signature verification failed".into())
+    })
 }
 
 pub fn verify_asset_signature(
@@ -342,9 +344,9 @@ pub fn verify_asset_signature(
         .map_err(|e| FlipError::Crypto(format!("invalid Ed25519 asset signature bytes: {e}")))?;
     let norm = sha256_hex.trim().to_ascii_lowercase();
     let msg = canonical_asset_digest_bytes(&norm);
-    verifying_key
-        .verify_strict(&msg, &sig)
-        .map_err(|_| FlipError::Crypto("downloaded artifact Ed25519 signature verification failed".into()))
+    verifying_key.verify_strict(&msg, &sig).map_err(|_| {
+        FlipError::Crypto("downloaded artifact Ed25519 signature verification failed".into())
+    })
 }
 
 pub fn sign_release_artifact(
@@ -358,9 +360,7 @@ pub fn sign_release_artifact(
 ) -> FlipResult<UpdateManifest> {
     let (sha256, size) = sha256_file(artifact_path)?;
     let asset_sig = sign_asset_sha256(&sha256, signing_key);
-    let mut platforms = existing_manifest
-        .map(|m| m.platforms)
-        .unwrap_or_default();
+    let mut platforms = existing_manifest.map(|m| m.platforms).unwrap_or_default();
     platforms.insert(
         platform.to_string(),
         UpdatePlatformAsset {
@@ -396,7 +396,9 @@ fn parse_semver(raw: &str) -> FlipResult<ParsedSemver> {
 
     let nums: Vec<&str> = core.split('.').collect();
     if nums.len() != 3 {
-        return Err(FlipError::InvalidArgument(format!("invalid semver '{raw}'")));
+        return Err(FlipError::InvalidArgument(format!(
+            "invalid semver '{raw}'"
+        )));
     }
     let major = nums[0]
         .parse::<u64>()
@@ -825,9 +827,9 @@ pub fn check_for_updates(
     let pk = configured_public_key.to_string();
     let cur = current_version.to_string();
     let skip = skipped_version.map(str::to_string);
-    run_updater_future(async move {
-        check_for_updates_async(&ep, &pk, &cur, skip.as_deref()).await
-    })
+    run_updater_future(
+        async move { check_for_updates_async(&ep, &pk, &cur, skip.as_deref()).await },
+    )
 }
 
 fn sanitize_download_filename(url: &str, version: &str) -> String {
@@ -997,7 +999,10 @@ pub fn install_verified_update_macos(dmg_path: &Path) -> FlipResult<UpdateInstal
         .and_then(|s| s.to_str())
         .is_none_or(|e| !e.eq_ignore_ascii_case("dmg"))
     {
-        let _ = Command::new("/usr/bin/open").arg("-R").arg(dmg_path).status();
+        let _ = Command::new("/usr/bin/open")
+            .arg("-R")
+            .arg(dmg_path)
+            .status();
         return Ok(UpdateInstallResult {
             installed: false,
             target_app_path: None,
@@ -1038,8 +1043,8 @@ pub fn install_verified_update_macos(dmg_path: &Path) -> FlipResult<UpdateInstal
             break;
         }
     }
-    let src_app = app_bundle
-        .ok_or_else(|| FlipError::Storage("DMG 镜像中未找到 .app 应用包".into()))?;
+    let src_app =
+        app_bundle.ok_or_else(|| FlipError::Storage("DMG 镜像中未找到 .app 应用包".into()))?;
     let app_name = src_app
         .file_name()
         .ok_or_else(|| FlipError::Storage("invalid .app bundle filename".into()))?;
@@ -1060,7 +1065,10 @@ pub fn install_verified_update_macos(dmg_path: &Path) -> FlipResult<UpdateInstal
 
     let apps_dir = PathBuf::from("/Applications");
     let target_app = apps_dir.join(app_name);
-    let probe_path = apps_dir.join(format!(".flip-install-probe-{}", crate::store::new_uuid_v7()));
+    let probe_path = apps_dir.join(format!(
+        ".flip-install-probe-{}",
+        crate::store::new_uuid_v7()
+    ));
     let writable = fs::OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -1070,12 +1078,16 @@ pub fn install_verified_update_macos(dmg_path: &Path) -> FlipResult<UpdateInstal
 
     if !writable {
         drop(_guard);
-        let _ = Command::new("/usr/bin/open").arg("-R").arg(dmg_path).status();
+        let _ = Command::new("/usr/bin/open")
+            .arg("-R")
+            .arg(dmg_path)
+            .status();
         return Ok(UpdateInstallResult {
             installed: false,
             target_app_path: Some(target_app.display().to_string()),
             fallback_revealed_in_finder: true,
-            message: "无 /Applications 写入权限，已校验签名并在 Finder 中打开安装包，请拖拽安装。".into(),
+            message: "无 /Applications 写入权限，已校验签名并在 Finder 中打开安装包，请拖拽安装。"
+                .into(),
         });
     }
 
@@ -1145,8 +1157,14 @@ mod tests {
     fn semver_ordering_handles_stable_and_prerelease() {
         assert_eq!(compare_semver("0.2.0", "0.1.0").unwrap(), Ordering::Greater);
         assert_eq!(compare_semver("v0.1.0", "0.1.0").unwrap(), Ordering::Equal);
-        assert_eq!(compare_semver("0.2.0", "0.2.0-rc.1").unwrap(), Ordering::Greater);
-        assert_eq!(compare_semver("0.2.0-beta.2", "0.2.0-beta.10").unwrap(), Ordering::Less);
+        assert_eq!(
+            compare_semver("0.2.0", "0.2.0-rc.1").unwrap(),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_semver("0.2.0-beta.2", "0.2.0-beta.10").unwrap(),
+            Ordering::Less
+        );
         assert_eq!(compare_semver("0.1.0", "0.1.1").unwrap(), Ordering::Less);
     }
 
@@ -1205,38 +1223,36 @@ mod tests {
 
         // Write valid signed latest.json and run full end-to-end check + verified download
         let manifest_path = tmp.join("latest.json");
-        fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
-        let manifest_url = format!("file://{}", manifest_path.display());
-
-        let checked = check_for_updates(
-            &manifest_url,
-            &kp.public_key_base64,
-            "0.1.0",
-            None,
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&manifest).unwrap(),
         )
         .unwrap();
+        let manifest_url = format!("file://{}", manifest_path.display());
+
+        let checked =
+            check_for_updates(&manifest_url, &kp.public_key_base64, "0.1.0", None).unwrap();
         assert_eq!(checked.status, UpdateAvailability::UpdateAvailable);
         assert!(checked.signature_verified);
         assert_eq!(checked.latest_version, "0.2.0");
 
-        let checked_skipped = check_for_updates(
-            &manifest_url,
-            &kp.public_key_base64,
-            "0.1.0",
-            Some("0.2.0"),
-        )
-        .unwrap();
+        let checked_skipped =
+            check_for_updates(&manifest_url, &kp.public_key_base64, "0.1.0", Some("0.2.0"))
+                .unwrap();
         assert_eq!(checked_skipped.status, UpdateAvailability::Skipped);
 
         let dl_dir = tmp.join("downloads");
-        let dl = download_verified_update(&manifest_url, &kp.public_key_base64, Some(&dl_dir)).unwrap();
+        let dl =
+            download_verified_update(&manifest_url, &kp.public_key_base64, Some(&dl_dir)).unwrap();
         assert!(dl.signature_verified);
         assert!(Path::new(&dl.saved_path).is_file());
 
         // Corrupting the DMG on disk MUST fail SHA-256 check and leave no corrupted file behind
         fs::write(&fake_dmg, b"CORRUPTED-DMG-BYTES").unwrap();
         let dl_dir2 = tmp.join("downloads2");
-        assert!(download_verified_update(&manifest_url, &kp.public_key_base64, Some(&dl_dir2)).is_err());
+        assert!(
+            download_verified_update(&manifest_url, &kp.public_key_base64, Some(&dl_dir2)).is_err()
+        );
         assert!(!dl_dir2.join("flip_0.2.0_aarch64.dmg").exists());
 
         let _ = fs::remove_dir_all(&tmp);
@@ -1307,7 +1323,8 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
-        let tmp = std::env::temp_dir().join(format!("flip-upd-stream-{}", crate::store::new_uuid_v7()));
+        let tmp =
+            std::env::temp_dir().join(format!("flip-upd-stream-{}", crate::store::new_uuid_v7()));
         fs::create_dir_all(&tmp).unwrap();
 
         let kp = generate_update_keypair().unwrap();

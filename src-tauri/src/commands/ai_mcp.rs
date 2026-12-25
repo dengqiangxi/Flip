@@ -1,7 +1,6 @@
 #[allow(unused_imports)]
 use super::*;
 
-
 // =========================================================================
 // M6 MCP Integration (Server Management, Approvals, Audit, External Client)
 // =========================================================================
@@ -46,9 +45,7 @@ pub fn mcp_approve_pending_batch_cmd(
 }
 
 #[tauri::command]
-pub fn mcp_list_interactive_leases_cmd(
-    state: State<'_, AppState>,
-) -> Vec<InteractiveSessionLease> {
+pub fn mcp_list_interactive_leases_cmd(state: State<'_, AppState>) -> Vec<InteractiveSessionLease> {
     state.mcp.list_interactive_leases()
 }
 
@@ -188,9 +185,7 @@ pub async fn mcp_health_check_server_cmd(
 }
 
 #[tauri::command]
-pub fn mcp_export_servers_json_cmd(
-    state: State<'_, AppState>,
-) -> Result<String, FlipErrorPayload> {
+pub fn mcp_export_servers_json_cmd(state: State<'_, AppState>) -> Result<String, FlipErrorPayload> {
     export_mcp_servers_json(&state.store).map_err(map_err)
 }
 
@@ -199,8 +194,7 @@ pub fn mcp_import_servers_json_cmd(
     raw_json: String,
     state: State<'_, AppState>,
 ) -> Result<McpServerImportResult, FlipErrorPayload> {
-    let (imported, warnings) =
-        import_mcp_servers_json(&state.store, &raw_json).map_err(map_err)?;
+    let (imported, warnings) = import_mcp_servers_json(&state.store, &raw_json).map_err(map_err)?;
     Ok(McpServerImportResult { imported, warnings })
 }
 
@@ -248,11 +242,13 @@ pub fn delete_named_secret_cmd(
 ) -> Result<(), FlipErrorPayload> {
     let trimmed = name.trim();
     if trimmed.starts_with("__flip_") {
-        return Err(FlipError::InvalidArgument("cannot delete reserved internal secret".into()).to_payload());
+        return Err(
+            FlipError::InvalidArgument("cannot delete reserved internal secret".into())
+                .to_payload(),
+        );
     }
     state.store.delete_secret(trimmed).map_err(map_err)
 }
-
 
 // =========================================================================
 // Phase 3: Built-in BYO-Key AI Assistant & External MCP Tool Execution
@@ -361,7 +357,6 @@ pub async fn mcp_call_external_tool_cmd(
         .map_err(map_err)
 }
 
-
 #[tauri::command]
 pub fn build_fault_handoff_cmd(
     source: FaultHandoffSource,
@@ -377,4 +372,3 @@ pub fn build_fault_handoff_cmd(
     )
     .map_err(map_err)
 }
-

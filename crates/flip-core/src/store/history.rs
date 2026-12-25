@@ -131,8 +131,7 @@ impl Store {
             params![rowid, safe_cmd],
         )
         .map_err(|e| FlipError::Storage(e.to_string()))?;
-        tx.commit()
-            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        tx.commit().map_err(|e| FlipError::Storage(e.to_string()))?;
 
         Ok(Some(id))
     }
@@ -170,8 +169,7 @@ impl Store {
             params![rowid, trimmed],
         )
         .map_err(|e| FlipError::Storage(e.to_string()))?;
-        tx.commit()
-            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        tx.commit().map_err(|e| FlipError::Storage(e.to_string()))?;
         Ok((Some(id), false))
     }
 
@@ -230,8 +228,7 @@ impl Store {
             [],
         )
         .map_err(|e| FlipError::Storage(e.to_string()))?;
-        tx.commit()
-            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        tx.commit().map_err(|e| FlipError::Storage(e.to_string()))?;
         Ok(deleted)
     }
 
@@ -471,8 +468,7 @@ impl Store {
             tx.execute("DELETE FROM command_history WHERE id = ?1", params![id])
                 .map_err(|e| FlipError::Storage(e.to_string()))?;
         }
-        tx.commit()
-            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        tx.commit().map_err(|e| FlipError::Storage(e.to_string()))?;
         Ok(())
     }
 }
@@ -488,7 +484,11 @@ mod tests {
     #[test]
     fn fts5_history_indexes_commands_and_skips_secrets() {
         let dir = std::env::temp_dir().join(format!("flip-hist-test-{}", new_uuid_v7()));
-        let store = Store::open(&FlipPaths::from_data_dir(dir.clone()), Arc::new(InMemoryKeychain::default())).unwrap();
+        let store = Store::open(
+            &FlipPaths::from_data_dir(dir.clone()),
+            Arc::new(InMemoryKeychain::default()),
+        )
+        .unwrap();
 
         let ok_blk = CommandBlock {
             id: new_uuid_v7(),
@@ -526,7 +526,9 @@ mod tests {
         };
         assert!(store.record_command_block(&sec_blk).unwrap().is_none());
 
-        let hits = store.search_command_history(Some("kubectl prod"), Some("h1"), 10).unwrap();
+        let hits = store
+            .search_command_history(Some("kubectl prod"), Some("h1"), 10)
+            .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].command, "kubectl get pods -n production");
         assert_eq!(hits[0].exit_code, Some(0));
@@ -572,7 +574,9 @@ mod tests {
         // Batch commands: normal, duplicate, and secret (secret must be rejected)
         let (id1, sec1) = store.record_batch_command("df -h", Some("prod")).unwrap();
         assert!(id1.is_some() && !sec1);
-        let (id2, sec2) = store.record_batch_command("uptime", Some("staging")).unwrap();
+        let (id2, sec2) = store
+            .record_batch_command("uptime", Some("staging"))
+            .unwrap();
         assert!(id2.is_some() && !sec2);
         let (id3, sec3) = store.record_batch_command("df -h", Some("prod")).unwrap();
         assert!(id3.is_some() && !sec3);
@@ -598,7 +602,12 @@ mod tests {
         let deleted_batch = store.clear_command_history("batch").unwrap();
         assert_eq!(deleted_batch, 3);
         assert!(store.list_batch_command_history(10).unwrap().is_empty());
-        assert!(store.search_command_history(Some("uptime"), None, 10).unwrap().is_empty());
+        assert!(
+            store
+                .search_command_history(Some("uptime"), None, 10)
+                .unwrap()
+                .is_empty()
+        );
         let term_hits = store
             .search_command_history(Some("nginx"), None, 10)
             .unwrap();
@@ -607,8 +616,18 @@ mod tests {
         // Clear all wipes terminal records and FTS5 index completely
         let deleted_all = store.clear_command_history("all").unwrap();
         assert_eq!(deleted_all, 1);
-        assert!(store.search_command_history(None, None, 10).unwrap().is_empty());
-        assert!(store.search_command_history(Some("nginx"), None, 10).unwrap().is_empty());
+        assert!(
+            store
+                .search_command_history(None, None, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .search_command_history(Some("nginx"), None, 10)
+                .unwrap()
+                .is_empty()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -647,7 +666,12 @@ mod tests {
             .unwrap();
         store
             .record_command_block_with_env(
-                &make_blk("s-es2", Some("host-es-2"), "cat /data/project/tools-web/start.sh", "/root"),
+                &make_blk(
+                    "s-es2",
+                    Some("host-es-2"),
+                    "cat /data/project/tools-web/start.sh",
+                    "/root",
+                ),
                 Some("prod"),
             )
             .unwrap();
@@ -663,7 +687,9 @@ mod tests {
                 Some("unknown"),
             )
             .unwrap();
-        store.record_batch_command("cat /etc/os-release", Some("prod")).unwrap();
+        store
+            .record_batch_command("cat /etc/os-release", Some("prod"))
+            .unwrap();
 
         // Host scope: strictly host-es-1 only
         let h1 = store

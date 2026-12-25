@@ -173,7 +173,9 @@ pub fn spawn_local_pty(opts: &LocalPtyOptions) -> FlipResult<SpawnedPty> {
         c
     };
 
-    if opts.enable_shell_integration && let Some(ref assets) = opts.integration_assets {
+    if opts.enable_shell_integration
+        && let Some(ref assets) = opts.integration_assets
+    {
         match shell_name {
             "zsh" => {
                 if let Ok(orig) = std::env::var("ZDOTDIR")
@@ -410,7 +412,10 @@ mod tests {
         let _ = pty.child.wait();
 
         let text = String::from_utf8_lossy(&out);
-        assert!(text.contains("LOGIN=yes"), "expected login zsh, got: {text}");
+        assert!(
+            text.contains("LOGIN=yes"),
+            "expected login zsh, got: {text}"
+        );
         assert!(text.contains("ENV=PRESERVED_OK"), "env missing: {text}");
         assert!(text.contains("SIZE=40 132"), "resize not applied: {text}");
     }
@@ -451,6 +456,9 @@ mod tests {
         }
         let _ = pty.child.kill();
         let _ = pty.child.wait();
-        assert!(detected, "expected !ECHO && ICANON password prompt detection");
+        assert!(
+            detected,
+            "expected !ECHO && ICANON password prompt detection"
+        );
     }
 }

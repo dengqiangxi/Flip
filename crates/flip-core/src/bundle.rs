@@ -23,13 +23,11 @@ use crate::crypto::{
 };
 use crate::error::{FlipError, FlipResult};
 use crate::paths::{set_mode_0600, set_mode_0700};
-use crate::recording::{
-    SessionLogRecord, list_session_logs, load_session_key, recordings_dir,
-};
+use crate::recording::{SessionLogRecord, list_session_logs, load_session_key, recordings_dir};
 use crate::shell_integration::osc::filter_secret_command;
 use crate::store::entities::{
-    GroupRecord, HardwareKeyRecord, HostChainRecord, HostRecord, IdentityRecord, KnownHostRecord,
-    KeyStorageMode, PortForwardRuleRecord, SnippetRecord, SshCertificateRecord, SshConfigData,
+    GroupRecord, HardwareKeyRecord, HostChainRecord, HostRecord, IdentityRecord, KeyStorageMode,
+    KnownHostRecord, PortForwardRuleRecord, SnippetRecord, SshCertificateRecord, SshConfigData,
     SshKeyRecord, compute_pubkey_fingerprint,
 };
 use crate::store::history::CommandHistoryRecord;
@@ -39,9 +37,9 @@ use crate::store::knowledge::{
 };
 use crate::store::settings::{AppSettings, ThemeDefinition, validate_theme_colors};
 use crate::store::{
-    McpServerRecord, Store, SyncTombstoneRecord, TagRecord, WorkspaceRecord,
-    clear_tombstone_conn, host_sync_natural_key, known_host_sync_natural_key, new_uuid_v7,
-    now_iso_utc, parse_ts_secs, pf_rule_sync_natural_key, record_tombstone_conn,
+    McpServerRecord, Store, SyncTombstoneRecord, TagRecord, WorkspaceRecord, clear_tombstone_conn,
+    host_sync_natural_key, known_host_sync_natural_key, new_uuid_v7, now_iso_utc, parse_ts_secs,
+    pf_rule_sync_natural_key, record_tombstone_conn,
 };
 
 pub const BUNDLE_FORMAT_VERSION: u32 = 1;
@@ -348,7 +346,11 @@ fn derive_bundle_keys(
     m_kib: u32,
     t_cost: u32,
     p_cost: u32,
-) -> FlipResult<(Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>)> {
+) -> FlipResult<(
+    Zeroizing<[u8; 32]>,
+    Zeroizing<[u8; 32]>,
+    Zeroizing<[u8; 32]>,
+)> {
     let root = derive_kek_from_passphrase(passphrase.as_bytes(), salt, m_kib, t_cost, p_cost)?;
     let secrets_key = hkdf_derive_32(&*root, salt, HKDF_DOMAIN_SECRETS)?;
     let mac_key = hkdf_derive_32(&*root, salt, HKDF_DOMAIN_MANIFEST_HMAC)?;
@@ -443,7 +445,8 @@ fn decrypt_v2_envelope(
                 )
             })?,
     );
-    let mut decoder = ZlibDecoder::new(compressed.as_slice()).take(MAX_UNCOMPRESSED_TOTAL_BYTES + 1);
+    let mut decoder =
+        ZlibDecoder::new(compressed.as_slice()).take(MAX_UNCOMPRESSED_TOTAL_BYTES + 1);
     let mut raw_json = Zeroizing::new(Vec::new());
     decoder.read_to_end(&mut raw_json)?;
     if raw_json.len() as u64 > MAX_UNCOMPRESSED_TOTAL_BYTES {
@@ -481,8 +484,11 @@ fn verify_manifest_hmac(manifest: &BundleManifest, mac_key: &[u8; 32]) -> FlipRe
     let mut mac = <Hmac<Sha256> as HmacKeyInit>::new_from_slice(mac_key)
         .map_err(|_| FlipError::Crypto("HMAC init failed".into()))?;
     mac.update(&canonical);
-    mac.verify_slice(&expected)
-        .map_err(|_| FlipError::Crypto("bundle HMAC verification failed (wrong passphrase or tampered manifest)".into()))
+    mac.verify_slice(&expected).map_err(|_| {
+        FlipError::Crypto(
+            "bundle HMAC verification failed (wrong passphrase or tampered manifest)".into(),
+        )
+    })
 }
 
 fn encrypt_secrets_blob(
@@ -533,7 +539,9 @@ fn decrypt_secrets_blob(
     }
     let header = &blob[..SECRETS_HEADER_LEN];
     if &header[0..8] != SECRETS_MAGIC || header[8] != SECRETS_VERSION {
-        return Err(FlipError::Crypto("invalid secrets.enc magic or version".into()));
+        return Err(FlipError::Crypto(
+            "invalid secrets.enc magic or version".into(),
+        ));
     }
     let salt_hex = HEXLOWER.encode(&header[9..25]);
     let m_kib = u32::from_be_bytes(header[25..29].try_into().unwrap());
@@ -561,7 +569,9 @@ fn decrypt_secrets_blob(
                 },
             )
             .map_err(|_| {
-                FlipError::Crypto("secrets.enc decryption failed (wrong passphrase or tampered)".into())
+                FlipError::Crypto(
+                    "secrets.enc decryption failed (wrong passphrase or tampered)".into(),
+                )
             })?,
     );
     serde_json::from_slice(&pt)
@@ -840,7 +850,8 @@ fn export_bundle_internal(
                     sec.group_passwords.insert(g.id.clone(), pw.to_string());
                 }
                 if let Some(pw) = store.decrypt_proxy_password("groups", &g.id)? {
-                    sec.group_proxy_passwords.insert(g.id.clone(), pw.to_string());
+                    sec.group_proxy_passwords
+                        .insert(g.id.clone(), pw.to_string());
                 }
             }
             for h in &snapshot.hosts {
@@ -848,7 +859,8 @@ fn export_bundle_internal(
                     sec.host_passwords.insert(h.id.clone(), pw.to_string());
                 }
                 if let Some(pw) = store.decrypt_proxy_password("hosts", &h.id)? {
-                    sec.host_proxy_passwords.insert(h.id.clone(), pw.to_string());
+                    sec.host_proxy_passwords
+                        .insert(h.id.clone(), pw.to_string());
                 }
             }
             for i in &snapshot.identities {
@@ -908,11 +920,23 @@ fn export_bundle_internal(
     add_json(&mut files, "data/groups.json", &snapshot.groups)?;
     add_json(&mut files, "data/hosts.json", &snapshot.hosts)?;
     add_json(&mut files, "data/ssh_keys.json", &snapshot.ssh_keys)?;
-    add_json(&mut files, "data/ssh_certificates.json", &snapshot.ssh_certificates)?;
-    add_json(&mut files, "data/hardware_keys.json", &snapshot.hardware_keys)?;
+    add_json(
+        &mut files,
+        "data/ssh_certificates.json",
+        &snapshot.ssh_certificates,
+    )?;
+    add_json(
+        &mut files,
+        "data/hardware_keys.json",
+        &snapshot.hardware_keys,
+    )?;
     add_json(&mut files, "data/identities.json", &snapshot.identities)?;
     add_json(&mut files, "data/known_hosts.json", &snapshot.known_hosts)?;
-    add_json(&mut files, "data/port_forward_rules.json", &snapshot.port_forward_rules)?;
+    add_json(
+        &mut files,
+        "data/port_forward_rules.json",
+        &snapshot.port_forward_rules,
+    )?;
     add_json(&mut files, "data/host_chains.json", &snapshot.host_chains)?;
     add_json(&mut files, "data/snippets.json", &snapshot.snippets)?;
     add_json(&mut files, "data/tags.json", &snapshot.tags)?;
@@ -922,9 +946,17 @@ fn export_bundle_internal(
     }
     add_json(&mut files, "data/workspaces.json", &snapshot.workspaces)?;
     add_json(&mut files, "data/mcp_servers.json", &snapshot.mcp_servers)?;
-    add_json(&mut files, "data/ops_knowledge.json", &snapshot.ops_knowledge)?;
+    add_json(
+        &mut files,
+        "data/ops_knowledge.json",
+        &snapshot.ops_knowledge,
+    )?;
     if encrypt_envelope || !snapshot.sync_tombstones.is_empty() {
-        add_json(&mut files, "data/sync_tombstones.json", &snapshot.sync_tombstones)?;
+        add_json(
+            &mut files,
+            "data/sync_tombstones.json",
+            &snapshot.sync_tombstones,
+        )?;
     }
 
     if opts.include_history {
@@ -959,7 +991,8 @@ fn export_bundle_internal(
     } else {
         BUNDLE_FORMAT_VERSION
     };
-    let (kdf_params, mac_key_opt, archive_files, manifest_encrypted) = if let Some(pw) = pass_clean {
+    let (kdf_params, mac_key_opt, archive_files, manifest_encrypted) = if let Some(pw) = pass_clean
+    {
         let salt = random_bytes::<16>()?;
         let (secrets_key, mac_key, payload_key) =
             derive_bundle_keys(pw, &salt, ARGON2_M_KIB, ARGON2_T_COST, ARGON2_P_COST)?;
@@ -1076,11 +1109,7 @@ fn export_bundle_internal(
 }
 
 /// Export hosts list in JSON or CSV format (sanitized, zero secrets, 0600) (§6.17).
-pub fn export_hosts_list(
-    store: &Store,
-    dest_path: &Path,
-    format: &str,
-) -> FlipResult<u64> {
+pub fn export_hosts_list(store: &Store, dest_path: &Path, format: &str) -> FlipResult<u64> {
     let hosts = store.list_hosts()?;
     let bytes = match format.to_ascii_lowercase().as_str() {
         "json" => serde_json::to_vec_pretty(&hosts)
@@ -1123,10 +1152,15 @@ pub fn export_hosts_list(
 // Bundle Reading & Strict Validation
 // =============================================================================
 
-fn read_and_verify_bundle(bundle_path: &Path, passphrase: Option<&str>) -> FlipResult<ParsedBundle> {
+fn read_and_verify_bundle(
+    bundle_path: &Path,
+    passphrase: Option<&str>,
+) -> FlipResult<ParsedBundle> {
     let meta = fs::metadata(bundle_path)?;
     if !meta.is_file() {
-        return Err(FlipError::InvalidArgument("bundle path is not a regular file".into()));
+        return Err(FlipError::InvalidArgument(
+            "bundle path is not a regular file".into(),
+        ));
     }
     if meta.len() > MAX_BUNDLE_ZIP_BYTES {
         return Err(FlipError::InvalidArgument(format!(
@@ -1136,10 +1170,11 @@ fn read_and_verify_bundle(bundle_path: &Path, passphrase: Option<&str>) -> FlipR
     }
 
     let file = File::open(bundle_path)?;
-    let mut archive = ZipArchive::new(file)
-        .map_err(|e| FlipError::InvalidArgument(format!("corrupt or invalid .flip zip archive: {e}")))?;
+    let mut archive = ZipArchive::new(file).map_err(|e| {
+        FlipError::InvalidArgument(format!("corrupt or invalid .flip zip archive: {e}"))
+    })?;
 
-    if archive.len() == 0 || archive.len() > MAX_ZIP_ENTRIES {
+    if archive.is_empty() || archive.len() > MAX_ZIP_ENTRIES {
         return Err(FlipError::InvalidArgument(format!(
             "bundle entry count {} out of bounds (1..={MAX_ZIP_ENTRIES})",
             archive.len()
@@ -1279,7 +1314,9 @@ fn read_and_verify_bundle(bundle_path: &Path, passphrase: Option<&str>) -> FlipR
         salt.copy_from_slice(&salt_vec);
 
         let pw = pass_clean.ok_or_else(|| {
-            FlipError::Crypto("this bundle is encrypted/HMAC-protected and requires a passphrase".into())
+            FlipError::Crypto(
+                "this bundle is encrypted/HMAC-protected and requires a passphrase".into(),
+            )
         })?;
         let (secrets_key, mac_key, payload_key) =
             derive_bundle_keys(pw, &salt, kdf.m_kib, kdf.t_cost, kdf.p_cost)?;
@@ -1319,9 +1356,8 @@ fn read_and_verify_bundle(bundle_path: &Path, passphrase: Option<&str>) -> FlipR
     macro_rules! load_opt_json {
         ($path:expr, $type_key:expr, $field:expr) => {
             if let Some(raw) = entries.get($path) {
-                $field = serde_json::from_slice(raw).map_err(|e| {
-                    FlipError::InvalidArgument(format!("corrupt {}: {e}", $path))
-                })?;
+                $field = serde_json::from_slice(raw)
+                    .map_err(|e| FlipError::InvalidArgument(format!("corrupt {}: {e}", $path)))?;
                 present_types.insert($type_key.to_string());
             }
         };
@@ -1330,11 +1366,23 @@ fn read_and_verify_bundle(bundle_path: &Path, passphrase: Option<&str>) -> FlipR
     load_opt_json!("data/groups.json", "groups", data.groups);
     load_opt_json!("data/hosts.json", "hosts", data.hosts);
     load_opt_json!("data/ssh_keys.json", "ssh_keys", data.ssh_keys);
-    load_opt_json!("data/ssh_certificates.json", "ssh_certificates", data.ssh_certificates);
-    load_opt_json!("data/hardware_keys.json", "hardware_keys", data.hardware_keys);
+    load_opt_json!(
+        "data/ssh_certificates.json",
+        "ssh_certificates",
+        data.ssh_certificates
+    );
+    load_opt_json!(
+        "data/hardware_keys.json",
+        "hardware_keys",
+        data.hardware_keys
+    );
     load_opt_json!("data/identities.json", "identities", data.identities);
     load_opt_json!("data/known_hosts.json", "known_hosts", data.known_hosts);
-    load_opt_json!("data/port_forward_rules.json", "port_forward_rules", data.port_forward_rules);
+    load_opt_json!(
+        "data/port_forward_rules.json",
+        "port_forward_rules",
+        data.port_forward_rules
+    );
     load_opt_json!("data/host_chains.json", "host_chains", data.host_chains);
     load_opt_json!("data/snippets.json", "snippets", data.snippets);
     load_opt_json!("data/tags.json", "tags", data.tags);
@@ -1343,14 +1391,19 @@ fn read_and_verify_bundle(bundle_path: &Path, passphrase: Option<&str>) -> FlipR
         validate_theme_colors(&th.colors)?;
     }
     if let Some(raw) = entries.get("data/settings.json") {
-        data.settings = Some(serde_json::from_slice(raw).map_err(|e| {
-            FlipError::InvalidArgument(format!("corrupt data/settings.json: {e}"))
-        })?);
+        data.settings =
+            Some(serde_json::from_slice(raw).map_err(|e| {
+                FlipError::InvalidArgument(format!("corrupt data/settings.json: {e}"))
+            })?);
         present_types.insert("settings".into());
     }
     load_opt_json!("data/workspaces.json", "workspaces", data.workspaces);
     load_opt_json!("data/mcp_servers.json", "mcp_servers", data.mcp_servers);
-    load_opt_json!("data/ops_knowledge.json", "ops_knowledge", data.ops_knowledge);
+    load_opt_json!(
+        "data/ops_knowledge.json",
+        "ops_knowledge",
+        data.ops_knowledge
+    );
     load_opt_json!(
         "data/sync_tombstones.json",
         "sync_tombstones",
@@ -1359,9 +1412,11 @@ fn read_and_verify_bundle(bundle_path: &Path, passphrase: Option<&str>) -> FlipR
 
     let history = if let Some(raw) = entries.get("history/command_history.json") {
         present_types.insert("command_history".into());
-        Some(serde_json::from_slice::<Vec<CommandHistoryRecord>>(raw).map_err(|e| {
-            FlipError::InvalidArgument(format!("corrupt history/command_history.json: {e}"))
-        })?)
+        Some(
+            serde_json::from_slice::<Vec<CommandHistoryRecord>>(raw).map_err(|e| {
+                FlipError::InvalidArgument(format!("corrupt history/command_history.json: {e}"))
+            })?,
+        )
     } else {
         None
     };
@@ -1470,7 +1525,13 @@ fn topological_sort_groups(groups: &[GroupRecord]) -> FlipResult<Vec<GroupRecord
     }
 
     for g in groups {
-        visit(g.id.as_str(), &by_id, &mut visited, &mut visiting, &mut ordered)?;
+        visit(
+            g.id.as_str(),
+            &by_id,
+            &mut visited,
+            &mut visiting,
+            &mut ordered,
+        )?;
     }
     Ok(ordered)
 }
@@ -1589,7 +1650,8 @@ fn detect_governance_downgrade(
     let mut reasons = Vec::new();
     if let Some(b_env) = bundle_env {
         let local_baseline = local_explicit_env.unwrap_or(local_effective_env);
-        let has_local_env = local_explicit_env.is_some() || local_effective_env != HostEnvironment::Unknown;
+        let has_local_env =
+            local_explicit_env.is_some() || local_effective_env != HostEnvironment::Unknown;
         if has_local_env && b_env < local_baseline {
             reasons.push(format!(
                 "environment {} -> {}",
@@ -1600,7 +1662,8 @@ fn detect_governance_downgrade(
     }
     if let Some(b_prot) = bundle_prot {
         let local_baseline = local_explicit_prot.unwrap_or(local_effective_prot);
-        let has_local_prot = local_explicit_prot.is_some() || local_effective_prot != HostProtectionMode::Standard;
+        let has_local_prot =
+            local_explicit_prot.is_some() || local_effective_prot != HostProtectionMode::Standard;
         if has_local_prot && b_prot < local_baseline {
             reasons.push(format!(
                 "protection_mode {} -> {}",
@@ -1925,7 +1988,12 @@ fn build_import_plan_with_options(
                 }
                 ImportStrategy::Merge => {
                     if ex.color != t.color {
-                        bump("tags", "conflict_keep_local", t.name.clone(), Some("color differs".into()));
+                        bump(
+                            "tags",
+                            "conflict_keep_local",
+                            t.name.clone(),
+                            Some("color differs".into()),
+                        );
                     } else {
                         bump("tags", "skip", t.name.clone(), None);
                     }
@@ -1961,7 +2029,12 @@ fn build_import_plan_with_options(
         }
         if let Some(ex) = local_themes.iter().find(|lt| lt.id == th.id) {
             if ex.is_builtin {
-                bump("themes", "skip", th.name.clone(), Some("builtin theme protected".into()));
+                bump(
+                    "themes",
+                    "skip",
+                    th.name.clone(),
+                    Some("builtin theme protected".into()),
+                );
                 continue;
             }
             matched_local_themes.insert(ex.id.clone());
@@ -1975,7 +2048,12 @@ fn build_import_plan_with_options(
                     PlanAction::KeepLocal
                 }
                 ImportStrategy::Merge => {
-                    bump("themes", "conflict_keep_local", th.name.clone(), Some("custom theme id exists".into()));
+                    bump(
+                        "themes",
+                        "conflict_keep_local",
+                        th.name.clone(),
+                        Some("custom theme id exists".into()),
+                    );
                     PlanAction::KeepLocal
                 }
             };
@@ -2032,7 +2110,12 @@ fn build_import_plan_with_options(
                 }
                 ImportStrategy::Merge => {
                     if ex.label != k.label || norm_pubkey(&ex.public_key) != npk {
-                        bump("ssh_keys", "conflict_keep_local", k.label.clone(), Some(format!("matches local key '{}'", ex.label)));
+                        bump(
+                            "ssh_keys",
+                            "conflict_keep_local",
+                            k.label.clone(),
+                            Some(format!("matches local key '{}'", ex.label)),
+                        );
                     } else {
                         bump("ssh_keys", "skip", k.label.clone(), None);
                     }
@@ -2112,9 +2195,9 @@ fn build_import_plan_with_options(
         let Some(mapped_key_id) = key_map.get(&c.ssh_key_id).cloned() else {
             continue;
         };
-        let found = local_certs
-            .iter()
-            .find(|lc| lc.ssh_key_id == mapped_key_id && lc.certificate.trim() == c.certificate.trim());
+        let found = local_certs.iter().find(|lc| {
+            lc.ssh_key_id == mapped_key_id && lc.certificate.trim() == c.certificate.trim()
+        });
         if let Some(ex) = found {
             matched_local_certs.insert(ex.id.clone());
             let act = if strategy == ImportStrategy::Replace {
@@ -2208,7 +2291,10 @@ fn build_import_plan_with_options(
                             "identities",
                             "conflict_keep_local",
                             ident.label.clone(),
-                            Some(format!("local username='{}' vs bundle '{}'", ex.username, ident.username)),
+                            Some(format!(
+                                "local username='{}' vs bundle '{}'",
+                                ex.username, ident.username
+                            )),
                         );
                     } else {
                         bump("identities", "skip", ident.label.clone(), None);
@@ -2255,7 +2341,12 @@ fn build_import_plan_with_options(
                 }
                 ImportStrategy::Merge => {
                     if ex.script != s.script {
-                        bump("snippets", "conflict_keep_local", s.label.clone(), Some("script content differs".into()));
+                        bump(
+                            "snippets",
+                            "conflict_keep_local",
+                            s.label.clone(),
+                            Some("script content differs".into()),
+                        );
                     } else {
                         bump("snippets", "skip", s.label.clone(), None);
                     }
@@ -2302,7 +2393,8 @@ fn build_import_plan_with_options(
         if let Some(ex) = found {
             matched_local_groups.insert(ex.id.clone());
             group_map.insert(g.id.clone(), ex.id.clone());
-            let gov_differs = ex.environment != g.environment || ex.protection_mode != g.protection_mode;
+            let gov_differs =
+                ex.environment != g.environment || ex.protection_mode != g.protection_mode;
             let act = match strategy {
                 ImportStrategy::Replace => {
                     let downgrade = detect_governance_downgrade(
@@ -2352,10 +2444,20 @@ fn build_import_plan_with_options(
                             format_gov_pair(ex.environment, ex.protection_mode),
                             format_gov_pair(g.environment, g.protection_mode),
                         );
-                        bump("groups", "conflict_keep_local", g.label.clone(), Some(detail));
+                        bump(
+                            "groups",
+                            "conflict_keep_local",
+                            g.label.clone(),
+                            Some(detail),
+                        );
                         PlanAction::KeepLocal
                     } else if ex.ssh_config.username != g.ssh_config.username {
-                        bump("groups", "conflict_keep_local", g.label.clone(), Some("group ssh_config differs".into()));
+                        bump(
+                            "groups",
+                            "conflict_keep_local",
+                            g.label.clone(),
+                            Some("group ssh_config differs".into()),
+                        );
                         PlanAction::KeepLocal
                     } else {
                         bump("groups", "skip", g.label.clone(), None);
@@ -2418,18 +2520,28 @@ fn build_import_plan_with_options(
             ),
         > = HashMap::new();
         for g in &local_groups {
-            by_id.insert(g.id.clone(), (g.parent_group_id.clone(), g.environment, g.protection_mode));
+            by_id.insert(
+                g.id.clone(),
+                (g.parent_group_id.clone(), g.environment, g.protection_mode),
+            );
         }
         for pg in &planned_groups {
             match pg.action {
                 PlanAction::Insert => {
                     by_id.insert(
                         pg.target_id.clone(),
-                        (pg.item.parent_group_id.clone(), pg.item.environment, pg.item.protection_mode),
+                        (
+                            pg.item.parent_group_id.clone(),
+                            pg.item.environment,
+                            pg.item.protection_mode,
+                        ),
                     );
                 }
                 PlanAction::Update => {
-                    let prev = by_id.get(&pg.target_id).cloned().unwrap_or((None, None, None));
+                    let prev = by_id
+                        .get(&pg.target_id)
+                        .cloned()
+                        .unwrap_or((None, None, None));
                     by_id.insert(
                         pg.target_id.clone(),
                         (
@@ -2440,10 +2552,17 @@ fn build_import_plan_with_options(
                     );
                 }
                 PlanAction::MergeStrictestGovernance => {
-                    let prev = by_id.get(&pg.target_id).cloned().unwrap_or((None, None, None));
+                    let prev = by_id
+                        .get(&pg.target_id)
+                        .cloned()
+                        .unwrap_or((None, None, None));
                     by_id.insert(
                         pg.target_id.clone(),
-                        (prev.0, pg.item.environment.or(prev.1), pg.item.protection_mode.or(prev.2)),
+                        (
+                            prev.0,
+                            pg.item.environment.or(prev.1),
+                            pg.item.protection_mode.or(prev.2),
+                        ),
                     );
                 }
                 PlanAction::KeepLocal => {}
@@ -2529,7 +2648,8 @@ fn build_import_plan_with_options(
         if let Some(ex) = found {
             matched_local_hosts.insert(ex.id.clone());
             host_map.insert(h.id.clone(), ex.id.clone());
-            let gov_differs = ex.environment != h.environment || ex.protection_mode != h.protection_mode;
+            let gov_differs =
+                ex.environment != h.environment || ex.protection_mode != h.protection_mode;
             let act = match strategy {
                 ImportStrategy::Replace => {
                     let projected_parent = item
@@ -2555,52 +2675,62 @@ fn build_import_plan_with_options(
                         ex.effective_environment,
                         ex.protection_mode,
                         ex.effective_protection_mode,
-                        h.environment.or(
-                            (projected_host_env < ex.effective_environment).then_some(projected_host_env),
-                        ),
-                        h.protection_mode.or(
-                            (projected_host_prot < ex.effective_protection_mode)
-                                .then_some(projected_host_prot),
-                        ),
+                        h.environment
+                            .or((projected_host_env < ex.effective_environment)
+                                .then_some(projected_host_env)),
+                        h.protection_mode
+                            .or((projected_host_prot < ex.effective_protection_mode)
+                                .then_some(projected_host_prot)),
                     );
                     if let Some(ref dg) = downgrade {
                         governance_downgrades.push(dg.clone());
                         extra_warnings.push(format!("BLOCKING: {dg}"));
                     }
-                    bump("hosts", "update", format!("{} ({}:{})", h.label, h.address, h.port), downgrade);
+                    bump(
+                        "hosts",
+                        "update",
+                        format!("{} ({}:{})", h.label, h.address, h.port),
+                        downgrade,
+                    );
                     PlanAction::Update
                 }
                 ImportStrategy::Skip => {
-                    bump("hosts", "skip", format!("{} ({}:{})", h.label, h.address, h.port), None);
+                    bump(
+                        "hosts",
+                        "skip",
+                        format!("{} ({}:{})", h.label, h.address, h.port),
+                        None,
+                    );
                     PlanAction::KeepLocal
                 }
                 ImportStrategy::Merge => {
                     if preserve_strictest_governance_on_merge {
                         let strict_env = max_opt_ord(ex.environment, h.environment);
                         let strict_prot = max_opt_ord(ex.protection_mode, h.protection_mode);
-                        let remote_newer = match (
-                            h.updated_at.parse::<u64>(),
-                            ex.updated_at.parse::<u64>(),
-                        ) {
-                            (Ok(a), Ok(b)) => a > b,
-                            _ => h.updated_at > ex.updated_at,
-                        };
+                        let remote_newer =
+                            match (h.updated_at.parse::<u64>(), ex.updated_at.parse::<u64>()) {
+                                (Ok(a), Ok(b)) => a > b,
+                                _ => h.updated_at > ex.updated_at,
+                            };
                         let merged_fav = ex.is_favorite || h.is_favorite;
-                        let merged_notes = if h.notes.is_some() && (remote_newer || ex.notes.is_none()) {
-                            h.notes.clone()
-                        } else {
-                            ex.notes.clone()
-                        };
-                        let merged_owner = if h.owner.is_some() && (remote_newer || ex.owner.is_none()) {
-                            h.owner.clone()
-                        } else {
-                            ex.owner.clone()
-                        };
-                        let merged_purpose = if h.purpose.is_some() && (remote_newer || ex.purpose.is_none()) {
-                            h.purpose.clone()
-                        } else {
-                            ex.purpose.clone()
-                        };
+                        let merged_notes =
+                            if h.notes.is_some() && (remote_newer || ex.notes.is_none()) {
+                                h.notes.clone()
+                            } else {
+                                ex.notes.clone()
+                            };
+                        let merged_owner =
+                            if h.owner.is_some() && (remote_newer || ex.owner.is_none()) {
+                                h.owner.clone()
+                            } else {
+                                ex.owner.clone()
+                            };
+                        let merged_purpose =
+                            if h.purpose.is_some() && (remote_newer || ex.purpose.is_none()) {
+                                h.purpose.clone()
+                            } else {
+                                ex.purpose.clone()
+                            };
                         let gov_upgraded =
                             strict_env != ex.environment || strict_prot != ex.protection_mode;
                         let asset_updated = merged_fav != ex.is_favorite
@@ -2687,7 +2817,12 @@ fn build_import_plan_with_options(
             let nid = new_uuid_v7();
             host_map.insert(h.id.clone(), nid.clone());
             id_mappings_count += 1;
-            bump("hosts", "add", format!("{} ({}:{})", h.label, h.address, h.port), None);
+            bump(
+                "hosts",
+                "add",
+                format!("{} ({}:{})", h.label, h.address, h.port),
+                None,
+            );
             planned_hosts.push(PlannedEntity {
                 old_id: h.id.clone(),
                 target_id: nid,
@@ -2728,7 +2863,12 @@ fn build_import_plan_with_options(
                 }
                 ImportStrategy::Merge => {
                     if ex.hop_host_ids != item.hop_host_ids {
-                        bump("host_chains", "conflict_keep_local", ch.label.clone(), Some("hop list differs".into()));
+                        bump(
+                            "host_chains",
+                            "conflict_keep_local",
+                            ch.label.clone(),
+                            Some("hop list differs".into()),
+                        );
                     } else {
                         bump("host_chains", "skip", ch.label.clone(), None);
                     }
@@ -2836,13 +2976,20 @@ fn build_import_plan_with_options(
     for kh in &parsed.data.known_hosts {
         let npk = norm_pubkey(&kh.public_key);
         let found = local_kh.iter().find(|lk| {
-            lk.hostnames == kh.hostnames && lk.marker == kh.marker && norm_pubkey(&lk.public_key) == npk
+            lk.hostnames == kh.hostnames
+                && lk.marker == kh.marker
+                && norm_pubkey(&lk.public_key) == npk
         });
         let mut item = kh.clone();
         item.source = "import".into(); // §6.17 mandatory security rule: candidate only!
         if let Some(ex) = found {
             matched_local_kh.insert(ex.id.clone());
-            bump("known_hosts", "skip", kh.hostnames.clone(), Some(format!("already in local ({})", ex.source)));
+            bump(
+                "known_hosts",
+                "skip",
+                kh.hostnames.clone(),
+                Some(format!("already in local ({})", ex.source)),
+            );
             planned_kh.push(PlannedEntity {
                 old_id: kh.id.clone(),
                 target_id: ex.id.clone(),
@@ -2852,7 +2999,12 @@ fn build_import_plan_with_options(
         } else {
             let nid = new_uuid_v7();
             id_mappings_count += 1;
-            bump("known_hosts", "add", kh.hostnames.clone(), Some("source=import (candidate)".into()));
+            bump(
+                "known_hosts",
+                "add",
+                kh.hostnames.clone(),
+                Some("source=import (candidate)".into()),
+            );
             planned_kh.push(PlannedEntity {
                 old_id: kh.id.clone(),
                 target_id: nid,
@@ -2945,10 +3097,20 @@ fn build_import_plan_with_options(
                 }
                 ImportStrategy::Merge => {
                     if is_local_default {
-                        bump("settings", "update", "app".into(), Some("restoring into default settings".into()));
+                        bump(
+                            "settings",
+                            "update",
+                            "app".into(),
+                            Some("restoring into default settings".into()),
+                        );
                         apply_settings = Some(bundle_settings.clone());
                     } else {
-                        bump("settings", "conflict_keep_local", "app".into(), Some("local customized settings preserved".into()));
+                        bump(
+                            "settings",
+                            "conflict_keep_local",
+                            "app".into(),
+                            Some("local customized settings preserved".into()),
+                        );
                     }
                 }
                 ImportStrategy::Skip => {
@@ -2978,14 +3140,23 @@ fn build_import_plan_with_options(
                         PlanAction::KeepLocal
                     }
                     ImportStrategy::Merge => {
-                        bump("secrets", "conflict_keep_local", name.clone(), Some("secret exists locally".into()));
+                        bump(
+                            "secrets",
+                            "conflict_keep_local",
+                            name.clone(),
+                            Some("secret exists locally".into()),
+                        );
                         PlanAction::KeepLocal
                     }
                 };
                 named_secrets.push((name.clone(), Zeroizing::new(val.clone()), act));
             } else {
                 bump("secrets", "add", name.clone(), None);
-                named_secrets.push((name.clone(), Zeroizing::new(val.clone()), PlanAction::Insert));
+                named_secrets.push((
+                    name.clone(),
+                    Zeroizing::new(val.clone()),
+                    PlanAction::Insert,
+                ));
             }
         }
     }
@@ -3002,12 +3173,25 @@ fn build_import_plan_with_options(
             if filtered {
                 continue;
             }
-            let mapped_hid = h.host_id.as_ref().and_then(|old| host_map.get(old).cloned());
+            let mapped_hid = h
+                .host_id
+                .as_ref()
+                .and_then(|old| host_map.get(old).cloned());
             let key = (h.command.clone(), h.started_at.clone(), mapped_hid.clone());
             if existing_keys.contains(&key) {
-                bump("command_history", "skip", h.command.chars().take(48).collect(), None);
+                bump(
+                    "command_history",
+                    "skip",
+                    h.command.chars().take(48).collect(),
+                    None,
+                );
             } else {
-                bump("command_history", "add", h.command.chars().take(48).collect(), None);
+                bump(
+                    "command_history",
+                    "add",
+                    h.command.chars().take(48).collect(),
+                    None,
+                );
                 history_inserts.push(CommandHistoryRecord {
                     id: new_uuid_v7(),
                     host_id: mapped_hid,
@@ -3026,13 +3210,26 @@ fn build_import_plan_with_options(
                     || (ll.host_label == l.host_label && ll.started_at == l.started_at)
             });
             if dup {
-                bump("session_logs", "skip", format!("{} ({})", l.host_label, l.started_at), None);
+                bump(
+                    "session_logs",
+                    "skip",
+                    format!("{} ({})", l.host_label, l.started_at),
+                    None,
+                );
             } else {
                 let nid = new_uuid_v7();
                 id_mappings_count += 1;
-                bump("session_logs", "add", format!("{} ({})", l.host_label, l.started_at), None);
+                bump(
+                    "session_logs",
+                    "add",
+                    format!("{} ({})", l.host_label, l.started_at),
+                    None,
+                );
                 let mut item = l.clone();
-                item.host_id = l.host_id.as_ref().and_then(|old| host_map.get(old).cloned());
+                item.host_id = l
+                    .host_id
+                    .as_ref()
+                    .and_then(|old| host_map.get(old).cloned());
                 planned_logs.push(PlannedEntity {
                     old_id: l.id.clone(),
                     target_id: nid,
@@ -3063,7 +3260,12 @@ fn build_import_plan_with_options(
         if parsed.present_types.contains("port_forward_rules") {
             for r in &local_pfs {
                 if !matched_local_pfs.contains(&r.id) {
-                    bump("port_forward_rules", "delete", format!("{}:{}", r.bind_address, r.local_port), None);
+                    bump(
+                        "port_forward_rules",
+                        "delete",
+                        format!("{}:{}", r.bind_address, r.local_port),
+                        None,
+                    );
                     del_pf_rules.push(r.id.clone());
                 }
             }
@@ -3214,7 +3416,12 @@ fn build_import_plan_with_options(
             if let Some((tomb_ts, ts_str)) = remote_tomb_match("host_chains", &c.id, &nkey)
                 && tomb_ts >= parse_ts_secs(&c.updated_at)
             {
-                bump("host_chains", "delete", c.label.clone(), Some("sync tombstone".into()));
+                bump(
+                    "host_chains",
+                    "delete",
+                    c.label.clone(),
+                    Some("sync tombstone".into()),
+                );
                 del_host_chains.push(c.id.clone());
                 upsert_tombstones.push(SyncTombstoneRecord {
                     entity_type: "host_chains".into(),
@@ -3229,7 +3436,12 @@ fn build_import_plan_with_options(
             if let Some((tomb_ts, ts_str)) = remote_tomb_match("hosts", &h.id, &nkey)
                 && tomb_ts >= parse_ts_secs(&h.updated_at)
             {
-                bump("hosts", "delete", h.label.clone(), Some("sync tombstone".into()));
+                bump(
+                    "hosts",
+                    "delete",
+                    h.label.clone(),
+                    Some("sync tombstone".into()),
+                );
                 del_hosts.push(h.id.clone());
                 upsert_tombstones.push(SyncTombstoneRecord {
                     entity_type: "hosts".into(),
@@ -3244,7 +3456,12 @@ fn build_import_plan_with_options(
             if let Some((tomb_ts, ts_str)) = remote_tomb_match("groups", &g.id, &nkey)
                 && tomb_ts >= parse_ts_secs(&g.updated_at)
             {
-                bump("groups", "delete", g.label.clone(), Some("sync tombstone".into()));
+                bump(
+                    "groups",
+                    "delete",
+                    g.label.clone(),
+                    Some("sync tombstone".into()),
+                );
                 del_groups.push(g.id.clone());
                 upsert_tombstones.push(SyncTombstoneRecord {
                     entity_type: "groups".into(),
@@ -3259,7 +3476,12 @@ fn build_import_plan_with_options(
             if let Some((tomb_ts, ts_str)) = remote_tomb_match("identities", &i.id, &nkey)
                 && tomb_ts >= parse_ts_secs(&i.updated_at)
             {
-                bump("identities", "delete", i.label.clone(), Some("sync tombstone".into()));
+                bump(
+                    "identities",
+                    "delete",
+                    i.label.clone(),
+                    Some("sync tombstone".into()),
+                );
                 del_identities.push(i.id.clone());
                 upsert_tombstones.push(SyncTombstoneRecord {
                     entity_type: "identities".into(),
@@ -3279,7 +3501,12 @@ fn build_import_plan_with_options(
             if let Some((tomb_ts, ts_str)) = remote_tomb_match("ssh_keys", &k.id, &nkey)
                 && tomb_ts >= parse_ts_secs(&k.created_at)
             {
-                bump("ssh_keys", "delete", k.label.clone(), Some("sync tombstone".into()));
+                bump(
+                    "ssh_keys",
+                    "delete",
+                    k.label.clone(),
+                    Some("sync tombstone".into()),
+                );
                 del_ssh_keys.push(k.id.clone());
                 upsert_tombstones.push(SyncTombstoneRecord {
                     entity_type: "ssh_keys".into(),
@@ -3294,7 +3521,12 @@ fn build_import_plan_with_options(
             if let Some((tomb_ts, ts_str)) = remote_tomb_match("snippets", &s.id, &nkey)
                 && tomb_ts >= parse_ts_secs(&s.updated_at)
             {
-                bump("snippets", "delete", s.label.clone(), Some("sync tombstone".into()));
+                bump(
+                    "snippets",
+                    "delete",
+                    s.label.clone(),
+                    Some("sync tombstone".into()),
+                );
                 del_snippets.push(s.id.clone());
                 upsert_tombstones.push(SyncTombstoneRecord {
                     entity_type: "snippets".into(),
@@ -3309,7 +3541,12 @@ fn build_import_plan_with_options(
             if let Some((tomb_ts, ts_str)) = remote_tomb_match("known_hosts", &kh.id, &nkey)
                 && tomb_ts >= parse_ts_secs(&kh.added_at)
             {
-                bump("known_hosts", "delete", kh.hostnames.clone(), Some("sync tombstone".into()));
+                bump(
+                    "known_hosts",
+                    "delete",
+                    kh.hostnames.clone(),
+                    Some("sync tombstone".into()),
+                );
                 del_known_hosts.push(kh.id.clone());
                 upsert_tombstones.push(SyncTombstoneRecord {
                     entity_type: "known_hosts".into(),
@@ -3321,7 +3558,12 @@ fn build_import_plan_with_options(
         }
         for th in local_themes.iter().filter(|t| !t.is_builtin) {
             if let Some((_, ts_str)) = remote_tomb_match("themes", &th.id, &th.id) {
-                bump("themes", "delete", th.name.clone(), Some("sync tombstone".into()));
+                bump(
+                    "themes",
+                    "delete",
+                    th.name.clone(),
+                    Some("sync tombstone".into()),
+                );
                 del_themes.push(th.id.clone());
                 upsert_tombstones.push(SyncTombstoneRecord {
                     entity_type: "themes".into(),
@@ -3336,7 +3578,12 @@ fn build_import_plan_with_options(
             if let Some((tomb_ts, ts_str)) = remote_tomb_match("mcp_servers", &m.id, &nkey)
                 && tomb_ts >= parse_ts_secs(&m.updated_at)
             {
-                bump("mcp_servers", "delete", m.name.clone(), Some("sync tombstone".into()));
+                bump(
+                    "mcp_servers",
+                    "delete",
+                    m.name.clone(),
+                    Some("sync tombstone".into()),
+                );
                 del_mcp_servers.push(m.id.clone());
                 upsert_tombstones.push(SyncTombstoneRecord {
                     entity_type: "mcp_servers".into(),
@@ -3351,7 +3598,12 @@ fn build_import_plan_with_options(
             if let Some((tomb_ts, ts_str)) = remote_tomb_match("workspaces", &w.id, &nkey)
                 && tomb_ts >= parse_ts_secs(&w.updated_at)
             {
-                bump("workspaces", "delete", w.name.clone(), Some("sync tombstone".into()));
+                bump(
+                    "workspaces",
+                    "delete",
+                    w.name.clone(),
+                    Some("sync tombstone".into()),
+                );
                 del_workspaces.push(w.id.clone());
                 upsert_tombstones.push(SyncTombstoneRecord {
                     entity_type: "workspaces".into(),
@@ -3538,8 +3790,8 @@ fn import_bundle_internal(
     }
 
     // Check vault unlocked if we need to write ANY encrypted secret / encrypted session log key
-    let needs_dek = plan.parsed.secrets.is_some()
-        || plan.session_logs.iter().any(|l| l.item.encrypted);
+    let needs_dek =
+        plan.parsed.secrets.is_some() || plan.session_logs.iter().any(|l| l.item.encrypted);
     let dek = if needs_dek {
         Some(store.require_dek()?)
     } else {
@@ -3547,7 +3799,16 @@ fn import_bundle_internal(
     };
 
     // Keep reference to ID maps cleanly (all used during planning; drop warnings impossible)
-    let _ = (&plan.tag_map, &plan.key_map, &plan.hw_map, &plan.ident_map, &plan.group_map, &plan.host_map, &plan.chain_map, &plan.snippet_map);
+    let _ = (
+        &plan.tag_map,
+        &plan.key_map,
+        &plan.hw_map,
+        &plan.ident_map,
+        &plan.group_map,
+        &plan.host_map,
+        &plan.chain_map,
+        &plan.snippet_map,
+    );
 
     let mut staged_files: Vec<PathBuf> = Vec::new();
     let result: FlipResult<()> = (|| {
@@ -3558,12 +3819,16 @@ fn import_bundle_internal(
             set_mode_0700(&rec_dir)?;
             for pl in &plan.session_logs {
                 let new_cast_name = format!("{}.flipcast", pl.target_id);
-                let blob = plan.parsed.log_blobs.get(&pl.item.file_name).ok_or_else(|| {
-                    FlipError::InvalidArgument(format!(
-                        "bundle session_logs references missing recording file 'logs/{}'",
-                        pl.item.file_name
-                    ))
-                })?;
+                let blob = plan
+                    .parsed
+                    .log_blobs
+                    .get(&pl.item.file_name)
+                    .ok_or_else(|| {
+                        FlipError::InvalidArgument(format!(
+                            "bundle session_logs references missing recording file 'logs/{}'",
+                            pl.item.file_name
+                        ))
+                    })?;
                 let dst = rec_dir.join(&new_cast_name);
                 write_atomic_0600(&dst, blob)?;
                 staged_files.push(dst);
@@ -3607,8 +3872,11 @@ fn import_bundle_internal(
                 params![id],
             )
             .map_err(|e| FlipError::Storage(e.to_string()))?;
-            tx.execute("DELETE FROM host_chain_hops WHERE host_id = ?1", params![id])
-                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            tx.execute(
+                "DELETE FROM host_chain_hops WHERE host_id = ?1",
+                params![id],
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
             tx.execute("DELETE FROM hosts WHERE id = ?1", params![id])
                 .map_err(|e| FlipError::Storage(e.to_string()))?;
         }
@@ -3646,8 +3914,11 @@ fn import_bundle_internal(
                 .map_err(|e| FlipError::Storage(e.to_string()))?;
         }
         for id in &plan.del_themes {
-            tx.execute("DELETE FROM themes WHERE id = ?1 AND is_builtin = 0", params![id])
-                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            tx.execute(
+                "DELETE FROM themes WHERE id = ?1 AND is_builtin = 0",
+                params![id],
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
         }
         for id in &plan.del_mcp_servers {
             tx.execute("DELETE FROM mcp_servers WHERE id = ?1", params![id])
@@ -3731,7 +4002,9 @@ fn import_bundle_internal(
                 && let Some(ref sec) = plan.parsed.secrets
                 && let Some(pem) = sec.ssh_key_private_pems.get(&pk.old_id)
             {
-                let d = dek.as_ref().ok_or_else(|| FlipError::VaultLocked("vault locked".into()))?;
+                let d = dek
+                    .as_ref()
+                    .ok_or_else(|| FlipError::VaultLocked("vault locked".into()))?;
                 Some(encrypt_db_field(
                     d,
                     "ssh_keys",
@@ -3745,7 +4018,9 @@ fn import_bundle_internal(
             let pass_enc: Option<Vec<u8>> = if let Some(ref sec) = plan.parsed.secrets
                 && let Some(pp) = sec.ssh_key_passphrases.get(&pk.old_id)
             {
-                let d = dek.as_ref().ok_or_else(|| FlipError::VaultLocked("vault locked".into()))?;
+                let d = dek
+                    .as_ref()
+                    .ok_or_else(|| FlipError::VaultLocked("vault locked".into()))?;
                 Some(encrypt_db_field(
                     d,
                     "ssh_keys",
@@ -3856,7 +4131,9 @@ fn import_bundle_internal(
             let pw_enc: Option<Vec<u8>> = if let Some(ref sec) = plan.parsed.secrets
                 && let Some(pw) = sec.identity_passwords.get(&pi.old_id)
             {
-                let d = dek.as_ref().ok_or_else(|| FlipError::VaultLocked("vault locked".into()))?;
+                let d = dek
+                    .as_ref()
+                    .ok_or_else(|| FlipError::VaultLocked("vault locked".into()))?;
                 Some(encrypt_db_field(
                     d,
                     "identities",
@@ -3957,7 +4234,9 @@ fn import_bundle_internal(
             let login_pw_enc: Option<Vec<u8>> = if let Some(ref sec) = plan.parsed.secrets
                 && let Some(pw) = sec.group_passwords.get(&pg.old_id)
             {
-                let d = dek.as_ref().ok_or_else(|| FlipError::VaultLocked("vault locked".into()))?;
+                let d = dek
+                    .as_ref()
+                    .ok_or_else(|| FlipError::VaultLocked("vault locked".into()))?;
                 Some(encrypt_db_field(
                     d,
                     "groups",
@@ -3971,7 +4250,9 @@ fn import_bundle_internal(
             let proxy_enc: Option<Vec<u8>> = if let Some(ref sec) = plan.parsed.secrets
                 && let Some(pw) = sec.group_proxy_passwords.get(&pg.old_id)
             {
-                let d = dek.as_ref().ok_or_else(|| FlipError::VaultLocked("vault locked".into()))?;
+                let d = dek
+                    .as_ref()
+                    .ok_or_else(|| FlipError::VaultLocked("vault locked".into()))?;
                 Some(encrypt_db_field(
                     d,
                     "groups",
@@ -4052,7 +4333,9 @@ fn import_bundle_internal(
             let login_pw_enc: Option<Vec<u8>> = if let Some(ref sec) = plan.parsed.secrets
                 && let Some(pw) = sec.host_passwords.get(&ph.old_id)
             {
-                let d = dek.as_ref().ok_or_else(|| FlipError::VaultLocked("vault locked".into()))?;
+                let d = dek
+                    .as_ref()
+                    .ok_or_else(|| FlipError::VaultLocked("vault locked".into()))?;
                 Some(encrypt_db_field(
                     d,
                     "hosts",
@@ -4066,7 +4349,9 @@ fn import_bundle_internal(
             let proxy_enc: Option<Vec<u8>> = if let Some(ref sec) = plan.parsed.secrets
                 && let Some(pw) = sec.host_proxy_passwords.get(&ph.old_id)
             {
-                let d = dek.as_ref().ok_or_else(|| FlipError::VaultLocked("vault locked".into()))?;
+                let d = dek
+                    .as_ref()
+                    .ok_or_else(|| FlipError::VaultLocked("vault locked".into()))?;
                 Some(encrypt_db_field(
                     d,
                     "hosts",
@@ -4316,7 +4601,9 @@ fn import_bundle_internal(
 
             for rec in &plan.parsed.data.ops_knowledge {
                 let mapped_scope_id = match rec.scope_type {
-                    OpsKnowledgeScopeType::Group => group_id_map.get(rec.scope_id.as_str()).copied(),
+                    OpsKnowledgeScopeType::Group => {
+                        group_id_map.get(rec.scope_id.as_str()).copied()
+                    }
                     OpsKnowledgeScopeType::Host => host_id_map.get(rec.scope_id.as_str()).copied(),
                 };
                 let Some(target_scope_id) = mapped_scope_id else {
@@ -4392,7 +4679,9 @@ fn import_bundle_internal(
             if *act == PlanAction::KeepLocal || name.starts_with("__flip_") {
                 continue;
             }
-            let d = dek.as_ref().ok_or_else(|| FlipError::VaultLocked("vault locked".into()))?;
+            let d = dek
+                .as_ref()
+                .ok_or_else(|| FlipError::VaultLocked("vault locked".into()))?;
             let ct = encrypt_db_field(d, "secrets", name, "value_enc", val.as_bytes())?;
             tx.execute(
                 "INSERT INTO secrets (name, value_enc, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)
@@ -4434,7 +4723,9 @@ fn import_bundle_internal(
         for pl in &plan.session_logs {
             let new_file_name = format!("{}.flipcast", pl.target_id);
             let key_enc: Option<Vec<u8>> = if pl.item.encrypted {
-                let d = dek.as_ref().ok_or_else(|| FlipError::VaultLocked("vault locked".into()))?;
+                let d = dek
+                    .as_ref()
+                    .ok_or_else(|| FlipError::VaultLocked("vault locked".into()))?;
                 let hex = plan
                     .parsed
                     .secrets
@@ -4488,7 +4779,13 @@ fn import_bundle_internal(
         }
 
         for t in &plan.upsert_tombstones {
-            record_tombstone_conn(&tx, &t.entity_type, &t.entity_id, &t.natural_key, &t.deleted_at)?;
+            record_tombstone_conn(
+                &tx,
+                &t.entity_type,
+                &t.entity_id,
+                &t.natural_key,
+                &t.deleted_at,
+            )?;
         }
         for (etype, eid, nkey) in &plan.clear_tombstones {
             clear_tombstone_conn(&tx, etype, eid, nkey)?;

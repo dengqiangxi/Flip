@@ -14,8 +14,7 @@ use flip_core::store::{Store, new_uuid_v7};
 
 #[test]
 fn osc_7501_tracks_program_status_redacts_secrets_and_respects_private_mode() {
-    let mut tracker =
-        CoreOscTracker::new("sess-7501".into(), None, ShellIntegrationStatus::Active);
+    let mut tracker = CoreOscTracker::new("sess-7501".into(), None, ShellIntegrationStatus::Active);
 
     // 1. Explicit waiting status with a secret embedded in the message -> redacted & bounded
     let raw = "\x1b]7501;waiting;Approve deploy with token ghp_1234567890abcdefghijklmnopqrstuvwxyz123456\x07";
@@ -75,7 +74,10 @@ fn osc_7501_tracks_program_status_redacts_secrets_and_respects_private_mode() {
         })
         .expect("private ProgramStatus emitted");
     assert_eq!(priv_st.0, ProgramStatusKind::Waiting);
-    assert_eq!(priv_st.1, None, "private session must not leak status message");
+    assert_eq!(
+        priv_st.1, None,
+        "private session must not leak status message"
+    );
 }
 
 #[test]

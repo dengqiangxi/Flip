@@ -1,7 +1,6 @@
 #[allow(unused_imports)]
 use super::*;
 
-
 // =========================================================================
 // M3 SFTP Dual-Pane, Transfers & External Editor Workflow
 // =========================================================================
@@ -73,12 +72,11 @@ pub async fn sftp_list_remote(
 
 #[tauri::command]
 pub async fn sftp_list_local(path: Option<String>) -> Result<SftpDirListing, FlipErrorPayload> {
-    let (resolved, entries) = tauri::async_runtime::spawn_blocking(move || {
-        SftpManager::list_local_dir(path.as_deref())
-    })
-    .await
-    .map_err(|e| FlipError::Io(std::io::Error::other(e.to_string())).to_payload())?
-    .map_err(map_err)?;
+    let (resolved, entries) =
+        tauri::async_runtime::spawn_blocking(move || SftpManager::list_local_dir(path.as_deref()))
+            .await
+            .map_err(|e| FlipError::Io(std::io::Error::other(e.to_string())).to_payload())?
+            .map_err(map_err)?;
     Ok(SftpDirListing {
         path: resolved,
         entries,
@@ -392,7 +390,6 @@ pub fn sftp_discard_edit(edit_id: String, state: State<'_, AppState>) {
     state.sftp.discard_remote_edit(&edit_id);
 }
 
-
 // =========================================================================
 // v0.3 M5: SFTP Large-File Resumable Transfer Checkpoints
 // =========================================================================
@@ -433,4 +430,3 @@ pub async fn sftp_resume_transfer(
         .await
         .map_err(map_err)
 }
-

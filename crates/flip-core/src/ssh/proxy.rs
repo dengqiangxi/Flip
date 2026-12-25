@@ -7,7 +7,9 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use data_encoding::BASE64;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
+};
 use tokio::net::{TcpStream, lookup_host};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Notify;
@@ -134,10 +136,10 @@ fn validate_proxy_token(val: &str, label: &str) -> FlipResult<()> {
     }
     // Reject shell metacharacters, whitespace, quotes, and control chars in `%h` / `%r`
     // to prevent command injection via untrusted hostnames or usernames.
-    if !val
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':' | b'[' | b']' | b'@' | b'+'))
-    {
+    if !val.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(b, b'.' | b'-' | b'_' | b':' | b'[' | b']' | b'@' | b'+')
+    }) {
         return Err(FlipError::InvalidArgument(format!(
             "ProxyCommand expansion rejected unsafe characters in {label}: {val}"
         )));
@@ -155,7 +157,9 @@ pub fn expand_proxy_command(
 ) -> FlipResult<String> {
     let trimmed = template.trim();
     if trimmed.is_empty() {
-        return Err(FlipError::InvalidArgument("ProxyCommand cannot be empty".into()));
+        return Err(FlipError::InvalidArgument(
+            "ProxyCommand cannot be empty".into(),
+        ));
     }
     if trimmed.chars().any(|c| c == '\0' || c == '\n' || c == '\r') {
         return Err(FlipError::InvalidArgument(
@@ -331,7 +335,8 @@ pub async fn connect_transport(
         })??;
         return Ok(SshTransportStream::ProxyCommand(pc));
     }
-    let tcp = connect_tcp_or_proxy(target_host, target_port, proxy, proxy_password, timeout).await?;
+    let tcp =
+        connect_tcp_or_proxy(target_host, target_port, proxy, proxy_password, timeout).await?;
     Ok(SshTransportStream::Tcp(tcp))
 }
 
@@ -383,12 +388,13 @@ pub async fn connect_tcp_or_proxy(
                 }
             };
 
-            let stream = tokio::time::timeout(timeout, fut)
-                .await
-                .map_err(|_| FlipError::SshNetwork {
-                    stage: "proxy_tunnel".into(),
-                    message: format!("proxy tunnel via {proxy_addr} timed out"),
-                })??;
+            let stream =
+                tokio::time::timeout(timeout, fut)
+                    .await
+                    .map_err(|_| FlipError::SshNetwork {
+                        stage: "proxy_tunnel".into(),
+                        message: format!("proxy tunnel via {proxy_addr} timed out"),
+                    })??;
             let _ = stream.set_nodelay(true);
             Ok(stream)
         }
@@ -530,10 +536,13 @@ async fn connect_via_socks5_proxy(
             pkt.extend_from_slice(u.as_bytes());
             pkt.push(p.len() as u8);
             pkt.extend_from_slice(p.as_bytes());
-            stream.write_all(&pkt).await.map_err(|e| FlipError::SshNetwork {
-                stage: "proxy_tunnel".into(),
-                message: format!("SOCKS5 auth send failed: {e}"),
-            })?;
+            stream
+                .write_all(&pkt)
+                .await
+                .map_err(|e| FlipError::SshNetwork {
+                    stage: "proxy_tunnel".into(),
+                    message: format!("SOCKS5 auth send failed: {e}"),
+                })?;
             let mut resp = [0u8; 2];
             stream
                 .read_exact(&mut resp)
@@ -566,10 +575,13 @@ async fn connect_via_socks5_proxy(
     req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, target_host.len() as u8]);
     req.extend_from_slice(target_host.as_bytes());
     req.extend_from_slice(&target_port.to_be_bytes());
-    stream.write_all(&req).await.map_err(|e| FlipError::SshNetwork {
-        stage: "proxy_tunnel".into(),
-        message: format!("SOCKS5 CONNECT write failed: {e}"),
-    })?;
+    stream
+        .write_all(&req)
+        .await
+        .map_err(|e| FlipError::SshNetwork {
+            stage: "proxy_tunnel".into(),
+            message: format!("SOCKS5 CONNECT write failed: {e}"),
+        })?;
 
     let mut hdr = [0u8; 4];
     stream
@@ -616,12 +628,13 @@ async fn connect_via_socks4_proxy(
     target_port: u16,
 ) -> FlipResult<TcpStream> {
     let mut resolved_v4: Option<[u8; 4]> = None;
-    for addr in lookup_host((target_host, target_port))
-        .await
-        .map_err(|e| FlipError::SshNetwork {
-            stage: "resolving".into(),
-            message: format!("DNS resolution for SOCKS4 target {target_host} failed: {e}"),
-        })?
+    for addr in
+        lookup_host((target_host, target_port))
+            .await
+            .map_err(|e| FlipError::SshNetwork {
+                stage: "resolving".into(),
+                message: format!("DNS resolution for SOCKS4 target {target_host} failed: {e}"),
+            })?
     {
         if let SocketAddr::V4(v4) = addr {
             resolved_v4 = Some(v4.ip().octets());
@@ -646,10 +659,13 @@ async fn connect_via_socks4_proxy(
     req.extend_from_slice(&target_port.to_be_bytes());
     req.extend_from_slice(&ip);
     req.push(0x00); // empty userid
-    stream.write_all(&req).await.map_err(|e| FlipError::SshNetwork {
-        stage: "proxy_tunnel".into(),
-        message: format!("SOCKS4 write failed: {e}"),
-    })?;
+    stream
+        .write_all(&req)
+        .await
+        .map_err(|e| FlipError::SshNetwork {
+            stage: "proxy_tunnel".into(),
+            message: format!("SOCKS4 write failed: {e}"),
+        })?;
 
     let mut resp = [0u8; 8];
     stream
@@ -697,7 +713,8 @@ mod tests {
     #[tokio::test]
     async fn proxy_command_stream_tunnels_bytes_and_captures_stderr_on_failure() {
         // 1. Failing ProxyCommand captures stderr
-        let bad = spawn_proxy_command("echo 'boom-proxy-err' >&2; exit 42", "127.0.0.1", 22, None).await;
+        let bad =
+            spawn_proxy_command("echo 'boom-proxy-err' >&2; exit 42", "127.0.0.1", 22, None).await;
         let err_text = match bad {
             Ok(_) => panic!("expected failing ProxyCommand to error"),
             Err(e) => e.to_string(),
@@ -776,14 +793,9 @@ mod tests {
             "example.com host",
             "",
         ] {
-            let res = connect_tcp_or_proxy(
-                bad_host,
-                22,
-                Some(&proxy_cfg),
-                None,
-                Duration::from_secs(3),
-            )
-            .await;
+            let res =
+                connect_tcp_or_proxy(bad_host, 22, Some(&proxy_cfg), None, Duration::from_secs(3))
+                    .await;
             assert!(
                 matches!(res, Err(FlipError::InvalidArgument(_))),
                 "expected InvalidArgument for target_host={bad_host:?}"
@@ -807,7 +819,10 @@ mod tests {
                 Duration::from_secs(3),
             )
             .await;
-            assert!(res.is_ok(), "expected valid target_host={good_host:?} to succeed");
+            assert!(
+                res.is_ok(),
+                "expected valid target_host={good_host:?} to succeed"
+            );
         }
         assert_eq!(accepted.load(Ordering::SeqCst), 4);
         server_task.abort();

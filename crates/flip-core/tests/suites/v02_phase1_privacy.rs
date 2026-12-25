@@ -220,7 +220,7 @@ async fn dispatch_automated_input_forbids_mixed_private_batch_and_gates_batch_hi
     // 2. Pure private batch succeeds without writing batch history
     let priv_res = mgr
         .dispatch_automated_input(
-            &[priv_sess.session_id.clone()],
+            std::slice::from_ref(&priv_sess.session_id),
             b"echo private_only\r",
             AutomatedInputOrigin::BatchCommand,
             Some("echo private_only"),
@@ -234,7 +234,7 @@ async fn dispatch_automated_input_forbids_mixed_private_batch_and_gates_batch_hi
     let sec_cmd = "export GH_TOKEN=ghp_123456789012345678901234567890123456";
     let sec_res = mgr
         .dispatch_automated_input(
-            &[normal.session_id.clone()],
+            std::slice::from_ref(&normal.session_id),
             format!("{sec_cmd}\r").as_bytes(),
             AutomatedInputOrigin::BatchCommand,
             Some(sec_cmd),
@@ -248,7 +248,7 @@ async fn dispatch_automated_input_forbids_mixed_private_batch_and_gates_batch_hi
     // 4. Normal batch with safe command writes to SQLite batch history
     let ok_res = mgr
         .dispatch_automated_input(
-            &[normal.session_id.clone()],
+            std::slice::from_ref(&normal.session_id),
             b"uname -a\r",
             AutomatedInputOrigin::BatchCommand,
             Some("uname -a"),
@@ -360,13 +360,18 @@ async fn external_mcp_tool_redacts_pem_across_128kib_truncation_boundary() {
         .await
         .unwrap();
     assert!(!called.is_error);
-    assert!(called.redacted, "PEM block across boundary must be marked redacted");
+    assert!(
+        called.redacted,
+        "PEM block across boundary must be marked redacted"
+    );
     assert!(
         !called.output_text.contains(secret_pem_line),
         "raw PEM line leaked across 128 KiB boundary"
     );
     assert!(
-        !called.output_text.contains("SECOND_PEM_LINE_PAST_128KIB_CUTOFF"),
+        !called
+            .output_text
+            .contains("SECOND_PEM_LINE_PAST_128KIB_CUTOFF"),
         "trailing PEM line leaked"
     );
     assert!(

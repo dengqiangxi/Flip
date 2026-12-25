@@ -99,7 +99,10 @@ async fn m4_mandatory_outbound_confirmation_gate_and_tamper_detection() {
     )
     .await
     .unwrap_err();
-    assert_eq!(err_gen.to_payload().code, "AI_OUTBOUND_CONFIRMATION_REQUIRED");
+    assert_eq!(
+        err_gen.to_payload().code,
+        "AI_OUTBOUND_CONFIRMATION_REQUIRED"
+    );
 
     let err_expl = ai_explain_selection_with_gate(
         &store,
@@ -111,7 +114,10 @@ async fn m4_mandatory_outbound_confirmation_gate_and_tamper_detection() {
     )
     .await
     .unwrap_err();
-    assert_eq!(err_expl.to_payload().code, "AI_OUTBOUND_CONFIRMATION_REQUIRED");
+    assert_eq!(
+        err_expl.to_payload().code,
+        "AI_OUTBOUND_CONFIRMATION_REQUIRED"
+    );
 
     // 2. Preview -> tamper with `tool_results` using the previewed token -> MUST be rejected!
     let base_req = AiGenerateCommandRequest {
@@ -348,7 +354,11 @@ fn m4_fault_handoff_boundary_escaping_truncation_ops_knowledge_and_window_isolat
     .unwrap();
     assert!(bundle.included_ops_knowledge);
     assert!(bundle.context_text.contains("Primary payment API node"));
-    assert!(bundle.context_text.contains("Drain load balancer before restart"));
+    assert!(
+        bundle
+            .context_text
+            .contains("Drain load balancer before restart")
+    );
     assert!(!bundle.context_text.contains("AKIAIOSFODNN7EXAMPLE"));
     assert!(bundle.context_text.contains("[ESCAPED_TAG]"));
     assert!(
@@ -356,8 +366,20 @@ fn m4_fault_handoff_boundary_escaping_truncation_ops_knowledge_and_window_isolat
         "handoff bundle exceeded ceiling: {} bytes",
         bundle.byte_len
     );
-    assert_eq!(bundle.context_text.matches("<untrusted_terminal_output>").count(), 1);
-    assert_eq!(bundle.context_text.matches("</untrusted_terminal_output>").count(), 1);
+    assert_eq!(
+        bundle
+            .context_text
+            .matches("<untrusted_terminal_output>")
+            .count(),
+        1
+    );
+    assert_eq!(
+        bundle
+            .context_text
+            .matches("</untrusted_terminal_output>")
+            .count(),
+        1
+    );
 
     // CR regression: 16 explicit host_target_keys with large outputs + large ops knowledge MUST stay
     // capped to 8 hosts, <= MAX_FAULT_HANDOFF_BYTES, and keep every boundary tag cleanly balanced!
@@ -443,13 +465,24 @@ fn m4_fault_handoff_boundary_escaping_truncation_ops_knowledge_and_window_isolat
     );
     assert!(bulk_bundle.context_text.contains("+8 more host(s) omitted"));
     assert!(bulk_bundle.output_truncated);
-    assert!(!bulk_bundle.context_text.to_ascii_lowercase().contains("</untrusted_terminal_selection>"));
+    assert!(
+        !bulk_bundle
+            .context_text
+            .to_ascii_lowercase()
+            .contains("</untrusted_terminal_selection>")
+    );
     assert_eq!(
-        bulk_bundle.context_text.matches("<untrusted_terminal_output>").count(),
+        bulk_bundle
+            .context_text
+            .matches("<untrusted_terminal_output>")
+            .count(),
         8
     );
     assert_eq!(
-        bulk_bundle.context_text.matches("</untrusted_terminal_output>").count(),
+        bulk_bundle
+            .context_text
+            .matches("</untrusted_terminal_output>")
+            .count(),
         8
     );
 }

@@ -38,7 +38,9 @@ async fn read_http_request_inner(stream: &mut TcpStream) -> FlipResult<ParsedHtt
             break pos;
         }
         if buf.len() >= MAX_HTTP_HEADER_BYTES {
-            return Err(FlipError::InvalidArgument("HTTP headers exceed limit".into()));
+            return Err(FlipError::InvalidArgument(
+                "HTTP headers exceed limit".into(),
+            ));
         }
         let n = stream.read(&mut tmp).await?;
         if n == 0 {
@@ -71,7 +73,9 @@ async fn read_http_request_inner(stream: &mut TcpStream) -> FlipResult<ParsedHtt
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     if content_len > MAX_HTTP_BODY_BYTES {
-        return Err(FlipError::InvalidArgument("HTTP body exceeds 12 MiB limit".into()));
+        return Err(FlipError::InvalidArgument(
+            "HTTP body exceeds 12 MiB limit".into(),
+        ));
     }
 
     let mut body = buf[header_end + 4..].to_vec();
@@ -119,11 +123,8 @@ pub(super) async fn handle_control_http_conn(
     let req = match read_http_request(&mut stream).await {
         Ok(r) => r,
         Err(FlipError::InvalidArgument(msg)) if msg.contains("HTTP body exceeds") => {
-            let body = serde_json::to_vec(&McpControlRpcResponse::err(
-                "PAYLOAD_TOO_LARGE",
-                msg,
-            ))
-            .unwrap_or_default();
+            let body = serde_json::to_vec(&McpControlRpcResponse::err("PAYLOAD_TOO_LARGE", msg))
+                .unwrap_or_default();
             let _ = write_http_json_response(&mut stream, 413, "Payload Too Large", &body).await;
             return Ok(());
         }
@@ -135,8 +136,11 @@ pub(super) async fn handle_control_http_conn(
         req.headers.get("host").map(String::as_str),
         req.headers.get("origin").map(String::as_str),
     ) {
-        let body = serde_json::to_vec(&McpControlRpcResponse::err("FORBIDDEN_ORIGIN", e.to_string()))
-            .unwrap_or_default();
+        let body = serde_json::to_vec(&McpControlRpcResponse::err(
+            "FORBIDDEN_ORIGIN",
+            e.to_string(),
+        ))
+        .unwrap_or_default();
         return write_http_json_response(&mut stream, 403, "Forbidden", &body).await;
     }
 
@@ -144,7 +148,10 @@ pub(super) async fn handle_control_http_conn(
     let auth_ok = req
         .headers
         .get("authorization")
-        .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+        .and_then(|v| {
+            v.strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+        })
         .is_some_and(|tok| ct_eq(tok.trim().as_bytes(), expected_token.as_bytes()));
     if !auth_ok {
         let body = serde_json::to_vec(&McpControlRpcResponse::err(
@@ -359,8 +366,17 @@ mod tests {
         assert_eq!(sel_dedup[1].id, h_ts_gw.id);
 
         let res_uris: Vec<String> = rt.resource_catalog().into_iter().map(|r| r.uri).collect();
-        for uri in ["flip://hosts", "flip://groups", "flip://sessions", "flip://sftp", "flip://port-forwards"] {
-            assert!(res_uris.iter().any(|u| u == uri), "missing MCP resource {uri}");
+        for uri in [
+            "flip://hosts",
+            "flip://groups",
+            "flip://sessions",
+            "flip://sftp",
+            "flip://port-forwards",
+        ] {
+            assert!(
+                res_uris.iter().any(|u| u == uri),
+                "missing MCP resource {uri}"
+            );
         }
 
         let prompts = rt.prompt_catalog();
@@ -377,7 +393,11 @@ mod tests {
                 }),
             )
             .unwrap();
-        assert!(rendered_cluster.user_message.contains("broadcast_sftp_patch"));
+        assert!(
+            rendered_cluster
+                .user_message
+                .contains("broadcast_sftp_patch")
+        );
         assert!(rendered_cluster.user_message.contains("broadcast_command"));
         assert!(rendered_cluster.user_message.contains("nginx -t"));
         let rendered = rt

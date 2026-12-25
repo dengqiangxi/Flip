@@ -75,8 +75,9 @@ impl KeychainBackend for MacOsKeychain {
 
     fn set_kek(&self, kek: &[u8; 32]) -> FlipResult<()> {
         use security_framework::passwords::set_generic_password;
-        set_generic_password(&self.service, &self.account, kek)
-            .map_err(|e| FlipError::Keychain(format!("keychain write failed (code={}): {}", e.code(), e)))
+        set_generic_password(&self.service, &self.account, kek).map_err(|e| {
+            FlipError::Keychain(format!("keychain write failed (code={}): {}", e.code(), e))
+        })
     }
 
     fn delete_kek(&self) -> FlipResult<()> {
@@ -100,10 +101,14 @@ impl KeychainBackend for MacOsKeychain {
 #[cfg(not(target_os = "macos"))]
 impl KeychainBackend for MacOsKeychain {
     fn get_kek(&self) -> FlipResult<Option<Zeroizing<[u8; 32]>>> {
-        Err(FlipError::Keychain("macOS Keychain unavailable on this platform".into()))
+        Err(FlipError::Keychain(
+            "macOS Keychain unavailable on this platform".into(),
+        ))
     }
     fn set_kek(&self, _kek: &[u8; 32]) -> FlipResult<()> {
-        Err(FlipError::Keychain("macOS Keychain unavailable on this platform".into()))
+        Err(FlipError::Keychain(
+            "macOS Keychain unavailable on this platform".into(),
+        ))
     }
     fn delete_kek(&self) -> FlipResult<()> {
         Ok(())

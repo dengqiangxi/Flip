@@ -210,7 +210,8 @@ fn parse_two_ssh_strings(data: &[u8]) -> Option<(String, String)> {
     }
     let s1 = String::from_utf8(data[4..4 + len1].to_vec()).ok()?;
     let off2 = 4 + len1;
-    let len2 = u32::from_be_bytes([data[off2], data[off2 + 1], data[off2 + 2], data[off2 + 3]]) as usize;
+    let len2 =
+        u32::from_be_bytes([data[off2], data[off2 + 1], data[off2 + 2], data[off2 + 3]]) as usize;
     if data.len() < off2 + 4 + len2 {
         return None;
     }
@@ -341,7 +342,9 @@ impl Handler for MockSftpHandler {
             if let Some((target_path, new_bytes)) = mutate {
                 let mut st = self.fs.lock().unwrap();
                 let mtime = st.tick();
-                if let Some(MockNode::File { data, mtime: mt, .. }) = st.nodes.get_mut(&target_path)
+                if let Some(MockNode::File {
+                    data, mtime: mt, ..
+                }) = st.nodes.get_mut(&target_path)
                 {
                     *data = new_bytes;
                     *mt = mtime;
@@ -422,7 +425,10 @@ impl Handler for MockSftpHandler {
 
     async fn lstat(&mut self, id: u32, path: SftpString) -> Result<Attrs, Self::Error> {
         let st = self.fs.lock().unwrap();
-        let node = st.nodes.get(&path.to_string()).ok_or(StatusCode::NoSuchFile)?;
+        let node = st
+            .nodes
+            .get(&path.to_string())
+            .ok_or(StatusCode::NoSuchFile)?;
         Ok(Attrs {
             id,
             attrs: node.to_attrs(),
@@ -640,8 +646,8 @@ async fn spawn_mock_sftp(
         let _ = kill_rx.await;
         inner.abort();
     });
-    // Avoid unused warning; drop handle safely after session completes
-    let _ = server_handle;
+    // Detach background mock server task; dropped cleanly when session completes.
+    drop(server_handle);
 
     let session = SftpSession::new(client_io).await.expect("SftpSession::new");
     session.set_timeout(2);
@@ -649,7 +655,12 @@ async fn spawn_mock_sftp(
     info.sftp_id
 }
 
-fn seed_host_with_env(store: &Store, db_path: &std::path::Path, label: &str, env: Option<&str>) -> String {
+fn seed_host_with_env(
+    store: &Store,
+    db_path: &std::path::Path,
+    label: &str,
+    env: Option<&str>,
+) -> String {
     let h = store
         .save_host(&HostInput {
             id: None,
@@ -787,7 +798,10 @@ async fn t2_1_and_t2_2_cancel_upload_and_download_preserve_originals_with_zero_t
         .flatten()
         .filter(|e| e.file_name().to_string_lossy().contains(".flip-part-"))
         .collect();
-    assert!(leftovers.is_empty(), "cancelled download leaked .flip-part-*");
+    assert!(
+        leftovers.is_empty(),
+        "cancelled download leaked .flip-part-*"
+    );
 
     // 3. Complete download overwrite preserves existing 0600 local permissions
     faults.lock().unwrap().chunk_delay_ms = 0;
@@ -801,7 +815,10 @@ async fn t2_1_and_t2_2_cancel_upload_and_download_preserve_originals_with_zero_t
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(&local_dest).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "local overwrite must preserve original 0600 mode");
+        assert_eq!(
+            mode, 0o600,
+            "local overwrite must preserve original 0600 mode"
+        );
     }
 }
 
@@ -863,9 +880,17 @@ async fn t2_3_and_t2_4_non_atomic_policy_by_environment_and_caller_with_local_06
     // 1. PROD / Unknown / MCP / Batch MUST be strictly forbidden even with allow_non_atomic_fallback=true
     for (label, sid, caller) in [
         ("prod", sftp_prod.as_str(), SftpWriteCaller::InteractiveGui),
-        ("unknown", sftp_unknown.as_str(), SftpWriteCaller::InteractiveGui),
+        (
+            "unknown",
+            sftp_unknown.as_str(),
+            SftpWriteCaller::InteractiveGui,
+        ),
         ("dev_mcp", sftp_dev.as_str(), SftpWriteCaller::McpTool),
-        ("dev_batch", sftp_dev.as_str(), SftpWriteCaller::BatchTransfer),
+        (
+            "dev_batch",
+            sftp_dev.as_str(),
+            SftpWriteCaller::BatchTransfer,
+        ),
     ] {
         let err = mgr
             .safe_write_remote_bytes(
@@ -1207,7 +1232,9 @@ async fn t2_6_and_t2_7_permissions_ownership_and_symlink_boundaries() {
         .unwrap_err();
     match dl_remote_sym_err {
         FlipError::PolicyDenied { code, .. } => assert_eq!(code, "SFTP_SYMLINK_WRITE_DENIED"),
-        other => panic!("expected SFTP_SYMLINK_WRITE_DENIED on remote symlink download, got {other:?}"),
+        other => {
+            panic!("expected SFTP_SYMLINK_WRITE_DENIED on remote symlink download, got {other:?}")
+        }
     }
 
     // 4. Built-in editor on remote symlink resolves via canonicalize, writes real target, keeps symlink intact!
@@ -1249,7 +1276,10 @@ async fn t2_6_and_t2_7_permissions_ownership_and_symlink_boundaries() {
     {
         let st = fs.lock().unwrap();
         assert!(
-            matches!(st.nodes.get("/etc/link.conf"), Some(MockNode::Symlink { .. })),
+            matches!(
+                st.nodes.get("/etc/link.conf"),
+                Some(MockNode::Symlink { .. })
+            ),
             "symlink itself must remain intact!"
         );
         match st.nodes.get("/etc/real_target.conf") {

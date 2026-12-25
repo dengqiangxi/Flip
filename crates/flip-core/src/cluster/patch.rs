@@ -685,8 +685,11 @@ impl RollbackBatchRecord {
     }
 
     fn serialize_hosts_json(&self) -> String {
-        let metas: Vec<PersistedRollbackHostMeta> =
-            self.hosts.iter().map(RollbackHostEntry::to_persisted_meta).collect();
+        let metas: Vec<PersistedRollbackHostMeta> = self
+            .hosts
+            .iter()
+            .map(RollbackHostEntry::to_persisted_meta)
+            .collect();
         serde_json::to_string(&metas).unwrap_or_else(|_| "[]".into())
     }
 
@@ -797,7 +800,8 @@ impl ClusterPatchManager {
             if existing_ids.contains(&row.rollback_id) {
                 continue;
             }
-            let Ok(initiated_by) = serde_json::from_str::<RollbackInitiator>(&row.initiated_by_json)
+            let Ok(initiated_by) =
+                serde_json::from_str::<RollbackInitiator>(&row.initiated_by_json)
             else {
                 continue;
             };
@@ -887,9 +891,7 @@ impl ClusterPatchManager {
         let mut inner = self.rollbacks.lock().unwrap();
         Self::purge_expired_rollbacks(&mut inner);
         // Available includes currently free bytes PLUS evictable committed bytes (never evicting active reservations).
-        let available_after_evict = self
-            .rollback_max_bytes
-            .saturating_sub(inner.reserved_bytes);
+        let available_after_evict = self.rollback_max_bytes.saturating_sub(inner.reserved_bytes);
         if required_bytes <= available_after_evict {
             RollbackCapacityStatus::Sufficient {
                 required_bytes,
@@ -930,7 +932,11 @@ impl ClusterPatchManager {
             .saturating_add(inner.reserved_bytes)
             .saturating_add(required_bytes)
             > self.rollback_max_bytes
-            || inner.batches.iter().filter(|b| b.in_memory_bytes > 0).count()
+            || inner
+                .batches
+                .iter()
+                .filter(|b| b.in_memory_bytes > 0)
+                .count()
                 >= self.rollback_max_batches
         {
             if let Some(pos) = inner.batches.iter().position(|b| b.in_memory_bytes > 0) {
@@ -969,7 +975,9 @@ impl ClusterPatchManager {
         remote_path: String,
         entries: Vec<RollbackHostEntry>,
     ) -> Option<String> {
-        let reserved_bytes = reservation.map(CapacityReservationGuard::consume).unwrap_or(0);
+        let reserved_bytes = reservation
+            .map(CapacityReservationGuard::consume)
+            .unwrap_or(0);
         if entries.is_empty() {
             if reserved_bytes > 0 {
                 let mut inner = self.rollbacks.lock().unwrap();
@@ -996,7 +1004,11 @@ impl ClusterPatchManager {
                     .saturating_add(inner.reserved_bytes)
                     .saturating_add(actual_bytes)
                     > self.rollback_max_bytes
-                    || inner.batches.iter().filter(|b| b.in_memory_bytes > 0).count()
+                    || inner
+                        .batches
+                        .iter()
+                        .filter(|b| b.in_memory_bytes > 0)
+                        .count()
                         >= self.rollback_max_batches
                 {
                     if let Some(pos) = inner.batches.iter().position(|b| b.in_memory_bytes > 0) {
@@ -1141,10 +1153,18 @@ impl ClusterPatchManager {
             .collect()
     }
 
-    pub fn discard_prepared_patch(&self, owner_window: &str, patch_id: &str, sftp: &SftpManager) -> bool {
+    pub fn discard_prepared_patch(
+        &self,
+        owner_window: &str,
+        patch_id: &str,
+        sftp: &SftpManager,
+    ) -> bool {
         let removed = {
             let mut map = self.prepared.lock().unwrap();
-            if map.get(patch_id).is_some_and(|p| p.owner_window == owner_window) {
+            if map
+                .get(patch_id)
+                .is_some_and(|p| p.owner_window == owner_window)
+            {
                 map.remove(patch_id)
             } else {
                 None
@@ -1179,7 +1199,9 @@ impl ClusterPatchManager {
 
         let remote_path = req.remote_path.trim().to_string();
         if remote_path.is_empty() {
-            return Err(FlipError::InvalidArgument("remotePath cannot be empty".into()));
+            return Err(FlipError::InvalidArgument(
+                "remotePath cannot be empty".into(),
+            ));
         }
         if frozen_set.targets.is_empty() {
             return Err(FlipError::InvalidArgument(
@@ -1231,8 +1253,12 @@ impl ClusterPatchManager {
             spawned_targets.insert(abort_h.id(), target.clone());
         }
 
-        let mut rows: Vec<(usize, FrozenClusterTarget, String, Result<StoredPreparedHost, String>)> =
-            Vec::with_capacity(frozen_set.targets.len());
+        let mut rows: Vec<(
+            usize,
+            FrozenClusterTarget,
+            String,
+            Result<StoredPreparedHost, String>,
+        )> = Vec::with_capacity(frozen_set.targets.len());
         while let Some(joined) = join_set.join_next().await {
             match joined {
                 Ok((t, disp, res)) => rows.push((t.index, t, disp, res)),
@@ -1270,7 +1296,9 @@ impl ClusterPatchManager {
             }
         }
 
-        if ready_hosts.is_empty() || (req.abort_on_precheck_fail && !failed_precheck_hosts.is_empty()) {
+        if ready_hosts.is_empty()
+            || (req.abort_on_precheck_fail && !failed_precheck_hosts.is_empty())
+        {
             for h in &ready_hosts {
                 if h.created_new_sftp
                     && let Some(ref sid) = h.sftp_id
@@ -1487,7 +1515,9 @@ impl ClusterPatchManager {
                 return Err(FlipError::PolicyDenied {
                     code: "PREPARED_PATCH_MISMATCH".into(),
                     stage: "patch_execute".into(),
-                    message: "Prepared patch caller or owner window does not match original precheck.".into(),
+                    message:
+                        "Prepared patch caller or owner window does not match original precheck."
+                            .into(),
                 });
             }
             if let Some(ref exp_path) = req.expected_remote_path
@@ -1570,8 +1600,8 @@ impl ClusterPatchManager {
             let do_backup = stored.backup;
             let rb_on_fail = stored.rollback_on_verify_fail;
             let rb_on_timeout = stored.rollback_on_verify_timeout;
-            let allow_tofu = stored.accept_new_host_keys
-                && matches!(req.actor, ClusterActor::HumanGui { .. });
+            let allow_tofu =
+                stored.accept_new_host_keys && matches!(req.actor, ClusterActor::HumanGui { .. });
             let owner_window_c = stored.owner_window.clone();
             let task_id_c = task_id.clone();
             let total_deadline = req.total_deadline;
@@ -1604,60 +1634,61 @@ impl ClusterPatchManager {
             }
         };
 
-        let make_join_err_result =
-            |prep: StoredPreparedHost, join_err: tokio::task::JoinError| -> SingleHostApplyResult {
-                let host_id = prep.target.host_id.clone().unwrap_or_default();
-                let host_label = prep.target.host_label.clone();
-                let target_path = if prep.snapshot.resolved_path.is_empty() {
-                    stored.remote_path.clone()
-                } else {
-                    prep.snapshot.resolved_path.clone()
-                };
-                if prep.created_new_sftp
-                    && let Some(ref sid) = prep.sftp_id
-                {
-                    let _ = sftp.close_sftp_session(sid);
-                }
-                let err_text = format!(
-                    "[SFTP_REPLACE_OUTCOME_UNKNOWN] patch worker terminated abnormally (remote file state unknown; verify before retry): {join_err}"
-                );
-                SingleHostApplyResult {
-                    outcome: ClusterPatchHostOutcome {
-                        host_id: host_id.clone(),
-                        host_label: host_label.clone(),
-                        sftp_id: prep.sftp_id.unwrap_or_default(),
-                        resolved_path: target_path.clone(),
-                        ok: false,
-                        status: ClusterPatchHostStatus::ReplaceOutcomeUnknown,
-                        replacements: prep.replacements,
-                        bytes_written: 0,
-                        new_sha256: None,
-                        backup_path: None,
-                        verify_exit_code: None,
-                        verify_output: None,
-                        rolled_back: false,
-                        rollback_aborted_conflict: false,
-                        pending_verify_id: None,
-                        error: Some(err_text.clone()),
-                    },
-                    rollback_entry: None,
-                    pending_verify: Some(PendingVerifyRecord {
-                        verify_id: new_uuid_v7(),
-                        task_id: task_id.clone(),
-                        owner_window: stored.owner_window.clone(),
-                        created_at: now_iso_utc(),
-                        host_id,
-                        host_label,
-                        environment: prep.target.environment,
-                        connection_identity: prep.target.connection_identity,
-                        resolved_path: target_path,
-                        original_sha256: prep.original_sha256,
-                        written_sha256: prep.patched_sha256,
-                        error_detail: err_text,
-                        last_check: None,
-                    }),
-                }
+        let make_join_err_result = |prep: StoredPreparedHost,
+                                    join_err: tokio::task::JoinError|
+         -> SingleHostApplyResult {
+            let host_id = prep.target.host_id.clone().unwrap_or_default();
+            let host_label = prep.target.host_label.clone();
+            let target_path = if prep.snapshot.resolved_path.is_empty() {
+                stored.remote_path.clone()
+            } else {
+                prep.snapshot.resolved_path.clone()
             };
+            if prep.created_new_sftp
+                && let Some(ref sid) = prep.sftp_id
+            {
+                let _ = sftp.close_sftp_session(sid);
+            }
+            let err_text = format!(
+                "[SFTP_REPLACE_OUTCOME_UNKNOWN] patch worker terminated abnormally (remote file state unknown; verify before retry): {join_err}"
+            );
+            SingleHostApplyResult {
+                outcome: ClusterPatchHostOutcome {
+                    host_id: host_id.clone(),
+                    host_label: host_label.clone(),
+                    sftp_id: prep.sftp_id.unwrap_or_default(),
+                    resolved_path: target_path.clone(),
+                    ok: false,
+                    status: ClusterPatchHostStatus::ReplaceOutcomeUnknown,
+                    replacements: prep.replacements,
+                    bytes_written: 0,
+                    new_sha256: None,
+                    backup_path: None,
+                    verify_exit_code: None,
+                    verify_output: None,
+                    rolled_back: false,
+                    rollback_aborted_conflict: false,
+                    pending_verify_id: None,
+                    error: Some(err_text.clone()),
+                },
+                rollback_entry: None,
+                pending_verify: Some(PendingVerifyRecord {
+                    verify_id: new_uuid_v7(),
+                    task_id: task_id.clone(),
+                    owner_window: stored.owner_window.clone(),
+                    created_at: now_iso_utc(),
+                    host_id,
+                    host_label,
+                    environment: prep.target.environment,
+                    connection_identity: prep.target.connection_identity,
+                    resolved_path: target_path,
+                    original_sha256: prep.original_sha256,
+                    written_sha256: prep.patched_sha256,
+                    error_detail: err_text,
+                    last_check: None,
+                }),
+            }
+        };
 
         let mut absorb = |res: SingleHostApplyResult| {
             let mut outcome = res.outcome;
@@ -1785,8 +1816,10 @@ impl ClusterPatchManager {
                                         if let Some((idx, meta_h)) =
                                             spawned_meta.remove(&join_err.id())
                                         {
-                                            collected
-                                                .push((idx, make_join_err_result(meta_h, join_err)));
+                                            collected.push((
+                                                idx,
+                                                make_join_err_result(meta_h, join_err),
+                                            ));
                                         }
                                     }
                                 }
@@ -1877,32 +1910,30 @@ impl ClusterPatchManager {
             .filter(|r| r.status == ClusterPatchHostStatus::VerifyOutcomeUnknown)
             .count();
 
-        let rollout_status = if failed == 0
-            && skipped_hosts.is_empty()
-            && stored.failed_precheck_hosts.is_empty()
-        {
-            "completed"
-        } else if rollback_aborted_conflict_count > 0 {
-            "rollback_aborted_conflict"
-        } else if rollback_failed_count > 0 {
-            "rollback_failed"
-        } else if unknown_replace_count > 0 {
-            "replace_outcome_unknown"
-        } else if unknown_verify_count > 0 {
-            "verify_outcome_unknown"
-        } else if aborted_by_fail_fast && !skipped_hosts.is_empty() {
-            "aborted_remaining_hosts"
-        } else if succeeded > 0 {
-            "partial_success"
-        } else if rolled_back_count > 0
-            && rolled_back_count == failed
-            && stored.failed_precheck_hosts.is_empty()
-        {
-            "rolled_back_single_host"
-        } else {
-            "failed"
-        }
-        .to_string();
+        let rollout_status =
+            if failed == 0 && skipped_hosts.is_empty() && stored.failed_precheck_hosts.is_empty() {
+                "completed"
+            } else if rollback_aborted_conflict_count > 0 {
+                "rollback_aborted_conflict"
+            } else if rollback_failed_count > 0 {
+                "rollback_failed"
+            } else if unknown_replace_count > 0 {
+                "replace_outcome_unknown"
+            } else if unknown_verify_count > 0 {
+                "verify_outcome_unknown"
+            } else if aborted_by_fail_fast && !skipped_hosts.is_empty() {
+                "aborted_remaining_hosts"
+            } else if succeeded > 0 {
+                "partial_success"
+            } else if rolled_back_count > 0
+                && rolled_back_count == failed
+                && stored.failed_precheck_hosts.is_empty()
+            {
+                "rolled_back_single_host"
+            } else {
+                "failed"
+            }
+            .to_string();
 
         Ok(ClusterPatchExecutionReport {
             task_id,
@@ -2299,9 +2330,7 @@ impl ClusterPatchManager {
                             ok: false,
                             status: ManualRollbackHostStatus::RollbackFailed,
                             backup_path,
-                            error: Some(format!(
-                                "Failed to read remote backup '{bak}': {e}"
-                            )),
+                            error: Some(format!("Failed to read remote backup '{bak}': {e}")),
                         });
                         continue;
                     }
@@ -2438,28 +2467,27 @@ impl ClusterPatchManager {
         // Update rolled_back flags on committed batch and persist updated metadata to SQLite
         if !rolled_back_indices.is_empty() {
             let now_iso = now_iso_utc();
-            let updated_hosts_json = {
-                let mut inner = self.rollbacks.lock().unwrap();
-                if let Some(batch) = inner
-                    .batches
-                    .iter_mut()
-                    .find(|b| b.rollback_id == rollback_id && b.owner_window == batch_owner_window)
+            let updated_hosts_json =
                 {
-                    for idx in rolled_back_indices {
-                        if let Some(h) = batch.hosts.get_mut(idx) {
-                            h.rolled_back = true;
-                            h.rolled_back_at = Some(now_iso.clone());
+                    let mut inner = self.rollbacks.lock().unwrap();
+                    if let Some(batch) = inner.batches.iter_mut().find(|b| {
+                        b.rollback_id == rollback_id && b.owner_window == batch_owner_window
+                    }) {
+                        for idx in rolled_back_indices {
+                            if let Some(h) = batch.hosts.get_mut(idx) {
+                                h.rolled_back = true;
+                                h.rolled_back_at = Some(now_iso.clone());
+                            }
                         }
-                    }
-                    if batch.persisted {
-                        Some(batch.serialize_hosts_json())
+                        if batch.persisted {
+                            Some(batch.serialize_hosts_json())
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
-                } else {
-                    None
-                }
-            };
+                };
             if let (Some(st), Some(json)) = (self.store.lock().unwrap().clone(), updated_hosts_json)
             {
                 let _ = st.update_cluster_rollback_hosts_json(rollback_id, &json);
@@ -2468,7 +2496,13 @@ impl ClusterPatchManager {
 
         let succeeded = results
             .iter()
-            .filter(|r| matches!(r.status, ManualRollbackHostStatus::RolledBack | ManualRollbackHostStatus::AlreadyRolledBack))
+            .filter(|r| {
+                matches!(
+                    r.status,
+                    ManualRollbackHostStatus::RolledBack
+                        | ManualRollbackHostStatus::AlreadyRolledBack
+                )
+            })
             .count();
         let conflicted = results
             .iter()
@@ -2736,7 +2770,9 @@ impl ClusterPatchManager {
         };
 
         // Re-check connection identity snapshot before probing
-        if let Err(drift) = verify_host_connection_identity_unchanged(&store, &rec.connection_identity) {
+        if let Err(drift) =
+            verify_host_connection_identity_unchanged(&store, &rec.connection_identity)
+        {
             return Err(FlipError::PolicyDenied {
                 code: "CONNECTION_IDENTITY_DRIFT".into(),
                 stage: "verify_unknown".into(),
@@ -3011,7 +3047,10 @@ fn build_unified_patch_preview_text(
     preview
 }
 
-fn make_skipped_patch_outcome(prep: &StoredPreparedHost, reason: String) -> ClusterPatchHostOutcome {
+fn make_skipped_patch_outcome(
+    prep: &StoredPreparedHost,
+    reason: String,
+) -> ClusterPatchHostOutcome {
     ClusterPatchHostOutcome {
         host_id: prep.target.host_id.clone().unwrap_or_default(),
         host_label: prep.target.host_label.clone(),
@@ -3072,9 +3111,7 @@ async fn apply_and_verify_prepared_host(
     };
 
     let close_if_new = |sid_opt: &Option<String>, created_new: bool| {
-        if created_new
-            && let Some(sid) = sid_opt
-        {
+        if created_new && let Some(sid) = sid_opt {
             let _ = sftp.close_sftp_session(sid);
         }
     };
@@ -3287,9 +3324,7 @@ async fn apply_and_verify_prepared_host(
                 "SFTP_ATOMIC_REPLACE_UNSUPPORTED" | "SFTP_NON_ATOMIC_FORBIDDEN" => {
                     ClusterPatchHostStatus::AtomicReplaceUnsupported
                 }
-                "SFTP_OWNERSHIP_PRESERVE_FAILED" => {
-                    ClusterPatchHostStatus::OwnershipPreserveFailed
-                }
+                "SFTP_OWNERSHIP_PRESERVE_FAILED" => ClusterPatchHostStatus::OwnershipPreserveFailed,
                 _ => ClusterPatchHostStatus::WriteFailed,
             };
             let err_text = format!("[{}] {}", payload.code, payload.detail);
@@ -3647,7 +3682,8 @@ async fn run_patch_verify_command(
     // Preferred Exec path: reuse existing non-private SSH handle or open temporary non-interactive handle
     let verify_deadline = Instant::now() + timeout;
     let mut temp_handle = None;
-    let ssh_handle = if let Some((_, _, h)) = sessions.get_non_private_ssh_handle_for_host(host_id) {
+    let ssh_handle = if let Some((_, _, h)) = sessions.get_non_private_ssh_handle_for_host(host_id)
+    {
         h
     } else {
         match dial_non_interactive_ssh_handle(
@@ -3783,7 +3819,10 @@ fn split_remote_parent_and_basename(path: &str) -> FlipResult<(String, String)> 
 }
 
 /// Validates that `backup_path` is a genuine hidden `.flip-bak.<basename>.*` sibling of `target_path`.
-pub fn validate_remote_backup_matches_target(target_path: &str, backup_path: &str) -> FlipResult<()> {
+pub fn validate_remote_backup_matches_target(
+    target_path: &str,
+    backup_path: &str,
+) -> FlipResult<()> {
     let (t_parent, t_base) = split_remote_parent_and_basename(target_path)?;
     let (b_parent, b_base) = split_remote_parent_and_basename(backup_path)?;
     if t_parent != b_parent {
@@ -3905,7 +3944,11 @@ mod tests {
 
         // Verify zero raw file bytes leaked into SQLite
         let db_bytes = std::fs::read(&paths.db_path).unwrap();
-        assert!(!db_bytes.windows(secret_sentinel.len()).any(|w| w == secret_sentinel));
+        assert!(
+            !db_bytes
+                .windows(secret_sentinel.len())
+                .any(|w| w == secret_sentinel)
+        );
 
         // Simulate app restart with a brand new ClusterPatchManager hydrated from the same Store
         let mgr2 = ClusterPatchManager::default();

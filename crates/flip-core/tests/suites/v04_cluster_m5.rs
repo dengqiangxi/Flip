@@ -190,7 +190,11 @@ impl SftpServerHandler for MockSftpHandler {
     }
 
     async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Result<Attrs, Self::Error> {
-        let (path, _, _) = self.handles.get(&handle).cloned().ok_or(StatusCode::Failure)?;
+        let (path, _, _) = self
+            .handles
+            .get(&handle)
+            .cloned()
+            .ok_or(StatusCode::Failure)?;
         self.stat(id, path).await
     }
 
@@ -244,7 +248,11 @@ impl SftpServerHandler for MockSftpHandler {
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
-        let (path, _, _) = self.handles.get(&handle).cloned().ok_or(StatusCode::Failure)?;
+        let (path, _, _) = self
+            .handles
+            .get(&handle)
+            .cloned()
+            .ok_or(StatusCode::Failure)?;
         let st = self.fs.lock().unwrap();
         let f = st.files.get(&path).ok_or(StatusCode::NoSuchFile)?;
         let start = offset as usize;
@@ -265,7 +273,11 @@ impl SftpServerHandler for MockSftpHandler {
         offset: u64,
         data: Vec<u8>,
     ) -> Result<Status, Self::Error> {
-        let (path, _, _) = self.handles.get(&handle).cloned().ok_or(StatusCode::Failure)?;
+        let (path, _, _) = self
+            .handles
+            .get(&handle)
+            .cloned()
+            .ok_or(StatusCode::Failure)?;
         let mut st = self.fs.lock().unwrap();
         let mtime = st.tick();
         let f = st.files.get_mut(&path).ok_or(StatusCode::NoSuchFile)?;
@@ -482,17 +494,26 @@ impl server::Handler for MockVerifyExecHandler {
 async fn start_verify_exec_server(dir: &Path, tag: &str, behavior: MockVerifyExecBehavior) -> u16 {
     let key_path = dir.join(format!("m5_exec_{tag}_ed25519"));
     let out = Command::new("/usr/bin/ssh-keygen")
-        .args(["-q", "-t", "ed25519", "-N", "", "-f", key_path.to_str().unwrap()])
+        .args([
+            "-q",
+            "-t",
+            "ed25519",
+            "-N",
+            "",
+            "-f",
+            key_path.to_str().unwrap(),
+        ])
         .output()
         .expect("ssh-keygen");
     assert!(out.status.success());
     let key = russh::keys::load_secret_key(&key_path, None).unwrap();
 
-    let mut config = server::Config::default();
-    config.auth_rejection_time = Duration::from_millis(5);
-    config.auth_rejection_time_initial = Some(Duration::from_millis(0));
-    config.keys.push(key);
-    let config = Arc::new(config);
+    let config = Arc::new(server::Config {
+        auth_rejection_time: Duration::from_millis(5),
+        auth_rejection_time_initial: Some(Duration::from_millis(0)),
+        keys: vec![key],
+        ..Default::default()
+    });
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -504,7 +525,8 @@ async fn start_verify_exec_server(dir: &Path, tag: &str, behavior: MockVerifyExe
 }
 
 #[tokio::test]
-async fn v4_m5_dual_lifecycle_prepared_patch_rollback_conflict_identity_drift_and_capacity_reserve() {
+async fn v4_m5_dual_lifecycle_prepared_patch_rollback_conflict_identity_drift_and_capacity_reserve()
+{
     let dir = TempDirGuard::new("v4m5-dual");
     let paths = FlipPaths::from_data_dir(dir.0.clone());
     let store = Arc::new(Store::open(&paths, Arc::new(InMemoryKeychain::default())).unwrap());
@@ -535,11 +557,29 @@ async fn v4_m5_dual_lifecycle_prepared_patch_rollback_conflict_identity_drift_an
 
     let fs1 = Arc::new(Mutex::new(MockFs::new()));
     let fs2 = Arc::new(Mutex::new(MockFs::new()));
-    fs1.lock().unwrap().put("/etc/app.conf", b"timeout=30\nmode=prod\n");
-    fs2.lock().unwrap().put("/etc/app.conf", b"timeout=30\nmode=edge\n");
+    fs1.lock()
+        .unwrap()
+        .put("/etc/app.conf", b"timeout=30\nmode=prod\n");
+    fs2.lock()
+        .unwrap()
+        .put("/etc/app.conf", b"timeout=30\nmode=edge\n");
 
-    let _s1 = spawn_mock_sftp(&sftp, Arc::clone(&store), &h1.id, "prod-01", Arc::clone(&fs1)).await;
-    let _s2 = spawn_mock_sftp(&sftp, Arc::clone(&store), &h2.id, "prod-02", Arc::clone(&fs2)).await;
+    let _s1 = spawn_mock_sftp(
+        &sftp,
+        Arc::clone(&store),
+        &h1.id,
+        "prod-01",
+        Arc::clone(&fs1),
+    )
+    .await;
+    let _s2 = spawn_mock_sftp(
+        &sftp,
+        Arc::clone(&store),
+        &h2.id,
+        "prod-02",
+        Arc::clone(&fs2),
+    )
+    .await;
 
     let patches = ClusterPatchManager::default();
     let frozen = Arc::new(FrozenTargetSet::from_hosts(&store, &[h1.clone(), h2.clone()]).unwrap());
@@ -582,7 +622,10 @@ async fn v4_m5_dual_lifecycle_prepared_patch_rollback_conflict_identity_drift_an
         .await
         .expect("prepare");
     assert_eq!(prep.diff_groups.len(), 2);
-    assert!(matches!(prep.rollback_capacity, RollbackCapacityStatus::Sufficient { .. }));
+    assert!(matches!(
+        prep.rollback_capacity,
+        RollbackCapacityStatus::Sufficient { .. }
+    ));
 
     // 2. Wrong window / tampered remotePath MUST be rejected WITHOUT consuming PreparedPatch!
     let mismatch = patches
@@ -606,7 +649,9 @@ async fn v4_m5_dual_lifecycle_prepared_patch_rollback_conflict_identity_drift_an
         )
         .await
         .expect_err("window mismatch must fail");
-    assert!(matches!(mismatch, FlipError::PolicyDenied { ref code, .. } if code == "PREPARED_PATCH_MISMATCH"));
+    assert!(
+        matches!(mismatch, FlipError::PolicyDenied { ref code, .. } if code == "PREPARED_PATCH_MISMATCH")
+    );
 
     // 3. Execute validly with scoped GUI task_auth for Guarded h1 -> succeeds & returns independent rollback_id
     let task_auth = ClusterTaskAuthorization::new(
@@ -686,7 +731,10 @@ async fn v4_m5_dual_lifecycle_prepared_patch_rollback_conflict_identity_drift_an
         .await
         .expect("rollback report");
     assert_eq!(rb_no_auth.blocked, 1);
-    assert_eq!(rb_no_auth.results[0].status, ManualRollbackHostStatus::BlockedByPolicy);
+    assert_eq!(
+        rb_no_auth.results[0].status,
+        ManualRollbackHostStatus::BlockedByPolicy
+    );
 
     // Now provide valid scoped rollback auth for prod-01 and run across BOTH hosts
     let rb_auth = ClusterTaskAuthorization::new(
@@ -713,7 +761,10 @@ async fn v4_m5_dual_lifecycle_prepared_patch_rollback_conflict_identity_drift_an
         .expect("rollback report");
     assert_eq!(rb_rep.succeeded, 1);
     assert_eq!(rb_rep.conflicted, 1);
-    assert_eq!(fs1.lock().unwrap().get("/etc/app.conf").unwrap(), b"timeout=30\nmode=prod\n");
+    assert_eq!(
+        fs1.lock().unwrap().get("/etc/app.conf").unwrap(),
+        b"timeout=30\nmode=prod\n"
+    );
     assert_eq!(
         fs2.lock().unwrap().get("/etc/app.conf").unwrap(),
         b"timeout=999\n# edited by ops\n"
@@ -728,8 +779,11 @@ async fn v4_m5_dual_lifecycle_prepared_patch_rollback_conflict_identity_drift_an
     );
     // Seed a 2000-byte file on prod-02 (> 1024 B rollback cap)
     let big_body = format!("header=1\n{}\n", "x".repeat(2000));
-    fs2.lock().unwrap().put("/etc/big.conf", big_body.as_bytes());
-    let frozen_h2 = Arc::new(FrozenTargetSet::from_hosts(&store, std::slice::from_ref(&h2)).unwrap());
+    fs2.lock()
+        .unwrap()
+        .put("/etc/big.conf", big_body.as_bytes());
+    let frozen_h2 =
+        Arc::new(FrozenTargetSet::from_hosts(&store, std::slice::from_ref(&h2)).unwrap());
 
     // 6a. TTL expiry test
     let short_prep = tiny_patches
@@ -794,7 +848,8 @@ async fn v4_m5_dual_lifecycle_prepared_patch_rollback_conflict_identity_drift_an
     );
 
     // 6b. Upfront capacity reservation blocks write BEFORE touching remote file!
-    let cap_patches = ClusterPatchManager::new(Duration::from_secs(60), 1024, 4, Duration::from_secs(60));
+    let cap_patches =
+        ClusterPatchManager::new(Duration::from_secs(60), 1024, 4, Duration::from_secs(60));
     let cap_prep = cap_patches
         .prepare_cluster_patch(
             Arc::clone(&store),
@@ -851,7 +906,10 @@ async fn v4_m5_dual_lifecycle_prepared_patch_rollback_conflict_identity_drift_an
         matches!(cap_err, FlipError::PolicyDenied { ref code, .. } if code == "ROLLBACK_CAPACITY_EXCEEDED")
     );
     // Remote file remained 100% untouched!
-    assert_eq!(fs2.lock().unwrap().get("/etc/big.conf").unwrap(), big_body.as_bytes());
+    assert_eq!(
+        fs2.lock().unwrap().get("/etc/big.conf").unwrap(),
+        big_body.as_bytes()
+    );
 
     // 7. Connection identity drift BEFORE manual rollback -> BlockedByPolicy!
     store
@@ -879,14 +937,18 @@ async fn v4_m5_dual_lifecycle_prepared_patch_rollback_conflict_identity_drift_an
         .await
         .expect("drift rollback report");
     assert_eq!(rb_drift.blocked, 1);
-    assert_eq!(rb_drift.results[0].status, ManualRollbackHostStatus::BlockedByPolicy);
+    assert_eq!(
+        rb_drift.results[0].status,
+        ManualRollbackHostStatus::BlockedByPolicy
+    );
 }
 
 #[tokio::test]
 async fn v4_m5_replace_outcome_unknown_pending_verify_and_verify_timeout_vs_fail_split() {
     let dir = TempDirGuard::new("v4m5-faults");
     let p_hang = start_verify_exec_server(&dir.0, "hang", MockVerifyExecBehavior::Hang).await;
-    let p_fail = start_verify_exec_server(&dir.0, "fail", MockVerifyExecBehavior::ExitCode(1)).await;
+    let p_fail =
+        start_verify_exec_server(&dir.0, "fail", MockVerifyExecBehavior::ExitCode(1)).await;
 
     let paths = FlipPaths::from_data_dir(dir.0.clone());
     let store = Arc::new(Store::open(&paths, Arc::new(InMemoryKeychain::default())).unwrap());
@@ -921,9 +983,17 @@ async fn v4_m5_replace_outcome_unknown_pending_verify_and_verify_timeout_vs_fail
     let h_unk = mk_host("unk-node", p_fail);
     let fs_unk = Arc::new(Mutex::new(MockFs::new()));
     fs_unk.lock().unwrap().put("/etc/svc.conf", b"ver=1\n");
-    let s_unk = spawn_mock_sftp(&sftp, Arc::clone(&store), &h_unk.id, "unk-node", Arc::clone(&fs_unk)).await;
+    let s_unk = spawn_mock_sftp(
+        &sftp,
+        Arc::clone(&store),
+        &h_unk.id,
+        "unk-node",
+        Arc::clone(&fs_unk),
+    )
+    .await;
 
-    let frozen_unk = Arc::new(FrozenTargetSet::from_hosts(&store, std::slice::from_ref(&h_unk)).unwrap());
+    let frozen_unk =
+        Arc::new(FrozenTargetSet::from_hosts(&store, std::slice::from_ref(&h_unk)).unwrap());
     let prep_unk = patches
         .prepare_cluster_patch(
             Arc::clone(&store),
@@ -981,14 +1051,24 @@ async fn v4_m5_replace_outcome_unknown_pending_verify_and_verify_timeout_vs_fail
         .expect("exec unk");
 
     assert_eq!(rep_unk.unknown_replace_count, 1);
-    assert_eq!(rep_unk.results[0].status, ClusterPatchHostStatus::ReplaceOutcomeUnknown);
+    assert_eq!(
+        rep_unk.results[0].status,
+        ClusterPatchHostStatus::ReplaceOutcomeUnknown
+    );
     assert!(rep_unk.rollback_id.is_none()); // Must NOT enter RollbackRecord!
     assert_eq!(rep_unk.pending_verify_ids.len(), 1);
     let vid = rep_unk.pending_verify_ids[0].clone();
 
     // Close broken SFTP session & reconnect fresh mock SFTP to the same server filesystem, then re-verify!
     let _ = sftp.close_sftp_session(&s_unk);
-    let _s_unk2 = spawn_mock_sftp(&sftp, Arc::clone(&store), &h_unk.id, "unk-node", Arc::clone(&fs_unk)).await;
+    let _s_unk2 = spawn_mock_sftp(
+        &sftp,
+        Arc::clone(&store),
+        &h_unk.id,
+        "unk-node",
+        Arc::clone(&fs_unk),
+    )
+    .await;
     let verified = patches
         .verify_unknown_patch_target(
             Arc::clone(&store),
@@ -1000,7 +1080,10 @@ async fn v4_m5_replace_outcome_unknown_pending_verify_and_verify_timeout_vs_fail
         .await
         .expect("re-verify unknown");
     assert!(
-        matches!(verified.last_check, Some(PendingVerifyOutcome::VerifiedWritten { .. })),
+        matches!(
+            verified.last_check,
+            Some(PendingVerifyOutcome::VerifiedWritten { .. })
+        ),
         "expected VerifiedWritten, got {:?}",
         verified.last_check
     );
@@ -1009,9 +1092,17 @@ async fn v4_m5_replace_outcome_unknown_pending_verify_and_verify_timeout_vs_fail
     let h_hang = mk_host("hang-verify", p_hang);
     let fs_hang = Arc::new(Mutex::new(MockFs::new()));
     fs_hang.lock().unwrap().put("/etc/svc.conf", b"ver=1\n");
-    let _s_hang = spawn_mock_sftp(&sftp, Arc::clone(&store), &h_hang.id, "hang-verify", Arc::clone(&fs_hang)).await;
+    let _s_hang = spawn_mock_sftp(
+        &sftp,
+        Arc::clone(&store),
+        &h_hang.id,
+        "hang-verify",
+        Arc::clone(&fs_hang),
+    )
+    .await;
 
-    let frozen_hang = Arc::new(FrozenTargetSet::from_hosts(&store, std::slice::from_ref(&h_hang)).unwrap());
+    let frozen_hang =
+        Arc::new(FrozenTargetSet::from_hosts(&store, std::slice::from_ref(&h_hang)).unwrap());
     let prep_hang = patches
         .prepare_cluster_patch(
             Arc::clone(&store),
@@ -1065,18 +1156,32 @@ async fn v4_m5_replace_outcome_unknown_pending_verify_and_verify_timeout_vs_fail
         .await
         .expect("exec hang");
     assert_eq!(rep_hang.unknown_verify_count, 1);
-    assert_eq!(rep_hang.results[0].status, ClusterPatchHostStatus::VerifyOutcomeUnknown);
+    assert_eq!(
+        rep_hang.results[0].status,
+        ClusterPatchHostStatus::VerifyOutcomeUnknown
+    );
     assert!(!rep_hang.results[0].rolled_back);
-    assert_eq!(fs_hang.lock().unwrap().get("/etc/svc.conf").unwrap(), b"ver=2\n");
+    assert_eq!(
+        fs_hang.lock().unwrap().get("/etc/svc.conf").unwrap(),
+        b"ver=2\n"
+    );
     assert!(rep_hang.rollback_id.is_some()); // Available for deliberate human rollback!
 
     // Part C: verifyCommand EXPLICIT non-zero exit (1) with rollbackOnVerifyFail=true -> auto-rollback restores original!
     let h_fail = mk_host("fail-verify", p_fail);
     let fs_fail = Arc::new(Mutex::new(MockFs::new()));
     fs_fail.lock().unwrap().put("/etc/svc.conf", b"ver=1\n");
-    let _s_fail = spawn_mock_sftp(&sftp, Arc::clone(&store), &h_fail.id, "fail-verify", Arc::clone(&fs_fail)).await;
+    let _s_fail = spawn_mock_sftp(
+        &sftp,
+        Arc::clone(&store),
+        &h_fail.id,
+        "fail-verify",
+        Arc::clone(&fs_fail),
+    )
+    .await;
 
-    let frozen_fail = Arc::new(FrozenTargetSet::from_hosts(&store, std::slice::from_ref(&h_fail)).unwrap());
+    let frozen_fail =
+        Arc::new(FrozenTargetSet::from_hosts(&store, std::slice::from_ref(&h_fail)).unwrap());
     let prep_fail = patches
         .prepare_cluster_patch(
             Arc::clone(&store),
@@ -1130,7 +1235,13 @@ async fn v4_m5_replace_outcome_unknown_pending_verify_and_verify_timeout_vs_fail
         .await
         .expect("exec fail");
     assert_eq!(rep_fail.rolled_back_count, 1);
-    assert_eq!(rep_fail.results[0].status, ClusterPatchHostStatus::RolledBackSingleHost);
+    assert_eq!(
+        rep_fail.results[0].status,
+        ClusterPatchHostStatus::RolledBackSingleHost
+    );
     assert!(rep_fail.results[0].rolled_back);
-    assert_eq!(fs_fail.lock().unwrap().get("/etc/svc.conf").unwrap(), b"ver=1\n");
+    assert_eq!(
+        fs_fail.lock().unwrap().get("/etc/svc.conf").unwrap(),
+        b"ver=1\n"
+    );
 }

@@ -110,24 +110,18 @@ impl FlipError {
                 "err.session_not_found",
                 false,
             ),
-            FlipError::InputQueueFull(_) => (
-                "INPUT_QUEUE_FULL",
-                "input",
-                "err.input_queue_full",
-                true,
-            ),
+            FlipError::InputQueueFull(_) => {
+                ("INPUT_QUEUE_FULL", "input", "err.input_queue_full", true)
+            }
             FlipError::InvalidArgument(_) => (
                 "INVALID_ARGUMENT",
                 "validation",
                 "err.invalid_argument",
                 false,
             ),
-            FlipError::PolicyDenied { code, stage, .. } => (
-                code.as_str(),
-                stage.as_str(),
-                "err.policy_denied",
-                false,
-            ),
+            FlipError::PolicyDenied { code, stage, .. } => {
+                (code.as_str(), stage.as_str(), "err.policy_denied", false)
+            }
             FlipError::SshNetwork { stage, .. } => {
                 ("NETWORK_ERROR", stage.as_str(), "err.ssh_network", true)
             }
@@ -164,9 +158,12 @@ impl FlipError {
                 "err.host_key_query",
                 false,
             ),
-            FlipError::SshProtocol { stage, .. } => {
-                ("SSH_PROTOCOL_ERROR", stage.as_str(), "err.ssh_protocol", true)
-            }
+            FlipError::SshProtocol { stage, .. } => (
+                "SSH_PROTOCOL_ERROR",
+                stage.as_str(),
+                "err.ssh_protocol",
+                true,
+            ),
             FlipError::Cancelled(_) => ("CANCELLED", "connection", "err.cancelled", true),
             FlipError::Io(_) => ("IO_ERROR", "io", "err.io", true),
         };

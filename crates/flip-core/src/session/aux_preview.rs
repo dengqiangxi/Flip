@@ -118,36 +118,30 @@ impl SessionManager {
         }
 
         let open_res = tokio::time::timeout(init_timeout, async {
-            let ch = handle.channel_open_session().await.map_err(|e| {
-                FlipError::SshProtocol {
+            let ch = handle
+                .channel_open_session()
+                .await
+                .map_err(|e| FlipError::SshProtocol {
                     stage: "aux_sftp".into(),
                     message: format!("channel_open_session failed: {e}"),
-                }
-            })?;
-            ch.request_subsystem(true, "sftp").await.map_err(|e| {
-                FlipError::SshProtocol {
+                })?;
+            ch.request_subsystem(true, "sftp")
+                .await
+                .map_err(|e| FlipError::SshProtocol {
                     stage: "aux_sftp".into(),
                     message: format!("request_subsystem(sftp) failed: {e}"),
-                }
-            })?;
+                })?;
             let raw = Arc::new(RawSftpSession::new(ch.into_stream()));
             raw.set_timeout(3);
             raw.init().await.map_err(|e| FlipError::SshProtocol {
                 stage: "aux_sftp".into(),
                 message: format!("SFTP init failed: {e}"),
             })?;
-            let home_dir = match tokio::time::timeout(
-                Duration::from_millis(120),
-                raw.realpath("."),
-            )
-            .await
-            {
-                Ok(Ok(name)) => name
-                    .files
-                    .first()
-                    .map(|f| f.filename.clone()),
-                _ => None,
-            };
+            let home_dir =
+                match tokio::time::timeout(Duration::from_millis(120), raw.realpath(".")).await {
+                    Ok(Ok(name)) => name.files.first().map(|f| f.filename.clone()),
+                    _ => None,
+                };
             Ok::<_, FlipError>((raw, home_dir))
         })
         .await;
@@ -191,10 +185,10 @@ impl SessionManager {
         {
             {
                 let mut raw_slot = aux_sftp_raw_slot.lock().unwrap();
-                if raw_slot.as_ref().is_some_and(|(ep, _)| *ep == epoch) {
-                    if let Some((_, raw)) = raw_slot.take() {
-                        let _ = raw.close_session();
-                    }
+                if raw_slot.as_ref().is_some_and(|(ep, _)| *ep == epoch)
+                    && let Some((_, raw)) = raw_slot.take()
+                {
+                    let _ = raw.close_session();
                 }
             }
             if let Ok(mut guard) = aux_sftp.try_lock()
@@ -246,49 +240,50 @@ impl SessionManager {
                 let resolved_dir = target.to_string_lossy().into_owned();
                 let scan_res = tokio::time::timeout(
                     budget,
-                    tokio::task::spawn_blocking(move || -> std::io::Result<(Vec<PathCompletionEntry>, bool)> {
-                        let rd = std::fs::read_dir(&target)?;
-                        let mut entries = Vec::new();
-                        let mut scanned_raw = 0usize;
-                        let mut truncated = false;
-                        for item in rd {
-                            let Ok(ent) = item else { continue };
-                            let name = ent.file_name().to_string_lossy().into_owned();
-                            if name == "." || name == ".." {
-                                continue;
+                    tokio::task::spawn_blocking(
+                        move || -> std::io::Result<(Vec<PathCompletionEntry>, bool)> {
+                            let rd = std::fs::read_dir(&target)?;
+                            let mut entries = Vec::new();
+                            let mut scanned_raw = 0usize;
+                            let mut truncated = false;
+                            for item in rd {
+                                let Ok(ent) = item else { continue };
+                                let name = ent.file_name().to_string_lossy().into_owned();
+                                if name == "." || name == ".." {
+                                    continue;
+                                }
+                                if scanned_raw >= limit {
+                                    truncated = true;
+                                    break;
+                                }
+                                scanned_raw += 1;
+                                let path = ent.path();
+                                let lmeta = std::fs::symlink_metadata(&path).ok();
+                                let is_symlink =
+                                    lmeta.as_ref().is_some_and(|m| m.file_type().is_symlink());
+                                let fmeta = if is_symlink {
+                                    std::fs::metadata(&path).ok().or(lmeta)
+                                } else {
+                                    lmeta
+                                };
+                                let is_dir = fmeta.as_ref().is_some_and(|m| m.is_dir());
+                                let size = fmeta.as_ref().map(|m| m.len()).unwrap_or(0);
+                                let is_executable =
+                                    !is_dir && fmeta.as_ref().is_some_and(local_meta_is_executable);
+                                if dirs_only && !is_dir {
+                                    continue;
+                                }
+                                entries.push(PathCompletionEntry {
+                                    name,
+                                    is_dir,
+                                    is_symlink,
+                                    is_executable,
+                                    size,
+                                });
                             }
-                            if scanned_raw >= limit {
-                                truncated = true;
-                                break;
-                            }
-                            scanned_raw += 1;
-                            let path = ent.path();
-                            let lmeta = std::fs::symlink_metadata(&path).ok();
-                            let is_symlink = lmeta
-                                .as_ref()
-                                .is_some_and(|m| m.file_type().is_symlink());
-                            let fmeta = if is_symlink {
-                                std::fs::metadata(&path).ok().or(lmeta)
-                            } else {
-                                lmeta
-                            };
-                            let is_dir = fmeta.as_ref().is_some_and(|m| m.is_dir());
-                            let size = fmeta.as_ref().map(|m| m.len()).unwrap_or(0);
-                            let is_executable = !is_dir
-                                && fmeta.as_ref().is_some_and(local_meta_is_executable);
-                            if dirs_only && !is_dir {
-                                continue;
-                            }
-                            entries.push(PathCompletionEntry {
-                                name,
-                                is_dir,
-                                is_symlink,
-                                is_executable,
-                                size,
-                            });
-                        }
-                        Ok((entries, truncated))
-                    }),
+                            Ok((entries, truncated))
+                        },
+                    ),
                 )
                 .await;
 
@@ -311,7 +306,8 @@ impl SessionManager {
             }
             SessionKind::Ssh => {
                 let init_timeout = budget.max(Duration::from_millis(450));
-                let Some((raw, home_dir, epoch)) = self.get_or_init_aux_sftp(&rt, init_timeout).await?
+                let Some((raw, home_dir, epoch)) =
+                    self.get_or_init_aux_sftp(&rt, init_timeout).await?
                 else {
                     return Ok(PathCompletionResult {
                         resolved_dir: dir_path.to_string(),
@@ -372,9 +368,7 @@ impl SessionManager {
                                     }
                                 }
                             }
-                            Err(SftpClientError::Status(s))
-                                if s.status_code == StatusCode::Eof =>
-                            {
+                            Err(SftpClientError::Status(s)) if s.status_code == StatusCode::Eof => {
                                 break;
                             }
                             Err(e) => {
@@ -585,11 +579,7 @@ impl SessionManager {
                         .realpath(remote_path.as_str())
                         .await
                         .ok()
-                        .and_then(|n| {
-                            n.files
-                                .first()
-                                .map(|f| f.filename.clone())
-                        })
+                        .and_then(|n| n.files.first().map(|f| f.filename.clone()))
                         .unwrap_or_else(|| remote_path.clone());
                     let is_dir = attrs.is_dir();
                     let is_file = attrs.is_regular() || (!is_dir && !attrs.is_fifo());
@@ -1081,5 +1071,3 @@ pub(crate) async fn read_raw_sftp_sliding_window(
 
     Ok(bytes)
 }
-
-

@@ -67,7 +67,8 @@ fn wave2_parsers_handle_normal_anomaly_and_truncated_skip() {
     assert_eq!(tbl.anomaly_row_count, 2);
 
     // Truncated skips strictly
-    let (st_trunc, tbl_trunc) = parse_single_command_lens("journalctl -o json", j_out, Some(0), true);
+    let (st_trunc, tbl_trunc) =
+        parse_single_command_lens("journalctl -o json", j_out, Some(0), true);
     assert_eq!(st_trunc, ClusterParseStatus::SkippedIncomplete);
     assert!(tbl_trunc.is_none());
 
@@ -174,9 +175,24 @@ fn custom_lenses_support_all_three_parsers_override_precedence_and_reject_bad_re
         max_columns: None,
         root_path: None,
         columns: vec![
-            CustomLensColumn { label: "Queue".into(), group: Some(1), path: None, numeric: false },
-            CustomLensColumn { label: "Depth".into(), group: Some(2), path: None, numeric: true },
-            CustomLensColumn { label: "State".into(), group: Some(3), path: None, numeric: false },
+            CustomLensColumn {
+                label: "Queue".into(),
+                group: Some(1),
+                path: None,
+                numeric: false,
+            },
+            CustomLensColumn {
+                label: "Depth".into(),
+                group: Some(2),
+                path: None,
+                numeric: true,
+            },
+            CustomLensColumn {
+                label: "State".into(),
+                group: Some(3),
+                path: None,
+                numeric: false,
+            },
         ],
         anomaly_rules: vec![CustomLensAnomalyRule {
             column_index: 2,
@@ -246,8 +262,18 @@ fn custom_lenses_support_all_three_parsers_override_precedence_and_reject_bad_re
         max_columns: None,
         root_path: Some("items".into()),
         columns: vec![
-            CustomLensColumn { label: "Name".into(), group: None, path: Some("meta.name".into()), numeric: false },
-            CustomLensColumn { label: "Status".into(), group: None, path: Some("status".into()), numeric: false },
+            CustomLensColumn {
+                label: "Name".into(),
+                group: None,
+                path: Some("meta.name".into()),
+                numeric: false,
+            },
+            CustomLensColumn {
+                label: "Status".into(),
+                group: None,
+                path: Some("status".into()),
+                numeric: false,
+            },
         ],
         anomaly_rules: vec![],
     };

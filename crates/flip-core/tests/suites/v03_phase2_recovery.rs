@@ -2,8 +2,8 @@ use std::fs;
 use std::net::TcpListener as StdTcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use flip_core::keychain::InMemoryKeychain;
@@ -66,7 +66,12 @@ struct OpenSshdInstance {
 }
 
 impl OpenSshdInstance {
-    fn spawn(base_dir: &Path, name: &str, authorized_keys_content: &str, allow_password_only: bool) -> Self {
+    fn spawn(
+        base_dir: &Path,
+        name: &str,
+        authorized_keys_content: &str,
+        allow_password_only: bool,
+    ) -> Self {
         let dir = base_dir.join(name);
         fs::create_dir_all(&dir).unwrap();
         let host_key_path = dir.join("host_ed25519");
@@ -118,7 +123,7 @@ impl OpenSshdInstance {
         fs::write(&cfg_path, cfg).unwrap();
 
         let stderr_file = fs::File::create(dir.join("sshd.log")).unwrap();
-        let child = Command::new("/usr/sbin/sshd")
+        let mut child = Command::new("/usr/sbin/sshd")
             .args(["-D", "-e", "-f", cfg_path.to_str().unwrap()])
             .stdout(Stdio::null())
             .stderr(Stdio::from(stderr_file))
@@ -131,6 +136,8 @@ impl OpenSshdInstance {
             }
             std::thread::sleep(Duration::from_millis(40));
         }
+        let _ = child.kill();
+        let _ = child.wait();
         let log = fs::read_to_string(dir.join("sshd.log")).unwrap_or_default();
         panic!("sshd {name} on port {port} failed to start:\n{log}");
     }
@@ -184,7 +191,8 @@ impl TcpBlackholeProxy {
                 let sd_n_c = Arc::clone(&sd_n);
 
                 tokio::spawn(async move {
-                    let Ok(upstream) = TcpStream::connect(("127.0.0.1", upstream_port)).await else {
+                    let Ok(upstream) = TcpStream::connect(("127.0.0.1", upstream_port)).await
+                    else {
                         return;
                     };
                     let (mut cr, mut cw) = client.into_split();
@@ -362,9 +370,17 @@ async fn v3_t1_zombie_ssh_probe_timeout_and_dead_detection() {
             },
         )
         .unwrap();
-    wait_for_session_state(&sessions, &sess.session_id, SessionState::Running, Duration::from_secs(10)).await;
+    wait_for_session_state(
+        &sessions,
+        &sess.session_id,
+        SessionState::Running,
+        Duration::from_secs(10),
+    )
+    .await;
 
-    let handle = sessions.get_ssh_handle(&sess.session_id).expect("running ssh handle");
+    let handle = sessions
+        .get_ssh_handle(&sess.session_id)
+        .expect("running ssh handle");
 
     // 1) Healthy handle responds promptly to SSH ping
     let healthy = probe_ssh_handle_alive(&handle, Duration::from_secs(2)).await;
@@ -399,7 +415,8 @@ async fn v3_t1_zombie_ssh_probe_timeout_and_dead_detection() {
         .unwrap();
     let logs = sessions.get_connection_logs(&sess.session_id).unwrap();
     assert!(
-        logs.iter().any(|l| l.message.contains("Zombie SSH connection detected")),
+        logs.iter()
+            .any(|l| l.message.contains("Zombie SSH connection detected")),
         "expected zombie log entry: {logs:?}"
     );
     sessions.close_all();
@@ -486,7 +503,13 @@ async fn v3_t1_three_stage_recovery_sftp_cwd_pf_and_debounce() {
             },
         )
         .unwrap();
-    wait_for_session_state(&sessions, &ssh_sess.session_id, SessionState::Running, Duration::from_secs(10)).await;
+    wait_for_session_state(
+        &sessions,
+        &ssh_sess.session_id,
+        SessionState::Running,
+        Duration::from_secs(10),
+    )
+    .await;
 
     // 2. Open SFTP session and navigate into a real working directory
     let work_dir = tmp.0.join("remote_app_logs");
@@ -509,7 +532,10 @@ async fn v3_t1_three_stage_recovery_sftp_cwd_pf_and_debounce() {
         .await
         .unwrap();
     let original_sftp_id = sftp_info.sftp_id.clone();
-    let (listed_dir, _) = sftp.list_remote_dir(&original_sftp_id, &work_dir_str).await.unwrap();
+    let (listed_dir, _) = sftp
+        .list_remote_dir(&original_sftp_id, &work_dir_str)
+        .await
+        .unwrap();
     assert_eq!(listed_dir, work_dir_str);
     assert_eq!(
         sftp.get_session_cwd(&original_sftp_id).as_deref(),
@@ -594,7 +620,11 @@ async fn v3_t1_three_stage_recovery_sftp_cwd_pf_and_debounce() {
     assert_eq!(ev1.failed_count, 0);
     assert_eq!(ev1.needs_manual_auth_count, 0);
 
-    let item = ev1.hosts.iter().find(|h| h.group_key == host.id).expect("host item");
+    let item = ev1
+        .hosts
+        .iter()
+        .find(|h| h.group_key == host.id)
+        .expect("host item");
     assert_eq!(item.ssh_status, RecoveryStageStatus::Recovered);
     assert_eq!(item.ssh_recovered_count, 1);
     assert_eq!(item.sftp_status, RecoveryStageStatus::Recovered);
@@ -610,13 +640,15 @@ async fn v3_t1_three_stage_recovery_sftp_cwd_pf_and_debounce() {
         Some(work_dir_str.as_str())
     );
     assert_eq!(
-        sftp.probe_session(&original_sftp_id, Duration::from_secs(2)).await,
+        sftp.probe_session(&original_sftp_id, Duration::from_secs(2))
+            .await,
         SftpProbeOutcome::Alive
     );
 
     // Verify PF `rule_active` is alive & forwards real traffic, while `rule_user_stopped` stayed stopped!
     assert_eq!(
-        pf.probe_rule_health(&rule_active.id, Duration::from_secs(2)).await,
+        pf.probe_rule_health(&rule_active.id, Duration::from_secs(2))
+            .await,
         PfHealthOutcome::Alive
     );
     let pf_states = pf.list_states();
@@ -774,8 +806,20 @@ async fn v3_t1_non_interactive_auth_guard_sleep_gating_and_closed_exclusion() {
         )
         .unwrap();
 
-    wait_for_session_state(&sessions, &s_auth.session_id, SessionState::Failed, Duration::from_secs(10)).await;
-    wait_for_session_state(&sessions, &s_no_reconn.session_id, SessionState::Failed, Duration::from_secs(10)).await;
+    wait_for_session_state(
+        &sessions,
+        &s_auth.session_id,
+        SessionState::Failed,
+        Duration::from_secs(10),
+    )
+    .await;
+    wait_for_session_state(
+        &sessions,
+        &s_no_reconn.session_id,
+        SessionState::Failed,
+        Duration::from_secs(10),
+    )
+    .await;
     sessions.close_session(&s_closed.session_id).unwrap();
 
     let sftp = Arc::new(SftpManager::new());

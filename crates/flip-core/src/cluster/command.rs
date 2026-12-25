@@ -118,11 +118,11 @@ pub fn parse_display_command(raw: &str) -> ParsedCommandIntent {
                 in_token = true;
             }
             '\\' => {
-                if let Some(next) = chars.next() {
-                    if next != '\n' {
-                        cur.push(next);
-                        in_token = true;
-                    }
+                if let Some(next) = chars.next()
+                    && next != '\n'
+                {
+                    cur.push(next);
+                    in_token = true;
                 }
             }
             ' ' | '\t' => {
@@ -196,11 +196,12 @@ pub fn parse_display_command(raw: &str) -> ParsedCommandIntent {
                         idx += 1;
                         break;
                     }
-                    if matches!(arg, "-u" | "-g" | "-C" | "-p" | "-r" | "-t" | "-h" | "-T" | "-U") {
+                    if matches!(
+                        arg,
+                        "-u" | "-g" | "-C" | "-p" | "-r" | "-t" | "-h" | "-T" | "-U"
+                    ) {
                         idx = (idx + 2).min(tokens.len());
-                    } else if arg.starts_with('-') && arg.len() > 1 {
-                        idx += 1;
-                    } else if is_env_assignment(arg) {
+                    } else if (arg.starts_with('-') && arg.len() > 1) || is_env_assignment(arg) {
                         idx += 1;
                     } else {
                         break;
@@ -218,9 +219,7 @@ pub fn parse_display_command(raw: &str) -> ParsedCommandIntent {
                     }
                     if matches!(arg, "-u" | "-C" | "-S" | "--unset" | "--chdir") {
                         idx = (idx + 2).min(tokens.len());
-                    } else if arg.starts_with('-') && arg.len() > 1 {
-                        idx += 1;
-                    } else if is_env_assignment(arg) {
+                    } else if (arg.starts_with('-') && arg.len() > 1) || is_env_assignment(arg) {
                         idx += 1;
                     } else {
                         break;
@@ -365,7 +364,10 @@ pub fn detect_display_lens(raw: &str) -> Option<ClusterLensKind> {
             let mut j = i + 1;
             while j < cmd.args.len() {
                 let a = cmd.args[j].as_str();
-                if matches!(a, "-n" | "--namespace" | "-l" | "--selector" | "-o" | "--output") {
+                if matches!(
+                    a,
+                    "-n" | "--namespace" | "-l" | "--selector" | "-o" | "--output"
+                ) {
                     j += 2;
                 } else if a.starts_with('-') {
                     j += 1;
@@ -477,7 +479,9 @@ mod tests {
     #[test]
     fn strips_wrappers_env_and_paths_for_display_lens() {
         assert_eq!(
-            detect_display_lens("LC_ALL=C sudo -n -u root /usr/bin/docker ps -a --format '{{json .}}'"),
+            detect_display_lens(
+                "LC_ALL=C sudo -n -u root /usr/bin/docker ps -a --format '{{json .}}'"
+            ),
             Some(ClusterLensKind::DockerPs)
         );
         assert_eq!(
@@ -496,8 +500,14 @@ mod tests {
             detect_display_lens("sudo ss -tlnp"),
             Some(ClusterLensKind::ListeningPorts)
         );
-        assert_eq!(detect_display_lens("free -m"), Some(ClusterLensKind::MemoryUsage));
-        assert_eq!(detect_display_lens("ps aux"), Some(ClusterLensKind::ProcessList));
+        assert_eq!(
+            detect_display_lens("free -m"),
+            Some(ClusterLensKind::MemoryUsage)
+        );
+        assert_eq!(
+            detect_display_lens("ps aux"),
+            Some(ClusterLensKind::ProcessList)
+        );
     }
 
     #[test]

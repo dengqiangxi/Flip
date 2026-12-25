@@ -86,16 +86,16 @@ fn hostnames_match_target(hostnames_field: &str, target: &str) -> bool {
     if hostnames_field.starts_with("|1|") {
         // Parse `|1|<base64_salt>|<base64_hash>`
         let parts: Vec<&str> = hostnames_field.split('|').collect();
-        if parts.len() == 4 && parts[1] == "1" {
-            if let (Ok(salt), Ok(hash)) = (
+        if parts.len() == 4
+            && parts[1] == "1"
+            && let (Ok(salt), Ok(hash)) = (
                 BASE64.decode(parts[2].as_bytes()),
                 BASE64.decode(parts[3].as_bytes()),
-            ) {
-                if let Ok(mut mac) = Hmac::<Sha1>::new_from_slice(&salt) {
-                    mac.update(target.as_bytes());
-                    return mac.verify_slice(&hash).is_ok();
-                }
-            }
+            )
+            && let Ok(mut mac) = Hmac::<Sha1>::new_from_slice(&salt)
+        {
+            mac.update(target.as_bytes());
+            return mac.verify_slice(&hash).is_ok();
         }
         return false;
     }
@@ -207,7 +207,11 @@ enum SingleLayerResult {
     NotFound,
 }
 
-fn eval_db_records(records: &[&KnownHostRecord], target: &str, presented: &PublicKey) -> SingleLayerResult {
+fn eval_db_records(
+    records: &[&KnownHostRecord],
+    target: &str,
+    presented: &PublicKey,
+) -> SingleLayerResult {
     for rec in records {
         if rec.marker == "@revoked"
             && hostnames_match_target(&rec.hostnames, target)
@@ -249,7 +253,11 @@ fn eval_db_records(records: &[&KnownHostRecord], target: &str, presented: &Publi
     }
 }
 
-fn eval_system_entries(entries: &[ParsedSystemEntry], target: &str, presented: &PublicKey) -> SingleLayerResult {
+fn eval_system_entries(
+    entries: &[ParsedSystemEntry],
+    target: &str,
+    presented: &PublicKey,
+) -> SingleLayerResult {
     for pe in entries {
         if matches!(pe.entry.marker(), Some(Marker::Revoked))
             && entry_matches_host(&pe.entry, target)
@@ -294,7 +302,7 @@ fn eval_system_entries(entries: &[ParsedSystemEntry], target: &str, presented: &
 /// Layered OpenSSH-compliant host key verification (§6.3 v1.6):
 /// Precedence: `@revoked` (any source, hard reject) > `app` (overrides `system` silently with conflict flag)
 /// > `system` (read-only `~/.ssh/known_hosts`) > `import` (candidate only, never auto-trusted).
-/// Always compares `PublicKey::key_data()` and always uses logical target `(host, port)`.
+/// > Always compares `PublicKey::key_data()` and always uses logical target `(host, port)`.
 pub fn verify_host_key_layered(
     store: &Store,
     system_path: Option<&Path>,
@@ -320,8 +328,9 @@ pub fn verify_host_key_layered(
             SingleLayerResult::Revoked
         }
         (SingleLayerResult::Match, _) | (_, SingleLayerResult::Match) => SingleLayerResult::Match,
-        (SingleLayerResult::CertAuthorityMatch, _)
-        | (_, SingleLayerResult::CertAuthorityMatch) => SingleLayerResult::CertAuthorityMatch,
+        (SingleLayerResult::CertAuthorityMatch, _) | (_, SingleLayerResult::CertAuthorityMatch) => {
+            SingleLayerResult::CertAuthorityMatch
+        }
         (SingleLayerResult::Changed(fp), _) => SingleLayerResult::Changed(fp.clone()),
         (_, SingleLayerResult::Changed(fp)) => SingleLayerResult::Changed(fp.clone()),
         _ => SingleLayerResult::NotFound,
@@ -410,13 +419,12 @@ pub fn list_combined_known_hosts(
         if rec.source == "app"
             && rec.marker.is_empty()
             && let Ok(pk) = rec.public_key.parse::<PublicKey>()
-        {
-            if matches!(
+            && matches!(
                 eval_system_entries(&sys_entries, &rec.hostnames, &pk),
                 SingleLayerResult::Changed(_)
-            ) {
-                rec.overrides_system = true;
-            }
+            )
+        {
+            rec.overrides_system = true;
         }
     }
 
@@ -426,12 +434,12 @@ pub fn list_combined_known_hosts(
         .collect();
 
     for (idx, pe) in sys_entries.iter().enumerate() {
-        let pub_str = pe
-            .entry
-            .public_key()
-            .to_openssh()
-            .unwrap_or_default();
-        if existing_keys.contains(&(pe.hostnames_raw.clone(), pe.marker_raw.clone(), pub_str.clone())) {
+        let pub_str = pe.entry.public_key().to_openssh().unwrap_or_default();
+        if existing_keys.contains(&(
+            pe.hostnames_raw.clone(),
+            pe.marker_raw.clone(),
+            pub_str.clone(),
+        )) {
             continue;
         }
         records.push(KnownHostRecord {
@@ -476,7 +484,13 @@ pub fn persist_accepted_host_key(
     )?;
 
     if sync_system && let Some(sys_path) = system_path {
-        sync_entry_to_system_known_hosts(sys_path, &host_port, &key_type, &pub_openssh, replace_existing)?;
+        sync_entry_to_system_known_hosts(
+            sys_path,
+            &host_port,
+            &key_type,
+            &pub_openssh,
+            replace_existing,
+        )?;
     }
 
     Ok(saved)
@@ -715,8 +729,16 @@ mod tests {
         ));
 
         // 3. Accepting pk2 in app overrides system silently & marks conflict
-        persist_accepted_host_key(&store, false, Some(&sys_file), "prod.internal", 2222, &pk2, true)
-            .unwrap();
+        persist_accepted_host_key(
+            &store,
+            false,
+            Some(&sys_file),
+            "prod.internal",
+            2222,
+            &pk2,
+            true,
+        )
+        .unwrap();
         assert_eq!(
             verify_host_key_layered(&store, Some(&sys_file), "prod.internal", 2222, &pk2).unwrap(),
             LayeredHostKeyDecision::Match {
@@ -743,7 +765,14 @@ mod tests {
 
         // 5. `import` source is candidate-only (never auto-trusted)
         store
-            .upsert_app_known_host("imported.local", "", &k1.key_type, &k1.public_key, "import", false)
+            .upsert_app_known_host(
+                "imported.local",
+                "",
+                &k1.key_type,
+                &k1.public_key,
+                "import",
+                false,
+            )
             .unwrap();
         assert_eq!(
             verify_host_key_layered(&store, None, "imported.local", 22, &pk1).unwrap(),

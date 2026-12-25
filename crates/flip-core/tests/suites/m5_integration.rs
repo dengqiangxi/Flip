@@ -10,9 +10,7 @@ use flip_core::bundle::{
 use flip_core::error::FlipError;
 use flip_core::keychain::InMemoryKeychain;
 use flip_core::paths::FlipPaths;
-use flip_core::recording::{
-    SessionRecorder, list_session_logs, read_session_log_events,
-};
+use flip_core::recording::{SessionRecorder, list_session_logs, read_session_log_events};
 use flip_core::shell_integration::osc::{CommandBlock, CommandSource};
 use flip_core::ssh::known_hosts::{
     LayeredHostKeyDecision, apply_known_hosts_file_import, preview_known_hosts_file_import,
@@ -176,7 +174,7 @@ fn m5_full_bundle_roundtrip_secrets_logs_history_remap_and_candidate_known_hosts
         .unwrap();
 
     let chain = src_store
-        .save_host_chain(None, "EU Jump Chain", &[bastion.id.clone()])
+        .save_host_chain(None, "EU Jump Chain", std::slice::from_ref(&bastion.id))
         .unwrap();
 
     let app_host = src_store
@@ -384,7 +382,9 @@ fn m5_full_bundle_roundtrip_secrets_logs_history_remap_and_candidate_known_hosts
         "BEGIN OPENSSH PRIVATE KEY",
     ] {
         assert!(
-            !raw_zip.windows(secret.len()).any(|w| w == secret.as_bytes()),
+            !raw_zip
+                .windows(secret.len())
+                .any(|w| w == secret.as_bytes()),
             "secret '{secret}' leaked in plaintext inside encrypted .flip bundle!"
         );
     }
@@ -458,7 +458,10 @@ fn m5_full_bundle_roundtrip_secrets_logs_history_remap_and_candidate_known_hosts
             .any(|w| w.contains("laptop-file-ref")),
         "missing file_ref key path must be reported in preview warnings"
     );
-    assert!(dst_store.list_hosts().unwrap().is_empty(), "dry-run MUST NOT mutate DB!");
+    assert!(
+        dst_store.list_hosts().unwrap().is_empty(),
+        "dry-run MUST NOT mutate DB!"
+    );
 
     // Execute transactional import into fresh dst_store
     let exec = import_bundle(
@@ -507,14 +510,20 @@ fn m5_full_bundle_roundtrip_secrets_logs_history_remap_and_candidate_known_hosts
     );
 
     let dst_snippets = dst_store.list_snippets().unwrap();
-    let nsnip = dst_snippets.iter().find(|s| s.label == "Check Disk").unwrap();
+    let nsnip = dst_snippets
+        .iter()
+        .find(|s| s.label == "Check Disk")
+        .unwrap();
     assert_eq!(nsnip.tags, vec!["disk", "ops"]);
 
     let dst_hosts = dst_store.list_hosts().unwrap();
     let nbastion = dst_hosts.iter().find(|h| h.label == "bastion-eu").unwrap();
     let napp = dst_hosts.iter().find(|h| h.label == "app-eu-01").unwrap();
     assert_eq!(napp.group_id.as_deref(), Some(ng_eu.id.as_str()));
-    assert_eq!(napp.ssh_config.identity_id.as_deref(), Some(nident.id.as_str()));
+    assert_eq!(
+        napp.ssh_config.identity_id.as_deref(),
+        Some(nident.id.as_str())
+    );
     assert_eq!(
         napp.ssh_config.startup_snippet_id.as_deref(),
         Some(nsnip.id.as_str())
@@ -529,9 +538,15 @@ fn m5_full_bundle_roundtrip_secrets_logs_history_remap_and_candidate_known_hosts
     );
 
     let dst_chains = dst_store.list_host_chains().unwrap();
-    let nchain = dst_chains.iter().find(|c| c.label == "EU Jump Chain").unwrap();
+    let nchain = dst_chains
+        .iter()
+        .find(|c| c.label == "EU Jump Chain")
+        .unwrap();
     assert_eq!(nchain.hop_host_ids, vec![nbastion.id.clone()]);
-    assert_eq!(napp.ssh_config.host_chain_id.as_deref(), Some(nchain.id.as_str()));
+    assert_eq!(
+        napp.ssh_config.host_chain_id.as_deref(),
+        Some(nchain.id.as_str())
+    );
 
     let dst_pfs = dst_store.list_port_forward_rules().unwrap();
     assert_eq!(dst_pfs.len(), 1);
@@ -540,17 +555,30 @@ fn m5_full_bundle_roundtrip_secrets_logs_history_remap_and_candidate_known_hosts
 
     // Verify Workspace layout hostId remapped to napp.id
     let dst_ws = dst_store.load_active_workspace().unwrap().unwrap();
-    assert!(dst_ws.contains(&napp.id), "workspace hostId must remap to new UUID");
+    assert!(
+        dst_ws.contains(&napp.id),
+        "workspace hostId must remap to new UUID"
+    );
     assert!(!dst_ws.contains(&app_host.id));
 
     // Verify Custom Theme, Settings, Shortcuts, Named Secret
-    assert!(dst_store.list_themes().unwrap().iter().any(|t| t.id == custom_theme.id));
+    assert!(
+        dst_store
+            .list_themes()
+            .unwrap()
+            .iter()
+            .any(|t| t.id == custom_theme.id)
+    );
     let dst_cfg = dst_store.get_settings().unwrap();
     assert_eq!(dst_cfg.terminal.font_size, 15);
     assert_eq!(dst_cfg.appearance.language, "en");
     assert_eq!(dst_cfg.shortcuts.command_palette, "Mod+P");
     assert_eq!(
-        dst_store.get_secret("OPENAI_KEY_M5").unwrap().unwrap().as_slice(),
+        dst_store
+            .get_secret("OPENAI_KEY_M5")
+            .unwrap()
+            .unwrap()
+            .as_slice(),
         b"SK_TEST_SECRET_M5"
     );
 
@@ -564,8 +592,8 @@ fn m5_full_bundle_roundtrip_secrets_logs_history_remap_and_candidate_known_hosts
     // Verify Encrypted Session Recording re-wrapped under destination DEK plays back identically!
     let dst_logs = list_session_logs(&dst_store).unwrap();
     assert_eq!(dst_logs.len(), 1);
-    let slice = read_session_log_events(&dst_store, &dst_dir, &dst_logs[0].id, None, None, None)
-        .unwrap();
+    let slice =
+        read_session_log_events(&dst_store, &dst_dir, &dst_logs[0].id, None, None, None).unwrap();
     let out_text: String = slice.events.iter().map(|e| e.data.as_str()).collect();
     assert!(out_text.contains("M5_RECORDED_PAYLOAD_中文🎉"));
 
@@ -824,7 +852,16 @@ fn m5_conflict_strategies_tamper_rejection_malicious_zip_and_rollback() {
     // 7. Corrupt / non-zip file -> rejected & dst_store untouched!
     let corrupt_path = out_dir.join("corrupt.flip");
     fs::write(&corrupt_path, b"NOT_A_ZIP_FILE").unwrap();
-    assert!(import_bundle(&dst_store, &dst_dir, &corrupt_path, ImportStrategy::Replace, None).is_err());
+    assert!(
+        import_bundle(
+            &dst_store,
+            &dst_dir,
+            &corrupt_path,
+            ImportStrategy::Replace,
+            None
+        )
+        .is_err()
+    );
     assert_eq!(dst_store.list_hosts().unwrap().len(), 2);
 
     // 8. CR Security regression: HMAC stripping on encrypted bundle MUST be rejected!

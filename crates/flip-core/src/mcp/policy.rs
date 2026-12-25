@@ -71,10 +71,7 @@ pub enum McpToolAccessClass {
     LocalOnly,
 }
 
-pub fn classify_mcp_tool_with_args(
-    tool: &str,
-    args: &serde_json::Value,
-) -> McpToolAccessClass {
+pub fn classify_mcp_tool_with_args(tool: &str, args: &serde_json::Value) -> McpToolAccessClass {
     if tool == "get_group_stats"
         && args
             .get("sessionIds")
@@ -191,7 +188,11 @@ impl ResolvedMcpTargets {
             .map(|t| {
                 let env_tag = t.env.as_str().to_ascii_uppercase();
                 if t.protection.is_protected() {
-                    format!("{} [{env_tag} · {}]", t.display_label, t.protection.as_str())
+                    format!(
+                        "{} [{env_tag} · {}]",
+                        t.display_label,
+                        t.protection.as_str()
+                    )
                 } else {
                     format!("{} [{env_tag}]", t.display_label)
                 }
@@ -331,7 +332,11 @@ pub fn evaluate_host_target_access(
         .unwrap_or(&[]);
 
     // 1. Explicit denylist always wins over allowlist
-    if client.policy.denied_host_ids.iter().any(|id| id == &host.id)
+    if client
+        .policy
+        .denied_host_ids
+        .iter()
+        .any(|id| id == &host.id)
         || ancestors
             .iter()
             .any(|gid| client.policy.denied_group_ids.iter().any(|d| d == gid))
@@ -347,7 +352,11 @@ pub fn evaluate_host_target_access(
 
     // 2. Allowlist mode requires explicit host or ancestor group membership
     if client.policy.target_scope_mode == McpTargetScopeMode::Allowlist {
-        let allowed = client.policy.allowed_host_ids.iter().any(|id| id == &host.id)
+        let allowed = client
+            .policy
+            .allowed_host_ids
+            .iter()
+            .any(|id| id == &host.id)
             || ancestors
                 .iter()
                 .any(|gid| client.policy.allowed_group_ids.iter().any(|a| a == gid));
@@ -943,7 +952,8 @@ pub fn resolve_mcp_targets(
                 }
                 let (env, prot) = resolve_session_risk(&info, host_gov);
                 let is_local = info.kind == SessionKind::Local && info.host_id.is_none();
-                let forced_policy = forced_policy_for_host_id(client, info.host_id.as_deref(), &ctx);
+                let forced_policy =
+                    forced_policy_for_host_id(client, info.host_id.as_deref(), &ctx);
                 let connection_identity_hash = info
                     .host_id
                     .as_deref()
@@ -1041,7 +1051,8 @@ pub fn resolve_mcp_targets(
                 .find(|s| s.sftp_id == sftp_id)
             {
                 let (env, prot) = resolve_sftp_risk(&info, host_gov);
-                let forced_policy = forced_policy_for_host_id(client, info.host_id.as_deref(), &ctx);
+                let forced_policy =
+                    forced_policy_for_host_id(client, info.host_id.as_deref(), &ctx);
                 let connection_identity_hash = info
                     .host_id
                     .as_deref()
@@ -1080,16 +1091,22 @@ pub fn resolve_mcp_targets(
             if let Some(r) = rule {
                 let (env, prot) = host_gov
                     .get(&r.host_id)
-                    .map(|g| (TargetRiskEnv::from_host_env(g.environment), g.protection_mode))
+                    .map(|g| {
+                        (
+                            TargetRiskEnv::from_host_env(g.environment),
+                            g.protection_mode,
+                        )
+                    })
                     .unwrap_or((TargetRiskEnv::Unknown, HostProtectionMode::Standard));
                 let host_lbl = store
                     .get_host(&r.host_id)
                     .map(|h| h.label)
                     .unwrap_or_else(|_| r.host_id.clone());
                 let forced_policy = forced_policy_for_host_id(client, Some(&r.host_id), &ctx);
-                let connection_identity_hash = ConnectionIdentitySnapshot::for_host(store, &r.host_id)
-                    .ok()
-                    .map(|s| s.identity_hash);
+                let connection_identity_hash =
+                    ConnectionIdentitySnapshot::for_host(store, &r.host_id)
+                        .ok()
+                        .map(|s| s.identity_hash);
                 out.targets.push(ResolvedMcpTarget {
                     host_id: Some(r.host_id.clone()),
                     session_id: None,
@@ -1120,7 +1137,8 @@ pub fn resolve_mcp_targets(
                 && let Some(meta) = logs.into_iter().find(|l| l.id == log_id)
             {
                 let is_local = meta.host_id.is_none()
-                    && (parse_env_snapshot(meta.environment.as_deref()) == Some(TargetRiskEnv::Local)
+                    && (parse_env_snapshot(meta.environment.as_deref())
+                        == Some(TargetRiskEnv::Local)
                         || meta.session_kind == "local");
                 let env = if !is_session_log_visible_to_deny(&meta, host_gov) {
                     TargetRiskEnv::Prod
@@ -1129,7 +1147,8 @@ pub fn resolve_mcp_targets(
                 } else {
                     parse_env_snapshot(meta.environment.as_deref()).unwrap_or(TargetRiskEnv::Dev)
                 };
-                let forced_policy = forced_policy_for_host_id(client, meta.host_id.as_deref(), &ctx);
+                let forced_policy =
+                    forced_policy_for_host_id(client, meta.host_id.as_deref(), &ctx);
                 out.targets.push(ResolvedMcpTarget {
                     host_id: meta.host_id.clone(),
                     session_id: None,
@@ -1210,9 +1229,7 @@ pub fn resolve_mcp_targets(
                 .get("bundlePath")
                 .and_then(|v| v.as_str())
                 .map(Path::new)
-                .map(|p| {
-                    crate::bundle::bundle_contains_prod_inventory(p, None).unwrap_or(true)
-                })
+                .map(|p| crate::bundle::bundle_contains_prod_inventory(p, None).unwrap_or(true))
                 .unwrap_or(false);
             if db_contains_prod_inventory(store) || bundle_has_prod {
                 out.targets.push(ResolvedMcpTarget {
@@ -1318,7 +1335,9 @@ pub fn evaluate_mcp_policy(
                                 McpToolAccessClass::ListFiltered
                                 | McpToolAccessClass::ExplicitReadonly
                                 | McpToolAccessClass::LocalOnly => false,
-                                McpToolAccessClass::ConfigBundle if tool == "export_config" => false,
+                                McpToolAccessClass::ConfigBundle if tool == "export_config" => {
+                                    false
+                                }
                                 _ => true,
                             };
                             if blocked_readonly {
@@ -1623,9 +1642,10 @@ pub fn recheck_policy_after_approval(
         }
 
         // Per-target connection identity drift check (address/port/proxy/jump chain edited)
-        if let (Some(hid), Some(orig_hash)) =
-            (orig.host_id.as_deref(), orig.connection_identity_hash.as_deref())
-        {
+        if let (Some(hid), Some(orig_hash)) = (
+            orig.host_id.as_deref(),
+            orig.connection_identity_hash.as_deref(),
+        ) {
             let fresh_hash = ConnectionIdentitySnapshot::for_host(store, hid)
                 .map_err(|_| {
                     (
@@ -1646,7 +1666,8 @@ pub fn recheck_policy_after_approval(
             updated.connection_identity_hash = Some(fresh_hash);
         }
 
-        updated.forced_policy = forced_policy_for_host_id(&fresh_client, updated.host_id.as_deref(), &fresh_ctx);
+        updated.forced_policy =
+            forced_policy_for_host_id(&fresh_client, updated.host_id.as_deref(), &fresh_ctx);
         fresh_targets.targets.push(updated);
     }
 

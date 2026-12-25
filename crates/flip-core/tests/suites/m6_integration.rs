@@ -10,12 +10,8 @@ use flip_core::mcp::client::{
     resolve_secret_placeholders,
 };
 use flip_core::mcp::config_gen::generate_client_config_snippet;
-use flip_core::mcp::control::{
-    McpApprovalDecision, McpApprovalKind, McpRuntime,
-};
-use flip_core::mcp::proxy::{
-    FlipMcpProxy, probe_running_control, run_mcp_http_proxy,
-};
+use flip_core::mcp::control::{McpApprovalDecision, McpApprovalKind, McpRuntime};
+use flip_core::mcp::proxy::{FlipMcpProxy, probe_running_control, run_mcp_http_proxy};
 use flip_core::mcp::store::McpServerInput;
 use flip_core::mcp::{ControlFile, DEFAULT_MINIMAL_SCOPES, MAX_AUDIT_SUMMARY_BYTES};
 use flip_core::paths::FlipPaths;
@@ -196,7 +192,11 @@ async fn m6_rmcp_duplex_e2e_auth_scopes_read_exec_truncation_danger_and_audit() 
     // 5. tools/list: >= 18 tools, config tools NOT exposed by default
     let listed = client.list_tools(None).await.unwrap();
     let tool_names: Vec<String> = listed.tools.iter().map(|t| t.name.to_string()).collect();
-    assert!(tool_names.len() >= 18, "expected >=18 tools, got {}", tool_names.len());
+    assert!(
+        tool_names.len() >= 18,
+        "expected >=18 tools, got {}",
+        tool_names.len()
+    );
     assert!(tool_names.contains(&"list_hosts".to_string()));
     assert!(tool_names.contains(&"run_command".to_string()));
     assert!(!tool_names.contains(&"export_config".to_string()));
@@ -245,8 +245,10 @@ async fn m6_rmcp_duplex_e2e_auth_scopes_read_exec_truncation_danger_and_audit() 
                 assert_eq!(caller.client_name, "claude-test");
                 assert_eq!(requested_tool, "list_hosts");
                 assert_eq!(required_scope, "hosts:read");
-                let expected: Vec<String> =
-                    DEFAULT_MINIMAL_SCOPES.iter().map(|s| s.to_string()).collect();
+                let expected: Vec<String> = DEFAULT_MINIMAL_SCOPES
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect();
                 assert_eq!(suggested_scopes, expected);
                 assert!(mcp_for_auth.respond_approval(
                     &req.request_id,
@@ -272,8 +274,14 @@ async fn m6_rmcp_duplex_e2e_auth_scopes_read_exec_truncation_danger_and_audit() 
     assert!(!is_err, "list_hosts failed: {hosts_val}");
     let hosts_str = serde_json::to_string(&hosts_val).unwrap();
     assert!(hosts_str.contains("prod-api-01"));
-    assert!(!hosts_str.contains(password_sentinel), "SSH password leaked!");
-    assert!(!hosts_str.contains(proxy_pass_sentinel), "Proxy password leaked!");
+    assert!(
+        !hosts_str.contains(password_sentinel),
+        "SSH password leaked!"
+    );
+    assert!(
+        !hosts_str.contains(proxy_pass_sentinel),
+        "Proxy password leaked!"
+    );
 
     // 8. Resource read: flip://hosts (also zero credentials)
     let res_read = client
@@ -411,7 +419,9 @@ async fn m6_rmcp_duplex_e2e_auth_scopes_read_exec_truncation_danger_and_audit() 
         run2_out, long_payload,
         "expected clean wrapped long-command output without sentinel echo: {run2_val}"
     );
-    assert!(!run2_out.contains("printf") && !run2_out.contains("__FS_") && !run2_out.contains("__FE_"));
+    assert!(
+        !run2_out.contains("printf") && !run2_out.contains("__FS_") && !run2_out.contains("__FE_")
+    );
 
     // 14. Shell metacharacter command MUST ignore prefix allowlist & force confirmation -> Decline -> USER_DECLINED
     let mut rx_appr4 = mcp.subscribe_approvals();
@@ -475,7 +485,10 @@ async fn m6_rmcp_duplex_e2e_auth_scopes_read_exec_truncation_danger_and_audit() 
                 can_allow_session_prefix,
                 ..
             } => {
-                assert!(has_metacharacters, "single '&' must trigger has_metacharacters");
+                assert!(
+                    has_metacharacters,
+                    "single '&' must trigger has_metacharacters"
+                );
                 assert!(!can_allow_session_prefix);
                 mcp_c.respond_approval(
                     &req.request_id,
@@ -656,7 +669,10 @@ async fn m6_rmcp_duplex_e2e_auth_scopes_read_exec_truncation_danger_and_audit() 
         .unwrap();
     let (is_err, tail_val) = extract_tool_json(&tail_res);
     assert!(!is_err, "read_terminal_output failed: {tail_val}");
-    assert_eq!(tail_val["truncated"], true, "expected truncated=true: {tail_val}");
+    assert_eq!(
+        tail_val["truncated"], true,
+        "expected truncated=true: {tail_val}"
+    );
     assert!(
         tail_val["output"].as_str().unwrap_or("").len() <= 16,
         "truncated output exceeded maxBytes: {tail_val}"
@@ -726,7 +742,10 @@ async fn m6_rmcp_duplex_e2e_auth_scopes_read_exec_truncation_danger_and_audit() 
     assert_eq!(bc_ok_val["summary"]["uniqueOutputGroups"], 1);
     assert_eq!(bc_ok_val["outputGroups"][0]["count"], 2);
     assert_eq!(bc_ok_val["outputGroups"][0]["truncated"], false);
-    assert_eq!(bc_ok_val["outputGroups"][0]["sampleOutput"], "CLUSTER_BROADCAST_OK");
+    assert_eq!(
+        bc_ok_val["outputGroups"][0]["sampleOutput"],
+        "CLUSTER_BROADCAST_OK"
+    );
     assert_eq!(bc_ok_val["outliers"].as_array().unwrap().len(), 0);
     assert_eq!(bc_ok_val["truncatedHosts"].as_array().unwrap().len(), 0);
 
@@ -765,7 +784,10 @@ async fn m6_rmcp_duplex_e2e_auth_scopes_read_exec_truncation_danger_and_audit() 
         .unwrap();
     bc2_task.await.unwrap();
     let (is_err, bc_canary_val) = extract_tool_json(&bc_canary_res);
-    assert!(!is_err, "broadcast_command canary call errored: {bc_canary_val}");
+    assert!(
+        !is_err,
+        "broadcast_command canary call errored: {bc_canary_val}"
+    );
     assert_eq!(bc_canary_val["summary"]["total"], 1);
     assert_eq!(bc_canary_val["summary"]["targetTotal"], 2);
     assert_eq!(bc_canary_val["summary"]["failed"], 1);
@@ -777,13 +799,21 @@ async fn m6_rmcp_duplex_e2e_auth_scopes_read_exec_truncation_danger_and_audit() 
 
     // 18. Audit log records every call with <= 1 KiB redacted summary and ZERO secrets
     let audits = store.list_mcp_audit_logs(100).unwrap();
-    assert!(audits.len() >= 6, "expected >=6 audit rows, got {}", audits.len());
+    assert!(
+        audits.len() >= 6,
+        "expected >=6 audit rows, got {}",
+        audits.len()
+    );
     for row in &audits {
         assert!(row.params_summary.len() <= MAX_AUDIT_SUMMARY_BYTES);
         assert!(!row.params_summary.contains(password_sentinel));
         assert!(!row.params_summary.contains(proxy_pass_sentinel));
     }
-    assert!(audits.iter().any(|r| r.tool == "list_hosts" && r.result_status == "ok"));
+    assert!(
+        audits
+            .iter()
+            .any(|r| r.tool == "list_hosts" && r.result_status == "ok")
+    );
     assert!(
         audits
             .iter()
@@ -800,7 +830,10 @@ async fn m6_rmcp_duplex_e2e_auth_scopes_read_exec_truncation_danger_and_audit() 
             .await
             .unwrap()
             .unwrap();
-        assert!(matches!(req.detail, McpApprovalKind::ClientAuthorize { .. }));
+        assert!(matches!(
+            req.detail,
+            McpApprovalKind::ClientAuthorize { .. }
+        ));
         mcp_c.respond_approval(
             &req.request_id,
             McpApprovalDecision {
@@ -826,7 +859,10 @@ async fn m6_rmcp_duplex_e2e_auth_scopes_read_exec_truncation_danger_and_audit() 
     server_task.abort();
     sessions.close_all();
     mcp.stop_control_server();
-    assert!(!ctrl_path.exists(), "control.json must be removed on clean stop");
+    assert!(
+        !ctrl_path.exists(),
+        "control.json must be removed on clean stop"
+    );
 }
 
 #[tokio::test]
@@ -856,7 +892,10 @@ async fn m6_loopback_http_security_external_client_and_config_gen() {
         ),
     )
     .await;
-    assert_eq!(code_origin, 403, "external browser Origin must be rejected 403");
+    assert_eq!(
+        code_origin, 403,
+        "external browser Origin must be rejected 403"
+    );
 
     let (code_host, _) = raw_http_status(
         ctrl.port,
@@ -866,7 +905,10 @@ async fn m6_loopback_http_security_external_client_and_config_gen() {
         ),
     )
     .await;
-    assert_eq!(code_host, 403, "non-loopback Host (DNS rebinding) must be rejected 403");
+    assert_eq!(
+        code_host, 403,
+        "non-loopback Host (DNS rebinding) must be rejected 403"
+    );
 
     // CR regression: suffix-spoofing Origin/Host and missing Host header MUST be rejected 403
     for spoofed_origin in [
@@ -897,7 +939,10 @@ async fn m6_loopback_http_security_external_client_and_config_gen() {
         ),
     )
     .await;
-    assert_eq!(code_v6_spoof, 403, "spoofed [::1].evil.com Host must be rejected 403");
+    assert_eq!(
+        code_v6_spoof, 403,
+        "spoofed [::1].evil.com Host must be rejected 403"
+    );
 
     let (code_no_host, _) = raw_http_status(
         ctrl.port,
@@ -907,7 +952,10 @@ async fn m6_loopback_http_security_external_client_and_config_gen() {
         ),
     )
     .await;
-    assert_eq!(code_no_host, 403, "missing Host header must be rejected 403");
+    assert_eq!(
+        code_no_host, 403,
+        "missing Host header must be rejected 403"
+    );
 
     let (code_bad_tok, _) = raw_http_status(
         ctrl.port,
@@ -946,7 +994,10 @@ async fn m6_loopback_http_security_external_client_and_config_gen() {
         auth_ref: None,
         enabled: true,
     });
-    assert!(bad_http.is_err(), "non-loopback plaintext HTTP remote server must be rejected");
+    assert!(
+        bad_http.is_err(),
+        "non-loopback plaintext HTTP remote server must be rejected"
+    );
 
     let spoofed_http = store.save_mcp_server(&McpServerInput {
         id: None,
@@ -995,7 +1046,11 @@ async fn m6_loopback_http_security_external_client_and_config_gen() {
 
     // Verify SQLite file contains zero plaintext of either secret
     let db_bytes = std::fs::read(&paths.db_path).unwrap();
-    assert!(!db_bytes.windows(vault_secret_val.len()).any(|w| w == vault_secret_val.as_bytes()));
+    assert!(
+        !db_bytes
+            .windows(vault_secret_val.len())
+            .any(|w| w == vault_secret_val.as_bytes())
+    );
     let leaked_raw = b"sk-raw-plaintext-should-not-persist";
     assert!(!db_bytes.windows(leaked_raw.len()).any(|w| w == leaked_raw));
 
@@ -1034,7 +1089,10 @@ async fn m6_loopback_http_security_external_client_and_config_gen() {
         .unwrap();
 
     let health_rep = health_check_mcp_server(&store, &http_srv.id).await.unwrap();
-    assert!(health_rep.ok, "loopback Streamable HTTP health check failed: {health_rep:?}");
+    assert!(
+        health_rep.ok,
+        "loopback Streamable HTTP health check failed: {health_rep:?}"
+    );
     assert_eq!(health_rep.remote_server_name.as_deref(), Some("flip"));
     assert!(health_rep.tools.len() >= 18);
 
@@ -1055,8 +1113,13 @@ async fn m6_loopback_http_security_external_client_and_config_gen() {
             enabled: true,
         })
         .unwrap();
-    let bad_rep = health_check_mcp_server(&store, &bad_auth_srv.id).await.unwrap();
-    assert!(!bad_rep.ok, "HTTP 401 MUST report health ok=false, got {bad_rep:?}");
+    let bad_rep = health_check_mcp_server(&store, &bad_auth_srv.id)
+        .await
+        .unwrap();
+    assert!(
+        !bad_rep.ok,
+        "HTTP 401 MUST report health ok=false, got {bad_rep:?}"
+    );
     assert!(bad_rep.error.as_deref().unwrap_or("").contains("401"));
 
     http_proxy_task.abort();
@@ -1143,7 +1206,10 @@ async fn smart_policy_gates_readonly_classifier_bypass_vectors_end_to_end() {
         .unwrap();
     auth_task.await.unwrap();
     let (is_err, _) = extract_tool_json(&list_res);
-    assert!(!is_err, "list_hosts should succeed after client authorization");
+    assert!(
+        !is_err,
+        "list_hosts should succeed after client authorization"
+    );
 
     // Open a local PTY session
     let open_res = client
@@ -1193,7 +1259,10 @@ async fn smart_policy_gates_readonly_classifier_bypass_vectors_end_to_end() {
         ),
         (
             "awk system",
-            format!("awk 'BEGIN {{ system(\"touch {}\") }}'", canary_awk.display()),
+            format!(
+                "awk 'BEGIN {{ system(\"touch {}\") }}'",
+                canary_awk.display()
+            ),
             Some(&canary_awk),
         ),
         (

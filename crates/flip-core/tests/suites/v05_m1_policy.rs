@@ -14,7 +14,9 @@ use flip_core::mcp::control::{McpApprovalDecision, McpControlRpcRequest, McpRunt
 use flip_core::mcp::policy::{
     McpPolicyDecision, evaluate_mcp_policy, recheck_policy_after_approval, resolve_mcp_targets,
 };
-use flip_core::mcp::store::{McpClientPolicy, McpClientPolicyPatch, McpTargetScopeMode, ProdAccessPolicy};
+use flip_core::mcp::store::{
+    McpClientPolicy, McpClientPolicyPatch, McpTargetScopeMode, ProdAccessPolicy,
+};
 use flip_core::mcp::{ALL_MCP_SCOPES, McpCallerIdentity};
 use flip_core::paths::FlipPaths;
 use flip_core::pf::PortForwardManager;
@@ -200,10 +202,19 @@ async fn v5_m1_policy_defaults_patch_corruption_deny_wins_allowlist_and_narrowin
         )
         .unwrap();
     assert_eq!(patched.policy.prod_access, ProdAccessPolicy::Readonly);
-    assert_eq!(patched.policy.target_scope_mode, McpTargetScopeMode::Allowlist);
-    assert_eq!(patched.policy.allowed_group_ids, vec![grp_root_dev.id.clone()]);
+    assert_eq!(
+        patched.policy.target_scope_mode,
+        McpTargetScopeMode::Allowlist
+    );
+    assert_eq!(
+        patched.policy.allowed_group_ids,
+        vec![grp_root_dev.id.clone()]
+    );
     assert_eq!(patched.policy.denied_group_ids, vec![grp_dev_db.id.clone()]);
-    assert_eq!(patched.policy.denied_host_ids, vec![host_dev_web2.id.clone()]);
+    assert_eq!(
+        patched.policy.denied_host_ids,
+        vec![host_dev_web2.id.clone()]
+    );
     assert!(!patched.policy.allow_local_sessions);
 
     // 4. `list_hosts` & `flip://hosts` only expose `host_dev_web1` (count == 1)
@@ -248,7 +259,11 @@ async fn v5_m1_policy_defaults_patch_corruption_deny_wins_allowlist_and_narrowin
             params: serde_json::json!({ "name": "get_host", "arguments": { "label": "gateway" } }),
         })
         .await;
-    assert!(gh.ok, "label disambiguation should ignore hidden prod/gateway: {:?}", gh.error_message);
+    assert!(
+        gh.ok,
+        "label disambiguation should ignore hidden prod/gateway: {:?}",
+        gh.error_message
+    );
     assert_eq!(gh.result.as_ref().unwrap()["id"], host_dev_web1.id);
 
     // Explicit hostId for denied host MUST fail with MCP_TARGET_DENIED
@@ -279,7 +294,11 @@ async fn v5_m1_policy_defaults_patch_corruption_deny_wins_allowlist_and_narrowin
     assert!(!batch_mix.ok);
     assert_eq!(batch_mix.error_code.as_deref(), Some("MCP_TARGET_DENIED"));
     assert!(
-        !batch_mix.error_message.as_deref().unwrap_or("").contains("api-dev"),
+        !batch_mix
+            .error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("api-dev"),
         "denied host label must not leak in error message"
     );
 
@@ -355,7 +374,8 @@ async fn v5_m1_policy_defaults_patch_corruption_deny_wins_allowlist_and_narrowin
 
     // 10. Corrupted policy_json MUST fail-closed (`MCP_POLICY_CORRUPTED`) instead of falling back to All!
     {
-        let conn = rusqlite::Connection::open(FlipPaths::from_data_dir(dir.clone()).db_path).unwrap();
+        let conn =
+            rusqlite::Connection::open(FlipPaths::from_data_dir(dir.clone()).db_path).unwrap();
         conn.execute(
             "UPDATE mcp_clients SET policy_json = '{not valid json' WHERE id = ?1",
             rusqlite::params![cl.id],
@@ -496,15 +516,8 @@ async fn v5_m1_per_target_toctou_mixed_batch_escalation_approve_override_and_mid
         "hostIds": [host_prod.id, host_dev.id],
         "command": "uptime"
     });
-    let mix_resolved = resolve_mcp_targets(
-        &store,
-        &sessions,
-        &sftp,
-        &c,
-        "broadcast_command",
-        &mix_args,
-    )
-    .unwrap();
+    let mix_resolved =
+        resolve_mcp_targets(&store, &sessions, &sftp, &c, "broadcast_command", &mix_args).unwrap();
     assert!(mix_resolved.has_prod());
 
     // Escalate host_dev -> Prod during approval window
@@ -531,7 +544,8 @@ async fn v5_m1_per_target_toctou_mixed_batch_escalation_approve_override_and_mid
 
     // 3. Mid-run serial/canary policy drift: adding host_dev to `denied_host_ids` while task is
     //    in flight causes `evaluate_target_execution_policy` to block host_dev as `MCP_TARGET_DENIED`!
-    let frozen = FrozenTargetSet::from_hosts(&store, &[host_prod.clone(), host_dev.clone()]).unwrap();
+    let frozen =
+        FrozenTargetSet::from_hosts(&store, &[host_prod.clone(), host_dev.clone()]).unwrap();
     let cmd_hash = flip_core::cluster::sha256_hex_str("uptime");
     let mcp_actor = ClusterActor::McpClient {
         client_id: c.id.clone(),
@@ -646,7 +660,11 @@ async fn v5_m1_first_time_client_authorization_persists_initial_target_policy() 
 
     // Even on the VERY FIRST request, `new-agent` only sees `host_a` (NOT `_host_b`)!
     let resp = rpc_task.await.unwrap();
-    assert!(resp.ok, "first authorized call failed: {:?}", resp.error_message);
+    assert!(
+        resp.ok,
+        "first authorized call failed: {:?}",
+        resp.error_message
+    );
     let hosts_arr = resp.result.unwrap()["hosts"].as_array().unwrap().clone();
     assert_eq!(hosts_arr.len(), 1);
     assert_eq!(hosts_arr[0]["id"], host_a.id);

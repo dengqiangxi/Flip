@@ -217,8 +217,14 @@ fn m3_secret_blocking_caps_inheritance_merge_cascade_and_bundle_roundtrip() {
     assert_eq!(resolved.group_path.as_deref(), Some("prod/edge"));
     assert_eq!(resolved.role_summary, "Edge reverse proxies");
     assert_eq!(resolved.ancestor_role_summaries.len(), 1);
-    assert_eq!(resolved.ancestor_role_summaries[0].text, "Root PROD cluster");
-    assert_eq!(resolved.guardrails_text, "Primary ingress node — drain VIP first");
+    assert_eq!(
+        resolved.ancestor_role_summaries[0].text,
+        "Root PROD cluster"
+    );
+    assert_eq!(
+        resolved.guardrails_text,
+        "Primary ingress node — drain VIP first"
+    );
     assert_eq!(resolved.ancestor_guardrails.len(), 1);
     assert_eq!(
         resolved.ancestor_guardrails[0].text,
@@ -232,18 +238,26 @@ fn m3_secret_blocking_caps_inheritance_merge_cascade_and_bundle_roundtrip() {
         .find(|s| s.name.eq_ignore_ascii_case("nginx"))
         .unwrap();
     assert_eq!(nginx.port, Some(443));
-    assert!(matches!(nginx.source, OpsKnowledgeSource::Group { ref group_path, .. } if group_path == "prod/edge"));
+    assert!(
+        matches!(nginx.source, OpsKnowledgeSource::Group { ref group_path, .. } if group_path == "prod/edge")
+    );
     // Log path override by path
     let err_log = resolved
         .log_paths
         .iter()
         .find(|l| l.path == "/var/log/nginx/error.log")
         .unwrap();
-    assert_eq!(err_log.description.as_deref(), Some("host specific error log"));
+    assert_eq!(
+        err_log.description.as_deref(),
+        Some("host specific error log")
+    );
     assert_eq!(err_log.source, OpsKnowledgeSource::Host);
     // Runbook override by title
     assert_eq!(resolved.runbooks.len(), 1);
-    assert_eq!(resolved.runbooks[0].command, "nginx -t && systemctl reload nginx");
+    assert_eq!(
+        resolved.runbooks[0].command,
+        "nginx -t && systemctl reload nginx"
+    );
     assert_eq!(resolved.runbooks[0].source, OpsKnowledgeSource::Host);
 
     // 5. `.flip` bundle export + import roundtrip with UUIDv7 scope_id remapping
@@ -282,7 +296,10 @@ fn m3_secret_blocking_caps_inheritance_merge_cascade_and_bundle_roundtrip() {
         .resolve_host_ops_knowledge(&imported_hosts[0].id)
         .unwrap();
     assert_eq!(resolved2.role_summary, "Edge reverse proxies");
-    assert_eq!(resolved2.guardrails_text, "Primary ingress node — drain VIP first");
+    assert_eq!(
+        resolved2.guardrails_text,
+        "Primary ingress node — drain VIP first"
+    );
     assert_eq!(resolved2.services.len(), 3);
     assert_eq!(resolved2.log_paths.len(), 2);
     assert_eq!(resolved2.runbooks.len(), 1);
@@ -413,7 +430,11 @@ async fn m3_dedicated_knowledge_read_scope_and_visibility_boundaries() {
     store
         .update_mcp_client_scopes(
             &client.id,
-            &["hosts:read".into(), "sessions:read".into(), "knowledge:read".into()],
+            &[
+                "hosts:read".into(),
+                "sessions:read".into(),
+                "knowledge:read".into(),
+            ],
         )
         .unwrap();
     store
@@ -439,7 +460,11 @@ async fn m3_dedicated_knowledge_read_scope_and_visibility_boundaries() {
             }),
         })
         .await;
-    assert!(ok_tool.ok, "get_host_knowledge failed: {:?}", ok_tool.error_message);
+    assert!(
+        ok_tool.ok,
+        "get_host_knowledge failed: {:?}",
+        ok_tool.error_message
+    );
     assert_eq!(ok_tool.result.unwrap()["roleSummary"], "Dev API server");
 
     let ok_res = rt
@@ -449,8 +474,17 @@ async fn m3_dedicated_knowledge_read_scope_and_visibility_boundaries() {
             params: serde_json::json!({ "uri": format!("flip://knowledge/{}", dev_host.id) }),
         })
         .await;
-    assert!(ok_res.ok, "flip://knowledge failed: {:?}", ok_res.error_message);
-    assert!(ok_res.result.unwrap()["text"].as_str().unwrap().contains("Dev API server"));
+    assert!(
+        ok_res.ok,
+        "flip://knowledge failed: {:?}",
+        ok_res.error_message
+    );
+    assert!(
+        ok_res.result.unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .contains("Dev API server")
+    );
 
     // PROD host & unlisted dev host MUST remain denied!
     let prod_tool = rt

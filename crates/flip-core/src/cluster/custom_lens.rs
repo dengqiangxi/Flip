@@ -212,9 +212,7 @@ fn split_delimited_line(
             .collect(),
         CustomLensDelimiter::Custom => {
             let d = custom_delim.unwrap_or("|");
-            line.splitn(cap, d)
-                .map(|s| s.trim().to_string())
-                .collect()
+            line.splitn(cap, d).map(|s| s.trim().to_string()).collect()
         }
     }
 }
@@ -353,15 +351,11 @@ pub fn parse_single_host_with_custom_rule(
             let expected = columns.len();
             let mut rows = Vec::new();
             for line in lines.iter().skip(data_start).take(MAX_CUSTOM_ROWS_PER_HOST) {
-                let mut cells = split_delimited_line(
-                    line,
-                    delim,
-                    rule.custom_delimiter.as_deref(),
-                    expected,
-                )
-                .into_iter()
-                .map(|c| safe_cell(&c))
-                .collect::<Vec<_>>();
+                let mut cells =
+                    split_delimited_line(line, delim, rule.custom_delimiter.as_deref(), expected)
+                        .into_iter()
+                        .map(|c| safe_cell(&c))
+                        .collect::<Vec<_>>();
                 if cells.is_empty() {
                     continue;
                 }
@@ -480,7 +474,12 @@ pub fn test_custom_lens_rule(
         .collect();
     let anomaly_row_count = rows
         .iter()
-        .filter(|r| matches!(r.severity, StructuredRowSeverity::Warn | StructuredRowSeverity::Danger))
+        .filter(|r| {
+            matches!(
+                r.severity,
+                StructuredRowSeverity::Warn | StructuredRowSeverity::Danger
+            )
+        })
         .count();
 
     let table = StructuredTable {
@@ -501,7 +500,10 @@ pub fn test_custom_lens_rule(
         message: if command_matched {
             None
         } else {
-            Some("Parser matched sample output, but commandPattern did not match sampleCommand.".into())
+            Some(
+                "Parser matched sample output, but commandPattern did not match sampleCommand."
+                    .into(),
+            )
         },
     })
 }

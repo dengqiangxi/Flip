@@ -68,7 +68,11 @@ pub fn list_serial_ports(include_bluetooth: bool) -> Vec<SerialPortInfo> {
         if is_bt && !include_bluetooth {
             continue;
         }
-        let kind = if lower.contains("usbserial") || lower.contains("usbmodem") || lower.contains("ttyusb") || lower.contains("ttyacm") {
+        let kind = if lower.contains("usbserial")
+            || lower.contains("usbmodem")
+            || lower.contains("ttyusb")
+            || lower.contains("ttyacm")
+        {
             "usb"
         } else if is_bt {
             "bluetooth"
@@ -141,7 +145,9 @@ pub fn open_serial_port(req: &SerialConnectRequest) -> FlipResult<(std::fs::File
     };
     if fd < 0 {
         let err = std::io::Error::last_os_error();
-        return Err(FlipError::Pty(format!("failed to open serial port {path}: {err}")));
+        return Err(FlipError::Pty(format!(
+            "failed to open serial port {path}: {err}"
+        )));
     }
 
     // Clear O_NONBLOCK for clean blocking reads in dedicated background thread

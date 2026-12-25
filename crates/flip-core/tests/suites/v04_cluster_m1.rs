@@ -111,7 +111,8 @@ impl server::Handler for MockStatsSshHandler {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         let _ = session.channel_success(channel);
-        let payload = b"OS=Linux\nHN=prod-m1-node\nDISK=42\nLOAD=1.20\nCORES=4\nUP=12345\nMEM=2048/8192\n";
+        let payload =
+            b"OS=Linux\nHN=prod-m1-node\nDISK=42\nLOAD=1.20\nCORES=4\nUP=12345\nMEM=2048/8192\n";
         let _ = session.data(channel, payload.to_vec());
         let _ = session.exit_status_request(channel, 0);
         let _ = session.eof(channel);
@@ -148,17 +149,26 @@ impl server::Handler for MockStatsSshHandler {
 async fn start_mock_stats_ssh_server(dir: &Path) -> (u16, Arc<AtomicUsize>) {
     let key_path = dir.join("mock_m1_ed25519");
     let out = Command::new("/usr/bin/ssh-keygen")
-        .args(["-q", "-t", "ed25519", "-N", "", "-f", key_path.to_str().unwrap()])
+        .args([
+            "-q",
+            "-t",
+            "ed25519",
+            "-N",
+            "",
+            "-f",
+            key_path.to_str().unwrap(),
+        ])
         .output()
         .expect("ssh-keygen");
     assert!(out.status.success());
     let key = russh::keys::load_secret_key(&key_path, None).unwrap();
 
-    let mut config = server::Config::default();
-    config.auth_rejection_time = Duration::from_millis(5);
-    config.auth_rejection_time_initial = Some(Duration::from_millis(0));
-    config.keys.push(key);
-    let config = Arc::new(config);
+    let config = Arc::new(server::Config {
+        auth_rejection_time: Duration::from_millis(5),
+        auth_rejection_time_initial: Some(Duration::from_millis(0)),
+        keys: vec![key],
+        ..Default::default()
+    });
 
     let dial_count = Arc::new(AtomicUsize::new(0));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -249,7 +259,10 @@ async fn v4_m1_get_group_stats_ondemand_connect_4point_security_and_toctou_matri
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(matches!(req.detail, McpApprovalKind::ClientAuthorize { .. }));
+            assert!(matches!(
+                req.detail,
+                McpApprovalKind::ClientAuthorize { .. }
+            ));
             mcp_a.respond_approval(
                 &req.request_id,
                 McpApprovalDecision {
@@ -320,7 +333,11 @@ async fn v4_m1_get_group_stats_ondemand_connect_4point_security_and_toctou_matri
     store
         .update_mcp_client_scopes(
             &client_id,
-            &["hosts:read".into(), "sessions:read".into(), "sessions:write".into()],
+            &[
+                "hosts:read".into(),
+                "sessions:read".into(),
+                "sessions:write".into(),
+            ],
         )
         .unwrap();
 
@@ -655,7 +672,8 @@ async fn v4_m1_session_unlock_isolation_private_handle_exclusion_and_alt_screen_
     let frozen_sessions =
         FrozenTargetSet::from_sessions(&store, &sessions, &[sess_a.clone(), sess_b.clone()])
             .unwrap();
-    let frozen_host = FrozenTargetSet::from_hosts(&store, &[guarded_host.clone()]).unwrap();
+    let frozen_host =
+        FrozenTargetSet::from_hosts(&store, std::slice::from_ref(&guarded_host)).unwrap();
     let cmd_hash = sha256_hex_str("uptime");
 
     // sess_a allowed for HumanGui

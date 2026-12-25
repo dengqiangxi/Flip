@@ -14,7 +14,9 @@ use flip_core::mcp::control::{
 };
 use flip_core::mcp::runtime_diff::{PendingRuntimeDiff, RuntimeDiffStore};
 use flip_core::mcp::store::McpAuditQueryFilter;
-use flip_core::mcp::{ALL_MCP_SCOPES, McpCallerIdentity, TextPatchHunk, summarize_tool_params_allowlist};
+use flip_core::mcp::{
+    ALL_MCP_SCOPES, McpCallerIdentity, TextPatchHunk, summarize_tool_params_allowlist,
+};
 use flip_core::paths::FlipPaths;
 use flip_core::pf::PortForwardManager;
 use flip_core::session::SessionManager;
@@ -180,7 +182,11 @@ impl SftpServerHandler for MockSftpHandler {
     }
 
     async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Result<Attrs, Self::Error> {
-        let (path, _, _) = self.handles.get(&handle).cloned().ok_or(StatusCode::Failure)?;
+        let (path, _, _) = self
+            .handles
+            .get(&handle)
+            .cloned()
+            .ok_or(StatusCode::Failure)?;
         self.stat(id, path).await
     }
 
@@ -234,7 +240,11 @@ impl SftpServerHandler for MockSftpHandler {
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
-        let (path, _, _) = self.handles.get(&handle).cloned().ok_or(StatusCode::Failure)?;
+        let (path, _, _) = self
+            .handles
+            .get(&handle)
+            .cloned()
+            .ok_or(StatusCode::Failure)?;
         let st = self.fs.lock().unwrap();
         let f = st.files.get(&path).ok_or(StatusCode::NoSuchFile)?;
         let start = offset as usize;
@@ -255,7 +265,11 @@ impl SftpServerHandler for MockSftpHandler {
         offset: u64,
         data: Vec<u8>,
     ) -> Result<Status, Self::Error> {
-        let (path, _, _) = self.handles.get(&handle).cloned().ok_or(StatusCode::Failure)?;
+        let (path, _, _) = self
+            .handles
+            .get(&handle)
+            .cloned()
+            .ok_or(StatusCode::Failure)?;
         let mut st = self.fs.lock().unwrap();
         let mtime = st.tick();
         let f = st.files.get_mut(&path).ok_or(StatusCode::NoSuchFile)?;
@@ -504,8 +518,7 @@ async fn m2_dual_semaphores_out_of_order_approval_deny_all_and_priority() {
             })
             .await
             // Keep unused host_id out by testing connect_host / open_sftp below
-            .ok
-            || !host_id.is_empty()
+            .ok || !host_id.is_empty()
         }));
     }
     // Wait for those quick non-pending calls to settle, then trigger 4 REAL pending approvals via `open_sftp`
@@ -548,7 +561,11 @@ async fn m2_dual_semaphores_out_of_order_approval_deny_all_and_priority() {
     // Verify monotonic queue_seq + snapshot_version + priority classification (D1)
     let snap = fx.rt.list_pending_approvals();
     assert_eq!(snap.items.len(), 4);
-    assert!(snap.items.windows(2).all(|w| w[0].queue_seq < w[1].queue_seq));
+    assert!(
+        snap.items
+            .windows(2)
+            .all(|w| w[0].queue_seq < w[1].queue_seq)
+    );
     let high_count = snap
         .items
         .iter()
@@ -560,7 +577,10 @@ async fn m2_dual_semaphores_out_of_order_approval_deny_all_and_priority() {
         .filter(|r| r.priority == McpApprovalPriority::Normal)
         .count();
     assert_eq!(high_count, 1, "PROD request must be High priority");
-    assert_eq!(normal_count, 3, "Dev routine requests must be Normal priority");
+    assert_eq!(
+        normal_count, 3,
+        "Dev routine requests must be Normal priority"
+    );
 
     // P2-3: While 4 approvals sit pending, a 5th read-only `list_hosts` call MUST NOT block!
     let ro_resp = tokio::time::timeout(
@@ -588,7 +608,12 @@ async fn m2_dual_semaphores_out_of_order_approval_deny_all_and_priority() {
     let snap_after_one = fx.rt.list_pending_approvals();
     assert_eq!(snap_after_one.items.len(), 3);
     assert!(snap_after_one.snapshot_version > ver_before);
-    assert!(!snap_after_one.items.iter().any(|r| r.request_id == second_id));
+    assert!(
+        !snap_after_one
+            .items
+            .iter()
+            .any(|r| r.request_id == second_id)
+    );
 
     // Batch Deny All drains remaining 3 cleanly
     let denied_n = fx.rt.deny_all_pending_approvals();
@@ -712,7 +737,10 @@ async fn m2_allowlist_audit_redaction_runtime_diff_bounds_and_private_skeleton()
         );
     }
     assert!(diff_store.len() <= 3, "FIFO entry cap must be enforced");
-    assert!(diff_store.get("a1").is_none(), "oldest entry should be evicted");
+    assert!(
+        diff_store.get("a1").is_none(),
+        "oldest entry should be evicted"
+    );
     assert!(diff_store.get("a5").is_some(), "newest entry should remain");
 
     // 3. End-to-end MCP sftp_write_file on NON-PRIVATE vs PRIVATE SFTP session
@@ -744,7 +772,11 @@ async fn m2_allowlist_audit_redaction_runtime_diff_bounds_and_private_skeleton()
             }),
         })
         .await;
-    assert!(write_resp.ok, "sftp_write_file failed: {:?}", write_resp.error_message);
+    assert!(
+        write_resp.ok,
+        "sftp_write_file failed: {:?}",
+        write_resp.error_message
+    );
 
     let logs = fx
         .store
@@ -847,7 +879,11 @@ async fn m2_human_takeover_mcp_rollback_conflict_and_window_isolation() {
             }),
         })
         .await;
-    assert!(resp.ok, "broadcast_sftp_patch failed: {:?}", resp.error_message);
+    assert!(
+        resp.ok,
+        "broadcast_sftp_patch failed: {:?}",
+        resp.error_message
+    );
     let res = resp.result.unwrap();
     let rollback_id = res["rollbackId"]
         .as_str()
@@ -867,7 +903,10 @@ async fn m2_human_takeover_mcp_rollback_conflict_and_window_isolation() {
         })
         .unwrap();
     assert_eq!(patch_logs.len(), 1);
-    assert_eq!(patch_logs[0].rollback_id.as_deref(), Some(rollback_id.as_str()));
+    assert_eq!(
+        patch_logs[0].rollback_id.as_deref(),
+        Some(rollback_id.as_str())
+    );
     assert_eq!(patch_logs[0].execution_outcome, "succeeded");
     assert!(fx.rt.runtime_diffs().get(&patch_logs[0].id).is_some());
 
@@ -903,7 +942,10 @@ async fn m2_human_takeover_mcp_rollback_conflict_and_window_isolation() {
         )
         .await;
     assert!(mcp_try.is_err());
-    assert_eq!(mcp_try.unwrap_err().to_payload().code, "MCP_TAKEOVER_FORBIDDEN");
+    assert_eq!(
+        mcp_try.unwrap_err().to_payload().code,
+        "MCP_TAKEOVER_FORBIDDEN"
+    );
 
     // 3. Also create a GUI rollback in window "win-2" and verify window "main" CANNOT touch it
     //    either via `rollback_patch_batch` OR via `takeover_mcp_rollback`!
@@ -1060,8 +1102,5 @@ async fn m2_human_takeover_mcp_rollback_conflict_and_window_isolation() {
             client_name: "m2-agent".into(),
         })
     );
-    assert_eq!(
-        fs.lock().unwrap().get("/etc/nginx.conf").unwrap(),
-        original
-    );
+    assert_eq!(fs.lock().unwrap().get("/etc/nginx.conf").unwrap(), original);
 }

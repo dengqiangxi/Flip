@@ -189,7 +189,9 @@ pub struct ResolvedHostOpsKnowledge {
 
 /// Normalize, validate capacity ceilings (32 KiB / 50 items per array), and block any suspected
 /// credentials using `crate::redact::redact_text` BEFORE persistence (P2-6).
-pub fn validate_and_normalize_ops_knowledge(input: &OpsKnowledgeInput) -> FlipResult<OpsKnowledgeInput> {
+pub fn validate_and_normalize_ops_knowledge(
+    input: &OpsKnowledgeInput,
+) -> FlipResult<OpsKnowledgeInput> {
     let scope_id = input.scope_id.trim().to_string();
     if scope_id.is_empty() {
         return Err(FlipError::InvalidArgument(
@@ -446,12 +448,12 @@ impl Store {
             }
         }
 
-        let services_json = serde_json::to_string(&norm.services)
-            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let services_json =
+            serde_json::to_string(&norm.services).map_err(|e| FlipError::Storage(e.to_string()))?;
         let log_paths_json = serde_json::to_string(&norm.log_paths)
             .map_err(|e| FlipError::Storage(e.to_string()))?;
-        let runbooks_json = serde_json::to_string(&norm.runbooks)
-            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let runbooks_json =
+            serde_json::to_string(&norm.runbooks).map_err(|e| FlipError::Storage(e.to_string()))?;
         let now = now_iso_utc();
         let new_id = new_uuid_v7();
 
@@ -507,7 +509,10 @@ impl Store {
     /// - `services`: keyed by `(name.to_lowercase(), kind.to_lowercase())`
     /// - `log_paths`: keyed by `path`
     /// - `runbooks`: keyed by `title`
-    pub fn resolve_host_ops_knowledge(&self, host_id: &str) -> FlipResult<ResolvedHostOpsKnowledge> {
+    pub fn resolve_host_ops_knowledge(
+        &self,
+        host_id: &str,
+    ) -> FlipResult<ResolvedHostOpsKnowledge> {
         let host = self.get_host(host_id)?;
         let groups: BTreeMap<String, GroupRecord> = self
             .list_groups()?

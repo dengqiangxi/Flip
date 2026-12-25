@@ -145,13 +145,7 @@ impl server::Handler for MockFaultSshHandler {
         } else if cmd == "exit_signal_kill" {
             let _ = session.channel_success(channel);
             let _ = session.extended_data(channel, 1, b"oom killed\n".to_vec());
-            let _ = session.exit_signal_request(
-                channel,
-                Sig::KILL,
-                false,
-                "Killed by OOM".into(),
-                "en".into(),
-            );
+            let _ = session.exit_signal_request(channel, Sig::KILL, false, "Killed by OOM", "en");
             let _ = session.eof(channel);
             let _ = session.close(channel);
         } else if cmd == "drop_after_success" {
@@ -260,17 +254,26 @@ async fn start_fault_ssh_server(
 ) -> (u16, Arc<AtomicUsize>, Arc<Mutex<Vec<u8>>>) {
     let key_path = dir.join(format!("mock_{tag}_ed25519"));
     let out = Command::new("/usr/bin/ssh-keygen")
-        .args(["-q", "-t", "ed25519", "-N", "", "-f", key_path.to_str().unwrap()])
+        .args([
+            "-q",
+            "-t",
+            "ed25519",
+            "-N",
+            "",
+            "-f",
+            key_path.to_str().unwrap(),
+        ])
         .output()
         .expect("ssh-keygen");
     assert!(out.status.success());
     let key = russh::keys::load_secret_key(&key_path, None).unwrap();
 
-    let mut config = server::Config::default();
-    config.auth_rejection_time = Duration::from_millis(5);
-    config.auth_rejection_time_initial = Some(Duration::from_millis(0));
-    config.keys.push(key);
-    let config = Arc::new(config);
+    let config = Arc::new(server::Config {
+        auth_rejection_time: Duration::from_millis(5),
+        auth_rejection_time_initial: Some(Duration::from_millis(0)),
+        keys: vec![key],
+        ..Default::default()
+    });
 
     let exec_invocations = Arc::new(AtomicUsize::new(0));
     let pty_received = Arc::new(Mutex::new(Vec::new()));
@@ -288,7 +291,12 @@ async fn start_fault_ssh_server(
     (port, exec_invocations, pty_received)
 }
 
-fn save_test_host(store: &Store, label: &str, port: u16, env: HostEnvironment) -> flip_core::store::entities::HostRecord {
+fn save_test_host(
+    store: &Store,
+    label: &str,
+    port: u16,
+    env: HostEnvironment,
+) -> flip_core::store::entities::HostRecord {
     store
         .save_host(&HostInput {
             label: label.into(),
@@ -307,7 +315,11 @@ fn save_test_host(store: &Store, label: &str, port: u16, env: HostEnvironment) -
         .unwrap()
 }
 
-async fn open_running_ssh(sessions: &Arc<SessionManager>, store: &Arc<Store>, host_id: &str) -> String {
+async fn open_running_ssh(
+    sessions: &Arc<SessionManager>,
+    store: &Arc<Store>,
+    host_id: &str,
+) -> String {
     let info = sessions
         .create_ssh_session(
             Arc::clone(store),
@@ -369,7 +381,7 @@ async fn v4_m2_exec_state_machine_fault_injection_pty_guard_and_cancel() {
                         exec_mode: mode,
                         allow_pty_fallback: mode == ClusterExecMode::Auto,
                         on_demand_connect: true,
-                accept_new_host_keys: false,
+                        accept_new_host_keys: false,
                         strategy: ClusterStrategy::Parallel,
                         fail_fast: false,
                         max_concurrency: 4,
@@ -387,7 +399,12 @@ async fn v4_m2_exec_state_machine_fault_injection_pty_guard_and_cancel() {
 
     // 1. RFC 4254 §5.3: EOF arrives BEFORE ExitStatus -> runner MUST keep waiting and return Succeeded
     fault_invocations.store(0, Ordering::SeqCst);
-    let out1 = run_one("eof_then_exit", ClusterExecMode::ExecOnly, Duration::from_secs(3)).await;
+    let out1 = run_one(
+        "eof_then_exit",
+        ClusterExecMode::ExecOnly,
+        Duration::from_secs(3),
+    )
+    .await;
     assert_eq!(out1.report.results[0].status, ClusterHostStatus::Succeeded);
     assert_eq!(out1.report.results[0].exit_code, Some(0));
     assert_eq!(out1.report.results[0].stdout, "hello-stdout");
@@ -510,7 +527,8 @@ async fn v4_m2_exec_state_machine_fault_injection_pty_guard_and_cancel() {
         sessions.is_pty_idle_for_auto_fallback(&idle_sid),
         "OSC 133;A shell should be recognized as idle"
     );
-    let frozen_i = Arc::new(FrozenTargetSet::from_hosts(&store, &[idle_host.clone()]).unwrap());
+    let frozen_i =
+        Arc::new(FrozenTargetSet::from_hosts(&store, std::slice::from_ref(&idle_host)).unwrap());
     let out_i_ok = cluster
         .run_task(
             Arc::clone(&store),
@@ -540,7 +558,10 @@ async fn v4_m2_exec_state_machine_fault_injection_pty_guard_and_cancel() {
             None,
         )
         .await;
-    assert_eq!(out_i_ok.report.results[0].status, ClusterHostStatus::Succeeded);
+    assert_eq!(
+        out_i_ok.report.results[0].status,
+        ClusterHostStatus::Succeeded
+    );
     assert_eq!(
         out_i_ok.report.results[0].channel_used,
         ClusterChannelUsed::Pty
@@ -715,16 +736,26 @@ async fn v4_m2_pre_redaction_compare_boundary_redaction_split_consensus_canary_a
         .await;
     // Neither display output may leak any secret characters across the 28-byte cut!
     for r in &out_sec.report.results {
-        assert!(!r.stdout.contains("sk-aaaa"), "secret A leaked: {:?}", r.stdout);
-        assert!(!r.stdout.contains("sk-bbbb"), "secret B leaked: {:?}", r.stdout);
+        assert!(
+            !r.stdout.contains("sk-aaaa"),
+            "secret A leaked: {:?}",
+            r.stdout
+        );
+        assert!(
+            !r.stdout.contains("sk-bbbb"),
+            "secret B leaked: {:?}",
+            r.stdout
+        );
     }
     // Pre-redaction comparison MUST keep them in 2 separate groups (never falsely identical!)
     assert!(!out_sec.report.summary.all_identical);
     assert_eq!(out_sec.output_groups.len(), 2);
 
     // 2. 2-vs-2 equal split -> consensus == Split, outliers MUST be empty!
-    let (p_v1, _, _) = start_fault_ssh_server(&dir.0, "v1", ServerMode::StaticOutput("v1.0\n")).await;
-    let (p_v2, _, _) = start_fault_ssh_server(&dir.0, "v2", ServerMode::StaticOutput("v2.0\n")).await;
+    let (p_v1, _, _) =
+        start_fault_ssh_server(&dir.0, "v1", ServerMode::StaticOutput("v1.0\n")).await;
+    let (p_v2, _, _) =
+        start_fault_ssh_server(&dir.0, "v2", ServerMode::StaticOutput("v2.0\n")).await;
     let hosts_4 = vec![
         save_test_host(&store, "node-01", p_v1, HostEnvironment::Dev),
         save_test_host(&store, "node-02", p_v1, HostEnvironment::Dev),
@@ -877,7 +908,10 @@ async fn v4_m2_pre_redaction_compare_boundary_redaction_split_consensus_canary_a
         )
         .await;
     tighten_task.await.unwrap();
-    assert_eq!(out_ser.report.results[0].status, ClusterHostStatus::Succeeded);
+    assert_eq!(
+        out_ser.report.results[0].status,
+        ClusterHostStatus::Succeeded
+    );
     assert_eq!(
         out_ser.report.results[1].status,
         ClusterHostStatus::BlockedByPolicy

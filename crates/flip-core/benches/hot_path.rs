@@ -31,11 +31,8 @@ fn bench_osc_tracker(c: &mut Criterion) {
     }
     group.throughput(Throughput::Bytes(payload.len() as u64));
     group.bench_function("feed_44kib_plain_logs", |b| {
-        let mut tracker = CoreOscTracker::new(
-            "bench-sess".into(),
-            None,
-            ShellIntegrationStatus::Active,
-        );
+        let mut tracker =
+            CoreOscTracker::new("bench-sess".into(), None, ShellIntegrationStatus::Active);
         b.iter(|| {
             black_box(tracker.feed(black_box(&payload)));
         });

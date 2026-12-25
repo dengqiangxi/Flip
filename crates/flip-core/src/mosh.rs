@@ -67,7 +67,11 @@ pub fn find_mosh_binary(explicit: Option<&str>) -> Option<PathBuf> {
             }
         }
     }
-    for cand in ["/opt/homebrew/bin/mosh", "/usr/local/bin/mosh", "/usr/bin/mosh"] {
+    for cand in [
+        "/opt/homebrew/bin/mosh",
+        "/usr/local/bin/mosh",
+        "/usr/bin/mosh",
+    ] {
         let p = PathBuf::from(cand);
         if p.is_file() {
             return Some(p);
@@ -107,8 +111,9 @@ pub fn check_mosh_availability(custom_binary: Option<&str>) -> MoshAvailability 
 /// POSIX single-quote escaping for safely embedding paths/flags inside `mosh --ssh="..."`.
 pub fn posix_shell_quote(s: &str) -> String {
     if !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b':' | b'=' | b'@'))
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b':' | b'=' | b'@')
+        })
     {
         return s.to_string();
     }
@@ -118,15 +123,17 @@ pub fn posix_shell_quote(s: &str) -> String {
 pub fn validate_port_range(raw: &str) -> FlipResult<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(FlipError::InvalidArgument("mosh port range cannot be empty".into()));
+        return Err(FlipError::InvalidArgument(
+            "mosh port range cannot be empty".into(),
+        ));
     }
     if let Some((a, b)) = trimmed.split_once(':') {
-        let start: u16 = a
-            .parse()
-            .map_err(|_| FlipError::InvalidArgument(format!("invalid mosh port range: {trimmed}")))?;
-        let end: u16 = b
-            .parse()
-            .map_err(|_| FlipError::InvalidArgument(format!("invalid mosh port range: {trimmed}")))?;
+        let start: u16 = a.parse().map_err(|_| {
+            FlipError::InvalidArgument(format!("invalid mosh port range: {trimmed}"))
+        })?;
+        let end: u16 = b.parse().map_err(|_| {
+            FlipError::InvalidArgument(format!("invalid mosh port range: {trimmed}"))
+        })?;
         if start == 0 || end < start {
             return Err(FlipError::InvalidArgument(format!(
                 "invalid mosh port range {start}:{end}"
@@ -138,13 +145,18 @@ pub fn validate_port_range(raw: &str) -> FlipResult<String> {
             .parse()
             .map_err(|_| FlipError::InvalidArgument(format!("invalid mosh UDP port: {trimmed}")))?;
         if port == 0 {
-            return Err(FlipError::InvalidArgument("mosh UDP port must be > 0".into()));
+            return Err(FlipError::InvalidArgument(
+                "mosh UDP port must be > 0".into(),
+            ));
         }
         Ok(port.to_string())
     }
 }
 
-pub fn build_mosh_launch_spec(store: &Store, req: &MoshConnectRequest) -> FlipResult<MoshLaunchSpec> {
+pub fn build_mosh_launch_spec(
+    store: &Store,
+    req: &MoshConnectRequest,
+) -> FlipResult<MoshLaunchSpec> {
     let merged = store.resolve_merged_host_config(&req.host_id)?;
     let host_mosh = merged.mosh.clone().unwrap_or_default();
 
@@ -261,8 +273,14 @@ mod tests {
 
     #[test]
     fn posix_shell_quote_escapes_spaces_and_single_quotes() {
-        assert_eq!(posix_shell_quote("/Users/me/.ssh/id_ed25519"), "/Users/me/.ssh/id_ed25519");
-        assert_eq!(posix_shell_quote("/Users/my key/id's"), "'/Users/my key/id'\\''s'");
+        assert_eq!(
+            posix_shell_quote("/Users/me/.ssh/id_ed25519"),
+            "/Users/me/.ssh/id_ed25519"
+        );
+        assert_eq!(
+            posix_shell_quote("/Users/my key/id's"),
+            "'/Users/my key/id'\\''s'"
+        );
     }
 
     #[test]

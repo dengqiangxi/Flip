@@ -154,9 +154,7 @@ async fn async_encrypted_recording_preserves_fifo_integrity_random_seek_and_sha2
     tokio::time::sleep(Duration::from_millis(5)).await;
     async_rec.try_record_input(b"echo hello\r", false, false);
     async_rec.try_record_resize(132, 43);
-    async_rec
-        .update_cwd("/srv/app".to_string(), None)
-        .await;
+    async_rec.update_cwd("/srv/app".to_string(), None).await;
     async_rec
         .record_command_marker(
             CommandBlock {
@@ -196,10 +194,19 @@ async fn async_encrypted_recording_preserves_fifo_integrity_random_seek_and_sha2
     assert_eq!(meta.checksum.as_deref(), Some(actual_sha.as_str()));
 
     // 5. Full round-trip decryption & FIFO ordering check
-    let full = read_session_log_events(&store, &paths.data_dir, &meta.id, None, None, None).unwrap();
+    let full =
+        read_session_log_events(&store, &paths.data_dir, &meta.id, None, None, None).unwrap();
     assert!(!full.incomplete, "finalized recording must have is_final=1");
-    assert!(full.events.iter().any(|e| e.kind == "i" && e.data == "echo hello\r"));
-    assert!(full.events.iter().any(|e| e.kind == "r" && e.data == "132x43"));
+    assert!(
+        full.events
+            .iter()
+            .any(|e| e.kind == "i" && e.data == "echo hello\r")
+    );
+    assert!(
+        full.events
+            .iter()
+            .any(|e| e.kind == "r" && e.data == "132x43")
+    );
     assert!(
         full.events
             .iter()
@@ -210,7 +217,12 @@ async fn async_encrypted_recording_preserves_fifo_integrity_random_seek_and_sha2
             .iter()
             .any(|e| e.kind == "o" && e.data.contains("final-tail-output"))
     );
-    assert_eq!(full.events.last().map(|e| (e.kind.as_str(), e.data.as_str())), Some(("x", "0")));
+    assert_eq!(
+        full.events
+            .last()
+            .map(|e| (e.kind.as_str(), e.data.as_str())),
+        Some(("x", "0"))
+    );
     // Verify FIFO: input -> resize -> marker -> final-tail-output -> exit
     let pos_in = full.events.iter().position(|e| e.kind == "i").unwrap();
     let pos_rz = full.events.iter().position(|e| e.kind == "r").unwrap();
@@ -271,8 +283,12 @@ async fn async_encrypted_recording_preserves_fifo_integrity_random_seek_and_sha2
 
     // Truncate back to just before the marker frame so `is_final=1` is missing
     fs::write(&file_path, &orig_bytes[..marker_idx.file_offset as usize]).unwrap();
-    let trunc = read_session_log_events(&store, &paths.data_dir, &meta.id, None, None, None).unwrap();
-    assert!(trunc.incomplete, "missing is_final=1 frame must be flagged as incomplete");
+    let trunc =
+        read_session_log_events(&store, &paths.data_dir, &meta.id, None, None, None).unwrap();
+    assert!(
+        trunc.incomplete,
+        "missing is_final=1 frame must be flagged as incomplete"
+    );
 }
 
 /// Regression test: SSH secret prompt suppression must remain exact across the async worker
@@ -308,7 +324,8 @@ async fn async_recorder_preserves_ssh_secret_prompt_suppression() {
     async_rec.try_record_input(b"whoami\r", false, true);
 
     let meta = async_rec.finish_async(Some(0), None).await.unwrap();
-    let decoded = read_session_log_events(&store, &paths.data_dir, &meta.id, None, None, None).unwrap();
+    let decoded =
+        read_session_log_events(&store, &paths.data_dir, &meta.id, None, None, None).unwrap();
     assert!(
         !decoded
             .events
@@ -355,7 +372,11 @@ async fn stop_recording_and_private_mode_delete_leave_no_orphans_after_output_bu
     mgr.send_input(&s1.session_id, b"seq 1 500\n".to_vec())
         .unwrap();
     tokio::time::sleep(Duration::from_millis(120)).await;
-    let stopped = mgr.stop_recording_async(&s1.session_id).await.unwrap().unwrap();
+    let stopped = mgr
+        .stop_recording_async(&s1.session_id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(stopped.status, "completed");
     assert!(stopped.checksum.is_some());
     let s1_decoded =
@@ -443,8 +464,16 @@ fn recorder_backlog_preserves_short_bursts_and_reports_overflow() {
             let (release, held) = std::sync::mpsc::channel();
             let blocker = tokio::task::spawn_blocking(move || held.recv().ok());
             let rec = SessionRecorder::start(
-                Arc::clone(&store), &paths.data_dir, "burst", "burst", 80, 24, true, true,
-            ).unwrap();
+                Arc::clone(&store),
+                &paths.data_dir,
+                "burst",
+                "burst",
+                80,
+                24,
+                true,
+                true,
+            )
+            .unwrap();
             let worker = AsyncSessionRecorder::with_capacity(rec, 1);
             worker.record_output(b"ready".to_vec(), false, None).await;
             worker.try_record_input(b"first", false, false);
@@ -460,15 +489,35 @@ fn recorder_backlog_preserves_short_bursts_and_reports_overflow() {
             blocker.await.unwrap();
             let meta = worker.finish_async(None, None).await.unwrap();
             assert_eq!(worker.dropped_events() > 0, overflow);
-            assert_eq!(meta.status, if overflow { "incomplete" } else { "completed" });
-            let replay = read_session_log_events(
-                &store, &paths.data_dir, &meta.id, None, None, None,
-            ).unwrap();
+            assert_eq!(
+                meta.status,
+                if overflow { "incomplete" } else { "completed" }
+            );
+            let replay =
+                read_session_log_events(&store, &paths.data_dir, &meta.id, None, None, None)
+                    .unwrap();
             assert_eq!(replay.incomplete, overflow);
-            assert_eq!(read_session_log_index(&store, &paths.data_dir, &meta.id).unwrap().incomplete, overflow);
-            let events: Vec<_> = replay.events.iter().take(4)
-                .map(|e| (e.kind.as_str(), e.data.as_str())).collect();
-            assert_eq!(events, [("o", "ready"), ("i", "first"), ("r", "132x40"), ("i", "second")]);
+            assert_eq!(
+                read_session_log_index(&store, &paths.data_dir, &meta.id)
+                    .unwrap()
+                    .incomplete,
+                overflow
+            );
+            let events: Vec<_> = replay
+                .events
+                .iter()
+                .take(4)
+                .map(|e| (e.kind.as_str(), e.data.as_str()))
+                .collect();
+            assert_eq!(
+                events,
+                [
+                    ("o", "ready"),
+                    ("i", "first"),
+                    ("r", "132x40"),
+                    ("i", "second")
+                ]
+            );
         }
     });
 }
@@ -479,14 +528,22 @@ async fn shutdown_drains_active_and_previously_closed_recordings() {
     let paths = FlipPaths::from_data_dir(tmp.0.clone());
     let store = Arc::new(Store::open(&paths, Arc::new(InMemoryKeychain::default())).unwrap());
     let mgr = SessionManager::new();
-    mgr.configure_shell_integration(Arc::clone(&store), &paths.data_dir).unwrap();
+    mgr.configure_shell_integration(Arc::clone(&store), &paths.data_dir)
+        .unwrap();
     let mut ids = Vec::new();
     for _ in 0..2 {
-        let info = mgr.create_local_session(LocalPtyOptions {
-            shell: Some("/bin/sh".into()), cols: 80, rows: 24, ..Default::default()
-        }).unwrap();
-        mgr.start_recording(&info.session_id, Some(true), Some(true)).unwrap();
-        mgr.send_input(&info.session_id, b"echo tail\n".to_vec()).unwrap();
+        let info = mgr
+            .create_local_session(LocalPtyOptions {
+                shell: Some("/bin/sh".into()),
+                cols: 80,
+                rows: 24,
+                ..Default::default()
+            })
+            .unwrap();
+        mgr.start_recording(&info.session_id, Some(true), Some(true))
+            .unwrap();
+        mgr.send_input(&info.session_id, b"echo tail\n".to_vec())
+            .unwrap();
         ids.push(info.session_id);
     }
     mgr.close_session(&ids[0]).unwrap();
@@ -496,9 +553,15 @@ async fn shutdown_drains_active_and_previously_closed_recordings() {
     for log in logs {
         assert_eq!(log.status, "completed");
         assert!(log.checksum.is_some());
-        let replay = read_session_log_events(&store, &paths.data_dir, &log.id, None, None, None).unwrap();
+        let replay =
+            read_session_log_events(&store, &paths.data_dir, &log.id, None, None, None).unwrap();
         assert!(!replay.incomplete);
-        assert!(replay.events.iter().any(|event| event.kind == "i" && event.data.contains("echo tail")));
+        assert!(
+            replay
+                .events
+                .iter()
+                .any(|event| event.kind == "i" && event.data.contains("echo tail"))
+        );
     }
 }
 
@@ -528,7 +591,10 @@ async fn shell_persistence_worker_records_command_history_off_tokio_and_skips_pr
         .unwrap();
     let dl_init = tokio::time::Instant::now() + Duration::from_secs(6);
     while tokio::time::Instant::now() < dl_init {
-        if mgr.get_session(&normal.session_id).unwrap().shell_integration_status
+        if mgr
+            .get_session(&normal.session_id)
+            .unwrap()
+            .shell_integration_status
             == ShellIntegrationStatus::Active
         {
             break;
@@ -588,7 +654,10 @@ async fn shell_persistence_worker_records_command_history_off_tokio_and_skips_pr
         }
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
-    assert!(captured, "expected normal session OSC command block to be captured");
+    assert!(
+        captured,
+        "expected normal session OSC command block to be captured"
+    );
     tokio::time::sleep(Duration::from_millis(120)).await;
 
     // Flush the bounded background persistence worker deterministically
@@ -598,7 +667,9 @@ async fn shell_persistence_worker_records_command_history_off_tokio_and_skips_pr
         .search_command_history(Some(&marker_normal), None, 10)
         .unwrap();
     assert!(
-        found_normal.iter().any(|h| h.command.contains(&marker_normal)),
+        found_normal
+            .iter()
+            .any(|h| h.command.contains(&marker_normal)),
         "background shell persistence worker must persist normal command to SQLite FTS5"
     );
 

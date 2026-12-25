@@ -7,8 +7,8 @@ mod tray;
 
 use std::collections::HashSet;
 use std::fs::OpenOptions;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use flip_core::cli::{CliOutcome, default_keychain_backend, try_dispatch_early};
@@ -19,8 +19,8 @@ use flip_core::recording::{enforce_recording_retention, recover_orphaned_recordi
 use flip_core::recovery::{RecoveryOrchestrator, RecoveryTrigger};
 use flip_core::session::{SessionManager, SessionState};
 use flip_core::sftp::SftpManager;
-use flip_core::store::settings::WindowGeometry;
 use flip_core::store::Store;
+use flip_core::store::settings::WindowGeometry;
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize, RunEvent, WindowEvent};
 use tracing_subscriber::EnvFilter;
@@ -267,7 +267,10 @@ fn main() {
     if let Ok(rec_count) = recover_orphaned_recordings(&store, &paths.data_dir)
         && rec_count > 0
     {
-        tracing::info!(recovered = rec_count, "marked orphaned recordings as incomplete");
+        tracing::info!(
+            recovered = rec_count,
+            "marked orphaned recordings as incomplete"
+        );
     }
     if let Ok(cfg) = store.get_settings() {
         let _ = enforce_recording_retention(&store, &paths.data_dir, &cfg.recording);
@@ -1214,35 +1217,31 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("failed to build flip Tauri application");
 
-    app.run(|app_handle, event| {
-        match event {
-            #[cfg(target_os = "macos")]
-            RunEvent::Reopen {
-                has_visible_windows,
-                ..
-            } => {
-                if !has_visible_windows
-                    && let Some(win) = app_handle.get_webview_window("main")
-                {
-                    let _ = win.unminimize();
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                }
+    app.run(|app_handle, event| match event {
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen {
+            has_visible_windows,
+            ..
+        } => {
+            if !has_visible_windows && let Some(win) = app_handle.get_webview_window("main") {
+                let _ = win.unminimize();
+                let _ = win.show();
+                let _ = win.set_focus();
             }
-            RunEvent::Exit => {
-                let state = app_handle.state::<AppState>();
-                state.media_previews.clear();
-                state.mcp.stop_control_server();
-                tauri::async_runtime::block_on(async {
-                    flip_core::mcp::client::shutdown_mcp_client_pool().await;
-                    if state.sessions.shutdown().await.is_err() {
-                        tracing::error!("failed to drain command history on exit");
-                    }
-                    state.sftp.close_all();
-                    state.pf.stop_all().await;
-                });
-            }
-            _ => {}
         }
+        RunEvent::Exit => {
+            let state = app_handle.state::<AppState>();
+            state.media_previews.clear();
+            state.mcp.stop_control_server();
+            tauri::async_runtime::block_on(async {
+                flip_core::mcp::client::shutdown_mcp_client_pool().await;
+                if state.sessions.shutdown().await.is_err() {
+                    tracing::error!("failed to drain command history on exit");
+                }
+                state.sftp.close_all();
+                state.pf.stop_all().await;
+            });
+        }
+        _ => {}
     });
 }

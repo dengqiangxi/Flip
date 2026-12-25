@@ -50,7 +50,13 @@ pub fn aead_encrypt(key: &[u8; 32], aad: &[u8], plaintext: &[u8]) -> FlipResult<
     let nonce_bytes = random_bytes::<NONCE_LEN>()?;
     let nonce = XNonce::from(nonce_bytes);
     let ct = cipher
-        .encrypt(&nonce, Payload { msg: plaintext, aad })
+        .encrypt(
+            &nonce,
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
         .map_err(|_| FlipError::Crypto("XChaCha20-Poly1305 encryption failed".into()))?;
     let mut out = Vec::with_capacity(1 + NONCE_LEN + ct.len());
     out.push(ENVELOPE_VERSION);
@@ -75,7 +81,9 @@ pub fn aead_decrypt(key: &[u8; 32], aad: &[u8], blob: &[u8]) -> FlipResult<Zeroi
                 aad,
             },
         )
-        .map_err(|_| FlipError::Crypto("AEAD authentication failed (wrong key or tampered AAD)".into()))?;
+        .map_err(|_| {
+            FlipError::Crypto("AEAD authentication failed (wrong key or tampered AAD)".into())
+        })?;
     Ok(Zeroizing::new(pt))
 }
 
@@ -145,7 +153,11 @@ pub fn derive_kek_from_passphrase(
 }
 
 /// HKDF-SHA256 domain-separated key derivation (used for sidecar / export key separation).
-pub fn hkdf_derive_32(ikm: &[u8], salt: &[u8], domain_info: &[u8]) -> FlipResult<Zeroizing<[u8; 32]>> {
+pub fn hkdf_derive_32(
+    ikm: &[u8],
+    salt: &[u8],
+    domain_info: &[u8],
+) -> FlipResult<Zeroizing<[u8; 32]>> {
     let hk = Hkdf::<Sha256>::new(Some(salt), ikm);
     let mut okm = Zeroizing::new([0u8; 32]);
     hk.expand(domain_info, &mut *okm)
@@ -160,7 +172,8 @@ mod tests {
     #[test]
     fn field_aad_blocks_cross_row_and_cross_column_transplant() {
         let dek = random_key32().unwrap();
-        let ct = encrypt_db_field(&dek, "identities", "row-1", "password_enc", b"top-secret").unwrap();
+        let ct =
+            encrypt_db_field(&dek, "identities", "row-1", "password_enc", b"top-secret").unwrap();
         assert_eq!(
             decrypt_db_field(&dek, "identities", "row-1", "password_enc", &ct)
                 .unwrap()

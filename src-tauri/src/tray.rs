@@ -112,7 +112,9 @@ pub fn sync_tray(app: &AppHandle) {
         .get_settings()
         .map(|s| s.terminal.keep_alive_in_tray)
         .unwrap_or(false);
-    state.keep_alive_in_tray.store(keep_alive, Ordering::Relaxed);
+    state
+        .keep_alive_in_tray
+        .store(keep_alive, Ordering::Relaxed);
 
     if !keep_alive {
         let _ = app.remove_tray_by_id(TRAY_ID);
@@ -121,10 +123,8 @@ pub fn sync_tray(app: &AppHandle) {
 
     let (active_ssh, active_tunnels) = count_active_protected_work(&state);
     let pending_approvals = state.mcp.list_pending_approvals().items.len();
-    let favorites: Vec<(String, String)> = state
-        .store
-        .list_favorite_host_labels()
-        .unwrap_or_default();
+    let favorites: Vec<(String, String)> =
+        state.store.list_favorite_host_labels().unwrap_or_default();
 
     let Ok(menu) = build_tray_menu(
         app,
@@ -167,11 +167,8 @@ pub fn sync_tray(app: &AppHandle) {
                 let _ = app_handle.emit_to("main", "menu_action", "open_ai_ops");
             } else if let Some(host_id) = id.strip_prefix("tray_connect_host:") {
                 show_main_window_now(app_handle);
-                let _ = app_handle.emit_to(
-                    "main",
-                    "menu_action",
-                    format!("connect_host:{host_id}"),
-                );
+                let _ =
+                    app_handle.emit_to("main", "menu_action", format!("connect_host:{host_id}"));
             } else if id == "tray_quit" {
                 handle_request_quit(app_handle);
             }
@@ -204,9 +201,7 @@ pub fn refresh_tray_if_enabled(app: &AppHandle) {
     let app_clone = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-        if seq_counter.load(Ordering::Acquire) != seq
-            || !keep_alive_flag.load(Ordering::Relaxed)
-        {
+        if seq_counter.load(Ordering::Acquire) != seq || !keep_alive_flag.load(Ordering::Relaxed) {
             return;
         }
         let app_for_main = app_clone.clone();

@@ -806,10 +806,22 @@ pub fn builtin_themes() -> Vec<ThemeDefinition> {
                 term_cursor: "#38bdf8".into(),
                 term_selection: "rgba(56, 189, 248, 0.24)".into(),
                 ansi: [
-                    "#18181b".into(), "#f43f5e".into(), "#34d399".into(), "#f59e0b".into(),
-                    "#38bdf8".into(), "#a78bfa".into(), "#2dd4bf".into(), "#d4d4d8".into(),
-                    "#52525b".into(), "#fb7185".into(), "#6ee7b7".into(), "#fbbf24".into(),
-                    "#7dd3fc".into(), "#c4b5fd".into(), "#5eead4".into(), "#fafafa".into(),
+                    "#18181b".into(),
+                    "#f43f5e".into(),
+                    "#34d399".into(),
+                    "#f59e0b".into(),
+                    "#38bdf8".into(),
+                    "#a78bfa".into(),
+                    "#2dd4bf".into(),
+                    "#d4d4d8".into(),
+                    "#52525b".into(),
+                    "#fb7185".into(),
+                    "#6ee7b7".into(),
+                    "#fbbf24".into(),
+                    "#7dd3fc".into(),
+                    "#c4b5fd".into(),
+                    "#5eead4".into(),
+                    "#fafafa".into(),
                 ],
             },
         },
@@ -831,10 +843,22 @@ pub fn builtin_themes() -> Vec<ThemeDefinition> {
                 term_cursor: "#0284c7".into(),
                 term_selection: "rgba(2, 132, 199, 0.18)".into(),
                 ansi: [
-                    "#18181b".into(), "#e11d48".into(), "#059669".into(), "#d97706".into(),
-                    "#0284c7".into(), "#7c3aed".into(), "#0d9488".into(), "#52525b".into(),
-                    "#71717a".into(), "#f43f5e".into(), "#10b981".into(), "#f59e0b".into(),
-                    "#0ea5e9".into(), "#8b5cf6".into(), "#14b8a6".into(), "#27272a".into(),
+                    "#18181b".into(),
+                    "#e11d48".into(),
+                    "#059669".into(),
+                    "#d97706".into(),
+                    "#0284c7".into(),
+                    "#7c3aed".into(),
+                    "#0d9488".into(),
+                    "#52525b".into(),
+                    "#71717a".into(),
+                    "#f43f5e".into(),
+                    "#10b981".into(),
+                    "#f59e0b".into(),
+                    "#0ea5e9".into(),
+                    "#8b5cf6".into(),
+                    "#14b8a6".into(),
+                    "#27272a".into(),
                 ],
             },
         },
@@ -856,10 +880,22 @@ pub fn builtin_themes() -> Vec<ThemeDefinition> {
                 term_cursor: "#7dd3fc".into(),
                 term_selection: "rgba(125, 211, 252, 0.24)".into(),
                 ansi: [
-                    "#1e293b".into(), "#fb7185".into(), "#34d399".into(), "#fbbf24".into(),
-                    "#7dd3fc".into(), "#c4b5fd".into(), "#5eead4".into(), "#cbd5e1".into(),
-                    "#64748b".into(), "#fda4af".into(), "#6ee7b7".into(), "#fde68a".into(),
-                    "#bae6fd".into(), "#ddd6fe".into(), "#99f6e4".into(), "#f8fafc".into(),
+                    "#1e293b".into(),
+                    "#fb7185".into(),
+                    "#34d399".into(),
+                    "#fbbf24".into(),
+                    "#7dd3fc".into(),
+                    "#c4b5fd".into(),
+                    "#5eead4".into(),
+                    "#cbd5e1".into(),
+                    "#64748b".into(),
+                    "#fda4af".into(),
+                    "#6ee7b7".into(),
+                    "#fde68a".into(),
+                    "#bae6fd".into(),
+                    "#ddd6fe".into(),
+                    "#99f6e4".into(),
+                    "#f8fafc".into(),
                 ],
             },
         },
@@ -881,10 +917,22 @@ pub fn builtin_themes() -> Vec<ThemeDefinition> {
                 term_cursor: "#ff5a1f".into(),
                 term_selection: "rgba(255, 90, 31, 0.25)".into(),
                 ansi: [
-                    "#20201d".into(), "#ef4444".into(), "#4ade80".into(), "#facc15".into(),
-                    "#60a5fa".into(), "#c084fc".into(), "#2dd4bf".into(), "#d6d4cb".into(),
-                    "#636259".into(), "#f87171".into(), "#86efac".into(), "#fde047".into(),
-                    "#93c5fd".into(), "#d8b4fe".into(), "#5eead4".into(), "#faf9f5".into(),
+                    "#20201d".into(),
+                    "#ef4444".into(),
+                    "#4ade80".into(),
+                    "#facc15".into(),
+                    "#60a5fa".into(),
+                    "#c084fc".into(),
+                    "#2dd4bf".into(),
+                    "#d6d4cb".into(),
+                    "#636259".into(),
+                    "#f87171".into(),
+                    "#86efac".into(),
+                    "#fde047".into(),
+                    "#93c5fd".into(),
+                    "#d8b4fe".into(),
+                    "#5eead4".into(),
+                    "#faf9f5".into(),
                 ],
             },
         },
@@ -906,10 +954,22 @@ pub fn builtin_themes() -> Vec<ThemeDefinition> {
                 term_cursor: "#e5430b".into(),
                 term_selection: "rgba(229, 67, 11, 0.18)".into(),
                 ansi: [
-                    "#181714".into(), "#dc2626".into(), "#15803d".into(), "#b45309".into(),
-                    "#1d4ed8".into(), "#7e22ce".into(), "#0f766e".into(), "#5b5951".into(),
-                    "#8c897f".into(), "#ef4444".into(), "#16a34a".into(), "#d97706".into(),
-                    "#2563eb".into(), "#9333ea".into(), "#0d9488".into(), "#2c2b26".into(),
+                    "#181714".into(),
+                    "#dc2626".into(),
+                    "#15803d".into(),
+                    "#b45309".into(),
+                    "#1d4ed8".into(),
+                    "#7e22ce".into(),
+                    "#0f766e".into(),
+                    "#5b5951".into(),
+                    "#8c897f".into(),
+                    "#ef4444".into(),
+                    "#16a34a".into(),
+                    "#d97706".into(),
+                    "#2563eb".into(),
+                    "#9333ea".into(),
+                    "#0d9488".into(),
+                    "#2c2b26".into(),
                 ],
             },
         },
@@ -931,10 +991,22 @@ pub fn builtin_themes() -> Vec<ThemeDefinition> {
                 term_cursor: "#c0caf5".into(),
                 term_selection: "rgba(122, 162, 247, 0.28)".into(),
                 ansi: [
-                    "#15161e".into(), "#f7768e".into(), "#9ece6a".into(), "#e0af68".into(),
-                    "#7aa2f7".into(), "#bb9af7".into(), "#7dcfff".into(), "#a9b1d6".into(),
-                    "#414868".into(), "#f7768e".into(), "#9ece6a".into(), "#e0af68".into(),
-                    "#7aa2f7".into(), "#bb9af7".into(), "#7dcfff".into(), "#c0caf5".into(),
+                    "#15161e".into(),
+                    "#f7768e".into(),
+                    "#9ece6a".into(),
+                    "#e0af68".into(),
+                    "#7aa2f7".into(),
+                    "#bb9af7".into(),
+                    "#7dcfff".into(),
+                    "#a9b1d6".into(),
+                    "#414868".into(),
+                    "#f7768e".into(),
+                    "#9ece6a".into(),
+                    "#e0af68".into(),
+                    "#7aa2f7".into(),
+                    "#bb9af7".into(),
+                    "#7dcfff".into(),
+                    "#c0caf5".into(),
                 ],
             },
         },
@@ -956,10 +1028,22 @@ pub fn builtin_themes() -> Vec<ThemeDefinition> {
                 term_cursor: "#2aa198".into(),
                 term_selection: "rgba(42, 161, 152, 0.28)".into(),
                 ansi: [
-                    "#073642".into(), "#dc322f".into(), "#859900".into(), "#b58900".into(),
-                    "#268bd2".into(), "#d33682".into(), "#2aa198".into(), "#eee8d5".into(),
-                    "#586e75".into(), "#cb4b16".into(), "#586e75".into(), "#657b83".into(),
-                    "#839496".into(), "#6c71c4".into(), "#93a1a1".into(), "#fdf6e3".into(),
+                    "#073642".into(),
+                    "#dc322f".into(),
+                    "#859900".into(),
+                    "#b58900".into(),
+                    "#268bd2".into(),
+                    "#d33682".into(),
+                    "#2aa198".into(),
+                    "#eee8d5".into(),
+                    "#586e75".into(),
+                    "#cb4b16".into(),
+                    "#586e75".into(),
+                    "#657b83".into(),
+                    "#839496".into(),
+                    "#6c71c4".into(),
+                    "#93a1a1".into(),
+                    "#fdf6e3".into(),
                 ],
             },
         },
@@ -1079,7 +1163,11 @@ pub fn parse_external_theme_json(raw: &str) -> crate::error::FlipResult<ThemeDef
     })?;
 
     // 1. Native Flip ThemeDefinition JSON (`{ id?, name, colors: { termBackground, ansi: [...] } }`)
-    if val.get("colors").and_then(|c| c.get("termBackground")).is_some() {
+    if val
+        .get("colors")
+        .and_then(|c| c.get("termBackground"))
+        .is_some()
+    {
         let mut def: ThemeDefinition = serde_json::from_value(val).map_err(|e| {
             crate::error::FlipError::InvalidArgument(format!("invalid Flip theme schema: {e}"))
         })?;
@@ -1150,16 +1238,34 @@ pub fn parse_external_theme_json(raw: &str) -> crate::error::FlipResult<ThemeDef
         str_any(&["brightGreen", "color10"], &ansi_defaults[10]),
         str_any(&["brightYellow", "color11"], &ansi_defaults[11]),
         str_any(&["brightBlue", "color12"], &ansi_defaults[12]),
-        str_any(&["brightPurple", "brightMagenta", "color13"], &ansi_defaults[13]),
+        str_any(
+            &["brightPurple", "brightMagenta", "color13"],
+            &ansi_defaults[13],
+        ),
         str_any(&["brightCyan", "color14"], &ansi_defaults[14]),
         str_any(&["brightWhite", "color15"], &ansi_defaults[15]),
     ];
 
-    let ui_bg = if light { shift_hex(&bg, -8) } else { shift_hex(&bg, -6) };
+    let ui_bg = if light {
+        shift_hex(&bg, -8)
+    } else {
+        shift_hex(&bg, -6)
+    };
     let ui_surface = bg.clone();
-    let ui_surface_alt = if light { shift_hex(&bg, -14) } else { shift_hex(&bg, 10) };
-    let ui_border = if light { shift_hex(&bg, -34) } else { shift_hex(&bg, 26) };
-    let ui_text_muted = str_any(&["brightBlack", "color8"], if light { "#5f6b7d" } else { "#8a94a8" });
+    let ui_surface_alt = if light {
+        shift_hex(&bg, -14)
+    } else {
+        shift_hex(&bg, 10)
+    };
+    let ui_border = if light {
+        shift_hex(&bg, -34)
+    } else {
+        shift_hex(&bg, 26)
+    };
+    let ui_text_muted = str_any(
+        &["brightBlack", "color8"],
+        if light { "#5f6b7d" } else { "#8a94a8" },
+    );
 
     let colors = ThemeColors {
         ui_bg,

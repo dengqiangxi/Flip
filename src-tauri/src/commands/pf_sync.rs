@@ -1,7 +1,6 @@
 #[allow(unused_imports)]
 use super::*;
 
-
 // =========================================================================
 // M3 Port Forwarding (Local / Remote / Dynamic SOCKS5)
 // =========================================================================
@@ -24,10 +23,7 @@ pub fn save_pf_rule(
     if rule.bind_address.trim().is_empty() {
         rule.bind_address = "127.0.0.1".into();
     }
-    state
-        .store
-        .save_port_forward_rule(&rule)
-        .map_err(map_err)?;
+    state.store.save_port_forward_rule(&rule).map_err(map_err)?;
     Ok(rule)
 }
 
@@ -72,7 +68,13 @@ pub async fn start_pf_rule(
         .make_prompt_requester(format!("pf-{rule_id}"));
     state
         .pf
-        .start_rule(Arc::clone(&state.store), rule, None, socks5_auth, prompt_req)
+        .start_rule(
+            Arc::clone(&state.store),
+            rule,
+            None,
+            socks5_auth,
+            prompt_req,
+        )
         .await
         .map_err(map_err)
 }
@@ -143,11 +145,9 @@ pub fn list_session_ephemeral_forwards(
     state.pf.list_ephemeral_forwards_for_session(&session_id)
 }
 
-
 // =========================================================================
 // M5 Encrypted Config Bundle (.flip), PuTTY/KnownHosts Import, Themes, Certs, Snippets
 // =========================================================================
-
 
 #[tauri::command]
 pub fn preview_export_bundle_cmd(
@@ -266,7 +266,6 @@ pub async fn import_bundle_cmd(
     Ok(res)
 }
 
-
 #[tauri::command]
 pub async fn icloud_sync_status_cmd(
     state: State<'_, AppState>,
@@ -341,4 +340,3 @@ pub async fn icloud_sync_now_cmd(
     state.sessions.refresh_custom_lenses();
     Ok(res)
 }
-

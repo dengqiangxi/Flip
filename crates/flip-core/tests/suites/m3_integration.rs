@@ -60,7 +60,12 @@ struct OpenSshdInstance {
 }
 
 impl OpenSshdInstance {
-    fn spawn(base_dir: &Path, name: &str, authorized_keys_content: &str, max_sessions: Option<u32>) -> Self {
+    fn spawn(
+        base_dir: &Path,
+        name: &str,
+        authorized_keys_content: &str,
+        max_sessions: Option<u32>,
+    ) -> Self {
         let dir = base_dir.join(name);
         fs::create_dir_all(&dir).unwrap();
         let host_key_path = dir.join("host_ed25519");
@@ -113,7 +118,7 @@ impl OpenSshdInstance {
         fs::write(&cfg_path, cfg).unwrap();
 
         let stderr_file = fs::File::create(dir.join("sshd.log")).unwrap();
-        let child = Command::new("/usr/sbin/sshd")
+        let mut child = Command::new("/usr/sbin/sshd")
             .args(["-D", "-e", "-f", cfg_path.to_str().unwrap()])
             .stdout(Stdio::null())
             .stderr(Stdio::from(stderr_file))
@@ -126,6 +131,8 @@ impl OpenSshdInstance {
             }
             std::thread::sleep(Duration::from_millis(40));
         }
+        let _ = child.kill();
+        let _ = child.wait();
         let log = fs::read_to_string(dir.join("sshd.log")).unwrap_or_default();
         panic!("sshd {name} on port {port} failed to start:\n{log}");
     }
@@ -413,7 +420,10 @@ async fn m3_sftp_full_matrix_concurrency_10mib_editor_conflict_and_max_sessions_
         big_hash,
         "10 MiB round-trip SHA-256 mismatch"
     );
-    assert!(progress_rx.try_recv().is_ok(), "expected SFTP progress events");
+    assert!(
+        progress_rx.try_recv().is_ok(),
+        "expected SFTP progress events"
+    );
 
     // 5. External editor workflow (0600 temp file + mtime/size conflict check + force overwrite)
     let edit_handle = sftp
@@ -444,7 +454,11 @@ async fn m3_sftp_full_matrix_concurrency_10mib_editor_conflict_and_max_sessions_
     assert_eq!(fs::read(&renamed_remote).unwrap(), b"Local Edit V1\n");
 
     // Simulate out-of-band remote modification -> must trigger Conflict!
-    fs::write(&renamed_remote, b"External Server Modification V2 (longer)!\n").unwrap();
+    fs::write(
+        &renamed_remote,
+        b"External Server Modification V2 (longer)!\n",
+    )
+    .unwrap();
     fs::write(&edit_handle.local_temp_path, b"Local Edit V2\n").unwrap();
     let res_conflict = sftp
         .save_remote_edit(&edit_handle.edit_id, false)
@@ -492,7 +506,10 @@ async fn m3_sftp_full_matrix_concurrency_10mib_editor_conflict_and_max_sessions_
         .await
         .expect("write_remote_text_file");
     assert!(matches!(write_ok, WriteRemoteTextResult::Saved { .. }));
-    assert_eq!(fs::read_to_string(&renamed_remote).unwrap(), "Inline Editor V3\n");
+    assert_eq!(
+        fs::read_to_string(&renamed_remote).unwrap(),
+        "Inline Editor V3\n"
+    );
 
     // Stale expected_size must detect conflict
     let write_conflict = sftp
@@ -506,7 +523,10 @@ async fn m3_sftp_full_matrix_concurrency_10mib_editor_conflict_and_max_sessions_
         )
         .await
         .expect("write_remote_text_file conflict");
-    assert!(matches!(write_conflict, WriteRemoteTextResult::Conflict { .. }));
+    assert!(matches!(
+        write_conflict,
+        WriteRemoteTextResult::Conflict { .. }
+    ));
 
     // Binary file rejection
     let bin_remote = remote_root.join("sample.bin");
@@ -518,7 +538,10 @@ async fn m3_sftp_full_matrix_concurrency_10mib_editor_conflict_and_max_sessions_
             DEFAULT_EDITOR_MAX_BYTES,
         )
         .await;
-    assert!(bin_err.is_err(), "binary file with NUL bytes must be rejected by text editor");
+    assert!(
+        bin_err.is_err(),
+        "binary file with NUL bytes must be rejected by text editor"
+    );
 
     // 5c. Recursive folder upload, recursive folder download, and non-empty recursive delete
     let local_tree = base.join("tree_src");
@@ -648,7 +671,10 @@ async fn m3_sftp_full_matrix_concurrency_10mib_editor_conflict_and_max_sessions_
     // Confirm original interactive SSH shell on MaxSessions=1 is still alive!
     let mut attach = sessions.attach_session(&ssh_sess.session_id).unwrap();
     sessions
-        .send_input(&ssh_sess.session_id, b"printf 'MAX1_ALIVE_%s\\n' OK\n".to_vec())
+        .send_input(
+            &ssh_sess.session_id,
+            b"printf 'MAX1_ALIVE_%s\\n' OK\n".to_vec(),
+        )
         .unwrap();
     let mut acc = String::new();
     let dl2 = tokio::time::Instant::now() + Duration::from_secs(4);
@@ -662,7 +688,10 @@ async fn m3_sftp_full_matrix_concurrency_10mib_editor_conflict_and_max_sessions_
             }
         }
     }
-    assert!(acc.contains("MAX1_ALIVE_OK"), "interactive shell broke: {acc}");
+    assert!(
+        acc.contains("MAX1_ALIVE_OK"),
+        "interactive shell broke: {acc}"
+    );
 
     sftp.close_all();
     sessions.close_all();
@@ -706,7 +735,10 @@ async fn m3_local_shell_integration_zsh_bash_sh_tcsh_and_fts5_history() {
         let mut active = false;
         let dl = tokio::time::Instant::now() + Duration::from_secs(6);
         while tokio::time::Instant::now() < dl {
-            if mgr.get_session(&info.session_id).unwrap().shell_integration_status
+            if mgr
+                .get_session(&info.session_id)
+                .unwrap()
+                .shell_integration_status
                 == ShellIntegrationStatus::Active
             {
                 active = true;
@@ -717,9 +749,8 @@ async fn m3_local_shell_integration_zsh_bash_sh_tcsh_and_fts5_history() {
         assert!(active, "{label} shell integration did not become Active");
 
         // Run: normal cmd, non-zero exit cmd (must preserve cwd!), and secret cmd (must redact & skip FTS5!)
-        let cmds = format!(
-            "cd /tmp\necho {marker}\nfalse\nAPI_KEY=sk-secret-999 echo secret_{label}\n"
-        );
+        let cmds =
+            format!("cd /tmp\necho {marker}\nfalse\nAPI_KEY=sk-secret-999 echo secret_{label}\n");
         mgr.send_input(&info.session_id, cmds.into_bytes()).unwrap();
 
         let dl2 = tokio::time::Instant::now() + Duration::from_secs(6);
@@ -745,7 +776,11 @@ async fn m3_local_shell_integration_zsh_bash_sh_tcsh_and_fts5_history() {
             .unwrap_or_else(|| panic!("{label}: missing false block in {blocks:?}"));
         assert_eq!(false_blk.exit_code, Some(1));
 
-        let cur_cwd = mgr.get_session(&info.session_id).unwrap().cwd.unwrap_or_default();
+        let cur_cwd = mgr
+            .get_session(&info.session_id)
+            .unwrap()
+            .cwd
+            .unwrap_or_default();
         assert!(
             cur_cwd.ends_with("/tmp"),
             "{label}: cwd should be preserved as /tmp after `false`, got {cur_cwd:?}"
@@ -768,7 +803,10 @@ async fn m3_local_shell_integration_zsh_bash_sh_tcsh_and_fts5_history() {
         let leaked = store
             .search_command_history(Some("sk-secret-999"), None, 20)
             .unwrap();
-        assert!(leaked.is_empty(), "{label}: secret leaked into FTS5 history!");
+        assert!(
+            leaked.is_empty(),
+            "{label}: secret leaked into FTS5 history!"
+        );
 
         mgr.close_session(&info.session_id).unwrap();
     }
@@ -790,7 +828,10 @@ async fn m3_local_shell_integration_zsh_bash_sh_tcsh_and_fts5_history() {
         let mut became_active = false;
         let dl = tokio::time::Instant::now() + Duration::from_secs(4);
         while tokio::time::Instant::now() < dl {
-            if mgr.get_session(&s_on.session_id).unwrap().shell_integration_status
+            if mgr
+                .get_session(&s_on.session_id)
+                .unwrap()
+                .shell_integration_status
                 == ShellIntegrationStatus::Active
             {
                 became_active = true;
@@ -798,7 +839,10 @@ async fn m3_local_shell_integration_zsh_bash_sh_tcsh_and_fts5_history() {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert!(became_active, "{sh_path} runtime integration did not activate");
+        assert!(
+            became_active,
+            "{sh_path} runtime integration did not activate"
+        );
         mgr.close_session(&s_on.session_id).unwrap();
 
         let s_skip = mgr
@@ -988,7 +1032,10 @@ async fn m3_remote_ssh_shell_integration_maxsessions1_startup_snippet_and_bastio
         {
             output_acc.push_str(&String::from_utf8_lossy(&chunk.bytes));
         }
-        if mgr.get_session(&ssh_info.session_id).unwrap().shell_integration_status
+        if mgr
+            .get_session(&ssh_info.session_id)
+            .unwrap()
+            .shell_integration_status
             == ShellIntegrationStatus::Active
             && output_acc.contains("M3_STARTUP_RAN")
         {
@@ -999,7 +1046,9 @@ async fn m3_remote_ssh_shell_integration_maxsessions1_startup_snippet_and_bastio
     assert!(
         active,
         "remote MaxSessions=1 shell integration or startup snippet failed; status={:?}, out={output_acc}",
-        mgr.get_session(&ssh_info.session_id).unwrap().shell_integration_status
+        mgr.get_session(&ssh_info.session_id)
+            .unwrap()
+            .shell_integration_status
     );
     let stripped_out = flip_core::mcp::strip_ansi_and_osc(&output_acc);
     assert!(
@@ -1008,11 +1057,8 @@ async fn m3_remote_ssh_shell_integration_maxsessions1_startup_snippet_and_bastio
     );
 
     // Execute remote command and confirm CommandBlock + FTS5 history with host_id!
-    mgr.send_input(
-        &ssh_info.session_id,
-        b"echo M3_REMOTE_CMD_42\n".to_vec(),
-    )
-    .unwrap();
+    mgr.send_input(&ssh_info.session_id, b"echo M3_REMOTE_CMD_42\n".to_vec())
+        .unwrap();
     let dl2 = tokio::time::Instant::now() + Duration::from_secs(6);
     let mut found_remote_blk = false;
     while tokio::time::Instant::now() < dl2 {
@@ -1085,11 +1131,10 @@ async fn m3_remote_ssh_shell_integration_maxsessions1_startup_snippet_and_bastio
     while tokio::time::Instant::now() < dl_b {
         if let Ok(Some(c)) =
             tokio::time::timeout(Duration::from_millis(150), b_attach.receiver.recv()).await
+            && String::from_utf8_lossy(&c.bytes).contains("Bastion Menu>")
         {
-            if String::from_utf8_lossy(&c.bytes).contains("Bastion Menu>") {
-                saw_banner = true;
-                break;
-            }
+            saw_banner = true;
+            break;
         }
     }
     assert!(saw_banner, "did not receive bastion menu banner");
@@ -1284,9 +1329,11 @@ async fn m3_port_forwarding_local_remote_dynamic_socks5_auth_bind_reject_and_cas
         let mut m = [0u8; 2];
         c.read_exact(&mut m).await.unwrap();
         assert_eq!(m, [0x05, 0x02]);
-        c.write_all(&[0x01, 8, b'f', b'l', b'i', b'p', b'u', b's', b'e', b'r', 3, b'b', b'a', b'd'])
-            .await
-            .unwrap();
+        c.write_all(&[
+            0x01, 8, b'f', b'l', b'i', b'p', b'u', b's', b'e', b'r', 3, b'b', b'a', b'd',
+        ])
+        .await
+        .unwrap();
         let mut a = [0u8; 2];
         c.read_exact(&mut a).await.unwrap();
         assert_eq!(a, [0x01, 0x01], "wrong SOCKS5 password must fail");
@@ -1314,7 +1361,10 @@ async fn m3_port_forwarding_local_remote_dynamic_socks5_auth_bind_reject_and_cas
             .unwrap();
         let mut rep = [0u8; 10];
         c.read_exact(&mut rep).await.unwrap();
-        assert_eq!(rep[1], 0x07, "SOCKS5 BIND must return 0x07 Command Not Supported");
+        assert_eq!(
+            rep[1], 0x07,
+            "SOCKS5 BIND must return 0x07 Command Not Supported"
+        );
     }
 
     // 3c. Valid auth + CONNECT (0x01) tunnels cleanly to echo server!
@@ -1348,7 +1398,10 @@ async fn m3_port_forwarding_local_remote_dynamic_socks5_auth_bind_reject_and_cas
     assert_eq!(pf.list_states().len(), 3);
     pf.stop_rules_for_host(&host.id, "Host SSH session disconnected")
         .await;
-    assert!(pf.list_states().is_empty(), "all PF rules for host must stop");
+    assert!(
+        pf.list_states().is_empty(),
+        "all PF rules for host must stop"
+    );
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert!(
         TcpStream::connect(("127.0.0.1", lport)).await.is_err(),

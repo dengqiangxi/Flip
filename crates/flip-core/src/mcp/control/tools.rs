@@ -138,7 +138,9 @@ impl McpRuntime {
                                     let hit = h.label.to_ascii_lowercase().contains(q)
                                         || h.address.to_ascii_lowercase().contains(q)
                                         || gpath.to_ascii_lowercase().contains(q)
-                                        || h.tags.iter().any(|t| t.to_ascii_lowercase().contains(q));
+                                        || h.tags
+                                            .iter()
+                                            .any(|t| t.to_ascii_lowercase().contains(q));
                                     if !hit {
                                         return false;
                                     }
@@ -158,7 +160,10 @@ impl McpRuntime {
             }
             "get_host" => {
                 if let Some(h) = resolved.host_records.first().cloned() {
-                    McpControlRpcResponse::success(sanitize_host_for_mcp(h, &resolved.group_path_map))
+                    McpControlRpcResponse::success(sanitize_host_for_mcp(
+                        h,
+                        &resolved.group_path_map,
+                    ))
                 } else {
                     McpControlRpcResponse::err("NOT_FOUND", "saved host not found")
                 }
@@ -205,7 +210,9 @@ impl McpRuntime {
                                         || s.folder
                                             .as_deref()
                                             .is_some_and(|f| f.to_ascii_lowercase().contains(q))
-                                        || s.tags.iter().any(|x| x.to_ascii_lowercase().contains(q));
+                                        || s.tags
+                                            .iter()
+                                            .any(|x| x.to_ascii_lowercase().contains(q));
                                     if !hit {
                                         return false;
                                     }
@@ -261,7 +268,10 @@ impl McpRuntime {
                     return McpControlRpcResponse::err("INVALID_ARGUMENT", "missing sessionId");
                 };
                 if self.sessions.is_session_private(sid) {
-                    return McpControlRpcResponse::err("NOT_FOUND", format!("session '{sid}' not found"));
+                    return McpControlRpcResponse::err(
+                        "NOT_FOUND",
+                        format!("session '{sid}' not found"),
+                    );
                 }
                 let max_lines = args
                     .get("maxLines")
@@ -332,7 +342,10 @@ impl McpRuntime {
                     return McpControlRpcResponse::err("INVALID_ARGUMENT", "missing sessionId");
                 };
                 if self.sessions.is_session_private(sid) {
-                    return McpControlRpcResponse::err("NOT_FOUND", format!("session '{sid}' not found"));
+                    return McpControlRpcResponse::err(
+                        "NOT_FOUND",
+                        format!("session '{sid}' not found"),
+                    );
                 }
                 let pattern = args
                     .get("pattern")
@@ -440,12 +453,15 @@ impl McpRuntime {
                     return McpControlRpcResponse::err("INVALID_ARGUMENT", "missing sessionId");
                 };
                 if self.sessions.is_session_private(sid) {
-                    return McpControlRpcResponse::err("NOT_FOUND", format!("session '{sid}' not found"));
+                    return McpControlRpcResponse::err(
+                        "NOT_FOUND",
+                        format!("session '{sid}' not found"),
+                    );
                 }
                 match self.sessions.collect_session_host_stats(sid).await {
-                    Ok(stats) => {
-                        McpControlRpcResponse::success(serde_json::to_value(stats).unwrap_or_default())
-                    }
+                    Ok(stats) => McpControlRpcResponse::success(
+                        serde_json::to_value(stats).unwrap_or_default(),
+                    ),
                     Err(e) => McpControlRpcResponse::err("SESSION_ERROR", e.to_string()),
                 }
             }
@@ -499,7 +515,9 @@ impl McpRuntime {
                         Err(crate::error::FlipError::PolicyDenied { code, message, .. }) => {
                             return McpControlRpcResponse::err(code, message);
                         }
-                        Err(e) => return McpControlRpcResponse::err("SESSION_ERROR", e.to_string()),
+                        Err(e) => {
+                            return McpControlRpcResponse::err("SESSION_ERROR", e.to_string());
+                        }
                     }
                 } else {
                     let selected = &resolved.host_records;
@@ -778,7 +796,10 @@ impl McpRuntime {
                 let ctx = McpVisibilityContext::build(&self.store);
                 // Fetch bounded headroom so filtering hidden hosts does not artificially starve results
                 let fetch_limit = (limit.saturating_mul(3)).min(500);
-                match self.store.search_command_history(query, host_id, fetch_limit) {
+                match self
+                    .store
+                    .search_command_history(query, host_id, fetch_limit)
+                {
                     Ok(entries) => {
                         let mut visible: Vec<_> = entries
                             .into_iter()
@@ -825,7 +846,14 @@ impl McpRuntime {
                     .get("stripAnsi")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
-                match read_session_log_events(&self.store, &self.data_dir, log_id, None, None, Some(64)) {
+                match read_session_log_events(
+                    &self.store,
+                    &self.data_dir,
+                    log_id,
+                    None,
+                    None,
+                    Some(64),
+                ) {
                     Ok(slice) => {
                         let slack_cap = max_bytes.saturating_add(4 * 1024);
                         let mut text = String::new();
@@ -982,7 +1010,10 @@ impl McpRuntime {
                     rows: rows.clamp(1, 500),
                     ..Default::default()
                 };
-                match self.sessions.create_ssh_session(Arc::clone(&self.store), req) {
+                match self
+                    .sessions
+                    .create_ssh_session(Arc::clone(&self.store), req)
+                {
                     Ok(mut info) => {
                         let _ = self.mcp_sessions_tx.send(McpSessionOpenedEvent {
                             info: info.clone(),
@@ -1007,7 +1038,8 @@ impl McpRuntime {
                                                 .unwrap_or(0);
                                             if off > 0 {
                                                 // Brief settle so remote login banner/prompt finishes printing
-                                                tokio::time::sleep(Duration::from_millis(250)).await;
+                                                tokio::time::sleep(Duration::from_millis(250))
+                                                    .await;
                                                 break;
                                             }
                                             let first = *reached_running_at
@@ -1016,12 +1048,16 @@ impl McpRuntime {
                                                 break;
                                             }
                                         }
-                                        SessionState::Failed | SessionState::Closed | SessionState::Exited => {
-                                            let err_msg = info
-                                                .error
-                                                .clone()
-                                                .unwrap_or_else(|| "SSH connection failed or closed".into());
-                                            return McpControlRpcResponse::err("SSH_CONNECT_FAILED", err_msg);
+                                        SessionState::Failed
+                                        | SessionState::Closed
+                                        | SessionState::Exited => {
+                                            let err_msg = info.error.clone().unwrap_or_else(|| {
+                                                "SSH connection failed or closed".into()
+                                            });
+                                            return McpControlRpcResponse::err(
+                                                "SSH_CONNECT_FAILED",
+                                                err_msg,
+                                            );
                                         }
                                         SessionState::Starting => {}
                                     }
@@ -1052,7 +1088,11 @@ impl McpRuntime {
                     .and_then(|v| v.as_u64())
                     .unwrap_or(6)
                     .clamp(1, 6) as usize;
-                let direction = match args.get("direction").and_then(|v| v.as_str()).unwrap_or("grid") {
+                let direction = match args
+                    .get("direction")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("grid")
+                {
                     "horizontal" => "horizontal",
                     "vertical" => "vertical",
                     _ => "grid",
@@ -1261,7 +1301,10 @@ impl McpRuntime {
                         return McpControlRpcResponse::err(code, msg);
                     }
                 }
-                match self.sessions.resize_session(sid, cols.clamp(2, 1000), rows.clamp(1, 500)) {
+                match self
+                    .sessions
+                    .resize_session(sid, cols.clamp(2, 1000), rows.clamp(1, 500))
+                {
                     Ok(()) => McpControlRpcResponse::success(serde_json::json!({
                         "sessionId": sid,
                         "cols": cols,
@@ -1279,10 +1322,15 @@ impl McpRuntime {
                 };
                 let info = match self.sessions.get_session(sid) {
                     Ok(i) => i,
-                    Err(_) => return McpControlRpcResponse::err("SESSION_CLOSED", "session not found"),
+                    Err(_) => {
+                        return McpControlRpcResponse::err("SESSION_CLOSED", "session not found");
+                    }
                 };
                 if info.state == SessionState::Closed || info.state == SessionState::Exited {
-                    return McpControlRpcResponse::err("SESSION_CLOSED", "session is no longer active");
+                    return McpControlRpcResponse::err(
+                        "SESSION_CLOSED",
+                        "session is no longer active",
+                    );
                 }
                 // `send_input` never uses prefix allowlist; supports explicit timed single-session interactive lease.
                 if let Err((code, msg)) = self
@@ -1295,7 +1343,11 @@ impl McpRuntime {
                         resolved,
                         info.title,
                         Some(sid.to_string()),
-                        format!("Send raw input ({} bytes): {:?}", data.len(), data.chars().take(120).collect::<String>()),
+                        format!(
+                            "Send raw input ({} bytes): {:?}",
+                            data.len(),
+                            data.chars().take(120).collect::<String>()
+                        ),
                         Some(data),
                         call_ctx,
                     )
@@ -1312,10 +1364,11 @@ impl McpRuntime {
                 let lock = self.session_write_lock(sid);
                 let _guard = lock.lock().await;
                 let before_offset = self.sessions.session_output_offset(sid).unwrap_or(0);
-                match self
-                    .sessions
-                    .send_input_with_actor(sid, data.as_bytes().to_vec(), SessionInputActor::McpClient)
-                {
+                match self.sessions.send_input_with_actor(
+                    sid,
+                    data.as_bytes().to_vec(),
+                    SessionInputActor::McpClient,
+                ) {
                     Ok(()) => McpControlRpcResponse::success(serde_json::json!({
                         "sessionId": sid,
                         "bytesSent": data.len(),
@@ -1397,10 +1450,15 @@ impl McpRuntime {
 
                 let info = match self.sessions.get_session(sid) {
                     Ok(i) => i,
-                    Err(_) => return McpControlRpcResponse::err("SESSION_CLOSED", "session not found"),
+                    Err(_) => {
+                        return McpControlRpcResponse::err("SESSION_CLOSED", "session not found");
+                    }
                 };
                 if info.state == SessionState::Closed || info.state == SessionState::Exited {
-                    return McpControlRpcResponse::err("SESSION_CLOSED", "session is no longer active");
+                    return McpControlRpcResponse::err(
+                        "SESSION_CLOSED",
+                        "session is no longer active",
+                    );
                 }
                 if let Err((code, msg)) = self
                     .confirm_write_op(
@@ -1516,14 +1574,22 @@ impl McpRuntime {
                 };
                 let cmd_trim = command.trim();
                 if cmd_trim.is_empty() {
-                    return McpControlRpcResponse::err("INVALID_ARGUMENT", "command cannot be empty");
+                    return McpControlRpcResponse::err(
+                        "INVALID_ARGUMENT",
+                        "command cannot be empty",
+                    );
                 }
                 let info = match self.sessions.get_session(sid) {
                     Ok(i) => i,
-                    Err(_) => return McpControlRpcResponse::err("SESSION_CLOSED", "session not found"),
+                    Err(_) => {
+                        return McpControlRpcResponse::err("SESSION_CLOSED", "session not found");
+                    }
                 };
                 if info.state == SessionState::Closed || info.state == SessionState::Exited {
-                    return McpControlRpcResponse::err("SESSION_CLOSED", "session is no longer active");
+                    return McpControlRpcResponse::err(
+                        "SESSION_CLOSED",
+                        "session is no longer active",
+                    );
                 }
 
                 let exec_mode = args
@@ -1659,7 +1725,11 @@ impl McpRuntime {
                 if let Some(err_msg) = res.error {
                     let err_code = if err_msg.contains("cannot be empty") {
                         "INVALID_ARGUMENT"
-                    } else if err_msg.contains("session") && (err_msg.contains("closed") || err_msg.contains("ended") || err_msg.contains("not active")) {
+                    } else if err_msg.contains("session")
+                        && (err_msg.contains("closed")
+                            || err_msg.contains("ended")
+                            || err_msg.contains("not active"))
+                    {
                         "SESSION_CLOSED"
                     } else {
                         "SESSION_ERROR"
@@ -1689,7 +1759,10 @@ impl McpRuntime {
                 if cmd_trim.is_empty()
                     || cmd_trim.trim_end_matches([';', '\r', '\n', ' ']).is_empty()
                 {
-                    return McpControlRpcResponse::err("INVALID_ARGUMENT", "command cannot be empty");
+                    return McpControlRpcResponse::err(
+                        "INVALID_ARGUMENT",
+                        "command cannot be empty",
+                    );
                 }
 
                 let readonly_cmd = is_safe_readonly_command(cmd_trim);
@@ -1737,7 +1810,11 @@ impl McpRuntime {
                 let max_bytes_per_host = args
                     .get("maxBytesPerHost")
                     .and_then(|v| v.as_u64())
-                    .map(|v| (v as usize).min(settings.max_output_bytes).clamp(1, 262_144))
+                    .map(|v| {
+                        (v as usize)
+                            .min(settings.max_output_bytes)
+                            .clamp(1, 262_144)
+                    })
                     .unwrap_or_else(|| 32_768.min(settings.max_output_bytes));
                 let strip_ansi = args
                     .get("stripAnsi")
@@ -1760,7 +1837,11 @@ impl McpRuntime {
                     .and_then(|v| v.as_u64())
                     .unwrap_or(6)
                     .clamp(1, 6) as usize;
-                let direction = match args.get("direction").and_then(|v| v.as_str()).unwrap_or("grid") {
+                let direction = match args
+                    .get("direction")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("grid")
+                {
                     "horizontal" => "horizontal",
                     "vertical" => "vertical",
                     _ => "grid",
@@ -1815,7 +1896,8 @@ impl McpRuntime {
                             .and_then(|gid| gmap.get(gid))
                             .map(|(_, p)| format!("{p}/"))
                             .unwrap_or_default();
-                        target_preview_lines.push(format!("  - {gp}{} ({}:{})", h.label, h.address, h.port));
+                        target_preview_lines
+                            .push(format!("  - {gp}{} ({}:{})", h.label, h.address, h.port));
                     }
                     let base = group_arg.as_deref().unwrap_or("Cluster");
                     target_title = format!("{base} ({} host(s))", hosts.len());
@@ -1901,7 +1983,9 @@ impl McpRuntime {
                                 "no target hosts available for broadcast",
                             );
                         }
-                        Err(e) => return McpControlRpcResponse::err("SESSION_ERROR", e.to_string()),
+                        Err(e) => {
+                            return McpControlRpcResponse::err("SESSION_ERROR", e.to_string());
+                        }
                     }
                 } else {
                     let mut ready_sids: Vec<String> = Vec::new();
@@ -1998,7 +2082,10 @@ impl McpRuntime {
                     if ready_sids.is_empty() {
                         return McpControlRpcResponse::err(
                             "SESSION_ERROR",
-                            format!("no ready sessions available for broadcast: {:?}", failed_hosts),
+                            format!(
+                                "no ready sessions available for broadcast: {:?}",
+                                failed_hosts
+                            ),
                         );
                     }
 
@@ -2213,7 +2300,8 @@ impl McpRuntime {
                 }
 
                 // Reuse already-open non-private SFTP session ONLY if bound to the exact target host
-                if let Some(existing_id) = self.sftp.find_non_private_sftp_session_for_host(&target.id)
+                if let Some(existing_id) =
+                    self.sftp.find_non_private_sftp_session_for_host(&target.id)
                     && let Some(existing) = self
                         .sftp
                         .list_sessions()
@@ -2261,7 +2349,9 @@ impl McpRuntime {
                 let reuse_handle = reuse_sid_arg
                     .and_then(|sid| {
                         let sinfo = self.sessions.get_session(sid).ok()?;
-                        if sinfo.private_mode || sinfo.host_id.as_deref() != Some(target.id.as_str()) {
+                        if sinfo.private_mode
+                            || sinfo.host_id.as_deref() != Some(target.id.as_str())
+                        {
                             return None;
                         }
                         self.sessions.get_ssh_handle(sid)
@@ -2342,13 +2432,15 @@ impl McpRuntime {
                 };
                 let path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
                 match self.sftp.list_remote_dir(sftp_id, path).await {
-                    Ok((resolved_path, entries)) => McpControlRpcResponse::success(serde_json::json!({
-                        "sftpId": sftp_id,
-                        "path": resolved_path,
-                        "entries": entries,
-                        "count": entries.len(),
-                        "truncated": false
-                    })),
+                    Ok((resolved_path, entries)) => {
+                        McpControlRpcResponse::success(serde_json::json!({
+                            "sftpId": sftp_id,
+                            "path": resolved_path,
+                            "entries": entries,
+                            "count": entries.len(),
+                            "truncated": false
+                        }))
+                    }
                     Err(e) => McpControlRpcResponse::err("SFTP_ERROR", e.to_string()),
                 }
             }
@@ -2417,7 +2509,10 @@ impl McpRuntime {
                     return McpControlRpcResponse::err("INVALID_ARGUMENT", "missing remotePath");
                 };
                 if remote_path.trim().is_empty() {
-                    return McpControlRpcResponse::err("INVALID_ARGUMENT", "remotePath cannot be empty");
+                    return McpControlRpcResponse::err(
+                        "INVALID_ARGUMENT",
+                        "remotePath cannot be empty",
+                    );
                 }
                 let Some(content) = args.get("content").and_then(|v| v.as_str()) else {
                     return McpControlRpcResponse::err("INVALID_ARGUMENT", "missing content");
@@ -2431,10 +2526,7 @@ impl McpRuntime {
                         ),
                     );
                 }
-                let do_backup = args
-                    .get("backup")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
+                let do_backup = args.get("backup").and_then(|v| v.as_bool()).unwrap_or(true);
 
                 // Checkpoint 1 (Pre-check): Inspect target strictly within 4 MiB safety limit.
                 // - Existing & readable <= 4 MiB -> full SHA-256 snapshot + Diff + hidden backup
@@ -2620,12 +2712,12 @@ impl McpRuntime {
                     return McpControlRpcResponse::err("INVALID_ARGUMENT", "missing remotePath");
                 };
                 if remote_path.trim().is_empty() {
-                    return McpControlRpcResponse::err("INVALID_ARGUMENT", "remotePath cannot be empty");
+                    return McpControlRpcResponse::err(
+                        "INVALID_ARGUMENT",
+                        "remotePath cannot be empty",
+                    );
                 }
-                let do_backup = args
-                    .get("backup")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
+                let do_backup = args.get("backup").and_then(|v| v.as_bool()).unwrap_or(true);
 
                 let hunks: Vec<TextPatchHunk> = if let Some(edits_val) = args.get("edits") {
                     match serde_json::from_value::<Vec<TextPatchHunk>>(edits_val.clone()) {
@@ -2841,12 +2933,12 @@ impl McpRuntime {
                     return McpControlRpcResponse::err("INVALID_ARGUMENT", "missing remotePath");
                 };
                 if remote_path.trim().is_empty() {
-                    return McpControlRpcResponse::err("INVALID_ARGUMENT", "remotePath cannot be empty");
+                    return McpControlRpcResponse::err(
+                        "INVALID_ARGUMENT",
+                        "remotePath cannot be empty",
+                    );
                 }
-                let do_backup = args
-                    .get("backup")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
+                let do_backup = args.get("backup").and_then(|v| v.as_bool()).unwrap_or(true);
                 let abort_on_precheck_fail = args
                     .get("abortOnPrecheckFail")
                     .and_then(|v| v.as_bool())
@@ -2994,8 +3086,11 @@ impl McpRuntime {
                 impl Drop for PreparedPatchCleanupGuard<'_> {
                     fn drop(&mut self) {
                         if let Some(pid) = self.patch_id.take() {
-                            self.patches
-                                .discard_prepared_patch(&self.owner_window, &pid, self.sftp);
+                            self.patches.discard_prepared_patch(
+                                &self.owner_window,
+                                &pid,
+                                self.sftp,
+                            );
                         }
                     }
                 }
@@ -3131,7 +3226,8 @@ impl McpRuntime {
                     report.unknown_replace_count + report.unknown_verify_count;
                 call_ctx.audit.pending_verify_count = report.pending_verify_ids.len();
                 call_ctx.audit.execution_outcome_override = Some(
-                    if report.rollback_failed_count > 0 || report.rollback_aborted_conflict_count > 0
+                    if report.rollback_failed_count > 0
+                        || report.rollback_aborted_conflict_count > 0
                     {
                         "rollback_failed"
                     } else if !report.pending_verify_ids.is_empty() {
@@ -3224,13 +3320,17 @@ impl McpRuntime {
                 {
                     return McpControlRpcResponse::err(code, msg);
                 }
-                let prompt_req = self.sessions.make_prompt_requester(format!("mcp-pf-{rule_id}"));
+                let prompt_req = self
+                    .sessions
+                    .make_prompt_requester(format!("mcp-pf-{rule_id}"));
                 match self
                     .pf
                     .start_rule(Arc::clone(&self.store), rule, None, None, prompt_req)
                     .await
                 {
-                    Ok(st) => McpControlRpcResponse::success(serde_json::to_value(st).unwrap_or_default()),
+                    Ok(st) => {
+                        McpControlRpcResponse::success(serde_json::to_value(st).unwrap_or_default())
+                    }
                     Err(e) => McpControlRpcResponse::err("PF_ERROR", e.to_string()),
                 }
             }
@@ -3257,7 +3357,9 @@ impl McpRuntime {
                     return McpControlRpcResponse::err(code, msg);
                 }
                 match self.pf.stop_rule(rule_id, None).await {
-                    Ok(st) => McpControlRpcResponse::success(serde_json::to_value(st).unwrap_or_default()),
+                    Ok(st) => {
+                        McpControlRpcResponse::success(serde_json::to_value(st).unwrap_or_default())
+                    }
                     Err(e) => McpControlRpcResponse::err("PF_ERROR", e.to_string()),
                 }
             }
@@ -3290,8 +3392,16 @@ impl McpRuntime {
                     include_logs: false,
                     plaintext_json: false,
                 };
-                match export_bundle(&self.store, &self.data_dir, &PathBuf::from(dest), &opts, None) {
-                    Ok(res) => McpControlRpcResponse::success(serde_json::to_value(res).unwrap_or_default()),
+                match export_bundle(
+                    &self.store,
+                    &self.data_dir,
+                    &PathBuf::from(dest),
+                    &opts,
+                    None,
+                ) {
+                    Ok(res) => McpControlRpcResponse::success(
+                        serde_json::to_value(res).unwrap_or_default(),
+                    ),
                     Err(e) => McpControlRpcResponse::err("BUNDLE_ERROR", e.to_string()),
                 }
             }
@@ -3324,7 +3434,9 @@ impl McpRuntime {
                     ImportStrategy::Merge,
                     None,
                 ) {
-                    Ok(res) => McpControlRpcResponse::success(serde_json::to_value(res).unwrap_or_default()),
+                    Ok(res) => McpControlRpcResponse::success(
+                        serde_json::to_value(res).unwrap_or_default(),
+                    ),
                     Err(e) => McpControlRpcResponse::err("BUNDLE_ERROR", e.to_string()),
                 }
             }
@@ -3355,9 +3467,9 @@ impl McpRuntime {
                 )
                 .await
                 {
-                    Ok(inv) => {
-                        McpControlRpcResponse::success(serde_json::to_value(inv).unwrap_or_default())
-                    }
+                    Ok(inv) => McpControlRpcResponse::success(
+                        serde_json::to_value(inv).unwrap_or_default(),
+                    ),
                     Err(e) => {
                         let p = e.to_payload();
                         McpControlRpcResponse::err(p.code, p.detail)
@@ -3396,9 +3508,9 @@ impl McpRuntime {
                 )
                 .await
                 {
-                    Ok(res) => {
-                        McpControlRpcResponse::success(serde_json::to_value(res).unwrap_or_default())
-                    }
+                    Ok(res) => McpControlRpcResponse::success(
+                        serde_json::to_value(res).unwrap_or_default(),
+                    ),
                     Err(e) => {
                         let p = e.to_payload();
                         McpControlRpcResponse::err(p.code, p.detail)
@@ -3468,9 +3580,9 @@ impl McpRuntime {
                 )
                 .await
                 {
-                    Ok(res) => {
-                        McpControlRpcResponse::success(serde_json::to_value(res).unwrap_or_default())
-                    }
+                    Ok(res) => McpControlRpcResponse::success(
+                        serde_json::to_value(res).unwrap_or_default(),
+                    ),
                     Err(e) => {
                         let p = e.to_payload();
                         McpControlRpcResponse::err(p.code, p.detail)

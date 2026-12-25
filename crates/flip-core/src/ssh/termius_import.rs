@@ -407,7 +407,10 @@ pub fn apply_termius_csv_import(
             .as_ref()
             .and_then(|gid| group_id_to_path.get(gid))
             .cloned();
-        existing_by_key.insert((h.label.clone(), h.address.clone(), h.port, gp), h.id.clone());
+        existing_by_key.insert(
+            (h.label.clone(), h.address.clone(), h.port, gp),
+            h.id.clone(),
+        );
     }
 
     let mut created_groups = 0usize;
@@ -594,15 +597,15 @@ mod tests {
         assert!(prev.hosts[0].has_password);
         assert!(!prev.hosts[3].supported);
 
-        let res = apply_termius_csv_import(&store, &csv_path.display().to_string(), true, None)
-            .unwrap();
+        let res =
+            apply_termius_csv_import(&store, &csv_path.display().to_string(), true, None).unwrap();
         assert_eq!(res.created_groups, 2);
         assert_eq!(res.imported_hosts, 3);
         assert_eq!(res.skipped_hosts, 1);
 
         // Second run with skip_existing=true skips all 3 existing + 1 unsupported
-        let res2 = apply_termius_csv_import(&store, &csv_path.display().to_string(), true, None)
-            .unwrap();
+        let res2 =
+            apply_termius_csv_import(&store, &csv_path.display().to_string(), true, None).unwrap();
         assert_eq!(res2.created_groups, 0);
         assert_eq!(res2.imported_hosts, 0);
         assert_eq!(res2.skipped_hosts, 4);

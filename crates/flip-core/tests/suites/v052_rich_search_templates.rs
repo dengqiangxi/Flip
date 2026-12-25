@@ -19,9 +19,18 @@ use std::time::Duration;
 
 #[test]
 fn m1_git_diff_lens_detects_parses_and_falls_back_on_raw_patch() {
-    assert_eq!(detect_display_lens("git diff HEAD~1"), Some(ClusterLensKind::GitDiff));
-    assert_eq!(detect_display_lens("git -C /srv/app show 50eeaf7"), Some(ClusterLensKind::GitDiff));
-    assert_eq!(detect_display_lens("diff -u old.conf new.conf"), Some(ClusterLensKind::GitDiff));
+    assert_eq!(
+        detect_display_lens("git diff HEAD~1"),
+        Some(ClusterLensKind::GitDiff)
+    );
+    assert_eq!(
+        detect_display_lens("git -C /srv/app show 50eeaf7"),
+        Some(ClusterLensKind::GitDiff)
+    );
+    assert_eq!(
+        detect_display_lens("diff -u old.conf new.conf"),
+        Some(ClusterLensKind::GitDiff)
+    );
 
     let diff_out = "\
 diff --git a/src/server.rs b/src/server.rs
@@ -48,9 +57,15 @@ deleted file mode 100644
     let tbl = tbl.expect("GitDiff structured summary table");
     assert_eq!(tbl.lens, ClusterLensKind::GitDiff);
     assert_eq!(tbl.rows.len(), 2);
-    assert_eq!(tbl.rows[0].cells, vec!["src/server.rs", "modified", "2", "1", "1"]);
+    assert_eq!(
+        tbl.rows[0].cells,
+        vec!["src/server.rs", "modified", "2", "1", "1"]
+    );
     assert_eq!(tbl.rows[0].severity, StructuredRowSeverity::Normal);
-    assert_eq!(tbl.rows[1].cells, vec!["legacy.conf", "deleted", "0", "2", "1"]);
+    assert_eq!(
+        tbl.rows[1].cells,
+        vec!["legacy.conf", "deleted", "0", "2", "1"]
+    );
     assert_eq!(tbl.rows[1].severity, StructuredRowSeverity::Warn);
     assert_eq!(tbl.anomaly_row_count, 1);
 
@@ -67,7 +82,11 @@ deleted file mode 100644
 
 #[test]
 fn m2_osc_tracker_search_blocks_covers_command_output_lens_filters_and_redaction() {
-    let mut tracker = CoreOscTracker::new("sess-search-1".into(), None, ShellIntegrationStatus::Injecting);
+    let mut tracker = CoreOscTracker::new(
+        "sess-search-1".into(),
+        None,
+        ShellIntegrationStatus::Injecting,
+    );
 
     // Block 1: failing command with redacted secret token in output
     let b64_c1 = "Y3VybCAtcyBodHRwOi8vYXBpL2hlYWx0aA=="; // `curl -s http://api/health`
@@ -95,17 +114,28 @@ fn m2_osc_tracker_search_blocks_covers_command_output_lens_filters_and_redaction
     assert_eq!(oom_hits.len(), 1);
     assert_eq!(oom_hits[0].match_source, "output");
     assert_eq!(oom_hits[0].block.exit_code, Some(1));
-    assert!(!oom_hits[0].snippet.contains("ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"));
+    assert!(
+        !oom_hits[0]
+            .snippet
+            .contains("ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890")
+    );
     assert!(oom_hits[0].snippet.contains("[REDACTED"));
 
     // Raw secret cannot be matched either
-    assert!(tracker.search_blocks("ghp_abcdefghijklmnopqrstuvwxyz", false, false, None).is_empty());
+    assert!(
+        tracker
+            .search_blocks("ghp_abcdefghijklmnopqrstuvwxyz", false, false, None)
+            .is_empty()
+    );
 
     // 2. Lens match + anomaly filter
     let lens_hits = tracker.search_blocks("/data", false, true, Some(ClusterLensKind::DiskUsage));
     assert_eq!(lens_hits.len(), 1);
     assert_eq!(lens_hits[0].match_source, "lens");
-    assert_eq!(lens_hits[0].block.lens_kind, Some(ClusterLensKind::DiskUsage));
+    assert_eq!(
+        lens_hits[0].block.lens_kind,
+        Some(ClusterLensKind::DiskUsage)
+    );
 
     // 3. Only-failed filter isolates block 1
     let failed_hits = tracker.search_blocks("", true, false, None);
@@ -120,9 +150,17 @@ fn m3_all_eight_ops_lens_templates_validate_match_parse_and_do_not_override_buil
 
     let mut seen_ids = std::collections::HashSet::new();
     for tpl in &templates {
-        assert!(tpl.id.starts_with("tpl-"), "template id must use tpl- prefix: {}", tpl.id);
+        assert!(
+            tpl.id.starts_with("tpl-"),
+            "template id must use tpl- prefix: {}",
+            tpl.id
+        );
         assert_eq!(tpl.id, tpl.rule.id);
-        assert!(seen_ids.insert(tpl.id.clone()), "duplicate template id {}", tpl.id);
+        assert!(
+            seen_ids.insert(tpl.id.clone()),
+            "duplicate template id {}",
+            tpl.id
+        );
         assert!(
             !tpl.rule.override_builtin,
             "template {} must default override_builtin=false",
@@ -145,7 +183,11 @@ fn m3_all_eight_ops_lens_templates_validate_match_parse_and_do_not_override_buil
 
         let res = test_custom_lens_rule(&tpl.rule, &tpl.sample_command, &tpl.sample_output)
             .unwrap_or_else(|e| panic!("template {} test execution failed: {e}", tpl.id));
-        assert!(res.command_matched, "template {} command_matched=false", tpl.id);
+        assert!(
+            res.command_matched,
+            "template {} command_matched=false",
+            tpl.id
+        );
         assert_eq!(
             res.parse_status,
             ClusterParseStatus::Parsed,
@@ -236,9 +278,13 @@ async fn m2_live_session_manager_search_enforces_private_and_cross_window_isolat
     // Wait briefly for shells to process the printf and record blocks
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
-        let ready = [&norm.session_id, &priv_win1.session_id, &priv_win2.session_id]
-            .iter()
-            .all(|sid| !mgr.get_command_blocks(sid).unwrap_or_default().is_empty());
+        let ready = [
+            &norm.session_id,
+            &priv_win1.session_id,
+            &priv_win2.session_id,
+        ]
+        .iter()
+        .all(|sid| !mgr.get_command_blocks(sid).unwrap_or_default().is_empty());
         if ready || tokio::time::Instant::now() >= deadline {
             break;
         }

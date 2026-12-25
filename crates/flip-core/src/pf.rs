@@ -210,7 +210,10 @@ impl PortForwardManager {
     }
 
     /// List active ephemeral loopback forwards strictly belonging to `session_id` (v0.6.1 P2-03).
-    pub fn list_ephemeral_forwards_for_session(&self, session_id: &str) -> Vec<EphemeralForwardInfo> {
+    pub fn list_ephemeral_forwards_for_session(
+        &self,
+        session_id: &str,
+    ) -> Vec<EphemeralForwardInfo> {
         let mut items: Vec<EphemeralForwardInfo> = self
             .running
             .lock()
@@ -729,7 +732,10 @@ impl PortForwardManager {
                         .map_err(|e| {
                             FlipError::Io(std::io::Error::new(
                                 e.kind(),
-                                format!("failed to bind SOCKS5 {bind_addr}:{}: {e}", rule.local_port),
+                                format!(
+                                    "failed to bind SOCKS5 {bind_addr}:{}: {e}",
+                                    rule.local_port
+                                ),
                             ))
                         })?;
                     let actual_port = listener.local_addr()?.port();
@@ -857,8 +863,11 @@ impl PortForwardManager {
         if matches!(rt.ownership, PfHandleOwnership::Owned) && rt._pool_lease.is_none() {
             let _ = tokio::time::timeout(
                 Duration::from_millis(800),
-                rt.ssh_handle
-                    .disconnect(russh::Disconnect::ByApplication, "port forward stopped", "en"),
+                rt.ssh_handle.disconnect(
+                    russh::Disconnect::ByApplication,
+                    "port forward stopped",
+                    "en",
+                ),
             )
             .await;
         }
@@ -940,16 +949,18 @@ impl PortForwardManager {
             }
         }
         for (id, _) in targets {
-            let _ = self
-                .stop_rule_internal(&id, Some(reason.to_string()))
-                .await;
+            let _ = self.stop_rule_internal(&id, Some(reason.to_string())).await;
         }
         suspended_ids
     }
 
     /// Suspend a single unhealthy persistent rule (e.g. detected by `probe_rule_health`) before recovery restarts it.
     /// Ephemeral borrowed rules are strictly excluded from automatic recovery (v0.6.1 P1-05).
-    pub async fn suspend_rule(&self, rule_id: &str, reason: &str) -> Option<(String, Option<(String, String)>)> {
+    pub async fn suspend_rule(
+        &self,
+        rule_id: &str,
+        reason: &str,
+    ) -> Option<(String, Option<(String, String)>)> {
         let meta = {
             let guard = self.running.lock().unwrap();
             guard.get(rule_id).and_then(|r| {
@@ -1048,9 +1059,7 @@ impl PortForwardManager {
             .map(|(id, _)| id.clone())
             .collect();
         for id in ids {
-            let _ = self
-                .stop_rule_internal(&id, Some(reason.to_string()))
-                .await;
+            let _ = self.stop_rule_internal(&id, Some(reason.to_string())).await;
         }
     }
 
@@ -1137,13 +1146,17 @@ async fn handle_socks5_client(
         client.write_all(&[0x05, 0x00]).await?;
     } else {
         client.write_all(&[0x05, 0xff]).await?;
-        return Err(FlipError::InvalidArgument("no acceptable SOCKS5 auth method".into()));
+        return Err(FlipError::InvalidArgument(
+            "no acceptable SOCKS5 auth method".into(),
+        ));
     }
 
     let mut req = [0u8; 4];
     client.read_exact(&mut req).await?;
     if req[0] != 0x05 {
-        return Err(FlipError::InvalidArgument("invalid SOCKS5 request version".into()));
+        return Err(FlipError::InvalidArgument(
+            "invalid SOCKS5 request version".into(),
+        ));
     }
     // Strictly reject BIND (0x02) and UDP ASSOCIATE (0x03) with reply 0x07 (Command not supported)
     if req[1] != 0x01 {

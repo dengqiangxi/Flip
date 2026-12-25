@@ -10,7 +10,9 @@ fn spawn_local_in_window(mgr: &SessionManager, window_label: &str) -> String {
         skip_runtime_shells: true,
         ..Default::default()
     };
-    let info = mgr.create_local_session(opts).expect("create local session");
+    let info = mgr
+        .create_local_session(opts)
+        .expect("create local session");
     mgr.set_initial_session_owner(&info.session_id, window_label)
         .expect("set initial owner");
     info.session_id
@@ -40,7 +42,12 @@ fn split(
     }
 }
 
-fn tab(id: &str, active_pane_id: &str, zoomed_pane_id: Option<&str>, root: LiveLayoutNode) -> LiveLayoutTab {
+fn tab(
+    id: &str,
+    active_pane_id: &str,
+    zoomed_pane_id: Option<&str>,
+    root: LiveLayoutNode,
+) -> LiveLayoutTab {
     LiveLayoutTab {
         id: id.into(),
         title: id.into(),
@@ -71,14 +78,26 @@ async fn t5_multi_window_layout_isolation_strict_seq_detach_and_close_guards() {
                 "tab-m1",
                 "p2",
                 Some("p2"),
-                split("sp-1", "horizontal", 0.65, pane("p1", &s1, "s1"), pane("p2", &s2, "s2")),
+                split(
+                    "sp-1",
+                    "horizontal",
+                    0.65,
+                    pane("p1", &s1, "s1"),
+                    pane("p2", &s2, "s2"),
+                ),
             ),
             // Deliberately inject foreign window session s3 & bogus session id -> must be pruned!
             tab(
                 "tab-foreign",
                 "p3",
                 None,
-                split("sp-bad", "vertical", 0.5, pane("p3", &s3, "foreign"), pane("p4", "ghost-id", "ghost")),
+                split(
+                    "sp-bad",
+                    "vertical",
+                    0.5,
+                    pane("p3", &s3, "foreign"),
+                    pane("p4", "ghost-id", "ghost"),
+                ),
             ),
         ],
     };
@@ -99,11 +118,17 @@ async fn t5_multi_window_layout_isolation_strict_seq_detach_and_close_guards() {
     assert_eq!(snap_main.seq, 1);
     let parsed_main: LiveWindowLayoutDoc =
         serde_json::from_str(snap_main.layout_json.as_deref().unwrap()).unwrap();
-    assert_eq!(parsed_main.tabs.len(), 1, "foreign-only tab must be dropped");
+    assert_eq!(
+        parsed_main.tabs.len(),
+        1,
+        "foreign-only tab must be dropped"
+    );
     assert_eq!(parsed_main.tabs[0].active_pane_id, "p2");
     assert_eq!(parsed_main.tabs[0].zoomed_pane_id.as_deref(), Some("p2"));
     match &parsed_main.tabs[0].root {
-        LiveLayoutNode::Split { direction, ratio, .. } => {
+        LiveLayoutNode::Split {
+            direction, ratio, ..
+        } => {
             assert_eq!(direction, "horizontal");
             assert!((*ratio - 0.65).abs() < 1e-6);
         }
@@ -119,13 +144,23 @@ async fn t5_multi_window_layout_isolation_strict_seq_detach_and_close_guards() {
     let r_dup = mgr
         .save_live_window_layout("main", 1, &serde_json::to_string(&doc_main_alt).unwrap())
         .unwrap();
-    assert!(!r_dup.accepted, "same seq=1 with different content must be rejected");
+    assert!(
+        !r_dup.accepted,
+        "same seq=1 with different content must be rejected"
+    );
     assert_eq!(r_dup.seq, 1);
     // Stored layout still has both s1 and s2
-    let still_main: LiveWindowLayoutDoc =
-        serde_json::from_str(mgr.get_live_window_layout("main").layout_json.as_deref().unwrap())
-            .unwrap();
-    assert!(matches!(still_main.tabs[0].root, LiveLayoutNode::Split { .. }));
+    let still_main: LiveWindowLayoutDoc = serde_json::from_str(
+        mgr.get_live_window_layout("main")
+            .layout_json
+            .as_deref()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        still_main.tabs[0].root,
+        LiveLayoutNode::Split { .. }
+    ));
 
     // 4. Secondary window has completely isolated layout & seq space
     let doc_sec = LiveWindowLayoutDoc {
@@ -135,7 +170,13 @@ async fn t5_multi_window_layout_isolation_strict_seq_detach_and_close_guards() {
             "tab-s1",
             "ps1",
             None,
-            split("sp-sec", "vertical", 0.35, pane("ps1", &s3, "s3"), pane("ps2", &s4, "s4")),
+            split(
+                "sp-sec",
+                "vertical",
+                0.35,
+                pane("ps1", &s3, "s3"),
+                pane("ps2", &s4, "s4"),
+            ),
         )],
     };
     let rs1 = mgr
@@ -163,11 +204,17 @@ async fn t5_multi_window_layout_isolation_strict_seq_detach_and_close_guards() {
     //    collapses split -> single pane s2, and atomically bumps main's seq from 6 -> 7!
     mgr.transfer_session_owner(&s1, "win-sec-2").unwrap();
     let after_detach = mgr.get_live_window_layout("main");
-    assert_eq!(after_detach.seq, 7, "detach must atomically bump source window seq");
+    assert_eq!(
+        after_detach.seq, 7,
+        "detach must atomically bump source window seq"
+    );
     let main_after: LiveWindowLayoutDoc =
         serde_json::from_str(after_detach.layout_json.as_deref().unwrap()).unwrap();
     assert_eq!(main_after.tabs.len(), 1);
-    assert_eq!(main_after.tabs[0].zoomed_pane_id, None, "collapsed 1-pane tab clears zoomedPaneId");
+    assert_eq!(
+        main_after.tabs[0].zoomed_pane_id, None,
+        "collapsed 1-pane tab clears zoomedPaneId"
+    );
     match &main_after.tabs[0].root {
         LiveLayoutNode::Pane { session_id, .. } => assert_eq!(session_id, &s2),
         other => panic!("expected collapsed pane s2, got {other:?}"),
@@ -182,9 +229,13 @@ async fn t5_multi_window_layout_isolation_strict_seq_detach_and_close_guards() {
     let r8 = mgr.save_live_window_layout("main", 8, &raw_main_1).unwrap();
     assert!(r8.accepted);
     assert!(r8.pruned_session_ids.contains(&s1));
-    let main_after_8: LiveWindowLayoutDoc =
-        serde_json::from_str(mgr.get_live_window_layout("main").layout_json.as_deref().unwrap())
-            .unwrap();
+    let main_after_8: LiveWindowLayoutDoc = serde_json::from_str(
+        mgr.get_live_window_layout("main")
+            .layout_json
+            .as_deref()
+            .unwrap(),
+    )
+    .unwrap();
     match &main_after_8.tabs[0].root {
         LiveLayoutNode::Pane { session_id, .. } => assert_eq!(session_id, &s2),
         other => panic!("s1 should remain pruned from main, got {other:?}"),
@@ -218,13 +269,23 @@ async fn t5_multi_window_layout_isolation_strict_seq_detach_and_close_guards() {
     let late_write = mgr
         .save_live_window_layout("win-sec-1", 99, &serde_json::to_string(&doc_sec).unwrap())
         .unwrap();
-    assert!(!late_write.accepted, "closed window must reject late layout writes");
-    assert!(late_write.closed, "closed window rejection must report closed=true");
+    assert!(
+        !late_write.accepted,
+        "closed window must reject late layout writes"
+    );
+    assert!(
+        late_write.closed,
+        "closed window rejection must report closed=true"
+    );
     assert_eq!(mgr.get_live_window_layout("win-sec-1").layout_json, None);
 
     // Main and win-sec-2 remain completely unaffected
     assert!(mgr.get_live_window_layout("main").layout_json.is_some());
-    assert!(mgr.get_live_window_layout("win-sec-2").layout_json.is_some());
+    assert!(
+        mgr.get_live_window_layout("win-sec-2")
+            .layout_json
+            .is_some()
+    );
 
     mgr.close_all();
 }

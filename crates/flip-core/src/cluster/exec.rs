@@ -131,7 +131,11 @@ pub(crate) fn finalize_stream_with_redaction(
     (raw_prefix, redacted_prefix, truncated)
 }
 
-fn finalize_pty_captured(raw_captured: &str, raw_trunc: bool, max_bytes: usize) -> (String, String, bool) {
+fn finalize_pty_captured(
+    raw_captured: &str,
+    raw_trunc: bool,
+    max_bytes: usize,
+) -> (String, String, bool) {
     let (raw_prefix, cut) = truncate_utf8_head(raw_captured, max_bytes);
     let redacted_full = redact_text(raw_captured, &[]).redacted_text;
     let (display_prefix, redacted_cut) = truncate_utf8_head(&redacted_full, max_bytes);
@@ -534,7 +538,10 @@ pub async fn run_ssh_exec_command(
     } else if timed_out {
         (
             ClusterHostStatus::TimedOut,
-            Some(format!("SSH exec timed out after {}ms", timeout.as_millis())),
+            Some(format!(
+                "SSH exec timed out after {}ms",
+                timeout.as_millis()
+            )),
         )
     } else if got_failure
         && !got_success
@@ -563,17 +570,26 @@ pub async fn run_ssh_exec_command(
     } else if !got_close {
         (
             ClusterHostStatus::OutcomeUnknown,
-            Some("SSH exec channel ended without Close or exit status; remote outcome unknown".into()),
+            Some(
+                "SSH exec channel ended without Close or exit status; remote outcome unknown"
+                    .into(),
+            ),
         )
     } else if got_success || got_any_output || got_eof {
         (
             ClusterHostStatus::CompletedMissingExit,
-            Some("SSH exec channel closed cleanly without sending exit-status (RFC 4254 §6.10)".into()),
+            Some(
+                "SSH exec channel closed cleanly without sending exit-status (RFC 4254 §6.10)"
+                    .into(),
+            ),
         )
     } else {
         (
             ClusterHostStatus::OutcomeUnknown,
-            Some("SSH exec channel closed before confirming exec acceptance; remote outcome unknown".into()),
+            Some(
+                "SSH exec channel closed before confirming exec acceptance; remote outcome unknown"
+                    .into(),
+            ),
         )
     };
 
@@ -674,7 +690,10 @@ pub async fn run_pty_marker_command(
     if Instant::now() >= deadline {
         return mk_err(
             ClusterHostStatus::TimedOut,
-            format!("timed out after {}ms before sending PTY command", timeout.as_millis()),
+            format!(
+                "timed out after {}ms before sending PTY command",
+                timeout.as_millis()
+            ),
         );
     }
 
@@ -841,7 +860,10 @@ pub async fn run_pty_marker_command(
             "",
         ),
         duration_ms: started.elapsed().as_millis() as u64,
-        error: Some(format!("PTY command timed out after {}ms", timeout.as_millis())),
+        error: Some(format!(
+            "PTY command timed out after {}ms",
+            timeout.as_millis()
+        )),
     }
 }
 

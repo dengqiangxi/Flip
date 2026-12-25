@@ -65,14 +65,18 @@ fn read_reg_file_text(path: &Path) -> FlipResult<String> {
     if raw.starts_with(&[0xFF, 0xFE]) {
         // Windows `regedit /e` UTF-16LE BOM
         let u16s: Vec<u16> = raw[2..]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         String::from_utf16(&u16s)
             .map_err(|e| FlipError::InvalidArgument(format!("invalid UTF-16LE .reg file: {e}")))
     } else if raw.starts_with(&[0xFE, 0xFF]) {
         let u16s: Vec<u16> = raw[2..]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect();
         String::from_utf16(&u16s)
@@ -105,7 +109,10 @@ fn percent_decode(s: &str) -> String {
 }
 
 fn unescape_reg_string(s: &str) -> String {
-    let inner = s.strip_prefix('"').and_then(|x| x.strip_suffix('"')).unwrap_or(s);
+    let inner = s
+        .strip_prefix('"')
+        .and_then(|x| x.strip_suffix('"'))
+        .unwrap_or(s);
     let mut out = String::with_capacity(inner.len());
     let mut chars = inner.chars();
     while let Some(c) = chars.next() {
@@ -134,9 +141,7 @@ fn parse_putty_port_forwardings(raw: &str) -> Vec<PuttyPortForwardDraft> {
         if tok.is_empty() {
             continue;
         }
-        let cleaned = tok
-            .trim_start_matches('4')
-            .trim_start_matches('6');
+        let cleaned = tok.trim_start_matches('4').trim_start_matches('6');
         let Some(first) = cleaned.chars().next() else {
             continue;
         };
@@ -348,7 +353,9 @@ pub fn preview_putty_reg_import(store: &Store, reg_path: &str) -> FlipResult<Put
                 3 => Some(ProxyType::Http),
                 0 => None,
                 other => {
-                    sw.push(format!("Unsupported PuTTY ProxyMethod={other}; proxy skipped"));
+                    sw.push(format!(
+                        "Unsupported PuTTY ProxyMethod={other}; proxy skipped"
+                    ));
                     None
                 }
             };

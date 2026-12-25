@@ -880,7 +880,8 @@ impl McpRuntime {
                 if host.is_empty() || config_path.is_empty() || goal.is_empty() {
                     return Err((
                         "INVALID_ARGUMENT",
-                        "safe_edit_service_config requires arguments: host, config_path, goal".into(),
+                        "safe_edit_service_config requires arguments: host, config_path, goal"
+                            .into(),
                     ));
                 }
                 let host_ref = if group.is_empty() {
@@ -894,7 +895,9 @@ impl McpRuntime {
                     format!("service '{service}'")
                 };
                 Ok(McpPromptRendered {
-                    description: format!("Safe config edit workflow for {config_path} on {host_ref}"),
+                    description: format!(
+                        "Safe config edit workflow for {config_path} on {host_ref}"
+                    ),
                     user_message: format!(
                         "Safely update `{config_path}` on {host_ref} ({svc_hint}) with goal: {goal}.\n\n\
                          Follow this exact flip MCP workflow:\n\
@@ -911,7 +914,10 @@ impl McpRuntime {
                 let host = arg("host");
                 let group = arg("group");
                 if host.is_empty() {
-                    return Err(("INVALID_ARGUMENT", "diagnose_host_health requires argument: host".into()));
+                    return Err((
+                        "INVALID_ARGUMENT",
+                        "diagnose_host_health requires argument: host".into(),
+                    ));
                 }
                 let host_ref = if group.is_empty() {
                     format!("host '{host}'")
@@ -970,7 +976,9 @@ impl McpRuntime {
                 let verify_step = if verify_cmd.is_empty() {
                     "include `verifyCommand` if the service provides a syntax check (with `rollbackOnVerifyFail: true`)".to_string()
                 } else {
-                    format!("pass `verifyCommand: \"{verify_cmd}\"` and `rollbackOnVerifyFail: true`")
+                    format!(
+                        "pass `verifyCommand: \"{verify_cmd}\"` and `rollbackOnVerifyFail: true`"
+                    )
                 };
                 let reload_step = if reload_cmd.is_empty() {
                     "If reload is needed, run it with `broadcast_command(group, command, strategy: \"serial\", failFast: true)` so nodes roll cleanly one by one.".to_string()
@@ -980,7 +988,9 @@ impl McpRuntime {
                     )
                 };
                 Ok(McpPromptRendered {
-                    description: format!("Canary rolling config update for '{config_path}' on group '{group}'"),
+                    description: format!(
+                        "Canary rolling config update for '{config_path}' on group '{group}'"
+                    ),
                     user_message: format!(
                         "Safely roll out '{goal}' on '{config_path}' across flip group '{group}':\n\
                          1. Call `open_group_split(group: \"{group}\", direction: \"grid\", bringToFront: true)` so all target nodes are connected and visible side-by-side.\n\
@@ -1020,5 +1030,4 @@ impl McpRuntime {
             other => Err(("NOT_FOUND", format!("unknown MCP prompt '{other}'"))),
         }
     }
-
 }

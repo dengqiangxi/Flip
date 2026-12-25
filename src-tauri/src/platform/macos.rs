@@ -135,10 +135,7 @@ pub async fn pick_local_path(
         }
         let response = panel.runModal();
         if response == NSModalResponseOK {
-            let picked = panel
-                .URL()
-                .and_then(|u| u.path())
-                .map(|p| p.to_string());
+            let picked = panel.URL().and_then(|u| u.path()).map(|p| p.to_string());
             let _ = tx.send(Ok(picked));
         } else {
             let _ = tx.send(Ok(None));
