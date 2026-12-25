@@ -23,9 +23,7 @@ use sha2::{Digest, Sha256};
 use crate::error::{FlipError, FlipResult};
 use crate::session::{SessionKind, SessionManager};
 use crate::store::Store;
-use crate::store::entities::{
-    HostEnvironment, HostProtectionMode, HostRecord, ProxyConfig,
-};
+use crate::store::entities::{HostEnvironment, HostProtectionMode, HostRecord, ProxyConfig};
 
 /// Maximum number of non-private cluster task reports retained in memory.
 pub const MAX_CLUSTER_HISTORY_ENTRIES: usize = 20;
@@ -113,7 +111,10 @@ pub enum ClusterHostStatus {
 
 impl ClusterHostStatus {
     pub fn is_terminal(self) -> bool {
-        !matches!(self, ClusterHostStatus::Pending | ClusterHostStatus::Running)
+        !matches!(
+            self,
+            ClusterHostStatus::Pending | ClusterHostStatus::Running
+        )
     }
 
     pub fn counts_as_succeeded(self) -> bool {
@@ -123,7 +124,10 @@ impl ClusterHostStatus {
     /// True if the host completed execution with a definitive exit code (regardless of 0 vs non-0),
     /// assuming output itself was not truncated.
     pub fn has_definitive_completion(self) -> bool {
-        matches!(self, ClusterHostStatus::Succeeded | ClusterHostStatus::Failed)
+        matches!(
+            self,
+            ClusterHostStatus::Succeeded | ClusterHostStatus::Failed
+        )
     }
 }
 
@@ -158,185 +162,18 @@ pub enum ClusterConsensus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ClusterActor {
-    HumanGui { owner_window: String },
-    McpClient { client_id: String, client_name: String },
+    HumanGui {
+        owner_window: String,
+    },
+    McpClient {
+        client_id: String,
+        client_name: String,
+    },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HopIdentity {
-    pub host_id: String,
-    pub address: String,
-    pub port: u16,
-}
-
-/// Immutable snapshot of a target's effective connection identity captured when a cluster task or
-/// approval is frozen (Rev.2.1 P1-3). Prevents silent target hijacking if a host's address, port,
-/// proxy, jump chain, or session binding is edited while a long-running task or approval is pending.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ConnectionIdentitySnapshot {
-    pub host_id: Option<String>,
-    pub address: Option<String>,
-    pub port: Option<u16>,
-    pub username: Option<String>,
-    pub identity_id: Option<String>,
-    pub ssh_key_id: Option<String>,
-    pub host_key_alias: Option<String>,
-    pub strict_host_key_checking: bool,
-    pub host_chain_id: Option<String>,
-    pub chain_hops: Vec<HopIdentity>,
-    pub proxy_type: Option<String>,
-    pub proxy_host: Option<String>,
-    pub proxy_port: Option<u16>,
-    pub proxy_username: Option<String>,
-    pub proxy_command: Option<String>,
-    pub session_id: Option<String>,
-    pub ssh_generation: Option<u64>,
-    pub identity_hash: String,
-}
+pub use crate::store::identity::{ConnectionIdentitySnapshot, HopIdentity};
 
 impl ConnectionIdentitySnapshot {
-    fn compute_hash(
-        host_id: Option<&str>,
-        address: Option<&str>,
-        port: Option<u16>,
-        username: Option<&str>,
-        identity_id: Option<&str>,
-        ssh_key_id: Option<&str>,
-        host_key_alias: Option<&str>,
-        strict_host_key_checking: bool,
-        host_chain_id: Option<&str>,
-        chain_hops: &[HopIdentity],
-        proxy: Option<&ProxyConfig>,
-        proxy_command: Option<&str>,
-        session_id: Option<&str>,
-        ssh_generation: Option<u64>,
-    ) -> String {
-        let mut h = Sha256::new();
-        let mut feed = |k: &str, v: &str| {
-            h.update(k.as_bytes());
-            h.update(b"=");
-            h.update(v.len().to_be_bytes());
-            h.update(b":");
-            h.update(v.as_bytes());
-            h.update(b"\n");
-        };
-        feed("host_id", host_id.unwrap_or(""));
-        feed("address", address.unwrap_or(""));
-        feed("port", &port.map(|p| p.to_string()).unwrap_or_default());
-        feed("username", username.unwrap_or(""));
-        feed("identity_id", identity_id.unwrap_or(""));
-        feed("ssh_key_id", ssh_key_id.unwrap_or(""));
-        feed("host_key_alias", host_key_alias.unwrap_or(""));
-        feed(
-            "strict_host_key_checking",
-            if strict_host_key_checking { "1" } else { "0" },
-        );
-        feed("host_chain_id", host_chain_id.unwrap_or(""));
-        for hop in chain_hops {
-            feed(
-                "hop",
-                &format!("{}|{}:{}", hop.host_id, hop.address, hop.port),
-            );
-        }
-        if let Some(p) = proxy {
-            let ptype = serde_json::to_string(&p.proxy_type).unwrap_or_default();
-            feed(
-                "proxy",
-                &format!(
-                    "{ptype}|{}:{}|{}",
-                    p.host,
-                    p.port,
-                    p.username.as_deref().unwrap_or("")
-                ),
-            );
-        } else {
-            feed("proxy", "");
-        }
-        feed("proxy_command", proxy_command.unwrap_or(""));
-        feed("session_id", session_id.unwrap_or(""));
-        feed(
-            "ssh_generation",
-            &ssh_generation.map(|g| g.to_string()).unwrap_or_default(),
-        );
-        HEXLOWER.encode(&h.finalize())
-    }
-
-    pub fn for_host(store: &Store, host_id: &str) -> FlipResult<Self> {
-        let merged = store.resolve_merged_host_config(host_id)?;
-        let mut chain_hops = Vec::new();
-        if let Some(ref chain_id) = merged.host_chain_id
-            && let Ok(chain) = store.get_host_chain(chain_id)
-        {
-            for hop_id in &chain.hop_host_ids {
-                if let Ok(hop_host) = store.get_host(hop_id) {
-                    chain_hops.push(HopIdentity {
-                        host_id: hop_host.id,
-                        address: hop_host.address,
-                        port: hop_host.port,
-                    });
-                } else {
-                    chain_hops.push(HopIdentity {
-                        host_id: hop_id.clone(),
-                        address: "<missing>".into(),
-                        port: 0,
-                    });
-                }
-            }
-        }
-        let identity_hash = Self::compute_hash(
-            Some(&merged.host_id),
-            Some(&merged.address),
-            Some(merged.port),
-            merged.username.as_deref(),
-            merged.identity_id.as_deref(),
-            merged.ssh_key_id.as_deref(),
-            merged.host_key_alias.as_deref(),
-            merged.strict_host_key_checking,
-            merged.host_chain_id.as_deref(),
-            &chain_hops,
-            merged.proxy.as_ref(),
-            merged.proxy_command.as_deref(),
-            None,
-            None,
-        );
-        let (proxy_type, proxy_host, proxy_port, proxy_username) = match merged.proxy {
-            Some(p) => (
-                Some(
-                    serde_json::to_string(&p.proxy_type)
-                        .unwrap_or_default()
-                        .trim_matches('"')
-                        .to_string(),
-                ),
-                Some(p.host),
-                Some(p.port),
-                p.username,
-            ),
-            None => (None, None, None, None),
-        };
-        Ok(Self {
-            host_id: Some(merged.host_id),
-            address: Some(merged.address),
-            port: Some(merged.port),
-            username: merged.username,
-            identity_id: merged.identity_id,
-            ssh_key_id: merged.ssh_key_id,
-            host_key_alias: merged.host_key_alias,
-            strict_host_key_checking: merged.strict_host_key_checking,
-            host_chain_id: merged.host_chain_id,
-            chain_hops,
-            proxy_type,
-            proxy_host,
-            proxy_port,
-            proxy_username,
-            proxy_command: merged.proxy_command,
-            session_id: None,
-            ssh_generation: None,
-            identity_hash,
-        })
-    }
-
     pub fn for_session(
         store: &Store,
         sessions: &SessionManager,
@@ -429,15 +266,19 @@ pub fn verify_host_connection_identity_unchanged(
         expected.strict_host_key_checking,
         expected.host_chain_id.as_deref(),
         &expected.chain_hops,
-        expected.proxy_type.as_deref().and_then(|pt| {
-            let proxy_type = serde_json::from_str(&format!("\"{pt}\"")).ok()?;
-            Some(ProxyConfig {
-                proxy_type,
-                host: expected.proxy_host.clone().unwrap_or_default(),
-                port: expected.proxy_port.unwrap_or(0),
-                username: expected.proxy_username.clone(),
+        expected
+            .proxy_type
+            .as_deref()
+            .and_then(|pt| {
+                let proxy_type = serde_json::from_str(&format!("\"{pt}\"")).ok()?;
+                Some(ProxyConfig {
+                    proxy_type,
+                    host: expected.proxy_host.clone().unwrap_or_default(),
+                    port: expected.proxy_port.unwrap_or(0),
+                    username: expected.proxy_username.clone(),
+                })
             })
-        }).as_ref(),
+            .as_ref(),
         expected.proxy_command.as_deref(),
         None,
         None,
@@ -756,38 +597,35 @@ pub fn evaluate_target_execution_policy(
         let ctx = crate::mcp::policy::McpVisibilityContext::build(store);
         if let Some(ref hid) = target.host_id {
             match ctx.hosts_by_id.get(hid) {
-                Some(host) => match crate::mcp::policy::evaluate_host_target_access(
-                    &fresh_client,
-                    host,
-                    &ctx,
-                ) {
-                    crate::mcp::policy::HostTargetAccess::Denied { code, reason } => {
-                        return TargetPolicyDecision::Deny { code, reason };
-                    }
-                    crate::mcp::policy::HostTargetAccess::Allowed {
-                        forced_rule: Some(crate::mcp::store::ProdAccessPolicy::Readonly),
-                        readonly_from_prod,
-                    } => {
-                        let is_mutating_op = !matches!(
-                            op_kind,
-                            ClusterOperationKind::BuiltinHealthProbe
-                        );
-                        if is_mutating_op {
-                            return TargetPolicyDecision::Deny {
-                                code: if readonly_from_prod {
-                                    "PROD_ACCESS_DENIED"
-                                } else {
-                                    "MCP_TARGET_READONLY_DENIED"
-                                },
-                                reason: format!(
-                                    "MCP client '{client_name}' is restricted to readonly on '{}'",
-                                    target.host_label
-                                ),
-                            };
+                Some(host) => {
+                    match crate::mcp::policy::evaluate_host_target_access(&fresh_client, host, &ctx)
+                    {
+                        crate::mcp::policy::HostTargetAccess::Denied { code, reason } => {
+                            return TargetPolicyDecision::Deny { code, reason };
                         }
+                        crate::mcp::policy::HostTargetAccess::Allowed {
+                            forced_rule: Some(crate::mcp::store::ProdAccessPolicy::Readonly),
+                            readonly_from_prod,
+                        } => {
+                            let is_mutating_op =
+                                !matches!(op_kind, ClusterOperationKind::BuiltinHealthProbe);
+                            if is_mutating_op {
+                                return TargetPolicyDecision::Deny {
+                                    code: if readonly_from_prod {
+                                        "PROD_ACCESS_DENIED"
+                                    } else {
+                                        "MCP_TARGET_READONLY_DENIED"
+                                    },
+                                    reason: format!(
+                                        "MCP client '{client_name}' is restricted to readonly on '{}'",
+                                        target.host_label
+                                    ),
+                                };
+                            }
+                        }
+                        crate::mcp::policy::HostTargetAccess::Allowed { .. } => {}
                     }
-                    crate::mcp::policy::HostTargetAccess::Allowed { .. } => {}
-                },
+                }
                 None => {
                     return TargetPolicyDecision::Deny {
                         code: "TARGET_HOST_UNAVAILABLE",
@@ -1163,8 +1001,8 @@ impl ClusterHistoryStore {
 /// Export helper: neutralize CSV/spreadsheet formula injection (`=`, `+`, `-`, `@`, `\t`, `\r`).
 pub fn sanitize_csv_cell(raw: &str) -> String {
     let trimmed_start = raw.trim_start_matches(' ');
-    let needs_prefix = raw.starts_with(['\t', '\r'])
-        || trimmed_start.starts_with(['=', '+', '-', '@']);
+    let needs_prefix =
+        raw.starts_with(['\t', '\r']) || trimmed_start.starts_with(['=', '+', '-', '@']);
     let neutralized = if needs_prefix {
         format!("'{raw}")
     } else {
@@ -1244,7 +1082,7 @@ mod tests {
             })
             .unwrap();
         let chain = store
-            .save_host_chain(None, "prod-chain", &[jump.id.clone()])
+            .save_host_chain(None, "prod-chain", std::slice::from_ref(&jump.id))
             .unwrap();
         let target_host = store
             .save_host(&HostInput {
@@ -1268,7 +1106,8 @@ mod tests {
             })
             .unwrap();
 
-        let frozen = FrozenTargetSet::from_hosts(&store, &[target_host.clone()]).unwrap();
+        let frozen =
+            FrozenTargetSet::from_hosts(&store, std::slice::from_ref(&target_host)).unwrap();
         let sessions = SessionManager::new();
         assert!(verify_frozen_target_unchanged(&store, &sessions, &frozen.targets[0]).is_ok());
 
@@ -1335,10 +1174,12 @@ mod tests {
 
     #[tokio::test]
     async fn protected_unlock_scoping_never_crosses_sessions_hosts_or_mcp_and_allows_strict_health_probe()
-    {
+     {
         let (store, dir) = make_store();
         let sessions = SessionManager::new();
-        sessions.configure_shell_integration(Arc::clone(&store), &dir).unwrap();
+        sessions
+            .configure_shell_integration(Arc::clone(&store), &dir)
+            .unwrap();
 
         let host_strict = store
             .save_host(&HostInput {
@@ -1351,7 +1192,8 @@ mod tests {
             })
             .unwrap();
 
-        let frozen_host = FrozenTargetSet::from_hosts(&store, &[host_strict.clone()]).unwrap();
+        let frozen_host =
+            FrozenTargetSet::from_hosts(&store, std::slice::from_ref(&host_strict)).unwrap();
         let cmd_hash = sha256_hex_str("df -Pk");
 
         // 1. StrictReadonly allows BuiltinHealthProbe strictly under ExecOnly
@@ -1508,9 +1350,12 @@ mod tests {
             mixed,
             Err(FlipError::PolicyDenied { ref code, .. }) if code == "MIXED_PRIVATE_BATCH_DENIED"
         ));
-        let all_priv =
-            FrozenTargetSet::from_sessions(&store, &sessions, &[s_priv.session_id.clone()])
-                .unwrap();
+        let all_priv = FrozenTargetSet::from_sessions(
+            &store,
+            &sessions,
+            std::slice::from_ref(&s_priv.session_id),
+        )
+        .unwrap();
         assert!(all_priv.private_task);
         sessions.close_all();
 
@@ -1538,8 +1383,8 @@ mod tests {
             .unwrap();
         let frozen = FrozenTargetSet::from_hosts(&store, &[h1.clone(), h2.clone()]).unwrap();
 
-        let mk_res = |idx: usize, key: &str, label: &str, status: ClusterHostStatus| {
-            ClusterHostResult {
+        let mk_res =
+            |idx: usize, key: &str, label: &str, status: ClusterHostStatus| ClusterHostResult {
                 index: idx,
                 target_key: key.into(),
                 host_id: None,
@@ -1558,38 +1403,76 @@ mod tests {
                 parse_status: ClusterParseStatus::NotApplicable,
                 duration_ms: 10,
                 error: None,
-            }
-        };
+            };
 
         // Duplicate target_key with same len=2 MUST fail completeness check!
         let dup = vec![
-            mk_res(0, &frozen.targets[0].target_key, "web-01", ClusterHostStatus::Succeeded),
-            mk_res(1, &frozen.targets[0].target_key, "web-01", ClusterHostStatus::Succeeded),
+            mk_res(
+                0,
+                &frozen.targets[0].target_key,
+                "web-01",
+                ClusterHostStatus::Succeeded,
+            ),
+            mk_res(
+                1,
+                &frozen.targets[0].target_key,
+                "web-01",
+                ClusterHostStatus::Succeeded,
+            ),
         ];
         assert!(frozen.verify_result_completeness(&dup).is_err());
 
         // Non-terminal status MUST fail completeness check!
         let non_term = vec![
-            mk_res(0, &frozen.targets[0].target_key, "web-01", ClusterHostStatus::Succeeded),
-            mk_res(1, &frozen.targets[1].target_key, "web-02", ClusterHostStatus::Running),
+            mk_res(
+                0,
+                &frozen.targets[0].target_key,
+                "web-01",
+                ClusterHostStatus::Succeeded,
+            ),
+            mk_res(
+                1,
+                &frozen.targets[1].target_key,
+                "web-02",
+                ClusterHostStatus::Running,
+            ),
         ];
         assert!(frozen.verify_result_completeness(&non_term).is_err());
 
         // Exact 1-to-1 terminal coverage succeeds
         let ok = vec![
-            mk_res(0, &frozen.targets[0].target_key, "web-01", ClusterHostStatus::Succeeded),
-            mk_res(1, &frozen.targets[1].target_key, "web-02", ClusterHostStatus::CancelledOutcomeUnknown),
+            mk_res(
+                0,
+                &frozen.targets[0].target_key,
+                "web-01",
+                ClusterHostStatus::Succeeded,
+            ),
+            mk_res(
+                1,
+                &frozen.targets[1].target_key,
+                "web-02",
+                ClusterHostStatus::CancelledOutcomeUnknown,
+            ),
         ];
         assert!(frozen.verify_result_completeness(&ok).is_ok());
 
         // Consensus: 2 vs 2 tie -> Split, 3 vs 1 -> MajorityWithOutliers, 4 -> Identical
-        assert_eq!(determine_consensus(&[2, 2], true, true), ClusterConsensus::Split);
+        assert_eq!(
+            determine_consensus(&[2, 2], true, true),
+            ClusterConsensus::Split
+        );
         assert_eq!(
             determine_consensus(&[3, 1], true, true),
             ClusterConsensus::MajorityWithOutliers
         );
-        assert_eq!(determine_consensus(&[4], true, true), ClusterConsensus::Identical);
-        assert_eq!(determine_consensus(&[4], false, true), ClusterConsensus::Incomplete);
+        assert_eq!(
+            determine_consensus(&[4], true, true),
+            ClusterConsensus::Identical
+        );
+        assert_eq!(
+            determine_consensus(&[4], false, true),
+            ClusterConsensus::Incomplete
+        );
 
         // History bounds & privacy exclusion
         let hist = ClusterHistoryStore::new(2, 4096, 2048);
@@ -1643,7 +1526,10 @@ mod tests {
         assert!(hist.get_for_window("main", "t3").is_some());
 
         // CSV formula-injection sanitization
-        assert_eq!(sanitize_csv_cell("=CMD|' /C calc'!A0"), "'=CMD|' /C calc'!A0");
+        assert_eq!(
+            sanitize_csv_cell("=CMD|' /C calc'!A0"),
+            "'=CMD|' /C calc'!A0"
+        );
         assert_eq!(sanitize_csv_cell("+SUM(A1:A2)"), "'+SUM(A1:A2)");
         assert_eq!(sanitize_csv_cell(" -1+1"), "' -1+1");
         assert_eq!(sanitize_csv_cell("@malicious"), "'@malicious");

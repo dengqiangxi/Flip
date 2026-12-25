@@ -131,6 +131,7 @@ impl AdvisoryLock {
     pub fn try_acquire(lock_path: &Path) -> FlipResult<Self> {
         let file = OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(lock_path)?;

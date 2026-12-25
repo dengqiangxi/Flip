@@ -96,31 +96,33 @@ pub fn make_non_interactive_tofu_prompt_requester() -> PromptRequester {
 }
 
 fn make_non_interactive_prompt_requester_inner(accept_new_host_keys: bool) -> PromptRequester {
-    Arc::new(move |req: AuthPromptRequest, responder: oneshot::Sender<AuthPromptResponse>| {
-        if accept_new_host_keys && matches!(&req.kind, AuthPromptKind::Fingerprint { .. }) {
-            let _ = responder.send(AuthPromptResponse::HostKeyDecision {
-                accept: true,
-                replace_existing: false,
-            });
-            return Ok(());
-        }
-        let kind_desc = match &req.kind {
-            AuthPromptKind::Password { .. } => "password required",
-            AuthPromptKind::KeyboardInteractive { .. } => "2FA / keyboard-interactive required",
-            AuthPromptKind::RequestPassphrase { .. } => "SSH key passphrase required",
-            AuthPromptKind::Fingerprint { .. } => "new host key verification required",
-            AuthPromptKind::FingerprintChanged { .. } => {
-                "host key changed; manual verification required"
+    Arc::new(
+        move |req: AuthPromptRequest, responder: oneshot::Sender<AuthPromptResponse>| {
+            if accept_new_host_keys && matches!(&req.kind, AuthPromptKind::Fingerprint { .. }) {
+                let _ = responder.send(AuthPromptResponse::HostKeyDecision {
+                    accept: true,
+                    replace_existing: false,
+                });
+                return Ok(());
             }
-            AuthPromptKind::Identity { .. } => "SSH username/identity selection required",
-            AuthPromptKind::ChooseKey { .. } => "SSH key selection required",
-            AuthPromptKind::AuthInteractive { .. } => "interactive SSH authentication required",
-        };
-        Err(FlipError::SshAuthFailed {
-            stage: "recovery_non_interactive".into(),
-            message: format!("{RECOVERY_NEEDS_MANUAL_AUTH}: {kind_desc}"),
-        })
-    })
+            let kind_desc = match &req.kind {
+                AuthPromptKind::Password { .. } => "password required",
+                AuthPromptKind::KeyboardInteractive { .. } => "2FA / keyboard-interactive required",
+                AuthPromptKind::RequestPassphrase { .. } => "SSH key passphrase required",
+                AuthPromptKind::Fingerprint { .. } => "new host key verification required",
+                AuthPromptKind::FingerprintChanged { .. } => {
+                    "host key changed; manual verification required"
+                }
+                AuthPromptKind::Identity { .. } => "SSH username/identity selection required",
+                AuthPromptKind::ChooseKey { .. } => "SSH key selection required",
+                AuthPromptKind::AuthInteractive { .. } => "interactive SSH authentication required",
+            };
+            Err(FlipError::SshAuthFailed {
+                stage: "recovery_non_interactive".into(),
+                message: format!("{RECOVERY_NEEDS_MANUAL_AUTH}: {kind_desc}"),
+            })
+        },
+    )
 }
 
 #[derive(Clone)]
@@ -154,7 +156,7 @@ pub struct ResolvedConnectTarget {
     pub agent_sock_path: Option<PathBuf>,
     pub private_mode: bool,
     pub multiplexing_enabled: bool,
-    pub tmux_attach: Option<crate::tmux::TmuxAttachConfig>,
+    pub tmux_attach: Option<flip_primitives::tmux::TmuxAttachConfig>,
     pub host_tmux_config: Option<crate::store::entities::TmuxHostConfig>,
     /// Connect-time frozen `ConnectionIdentitySnapshot` hash for saved hosts (CR P1-03).
     pub connection_identity_hash: Option<String>,
@@ -278,7 +280,7 @@ pub struct ConnectedSshShell {
     pub negotiated_kex: Option<String>,
     pub negotiated_cipher: Option<String>,
     pub negotiated_host_key: Option<String>,
-    pub tmux_binding: Option<crate::tmux::TmuxSessionBinding>,
+    pub tmux_binding: Option<flip_primitives::tmux::TmuxSessionBinding>,
     pub early_output: Vec<u8>,
 }
 
@@ -297,7 +299,12 @@ pub fn resolve_connect_target(
         .agent_sock_override
         .as_deref()
         .map(PathBuf::from)
-        .or_else(|| std::env::var("SSH_AUTH_SOCK").ok().filter(|s| !s.is_empty()).map(PathBuf::from));
+        .or_else(|| {
+            std::env::var("SSH_AUTH_SOCK")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        });
 
     // Check saved host by ID or by quick_connect matching a Host label
     let matched_host_id = if let Some(ref hid) = req.host_id {
@@ -361,7 +368,7 @@ pub fn resolve_connect_target(
             && req.proxy.is_none()
             && req.proxy_command.is_none()
         {
-            crate::cluster::ConnectionIdentitySnapshot::for_host(store, &hid)
+            crate::store::identity::ConnectionIdentitySnapshot::for_host(store, &hid)
                 .ok()
                 .map(|s| s.identity_hash)
         } else {
@@ -400,13 +407,16 @@ pub fn resolve_connect_target(
             keepalive_interval_secs: req
                 .keepalive_interval_secs
                 .unwrap_or(merged.keepalive_interval_secs),
-            keepalive_count_max: req.keepalive_count_max.unwrap_or(merged.keepalive_count_max),
+            keepalive_count_max: req
+                .keepalive_count_max
+                .unwrap_or(merged.keepalive_count_max),
             auto_reconnect: req.auto_reconnect.unwrap_or(merged.auto_reconnect),
             env_variables: merged.env_variables,
             startup_snippet_id: merged.startup_snippet_id,
             host_chain_id: merged.host_chain_id,
             dial_endpoint: None,
-            enable_shell_integration: req.enable_shell_integration && global.remote_shell_integration,
+            enable_shell_integration: req.enable_shell_integration
+                && global.remote_shell_integration,
             system_known_hosts_path: system_kh,
             agent_sock_path: host_agent_sock,
             private_mode: req.private_mode,
@@ -418,10 +428,7 @@ pub fn resolve_connect_target(
     }
 
     // Ad-hoc quick connect
-    let parsed_qc = req
-        .quick_connect
-        .as_deref()
-        .and_then(parse_quick_connect);
+    let parsed_qc = req.quick_connect.as_deref().and_then(parse_quick_connect);
 
     let address = req
         .address
@@ -446,9 +453,7 @@ pub fn resolve_connect_target(
     };
 
     let explicit_key_id = req.ssh_key_id.clone();
-    let identities_only = req
-        .identities_only
-        .unwrap_or(explicit_key_id.is_some());
+    let identities_only = req.identities_only.unwrap_or(explicit_key_id.is_some());
 
     Ok(ResolvedConnectTarget {
         host_id: None,
@@ -474,11 +479,16 @@ pub fn resolve_connect_target(
                 Some(t.to_string())
             }
         }),
-        proxy_password: req.proxy_password.as_ref().map(|p| Zeroizing::new(p.clone())),
+        proxy_password: req
+            .proxy_password
+            .as_ref()
+            .map(|p| Zeroizing::new(p.clone())),
         keepalive_interval_secs: req
             .keepalive_interval_secs
             .unwrap_or(global.keepalive_interval_secs),
-        keepalive_count_max: req.keepalive_count_max.unwrap_or(global.keepalive_count_max),
+        keepalive_count_max: req
+            .keepalive_count_max
+            .unwrap_or(global.keepalive_count_max),
         auto_reconnect: req.auto_reconnect.unwrap_or(global.auto_reconnect),
         env_variables: Vec::new(),
         startup_snippet_id: None,
@@ -571,7 +581,9 @@ impl client::Handler for FlipSshHandler {
                     self.ctx.log(
                         ConnectionStage::HostKeyVerify,
                         "info",
-                        format!("Host key verified via {source} known_hosts ({key_type} {fingerprint})"),
+                        format!(
+                            "Host key verified via {source} known_hosts ({key_type} {fingerprint})"
+                        ),
                     );
                 }
                 Ok(true)
@@ -924,7 +936,8 @@ pub async fn open_ssh_authenticated_handle(
         }
 
         // Resolve all hop targets up front so we know every hop's logical (address, port)
-        let mut hop_targets: Vec<ResolvedConnectTarget> = Vec::with_capacity(chain.hop_host_ids.len());
+        let mut hop_targets: Vec<ResolvedConnectTarget> =
+            Vec::with_capacity(chain.hop_host_ids.len());
         for hid in &chain.hop_host_ids {
             let mut ht = resolve_connect_target(
                 &ctx.store,
@@ -1020,7 +1033,11 @@ pub async fn open_ssh_authenticated_handle(
                 Ok(Err(e)) => {
                     guard.teardown_now();
                     let _ = hop_handle
-                        .disconnect(russh::Disconnect::ByApplication, "direct-tcpip failed", "en")
+                        .disconnect(
+                            russh::Disconnect::ByApplication,
+                            "direct-tcpip failed",
+                            "en",
+                        )
                         .await;
                     return Err(tag_hop_error(
                         FlipError::SshNetwork {
@@ -1035,7 +1052,11 @@ pub async fn open_ssh_authenticated_handle(
                 Err(_) => {
                     guard.teardown_now();
                     let _ = hop_handle
-                        .disconnect(russh::Disconnect::ByApplication, "direct-tcpip timeout", "en")
+                        .disconnect(
+                            russh::Disconnect::ByApplication,
+                            "direct-tcpip timeout",
+                            "en",
+                        )
                         .await;
                     return Err(tag_hop_error(
                         FlipError::SshNetwork {
@@ -1049,9 +1070,11 @@ pub async fn open_ssh_authenticated_handle(
                 }
             };
 
-            guard.hops.lock().unwrap().push(JumpHopGuard {
-                handle: hop_handle,
-            });
+            guard
+                .hops
+                .lock()
+                .unwrap()
+                .push(JumpHopGuard { handle: hop_handle });
             prev_stream = Some(SshTransportStream::DirectChannel(direct_ch.into_stream()));
         }
 
@@ -1073,19 +1096,15 @@ pub async fn open_ssh_authenticated_handle(
             format!("ChainConnecting {final_desc}…"),
         );
 
-        let mut final_auth = match open_single_hop_authenticated_handle(
-            Arc::clone(&ctx),
-            target,
-            prev_stream,
-        )
-        .await
-        {
-            Ok(a) => a,
-            Err(e) => {
-                guard.teardown_now();
-                return Err(tag_hop_error(e, &final_desc));
-            }
-        };
+        let mut final_auth =
+            match open_single_hop_authenticated_handle(Arc::clone(&ctx), target, prev_stream).await
+            {
+                Ok(a) => a,
+                Err(e) => {
+                    guard.teardown_now();
+                    return Err(tag_hop_error(e, &final_desc));
+                }
+            };
         ctx.log(
             ConnectionStage::Connected,
             "info",
@@ -1104,7 +1123,9 @@ async fn open_single_hop_authenticated_handle(
     prebuilt_stream: Option<SshTransportStream>,
 ) -> FlipResult<AuthenticatedSshHandle> {
     // 0. Ensure address & username are present (interactive `identity` step if missing)
-    if target.address.trim().is_empty() || target.username.as_deref().unwrap_or("").trim().is_empty() {
+    if target.address.trim().is_empty()
+        || target.username.as_deref().unwrap_or("").trim().is_empty()
+    {
         ctx.stage(ConnectionStage::Idle);
         let resp = ctx
             .prompt(AuthPromptKind::Identity {
@@ -1172,9 +1193,8 @@ async fn open_single_hop_authenticated_handle(
                     redact_sensitive(pc)
                 ),
             );
-        } else if target.proxy.is_some() {
+        } else if let Some(ref px) = target.proxy {
             ctx.stage(ConnectionStage::ProxyTunnel);
-            let px = target.proxy.as_ref().unwrap();
             ctx.log(
                 ConnectionStage::ProxyTunnel,
                 "info",
@@ -1215,10 +1235,12 @@ async fn open_single_hop_authenticated_handle(
 
     // 2. SSH Handshake + Host Key Verify
     ctx.stage(ConnectionStage::Handshaking);
-    let mut cfg = client::Config::default();
-    cfg.window_size = 8 * 1024 * 1024;
-    cfg.channel_buffer_size = 256;
-    cfg.nodelay = true;
+    let mut cfg = client::Config {
+        window_size: 8 * 1024 * 1024,
+        channel_buffer_size: 256,
+        nodelay: true,
+        ..Default::default()
+    };
     if target.keepalive_interval_secs > 0 {
         cfg.keepalive_interval = Some(Duration::from_secs(target.keepalive_interval_secs as u64));
         cfg.keepalive_max = target.keepalive_count_max.max(1) as usize;
@@ -1361,7 +1383,9 @@ async fn probe_remote_shell(
             ctx.log(
                 ConnectionStage::OpeningShell,
                 "info",
-                format!("Remote shell '{other}' not supported for auto-injection — marked unsupported"),
+                format!(
+                    "Remote shell '{other}' not supported for auto-injection — marked unsupported"
+                ),
             );
             None
         }
@@ -1390,7 +1414,8 @@ async fn wait_channel_request_reply(
         match tokio::time::timeout(remain, channel.wait()).await {
             Ok(Some(ChannelMsg::Success)) => return Ok(true),
             Ok(Some(ChannelMsg::Failure)) => return Ok(false),
-            Ok(Some(ChannelMsg::Data { data })) | Ok(Some(ChannelMsg::ExtendedData { data, .. })) => {
+            Ok(Some(ChannelMsg::Data { data }))
+            | Ok(Some(ChannelMsg::ExtendedData { data, .. })) => {
                 let space = MAX_EARLY_OUTPUT.saturating_sub(early_output.len());
                 if space > 0 {
                     let take = space.min(data.len());
@@ -1402,7 +1427,9 @@ async fn wait_channel_request_reply(
                 return Err(FlipError::SshProtocol {
                     stage: stage.to_string(),
                     message: if diag.is_empty() {
-                        format!("remote channel exited early with code {exit_status} during {stage}")
+                        format!(
+                            "remote channel exited early with code {exit_status} during {stage}"
+                        )
                     } else {
                         format!("remote channel exited with code {exit_status}: {diag}")
                     },
@@ -1462,7 +1489,8 @@ async fn observe_tmux_attach_startup(
             break;
         }
         match tokio::time::timeout(remain, channel.wait()).await {
-            Ok(Some(ChannelMsg::Data { data })) | Ok(Some(ChannelMsg::ExtendedData { data, .. })) => {
+            Ok(Some(ChannelMsg::Data { data }))
+            | Ok(Some(ChannelMsg::ExtendedData { data, .. })) => {
                 let space = MAX_STARTUP_OUTPUT.saturating_sub(early_output.len());
                 if space > 0 {
                     let take = space.min(data.len());
@@ -1584,7 +1612,7 @@ pub async fn open_ssh_shell_connection_with_pool(
     if target.tmux_attach.is_some()
         && let Some(ref hid) = target.host_id
     {
-        crate::tmux::ensure_host_allows_tmux_attach(&ctx.store, hid)?;
+        crate::store::identity::ensure_host_allows_tmux_attach(&ctx.store, hid)?;
     }
 
     // Pre-dial identity & intent checks for remote tmux (P1-1 + CR P1-02 + CR P1-05):
@@ -1598,25 +1626,26 @@ pub async fn open_ssh_shell_connection_with_pool(
             .and_then(|c| c.socket_name.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(crate::tmux::validate_tmux_socket_name)
+            .map(flip_primitives::tmux::validate_tmux_socket_name)
             .transpose()?;
 
         let conn_hash = if let Some(ref hid) = target.host_id {
-            let snap = crate::cluster::ConnectionIdentitySnapshot::for_host(&ctx.store, hid)?;
+            let snap =
+                crate::store::identity::ConnectionIdentitySnapshot::for_host(&ctx.store, hid)?;
             Some(snap.identity_hash)
         } else {
             None
         };
 
         match (&tmux_cfg.expected_identity, tmux_cfg.intent) {
-            (None, crate::tmux::TmuxAttachIntent::AutoReconnect) => {
+            (None, flip_primitives::tmux::TmuxAttachIntent::AutoReconnect) => {
                 return Err(FlipError::PolicyDenied {
                     code: "TMUX_AUTO_RECONNECT_REQUIRES_STRONG_IDENTITY".into(),
                     stage: "tmux_reconnect".into(),
                     message: "Automatic reconnect requires a frozen strong tmux session identity. Open the tmux drawer to re-select the target session.".into(),
                 });
             }
-            (None, crate::tmux::TmuxAttachIntent::WorkspaceRestore) => {
+            (None, flip_primitives::tmux::TmuxAttachIntent::WorkspaceRestore) => {
                 return Err(FlipError::PolicyDenied {
                     code: "TMUX_RESTORE_REQUIRES_STRONG_IDENTITY".into(),
                     stage: "tmux_reconnect".into(),
@@ -1638,7 +1667,7 @@ pub async fn open_ssh_shell_connection_with_pool(
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(crate::tmux::validate_tmux_socket_name)
+                    .map(flip_primitives::tmux::validate_tmux_socket_name)
                     .transpose()?;
                 if frozen_sock != configured_sock {
                     return Err(FlipError::PolicyDenied {
@@ -1647,8 +1676,8 @@ pub async fn open_ssh_shell_connection_with_pool(
                         message: "Host tmux socket configuration changed since this session was selected. Refresh and re-select from the tmux drawer.".into(),
                     });
                 }
-                if exp.identity_strength != crate::tmux::TmuxIdentityStrength::Strong
-                    && intent != crate::tmux::TmuxAttachIntent::ManualInitial
+                if exp.identity_strength != flip_primitives::tmux::TmuxIdentityStrength::Strong
+                    && intent != flip_primitives::tmux::TmuxAttachIntent::ManualInitial
                 {
                     return Err(FlipError::PolicyDenied {
                         code: "TMUX_LEGACY_MANUAL_REATTACH_REQUIRED".into(),
@@ -1657,47 +1686,59 @@ pub async fn open_ssh_shell_connection_with_pool(
                     });
                 }
             }
-            (None, crate::tmux::TmuxAttachIntent::ManualInitial) => {}
+            (None, flip_primitives::tmux::TmuxAttachIntent::ManualInitial) => {}
         }
         conn_hash
     } else {
         None
     };
 
-    let (mut handle, mut target, username, mut chain_guard, mut negotiated_kex, mut negotiated_cipher, mut negotiated_host_key, mut pool_lease) =
-        if let Some(pool_ref) = pool {
-            let lease = Arc::new(pool_ref.acquire_or_connect(Arc::clone(&ctx), target.clone()).await?);
-            let h = Arc::clone(lease.handle());
-            let cg = lease.chain_guard().cloned();
-            let kex = lease.negotiated_kex();
-            let ciph = lease.negotiated_cipher();
-            let hk = lease.negotiated_host_key();
-            let uname = target.username.clone().unwrap_or_default();
-            if lease.was_reused() {
-                ctx.log(
-                    ConnectionStage::OpeningShell,
-                    "info",
-                    format!(
-                        "Reusing pooled SSH transport #{} (active leases={})",
-                        lease.entry_id(),
-                        lease.active_leases()
-                    ),
-                );
-            }
-            (h, target, uname, cg, kex, ciph, hk, Some(lease))
-        } else {
-            let auth = open_ssh_authenticated_handle(Arc::clone(&ctx), target).await?;
-            (
-                Arc::new(auth.handle),
-                auth.target,
-                auth.username,
-                auth.chain_guard,
-                auth.negotiated_kex,
-                auth.negotiated_cipher,
-                auth.negotiated_host_key,
-                None,
-            )
-        };
+    let (
+        mut handle,
+        mut target,
+        username,
+        mut chain_guard,
+        mut negotiated_kex,
+        mut negotiated_cipher,
+        mut negotiated_host_key,
+        mut pool_lease,
+    ) = if let Some(pool_ref) = pool {
+        let lease = Arc::new(
+            pool_ref
+                .acquire_or_connect(Arc::clone(&ctx), target.clone())
+                .await?,
+        );
+        let h = Arc::clone(lease.handle());
+        let cg = lease.chain_guard().cloned();
+        let kex = lease.negotiated_kex();
+        let ciph = lease.negotiated_cipher();
+        let hk = lease.negotiated_host_key();
+        let uname = target.username.clone().unwrap_or_default();
+        if lease.was_reused() {
+            ctx.log(
+                ConnectionStage::OpeningShell,
+                "info",
+                format!(
+                    "Reusing pooled SSH transport #{} (active leases={})",
+                    lease.entry_id(),
+                    lease.active_leases()
+                ),
+            );
+        }
+        (h, target, uname, cg, kex, ciph, hk, Some(lease))
+    } else {
+        let auth = open_ssh_authenticated_handle(Arc::clone(&ctx), target).await?;
+        (
+            Arc::new(auth.handle),
+            auth.target,
+            auth.username,
+            auth.chain_guard,
+            auth.negotiated_kex,
+            auth.negotiated_cipher,
+            auth.negotiated_host_key,
+            None,
+        )
+    };
 
     async fn disconnect_if_unshared(
         h: &client::Handle<FlipSshHandler>,
@@ -1785,7 +1826,7 @@ pub async fn open_ssh_shell_connection_with_pool(
             .and_then(|c| c.binary_path.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(crate::tmux::validate_tmux_binary_path)
+            .map(flip_primitives::tmux::validate_tmux_binary_path)
             .transpose()?;
         // When `expected_identity` is present, its socket_name (including `None` for default socket)
         // is frozen and NEVER re-inherited from host config (CR P1-02).
@@ -1794,7 +1835,7 @@ pub async fn open_ssh_shell_connection_with_pool(
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(crate::tmux::validate_tmux_socket_name)
+                .map(flip_primitives::tmux::validate_tmux_socket_name)
                 .transpose()?
         } else {
             tmux_cfg
@@ -1810,7 +1851,7 @@ pub async fn open_ssh_shell_connection_with_pool(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                 })
-                .map(crate::tmux::validate_tmux_socket_name)
+                .map(flip_primitives::tmux::validate_tmux_socket_name)
                 .transpose()?
         };
 
@@ -1821,7 +1862,7 @@ pub async fn open_ssh_shell_connection_with_pool(
             .clone()
             .or_else(|| target.connection_identity_hash.clone())
             .unwrap_or_default();
-        let mut resolved_identity: Option<crate::tmux::TmuxSessionIdentity> = None;
+        let mut resolved_identity: Option<flip_primitives::tmux::TmuxSessionIdentity> = None;
         let mut resolved_version_raw: Option<String> = None;
 
         // Pre-attach identity probe BEFORE opening PTY (supports MaxSessions=1, P1-1 + CR P1-05).
@@ -1829,25 +1870,30 @@ pub async fn open_ssh_shell_connection_with_pool(
             ctx.log(
                 ConnectionStage::OpeningShell,
                 "info",
-                format!("Verifying remote tmux session identity '{}' ({})…", exp.session_name, exp.session_id),
+                format!(
+                    "Verifying remote tmux session identity '{}' ({})…",
+                    exp.session_name, exp.session_id
+                ),
             );
-            match crate::tmux::probe_tmux_identity_on_handle(
+            match crate::ssh::tmux_probe::probe_tmux_identity_on_handle(
                 &handle,
                 effective_bin.as_deref(),
                 effective_sock.as_deref(),
                 &exp.session_id,
                 &conn_hash,
-                crate::tmux::DEFAULT_TMUX_IDENTITY_PROBE_TIMEOUT,
+                flip_primitives::tmux::DEFAULT_TMUX_IDENTITY_PROBE_TIMEOUT,
             )
             .await
             {
-                crate::tmux::TmuxIdentityProbeResult::Found {
+                flip_primitives::tmux::TmuxIdentityProbeResult::Found {
                     identity: live,
                     version,
                     version_raw,
                     ..
                 } => {
-                    let matched = if tmux_cfg.intent == crate::tmux::TmuxAttachIntent::ManualInitial {
+                    let matched = if tmux_cfg.intent
+                        == flip_primitives::tmux::TmuxAttachIntent::ManualInitial
+                    {
                         exp.matches_live_manual(&live)
                     } else {
                         exp.matches_live(&live)
@@ -1881,20 +1927,20 @@ pub async fn open_ssh_shell_connection_with_pool(
                     resolved_identity = Some(live);
                     resolved_version_raw = version_raw;
                 }
-                crate::tmux::TmuxIdentityProbeResult::NotFound => {
+                flip_primitives::tmux::TmuxIdentityProbeResult::NotFound => {
                     disconnect_if_unshared(&handle, &pool_lease, "tmux session gone").await;
                     return Err(FlipError::NotFound(format!(
                         "TMUX_SESSION_GONE: Remote tmux session '{}' ({}) no longer exists.",
                         exp.session_name, exp.session_id
                     )));
                 }
-                crate::tmux::TmuxIdentityProbeResult::NotInstalled => {
+                flip_primitives::tmux::TmuxIdentityProbeResult::NotInstalled => {
                     disconnect_if_unshared(&handle, &pool_lease, "tmux not installed").await;
                     return Err(FlipError::NotFound(
                         "TMUX_NOT_INSTALLED: tmux is not installed on the remote host.".into(),
                     ));
                 }
-                crate::tmux::TmuxIdentityProbeResult::Unknown(reason) => {
+                flip_primitives::tmux::TmuxIdentityProbeResult::Unknown(reason) => {
                     disconnect_if_unshared(&handle, &pool_lease, "tmux verify failed").await;
                     return Err(FlipError::SshProtocol {
                         stage: "tmux_verify".into(),
@@ -1905,28 +1951,28 @@ pub async fn open_ssh_shell_connection_with_pool(
         } else {
             // Initial attach without a frozen identity yet: probe target to freeze identity & version.
             let probe = if let Some(ref sid) = tmux_cfg.session_id {
-                crate::tmux::probe_tmux_identity_on_handle(
+                crate::ssh::tmux_probe::probe_tmux_identity_on_handle(
                     &handle,
                     effective_bin.as_deref(),
                     effective_sock.as_deref(),
                     sid,
                     &conn_hash,
-                    crate::tmux::DEFAULT_TMUX_IDENTITY_PROBE_TIMEOUT,
+                    flip_primitives::tmux::DEFAULT_TMUX_IDENTITY_PROBE_TIMEOUT,
                 )
                 .await
             } else {
-                crate::tmux::probe_tmux_by_name_on_handle(
+                crate::ssh::tmux_probe::probe_tmux_by_name_on_handle(
                     &handle,
                     effective_bin.as_deref(),
                     effective_sock.as_deref(),
                     &tmux_cfg.session_name,
                     &conn_hash,
-                    crate::tmux::DEFAULT_TMUX_IDENTITY_PROBE_TIMEOUT,
+                    flip_primitives::tmux::DEFAULT_TMUX_IDENTITY_PROBE_TIMEOUT,
                 )
                 .await
             };
             match probe {
-                crate::tmux::TmuxIdentityProbeResult::Found {
+                flip_primitives::tmux::TmuxIdentityProbeResult::Found {
                     identity: live,
                     version,
                     version_raw,
@@ -1938,13 +1984,15 @@ pub async fn open_ssh_shell_connection_with_pool(
                     resolved_identity = Some(live);
                     resolved_version_raw = version_raw;
                 }
-                crate::tmux::TmuxIdentityProbeResult::NotInstalled => {
+                flip_primitives::tmux::TmuxIdentityProbeResult::NotInstalled => {
                     disconnect_if_unshared(&handle, &pool_lease, "tmux not installed").await;
                     return Err(FlipError::NotFound(
                         "TMUX_NOT_INSTALLED: tmux is not installed on the remote host.".into(),
                     ));
                 }
-                crate::tmux::TmuxIdentityProbeResult::NotFound if !tmux_cfg.create_if_missing => {
+                flip_primitives::tmux::TmuxIdentityProbeResult::NotFound
+                    if !tmux_cfg.create_if_missing =>
+                {
                     disconnect_if_unshared(&handle, &pool_lease, "tmux session not found").await;
                     return Err(FlipError::NotFound(format!(
                         "TMUX_SESSION_GONE: Remote tmux session '{}' was not found.",
@@ -1957,7 +2005,7 @@ pub async fn open_ssh_shell_connection_with_pool(
             }
         }
 
-        let attach_cmd = crate::tmux::build_attach_exec_command(&tmux_cfg)?;
+        let attach_cmd = flip_primitives::tmux::build_attach_exec_command(&tmux_cfg)?;
         ctx.log(
             ConnectionStage::OpeningShell,
             "info",
@@ -2081,13 +2129,13 @@ pub async fn open_ssh_shell_connection_with_pool(
             let _ = ctx.store.touch_host_last_used(hid);
         }
 
-        let binding = crate::tmux::TmuxSessionBinding {
+        let binding = flip_primitives::tmux::TmuxSessionBinding {
             session_name: tmux_cfg.session_name.clone(),
             session_id: tmux_cfg.session_id.clone(),
             socket_name: effective_sock,
             read_only: tmux_cfg.read_only,
             identity: resolved_identity,
-            post_exit_state: crate::tmux::TmuxPostExitState::Active,
+            post_exit_state: flip_primitives::tmux::TmuxPostExitState::Active,
             post_exit_detail: None,
             tmux_version: resolved_version_raw,
         };
@@ -2179,7 +2227,10 @@ pub async fn open_ssh_shell_connection_with_pool(
     ctx.log(
         ConnectionStage::Connected,
         "info",
-        format!("Connected to {}@{}:{}", username, target.address, target.port),
+        format!(
+            "Connected to {}@{}:{}",
+            username, target.address, target.port
+        ),
     );
 
     Ok(ConnectedSshShell {
@@ -2212,7 +2263,11 @@ async fn authenticate_session(
             message: format!("SSH auth probe disconnected: {e}"),
         })?;
     if none_res.success() {
-        ctx.log(ConnectionStage::Authenticating, "info", "Authenticated via `none`");
+        ctx.log(
+            ConnectionStage::Authenticating,
+            "info",
+            "Authenticated via `none`",
+        );
         return Ok(());
     }
 
@@ -2227,7 +2282,10 @@ async fn authenticate_session(
     ctx.log(
         ConnectionStage::Authenticating,
         "info",
-        format!("Server accepts authentication methods: {}", allowed.join(", ")),
+        format!(
+            "Server accepts authentication methods: {}",
+            allowed.join(", ")
+        ),
     );
 
     let mut last_error: Option<String> = None;
@@ -2291,43 +2349,42 @@ async fn authenticate_session(
             && allowed.iter().any(|m| m == "publickey")
             && let Some(ref sock_path) = target.agent_sock_path
             && sock_path.exists()
+            && (!target.identities_only || explicit_pub_key.is_some())
         {
-            if !target.identities_only || explicit_pub_key.is_some() {
-                match try_auth_with_agent(
-                    ctx,
-                    handle,
-                    username,
-                    sock_path,
-                    if target.identities_only {
-                        explicit_pub_key.as_ref()
-                    } else {
-                        None
-                    },
-                )
-                .await
-                {
-                    Ok(outcome) => {
-                        if outcome.succeeded {
-                            return Ok(());
-                        }
-                        if outcome.partial_success || !outcome.remaining_methods.is_empty() {
-                            apply_outcome(
-                                &outcome,
-                                &mut allowed,
-                                &mut last_error,
-                                "ssh-agent keys were not accepted",
-                            );
-                        } else if last_error.is_none() {
-                            last_error = Some("ssh-agent keys were not accepted".into());
-                        }
+            match try_auth_with_agent(
+                ctx,
+                handle,
+                username,
+                sock_path,
+                if target.identities_only {
+                    explicit_pub_key.as_ref()
+                } else {
+                    None
+                },
+            )
+            .await
+            {
+                Ok(outcome) => {
+                    if outcome.succeeded {
+                        return Ok(());
                     }
-                    Err(e) => {
-                        ctx.log(
-                            ConnectionStage::Authenticating,
-                            "warn",
-                            format!("ssh-agent auth skipped/failed: {e}"),
+                    if outcome.partial_success || !outcome.remaining_methods.is_empty() {
+                        apply_outcome(
+                            &outcome,
+                            &mut allowed,
+                            &mut last_error,
+                            "ssh-agent keys were not accepted",
                         );
+                    } else if last_error.is_none() {
+                        last_error = Some("ssh-agent keys were not accepted".into());
                     }
+                }
+                Err(e) => {
+                    ctx.log(
+                        ConnectionStage::Authenticating,
+                        "warn",
+                        format!("ssh-agent auth skipped/failed: {e}"),
+                    );
                 }
             }
         }
@@ -2494,7 +2551,9 @@ async fn authenticate_session(
                             Err(e) => {
                                 return Err(FlipError::SshAuthFailed {
                                     stage: "authenticating".into(),
-                                    message: format!("Server closed connection after auth failure: {e}"),
+                                    message: format!(
+                                        "Server closed connection after auth failure: {e}"
+                                    ),
                                 });
                             }
                         }
@@ -2656,14 +2715,20 @@ async fn try_auth_with_stored_key(
             }
         }
     } else {
-        decode_any_private_key(pem.as_str(), None)
-            .map_err(|e| FlipError::Crypto(format!("failed to parse SSH key '{}': {e}", rec.label)))?
+        decode_any_private_key(pem.as_str(), None).map_err(|e| {
+            FlipError::Crypto(format!("failed to parse SSH key '{}': {e}", rec.label))
+        })?
     };
 
     let pub_key = unlocked_key.public_key().clone();
 
     let rsa_hash = if unlocked_key.algorithm().is_rsa() {
-        handle.best_supported_rsa_hash().await.ok().flatten().flatten()
+        handle
+            .best_supported_rsa_hash()
+            .await
+            .ok()
+            .flatten()
+            .flatten()
     } else {
         None
     };
@@ -2747,12 +2812,13 @@ async fn try_auth_with_agent(
     sock_path: &Path,
     filter_pubkey: Option<&PublicKey>,
 ) -> FlipResult<AuthStepOutcome> {
-    let mut agent = AgentClient::connect_uds(sock_path)
-        .await
-        .map_err(|e| FlipError::SshAuthFailed {
-            stage: "authenticating".into(),
-            message: format!("failed to connect to ssh-agent: {e}"),
-        })?;
+    let mut agent =
+        AgentClient::connect_uds(sock_path)
+            .await
+            .map_err(|e| FlipError::SshAuthFailed {
+                stage: "authenticating".into(),
+                message: format!("failed to connect to ssh-agent: {e}"),
+            })?;
     let identities = agent
         .request_identities()
         .await
@@ -2795,7 +2861,12 @@ async fn try_auth_with_agent(
         attempts += 1;
 
         let rsa_hash = if pk.algorithm().is_rsa() {
-            handle.best_supported_rsa_hash().await.ok().flatten().flatten()
+            handle
+                .best_supported_rsa_hash()
+                .await
+                .ok()
+                .flatten()
+                .flatten()
         } else {
             None
         };
@@ -3019,10 +3090,12 @@ mod plan2_auth_tests {
         });
         assert!(!partial.succeeded);
         assert!(partial.partial_success);
-        assert!(partial
-            .remaining_methods
-            .iter()
-            .any(|m| m == "keyboard-interactive"));
+        assert!(
+            partial
+                .remaining_methods
+                .iter()
+                .any(|m| m == "keyboard-interactive")
+        );
         assert!(partial.remaining_methods.iter().any(|m| m == "password"));
         assert!(!partial.remaining_methods.iter().any(|m| m == "publickey"));
 

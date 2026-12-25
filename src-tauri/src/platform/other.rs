@@ -61,10 +61,13 @@ pub fn self_rss_mib() -> f64 {
     {
         if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
             for line in status.lines() {
-                if let Some(rest) = line.strip_prefix("VmRSS:") {
-                    if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<f64>().ok()) {
-                        return kb / 1024.0;
-                    }
+                if let Some(rest) = line.strip_prefix("VmRSS:")
+                    && let Some(kb) = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse::<f64>().ok())
+                {
+                    return kb / 1024.0;
                 }
             }
         }
@@ -80,10 +83,10 @@ pub async fn pick_local_path(
     _both: bool,
     _hidden: bool,
 ) -> Result<Option<String>, FlipErrorPayload> {
-    Err(FlipError::InvalidArgument(
-        "native file picker is currently implemented for macOS".into(),
+    Err(
+        FlipError::InvalidArgument("native file picker is currently implemented for macOS".into())
+            .to_payload(),
     )
-    .to_payload())
 }
 
 pub async fn pick_local_paths(
@@ -95,8 +98,8 @@ pub async fn pick_local_paths(
     _multiple: bool,
     _hidden: bool,
 ) -> Result<Option<Vec<String>>, FlipErrorPayload> {
-    Err(FlipError::InvalidArgument(
-        "native file picker is currently implemented for macOS".into(),
+    Err(
+        FlipError::InvalidArgument("native file picker is currently implemented for macOS".into())
+            .to_payload(),
     )
-    .to_payload())
 }

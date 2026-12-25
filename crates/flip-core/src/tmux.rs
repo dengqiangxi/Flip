@@ -43,60 +43,30 @@ pub const MAX_TMUX_CONTROL_BYTES: usize = 32 * 1024;
 pub const DEFAULT_TMUX_DISCOVER_TIMEOUT: Duration = Duration::from_secs(8);
 /// Default control command timeout.
 pub const DEFAULT_TMUX_CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
-/// Default fast identity probe timeout (pre-reconnect / post-exit liveness).
-pub const DEFAULT_TMUX_IDENTITY_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
-const NOT_FOUND_MARKER: &str = "__FLIP_TMUX_NOT_FOUND__";
-const SECTION_VERSION: &str = "__FLIP_TMUX_VERSION__";
-const SECTION_SESSIONS: &str = "__FLIP_TMUX_SESSIONS__";
+const NOT_FOUND_MARKER: &str = flip_primitives::tmux::TMUX_NOT_FOUND_MARKER;
+const SECTION_VERSION: &str = flip_primitives::tmux::TMUX_SECTION_VERSION;
+const SECTION_SESSIONS: &str = flip_primitives::tmux::TMUX_SECTION_SESSIONS;
 const SECTION_WINDOWS: &str = "__FLIP_TMUX_WINDOWS__";
 const SECTION_PANES: &str = "__FLIP_TMUX_PANES__";
 const SECTION_CLIENTS: &str = "__FLIP_TMUX_CLIENTS__";
 const SECTION_ERR: &str = "__FLIP_TMUX_ERR__";
-/// Printable ASCII field delimiter guaranteed never to be sanitized to `_` by `tmux` under
-/// non-interactive OpenSSH `LC_ALL=C` / `POSIX` locales (whereas `0x1F` and `\t` are sanitized).
-/// Contains `:` which tmux forbids in session names, and zero awk/regex/shell metacharacters.
-const FIELD_SEP: &str = "::FLIP_SEP::";
+const FIELD_SEP: &str = flip_primitives::tmux::TMUX_FIELD_SEP;
 
+pub use crate::ssh::tmux_probe::{
+    parse_identity_probe_output, probe_tmux_by_name_on_handle, probe_tmux_identity_on_handle,
+};
+pub use crate::store::identity::ensure_host_allows_tmux_attach;
 pub use flip_primitives::tmux::{
-    TmuxAttachConfig, TmuxAttachIntent, TmuxIdentityStrength, TmuxPostExitState,
-    TmuxSessionBinding, TmuxSessionIdentity, validate_tmux_binary_path, validate_tmux_client_tty,
+    DEFAULT_TMUX_IDENTITY_PROBE_TIMEOUT, TmuxAttachConfig, TmuxAttachIntent, TmuxCapabilities,
+    TmuxIdentityProbeResult, TmuxIdentityStrength, TmuxPostExitState, TmuxSessionBinding,
+    TmuxSessionIdentity, build_attach_exec_command, build_identity_probe_script,
+    build_name_probe_script, build_session_identity, build_tmux_preamble, parse_tmux_version,
+    shell_escape_single_quoted, validate_tmux_binary_path, validate_tmux_client_tty,
     validate_tmux_existing_session_name, validate_tmux_host_config, validate_tmux_session_id,
     validate_tmux_session_name, validate_tmux_socket_name, validate_tmux_start_dir,
     validate_tmux_window_id, validate_tmux_window_name,
 };
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TmuxCapabilities {
-    pub supports_start_dir: bool,
-    pub supports_strong_identity: bool,
-    pub supports_attach_no_env: bool,
-    pub supports_exact_name_prefix: bool,
-    pub supports_passthrough: bool,
-}
-
-impl TmuxCapabilities {
-    pub fn from_version(version: Option<(u32, u32)>) -> Self {
-        let Some((maj, min)) = version else {
-            return Self {
-                supports_start_dir: false,
-                supports_strong_identity: false,
-                supports_attach_no_env: false,
-                supports_exact_name_prefix: false,
-                supports_passthrough: false,
-            };
-        };
-        let ge = |tmaj: u32, tmin: u32| (maj, min) >= (tmaj, tmin);
-        Self {
-            supports_start_dir: ge(1, 9),
-            supports_strong_identity: ge(2, 1),
-            supports_attach_no_env: ge(2, 1),
-            supports_exact_name_prefix: ge(2, 1),
-            supports_passthrough: ge(3, 3),
-        }
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -323,98 +293,9 @@ pub struct TmuxKillSessionRequest {
     pub accept_new_host_keys: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TmuxIdentityProbeResult {
-    Found {
-        identity: TmuxSessionIdentity,
-        attached_clients: u32,
-        version: Option<(u32, u32)>,
-        version_raw: Option<String>,
-    },
-    NotFound,
-    NotInstalled,
-    Unknown(String),
-}
-
 // =========================================================================
-// Strict Shell + tmux-layer Input Validators (P1-4)
+// Version & Snapshot Parsing (pure helpers re-exported from `flip_primitives::tmux`)
 // =========================================================================
-
-pub fn shell_escape_single_quoted(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len() + 2);
-    out.push('\'');
-    for ch in raw.chars() {
-        if ch == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('\'');
-    out
-}
-
-// Validators re-exported from `flip_primitives::tmux` above.
-
-// =========================================================================
-// Version & Snapshot Parsing
-// =========================================================================
-
-/// Parse `tmux -V` output (e.g. `"tmux 3.4"`, `"tmux 3.5a"`, `"tmux 1.8"`, `"tmux next-3.5"`).
-pub fn parse_tmux_version(raw: &str) -> Option<(u32, u32)> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    for token in trimmed.split_whitespace() {
-        let candidate = token.strip_prefix("next-").unwrap_or(token);
-        let mut parts = candidate.split('.');
-        let maj_str = parts.next()?;
-        let Some(min_raw) = parts.next() else {
-            continue;
-        };
-        if !maj_str.chars().all(|c| c.is_ascii_digit()) || maj_str.is_empty() {
-            continue;
-        }
-        let min_digits: String = min_raw.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if min_digits.is_empty() {
-            continue;
-        }
-        if let (Ok(maj), Ok(min)) = (maj_str.parse::<u32>(), min_digits.parse::<u32>()) {
-            return Some((maj, min));
-        }
-    }
-    None
-}
-
-fn build_tmux_preamble(
-    binary_path: Option<&str>,
-    socket_name: Option<&str>,
-) -> FlipResult<(String, String)> {
-    let bin_resolve = if let Some(raw) = binary_path.map(str::trim).filter(|s| !s.is_empty()) {
-        let valid = validate_tmux_binary_path(raw)?;
-        if valid == "tmux" {
-            r#"TMUX_BIN=$(command -v tmux 2>/dev/null || true)"#.to_string()
-        } else {
-            let esc = shell_escape_single_quoted(&valid);
-            format!("if [ -x {esc} ]; then TMUX_BIN={esc}; else TMUX_BIN=''; fi")
-        }
-    } else {
-        r#"TMUX_BIN=$(command -v tmux 2>/dev/null || true)"#.to_string()
-    };
-
-    let sock_flag = if let Some(raw) = socket_name.map(str::trim).filter(|s| !s.is_empty()) {
-        let valid = validate_tmux_socket_name(raw)?;
-        format!(" -L {}", shell_escape_single_quoted(&valid))
-    } else {
-        String::new()
-    };
-
-    let preamble = format!(
-        r#"PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:/snap/bin:$PATH"; {bin_resolve}; if [ -z "$TMUX_BIN" ]; then printf '{NOT_FOUND_MARKER}\n'; exit 127; fi"#
-    );
-    Ok((preamble, sock_flag))
-}
 
 /// Build the single-exec best-effort discovery script using printable ASCII sentinel `::FLIP_SEP::`
 /// (immune to `tmux` control-character sanitization under non-interactive OpenSSH `LC_ALL=C`).
@@ -425,91 +306,6 @@ pub fn build_discover_script(
     let (preamble, sock) = build_tmux_preamble(binary_path, socket_name)?;
     Ok(format!(
         r##"{preamble}; SEP='{FIELD_SEP}'; printf '{SECTION_VERSION}\n'; "$TMUX_BIN" -V 2>&1 || true; printf '{SECTION_SESSIONS}\n'; SERR=$("$TMUX_BIN"{sock} list-sessions -F "#{{pid}}${{SEP}}#{{start_time}}${{SEP}}#{{session_id}}${{SEP}}#{{session_name}}${{SEP}}#{{session_windows}}${{SEP}}#{{session_attached}}${{SEP}}#{{session_created}}${{SEP}}#{{session_activity}}${{SEP}}#{{session_group}}" 2>&1); SRC=$?; if [ "$SRC" -ne 0 ]; then printf '{SECTION_ERR}\n%s\n' "$SERR"; exit 0; fi; printf '%s\n' "$SERR"; printf '{SECTION_WINDOWS}\n'; "$TMUX_BIN"{sock} list-windows -a -F "#{{session_id}}${{SEP}}#{{window_id}}${{SEP}}#{{window_index}}${{SEP}}#{{window_name}}${{SEP}}#{{window_active}}${{SEP}}#{{window_panes}}${{SEP}}#{{window_layout}}" 2>/dev/null || true; printf '{SECTION_PANES}\n'; "$TMUX_BIN"{sock} list-panes -a -F "#{{session_id}}${{SEP}}#{{window_id}}${{SEP}}#{{pane_id}}${{SEP}}#{{pane_index}}${{SEP}}#{{pane_active}}${{SEP}}#{{pane_current_command}}${{SEP}}#{{pane_current_path}}${{SEP}}#{{pane_title}}${{SEP}}#{{pane_pid}}${{SEP}}#{{pane_width}}${{SEP}}#{{pane_height}}${{SEP}}#{{pane_dead}}" 2>/dev/null || true; printf '{SECTION_CLIENTS}\n'; "$TMUX_BIN"{sock} list-clients -F "#{{client_tty}}${{SEP}}#{{session_name}}${{SEP}}#{{session_id}}${{SEP}}#{{client_width}}${{SEP}}#{{client_height}}${{SEP}}#{{client_readonly}}${{SEP}}#{{client_activity}}" 2>/dev/null || true"##
-    ))
-}
-
-/// Build a lightweight read-only identity probe script for one target `$session_id`.
-pub fn build_identity_probe_script(
-    binary_path: Option<&str>,
-    socket_name: Option<&str>,
-    session_id: &str,
-) -> FlipResult<String> {
-    let valid_sid = validate_tmux_session_id(session_id)?;
-    let (preamble, sock) = build_tmux_preamble(binary_path, socket_name)?;
-    let sid_esc = shell_escape_single_quoted(&valid_sid);
-    Ok(format!(
-        r##"{preamble}; SEP='{FIELD_SEP}'; printf '{SECTION_VERSION}\n'; "$TMUX_BIN" -V 2>&1 || true; printf '{SECTION_SESSIONS}\n'; "$TMUX_BIN"{sock} list-sessions -F "#{{pid}}${{SEP}}#{{start_time}}${{SEP}}#{{session_id}}${{SEP}}#{{session_created}}${{SEP}}#{{session_name}}${{SEP}}#{{session_attached}}" 2>/dev/null | awk -F "$SEP" -v target={sid_esc} '$3 == target {{ print; exit 0 }}'"##
-    ))
-}
-
-/// Build a fast name-based lookup probe (used when initial attach starts from a session name).
-pub fn build_name_probe_script(
-    binary_path: Option<&str>,
-    socket_name: Option<&str>,
-    session_name: &str,
-) -> FlipResult<String> {
-    let valid_name = validate_tmux_existing_session_name(session_name)?;
-    let (preamble, sock) = build_tmux_preamble(binary_path, socket_name)?;
-    let name_esc = shell_escape_single_quoted(&valid_name);
-    Ok(format!(
-        r##"{preamble}; SEP='{FIELD_SEP}'; printf '{SECTION_VERSION}\n'; "$TMUX_BIN" -V 2>&1 || true; printf '{SECTION_SESSIONS}\n'; "$TMUX_BIN"{sock} list-sessions -F "#{{pid}}${{SEP}}#{{start_time}}${{SEP}}#{{session_id}}${{SEP}}#{{session_created}}${{SEP}}#{{session_name}}${{SEP}}#{{session_attached}}" 2>/dev/null | awk -F "$SEP" -v target={name_esc} '$5 == target {{ print; exit 0 }}'"##
-    ))
-}
-
-/// Build the POSIX `exec tmux attach-session ...` command for `request_pty + channel.exec`.
-pub fn build_attach_exec_command(cfg: &TmuxAttachConfig) -> FlipResult<String> {
-    let (preamble, sock) = build_tmux_preamble(
-        cfg.binary_path.as_deref(),
-        cfg.socket_name.as_deref(),
-    )?;
-    let caps = TmuxCapabilities::from_version(cfg.tmux_version);
-
-    let target_arg = if let Some(ref sid) = cfg.session_id {
-        validate_tmux_session_id(sid)?
-    } else {
-        let name = if cfg.create_if_missing {
-            validate_tmux_session_name(&cfg.session_name)?
-        } else {
-            validate_tmux_existing_session_name(&cfg.session_name)?
-        };
-        if !cfg.create_if_missing && caps.supports_exact_name_prefix {
-            format!("={name}")
-        } else {
-            name
-        }
-    };
-    let target_esc = shell_escape_single_quoted(&target_arg);
-
-    if cfg.create_if_missing && !cfg.read_only && cfg.session_id.is_none() {
-        // Explicit initial AttachOrCreate on non-protected host only (`new-session -A -s`).
-        return Ok(format!(
-            r#"{preamble}; exec "$TMUX_BIN"{sock} new-session -A -s {target_esc}"#
-        ));
-    }
-
-    let mut flags = String::new();
-    if cfg.read_only {
-        flags.push_str(" -r");
-        if caps.supports_attach_no_env {
-            flags.push_str(" -E");
-        }
-    }
-
-    // Never chain `select-window` in read-only mode (would mutate shared active window for other clients).
-    let win_suffix = if !cfg.read_only
-        && let Some(ref wid) = cfg.window_id
-    {
-        let valid_wid = validate_tmux_window_id(wid)?;
-        format!(
-            " \\; select-window -t {}",
-            shell_escape_single_quoted(&valid_wid)
-        )
-    } else {
-        String::new()
-    };
-
-    Ok(format!(
-        r#"{preamble}; exec "$TMUX_BIN"{sock} attach-session{flags} -t {target_esc}{win_suffix}"#
     ))
 }
 
@@ -593,7 +389,10 @@ pub fn build_create_window_command(
         });
     }
     let (preamble, sock) = build_tmux_preamble(binary_path, socket_name)?;
-    let mut args = format!(" new-window -d -t {}", shell_escape_single_quoted(&valid_sid));
+    let mut args = format!(
+        " new-window -d -t {}",
+        shell_escape_single_quoted(&valid_sid)
+    );
     if let Some(wn) = window_name.map(str::trim).filter(|s| !s.is_empty()) {
         let valid_wn = validate_tmux_window_name(wn)?;
         args.push_str(" -n ");
@@ -662,35 +461,6 @@ fn sanitize_display_field(raw: &str) -> String {
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
     redact_text(cleaned.trim(), &[]).redacted_text
-}
-
-fn build_session_identity(
-    conn_hash: &str,
-    socket_name: Option<&str>,
-    server_pid: Option<u64>,
-    server_start_time: Option<i64>,
-    session_id: String,
-    session_created: Option<i64>,
-    session_name: String,
-) -> TmuxSessionIdentity {
-    let strength = if server_pid.is_some()
-        && server_start_time.is_some()
-        && session_created.is_some()
-    {
-        TmuxIdentityStrength::Strong
-    } else {
-        TmuxIdentityStrength::WeakLegacyTmux
-    };
-    TmuxSessionIdentity {
-        connection_identity_hash: conn_hash.to_string(),
-        socket_name: socket_name.map(str::to_string),
-        server_pid,
-        server_start_time,
-        session_id,
-        session_created,
-        session_name,
-        identity_strength: strength,
-    }
 }
 
 /// Pure parser for the single-exec best-effort discovery output.
@@ -1071,71 +841,6 @@ pub fn parse_discover_output(
     }
 }
 
-/// Parse single-session identity probe output.
-pub fn parse_identity_probe_output(
-    stdout: &str,
-    connection_identity_hash: &str,
-    socket_name: Option<&str>,
-) -> TmuxIdentityProbeResult {
-    if stdout.lines().any(|l| l.trim() == NOT_FOUND_MARKER) {
-        return TmuxIdentityProbeResult::NotInstalled;
-    }
-    let mut in_version = false;
-    let mut in_sessions = false;
-    let mut version_raw: Option<String> = None;
-    let mut matched_line: Option<&str> = None;
-    for line in stdout.lines() {
-        let t = line.trim_end_matches('\r');
-        if t == SECTION_VERSION {
-            in_version = true;
-            in_sessions = false;
-            continue;
-        }
-        if t == SECTION_SESSIONS {
-            in_version = false;
-            in_sessions = true;
-            continue;
-        }
-        if t.trim().is_empty() {
-            continue;
-        }
-        if in_version && version_raw.is_none() {
-            version_raw = Some(sanitize_display_field(t));
-        } else if in_sessions && matched_line.is_none() {
-            matched_line = Some(t);
-        }
-    }
-
-    let Some(line) = matched_line else {
-        return TmuxIdentityProbeResult::NotFound;
-    };
-    let cols: Vec<&str> = line.split(FIELD_SEP).collect();
-    if cols.len() < 6 {
-        return TmuxIdentityProbeResult::Unknown("malformed tmux identity probe output".into());
-    }
-    let sid = cols[2].trim().to_string();
-    if validate_tmux_session_id(&sid).is_err() {
-        return TmuxIdentityProbeResult::Unknown("invalid session id in probe output".into());
-    }
-    let identity = build_session_identity(
-        connection_identity_hash,
-        socket_name,
-        parse_opt_u64(cols[0]),
-        parse_opt_i64(cols[1]),
-        sid,
-        parse_opt_i64(cols[3]),
-        cols[4].trim().to_string(),
-    );
-    let attached_clients = parse_opt_u32(cols[5]).unwrap_or(0);
-    let version = version_raw.as_deref().and_then(parse_tmux_version);
-    TmuxIdentityProbeResult::Found {
-        identity,
-        attached_clients,
-        version,
-        version_raw,
-    }
-}
-
 /// Map `ClusterHostStatus` strictly so ambiguous transport outcomes are NEVER reported as success.
 pub fn map_exec_status_to_tmux_op(status: ClusterHostStatus) -> TmuxOpStatus {
     match status {
@@ -1288,103 +993,6 @@ async fn acquire_host_ssh_handle(
     }
 }
 
-/// Fast read-only identity probe on an already-open SSH `Handle` (zero extra TCP/SSH handshake).
-/// Used for:
-/// 1) Pre-reconnect identity verification before opening a PTY channel;
-/// 2) Pre-disconnect post-exit liveness check (`DetachedAlive` / `SessionEnded` / `Unknown`);
-/// 3) Pre-kill / pre-rename live identity verification.
-pub async fn probe_tmux_identity_on_handle(
-    handle: &Arc<client::Handle<FlipSshHandler>>,
-    binary_path: Option<&str>,
-    socket_name: Option<&str>,
-    session_id: &str,
-    connection_identity_hash: &str,
-    timeout: Duration,
-) -> TmuxIdentityProbeResult {
-    let script = match build_identity_probe_script(binary_path, socket_name, session_id) {
-        Ok(s) => s,
-        Err(e) => return TmuxIdentityProbeResult::Unknown(e.to_string()),
-    };
-    let (_cancel_tx, cancel_rx) = watch::channel(false);
-    let submitted = AtomicBool::new(false);
-    let out = run_ssh_exec_command(
-        handle,
-        &script,
-        timeout,
-        MAX_TMUX_CONTROL_BYTES,
-        false,
-        cancel_rx,
-        &submitted,
-    )
-    .await;
-    if out.stdout.lines().any(|l| l.trim() == NOT_FOUND_MARKER) {
-        return TmuxIdentityProbeResult::NotInstalled;
-    }
-    match out.status {
-        ClusterHostStatus::Succeeded => {
-            parse_identity_probe_output(&out.stdout, connection_identity_hash, socket_name)
-        }
-        ClusterHostStatus::Failed if out.exit_code == Some(127) => {
-            TmuxIdentityProbeResult::NotInstalled
-        }
-        _ => TmuxIdentityProbeResult::Unknown(
-            out.error
-                .or_else(|| {
-                    let s = out.stderr.trim();
-                    if s.is_empty() {
-                        None
-                    } else {
-                        Some(s.to_string())
-                    }
-                })
-                .unwrap_or_else(|| format!("identity probe status {:?}", out.status)),
-        ),
-    }
-}
-
-/// Fast name-based lookup on an already-open SSH `Handle` (used during initial attach by name to
-/// freeze `TmuxSessionIdentity` right before attaching, or to check version capabilities).
-pub async fn probe_tmux_by_name_on_handle(
-    handle: &Arc<client::Handle<FlipSshHandler>>,
-    binary_path: Option<&str>,
-    socket_name: Option<&str>,
-    session_name: &str,
-    connection_identity_hash: &str,
-    timeout: Duration,
-) -> TmuxIdentityProbeResult {
-    let script = match build_name_probe_script(binary_path, socket_name, session_name) {
-        Ok(s) => s,
-        Err(e) => return TmuxIdentityProbeResult::Unknown(e.to_string()),
-    };
-    let (_cancel_tx, cancel_rx) = watch::channel(false);
-    let submitted = AtomicBool::new(false);
-    let out = run_ssh_exec_command(
-        handle,
-        &script,
-        timeout,
-        MAX_TMUX_CONTROL_BYTES,
-        false,
-        cancel_rx,
-        &submitted,
-    )
-    .await;
-    if out.stdout.lines().any(|l| l.trim() == NOT_FOUND_MARKER) {
-        return TmuxIdentityProbeResult::NotInstalled;
-    }
-    match out.status {
-        ClusterHostStatus::Succeeded => {
-            parse_identity_probe_output(&out.stdout, connection_identity_hash, socket_name)
-        }
-        ClusterHostStatus::Failed if out.exit_code == Some(127) => {
-            TmuxIdentityProbeResult::NotInstalled
-        }
-        _ => TmuxIdentityProbeResult::Unknown(
-            out.error
-                .unwrap_or_else(|| format!("name probe status {:?}", out.status)),
-        ),
-    }
-}
-
 fn ensure_host_allows_tmux_mutation(
     store: &Store,
     host_id: &str,
@@ -1398,19 +1006,6 @@ fn ensure_host_allows_tmux_mutation(
             message: format!(
                 "Host is in Strict Read-Only mode: tmux '{action_label}' is strictly blocked (only read-only discovery is permitted)."
             ),
-        });
-    }
-    Ok(())
-}
-
-/// Enforce D1=B: `StrictReadonly` hosts forbid ANY `tmux attach` (including `-r`).
-pub fn ensure_host_allows_tmux_attach(store: &Store, host_id: &str) -> FlipResult<()> {
-    let gov = store.resolve_host_governance(host_id)?;
-    if gov.protection_mode == HostProtectionMode::StrictReadonly {
-        return Err(FlipError::PolicyDenied {
-            code: "HOST_STRICT_READONLY_DENIED".into(),
-            stage: "tmux".into(),
-            message: "Host is in Strict Read-Only mode: attaching to remote tmux sessions (including read-only -r) is blocked in v0.6.0.".into(),
         });
     }
     Ok(())
@@ -1437,9 +1032,8 @@ fn resolve_effective_tmux_host_params(
         .filter(|s| !s.is_empty())
         .map(validate_tmux_binary_path)
         .transpose()?;
-    let configured_socket = normalize_opt_socket_name(
-        merged.tmux.as_ref().and_then(|t| t.socket_name.as_deref()),
-    )?;
+    let configured_socket =
+        normalize_opt_socket_name(merged.tmux.as_ref().and_then(|t| t.socket_name.as_deref()))?;
     let socket_name = match normalize_opt_socket_name(socket_override)? {
         Some(explicit) => Some(explicit),
         None => configured_socket,
@@ -1466,9 +1060,8 @@ fn resolve_tmux_mutation_params(
         .filter(|s| !s.is_empty())
         .map(validate_tmux_binary_path)
         .transpose()?;
-    let configured_socket = normalize_opt_socket_name(
-        merged.tmux.as_ref().and_then(|t| t.socket_name.as_deref()),
-    )?;
+    let configured_socket =
+        normalize_opt_socket_name(merged.tmux.as_ref().and_then(|t| t.socket_name.as_deref()))?;
     let frozen_socket = normalize_opt_socket_name(expected.socket_name.as_deref())?;
     let conn_hash = ConnectionIdentitySnapshot::for_host(store, host_id)?.identity_hash;
 
@@ -1586,7 +1179,9 @@ pub async fn discover_host_tmux(
             continue;
         }
         // Ignore stale tabs whose connect-time SSH identity no longer matches current host config.
-        if sessions.get_ssh_connected_identity_hash(&fs.session_id).as_deref()
+        if sessions
+            .get_ssh_connected_identity_hash(&fs.session_id)
+            .as_deref()
             != Some(conn_hash.as_str())
         {
             continue;
@@ -1602,10 +1197,7 @@ pub async fn discover_host_tmux(
             continue;
         }
         for ts in &mut inv.sessions {
-            let id_match = binding
-                .session_id
-                .as_deref()
-                .is_some_and(|id| id == ts.id);
+            let id_match = binding.session_id.as_deref().is_some_and(|id| id == ts.id);
             let name_match = binding.session_id.is_none() && binding.session_name == ts.name;
             if id_match || name_match {
                 ts.flip_attached_session_ids.push(fs.session_id.clone());
@@ -1652,9 +1244,14 @@ pub async fn create_tmux_session(
 
     // Check remote tmux version when `start_dir` is specified so tmux 1.8 fails with explicit capability error.
     let mut remote_version: Option<(u32, u32)> = None;
-    if req.start_dir.as_deref().is_some_and(|d| !d.trim().is_empty()) {
+    if req
+        .start_dir
+        .as_deref()
+        .is_some_and(|d| !d.trim().is_empty())
+    {
         let ver_cmd = {
-            let (preamble, _) = build_tmux_preamble(binary_path.as_deref(), socket_name.as_deref())?;
+            let (preamble, _) =
+                build_tmux_preamble(binary_path.as_deref(), socket_name.as_deref())?;
             format!(r#"{preamble}; "$TMUX_BIN" -V 2>&1 || true"#)
         };
         let (_tx, rx) = watch::channel(false);
@@ -1671,7 +1268,9 @@ pub async fn create_tmux_session(
         .await;
         if ver_out.stdout.lines().any(|l| l.trim() == NOT_FOUND_MARKER) {
             acquired.release().await;
-            return Err(FlipError::NotFound("tmux is not installed on the remote host".into()));
+            return Err(FlipError::NotFound(
+                "tmux is not installed on the remote host".into(),
+            ));
         }
         remote_version = parse_tmux_version(&ver_out.stdout);
     }
@@ -1799,9 +1398,9 @@ async fn verify_expected_identity_before_mutation(
             "Remote tmux session '{}' ({}) no longer exists",
             expected.session_name, expected.session_id
         ))),
-        TmuxIdentityProbeResult::NotInstalled => {
-            Err(FlipError::NotFound("tmux is not installed on the remote host".into()))
-        }
+        TmuxIdentityProbeResult::NotInstalled => Err(FlipError::NotFound(
+            "tmux is not installed on the remote host".into(),
+        )),
         TmuxIdentityProbeResult::Unknown(reason) => Err(FlipError::SshProtocol {
             stage: "tmux_verify".into(),
             message: format!("Could not verify remote tmux session identity: {reason}"),
@@ -1995,9 +1594,8 @@ pub async fn detach_tmux_client(
             .filter(|s| !s.is_empty())
             .map(validate_tmux_binary_path)
             .transpose()?;
-        let configured_socket = normalize_opt_socket_name(
-            merged.tmux.as_ref().and_then(|t| t.socket_name.as_deref()),
-        )?;
+        let configured_socket =
+            normalize_opt_socket_name(merged.tmux.as_ref().and_then(|t| t.socket_name.as_deref()))?;
         let frozen_socket = normalize_opt_socket_name(req.socket_name.as_deref())?;
         let hash = ConnectionIdentitySnapshot::for_host(&store, &req.host_id)?.identity_hash;
         if let Some(ref exp_hash) = req.expected_connection_identity_hash
@@ -2368,7 +1966,9 @@ pub async fn send_tmux_keys(
             ));
         }
     } else if req.enter {
-        script.push_str(&format!("\"$TMUX_BIN\"{sock} send-keys -t {esc_target} Enter"));
+        script.push_str(&format!(
+            "\"$TMUX_BIN\"{sock} send-keys -t {esc_target} Enter"
+        ));
     }
 
     let acquired = acquire_host_ssh_handle(
@@ -2406,7 +2006,7 @@ pub async fn send_tmux_keys(
     }
     let op_status = map_exec_status_to_tmux_op(out.status);
     Ok(TmuxOpResult {
-        status: op_status.clone(),
+        status: op_status,
         outcome_unknown: op_status == TmuxOpStatus::OutcomeUnknown,
         created_identity: None,
         message: match op_status {
@@ -2552,7 +2152,11 @@ mod tests {
         assert_eq!(s.identity.server_pid, Some(12345));
         assert_eq!(s.windows.len(), 1);
         assert_eq!(s.windows[0].panes.len(), 1);
-        assert!(!s.windows[0].panes[0].title.contains("sk-secret1234567890abcdef"));
+        assert!(
+            !s.windows[0].panes[0]
+                .title
+                .contains("sk-secret1234567890abcdef")
+        );
         assert_eq!(s.clients.len(), 1);
 
         // Truncated output marks incomplete = true
@@ -2591,7 +2195,10 @@ mod tests {
         );
         assert!(linv.installed);
         assert!(linv.server_running);
-        assert_eq!(linv.sessions[0].identity.identity_strength, TmuxIdentityStrength::WeakLegacyTmux);
+        assert_eq!(
+            linv.sessions[0].identity.identity_strength,
+            TmuxIdentityStrength::WeakLegacyTmux
+        );
     }
 
     #[test]
@@ -2681,4 +2288,3 @@ mod tests {
         assert!(rw_cmd.contains("-L 'ops' attach-session -t '$0' \\; select-window -t '@2'"));
     }
 }
-

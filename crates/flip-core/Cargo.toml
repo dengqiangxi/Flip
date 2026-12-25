@@ -51,3 +51,6 @@ rusqlite = { version = "0.44", features = ["bundled", "hooks", "trace"] }
 [[bench]]
 name = "hot_path"
 harness = false
+
+[lints]
+workspace = true

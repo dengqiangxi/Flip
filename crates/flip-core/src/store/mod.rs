@@ -1,5 +1,6 @@
 pub mod entities;
 pub mod history;
+pub mod identity;
 pub mod knowledge;
 pub mod settings;
 
@@ -327,7 +328,12 @@ pub fn parse_ts_secs(raw: &str) -> u64 {
 
 /// Stable natural key helpers shared between tombstone recording and bundle sync merging.
 pub fn host_sync_natural_key(address: &str, port: u16, label: &str) -> String {
-    format!("{}|{}|{}", address.trim().to_ascii_lowercase(), port, label.trim())
+    format!(
+        "{}|{}|{}",
+        address.trim().to_ascii_lowercase(),
+        port,
+        label.trim()
+    )
 }
 
 pub fn pf_rule_sync_natural_key(
@@ -348,7 +354,12 @@ pub fn pf_rule_sync_natural_key(
 }
 
 pub fn known_host_sync_natural_key(hostnames: &str, marker: &str, public_key: &str) -> String {
-    format!("{}|{}|{}", hostnames.trim(), marker.trim(), public_key.trim())
+    format!(
+        "{}|{}|{}",
+        hostnames.trim(),
+        marker.trim(),
+        public_key.trim()
+    )
 }
 
 pub(crate) fn record_tombstone_conn(
@@ -598,10 +609,13 @@ impl Store {
                     .map_err(|e| FlipError::Storage(format!("schema v4 last_cwd failed: {e}")))?;
             }
             if !cols.iter().any(|c| c == "command_preview") {
-                conn.execute("ALTER TABLE session_logs ADD COLUMN command_preview TEXT", [])
-                    .map_err(|e| {
-                        FlipError::Storage(format!("schema v4 command_preview failed: {e}"))
-                    })?;
+                conn.execute(
+                    "ALTER TABLE session_logs ADD COLUMN command_preview TEXT",
+                    [],
+                )
+                .map_err(|e| {
+                    FlipError::Storage(format!("schema v4 command_preview failed: {e}"))
+                })?;
             }
             conn.execute(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (4, ?1)",
@@ -684,25 +698,29 @@ impl Store {
                 .transaction()
                 .map_err(|e| FlipError::Storage(format!("schema v6 begin tx failed: {e}")))?;
 
-            let table_has_col = |tx: &rusqlite::Transaction<'_>, table: &str, col: &str| -> FlipResult<bool> {
-                let pragma = format!("PRAGMA table_info({table})");
-                let mut stmt = tx
-                    .prepare(&pragma)
-                    .map_err(|e| FlipError::Storage(e.to_string()))?;
-                let cols: Vec<String> = stmt
-                    .query_map([], |r| r.get::<_, String>(1))
-                    .map_err(|e| FlipError::Storage(e.to_string()))?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|e| FlipError::Storage(e.to_string()))?;
-                Ok(cols.iter().any(|c| c == col))
-            };
+            let table_has_col =
+                |tx: &rusqlite::Transaction<'_>, table: &str, col: &str| -> FlipResult<bool> {
+                    let pragma = format!("PRAGMA table_info({table})");
+                    let mut stmt = tx
+                        .prepare(&pragma)
+                        .map_err(|e| FlipError::Storage(e.to_string()))?;
+                    let cols: Vec<String> = stmt
+                        .query_map([], |r| r.get::<_, String>(1))
+                        .map_err(|e| FlipError::Storage(e.to_string()))?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| FlipError::Storage(e.to_string()))?;
+                    Ok(cols.iter().any(|c| c == col))
+                };
 
             for table in ["groups", "hosts"] {
                 if !table_has_col(&tx, table, "environment")? {
-                    tx.execute(&format!("ALTER TABLE {table} ADD COLUMN environment TEXT"), [])
-                        .map_err(|e| {
-                            FlipError::Storage(format!("schema v6 {table}.environment failed: {e}"))
-                        })?;
+                    tx.execute(
+                        &format!("ALTER TABLE {table} ADD COLUMN environment TEXT"),
+                        [],
+                    )
+                    .map_err(|e| {
+                        FlipError::Storage(format!("schema v6 {table}.environment failed: {e}"))
+                    })?;
                 }
                 if !table_has_col(&tx, table, "protection_mode")? {
                     tx.execute(
@@ -710,9 +728,7 @@ impl Store {
                         [],
                     )
                     .map_err(|e| {
-                        FlipError::Storage(format!(
-                            "schema v6 {table}.protection_mode failed: {e}"
-                        ))
+                        FlipError::Storage(format!("schema v6 {table}.protection_mode failed: {e}"))
                     })?;
                 }
             }
@@ -733,9 +749,7 @@ impl Store {
                     [],
                 )
                 .map_err(|e| {
-                    FlipError::Storage(format!(
-                        "schema v6 command_history.environment failed: {e}"
-                    ))
+                    FlipError::Storage(format!("schema v6 command_history.environment failed: {e}"))
                 })?;
             }
 
@@ -1031,7 +1045,9 @@ impl Store {
                  CREATE INDEX IF NOT EXISTS idx_cluster_rollback_created
                      ON cluster_rollback_batches(created_at DESC);",
             )
-            .map_err(|e| FlipError::Storage(format!("schema v10 cluster_rollback_batches failed: {e}")))?;
+            .map_err(|e| {
+                FlipError::Storage(format!("schema v10 cluster_rollback_batches failed: {e}"))
+            })?;
             tx.execute(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (10, ?1)",
                 params![now_iso_utc()],
@@ -1102,8 +1118,7 @@ impl Store {
     }
 
     fn save_vault_meta(&self, meta: &VaultMetaRecord) -> FlipResult<()> {
-        let raw =
-            serde_json::to_string(meta).map_err(|e| FlipError::Storage(e.to_string()))?;
+        let raw = serde_json::to_string(meta).map_err(|e| FlipError::Storage(e.to_string()))?;
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO vault_meta (key, value_json) VALUES ('primary', ?1)
@@ -1339,7 +1354,13 @@ impl Store {
             .optional()
             .map_err(|e| FlipError::Storage(e.to_string()))?;
         match blob {
-            Some(b) => Ok(Some(decrypt_db_field(&dek, "secrets", name, "value_enc", &b)?)),
+            Some(b) => Ok(Some(decrypt_db_field(
+                &dek,
+                "secrets",
+                name,
+                "value_enc",
+                &b,
+            )?)),
             None => Ok(None),
         }
     }
@@ -1461,8 +1482,7 @@ impl Store {
 
     pub fn save_settings(&self, settings: &AppSettings) -> FlipResult<()> {
         flip_primitives::lens::validate_custom_lens_rules(&settings.custom_lenses)?;
-        let raw = serde_json::to_string(settings)
-            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let raw = serde_json::to_string(settings).map_err(|e| FlipError::Storage(e.to_string()))?;
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO settings (key, value_json) VALUES ('app', ?1)
@@ -1473,7 +1493,9 @@ impl Store {
         Ok(())
     }
 
-    pub fn load_window_geometry(&self) -> FlipResult<Option<crate::store::settings::WindowGeometry>> {
+    pub fn load_window_geometry(
+        &self,
+    ) -> FlipResult<Option<crate::store::settings::WindowGeometry>> {
         let conn = self.conn.lock().unwrap();
         let raw: Option<String> = conn
             .query_row(
@@ -1548,8 +1570,8 @@ impl Store {
             )));
         }
         crate::store::settings::validate_theme_colors(&theme.colors)?;
-        let colors_json = serde_json::to_string(&theme.colors)
-            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let colors_json =
+            serde_json::to_string(&theme.colors).map_err(|e| FlipError::Storage(e.to_string()))?;
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO themes (id, name, colors_json, is_builtin) VALUES (?1, ?2, ?3, 0)
@@ -1586,7 +1608,10 @@ impl Store {
             _ => {}
         }
         let deleted = conn
-            .execute("DELETE FROM themes WHERE id = ?1 AND is_builtin = 0", params![id])
+            .execute(
+                "DELETE FROM themes WHERE id = ?1 AND is_builtin = 0",
+                params![id],
+            )
             .map_err(|e| FlipError::Storage(e.to_string()))?;
         if deleted > 0 {
             record_tombstone_conn(&conn, "themes", id, id, &now_iso_utc())?;
@@ -1693,7 +1718,11 @@ impl Store {
         }
         let conn = self.conn.lock().unwrap();
         let name: Option<String> = conn
-            .query_row("SELECT name FROM workspaces WHERE id = ?1", params![id], |r| r.get(0))
+            .query_row(
+                "SELECT name FROM workspaces WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
             .optional()
             .map_err(|e| FlipError::Storage(e.to_string()))?;
         let deleted = conn
@@ -1747,9 +1776,7 @@ impl Store {
         deleted_at: Option<&str>,
     ) -> FlipResult<()> {
         let conn = self.conn.lock().unwrap();
-        let ts = deleted_at
-            .map(str::to_string)
-            .unwrap_or_else(now_iso_utc);
+        let ts = deleted_at.map(str::to_string).unwrap_or_else(now_iso_utc);
         record_tombstone_conn(&conn, entity_type, entity_id, natural_key, &ts)
     }
 
@@ -1894,9 +1921,15 @@ mod tests {
         assert_eq!(store.list_themes().unwrap().len(), 7);
 
         let sentinel = "SUPER_SECRET_TOKEN_XYZ_98765";
-        store.set_secret("OPENAI_API_KEY", sentinel.as_bytes()).unwrap();
+        store
+            .set_secret("OPENAI_API_KEY", sentinel.as_bytes())
+            .unwrap();
         assert_eq!(
-            store.get_secret("OPENAI_API_KEY").unwrap().unwrap().as_slice(),
+            store
+                .get_secret("OPENAI_API_KEY")
+                .unwrap()
+                .unwrap()
+                .as_slice(),
             sentinel.as_bytes()
         );
 
@@ -1904,22 +1937,36 @@ mod tests {
         let st = store.rotate_keychain_kek().unwrap();
         assert_eq!(st.key_version, 2);
         assert_eq!(
-            store.get_secret("OPENAI_API_KEY").unwrap().unwrap().as_slice(),
+            store
+                .get_secret("OPENAI_API_KEY")
+                .unwrap()
+                .unwrap()
+                .as_slice(),
             sentinel.as_bytes()
         );
 
         // Security self-check: zero plaintext secret anywhere in flip.db or WAL!
         let db_bytes = std::fs::read(&paths.db_path).unwrap();
         assert!(
-            !db_bytes.windows(sentinel.len()).any(|w| w == sentinel.as_bytes()),
+            !db_bytes
+                .windows(sentinel.len())
+                .any(|w| w == sentinel.as_bytes()),
             "plaintext secret leaked into SQLite database!"
         );
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let dir_mode = std::fs::metadata(&paths.data_dir).unwrap().permissions().mode() & 0o777;
-            let db_mode = std::fs::metadata(&paths.db_path).unwrap().permissions().mode() & 0o777;
+            let dir_mode = std::fs::metadata(&paths.data_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let db_mode = std::fs::metadata(&paths.db_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
             assert_eq!(dir_mode, 0o700);
             assert_eq!(db_mode, 0o600);
         }
@@ -2016,7 +2063,8 @@ mod tests {
             // 2. Simulate an interrupted migration transaction -> rollback leaves zero v6 columns
             {
                 let tx = conn.transaction().unwrap();
-                tx.execute("ALTER TABLE groups ADD COLUMN environment TEXT", []).unwrap();
+                tx.execute("ALTER TABLE groups ADD COLUMN environment TEXT", [])
+                    .unwrap();
                 // Drop without commit => automatic rollback
             }
             let mut stmt = conn.prepare("PRAGMA table_info(groups)").unwrap();
@@ -2047,7 +2095,9 @@ mod tests {
             assert_eq!(v6, Some(6));
 
             let has_col = |table: &str, col: &str| -> bool {
-                let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})")).unwrap();
+                let mut stmt = conn
+                    .prepare(&format!("PRAGMA table_info({table})"))
+                    .unwrap();
                 let cols: Vec<String> = stmt
                     .query_map([], |r| r.get::<_, String>(1))
                     .unwrap()

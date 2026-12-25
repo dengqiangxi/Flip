@@ -11,6 +11,12 @@ version = "0.6.2"
 edition = "2024"
 repository = "https://github.com/dengqiangxi/Flip"
 
+[workspace.lints.clippy]
+# FlipErrorPayload is serialized directly across 259 Tauri IPC commands; keep its wire layout unboxed.
+result_large_err = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+
 [workspace.dependencies]
 argon2 = "0.6"
 bytes = "1"

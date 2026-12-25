@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use russh::client;
@@ -7,10 +6,9 @@ use serde::{Deserialize, Serialize};
 use ssh_key::{Certificate, HashAlg};
 use tokio::sync::watch;
 
-use crate::cluster::ClusterHostStatus;
-use crate::cluster::exec::run_ssh_exec_command;
 use crate::error::{FlipError, FlipResult};
 use crate::ssh::client::FlipSshHandler;
+use crate::ssh::tmux_probe::{SimpleExecOutcome, run_simple_ssh_exec};
 use crate::store::entities::SshCertificateRecord;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,7 +76,10 @@ pub fn summarize_certificate(rec: &SshCertificateRecord) -> SshCertificateSummar
             let valid_after = cert.valid_after();
             let valid_before = cert.valid_before();
             let is_expired = valid_before != u64::MAX && now > valid_before;
-            let ca_fp = cert.signature_key().fingerprint(HashAlg::Sha256).to_string();
+            let ca_fp = cert
+                .signature_key()
+                .fingerprint(HashAlg::Sha256)
+                .to_string();
             SshCertificateSummary {
                 id: rec.id.clone(),
                 ssh_key_id: rec.ssh_key_id.clone(),
@@ -343,51 +344,26 @@ pub async fn collect_ssh_host_stats_with_probe(
     timeout: Duration,
     cancel_rx: watch::Receiver<bool>,
 ) -> FlipResult<RemoteHostStats> {
-    let submitted = AtomicBool::new(false);
-    let out = run_ssh_exec_command(
-        handle,
-        probe_cmd,
-        timeout,
-        32 * 1024,
-        true,
-        cancel_rx,
-        &submitted,
-    )
-    .await;
-
-    match out.status {
-        ClusterHostStatus::ExecRejectedBeforeSend => Err(FlipError::SshProtocol {
+    match run_simple_ssh_exec(handle, probe_cmd, timeout, 32 * 1024, cancel_rx).await {
+        SimpleExecOutcome::ExecRejectedBeforeSend(err) => Err(FlipError::SshProtocol {
             stage: "stats_exec_restricted".into(),
             message: format!(
-                "Remote host rejected SSH exec channel for stats probe (exec restricted): {}",
-                out.error.unwrap_or_default()
+                "Remote host rejected SSH exec channel for stats probe (exec restricted): {err}"
             ),
         }),
-        ClusterHostStatus::TimedOut => Err(FlipError::SshNetwork {
+        SimpleExecOutcome::TimedOut(err) => Err(FlipError::SshNetwork {
             stage: "stats_timeout".into(),
-            message: out
-                .error
-                .unwrap_or_else(|| "host stats exec probe timed out".into()),
+            message: err,
         }),
-        ClusterHostStatus::CancelledBeforeStart | ClusterHostStatus::CancelledOutcomeUnknown => {
+        SimpleExecOutcome::Cancelled => {
             Err(FlipError::Cancelled("host stats probe cancelled".into()))
         }
-        ClusterHostStatus::ConnectFailed | ClusterHostStatus::OutcomeUnknown => {
-            Err(FlipError::SshNetwork {
-                stage: "stats".into(),
-                message: out
-                    .error
-                    .unwrap_or_else(|| "host stats exec channel terminated unexpectedly".into()),
-            })
-        }
-        ClusterHostStatus::Succeeded
-        | ClusterHostStatus::Failed
-        | ClusterHostStatus::CompletedMissingExit => {
-            if !out.stdout.contains("OS=") && !out.stdout.contains("HN=") {
-                let stderr_hint = if out.stderr.trim().is_empty() {
+        SimpleExecOutcome::Completed { stdout, stderr, .. } => {
+            if !stdout.contains("OS=") && !stdout.contains("HN=") {
+                let stderr_hint = if stderr.trim().is_empty() {
                     String::new()
                 } else {
-                    format!(": {}", out.stderr.trim())
+                    format!(": {}", stderr.trim())
                 };
                 return Err(FlipError::SshProtocol {
                     stage: "stats".into(),
@@ -396,15 +372,8 @@ pub async fn collect_ssh_host_stats_with_probe(
                     ),
                 });
             }
-            Ok(parse_stats_output(&out.stdout))
+            Ok(parse_stats_output(&stdout))
         }
-        other => Err(FlipError::SshProtocol {
-            stage: "stats".into(),
-            message: format!(
-                "host stats probe failed with status {other:?}: {}",
-                out.error.unwrap_or_default()
-            ),
-        }),
     }
 }
 
@@ -437,7 +406,8 @@ mod tests {
 
     #[test]
     fn parse_linux_and_macos_stats_samples() {
-        let linux = "OS=Linux\nHN=prod-api-01\nDISK=64\nLOAD=1.50\nCORES=4\nUP=86400\nMEM=4096/16384\n";
+        let linux =
+            "OS=Linux\nHN=prod-api-01\nDISK=64\nLOAD=1.50\nCORES=4\nUP=86400\nMEM=4096/16384\n";
         let st = parse_stats_output(linux);
         assert_eq!(st.os_name, "Linux");
         assert_eq!(st.hostname, "prod-api-01");
@@ -469,7 +439,12 @@ mod tests {
         assert_eq!(st_hot.load_ratio_pct, Some(250.0));
         assert_eq!(st_hot.cpu_sample_pct, Some(88.4));
         assert_eq!(st_hot.cpu_usage_pct, Some(88.4));
-        assert_eq!(st_hot.disks.len(), 2, "tmpfs & overlay must be filtered: {:?}", st_hot.disks);
+        assert_eq!(
+            st_hot.disks.len(),
+            2,
+            "tmpfs & overlay must be filtered: {:?}",
+            st_hot.disks
+        );
         assert_eq!(st_hot.disks[1].mount_point, "/var/lib/docker");
         assert_eq!(st_hot.disks[1].used_pct, 94);
     }
