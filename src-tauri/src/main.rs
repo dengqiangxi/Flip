@@ -2,6 +2,7 @@
 
 mod commands;
 mod media_preview;
+mod platform;
 mod tray;
 
 use std::collections::HashSet;
@@ -256,7 +257,9 @@ fn main() {
 
     let keychain = default_keychain_backend();
     let store = Arc::new(Store::open(&paths, keychain).expect("failed to open flip SQLite store"));
+    let ssh_pool = Arc::new(flip_core::ssh::pool::SshTransportPool::new());
     let sessions = Arc::new(SessionManager::new());
+    sessions.set_transport_pool(Arc::clone(&ssh_pool));
     if let Err(e) = sessions.configure_shell_integration(Arc::clone(&store), &paths.data_dir) {
         tracing::warn!("failed to initialize local shell integration scripts: {e}");
     }
@@ -270,6 +273,7 @@ fn main() {
         let _ = enforce_recording_retention(&store, &paths.data_dir, &cfg.recording);
     }
     let sftp = Arc::new(SftpManager::new());
+    sftp.set_transport_pool(Arc::clone(&ssh_pool));
     sftp.set_data_dir(paths.data_dir.clone());
     // v0.3 M5: Best-effort local GC of expired SFTP download staging parts (7-day TTL)
     if let Ok(cleaned) = SftpManager::gc_expired_local_checkpoints(&store)
@@ -278,6 +282,7 @@ fn main() {
         tracing::info!(cleaned, "cleaned expired local SFTP resume checkpoints");
     }
     let pf = Arc::new(PortForwardManager::new());
+    pf.set_transport_pool(Arc::clone(&ssh_pool));
     let recovery = Arc::new(RecoveryOrchestrator::new(
         Arc::clone(&store),
         Arc::clone(&sessions),
@@ -294,7 +299,13 @@ fn main() {
     let cluster = mcp.cluster();
 
     let store_boot = Arc::clone(&store);
+    let initial_keep_alive_in_tray = store
+        .get_settings()
+        .map(|s| s.terminal.keep_alive_in_tray)
+        .unwrap_or(false);
     let allow_exit = Arc::new(AtomicBool::new(false));
+    let keep_alive_in_tray = Arc::new(AtomicBool::new(initial_keep_alive_in_tray));
+    let tray_refresh_seq = Arc::new(AtomicU64::new(0));
     let geo_save_seq = Arc::new(AtomicU64::new(0));
     let ai_gate = Arc::new(flip_core::ai::AiOutboundGate::new());
     let media_previews = Arc::new(media_preview::MediaPreviewStore::new());
@@ -314,6 +325,9 @@ fn main() {
         ai_gate: Arc::clone(&ai_gate),
         media_previews: Arc::clone(&media_previews),
         allow_exit: Arc::clone(&allow_exit),
+        keep_alive_in_tray: Arc::clone(&keep_alive_in_tray),
+        tray_refresh_seq: Arc::clone(&tray_refresh_seq),
+        update_cancel: Arc::new(AtomicBool::new(false)),
     };
 
     let app = tauri::Builder::default()
@@ -521,15 +535,70 @@ fn main() {
             // Sync optional menu-bar tray icon on startup (no-op unless keep_alive_in_tray is enabled)
             tray::sync_tray(app.handle());
 
-            // 1. Forward session state transitions (+ single-session ephemeral PF reaper + host persistent PF stop/suspend)
+            // Unified broadcast forwarder that never dies silently on `RecvError::Lagged`.
+            fn spawn_broadcast_forwarder<T, F>(
+                name: &'static str,
+                mut rx: tokio::sync::broadcast::Receiver<T>,
+                resync_handle: Option<(tauri::AppHandle, &'static str)>,
+                mut on_item: F,
+            ) where
+                T: Clone + Send + 'static,
+                F: FnMut(T) + Send + 'static,
+            {
+                tauri::async_runtime::spawn(async move {
+                    loop {
+                        match rx.recv().await {
+                            Ok(ev) => on_item(ev),
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                tracing::warn!(
+                                    channel = name,
+                                    skipped,
+                                    "broadcast receiver lagged; continuing forwarder"
+                                );
+                                if let Some((ref handle, resync_event)) = resync_handle {
+                                    let _ = handle.emit(resync_event, skipped);
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                });
+            }
+
+            // 1. Forward session state transitions to UI (decoupled from async PF teardown)
             let handle_ev = app.handle().clone();
+            spawn_broadcast_forwarder(
+                "session_state_changed",
+                sessions.subscribe_events(),
+                Some((handle_ev.clone(), "session_state_resync_required")),
+                move |ev| {
+                    let _ = handle_ev.emit("session_state_changed", ev);
+                    tray::refresh_tray_if_enabled(&handle_ev);
+                },
+            );
+
+            // 1a. Independent PF teardown consumer on session state events so async PF stop/suspend
+            //     never blocks UI event emission or other subscribers.
+            let handle_pf_reaper = app.handle().clone();
             let sessions_ev = Arc::clone(&sessions);
             let pf_ev = Arc::clone(&pf);
-            let mut rx_ev = sessions.subscribe_events();
+            let mut rx_pf_reaper = sessions.subscribe_events();
             tauri::async_runtime::spawn(async move {
                 let mut last_seen_epochs: std::collections::HashMap<String, u64> =
                     std::collections::HashMap::new();
-                while let Ok(ev) = rx_ev.recv().await {
+                loop {
+                    let ev = match rx_pf_reaper.recv().await {
+                        Ok(ev) => ev,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(
+                                channel = "session_pf_reaper",
+                                skipped,
+                                "PF reaper lagged on session events; continuing"
+                            );
+                            continue;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    };
                     let ev_sid = ev.session_id.clone();
                     let ev_state = ev.state;
                     let ev_epoch = ev.ssh_conn_epoch;
@@ -541,8 +610,6 @@ fn main() {
                     } else {
                         None
                     };
-                    let _ = handle_ev.emit("session_state_changed", ev);
-                    tray::refresh_tray_if_enabled(&handle_ev);
 
                     // v0.6.1 P1-05: Immediately reclaim ONLY this session's ephemeral forwards on
                     // disconnect/exit/close OR ssh_conn_epoch rotation without touching sibling sessions.
@@ -557,7 +624,7 @@ fn main() {
                             )
                             .await;
                         if !stopped.is_empty() {
-                            let _ = handle_ev.emit("ephemeral_pf_changed", &ev_sid);
+                            let _ = handle_pf_reaper.emit("ephemeral_pf_changed", &ev_sid);
                         }
                         if ev_state == SessionState::Closed {
                             last_seen_epochs.remove(&ev_sid);
@@ -575,7 +642,7 @@ fn main() {
                                 )
                                 .await;
                             if !stopped.is_empty() {
-                                let _ = handle_ev.emit("ephemeral_pf_changed", &ev_sid);
+                                let _ = handle_pf_reaper.emit("ephemeral_pf_changed", &ev_sid);
                             }
                         }
                     }
@@ -598,20 +665,24 @@ fn main() {
 
             // 1b. Forward unified connection recovery progress & in-place SFTP reconnect events (v0.3 M1)
             let handle_rec = app.handle().clone();
-            let mut rx_rec = recovery.subscribe_progress();
-            tauri::async_runtime::spawn(async move {
-                while let Ok(ev) = rx_rec.recv().await {
+            spawn_broadcast_forwarder(
+                "recovery_progress",
+                recovery.subscribe_progress(),
+                None,
+                move |ev| {
                     let _ = handle_rec.emit("recovery_progress", ev);
-                }
-            });
+                },
+            );
 
             let handle_sftp_rec = app.handle().clone();
-            let mut rx_sftp_rec = recovery.subscribe_sftp_reconnected();
-            tauri::async_runtime::spawn(async move {
-                while let Ok(ev) = rx_sftp_rec.recv().await {
+            spawn_broadcast_forwarder(
+                "sftp_reconnected",
+                recovery.subscribe_sftp_reconnected(),
+                None,
+                move |ev| {
                     let _ = handle_sftp_rec.emit("sftp_reconnected", ev);
-                }
-            });
+                },
+            );
 
             // 1c. macOS native NSWorkspace sleep/wake observer -> Rust recovery orchestrator (v0.3 M1)
             #[cfg(target_os = "macos")]
@@ -670,74 +741,85 @@ fn main() {
 
             // 2. Forward live connection logs (already redacted in core)
             let handle_log = app.handle().clone();
-            let mut rx_log = sessions.subscribe_logs();
-            tauri::async_runtime::spawn(async move {
-                while let Ok(ev) = rx_log.recv().await {
-                    let _ = handle_log.emit("connection_log", ev);
-                }
+            spawn_broadcast_forwarder("connection_log", sessions.subscribe_logs(), None, move |ev| {
+                let _ = handle_log.emit("connection_log", ev);
             });
 
             // 3. Forward interactive HostKey / Auth prompt requests
             let handle_pm = app.handle().clone();
-            let mut rx_pm = sessions.subscribe_prompts();
-            tauri::async_runtime::spawn(async move {
-                while let Ok(req) = rx_pm.recv().await {
+            spawn_broadcast_forwarder(
+                "auth_prompt_requested",
+                sessions.subscribe_prompts(),
+                None,
+                move |req| {
                     let _ = handle_pm.emit("auth_prompt_requested", req);
-                }
-            });
+                },
+            );
 
             // 4. Forward Shell Integration events (CWD, CommandBlocks, status)
             let handle_si = app.handle().clone();
-            let mut rx_si = sessions.subscribe_shell_events();
-            tauri::async_runtime::spawn(async move {
-                while let Ok(ev) = rx_si.recv().await {
+            spawn_broadcast_forwarder(
+                "shell_event",
+                sessions.subscribe_shell_events(),
+                None,
+                move |ev| {
                     let _ = handle_si.emit("shell_event", ev);
-                }
-            });
+                },
+            );
 
             // 4b. Forward trzsz in-terminal file transfer requests & live progress
             let handle_trzsz_req = app.handle().clone();
-            let mut rx_trzsz_req = sessions.subscribe_trzsz_requests();
-            tauri::async_runtime::spawn(async move {
-                while let Ok(req) = rx_trzsz_req.recv().await {
+            spawn_broadcast_forwarder(
+                "trzsz_requested",
+                sessions.subscribe_trzsz_requests(),
+                None,
+                move |req| {
                     let _ = handle_trzsz_req.emit("trzsz_requested", req);
-                }
-            });
+                },
+            );
 
             let handle_trzsz_prog = app.handle().clone();
-            let mut rx_trzsz_prog = sessions.subscribe_trzsz_progress();
-            tauri::async_runtime::spawn(async move {
-                while let Ok(ev) = rx_trzsz_prog.recv().await {
+            spawn_broadcast_forwarder(
+                "trzsz_progress",
+                sessions.subscribe_trzsz_progress(),
+                None,
+                move |ev| {
                     let _ = handle_trzsz_prog.emit("trzsz_progress", ev);
-                }
-            });
+                },
+            );
 
             // 5. Forward SFTP transfer progress & external-editor auto-sync updates
             let handle_sftp = app.handle().clone();
-            let mut rx_sftp = sftp.subscribe_progress();
-            tauri::async_runtime::spawn(async move {
-                while let Ok(ev) = rx_sftp.recv().await {
+            spawn_broadcast_forwarder(
+                "sftp_progress",
+                sftp.subscribe_progress(),
+                None,
+                move |ev| {
                     let _ = handle_sftp.emit("sftp_progress", ev);
-                }
-            });
+                },
+            );
 
             let handle_sftp_sync = app.handle().clone();
-            let mut rx_sftp_sync = sftp.subscribe_edit_sync();
-            tauri::async_runtime::spawn(async move {
-                while let Ok(ev) = rx_sftp_sync.recv().await {
+            spawn_broadcast_forwarder(
+                "sftp_edit_sync",
+                sftp.subscribe_edit_sync(),
+                None,
+                move |ev| {
                     let _ = handle_sftp_sync.emit("sftp_edit_sync", ev);
-                }
-            });
+                },
+            );
 
             // 6. Forward Port Forwarding runtime state updates
             let handle_pf = app.handle().clone();
-            let mut rx_pf = pf.subscribe_states();
-            tauri::async_runtime::spawn(async move {
-                while let Ok(ev) = rx_pf.recv().await {
+            spawn_broadcast_forwarder(
+                "pf_state",
+                pf.subscribe_states(),
+                Some((handle_pf.clone(), "pf_state_resync_required")),
+                move |ev| {
                     let _ = handle_pf.emit("pf_state", ev);
                     tray::refresh_tray_if_enabled(&handle_pf);
-                }
-            });
+                },
+            );
 
             // 7. Start MCP loopback control server (127.0.0.1:0 + atomic 0600 control.json)
             //    and forward interactive approval & MCP-opened session events to UI (§6.16A)
@@ -755,63 +837,52 @@ fn main() {
 
             let handle_mcp_appr = app.handle().clone();
             let store_mcp_appr = Arc::clone(&store_boot);
-            let mut rx_mcp_appr = mcp.subscribe_approvals();
-            tauri::async_runtime::spawn(async move {
-                loop {
-                    match rx_mcp_appr.recv().await {
-                        Ok(req) => {
-                            let presentation = store_mcp_appr
-                                .get_settings()
-                                .map(|s| s.mcp.approval_presentation)
-                                .unwrap_or_else(|_| "hybrid".into());
-                            let should_focus = match presentation.as_str() {
-                                "modal" => true,
-                                "non_invasive" => false,
-                                _ => {
-                                    req.priority
-                                        == flip_core::mcp::control::McpApprovalPriority::High
-                                }
-                            };
-                            if should_focus
-                                && let Some(win) = handle_mcp_appr.get_webview_window("main")
-                            {
-                                let _ = win.unminimize();
-                                let _ = win.show();
-                                let _ = win.set_focus();
-                            }
-                            let _ = handle_mcp_appr.emit("mcp_approval_requested", req);
-                            tray::refresh_tray_if_enabled(&handle_mcp_appr);
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            let _ = handle_mcp_appr.emit("mcp_approval_resync_required", ());
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            spawn_broadcast_forwarder(
+                "mcp_approval_requested",
+                mcp.subscribe_approvals(),
+                Some((handle_mcp_appr.clone(), "mcp_approval_resync_required")),
+                move |req| {
+                    let presentation = store_mcp_appr
+                        .get_settings()
+                        .map(|s| s.mcp.approval_presentation)
+                        .unwrap_or_else(|_| "hybrid".into());
+                    let should_focus = match presentation.as_str() {
+                        "modal" => true,
+                        "non_invasive" => false,
+                        _ => req.priority == flip_core::mcp::control::McpApprovalPriority::High,
+                    };
+                    if should_focus
+                        && let Some(win) = handle_mcp_appr.get_webview_window("main")
+                    {
+                        let _ = win.unminimize();
+                        let _ = win.show();
+                        let _ = win.set_focus();
                     }
-                }
-            });
+                    let _ = handle_mcp_appr.emit("mcp_approval_requested", req);
+                    tray::refresh_tray_if_enabled(&handle_mcp_appr);
+                },
+            );
 
             let handle_mcp_appr_resolved = app.handle().clone();
-            let mut rx_mcp_appr_resolved = mcp.subscribe_approval_resolutions();
-            tauri::async_runtime::spawn(async move {
-                loop {
-                    match rx_mcp_appr_resolved.recv().await {
-                        Ok(ev) => {
-                            let _ = handle_mcp_appr_resolved.emit("mcp_approval_resolved", ev);
-                            tray::refresh_tray_if_enabled(&handle_mcp_appr_resolved);
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            let _ =
-                                handle_mcp_appr_resolved.emit("mcp_approval_resync_required", ());
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-            });
+            spawn_broadcast_forwarder(
+                "mcp_approval_resolved",
+                mcp.subscribe_approval_resolutions(),
+                Some((
+                    handle_mcp_appr_resolved.clone(),
+                    "mcp_approval_resync_required",
+                )),
+                move |ev| {
+                    let _ = handle_mcp_appr_resolved.emit("mcp_approval_resolved", ev);
+                    tray::refresh_tray_if_enabled(&handle_mcp_appr_resolved);
+                },
+            );
 
             let handle_mcp_sess = app.handle().clone();
-            let mut rx_mcp_sess = mcp.subscribe_mcp_sessions();
-            tauri::async_runtime::spawn(async move {
-                while let Ok(ev) = rx_mcp_sess.recv().await {
+            spawn_broadcast_forwarder(
+                "mcp_session_opened",
+                mcp.subscribe_mcp_sessions(),
+                None,
+                move |ev| {
                     if ev.bring_to_front
                         && let Some(win) = handle_mcp_sess.get_webview_window("main")
                     {
@@ -820,13 +891,15 @@ fn main() {
                         let _ = win.set_focus();
                     }
                     let _ = handle_mcp_sess.emit("mcp_session_opened", ev);
-                }
-            });
+                },
+            );
 
             let handle_mcp_focus = app.handle().clone();
-            let mut rx_mcp_focus = mcp.subscribe_mcp_focus();
-            tauri::async_runtime::spawn(async move {
-                while let Ok(ev) = rx_mcp_focus.recv().await {
+            spawn_broadcast_forwarder(
+                "mcp_focus_session",
+                mcp.subscribe_mcp_focus(),
+                None,
+                move |ev| {
                     if ev.bring_to_front
                         && let Some(win) = handle_mcp_focus.get_webview_window("main")
                     {
@@ -835,13 +908,15 @@ fn main() {
                         let _ = win.set_focus();
                     }
                     let _ = handle_mcp_focus.emit("mcp_focus_session", ev);
-                }
-            });
+                },
+            );
 
             let handle_mcp_split = app.handle().clone();
-            let mut rx_mcp_split = mcp.subscribe_mcp_split_groups();
-            tauri::async_runtime::spawn(async move {
-                while let Ok(ev) = rx_mcp_split.recv().await {
+            spawn_broadcast_forwarder(
+                "mcp_split_group_opened",
+                mcp.subscribe_mcp_split_groups(),
+                None,
+                move |ev| {
                     if ev.bring_to_front
                         && let Some(win) = handle_mcp_split.get_webview_window("main")
                     {
@@ -850,32 +925,28 @@ fn main() {
                         let _ = win.set_focus();
                     }
                     let _ = handle_mcp_split.emit("mcp_split_group_opened", ev);
-                }
-            });
+                },
+            );
 
             // 8. Window-isolated cluster task progress summary stream (v0.4.0 M4):
             //    Strictly emits compact progress summaries ONLY to `ev.owner_window` (zero cross-window
             //    leakage and zero global raw-output broadcast).
             let handle_cluster_prog = app.handle().clone();
-            let mut rx_cluster_prog = cluster.subscribe_progress();
-            tauri::async_runtime::spawn(async move {
-                loop {
-                    match rx_cluster_prog.recv().await {
-                        Ok(ev) => {
-                            let target_win = ev.owner_window.clone();
-                            if handle_cluster_prog.get_webview_window(&target_win).is_some() {
-                                let _ = handle_cluster_prog.emit_to(
-                                    &target_win,
-                                    "cluster_task_progress",
-                                    ev,
-                                );
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            spawn_broadcast_forwarder(
+                "cluster_task_progress",
+                cluster.subscribe_progress(),
+                None,
+                move |ev| {
+                    let target_win = ev.owner_window.clone();
+                    if handle_cluster_prog.get_webview_window(&target_win).is_some() {
+                        let _ = handle_cluster_prog.emit_to(
+                            &target_win,
+                            "cluster_task_progress",
+                            ev,
+                        );
                     }
-                }
-            });
+                },
+            );
 
             Ok(())
         })
@@ -1078,6 +1149,7 @@ fn main() {
             commands::ai_preview_outbound_cmd,
             commands::ai_generate_command_cmd,
             commands::ai_explain_selection_cmd,
+            commands::ai_test_connection_cmd,
             commands::build_fault_handoff_cmd,
             commands::dispatch_automated_input,
             commands::set_session_private_mode,
@@ -1126,6 +1198,8 @@ fn main() {
             commands::uninstall_cli_entry_cmd,
             commands::check_for_updates_cmd,
             commands::download_verified_update_cmd,
+            commands::cancel_update_download_cmd,
+            commands::install_verified_update_cmd,
             commands::confirm_app_exit,
             commands::reveal_in_finder_cmd,
             commands::open_external_url,
@@ -1158,6 +1232,7 @@ fn main() {
                 state.media_previews.clear();
                 state.mcp.stop_control_server();
                 tauri::async_runtime::block_on(async {
+                    flip_core::mcp::client::shutdown_mcp_client_pool().await;
                     if state.sessions.shutdown().await.is_err() {
                         tracing::error!("failed to drain command history on exit");
                     }

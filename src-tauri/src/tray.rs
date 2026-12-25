@@ -112,6 +112,7 @@ pub fn sync_tray(app: &AppHandle) {
         .get_settings()
         .map(|s| s.terminal.keep_alive_in_tray)
         .unwrap_or(false);
+    state.keep_alive_in_tray.store(keep_alive, Ordering::Relaxed);
 
     if !keep_alive {
         let _ = app.remove_tray_by_id(TRAY_ID);
@@ -190,18 +191,27 @@ pub fn sync_tray(app: &AppHandle) {
     }
 }
 
-/// Fast path for event loops: refresh tray on the main thread only if `keep_alive_in_tray` is currently enabled.
+/// Fast path for event loops: checks cached `AtomicBool` (zero SQLite hit) and debounces
+/// tray rebuilds over a 150ms window so burst session/PF/MCP events coalesce into one refresh.
 pub fn refresh_tray_if_enabled(app: &AppHandle) {
     let state = app.state::<AppState>();
-    let keep_alive = state
-        .store
-        .get_settings()
-        .map(|s| s.terminal.keep_alive_in_tray)
-        .unwrap_or(false);
-    if keep_alive {
-        let app_clone = app.clone();
-        let _ = app.run_on_main_thread(move || {
-            sync_tray(&app_clone);
-        });
+    if !state.keep_alive_in_tray.load(Ordering::Relaxed) {
+        return;
     }
+    let seq = state.tray_refresh_seq.fetch_add(1, Ordering::AcqRel) + 1;
+    let seq_counter = std::sync::Arc::clone(&state.tray_refresh_seq);
+    let keep_alive_flag = std::sync::Arc::clone(&state.keep_alive_in_tray);
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        if seq_counter.load(Ordering::Acquire) != seq
+            || !keep_alive_flag.load(Ordering::Relaxed)
+        {
+            return;
+        }
+        let app_for_main = app_clone.clone();
+        let _ = app_clone.run_on_main_thread(move || {
+            sync_tray(&app_for_main);
+        });
+    });
 }

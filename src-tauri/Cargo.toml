@@ -1,9 +1,9 @@
 [package]
 name = "flip"
-version = "0.6.2"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 license-file = "../LICENSE"
-repository = "https://github.com/dengqiangxi/Flip"
+repository.workspace = true
 description = "flip — local-first, zero-telemetry modern terminal & SSH client"
 
 [[bin]]
@@ -15,16 +15,17 @@ default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build.workspace = true
 
 [dependencies]
 flip-core = { path = "../crates/flip-core" }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tauri = { version = "2", features = ["tray-icon"] }
-tokio = { version = "1", features = ["full"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+flip-primitives = { path = "../crates/flip-primitives" }
+serde.workspace = true
+serde_json.workspace = true
+tauri.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
