@@ -42,7 +42,7 @@ EOF
 KEY_FILE="${TMP_DIR}/flip.key"
 CRT_FILE="${TMP_DIR}/flip.crt"
 P12_FILE="${TMP_DIR}/flip.p12"
-P12_PASS="$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 24)"
+P12_PASS="$(/usr/bin/openssl rand -hex 16)"
 
 echo "[flip] Generating 10-year self-signed Code Signing certificate: ${CERT_NAME}"
 /usr/bin/openssl req -x509 -newkey rsa:3072 -sha256 -days 3650 -nodes \

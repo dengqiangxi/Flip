@@ -256,7 +256,11 @@ fn main() {
     };
 
     let keychain = default_keychain_backend();
-    let store = Arc::new(Store::open(&paths, keychain).expect("failed to open flip SQLite store"));
+    // Defer macOS Keychain access until after NSApplication + main window are visible on screen
+    // so any SecurityAgent password prompt floats above Flip and natively returns focus to Flip.
+    let store = Arc::new(
+        Store::open_deferred_vault(&paths, keychain).expect("failed to open flip SQLite store"),
+    );
     let ssh_pool = Arc::new(flip_core::ssh::pool::SshTransportPool::new());
     let sessions = Arc::new(SessionManager::new());
     sessions.set_transport_pool(Arc::clone(&ssh_pool));
@@ -303,13 +307,6 @@ fn main() {
 
     let store_boot = Arc::clone(&store);
     let initial_settings = store.get_settings().unwrap_or_default();
-    if initial_settings.terminal.require_touch_id_on_launch
-        && platform::check_biometric_status().available
-        && store.vault_status().mode == flip_core::crypto::UnlockMode::Keychain
-    {
-        let _ = store.lock_vault();
-        tracing::info!("vault locked on launch per require_touch_id_on_launch");
-    }
     let initial_keep_alive_in_tray = initial_settings.terminal.keep_alive_in_tray;
     let initial_global_hotkey = initial_settings.terminal.global_hotkey.clone();
     let initial_quake_mode = initial_settings.terminal.quake_mode;
@@ -349,6 +346,7 @@ fn main() {
         keep_alive_in_tray: Arc::clone(&keep_alive_in_tray),
         tray_refresh_seq: Arc::clone(&tray_refresh_seq),
         update_cancel: Arc::new(AtomicBool::new(false)),
+        deferred_vault_started: Arc::new(AtomicBool::new(false)),
         pending_open_urls: Arc::new(std::sync::Mutex::new(initial_open_urls)),
     };
 
@@ -511,12 +509,13 @@ fn main() {
 
                 // Hard fail-safe: guarantee the window still reveals within 1500ms even if WebView fails
                 let win_fallback = win.clone();
+                let app_fallback = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
                     if !win_fallback.is_visible().unwrap_or(true) {
                         tracing::warn!("main window reveal fell back to 1500ms timer");
-                        let _ = win_fallback.show();
-                        let _ = win_fallback.set_focus();
+                        platform::reveal_and_activate_window(&win_fallback);
+                        commands::trigger_deferred_vault_unlock(&app_fallback, &win_fallback);
                     }
                 });
             }
@@ -885,9 +884,7 @@ fn main() {
                     if should_focus
                         && let Some(win) = handle_mcp_appr.get_webview_window("main")
                     {
-                        let _ = win.unminimize();
-                        let _ = win.show();
-                        let _ = win.set_focus();
+                        platform::reveal_and_activate_window(&win);
                     }
                     let _ = handle_mcp_appr.emit("mcp_approval_requested", req);
                     tray::refresh_tray_if_enabled(&handle_mcp_appr);
@@ -917,9 +914,7 @@ fn main() {
                     if ev.bring_to_front
                         && let Some(win) = handle_mcp_sess.get_webview_window("main")
                     {
-                        let _ = win.unminimize();
-                        let _ = win.show();
-                        let _ = win.set_focus();
+                        platform::reveal_and_activate_window(&win);
                     }
                     let _ = handle_mcp_sess.emit("mcp_session_opened", ev);
                 },
@@ -934,9 +929,7 @@ fn main() {
                     if ev.bring_to_front
                         && let Some(win) = handle_mcp_focus.get_webview_window("main")
                     {
-                        let _ = win.unminimize();
-                        let _ = win.show();
-                        let _ = win.set_focus();
+                        platform::reveal_and_activate_window(&win);
                     }
                     let _ = handle_mcp_focus.emit("mcp_focus_session", ev);
                 },
@@ -951,9 +944,7 @@ fn main() {
                     if ev.bring_to_front
                         && let Some(win) = handle_mcp_split.get_webview_window("main")
                     {
-                        let _ = win.unminimize();
-                        let _ = win.show();
-                        let _ = win.set_focus();
+                        platform::reveal_and_activate_window(&win);
                     }
                     let _ = handle_mcp_split.emit("mcp_split_group_opened", ev);
                 },
@@ -1262,9 +1253,7 @@ fn main() {
             ..
         } => {
             if !has_visible_windows && let Some(win) = app_handle.get_webview_window("main") {
-                let _ = win.unminimize();
-                let _ = win.show();
-                let _ = win.set_focus();
+                platform::reveal_and_activate_window(&win);
             }
         }
         #[cfg(target_os = "macos")]
@@ -1286,9 +1275,7 @@ fn main() {
                     }
                 }
                 if let Some(win) = app_handle.get_webview_window("main") {
-                    let _ = win.unminimize();
-                    let _ = win.show();
-                    let _ = win.set_focus();
+                    platform::reveal_and_activate_window(&win);
                 }
                 let _ = app_handle.emit_to("main", "open_ssh_url", ());
             }

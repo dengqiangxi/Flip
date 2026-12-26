@@ -114,6 +114,7 @@ import {
   onPfState,
   onSessionStateChanged,
   onSettingsChanged,
+  onVaultStatusChanged,
   onSftpProgress,
   onShellEvent,
   onTrzszProgress,
@@ -1543,6 +1544,7 @@ export const App: React.FC = () => {
     let unlistenMcpSession: (() => void) | null = null;
     let unlistenMcpFocus: (() => void) | null = null;
     let unlistenMcpSplit: (() => void) | null = null;
+    let unlistenVaultStatus: (() => void) | null = null;
 
     const init = async () => {
       try {
@@ -1580,6 +1582,7 @@ export const App: React.FC = () => {
           uMcpSession,
           uMcpFocus,
           uMcpSplit,
+          uVaultStatus,
           rawExistingSessions,
           liveLayoutSnapshot,
         ] = await Promise.all([
@@ -2133,6 +2136,7 @@ export const App: React.FC = () => {
               setActiveSection('terminals');
             }
           }),
+          onVaultStatusChanged((next) => setVault(next)),
           boot.smokeMode ? Promise.resolve([] as SessionInfo[]) : listSessions(),
           boot.smokeMode
             ? Promise.resolve({
@@ -2161,6 +2165,7 @@ export const App: React.FC = () => {
         unlistenMcpSession = uMcpSession;
         unlistenMcpFocus = uMcpFocus;
         unlistenMcpSplit = uMcpSplit;
+        unlistenVaultStatus = uVaultStatus;
 
         if (cancelled) {
           unlistenState();
@@ -2177,6 +2182,7 @@ export const App: React.FC = () => {
           unlistenMcpSession();
           unlistenMcpFocus();
           unlistenMcpSplit();
+          unlistenVaultStatus();
           return;
         }
 
@@ -2406,6 +2412,7 @@ export const App: React.FC = () => {
       unlistenMcpSession?.();
       unlistenMcpFocus?.();
       unlistenMcpSplit?.();
+      unlistenVaultStatus?.();
     };
   }, [hydratePersistedNode, spawnLocalPane, refreshEntities, pushToast]);
 

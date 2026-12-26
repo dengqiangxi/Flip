@@ -421,6 +421,19 @@ pub struct Store {
 
 impl Store {
     pub fn open(paths: &FlipPaths, keychain: Arc<dyn KeychainBackend>) -> FlipResult<Self> {
+        let store = Self::open_deferred_vault(paths, keychain)?;
+        store.init_or_unlock_vault()?;
+        set_mode_0600(&paths.db_path)?;
+        Ok(store)
+    }
+
+    /// Open SQLite store and load `vault_meta` without contacting OS Keychain yet.
+    /// Used by the GUI app so `NSApplication` and the main window reveal in the foreground
+    /// BEFORE any macOS `SecurityAgent` Keychain dialog can run.
+    pub fn open_deferred_vault(
+        paths: &FlipPaths,
+        keychain: Arc<dyn KeychainBackend>,
+    ) -> FlipResult<Self> {
         paths.ensure_dirs()?;
         let mut conn = Connection::open(&paths.db_path)
             .map_err(|e| FlipError::Storage(format!("failed to open SQLite: {e}")))?;
@@ -463,9 +476,19 @@ impl Store {
         } else {
             store.sync_builtin_themes()?;
         }
-        store.init_or_unlock_vault()?;
+        if let Some(meta) = store.load_vault_meta()? {
+            *store.vault_meta.lock().unwrap() = Some(meta);
+        }
         set_mode_0600(&paths.db_path)?;
         Ok(store)
+    }
+
+    /// Idempotently initialize or auto-unlock the Keychain vault after `open_deferred_vault`.
+    pub fn ensure_vault_initialized_or_unlocked(&self) -> FlipResult<VaultStatus> {
+        if self.dek.lock().unwrap().is_none() {
+            self.init_or_unlock_vault()?;
+        }
+        Ok(self.vault_status())
     }
 
     /// Current host/group change counter (see `governance_epoch` field). Any change in value

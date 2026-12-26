@@ -22,9 +22,7 @@ pub fn handle_request_quit(app: &AppHandle) {
         && (active_ssh > 0 || active_tunnels > 0)
     {
         if let Some(win) = app.get_webview_window("main") {
-            let _ = win.unminimize();
-            let _ = win.show();
-            let _ = win.set_focus();
+            crate::platform::reveal_and_activate_window(&win);
         }
         let _ = app.emit_to(
             "main",
@@ -48,9 +46,7 @@ pub fn handle_request_quit(app: &AppHandle) {
 
 fn show_main_window_now(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
-        let _ = win.unminimize();
-        let _ = win.show();
-        let _ = win.set_focus();
+        crate::platform::reveal_and_activate_window(&win);
     }
 }
 

@@ -1736,6 +1736,10 @@ export function onSettingsChanged(handler: (next: AppSettings) => void): Promise
   return listen<AppSettings>('settings_changed', (ev) => handler(ev.payload));
 }
 
+export function onVaultStatusChanged(handler: (next: VaultStatus) => void): Promise<UnlistenFn> {
+  return listen<VaultStatus>('vault_status_changed', (ev) => handler(ev.payload));
+}
+
 export function pickLocalPaths(opts?: {
   title?: string;
   defaultDir?: string;

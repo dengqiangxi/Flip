@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use flip_core::error::{FlipError, FlipErrorPayload};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
 pub fn open_external_url(url: &str) -> Result<(), FlipErrorPayload> {
     Command::new("/usr/bin/open")
@@ -668,4 +668,49 @@ pub fn sync_global_hotkey(
 
 pub fn unregister_global_hotkey() {
     carbon_hotkey::unregister();
+}
+
+/// Reveal a Tauri window and explicitly activate Flip's `NSApplication` into the foreground.
+/// Uses modern macOS 14+ `NSApplication.activate()` alongside `NSRunningApplication` activation
+/// options and `NSWindow.orderFrontRegardless()` / `makeKeyAndOrderFront:`.
+pub fn reveal_and_activate_window(window: &tauri::WebviewWindow) {
+    let win = window.clone();
+    let app = window.app_handle().clone();
+    let _ = app.run_on_main_thread(move || {
+        use objc2::runtime::{AnyObject, Bool};
+        use objc2::{MainThreadMarker, msg_send, sel};
+        use objc2_app_kit::{
+            NSApplication, NSApplicationActivationOptions, NSApplicationActivationPolicy,
+            NSRunningApplication,
+        };
+
+        let _ = win.unminimize();
+        let _ = win.show();
+        if let Some(mtm) = MainThreadMarker::new() {
+            let ns_app = NSApplication::sharedApplication(mtm);
+            let _ = ns_app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+            let current = NSRunningApplication::currentApplication();
+            #[allow(deprecated)]
+            let opts = NSApplicationActivationOptions::ActivateAllWindows
+                | NSApplicationActivationOptions::ActivateIgnoringOtherApps;
+            let _ = current.activateWithOptions(opts);
+            let has_modern_activate: Bool =
+                unsafe { msg_send![&*ns_app, respondsToSelector: sel!(activate)] };
+            if has_modern_activate.as_bool() {
+                let _: () = unsafe { msg_send![&*ns_app, activate] };
+            }
+            let _: () = unsafe { msg_send![&*ns_app, activateIgnoringOtherApps: Bool::YES] };
+        }
+        if let Ok(raw_win) = win.ns_window() {
+            let ns_win = raw_win as *mut AnyObject;
+            if !ns_win.is_null() {
+                unsafe {
+                    let nil: *const AnyObject = std::ptr::null();
+                    let _: () = msg_send![ns_win, makeKeyAndOrderFront: nil];
+                    let _: () = msg_send![ns_win, orderFrontRegardless];
+                }
+            }
+        }
+        let _ = win.set_focus();
+    });
 }

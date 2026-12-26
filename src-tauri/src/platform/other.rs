@@ -119,6 +119,12 @@ pub async fn verify_touch_id(_reason: &str) -> Result<(), FlipErrorPayload> {
     )
 }
 
+pub fn reveal_and_activate_window(window: &tauri::WebviewWindow) {
+    let _ = window.unminimize();
+    let _ = window.show();
+    let _ = window.set_focus();
+}
+
 pub fn sync_global_hotkey(
     _app: &AppHandle,
     _spec: Option<&str>,

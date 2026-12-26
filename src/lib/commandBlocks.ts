@@ -309,9 +309,41 @@ export interface StickyCommandMatch {
   startLine: number;
 }
 
+export interface LiveOscCommandSpan {
+  blockId?: string;
+  command?: string;
+  exitCode?: number | null;
+  startLine: number;
+  endLine?: number;
+}
+
+/**
+ * Decode `SetUserVar=flip_command=<base64>` from OSC 1337 payload as UTF-8.
+ * Returns null for unrelated OSC 1337 payloads (e.g. `File=...` inline images).
+ */
+export function decodeOsc1337FlipCommand(data: string): string | null {
+  const prefix = 'SetUserVar=flip_command=';
+  if (!data.startsWith(prefix)) return null;
+  const b64 = data.slice(prefix.length).replace(/\s+/g, '');
+  if (!b64 || b64.length > 8192) return null;
+  try {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    const decoded = new TextDecoder('utf-8', { fatal: false }).decode(bytes).trim();
+    return decoded || null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Resolve the OSC 133 command block whose header has scrolled above `viewportY` while its output
  * still spans `viewportY` (normal buffer only; always returns null in alt-screen apps like vim/top).
+ * Falls back to live xterm OSC 133/1337 spans so fast commands whose `CommandFinished` IPC event
+ * raced ahead of xterm's async write buffer still pin accurately.
  */
 export function findStickyCommandBlock(
   blocks: CommandBlock[],
@@ -319,8 +351,10 @@ export function findStickyCommandBlock(
   viewportY: number,
   isAltScreen: boolean,
   bufferLength: number,
+  liveSpans?: LiveOscCommandSpan[],
+  sessionId = '',
 ): StickyCommandMatch | null {
-  if (isAltScreen || viewportY <= 0 || blocks.length === 0) return null;
+  if (isAltScreen || viewportY <= 0) return null;
   for (let i = blocks.length - 1; i >= 0; i -= 1) {
     const block = blocks[i];
     if (!block.command || !block.command.trim()) continue;
@@ -329,6 +363,52 @@ export function findStickyCommandBlock(
     if (range.start < 0 || range.start >= bufferLength) continue;
     if (range.start < viewportY && (range.end === undefined || range.end >= viewportY)) {
       return { block, startLine: range.start };
+    }
+  }
+  if (liveSpans && liveSpans.length > 0) {
+    const blockById = new Map(blocks.map((b) => [b.id, b]));
+    for (let i = liveSpans.length - 1; i >= 0; i -= 1) {
+      const sp = liveSpans[i];
+      if (sp.startLine < 0 || sp.startLine >= bufferLength) continue;
+      if (!(sp.startLine < viewportY && (sp.endLine === undefined || sp.endLine >= viewportY))) {
+        continue;
+      }
+      const linked = sp.blockId ? blockById.get(sp.blockId) : undefined;
+      if (linked && linked.command.trim()) {
+        return { block: linked, startLine: sp.startLine };
+      }
+      const cmd = sp.command?.trim();
+      if (!cmd) continue;
+      // Try matching the newest CommandBlock with the same command text so durationMs/AI handoff work
+      let matched: CommandBlock | undefined;
+      for (let j = blocks.length - 1; j >= 0; j -= 1) {
+        if (blocks[j].command.trim() === cmd) {
+          matched = blocks[j];
+          break;
+        }
+      }
+      if (matched) {
+        return { block: matched, startLine: sp.startLine };
+      }
+      return {
+        block: {
+          id: `osc-live-${sp.startLine}`,
+          sessionId,
+          blockSeq: i + 1,
+          hostId: null,
+          command: cmd,
+          commandSource: 'osc1337',
+          cwd: '',
+          exitCode: sp.exitCode ?? null,
+          startedAt: '',
+          endedAt: sp.endLine !== undefined ? '' : null,
+          durationMs: 0,
+          outputTruncated: false,
+          shell: null,
+          secretFiltered: false,
+        },
+        startLine: sp.startLine,
+      };
     }
   }
   return null;

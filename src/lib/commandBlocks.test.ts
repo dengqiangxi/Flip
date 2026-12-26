@@ -4,6 +4,7 @@ import {
   buildFailedBlockExplainContext,
   buildSinglePaneLensCsvFallback,
   computeLineDiff,
+  decodeOsc1337FlipCommand,
   findStickyCommandBlock,
   formatFoldedBlockPreview,
   getLensDisplayTitle,
@@ -156,5 +157,36 @@ describe('V3-T3: Failed command block context, folding preview & 2-block LCS dif
     expect(findStickyCommandBlock(blocks, lines, 85, false, 200)).toBeNull();
     expect(findStickyCommandBlock(blocks, lines, 120, false, 200)?.block.id).toBe('b2');
     expect(findStickyCommandBlock(blocks, lines, 120, true, 200)).toBeNull();
+  });
+
+  it('decodes OSC 1337 flip_command UTF-8 and falls back to live OSC spans when fast command raced', () => {
+    expect(decodeOsc1337FlipCommand('SetUserVar=flip_command=bHM=')).toBe('ls');
+    expect(decodeOsc1337FlipCommand('File=inline=1:AAAA')).toBeNull();
+
+    const blocks = [
+      {
+        id: 'b-fast',
+        sessionId: 's1',
+        blockSeq: 7,
+        hostId: null,
+        command: 'll',
+        commandSource: 'osc1337' as const,
+        cwd: '/tmp',
+        exitCode: 0,
+        startedAt: '2026-01-01T00:00:00Z',
+        endedAt: '2026-01-01T00:00:00Z',
+        durationMs: 4,
+        outputTruncated: false,
+        shell: 'zsh',
+        secretFiltered: false,
+      },
+    ];
+    // Simulate a stale/premature blockLines entry alongside the true live OSC 133/1337 span
+    const staleLines = new Map([['b-fast', { start: 10, end: 10 }]]);
+    const liveSpans = [{ command: 'll', exitCode: 0, startLine: 10, endLine: 65 }];
+    const hit = findStickyCommandBlock(blocks, staleLines, 22, false, 80, liveSpans, 's1');
+    expect(hit?.block.id).toBe('b-fast');
+    expect(hit?.block.command).toBe('ll');
+    expect(hit?.startLine).toBe(10);
   });
 });

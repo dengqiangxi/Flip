@@ -175,6 +175,7 @@ pub struct AppState {
     pub keep_alive_in_tray: Arc<AtomicBool>,
     pub tray_refresh_seq: Arc<AtomicU64>,
     pub update_cancel: Arc<AtomicBool>,
+    pub deferred_vault_started: Arc<AtomicBool>,
     pub pending_open_urls: Arc<std::sync::Mutex<Vec<String>>>,
 }
 

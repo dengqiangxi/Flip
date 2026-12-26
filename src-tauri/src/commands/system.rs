@@ -1,5 +1,6 @@
 #[allow(unused_imports)]
 use super::*;
+use tauri::Manager;
 
 // =========================================================================
 // Bootstrap, Settings, Vault & Workspace
@@ -570,17 +571,63 @@ pub fn apply_native_window_chrome(
     }
 }
 
+/// Run deferred Keychain vault auto-unlock ONCE after the main window is already visible & active
+/// so any macOS `SecurityAgent` prompt appears on top of Flip's window and naturally returns focus
+/// to Flip when dismissed.
+pub fn trigger_deferred_vault_unlock(app: &AppHandle, window: &tauri::WebviewWindow) {
+    let state = app.state::<AppState>();
+    if state.deferred_vault_started.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let require_touch_id = state
+        .store
+        .get_settings()
+        .map(|s| s.terminal.require_touch_id_on_launch)
+        .unwrap_or(false);
+    if require_touch_id
+        && crate::platform::check_biometric_status().available
+        && state.store.vault_status().mode == flip_core::crypto::UnlockMode::Keychain
+    {
+        tracing::info!("skipping auto keychain unlock per require_touch_id_on_launch");
+        return;
+    }
+    let store = Arc::clone(&state.store);
+    let app_handle = app.clone();
+    let win = window.clone();
+    tauri::async_runtime::spawn(async move {
+        // Yield briefly so macOS WindowServer finishes mapping Flip's main window on screen first.
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        let res = tauri::async_runtime::spawn_blocking(move || {
+            store.ensure_vault_initialized_or_unlocked()
+        })
+        .await;
+        match res {
+            Ok(Ok(status)) => {
+                let _ = app_handle.emit("vault_status_changed", &status);
+                crate::platform::reveal_and_activate_window(&win);
+            }
+            Ok(Err(err)) => {
+                tracing::warn!("deferred vault auto-unlock failed: {err}");
+            }
+            Err(err) => {
+                tracing::warn!("deferred vault auto-unlock join failed: {err}");
+            }
+        }
+    });
+}
+
 #[tauri::command]
 pub fn show_main_window(window: tauri::WebviewWindow, state: State<'_, AppState>) {
-    if !window.is_visible().unwrap_or(false) {
+    let was_visible = window.is_visible().unwrap_or(false);
+    if !was_visible {
         let uptime_ms = state.boot_time.elapsed().as_secs_f64() * 1000.0;
         tracing::info!(
             uptime_ms = format_args!("{uptime_ms:.1}"),
             "ipc: show_main_window"
         );
-        let _ = window.show();
-        let _ = window.set_focus();
     }
+    crate::platform::reveal_and_activate_window(&window);
+    trigger_deferred_vault_unlock(window.app_handle(), &window);
 }
 
 #[tauri::command]
@@ -747,8 +794,7 @@ pub fn spawn_secondary_window(
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
         if !win_fallback.is_visible().unwrap_or(true) {
-            let _ = win_fallback.show();
-            let _ = win_fallback.set_focus();
+            crate::platform::reveal_and_activate_window(&win_fallback);
         }
     });
 

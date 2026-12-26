@@ -160,10 +160,12 @@ import { buildXtermTheme } from '../lib/theme';
 import {
   buildFailedBlockExplainContext,
   computeLineDiff,
+  decodeOsc1337FlipCommand,
   findStickyCommandBlock,
   formatFoldedBlockPreview,
   getLensDisplayTitle,
   getLensShortLabel,
+  type LiveOscCommandSpan,
   type StickyCommandMatch,
 } from '../lib/commandBlocks';
 import { AutocompletePopup, getAutocompleteOptionId } from './AutocompletePopup';
@@ -1702,11 +1704,31 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
 
   const blockLinesRef = useRef<Map<string, { start: number; end?: number }>>(new Map());
   const oscCommandSpansRef = useRef<
-    Array<{ blockId?: string; startMarker: IMarker; endMarker?: IMarker; isFallback?: boolean; createdAt: number }>
+    Array<{
+      blockId?: string;
+      command?: string;
+      exitCode?: number | null;
+      startMarker: IMarker;
+      endMarker?: IMarker;
+      isFallback?: boolean;
+      createdAt: number;
+    }>
   >([]);
+  const pendingOscCommandRef = useRef<string>('');
   const fallbackEnterMarkersRef = useRef<IMarker[]>([]);
   const blockSpanMapRef = useRef<
-    Map<string, { blockId?: string; startMarker: IMarker; endMarker?: IMarker; isFallback?: boolean; createdAt: number }>
+    Map<
+      string,
+      {
+        blockId?: string;
+        command?: string;
+        exitCode?: number | null;
+        startMarker: IMarker;
+        endMarker?: IMarker;
+        isFallback?: boolean;
+        createdAt: number;
+      }
+    >
   >(new Map());
   const recomputeStickyRef = useRef<() => void>(() => {});
 
@@ -2155,12 +2177,29 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
         }
       }
       if (settingsRef.current.terminal.stickyCommandHeader !== false) {
+        const liveSpans: LiveOscCommandSpan[] = [];
+        for (const sp of oscCommandSpansRef.current) {
+          if (sp.startMarker.isDisposed || sp.startMarker.line < 0) continue;
+          const endLine =
+            sp.endMarker && !sp.endMarker.isDisposed && sp.endMarker.line >= 0
+              ? sp.endMarker.line
+              : undefined;
+          liveSpans.push({
+            blockId: sp.blockId,
+            command: sp.command,
+            exitCode: sp.exitCode,
+            startLine: sp.startMarker.line,
+            endLine,
+          });
+        }
         const nextSticky = findStickyCommandBlock(
           commandBlocksRef.current,
           blockLinesRef.current,
           buf.viewportY,
           buf.type !== 'normal',
           buf.length,
+          liveSpans,
+          sessionId,
         );
         setStickyBlock((prev) =>
           prev?.block.id === nextSticky?.block.id &&
@@ -2350,8 +2389,18 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
       return true;
     });
 
+    const osc1337Disposable = term.parser.registerOscHandler(1337, (data: string) => {
+      const cmd = decodeOsc1337FlipCommand(data);
+      if (cmd !== null) {
+        pendingOscCommandRef.current = cmd;
+      }
+      // Return false so `@xterm/addon-image` still receives `1337;File=...` sequences.
+      return false;
+    });
+
     const osc133Disposable = term.parser.registerOscHandler(133, (data: string) => {
-      const code = data.trim().charAt(0);
+      const trimmedData = data.trim();
+      const code = trimmedData.charAt(0);
       if (code === 'A') {
         isCommandExecutingRef.current = false;
         oscPromptAnchorRef.current = null;
@@ -2367,6 +2416,8 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
         isCommandExecutingRef.current = true;
         dismissAutocomplete();
         invalidatePathTabRef.current();
+        const cmdText = pendingOscCommandRef.current;
+        pendingOscCommandRef.current = '';
         if (term.buffer.active.type === 'normal') {
           const buf = term.buffer.active;
           const curLine = buf.baseY + buf.cursorY;
@@ -2379,23 +2430,31 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
                 : 0;
           const startMarker = term.registerMarker(offset) ?? term.registerMarker(0);
           if (startMarker && !startMarker.isDisposed && startMarker.line >= 0) {
-            // If `CommandStarted` arrived before xterm parsed `133;C` and bound a fallback Enter marker,
-            // upgrade that newest block in place so subsequent blocks never shift off-by-one.
+            // If `CommandStarted` (or even `CommandFinished` for fast commands like `ll`) arrived
+            // before xterm parsed `133;C` and bound a fallback Enter marker, upgrade that newest
+            // fallback span in place and reset any stale endMarker so `133;D` pins the true bottom.
             const latestBlk = commandBlocksRef.current[commandBlocksRef.current.length - 1];
             const latestSpan = latestBlk ? blockSpanMapRef.current.get(latestBlk.id) : undefined;
             if (
               latestBlk &&
               latestSpan &&
               latestSpan.isFallback &&
-              !latestSpan.endMarker &&
-              Date.now() - latestSpan.createdAt < 1500
+              Date.now() - latestSpan.createdAt < 3000
             ) {
               latestSpan.startMarker.dispose();
+              latestSpan.endMarker?.dispose();
               latestSpan.startMarker = startMarker;
+              latestSpan.endMarker = undefined;
               latestSpan.isFallback = false;
+              if (cmdText) latestSpan.command = cmdText;
               oscCommandSpansRef.current.push(latestSpan);
             } else {
-              oscCommandSpansRef.current.push({ startMarker, createdAt: Date.now() });
+              oscCommandSpansRef.current.push({
+                startMarker,
+                command: cmdText || undefined,
+                exitCode: null,
+                createdAt: Date.now(),
+              });
             }
             while (oscCommandSpansRef.current.length > 500) {
               const old = oscCommandSpansRef.current.shift();
@@ -2407,12 +2466,16 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
           while (fallbackEnterMarkersRef.current.length > 0) {
             fallbackEnterMarkersRef.current.shift()?.dispose();
           }
+          refreshLiveStickyBlock();
         }
       } else if (code === 'D') {
         isCommandExecutingRef.current = false;
         oscPromptAnchorRef.current = null;
         dismissAutocomplete();
         invalidatePathTabRef.current();
+        const parts = trimmedData.split(';');
+        const parsedExit =
+          parts.length >= 2 && /^-?\d+$/.test(parts[1].trim()) ? Number(parts[1].trim()) : 0;
         if (term.buffer.active.type === 'normal') {
           for (let i = oscCommandSpansRef.current.length - 1; i >= 0; i -= 1) {
             const span = oscCommandSpansRef.current[i];
@@ -2421,9 +2484,11 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
               if (endMarker && !endMarker.isDisposed && endMarker.line >= 0) {
                 span.endMarker = endMarker;
               }
+              span.exitCode = parsedExit;
               break;
             }
           }
+          refreshLiveStickyBlock();
         }
       }
       return false;
@@ -3177,6 +3242,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
       scrollDisposable.dispose();
       writeParsedDisposable.dispose();
       osc52Disposable.dispose();
+      osc1337Disposable.dispose();
       osc133Disposable.dispose();
       linkDisposable.dispose();
       dataDisposable.dispose();
@@ -3592,21 +3658,43 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
   const isStarting = sessionState === 'starting';
   const isEnded = sessionState === 'exited' || sessionState === 'failed';
 
-  // Track xterm buffer line bounds for each Command Block using live OSC 133 / Enter IMarkers
-  // so fast commands (e.g. `ls -laR`) pin exact start/end lines and sticky headers appear immediately.
+  // Track xterm buffer line bounds for each Command Block using live OSC 133 / 1337 IMarkers
+  // so fast commands (e.g. `ll`, `ls -laR`) pin exact start/end lines without premature endMarker freeze.
   useEffect(() => {
     const term = termRef.current;
     if (!term) return;
     const curAbsLine = term.buffer.active.baseY + term.buffer.active.cursorY;
-    for (const blk of commandBlocks) {
+    const unlinkedSpans = () =>
+      oscCommandSpansRef.current.filter(
+        (s) => !s.blockId && !s.startMarker.isDisposed && s.startMarker.line >= 0,
+      );
+
+    for (let idx = 0; idx < commandBlocks.length; idx += 1) {
+      const blk = commandBlocks[idx];
       let span = blockSpanMapRef.current.get(blk.id);
       if (!span) {
-        const unlinkedOsc = oscCommandSpansRef.current.find(
-          (s) => !s.blockId && !s.startMarker.isDisposed && s.startMarker.line >= 0,
-        );
-        if (unlinkedOsc) {
-          unlinkedOsc.blockId = blk.id;
-          span = unlinkedOsc;
+        const candidates = unlinkedSpans();
+        const blkCmd = blk.command.trim();
+        // Prefer an unlinked OSC span with matching decoded command text (search newest-first for latest block)
+        let picked: (typeof candidates)[number] | undefined;
+        if (blkCmd) {
+          for (let i = candidates.length - 1; i >= 0; i -= 1) {
+            if (candidates[i].command?.trim() === blkCmd) {
+              picked = candidates[i];
+              break;
+            }
+          }
+        }
+        if (!picked && candidates.length > 0) {
+          picked =
+            idx === commandBlocks.length - 1
+              ? candidates[candidates.length - 1]
+              : candidates[0];
+        }
+        if (picked) {
+          picked.blockId = blk.id;
+          if (!picked.command && blkCmd) picked.command = blkCmd;
+          span = picked;
           blockSpanMapRef.current.set(blk.id, span);
         } else {
           let enterMarker: IMarker | undefined;
@@ -3619,6 +3707,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
           if (enterMarker) {
             span = {
               blockId: blk.id,
+              command: blkCmd || undefined,
               startMarker: enterMarker,
               isFallback: true,
               createdAt: Date.now(),
@@ -3629,12 +3718,9 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
       }
 
       if (span && !span.startMarker.isDisposed && span.startMarker.line >= 0) {
-        if (blk.exitCode !== null && !span.endMarker && term.buffer.active.type === 'normal') {
-          const endM = term.registerMarker(0);
-          if (endM && !endM.isDisposed && endM.line >= 0) {
-            span.endMarker = endM;
-          }
-        }
+        // NEVER freeze `endMarker` here on `blk.exitCode !== null`: Tauri `CommandFinished` often
+        // arrives before xterm's async write buffer has rendered the command output & `OSC 133;D`.
+        // `OSC 133;D` pins the exact post-output end line once xterm finishes parsing the chunk.
         const endLine =
           span.endMarker && !span.endMarker.isDisposed && span.endMarker.line >= 0
             ? span.endMarker.line
@@ -3643,7 +3729,6 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
       } else {
         const existing = blockLinesRef.current.get(blk.id);
         if (!existing) {
-          // Fallback to previous prompt marker if available, else current cursor line
           const livePrompts = promptMarkersRef.current.filter((m) => !m.isDisposed && m.line >= 0);
           const prevPromptLine =
             livePrompts.length >= 2
@@ -3653,10 +3738,8 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
                 : Math.max(0, curAbsLine - 1);
           blockLinesRef.current.set(blk.id, {
             start: prevPromptLine,
-            end: blk.exitCode !== null ? curAbsLine : undefined,
+            end: undefined,
           });
-        } else if (blk.exitCode !== null && existing.end === undefined) {
-          existing.end = curAbsLine;
         }
       }
     }
