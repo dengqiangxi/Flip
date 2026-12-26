@@ -2,6 +2,7 @@
 name = "flip-primitives"
 version.workspace = true
 edition.workspace = true
+publish.workspace = true
 license-file = "../../LICENSE"
 repository.workspace = true
 description = "Leaf value types, errors, validators, and safe filesystem primitives shared across flip crates"

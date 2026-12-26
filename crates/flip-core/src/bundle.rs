@@ -1334,7 +1334,10 @@ fn read_and_verify_bundle(
         let entry = archive
             .by_index(i)
             .map_err(|e| FlipError::InvalidArgument(format!("corrupt zip entry #{i}: {e}")))?;
-        let name = entry.name().to_string();
+        let name = entry
+            .name()
+            .map_err(|e| FlipError::InvalidArgument(format!("invalid zip entry name #{i}: {e}")))?
+            .into_owned();
         if entry.is_dir() {
             continue;
         }

@@ -778,12 +778,13 @@ fn m5_conflict_strategies_tamper_rejection_malicious_zip_and_rollback() {
         let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
         for i in 0..orig.len() {
             let mut e = orig.by_index(i).unwrap();
+            let name = e.name().unwrap().into_owned();
             let mut buf = Vec::new();
             e.read_to_end(&mut buf).unwrap();
-            if e.name() == "data/hosts.json" {
+            if name == "data/hosts.json" {
                 buf.extend_from_slice(b" ");
             }
-            zw.start_file(e.name(), opts).unwrap();
+            zw.start_file(&name, opts).unwrap();
             zw.write_all(&buf).unwrap();
         }
         zw.finish().unwrap();
@@ -801,14 +802,15 @@ fn m5_conflict_strategies_tamper_rejection_malicious_zip_and_rollback() {
         let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
         for i in 0..orig.len() {
             let mut e = orig.by_index(i).unwrap();
+            let name = e.name().unwrap().into_owned();
             let mut buf = Vec::new();
             e.read_to_end(&mut buf).unwrap();
-            if e.name() == "manifest.json" {
+            if name == "manifest.json" {
                 let mut val: serde_json::Value = serde_json::from_slice(&buf).unwrap();
                 val["appVersion"] = serde_json::Value::String("9.9.9-evil".into());
                 buf = serde_json::to_vec_pretty(&val).unwrap();
             }
-            zw.start_file(e.name(), opts).unwrap();
+            zw.start_file(&name, opts).unwrap();
             zw.write_all(&buf).unwrap();
         }
         zw.finish().unwrap();
@@ -872,14 +874,15 @@ fn m5_conflict_strategies_tamper_rejection_malicious_zip_and_rollback() {
         let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
         for i in 0..orig.len() {
             let mut e = orig.by_index(i).unwrap();
+            let name = e.name().unwrap().into_owned();
             let mut buf = Vec::new();
             e.read_to_end(&mut buf).unwrap();
-            if e.name() == "manifest.json" {
+            if name == "manifest.json" {
                 let mut val: serde_json::Value = serde_json::from_slice(&buf).unwrap();
                 val.as_object_mut().unwrap().remove("hmac");
                 buf = serde_json::to_vec_pretty(&val).unwrap();
             }
-            zw.start_file(e.name(), opts).unwrap();
+            zw.start_file(&name, opts).unwrap();
             zw.write_all(&buf).unwrap();
         }
         zw.finish().unwrap();
@@ -897,14 +900,15 @@ fn m5_conflict_strategies_tamper_rejection_malicious_zip_and_rollback() {
         let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
         for i in 0..orig.len() {
             let mut e = orig.by_index(i).unwrap();
+            let name = e.name().unwrap().into_owned();
             let mut buf = Vec::new();
             e.read_to_end(&mut buf).unwrap();
-            if e.name() == "manifest.json" {
+            if name == "manifest.json" {
                 let mut val: serde_json::Value = serde_json::from_slice(&buf).unwrap();
                 val["kdf"]["mKib"] = serde_json::json!(2_000_000_000u32);
                 buf = serde_json::to_vec_pretty(&val).unwrap();
             }
-            zw.start_file(e.name(), opts).unwrap();
+            zw.start_file(&name, opts).unwrap();
             zw.write_all(&buf).unwrap();
         }
         zw.finish().unwrap();

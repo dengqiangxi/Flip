@@ -9,6 +9,7 @@ members = [
 [workspace.package]
 version = "0.7.0"
 edition = "2024"
+publish = false
 repository = "https://github.com/dengqiangxi/Flip"
 
 [workspace.lints.clippy]
@@ -53,7 +54,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v7", "serde"] }
 zeroize = { version = "1.9", features = ["derive"] }
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [profile.release]
 # Preserve default `panic = "unwind"` for per-session Tokio JoinHandle panic isolation.

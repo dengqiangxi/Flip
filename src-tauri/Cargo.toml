@@ -2,6 +2,7 @@
 name = "flip"
 version.workspace = true
 edition.workspace = true
+publish.workspace = true
 license-file = "../LICENSE"
 repository.workspace = true
 description = "flip — local-first, zero-telemetry modern terminal & SSH client"
