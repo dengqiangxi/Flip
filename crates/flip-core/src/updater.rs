@@ -949,6 +949,7 @@ pub fn download_verified_update(
 }
 
 /// Parse the first `<key>mount-point</key><string>...</string>` path from `hdiutil attach -plist` output.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn parse_hdiutil_mount_point(plist_xml: &str) -> Option<PathBuf> {
     let key = "<key>mount-point</key>";
     let after_key = plist_xml.split_once(key)?.1;

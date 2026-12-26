@@ -248,14 +248,29 @@ trap 'rm -rf "$STAGE_DIR"' EXIT
 ditto "$APP_DIR" "${STAGE_DIR}/${PRODUCT_NAME}.app"
 ln -s /Applications "${STAGE_DIR}/Applications"
 
-rm -f "$DMG_PATH"
-hdiutil create \
-  -volname "${PRODUCT_NAME}" \
-  -srcfolder "$STAGE_DIR" \
-  -ov \
-  -format UDZO \
-  -imagekey zlib-level=9 \
-  "$DMG_PATH" >/dev/null
+DMG_CREATED=0
+for ATTEMPT in 1 2 3 4 5; do
+  rm -f "$DMG_PATH"
+  if hdiutil create \
+    -volname "${PRODUCT_NAME}" \
+    -srcfolder "$STAGE_DIR" \
+    -ov \
+    -format UDZO \
+    -imagekey zlib-level=9 \
+    "$DMG_PATH" >/dev/null; then
+    DMG_CREATED=1
+    break
+  fi
+  if [[ "$ATTEMPT" -lt 5 ]]; then
+    WAIT_SEC=$((ATTEMPT * 3))
+    echo "[flip] Warning: hdiutil create failed (attempt ${ATTEMPT}/5); retrying in ${WAIT_SEC}s..." >&2
+    sleep "$WAIT_SEC"
+  fi
+done
+if [[ "$DMG_CREATED" -ne 1 ]]; then
+  echo "[flip] Error: hdiutil create failed after 5 attempts." >&2
+  exit 1
+fi
 
 if [[ "$IS_DEVELOPER_ID" -eq 1 ]]; then
   codesign --force --timestamp --sign "$SIGN_IDENTITY" "$DMG_PATH"

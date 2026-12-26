@@ -135,6 +135,7 @@ pub fn sync_tray(app: &AppHandle) {
     let tooltip = format!(
         "Flip — SSH: {active_ssh} · Tunnels: {active_tunnels} · Pending Approvals: {pending_approvals}"
     );
+    #[cfg(target_os = "macos")]
     let title_badge = if pending_approvals > 0 {
         format!(" {pending_approvals}")
     } else {

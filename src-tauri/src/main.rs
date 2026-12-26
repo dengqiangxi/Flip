@@ -16,7 +16,9 @@ use flip_core::mcp::control::McpRuntime;
 use flip_core::paths::{AdvisoryLock, FlipPaths, set_mode_0600};
 use flip_core::pf::PortForwardManager;
 use flip_core::recording::{enforce_recording_retention, recover_orphaned_recordings};
-use flip_core::recovery::{RecoveryOrchestrator, RecoveryTrigger};
+use flip_core::recovery::RecoveryOrchestrator;
+#[cfg(target_os = "macos")]
+use flip_core::recovery::RecoveryTrigger;
 use flip_core::session::{SessionManager, SessionState};
 use flip_core::sftp::SftpManager;
 use flip_core::store::Store;

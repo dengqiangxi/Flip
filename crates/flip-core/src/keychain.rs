@@ -16,7 +16,9 @@ pub trait KeychainBackend: Send + Sync {
 
 /// Production macOS Keychain backend — stores ONLY the single 32B KEK (`flip/localKey`, §7.6).
 pub struct MacOsKeychain {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     service: String,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     account: String,
 }
 

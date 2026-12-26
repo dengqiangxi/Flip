@@ -178,15 +178,21 @@ jobs:
             dist-release/latest-*.json
           if-no-files-found: ignore
 
+      - name: Stage arm64 CLI helper & release notes
+        if: matrix.arch == 'arm64'
+        run: |
+          set -euo pipefail
+          mkdir -p dist-release/cli-helper
+          cp dist-release/Flip.app/Contents/MacOS/Flip dist-release/cli-helper/Flip
+          cp "${RUNNER_TEMP}/release-notes.md" dist-release/cli-helper/release-notes.md
+
       - name: Upload arm64 CLI helper for multi-arch manifest merge
         if: matrix.arch == 'arm64'
         uses: actions/upload-artifact@v4
         with:
           name: flip-cli-arm64
-          path: |
-            dist-release/Flip.app/Contents/MacOS/Flip
-            ${{ runner.temp }}/release-notes.md
-          if-no-files-found: ignore
+          path: dist-release/cli-helper/
+          if-no-files-found: error
 
   publish-release:
     name: Publish Unified GitHub Release (Draft)
@@ -217,8 +223,15 @@ jobs:
           set -euo pipefail
           VERSION="$(node -p "require('./src-tauri/tauri.conf.json').version")"
           BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG_NAME}"
-          if [[ -n "${FLIP_UPDATE_SECRET_KEY:-}" && -f dist-tools/Flip ]]; then
-            chmod +x dist-tools/Flip
+          FLIP_BIN="$(find dist-tools -type f -name Flip | head -n 1 || true)"
+          NOTES_FILE="$(find dist-tools -type f -name release-notes.md | head -n 1 || true)"
+          if [[ -n "${FLIP_UPDATE_SECRET_KEY:-}" ]]; then
+            if [[ -z "$FLIP_BIN" || ! -f "$FLIP_BIN" ]]; then
+              echo "[release] Error: FLIP_UPDATE_SECRET_KEY is configured but arm64 Flip CLI helper was not found under dist-tools." >&2
+              find dist-tools -maxdepth 5 >&2 || true
+              exit 1
+            fi
+            chmod +x "$FLIP_BIN"
             KEY_FILE="${RUNNER_TEMP}/flip-update.key"
             printf '%s' "$FLIP_UPDATE_SECRET_KEY" > "$KEY_FILE"
             chmod 600 "$KEY_FILE"
@@ -243,12 +256,29 @@ jobs:
                 --output dist-all/latest.json
                 --merge
               )
-              if [[ -f dist-tools/release-notes.md ]]; then
-                SIGN_ARGS+=(--notes-file dist-tools/release-notes.md)
+              if [[ -n "$NOTES_FILE" && -f "$NOTES_FILE" ]]; then
+                SIGN_ARGS+=(--notes-file "$NOTES_FILE")
               fi
-              dist-tools/Flip "${SIGN_ARGS[@]}"
+              "$FLIP_BIN" "${SIGN_ARGS[@]}"
             done
             rm -f "$KEY_FILE"
+            node -e '
+              const fs = require("fs");
+              const m = JSON.parse(fs.readFileSync("dist-all/latest.json", "utf8"));
+              const dmgs = fs.readdirSync("dist-all").filter((f) => f.endsWith(".dmg"));
+              for (const f of dmgs) {
+                const plat = f.endsWith("_aarch64.dmg")
+                  ? "darwin-aarch64"
+                  : f.endsWith("_x86_64.dmg")
+                    ? "darwin-x86_64"
+                    : null;
+                if (plat && !m.platforms?.[plat]) {
+                  console.error(`[release] Missing platform ${plat} in dist-all/latest.json`);
+                  process.exit(1);
+                }
+              }
+              console.log("[release] Verified latest.json platforms:", Object.keys(m.platforms || {}));
+            '
           elif [[ -f dist-all/latest-arm64.json ]]; then
             cp dist-all/latest-arm64.json dist-all/latest.json
           elif [[ -f dist-all/latest-x86_64.json ]]; then
