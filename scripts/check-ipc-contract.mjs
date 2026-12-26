@@ -256,6 +256,7 @@ for (const ev of listenedEvents) {
 const rustSources = [
   ...walkFiles(path.join(ROOT, 'crates/flip-primitives/src'), (n) => n.endsWith('.rs')),
   ...walkFiles(path.join(ROOT, 'crates/flip-core/src'), (n) => n.endsWith('.rs')),
+  ...walkFiles(path.join(ROOT, 'src-tauri/src/platform'), (n) => n.endsWith('.rs')),
   ...commandFiles,
 ];
 const rustCorpus = rustSources.map((f) => ({
@@ -370,6 +371,10 @@ const DTO_PAIRS = [
   { rust: 'RemoteBackupFileInfo', ts: 'RemoteBackupFileInfo' },
   { rust: 'RemoteBackupRestoreRequest', ts: 'RemoteBackupRestoreRequest' },
   { rust: 'RemoteBackupRestoreResult', ts: 'RemoteBackupRestoreResult' },
+  { rust: 'BiometricStatus', ts: 'BiometricStatus' },
+  { rust: 'SftpBookmark', ts: 'SftpBookmark' },
+  { rust: 'TerminalSettings', ts: 'TerminalSettings' },
+  { rust: 'SftpSettings', ts: 'SftpSettings' },
 ];
 
 for (const pair of DTO_PAIRS) {

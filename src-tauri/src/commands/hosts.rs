@@ -553,3 +553,76 @@ pub fn resolve_host_ops_knowledge_cmd(
         .resolve_host_ops_knowledge(&host_id)
         .map_err(map_err)
 }
+
+#[tauri::command]
+pub fn move_group_cmd(
+    group_id: String,
+    target_parent_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<GroupRecord, FlipErrorPayload> {
+    state
+        .store
+        .move_group(&group_id, target_parent_id.as_deref())
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn clone_group_cmd(
+    source_group_id: String,
+    target_parent_id: Option<String>,
+    include_hosts: bool,
+    include_subgroups: bool,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<CloneGroupResult, FlipErrorPayload> {
+    let res = state
+        .store
+        .clone_group(
+            &source_group_id,
+            target_parent_id.as_deref(),
+            include_hosts,
+            include_subgroups,
+        )
+        .map_err(map_err)?;
+    crate::tray::refresh_tray_if_enabled(&app);
+    Ok(res)
+}
+
+#[tauri::command]
+pub fn batch_update_host_ssh_config_cmd(
+    host_ids: Vec<String>,
+    patch: BatchHostSshPatch,
+    state: State<'_, AppState>,
+) -> Result<usize, FlipErrorPayload> {
+    state
+        .store
+        .batch_update_host_ssh_config(&host_ids, &patch)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn probe_hosts_tcp_cmd(
+    host_ids: Vec<String>,
+    timeout_ms: Option<u64>,
+    state: State<'_, AppState>,
+) -> Result<Vec<HostTcpProbeResult>, FlipErrorPayload> {
+    let store = Arc::clone(&state.store);
+    Ok(probe_hosts_tcp(store, host_ids, timeout_ms).await)
+}
+
+#[tauri::command]
+pub async fn test_host_connection_cmd(
+    request: HostTestConnectionRequest,
+    state: State<'_, AppState>,
+) -> Result<HostTestConnectionResult, FlipErrorPayload> {
+    let store = Arc::clone(&state.store);
+    test_host_connection(store, request).await.map_err(map_err)
+}
+
+#[tauri::command]
+pub fn render_hosts_ssh_config_cmd(
+    host_ids: Option<Vec<String>>,
+    state: State<'_, AppState>,
+) -> Result<String, FlipErrorPayload> {
+    render_hosts_ssh_config(&state.store, host_ids.as_deref()).map_err(map_err)
+}

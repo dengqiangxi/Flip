@@ -26,7 +26,6 @@ import type {
   ParkedPaneEntry,
   PasteConfirmation,
   PortForwardState,
-  RecoveryProgressEvent,
   SerialConnectRequest,
   SessionInfo,
   SftpTransferProgress,
@@ -45,6 +44,12 @@ import type {
   WorkspacePresetRecord,
 } from './types';
 import { createTranslator, syncDocumentLanguage, type I18nKey } from './lib/i18n';
+import { resolveBroadcastTypingPlan } from './lib/broadcastTyping';
+import { matchSavedHostForSshUrl } from './lib/sshUrl';
+import { useSshUrlHandler } from './hooks/useSshUrlHandler';
+import { useToastNotifications } from './hooks/useToastNotifications';
+import { useRecoveryOrchestrator } from './hooks/useRecoveryOrchestrator';
+import { useResyncListeners } from './hooks/useResyncListeners';
 import { Dialog } from './components/ui/Dialog';
 import {
   applyApprovalSnapshot,
@@ -72,13 +77,11 @@ import {
   connectSshSession,
   createLocalSession,
   deleteWorkspacePreset,
-  dismissRecoveryStatus,
   dispatchAutomatedInput,
   expandSnippetPreview,
   finishSmokeTest,
   getBootstrapState,
   getLiveWindowLayout,
-  getRecoveryStatus,
   getRuntimeMetrics,
   getUptimeMs,
   icloudSyncNow,
@@ -109,7 +112,6 @@ import {
   onMcpSplitGroupOpened,
   onMenuAction,
   onPfState,
-  onRecoveryProgress,
   onSessionStateChanged,
   onSettingsChanged,
   onSftpProgress,
@@ -119,7 +121,6 @@ import {
   openNewWindow,
   pickLocalPaths,
   reconnectSshSession,
-  recoverHostInteractive,
   resizeSession,
   resolveHostConfig,
   respondAuthPrompt,
@@ -140,10 +141,8 @@ import {
   startSessionRecording,
   stopSessionRecording,
   tmuxDetachSession,
-  triggerNetworkRecovery,
   upsertRecordingGroup,
 } from './lib/ipc';
-import { RecoveryStatusBar } from './components/RecoveryStatusBar';
 import {
   DEFAULT_HIGHLIGHT_SETTINGS,
   extractSnippetCustomVars,
@@ -154,18 +153,11 @@ import { applyThemeCssVars, isLightTheme, UI_STYLE_PRESETS } from './lib/theme';
 import { sanitizeAiCommandForInsert } from './lib/aiHelpers';
 import { planPaletteHistoryInsert } from './lib/paletteSearch';
 import { runLegacyPrivacyStorageCleanup } from './lib/privacy';
-import { InlineBanner, ToastStack, type ToastMessage } from './components/ui/Controls';
+import { InlineBanner, ToastStack } from './components/ui/Controls';
 import {
-  appendNotification,
   countUnreadErrors,
   countUnreadNotifications,
-  enqueueToast,
-  getToastDurationMs,
-  markAllNotificationsRead,
-  shouldLogToNotificationCenter,
-  type NotificationEntry,
 } from './lib/notificationCenter';
-import { runGuardedAction } from './lib/actionGuard';
 import {
   CLOSE_CONFIRM_TIMEOUT_MS,
   closeTargetKey,
@@ -177,15 +169,18 @@ import {
   shouldGuardTabClose,
   type ArmedCloseState,
 } from './lib/closeGuard';
-import { NotificationCenterDrawer } from './components/NotificationCenterDrawer';
 import { StatusBar } from './components/StatusBar';
-import { SnippetRunModal } from './components/SnippetRunModal';
 import {
   DEFAULT_SHORTCUTS,
   formatShortcutDisplay,
   isNativeTerminalControlShortcut,
   matchesShortcut,
 } from './lib/shortcuts';
+import {
+  getGroupMemberHosts,
+  paginateHostsForSplit,
+  type GroupConnectLayout,
+} from './lib/hostUtils';
 import {
   commandBlocksStore,
   connectionLogsStore,
@@ -201,9 +196,11 @@ import {
   buildSplitRecordingLayout,
   collectPanes,
   cyclePaneId,
+  equalizeSplits,
   findAdjacentPaneId,
   findPane,
   findSiblingPaneId,
+  movePaneInSplit,
   nextUiId,
   persistWorkspaceSnapshot,
   type WorkspaceSaveTracker,
@@ -211,6 +208,7 @@ import {
   recoverLiveWindowLayout,
   removePane,
   replacePaneSession,
+  rotateSplitDirections,
   serializeLiveWindowLayout,
   serializeWorkspaceLayout,
   splitPane,
@@ -221,17 +219,39 @@ import {
 import { Sidebar, inferEnvFromText, inferHostEnv } from './components/Sidebar';
 import { TabBar } from './components/TabBar';
 import { SplitView } from './components/SplitView';
-import { BatchCommandBar } from './components/BatchCommandBar';
 import type { ClusterWorkbenchInitialDraft } from './components/ClusterView';
-import { CommandPalette, type PaletteCommand } from './components/CommandPalette';
+import type { PaletteCommand } from './components/CommandPalette';
 import type { SettingsTab } from './components/SettingsModal';
-import { PasteConfirmModal } from './components/PasteConfirmModal';
-import { AuthPromptModal } from './components/AuthPromptModal';
 import { ParkedPanesDock } from './components/ParkedPanesDock';
 import type { TerminalPaneHandle } from './components/TerminalPane';
 
 // Code-split non-boot views & heavy modals so cold launch only parses the terminal shell
-import { McpApprovalModal } from './components/McpApprovalModal';
+const RecoveryStatusBar = lazy(() =>
+  import('./components/RecoveryStatusBar').then((m) => ({ default: m.RecoveryStatusBar })),
+);
+const NotificationCenterDrawer = lazy(() =>
+  import('./components/NotificationCenterDrawer').then((m) => ({
+    default: m.NotificationCenterDrawer,
+  })),
+);
+const SnippetRunModal = lazy(() =>
+  import('./components/SnippetRunModal').then((m) => ({ default: m.SnippetRunModal })),
+);
+const BatchCommandBar = lazy(() =>
+  import('./components/BatchCommandBar').then((m) => ({ default: m.BatchCommandBar })),
+);
+const CommandPalette = lazy(() =>
+  import('./components/CommandPalette').then((m) => ({ default: m.CommandPalette })),
+);
+const PasteConfirmModal = lazy(() =>
+  import('./components/PasteConfirmModal').then((m) => ({ default: m.PasteConfirmModal })),
+);
+const AuthPromptModal = lazy(() =>
+  import('./components/AuthPromptModal').then((m) => ({ default: m.AuthPromptModal })),
+);
+const McpApprovalModal = lazy(() =>
+  import('./components/McpApprovalModal').then((m) => ({ default: m.McpApprovalModal })),
+);
 const ApprovalDrawer = lazy(() =>
   import('./components/ApprovalDrawer').then((m) => ({ default: m.ApprovalDrawer })),
 );
@@ -610,6 +630,8 @@ export const App: React.FC = () => {
   if (liveBlockSearchOpen) liveBlockSearchMountedRef.current = true;
   const approvalDrawerMountedRef = useRef(false);
   if (!IS_SECONDARY_WINDOW && approvalDrawerOpen) approvalDrawerMountedRef.current = true;
+  const paletteMountedRef = useRef(false);
+  if (paletteOpen) paletteMountedRef.current = true;
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('appearance');
   const [pasteRequest, setPasteRequest] = useState<PasteConfirmation | null>(null);
   const [bootError, setBootError] = useState<string | null>(null);
@@ -624,23 +646,15 @@ export const App: React.FC = () => {
   const [savePresetName, setSavePresetName] = useState('');
   const [isDragOverTerminal, setIsDragOverTerminal] = useState(false);
   const [draggingTabId, setDraggingTabId] = useState<string | null>(null);
+  const [tabDragHoverPane, setTabDragHoverPane] = useState<{
+    targetTabId: string;
+    targetPaneId: string;
+    placement: SplitDropPlacement;
+  } | null>(null);
   const draggingTabIdRef = useRef<string | null>(null);
   const tabDropHandledRef = useRef<boolean>(false);
   const [tabDragOutsideWindow, setTabDragOutsideWindow] = useState(false);
   const nativeFileDragRef = useRef(false);
-  const [toasts, setToasts] = useState<ToastMessage[]>([]);
-  const [notifications, setNotifications] = useState<NotificationEntry[]>([]);
-  const [notifDrawerOpen, setNotifDrawerOpen] = useState(false);
-  const notifDrawerOpenRef = useRef(false);
-  notifDrawerOpenRef.current = notifDrawerOpen;
-  const toastTimersRef = useRef<
-    Map<string, { timerId: number | null; remainingMs: number; startedAt: number; paused: boolean }>
-  >(new Map());
-  const [recoveryEvent, setRecoveryEvent] = useState<RecoveryProgressEvent | null>(null);
-  const [recoveryRetryBusy, setRecoveryRetryBusy] = useState(false);
-  const [recoveryHostBusy, setRecoveryHostBusy] = useState<Record<string, boolean>>({});
-  const [recoveryHostErrors, setRecoveryHostErrors] = useState<Record<string, string>>({});
-  const recoveryInFlightRef = useRef<Set<string>>(new Set());
   const [armedClose, setArmedClose] = useState<ArmedCloseState | null>(null);
   const armedCloseRef = useRef<ArmedCloseState | null>(null);
   armedCloseRef.current = armedClose;
@@ -719,175 +733,52 @@ export const App: React.FC = () => {
     () => createTranslator(activeLocale),
     [activeLocale],
   );
+  const tRef = useRef(t);
+  tRef.current = t;
 
-  const dismissToast = useCallback((id: string) => {
-    const entry = toastTimersRef.current.get(id);
-    if (entry?.timerId !== null && entry?.timerId !== undefined) {
-      window.clearTimeout(entry.timerId);
-    }
-    toastTimersRef.current.delete(id);
-    setToasts((prev) => prev.filter((item) => item.id !== id));
+  const {
+    toasts,
+    notifications,
+    notifDrawerOpen,
+    setNotifDrawerOpen,
+    dismissToast,
+    pauseToast,
+    resumeToast,
+    pushToast,
+    handleToggleNotifDrawer,
+    clearNotifications,
+  } = useToastNotifications(activeSectionRef);
+  const notifDrawerMountedRef = useRef(false);
+  if (notifDrawerOpen) notifDrawerMountedRef.current = true;
+  const batchBarMountedRef = useRef(false);
+  if (activeSection === 'terminals' && batchBarOpen) batchBarMountedRef.current = true;
+
+  const {
+    recoveryEvent,
+    recoveryRetryBusy,
+    recoveryHostBusy,
+    recoveryHostErrors,
+    handleRetryFailedRecovery,
+    handleAuthRecoveryHost,
+    handleDismissRecovery,
+  } = useRecoveryOrchestrator(IS_SECONDARY_WINDOW, pushToast);
+
+  const handleSessionsResyncSnapshot = useCallback((list: SessionInfo[]) => {
+    setSessions((prev) => {
+      const next: Record<string, SessionInfo> = { ...prev };
+      for (const info of list) {
+        next[info.sessionId] = info;
+      }
+      sessionsRef.current = next;
+      return next;
+    });
   }, []);
 
-  const pauseToast = useCallback((id: string) => {
-    const entry = toastTimersRef.current.get(id);
-    if (!entry || entry.paused) return;
-    if (entry.timerId !== null) {
-      window.clearTimeout(entry.timerId);
-      entry.timerId = null;
-    }
-    const elapsed = Date.now() - entry.startedAt;
-    entry.remainingMs = Math.max(250, entry.remainingMs - elapsed);
-    entry.paused = true;
-  }, []);
+  useResyncListeners(handleSessionsResyncSnapshot, handlePfStatesLoaded);
 
-  const resumeToast = useCallback(
-    (id: string) => {
-      const entry = toastTimersRef.current.get(id);
-      if (!entry || !entry.paused) return;
-      entry.paused = false;
-      entry.startedAt = Date.now();
-      entry.timerId = window.setTimeout(() => {
-        dismissToast(id);
-      }, entry.remainingMs);
-    },
-    [dismissToast],
+  const { pendingSshUrl, dismissPendingSshUrl } = useSshUrlHandler(
+    !IS_SECONDARY_WINDOW && Boolean(bootstrap),
   );
-
-  useEffect(() => {
-    return () => {
-      for (const entry of toastTimersRef.current.values()) {
-        if (entry.timerId !== null) {
-          window.clearTimeout(entry.timerId);
-        }
-      }
-      toastTimersRef.current.clear();
-    };
-  }, []);
-
-  useEffect(() => {
-    for (const [id, entry] of toastTimersRef.current) {
-      if (toasts.some((toast) => toast.id === id)) continue;
-      if (entry.timerId !== null) window.clearTimeout(entry.timerId);
-      toastTimersRef.current.delete(id);
-    }
-  }, [toasts]);
-
-  const pushToast = useCallback(
-    (text: string, tone: ToastMessage['tone'] = 'info', source?: string) => {
-      const id = nextUiId('toast');
-      const resolvedSource =
-        source ??
-        (activeSectionRef.current === 'aiOps'
-          ? 'AI Ops'
-          : activeSectionRef.current === 'cluster'
-            ? 'Cluster'
-            : activeSectionRef.current === 'sftp'
-              ? 'SFTP'
-              : activeSectionRef.current === 'terminals'
-                ? 'Terminal'
-                : 'System');
-
-      setToasts((prev) => enqueueToast(prev, { id, text, tone, source: resolvedSource }));
-
-      const durationMs = getToastDurationMs(tone);
-      if (durationMs !== null) {
-        const timerId = window.setTimeout(() => {
-          dismissToast(id);
-        }, durationMs);
-        toastTimersRef.current.set(id, {
-          timerId,
-          remainingMs: durationMs,
-          startedAt: Date.now(),
-          paused: false,
-        });
-      }
-
-      if (shouldLogToNotificationCenter(tone)) {
-        setNotifications((prev) =>
-          appendNotification(prev, {
-            id: nextUiId('notif'),
-            text,
-            tone: tone ?? 'info',
-            timestamp: Date.now(),
-            source: resolvedSource,
-            read: notifDrawerOpenRef.current,
-          }),
-        );
-      }
-    },
-    [dismissToast],
-  );
-
-  useEffect(() => {
-    if (!recoveryEvent) return;
-    setRecoveryHostErrors((prev) => {
-      let changed = false;
-      const next = { ...prev };
-      for (const h of recoveryEvent.hosts) {
-        if ((h.overall === 'healthy' || h.overall === 'recovered') && h.groupKey in next) {
-          delete next[h.groupKey];
-          changed = true;
-        }
-      }
-      return changed ? next : prev;
-    });
-  }, [recoveryEvent]);
-
-  const handleRetryFailedRecovery = useCallback(() => {
-    setRecoveryHostErrors({});
-    void runGuardedAction({
-      key: 'recovery:retry_all',
-      inFlightKeys: recoveryInFlightRef.current,
-      onPendingChange: (_k, pending) => setRecoveryRetryBusy(pending),
-      action: () => triggerNetworkRecovery('manual_retry'),
-      onError: (msg) => {
-        pushToast(msg, 'danger', 'Recovery');
-      },
-    });
-  }, [pushToast]);
-
-  const handleAuthRecoveryHost = useCallback(
-    (groupKey: string) => {
-      setRecoveryHostErrors((prev) => {
-        if (!(groupKey in prev)) return prev;
-        const next = { ...prev };
-        delete next[groupKey];
-        return next;
-      });
-      void runGuardedAction({
-        key: `recovery:host:${groupKey}`,
-        inFlightKeys: recoveryInFlightRef.current,
-        onPendingChange: (_k, pending) =>
-          setRecoveryHostBusy((prev) => {
-            if (pending) return { ...prev, [groupKey]: true };
-            if (!(groupKey in prev)) return prev;
-            const next = { ...prev };
-            delete next[groupKey];
-            return next;
-          }),
-        action: () => recoverHostInteractive(groupKey),
-        onError: (msg) => {
-          setRecoveryHostErrors((prev) => ({ ...prev, [groupKey]: msg }));
-          pushToast(msg, 'danger', 'Recovery');
-        },
-      });
-    },
-    [pushToast],
-  );
-
-  const handleDismissRecovery = useCallback(() => {
-    setRecoveryEvent(null);
-    setRecoveryHostErrors({});
-    void runGuardedAction({
-      key: 'recovery:dismiss',
-      inFlightKeys: recoveryInFlightRef.current,
-      action: () => dismissRecoveryStatus(),
-      onError: (msg) => {
-        pushToast(msg, 'danger', 'Recovery');
-      },
-    });
-  }, [pushToast]);
 
   useEffect(() => {
     if (!activeTheme) return;
@@ -999,7 +890,7 @@ export const App: React.FC = () => {
       setActiveTabId(tab.id);
       setActiveSection('terminals');
     },
-    [hosts],
+    [hosts, flushEarlyPromptsForSession],
   );
 
   const handleAttachTmuxSession = useCallback(
@@ -1061,6 +952,234 @@ export const App: React.FC = () => {
       }
     },
     [handleAttachTmuxSession, openSshTab],
+  );
+
+  const handleOpenHostInActiveSplit = useCallback(
+    async (host: HostRecord, direction: SplitDirection) => {
+      const tid = activeTabId;
+      const targetTab = tabsRef.current.find((tb) => tb.id === tid);
+      if (!targetTab) {
+        await handleConnectHostEntry(host);
+        return;
+      }
+      const activePane =
+        findPane(targetTab.root, targetTab.activePaneId) ?? collectPanes(targetTab.root)[0];
+      const liveDims = activePane
+        ? paneHandlesRef.current.get(activePane.sessionId)?.getDimensions()
+        : undefined;
+      const fallbackDims = estimateViewportGrid();
+      const curCols = liveDims?.cols || fallbackDims.cols;
+      const curRows = liveDims?.rows || fallbackDims.rows;
+      const targetCols =
+        direction === 'horizontal' ? Math.max(10, Math.floor((curCols - 1) / 2)) : curCols;
+      const targetRows =
+        direction === 'vertical' ? Math.max(4, Math.floor((curRows - 2) / 2)) : curRows;
+
+      if (activePane) {
+        void resizeSession(activePane.sessionId, targetCols, targetRows).catch(() => {});
+      }
+
+      try {
+        const info = await connectSshSession({
+          hostId: host.id,
+          cols: targetCols,
+          rows: targetRows,
+        });
+        sessionsRef.current = { ...sessionsRef.current, [info.sessionId]: info };
+        setSessions((prev) => ({ ...prev, [info.sessionId]: info }));
+        setConnectionLogs((prev) => ({ ...prev, [info.sessionId]: prev[info.sessionId] ?? [] }));
+        flushEarlyPromptsForSession(info.sessionId);
+        const pane: PaneNode = {
+          kind: 'pane',
+          id: nextUiId('pane'),
+          sessionId: info.sessionId,
+          title: info.title,
+        };
+        setZoomedPaneByTab((prev) => (prev[tid] ? { ...prev, [tid]: null } : prev));
+        setTabs((prev) =>
+          prev.map((tb) => {
+            if (tb.id !== tid) return tb;
+            const hostEnv = inferHostEnv(host);
+            const nextEnv =
+              tb.envTag === 'prod' || hostEnv === 'prod' ? 'prod' : (tb.envTag ?? hostEnv);
+            return {
+              ...tb,
+              envTag: nextEnv,
+              root: splitPane(tb.root, tb.activePaneId, direction, pane),
+              activePaneId: pane.id,
+            };
+          }),
+        );
+        setActiveTabId(tid);
+        setActiveSection('terminals');
+      } catch (err) {
+        pushToast((err as { detail?: string })?.detail || String(err), 'danger');
+      }
+    },
+    [activeTabId, handleConnectHostEntry, estimateViewportGrid, flushEarlyPromptsForSession, pushToast],
+  );
+
+  const handleConnectHostsLayout = useCallback(
+    async (
+      targetHosts: HostRecord[],
+      opts: { layout: GroupConnectLayout; title?: string },
+    ) => {
+      if (targetHosts.length === 0) {
+        pushToast(t('hosts.groupEmptyToast'), 'info');
+        return;
+      }
+      if (targetHosts.length === 1) {
+        await handleConnectHostEntry(targetHosts[0]);
+        return;
+      }
+
+      const fallbackDims = estimateViewportGrid();
+      const baseTitle = opts.title?.trim() || `${targetHosts.length} hosts`;
+
+      if (opts.layout === 'tabs') {
+        const createdTabs: TabState[] = [];
+        let failedCount = 0;
+        const chunks = paginateHostsForSplit(targetHosts, 6);
+        for (const chunk of chunks) {
+          const settled = await Promise.allSettled(
+            chunk.map((h) =>
+              connectSshSession({
+                hostId: h.id,
+                cols: fallbackDims.cols,
+                rows: fallbackDims.rows,
+              }).then((info) => ({ host: h, info })),
+            ),
+          );
+          for (const res of settled) {
+            if (res.status === 'fulfilled') {
+              const { host, info } = res.value;
+              sessionsRef.current = { ...sessionsRef.current, [info.sessionId]: info };
+              setSessions((prev) => ({ ...prev, [info.sessionId]: info }));
+              setConnectionLogs((prev) => ({
+                ...prev,
+                [info.sessionId]: prev[info.sessionId] ?? [],
+              }));
+              flushEarlyPromptsForSession(info.sessionId);
+              const pane: PaneNode = {
+                kind: 'pane',
+                id: nextUiId('pane'),
+                sessionId: info.sessionId,
+                title: info.title,
+              };
+              createdTabs.push({
+                id: nextUiId('tab'),
+                title: info.title,
+                root: pane,
+                activePaneId: pane.id,
+                envTag: inferHostEnv(host),
+              });
+            } else {
+              failedCount += 1;
+            }
+          }
+        }
+        if (createdTabs.length > 0) {
+          setTabs((prev) => [...prev, ...createdTabs]);
+          setActiveTabId(createdTabs[0].id);
+          setActiveSection('terminals');
+          pushToast(
+            `${t('hosts.groupConnectStarted')}: ${createdTabs.length}${failedCount > 0 ? ` (${failedCount} failed)` : ''}`,
+            failedCount > 0 ? 'warn' : 'ok',
+          );
+        } else {
+          pushToast(`${t('hosts.groupConnectStarted')}: 0/${targetHosts.length}`, 'danger');
+        }
+        return;
+      }
+
+      const pages = paginateHostsForSplit(targetHosts, 6);
+      const createdTabs: TabState[] = [];
+      let connectedTotal = 0;
+      let failedCount = 0;
+
+      for (let pageIdx = 0; pageIdx < pages.length; pageIdx += 1) {
+        const page = pages[pageIdx];
+        const colsPerPane =
+          opts.layout === 'horizontal'
+            ? Math.max(20, Math.floor(fallbackDims.cols / page.length))
+            : opts.layout === 'grid' && page.length > 1
+              ? Math.max(24, Math.floor(fallbackDims.cols / Math.ceil(page.length / 2)))
+              : fallbackDims.cols;
+        const rowsPerPane =
+          opts.layout === 'vertical'
+            ? Math.max(8, Math.floor(fallbackDims.rows / page.length))
+            : opts.layout === 'grid' && page.length > 2
+              ? Math.max(10, Math.floor(fallbackDims.rows / 2))
+              : fallbackDims.rows;
+
+        const settled = await Promise.allSettled(
+          page.map((h) =>
+            connectSshSession({
+              hostId: h.id,
+              cols: colsPerPane,
+              rows: rowsPerPane,
+            }).then((info) => ({ host: h, info })),
+          ),
+        );
+
+        const panes: PaneNode[] = [];
+        const envs: EnvTag[] = [];
+        for (const res of settled) {
+          if (res.status === 'fulfilled') {
+            const { host, info } = res.value;
+            sessionsRef.current = { ...sessionsRef.current, [info.sessionId]: info };
+            setSessions((prev) => ({ ...prev, [info.sessionId]: info }));
+            setConnectionLogs((prev) => ({
+              ...prev,
+              [info.sessionId]: prev[info.sessionId] ?? [],
+            }));
+            flushEarlyPromptsForSession(info.sessionId);
+            panes.push({
+              kind: 'pane',
+              id: nextUiId('pane'),
+              sessionId: info.sessionId,
+              title: info.title,
+            });
+            envs.push(inferHostEnv(host));
+            connectedTotal += 1;
+          } else {
+            failedCount += 1;
+          }
+        }
+
+        if (panes.length > 0) {
+          const derivedEnv: EnvTag | undefined = envs.includes('prod')
+            ? 'prod'
+            : envs.includes('staging')
+              ? 'staging'
+              : envs.includes('dev')
+                ? 'dev'
+                : envs[0];
+          const tabTitle =
+            pages.length > 1 ? `${baseTitle} (${pageIdx + 1}/${pages.length})` : baseTitle;
+          createdTabs.push({
+            id: nextUiId('tab'),
+            title: tabTitle,
+            root: buildBalancedSplitTree(panes, opts.layout),
+            activePaneId: panes[0].id,
+            envTag: derivedEnv,
+          });
+        }
+      }
+
+      if (createdTabs.length > 0) {
+        setTabs((prev) => [...prev, ...createdTabs]);
+        setActiveTabId(createdTabs[0].id);
+        setActiveSection('terminals');
+        pushToast(
+          `${t('hosts.groupConnectStarted')}: ${connectedTotal}/${targetHosts.length}${failedCount > 0 ? ` (${failedCount} failed)` : ''}`,
+          failedCount > 0 ? 'warn' : 'ok',
+        );
+      } else {
+        pushToast(`${t('hosts.groupConnectStarted')}: 0/${targetHosts.length}`, 'danger');
+      }
+    },
+    [estimateViewportGrid, flushEarlyPromptsForSession, handleConnectHostEntry, pushToast, t],
   );
 
   const handleConfirmPendingTmuxRestore = useCallback(
@@ -1132,7 +1251,7 @@ export const App: React.FC = () => {
         });
       }
     },
-    [estimateViewportGrid, pushToast],
+    [estimateViewportGrid, flushEarlyPromptsForSession, pushToast],
   );
 
   const openMoshTab = useCallback(
@@ -1316,7 +1435,7 @@ export const App: React.FC = () => {
       const { pane } = await spawnLocalPane(node.cwd ? { cwd: node.cwd } : undefined);
       return pane;
     },
-    [estimateViewportGrid, spawnLocalPane],
+    [estimateViewportGrid, flushEarlyPromptsForSession, spawnLocalPane],
   );
 
   const persistWorkspaceNow = useCallback(
@@ -2764,13 +2883,29 @@ export const App: React.FC = () => {
   const executeCloseTab = useCallback(
     (tabId: string) => {
       const target = tabsRef.current.find((tb) => tb.id === tabId);
+      const closedIds: string[] = [];
       if (target) {
         recordClosedTab(target);
         for (const p of collectPanes(target.root)) {
           if (!p.sessionId.startsWith('pending-tmux-')) {
+            closedIds.push(p.sessionId);
             void closeSession(p.sessionId);
           }
         }
+      }
+      if (closedIds.length > 0) {
+        setSessions((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const sid of closedIds) {
+            if (sid in next) {
+              delete next[sid];
+              changed = true;
+            }
+          }
+          if (changed) sessionsRef.current = next;
+          return changed ? next : prev;
+        });
       }
       setZoomedPaneByTab((prev) => {
         if (!(tabId in prev)) return prev;
@@ -2902,6 +3037,17 @@ export const App: React.FC = () => {
           },
         };
       });
+      const closingPane = findPane(ownerTab.root, paneId);
+      if (closingPane && !closingPane.sessionId.startsWith('pending-tmux-')) {
+        const closingSid = closingPane.sessionId;
+        setSessions((prevSess) => {
+          if (!(closingSid in prevSess)) return prevSess;
+          const nextSess = { ...prevSess };
+          delete nextSess[closingSid];
+          sessionsRef.current = nextSess;
+          return nextSess;
+        });
+      }
     }
     setTabs((prev) => {
       const out: TabState[] = [];
@@ -3273,13 +3419,29 @@ export const App: React.FC = () => {
   const executeCloseOtherTabs = useCallback(
     (keepTabId: string) => {
       const toClose = tabsRef.current.filter((tb) => tb.id !== keepTabId && !tb.pinned);
+      const closedSessionIds: string[] = [];
       for (const tb of toClose) {
         recordClosedTab(tb);
         for (const pane of collectPanes(tb.root)) {
           if (!pane.sessionId.startsWith('pending-tmux-')) {
+            closedSessionIds.push(pane.sessionId);
             void closeSession(pane.sessionId);
           }
         }
+      }
+      if (closedSessionIds.length > 0) {
+        setSessions((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const sid of closedSessionIds) {
+            if (sid in next) {
+              delete next[sid];
+              changed = true;
+            }
+          }
+          if (changed) sessionsRef.current = next;
+          return changed ? next : prev;
+        });
       }
       const closedIds = new Set(toClose.map((tb) => tb.id));
       setZoomedPaneByTab((prev) => {
@@ -3333,13 +3495,29 @@ export const App: React.FC = () => {
       if (idx < 0) return;
       const toClose = tabsRef.current.slice(idx + 1).filter((tb) => !tb.pinned);
       if (toClose.length === 0) return;
+      const closedSessionIds: string[] = [];
       for (const tb of toClose) {
         recordClosedTab(tb);
         for (const pane of collectPanes(tb.root)) {
           if (!pane.sessionId.startsWith('pending-tmux-')) {
+            closedSessionIds.push(pane.sessionId);
             void closeSession(pane.sessionId);
           }
         }
+      }
+      if (closedSessionIds.length > 0) {
+        setSessions((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const sid of closedSessionIds) {
+            if (sid in next) {
+              delete next[sid];
+              changed = true;
+            }
+          }
+          if (changed) sessionsRef.current = next;
+          return changed ? next : prev;
+        });
       }
       const closedIds = new Set(toClose.map((tb) => tb.id));
       setZoomedPaneByTab((prev) => {
@@ -4035,6 +4213,7 @@ export const App: React.FC = () => {
       tabDropHandledRef.current = true;
       draggingTabIdRef.current = null;
       setDraggingTabId(null);
+      setTabDragHoverPane(null);
       setTabDragOutsideWindow(false);
       setIsDragOverTerminal(false);
       if (!sourceTabId || sourceTabId === targetTabId) return;
@@ -4149,8 +4328,8 @@ export const App: React.FC = () => {
               if (code === 'HOST_STRICT_READONLY_DENIED' || code === 'HOST_PROTECTED_DENIED') {
                 pushToast(
                   code === 'HOST_STRICT_READONLY_DENIED'
-                    ? t('protect.blockedStrict')
-                    : t('protect.blockedGuarded'),
+                    ? tRef.current('protect.blockedStrict')
+                    : tRef.current('protect.blockedGuarded'),
                   'warn',
                 );
               }
@@ -4167,49 +4346,6 @@ export const App: React.FC = () => {
       unlisten?.();
     };
   }, [pushToast]);
-
-  // v0.3 M1: Sleep/Wake & Network-Online Unified Rust Recovery Orchestrator
-  useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    void onRecoveryProgress((ev) => {
-      setRecoveryEvent(ev);
-    })
-      .then((fn) => {
-        unlisten = fn;
-      })
-      .catch(() => {});
-    void getRecoveryStatus()
-      .then((snap) => {
-        if (snap) setRecoveryEvent(snap);
-      })
-      .catch(() => {});
-
-    // Secondary windows subscribe to status bar updates, while only primary window fires fallback browser triggers
-    if (IS_SECONDARY_WINDOW) {
-      return () => {
-        unlisten?.();
-      };
-    }
-
-    let lastWall = Date.now();
-    const onOnline = () => {
-      void triggerNetworkRecovery('network_online').catch(() => {});
-    };
-    window.addEventListener('online', onOnline);
-    const timer = window.setInterval(() => {
-      const now = Date.now();
-      const gap = now - lastWall;
-      lastWall = now;
-      if (gap > 20_000) {
-        void triggerNetworkRecovery('wall_clock_gap').catch(() => {});
-      }
-    }, 10_000);
-    return () => {
-      unlisten?.();
-      window.removeEventListener('online', onOnline);
-      window.clearInterval(timer);
-    };
-  }, []);
 
   // P1-1: Optional iCloud Drive Auto-Sync on Startup (zero blocking, Vault must be unlocked)
   useEffect(() => {
@@ -4276,18 +4412,15 @@ export const App: React.FC = () => {
       if (!tab) return;
       const bc = broadcastByTab[tabId];
       const panes = collectPanes(tab.root);
-      const targets =
-        bc?.mode === 'all'
-          ? panes
-          : bc?.mode === 'selected'
-            ? panes.filter((p) => bc.selectedPaneIds.includes(p.id))
-            : panes.filter((p) => p.id === sourcePaneId);
-      const liveTargetIds = targets
-        .filter((p) => {
-          const st = sessions[p.sessionId]?.state;
-          return st !== 'exited' && st !== 'failed' && st !== 'closed';
-        })
-        .map((p) => p.sessionId);
+      const plan = resolveBroadcastTypingPlan({
+        panes,
+        sourcePaneId,
+        mode: bc?.mode ?? 'off',
+        selectedPaneIds: bc?.selectedPaneIds,
+        sessions,
+        hosts,
+      });
+      const liveTargetIds = plan.liveTargetSessionIds;
       if (liveTargetIds.length === 0) return;
       if (liveTargetIds.length > 1) {
         void dispatchAutomatedInput(liveTargetIds, data, 'broadcast_input').catch((err) => {
@@ -4328,7 +4461,7 @@ export const App: React.FC = () => {
         });
       }
     },
-    [tabs, broadcastByTab, sessions, pushToast, t],
+    [tabs, broadcastByTab, sessions, hosts, pushToast, t],
   );
 
   const enableBroadcastForTab = useCallback(
@@ -4760,6 +4893,166 @@ export const App: React.FC = () => {
     });
   }, []);
 
+  // Automatically clean up Broadcast Typing and Zoom state whenever a split tab
+  // shrinks back to a single pane or is closed.
+  useEffect(() => {
+    const splitTabIds = new Set(
+      tabs.filter((tb) => collectPanes(tb.root).length > 1).map((tb) => tb.id),
+    );
+    setBroadcastByTab((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const tid of Object.keys(next)) {
+        if (!splitTabIds.has(tid)) {
+          delete next[tid];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+    setZoomedPaneByTab((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const tid of Object.keys(next)) {
+        if (!splitTabIds.has(tid)) {
+          delete next[tid];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [tabs]);
+
+  const handleDetachPaneToTab = useCallback(
+    (tabId: string, paneId: string) => {
+      const curTab = tabsRef.current.find((tb) => tb.id === tabId);
+      if (!curTab || collectPanes(curTab.root).length <= 1) return;
+      const entry = detachPaneFromTabsWithoutClose(paneId, tabId);
+      if (!entry) return;
+      // Sync surviving tab title if it now has only 1 pane left
+      setTabs((prev) =>
+        prev.map((tb) => {
+          if (tb.id !== tabId) return tb;
+          const remainingPanes = collectPanes(tb.root);
+          if (remainingPanes.length !== 1) return tb;
+          const surviving = remainingPanes[0];
+          const sess = sessionsRef.current[surviving.sessionId];
+          const host = sess?.hostId ? hosts.find((h) => h.id === sess.hostId) : undefined;
+          return {
+            ...tb,
+            title: sess?.title || surviving.title || tb.title,
+            envTag: host
+              ? inferHostEnv(host)
+              : sess?.kind === 'local'
+                ? 'local'
+                : (tb.envTag ?? null),
+          };
+        }),
+      );
+      restoreEntryIntoNewTab(entry);
+      pushToast(`${t('split.detachedToast')}: ${entry.title}`, 'info');
+    },
+    [detachPaneFromTabsWithoutClose, hosts, restoreEntryIntoNewTab, pushToast, t],
+  );
+
+  const handleUnsplitTab = useCallback(
+    (tabId: string) => {
+      const targetTab = tabsRef.current.find((tb) => tb.id === tabId);
+      if (!targetTab) return;
+      const panes = collectPanes(targetTab.root);
+      if (panes.length <= 1) return;
+      const hostMap = new Map<string, HostRecord>();
+      for (const h of hosts) hostMap.set(h.id, h);
+
+      let activeResultTabId = targetTab.id;
+      const expandedTabs: TabState[] = panes.map((pane, idx) => {
+        const sess = sessionsRef.current[pane.sessionId];
+        const paneHost = sess?.hostId ? hostMap.get(sess.hostId) : undefined;
+        const paneEnv: EnvTag | null = paneHost
+          ? inferHostEnv(paneHost)
+          : sess?.kind === 'local'
+            ? 'local'
+            : (targetTab.envTag ?? null);
+        const nextId = idx === 0 ? targetTab.id : nextUiId('tab');
+        if (pane.id === targetTab.activePaneId) {
+          activeResultTabId = nextId;
+        }
+        return {
+          id: nextId,
+          title: sess?.title || pane.title || targetTab.title,
+          envTag: paneEnv,
+          pinned: idx === 0 ? targetTab.pinned : false,
+          mcpClientName: targetTab.mcpClientName ?? null,
+          root: { ...pane },
+          activePaneId: pane.id,
+        };
+      });
+
+      setTabs((prev) => {
+        const out: TabState[] = [];
+        for (const tb of prev) {
+          if (tb.id === tabId) {
+            out.push(...expandedTabs);
+          } else {
+            out.push(tb);
+          }
+        }
+        return out;
+      });
+      setBroadcastByTab((prev) => {
+        if (!(tabId in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[tabId];
+        return copy;
+      });
+      setZoomedPaneByTab((prev) => {
+        if (!(tabId in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[tabId];
+        return copy;
+      });
+      setActiveTabId(activeResultTabId);
+      setActiveSection('terminals');
+      pushToast(t('split.unsplitToast'), 'info');
+    },
+    [hosts, pushToast, t],
+  );
+
+  const handleRotateSplit = useCallback((tabId: string) => {
+    setTabs((prev) =>
+      prev.map((tb) => {
+        if (tb.id !== tabId || collectPanes(tb.root).length <= 1) return tb;
+        return { ...tb, root: rotateSplitDirections(tb.root) };
+      }),
+    );
+  }, []);
+
+  const handleEqualizeSplit = useCallback((tabId: string) => {
+    setTabs((prev) =>
+      prev.map((tb) => {
+        if (tb.id !== tabId || collectPanes(tb.root).length <= 1) return tb;
+        return { ...tb, root: equalizeSplits(tb.root) };
+      }),
+    );
+  }, []);
+
+  const handleMovePaneInSplit = useCallback(
+    (tabId: string, sourcePaneId: string, targetPaneId: string, placement: SplitDropPlacement) => {
+      setTabDragHoverPane(null);
+      setTabs((prev) =>
+        prev.map((tb) => {
+          if (tb.id !== tabId) return tb;
+          return {
+            ...tb,
+            root: movePaneInSplit(tb.root, sourcePaneId, targetPaneId, placement),
+            activePaneId: sourcePaneId,
+          };
+        }),
+      );
+    },
+    [],
+  );
+
   const handleParkPane = useCallback(
     (paneId?: string, tabId?: string) => {
       const entry = detachPaneFromTabsWithoutClose(paneId, tabId);
@@ -4901,6 +5194,13 @@ export const App: React.FC = () => {
   const handleCloseParkedOrPipSession = useCallback((sessionId: string) => {
     setParkedPanes((prev) => prev.filter((p) => p.sessionId !== sessionId));
     setPipPane((cur) => (cur?.sessionId === sessionId ? null : cur));
+    setSessions((prev) => {
+      if (!(sessionId in prev)) return prev;
+      const next = { ...prev };
+      delete next[sessionId];
+      sessionsRef.current = next;
+      return next;
+    });
     void closeSession(sessionId);
   }, []);
 
@@ -5374,6 +5674,50 @@ export const App: React.FC = () => {
         run: () => void handleSplitActivePane('vertical'),
       },
       {
+        id: 'detach-pane-to-tab',
+        label: t('pane.detachToTab'),
+        keywords: 'split detach unmerge break pane tab',
+        run: () => {
+          const cur = tabsRef.current.find((tb) => tb.id === activeTabIdRef.current);
+          if (cur && collectPanes(cur.root).length > 1) {
+            handleDetachPaneToTab(cur.id, cur.activePaneId);
+          }
+        },
+      },
+      {
+        id: 'unsplit-all',
+        label: t('tab.unsplitAll'),
+        keywords: 'unsplit break separate merge panes tabs',
+        run: () => {
+          const cur = tabsRef.current.find((tb) => tb.id === activeTabIdRef.current);
+          if (cur && collectPanes(cur.root).length > 1) {
+            handleUnsplitTab(cur.id);
+          }
+        },
+      },
+      {
+        id: 'rotate-split',
+        label: t('tab.rotateSplit'),
+        keywords: 'split rotate flip horizontal vertical orientation',
+        run: () => {
+          const cur = tabsRef.current.find((tb) => tb.id === activeTabIdRef.current);
+          if (cur && collectPanes(cur.root).length > 1) {
+            handleRotateSplit(cur.id);
+          }
+        },
+      },
+      {
+        id: 'equalize-split',
+        label: t('tab.equalizeSplit'),
+        keywords: 'split equalize balance reset sizes ratio',
+        run: () => {
+          const cur = tabsRef.current.find((tb) => tb.id === activeTabIdRef.current);
+          if (cur && collectPanes(cur.root).length > 1) {
+            handleEqualizeSplit(cur.id);
+          }
+        },
+      },
+      {
         id: 'close-pane',
         label: t('palette.closePane'),
         shortcut: formatShortcutDisplay(sc.closeTab),
@@ -5746,6 +6090,28 @@ export const App: React.FC = () => {
       });
     }
 
+    for (const g of groups) {
+      const members = getGroupMemberHosts(hosts, groups, g.id, true);
+      if (members.length === 0) continue;
+      const sample = members
+        .slice(0, 3)
+        .map((m) => m.label)
+        .join(', ');
+      const suffix = members.length > 3 ? ` +${members.length - 3}` : '';
+      cmds.push({
+        id: `group-split-${g.id}`,
+        label: `${t('hosts.paletteGroupSplit')}: ${g.label}`,
+        subtitle: `${members.length} hosts · ${sample}${suffix}`,
+        category: 'host',
+        envTag:
+          g.effectiveEnvironment && g.effectiveEnvironment !== 'unknown'
+            ? g.effectiveEnvironment
+            : undefined,
+        keywords: `group split quick connect ${g.label} ${members.map((m) => m.label).join(' ')}`,
+        run: () => void handleConnectHostsLayout(members, { layout: 'grid', title: g.label }),
+      });
+    }
+
     for (const pr of workspacePresets) {
       let tabCountSub: string | undefined;
       try {
@@ -5823,19 +6189,22 @@ export const App: React.FC = () => {
     paletteOpen,
     t,
     hosts,
+    groups,
     snippets,
     themes,
     settings,
     tabs,
     sessions,
-    activeTabId,
     activeSessionId,
-    activeSnippetContext,
     handleNewTab,
     handleNewPrivateLocalTerminal,
     openSshTab,
-    handleSendSnippet,
+    handleConnectHostsLayout,
     handleSplitActivePane,
+    handleDetachPaneToTab,
+    handleUnsplitTab,
+    handleRotateSplit,
+    handleEqualizeSplit,
     handleCloseActivePane,
     handleSwitchTabDelta,
     activeTheme,
@@ -5932,14 +6301,25 @@ export const App: React.FC = () => {
           setTabs((prev) =>
             prev.map((x) => (x.id === tb.id ? { ...x, activePaneId: match.id } : x)),
           );
+          setZoomedPaneByTab((prev) =>
+            prev[tb.id] && prev[tb.id] !== match.id ? { ...prev, [tb.id]: null } : prev,
+          );
+          requestAnimationFrame(() => {
+            paneHandlesRef.current.get(sid)?.focus();
+          });
           return;
         }
       }
       if (parkedPanesRef.current.some((p) => p.sessionId === sid)) {
         handleRestoreParkedPane(sid);
+        return;
+      }
+      if (pipPane?.sessionId === sid) {
+        setPipCollapsed(false);
+        setActiveSection('terminals');
       }
     },
-    [handleRestoreParkedPane],
+    [handleRestoreParkedPane, pipPane],
   );
 
   const handleToggleRecordingVoid = useCallback(
@@ -6018,13 +6398,6 @@ export const App: React.FC = () => {
     paneHandlesRef.current.get(sessionId)?.fitAndRefresh(restoreFocus);
   }, []);
 
-  const handleToggleNotifDrawer = useCallback(() => {
-    setNotifDrawerOpen((prev) => {
-      if (!prev) setNotifications(markAllNotificationsRead);
-      return !prev;
-    });
-  }, []);
-
   useEffect(() => {
     setPipCollapsed(false);
   }, [pipPane?.sessionId]);
@@ -6078,6 +6451,12 @@ export const App: React.FC = () => {
           isBroadcastTarget,
           isDragOver: tabDragOver && tab.activePaneId === pane.id,
           draggingTabId: tabDraggingId,
+          tabDropPreviewPlacement:
+            tabDragHoverPane &&
+            tabDragHoverPane.targetTabId === tab.id &&
+            tabDragHoverPane.targetPaneId === pane.id
+              ? tabDragHoverPane.placement
+              : null,
           envTag: paneEnvTag,
           protectionMode: paneProtectionMode,
           mcpClientName: tab.mcpClientName ?? null,
@@ -6109,6 +6488,7 @@ export const App: React.FC = () => {
         isBroadcastTarget: false,
         isDragOver: false,
         draggingTabId: null,
+        tabDropPreviewPlacement: null,
         envTag: paneEnvTag,
         protectionMode: paneHost?.effectiveProtectionMode ?? 'standard',
         mcpClientName: null,
@@ -6140,6 +6520,7 @@ export const App: React.FC = () => {
         isBroadcastTarget: false,
         isDragOver: false,
         draggingTabId: null,
+        tabDropPreviewPlacement: null,
         envTag: paneEnvTag,
         protectionMode: paneHost?.effectiveProtectionMode ?? 'standard',
         mcpClientName: null,
@@ -6156,6 +6537,7 @@ export const App: React.FC = () => {
     zoomedPaneByTab,
     broadcastByTab,
     draggingTabId,
+    tabDragHoverPane,
     isDragOverTerminal,
     searchOpen,
     pipPane,
@@ -6169,6 +6551,9 @@ export const App: React.FC = () => {
   // referentially stable across tab/session/block updates, preserving `TerminalPane` React.memo.
   const pooledCallbackTargetsRef = useRef({
     onDropTabToSplit: handleDropTabToSplit,
+    onDetachPaneToTab: handleDetachPaneToTab,
+    onMovePaneInSplit: handleMovePaneInSplit,
+    onPaneDragHover: setTabDragHoverPane,
     onFocusPane: handleFocusTabPane,
     onToggleZoomPane: handleToggleZoomPane,
     onToggleBroadcastPane: handleToggleBroadcastPane,
@@ -6201,6 +6586,9 @@ export const App: React.FC = () => {
   });
   pooledCallbackTargetsRef.current = {
     onDropTabToSplit: handleDropTabToSplit,
+    onDetachPaneToTab: handleDetachPaneToTab,
+    onMovePaneInSplit: handleMovePaneInSplit,
+    onPaneDragHover: setTabDragHoverPane,
     onFocusPane: handleFocusTabPane,
     onToggleZoomPane: handleToggleZoomPane,
     onToggleBroadcastPane: handleToggleBroadcastPane,
@@ -6245,6 +6633,16 @@ export const App: React.FC = () => {
           targetPaneId,
           placement,
         ),
+      onDetachPaneToTab: (tabId, paneId) =>
+        pooledCallbackTargetsRef.current.onDetachPaneToTab(tabId, paneId),
+      onMovePaneInSplit: (tabId, sourcePaneId, targetPaneId, placement) =>
+        pooledCallbackTargetsRef.current.onMovePaneInSplit(
+          tabId,
+          sourcePaneId,
+          targetPaneId,
+          placement,
+        ),
+      onPaneDragHover: (hover) => pooledCallbackTargetsRef.current.onPaneDragHover(hover),
       onFocusPane: (tabId, paneId) => pooledCallbackTargetsRef.current.onFocusPane(tabId, paneId),
       onToggleZoomPane: (tabId, paneId) =>
         pooledCallbackTargetsRef.current.onToggleZoomPane(tabId, paneId),
@@ -6367,6 +6765,9 @@ export const App: React.FC = () => {
           onNewTab={() => void handleNewTab()}
           onSplitRight={(tid) => void handleSplitActivePane('horizontal', tid)}
           onSplitDown={(tid) => void handleSplitActivePane('vertical', tid)}
+          onUnsplitTab={handleUnsplitTab}
+          onRotateSplit={handleRotateSplit}
+          onEqualizeSplit={handleEqualizeSplit}
           onToggleSidebar={handleToggleSidebar}
           onToggleZoom={() => handleToggleZoomPane()}
           onCycleBroadcast={() => handleCycleBroadcast()}
@@ -6405,14 +6806,19 @@ export const App: React.FC = () => {
             draggingTabIdRef.current = tid;
             nativeFileDragRef.current = false;
             setIsDragOverTerminal(false);
+            setTabDragHoverPane(null);
             setTabDragOutsideWindow(false);
             setDraggingTabId(tid);
           }}
+          onTabDragHoverPane={setTabDragHoverPane}
+          onTabDropToSplit={handleDropTabToSplit}
+          onTabDragOutsideChange={setTabDragOutsideWindow}
           onTabDragEnd={(tid, handledByTabBar) => {
             const handledInternally = Boolean(handledByTabBar || tabDropHandledRef.current);
             tabDropHandledRef.current = false;
             draggingTabIdRef.current = null;
             setDraggingTabId(null);
+            setTabDragHoverPane(null);
             setTabDragOutsideWindow(false);
             if (handledInternally || !tid) return;
             const targetTab = tabsRef.current.find((tb) => tb.id === tid);
@@ -6443,16 +6849,85 @@ export const App: React.FC = () => {
           onAfterReparent={handleAfterTerminalReparent}
         >
         <div className="workspace-stage">
-          <RecoveryStatusBar
-            event={recoveryEvent}
-            t={t}
-            retryingAll={recoveryRetryBusy}
-            pendingHosts={recoveryHostBusy}
-            hostErrors={recoveryHostErrors}
-            onRetryFailed={handleRetryFailedRecovery}
-            onAuthHost={handleAuthRecoveryHost}
-            onDismiss={handleDismissRecovery}
-          />
+          {activeSection === 'terminals' &&
+            activeTabObj &&
+            (broadcastByTab[activeTabObj.id]?.mode ?? 'off') !== 'off' &&
+            (() => {
+              const bc = broadcastByTab[activeTabObj.id];
+              const panes = collectPanes(activeTabObj.root);
+              const plan = resolveBroadcastTypingPlan({
+                panes,
+                sourcePaneId: activeTabObj.activePaneId,
+                mode: bc.mode,
+                selectedPaneIds: bc.selectedPaneIds,
+                sessions,
+                hosts,
+              });
+              const skippedTotal = plan.skippedReadonlyCount + plan.skippedPrivateCount;
+              return (
+                <div
+                  className={`broadcast-safety-banner ${plan.hasProdTarget ? 'has-prod' : ''}`}
+                  role="status"
+                >
+                  <strong>{t('broadcast.bannerTitle')}</strong>
+                  <span className="pill">
+                    {bc.mode === 'all' ? t('broadcast.modeAll') : t('broadcast.modeSelected')}
+                  </span>
+                  <span className="mono-xs">
+                    {t('broadcast.syncedCount')}: {plan.liveTargetSessionIds.length}/{panes.length}
+                  </span>
+                  {skippedTotal > 0 && (
+                    <span className="mini-tag">
+                      {t('broadcast.skippedSafe')} ({skippedTotal})
+                    </span>
+                  )}
+                  {plan.hasProdTarget && (
+                    <span className="mini-tag text-danger">{t('broadcast.prodWarn')}</span>
+                  )}
+                  <div style={{ marginLeft: 'auto', display: 'flex', gap: 6 }}>
+                    <button
+                      type="button"
+                      className="btn-secondary btn-xs"
+                      onClick={() =>
+                        enableBroadcastForTab(
+                          activeTabObj.id,
+                          bc.mode === 'all' ? 'selected' : 'all',
+                        )
+                      }
+                    >
+                      {bc.mode === 'all' ? t('broadcast.modeSelected') : t('broadcast.modeAll')}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-danger-ghost btn-xs"
+                      onClick={() => {
+                        setBroadcastByTab((prev) => {
+                          const next = { ...prev };
+                          delete next[activeTabObj.id];
+                          return next;
+                        });
+                      }}
+                    >
+                      {t('broadcast.stopSync')} (⇧⌘B)
+                    </button>
+                  </div>
+                </div>
+              );
+            })()}
+          {recoveryEvent && (
+            <Suspense fallback={null}>
+              <RecoveryStatusBar
+                event={recoveryEvent}
+                t={t}
+                retryingAll={recoveryRetryBusy}
+                pendingHosts={recoveryHostBusy}
+                hostErrors={recoveryHostErrors}
+                onRetryFailed={handleRetryFailedRecovery}
+                onAuthHost={handleAuthRecoveryHost}
+                onDismiss={handleDismissRecovery}
+              />
+            </Suspense>
+          )}
           <div className="workspace-stage-row">
           <div className="viewport-frame">
           <Suspense fallback={<div className="page-shell" />}>
@@ -6465,10 +6940,19 @@ export const App: React.FC = () => {
                 sshKeys={sshKeys}
                 snippets={snippets}
                 hostChains={hostChains}
+                sessions={sessions}
                 lastQuickConnect={lastQuickConnect}
                 t={t}
                 onRefresh={refreshEntities}
                 onConnectHost={(h) => void handleConnectHostEntry(h)}
+                onConnectHostsLayout={(list, opts) => void handleConnectHostsLayout(list, opts)}
+                onOpenHostInSplit={(h, dir) => void handleOpenHostInActiveSplit(h, dir)}
+                onFocusSession={handleFocusExistingSession}
+                onOpenInCluster={(draft) => {
+                  setPendingClusterDraft(draft);
+                  setActiveSection('cluster');
+                }}
+                onNotify={(msg, tone) => pushToast(msg, tone ?? 'info')}
                 onConnectMoshHost={(h) => void openMoshTab(h)}
                 onConnectContainer={(ct) => void openContainerTab(ct)}
                 onConnectSerial={(req) => void openSerialTab(req)}
@@ -6548,6 +7032,7 @@ export const App: React.FC = () => {
                 pendingOpenRequest={pendingSftpOpen}
                 t={t}
                 onConsumePendingOpen={() => setPendingSftpOpen(null)}
+                onSaveSettings={handleSaveSettings}
               />
             </div>
           )}
@@ -6712,30 +7197,34 @@ export const App: React.FC = () => {
               />
             );
           })}
-          <BatchCommandBar
-            open={activeSection === 'terminals' && batchBarOpen}
-            tabs={tabs}
-            activeTabId={activeTabId}
-            sessions={sessions}
-            broadcastByTab={broadcastByTab}
-            hosts={hosts}
-            groups={groups}
-            snippets={snippets}
-            t={t}
-            onSendBatch={handleSendBatchCommand}
-            onOpenClusterWorkbench={(draft) => {
-              setPendingClusterDraft(draft);
-              setBatchBarOpen(false);
-              setActiveSection('cluster');
-            }}
-            onNotify={pushToast}
-            onClose={() => {
-              setBatchBarOpen(false);
-              if (activeSessionId) {
-                requestAnimationFrame(() => paneHandlesRef.current.get(activeSessionId)?.focus());
-              }
-            }}
-          />
+          {((activeSection === 'terminals' && batchBarOpen) || batchBarMountedRef.current) && (
+            <Suspense fallback={null}>
+              <BatchCommandBar
+                open={activeSection === 'terminals' && batchBarOpen}
+                tabs={tabs}
+                activeTabId={activeTabId}
+                sessions={sessions}
+                broadcastByTab={broadcastByTab}
+                hosts={hosts}
+                groups={groups}
+                snippets={snippets}
+                t={t}
+                onSendBatch={handleSendBatchCommand}
+                onOpenClusterWorkbench={(draft) => {
+                  setPendingClusterDraft(draft);
+                  setBatchBarOpen(false);
+                  setActiveSection('cluster');
+                }}
+                onNotify={pushToast}
+                onClose={() => {
+                  setBatchBarOpen(false);
+                  if (activeSessionId) {
+                    requestAnimationFrame(() => paneHandlesRef.current.get(activeSessionId)?.focus());
+                  }
+                }}
+              />
+            </Suspense>
+          )}
           </div>
           <ParkedPanesDock
             open={parkedDockOpen}
@@ -6776,13 +7265,17 @@ export const App: React.FC = () => {
               />
             </Suspense>
           )}
-          <NotificationCenterDrawer
-            open={notifDrawerOpen}
-            entries={notifications}
-            t={t}
-            onClose={() => setNotifDrawerOpen(false)}
-            onClearAll={() => setNotifications([])}
-          />
+          {(notifDrawerOpen || notifDrawerMountedRef.current) && (
+            <Suspense fallback={null}>
+              <NotificationCenterDrawer
+                open={notifDrawerOpen}
+                entries={notifications}
+                t={t}
+                onClose={() => setNotifDrawerOpen(false)}
+                onClearAll={clearNotifications}
+              />
+            </Suspense>
+          )}
           </div>
         </div>
         </TerminalHostPoolProvider>
@@ -6814,75 +7307,79 @@ export const App: React.FC = () => {
         })()}
       </main>
 
-      <CommandPalette
-        open={paletteOpen}
-        commands={paletteCommands}
-        hostLabelsById={hostLabelsById}
-        t={t}
-        onQuickConnect={(raw) => {
-          setLastQuickConnect(raw);
-          void openSshTab({ quickConnect: raw });
-        }}
-        onSearchHistory={(q) => searchCommandHistory(q, null, 15)}
-        onSearchLiveBlocks={(q) =>
-          searchLiveCommandBlocks({ query: q, includePrivate: false, limit: 20 })
-        }
-        onSelectLiveBlock={(hit) => handleJumpToLiveBlock(hit)}
-        onSelectHistory={(rec, copyOnly) => {
-          const activeSess = activeSessionId ? sessions[activeSessionId] : undefined;
-          const activeHost = activeSess?.hostId
-            ? hosts.find((h) => h.id === activeSess.hostId)
-            : undefined;
-          const isStrictReadonly = activeHost?.effectiveProtectionMode === 'strict_readonly';
-          const plan = planPaletteHistoryInsert(rec.command, {
-            copyOnly,
-            isStrictReadonly,
-            hasActiveTerminal: Boolean(activeSessionId),
-          });
-          if (plan.action === 'noop') return;
-          if (plan.action === 'copy_clipboard') {
-            void clipboardWriteText(plan.text);
-            pushToast(
-              plan.reason === 'strict_readonly'
-                ? t('palette.historyCopiedStrict')
-                : t('palette.historyCopied'),
-              plan.reason === 'strict_readonly' ? 'warn' : 'ok',
-            );
-            return;
-          }
-          if (plan.action === 'paste_confirm' && activeSessionId) {
-            setActiveSection('terminals');
-            setPasteRequest({
-              sessionId: activeSessionId,
-              text: plan.text,
-              byteLength: plan.byteLength,
-              lineCount: plan.lineCount,
-              bracketed: true,
-            });
-            return;
-          }
-          if (plan.action === 'insert_terminal' && activeSessionId) {
-            setActiveSection('terminals');
-            void sendTerminalInput(activeSessionId, plan.text)
-              .then(() => {
-                pushToast(t('palette.historyInserted'), 'info');
-              })
-              .catch((err) => {
-                const code = (err as { code?: string })?.code;
-                if (code === 'HOST_STRICT_READONLY_DENIED') {
-                  void clipboardWriteText(plan.text);
-                  pushToast(t('palette.historyCopiedStrict'), 'warn');
-                } else {
-                  pushToast((err as { detail?: string })?.detail || String(err), 'warn');
-                }
+      {(paletteOpen || paletteMountedRef.current) && (
+        <Suspense fallback={null}>
+          <CommandPalette
+            open={paletteOpen}
+            commands={paletteCommands}
+            hostLabelsById={hostLabelsById}
+            t={t}
+            onQuickConnect={(raw) => {
+              setLastQuickConnect(raw);
+              void openSshTab({ quickConnect: raw });
+            }}
+            onSearchHistory={(q) => searchCommandHistory(q, null, 15)}
+            onSearchLiveBlocks={(q) =>
+              searchLiveCommandBlocks({ query: q, includePrivate: false, limit: 20 })
+            }
+            onSelectLiveBlock={(hit) => handleJumpToLiveBlock(hit)}
+            onSelectHistory={(rec, copyOnly) => {
+              const activeSess = activeSessionId ? sessions[activeSessionId] : undefined;
+              const activeHost = activeSess?.hostId
+                ? hosts.find((h) => h.id === activeSess.hostId)
+                : undefined;
+              const isStrictReadonly = activeHost?.effectiveProtectionMode === 'strict_readonly';
+              const plan = planPaletteHistoryInsert(rec.command, {
+                copyOnly,
+                isStrictReadonly,
+                hasActiveTerminal: Boolean(activeSessionId),
               });
-            requestAnimationFrame(() => {
-              paneHandlesRef.current.get(activeSessionId)?.focus();
-            });
-          }
-        }}
-        onClose={() => setPaletteOpen(false)}
-      />
+              if (plan.action === 'noop') return;
+              if (plan.action === 'copy_clipboard') {
+                void clipboardWriteText(plan.text);
+                pushToast(
+                  plan.reason === 'strict_readonly'
+                    ? t('palette.historyCopiedStrict')
+                    : t('palette.historyCopied'),
+                  plan.reason === 'strict_readonly' ? 'warn' : 'ok',
+                );
+                return;
+              }
+              if (plan.action === 'paste_confirm' && activeSessionId) {
+                setActiveSection('terminals');
+                setPasteRequest({
+                  sessionId: activeSessionId,
+                  text: plan.text,
+                  byteLength: plan.byteLength,
+                  lineCount: plan.lineCount,
+                  bracketed: true,
+                });
+                return;
+              }
+              if (plan.action === 'insert_terminal' && activeSessionId) {
+                setActiveSection('terminals');
+                void sendTerminalInput(activeSessionId, plan.text)
+                  .then(() => {
+                    pushToast(t('palette.historyInserted'), 'info');
+                  })
+                  .catch((err) => {
+                    const code = (err as { code?: string })?.code;
+                    if (code === 'HOST_STRICT_READONLY_DENIED') {
+                      void clipboardWriteText(plan.text);
+                      pushToast(t('palette.historyCopiedStrict'), 'warn');
+                    } else {
+                      pushToast((err as { detail?: string })?.detail || String(err), 'warn');
+                    }
+                  });
+                requestAnimationFrame(() => {
+                  paneHandlesRef.current.get(activeSessionId)?.focus();
+                });
+              }
+            }}
+            onClose={() => setPaletteOpen(false)}
+          />
+        </Suspense>
+      )}
 
       {(liveBlockSearchOpen || liveBlockSearchMountedRef.current) && (
         <Suspense fallback={null}>
@@ -6947,29 +7444,37 @@ export const App: React.FC = () => {
         </Suspense>
       )}
 
-      <PasteConfirmModal
-        request={pasteRequest}
-        t={t}
-        onCancel={() => {
-          const sid = pasteRequest?.sessionId;
-          setPasteRequest(null);
-          if (sid) paneHandlesRef.current.get(sid)?.focus();
-        }}
-        onConfirm={() => {
-          if (pasteRequest) {
-            const handle = paneHandlesRef.current.get(pasteRequest.sessionId);
-            handle?.pasteText(pasteRequest.text);
-            handle?.focus();
-          }
-          setPasteRequest(null);
-        }}
-      />
+      {pasteRequest && (
+        <Suspense fallback={null}>
+          <PasteConfirmModal
+            request={pasteRequest}
+            t={t}
+            onCancel={() => {
+              const sid = pasteRequest?.sessionId;
+              setPasteRequest(null);
+              if (sid) paneHandlesRef.current.get(sid)?.focus();
+            }}
+            onConfirm={() => {
+              if (pasteRequest) {
+                const handle = paneHandlesRef.current.get(pasteRequest.sessionId);
+                handle?.pasteText(pasteRequest.text);
+                handle?.focus();
+              }
+              setPasteRequest(null);
+            }}
+          />
+        </Suspense>
+      )}
 
-      <AuthPromptModal
-        prompt={promptQueue[0] ?? null}
-        t={t}
-        onRespond={handleRespondPrompt}
-      />
+      {promptQueue.length > 0 && (
+        <Suspense fallback={null}>
+          <AuthPromptModal
+            prompt={promptQueue[0] ?? null}
+            t={t}
+            onRespond={handleRespondPrompt}
+          />
+        </Suspense>
+      )}
 
       {((!IS_SECONDARY_WINDOW && approvalDrawerOpen) || approvalDrawerMountedRef.current) && (
         <Suspense fallback={null}>
@@ -6987,29 +7492,37 @@ export const App: React.FC = () => {
         </Suspense>
       )}
 
-      <McpApprovalModal
-        request={(() => {
-          if (inspectedApprovalId) {
-            const explicit = mcpApprovalQueue.find((r) => r.requestId === inspectedApprovalId);
-            if (explicit) return explicit;
-          }
+      {(() => {
+        let surfacedApproval: McpApprovalRequest | null = null;
+        if (inspectedApprovalId) {
+          surfacedApproval =
+            mcpApprovalQueue.find((r) => r.requestId === inspectedApprovalId) ?? null;
+        }
+        if (!surfacedApproval) {
           const presentation = settings?.mcp?.approvalPresentation ?? 'hybrid';
-          return (
+          surfacedApproval =
             mcpApprovalQueue.find(
               (r) =>
                 !minimizedApprovalIds.has(r.requestId) &&
                 shouldSurfaceApprovalModal(r, presentation),
-            ) ?? null
-          );
-        })()}
-        queueLength={mcpApprovalQueue.length}
-        hosts={hosts}
-        groups={groups}
-        t={t}
-        onRespond={handleRespondMcpApproval}
-        onDismissExpired={handleDismissExpiredMcpApproval}
-        onMinimizeToQueue={handleMinimizeMcpApproval}
-      />
+            ) ?? null;
+        }
+        if (!surfacedApproval) return null;
+        return (
+          <Suspense fallback={null}>
+            <McpApprovalModal
+              request={surfacedApproval}
+              queueLength={mcpApprovalQueue.length}
+              hosts={hosts}
+              groups={groups}
+              t={t}
+              onRespond={handleRespondMcpApproval}
+              onDismissExpired={handleDismissExpiredMcpApproval}
+              onMinimizeToQueue={handleMinimizeMcpApproval}
+            />
+          </Suspense>
+        );
+      })()}
 
       {historyOpen && (
         <Suspense fallback={null}>
@@ -7060,16 +7573,77 @@ export const App: React.FC = () => {
       {snippetToRun && (() => {
         const targetInfo = resolveSnippetTargets(activeTabObj);
         return (
-          <SnippetRunModal
-            snippet={snippetToRun}
-            context={activeSnippetContext}
-            targetEnvTag={targetInfo.hasProd ? 'prod' : (activeTabObj?.envTag ?? null)}
-            broadcastTargetCount={targetInfo.sessionIds.length}
-            isPrivateTarget={targetInfo.sessionIds.some((sid) => Boolean(sessions[sid]?.privateMode))}
-            t={t}
-            onExecute={(expanded, enter) => handleSendSnippet(expanded, enter)}
-            onClose={() => setSnippetToRun(null)}
-          />
+          <Suspense fallback={null}>
+            <SnippetRunModal
+              snippet={snippetToRun}
+              context={activeSnippetContext}
+              targetEnvTag={targetInfo.hasProd ? 'prod' : (activeTabObj?.envTag ?? null)}
+              broadcastTargetCount={targetInfo.sessionIds.length}
+              isPrivateTarget={targetInfo.sessionIds.some((sid) => Boolean(sessions[sid]?.privateMode))}
+              t={t}
+              onExecute={(expanded, enter) => handleSendSnippet(expanded, enter)}
+              onClose={() => setSnippetToRun(null)}
+            />
+          </Suspense>
+        );
+      })()}
+
+      {pendingSshUrl && (() => {
+        const matchedHost = matchSavedHostForSshUrl(pendingSshUrl, hosts);
+        const displayTarget = `${pendingSshUrl.username ? `${pendingSshUrl.username}@` : ''}${pendingSshUrl.hostname}:${pendingSshUrl.port}`;
+        return (
+          <Dialog
+            open
+            role="alertdialog"
+            onClose={dismissPendingSshUrl}
+            ariaLabelledBy="ssh-url-confirm-title"
+            cardClassName="modal-card modal-sm"
+          >
+            <div className="modal-header">
+              <h3 id="ssh-url-confirm-title">ssh://</h3>
+            </div>
+            <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <p className="muted-text" style={{ margin: 0, fontSize: 12.5 }}>
+                {t('sshUrl.openConfirm')}
+              </p>
+              <code className="mono-xs" style={{ wordBreak: 'break-all' }}>
+                {displayTarget}
+              </code>
+              {matchedHost && (
+                <InlineBanner tone="info" className="info-box mono-xs">
+                  {matchedHost.label} ({matchedHost.address}:{matchedHost.port})
+                </InlineBanner>
+              )}
+            </div>
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={dismissPendingSshUrl}
+              >
+                {t('auth.cancel')}
+              </button>
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() => {
+                  const target = pendingSshUrl;
+                  dismissPendingSshUrl();
+                  if (matchedHost) {
+                    void handleConnectHostEntry(matchedHost);
+                  } else {
+                    void openSshTab({
+                      address: target.hostname,
+                      port: target.port,
+                      username: target.username ?? null,
+                    });
+                  }
+                }}
+              >
+                {t('hosts.connect')}
+              </button>
+            </div>
+          </Dialog>
         );
       })()}
 

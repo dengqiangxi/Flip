@@ -1,18 +1,28 @@
 import { ignoreRowKey } from '../lib/inputHygiene';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   BookOpen,
   Box,
   CheckSquare,
+  ChevronDown,
+  ChevronRight,
+  Columns2,
   Copy,
   Cpu,
+  Download,
   Edit3,
   FileSpreadsheet,
   FolderInput,
   FolderOpen,
+  FolderPlus,
   GitBranch,
   Layers,
+  LayoutGrid,
+  List,
+  Play,
   RefreshCw,
+  Rows2,
   Search,
   Server,
   ShieldAlert,
@@ -21,10 +31,13 @@ import {
   Trash2,
   Wifi,
   X,
+  Zap,
 } from 'lucide-react';
 import { inferHostEnv } from './Sidebar';
 import { OpsKnowledgeModal } from './OpsKnowledgeModal';
+import type { ClusterWorkbenchInitialDraft } from './ClusterView';
 import type {
+  BatchHostSshPatch,
   ContainerDiscoveryResult,
   ContainerTarget,
   FlipErrorPayload,
@@ -36,6 +49,8 @@ import type {
   HostInput,
   HostProtectionMode,
   HostRecord,
+  HostTcpProbeResult,
+  HostTestConnectionResult,
   IdentityRecord,
   KeyStorageMode,
   MergedHostConfig,
@@ -43,7 +58,9 @@ import type {
   ProxyType,
   SerialConnectRequest,
   SerialPortInfo,
+  SessionInfo,
   SnippetRecord,
+  SplitDirection,
   SshAgentOption,
   SshConfigImportPreview,
   SshConfigImportResult,
@@ -55,6 +72,19 @@ import type {
   TermiusImportResult,
   TmuxAutoAttachMode,
 } from '../types';
+import {
+  buildActiveSessionsByHost,
+  buildGroupHostCounts,
+  buildHostEndpointString,
+  buildSshCliCommand,
+  filterAndSortHosts,
+  getGroupMemberHosts,
+  isGroupSelfOrDescendant,
+  selectHostRange,
+  type GroupConnectLayout,
+  type HostQuickFilter,
+  type HostSortMode,
+} from '../lib/hostUtils';
 import {
   validateClientTmuxBinaryPath,
   validateClientTmuxSessionName,
@@ -72,24 +102,32 @@ import {
   batchDeleteHosts,
   batchMoveHostsToGroup,
   batchUpdateHostGovernance,
+  batchUpdateHostSshConfig,
   batchUpdateHostTags,
   checkMoshAvailability,
+  clipboardWriteText,
+  cloneGroup,
   deleteGroup,
   deleteHost,
   deleteHostChain,
   discoverContainers,
   discoverTailscale,
+  exportHostsList,
   importSshKey,
   listSerialPorts,
   listSshAgents,
   listUnclassifiedHosts,
+  moveGroup,
   pickLocalPath,
   previewSshConfigImport,
   previewTermiusCsvImport,
+  probeHostsTcp,
+  renderHostsSshConfig,
   resolveHostConfig,
   saveGroup,
   saveHost,
   saveHostChain,
+  testHostConnection,
   toggleHostFavorite,
 } from '../lib/ipc';
 
@@ -120,10 +158,19 @@ interface HostsViewProps {
   sshKeys: SshKeyRecord[];
   snippets: SnippetRecord[];
   hostChains: HostChainRecord[];
+  sessions?: Record<string, SessionInfo>;
   lastQuickConnect: string | null;
   t: (key: I18nKey) => string;
   onRefresh: () => Promise<void>;
   onConnectHost: (host: HostRecord) => void;
+  onConnectHostsLayout?: (
+    targetHosts: HostRecord[],
+    opts: { layout: GroupConnectLayout; title?: string },
+  ) => void;
+  onOpenHostInSplit?: (host: HostRecord, direction: SplitDirection) => void;
+  onFocusSession?: (sessionId: string) => void;
+  onOpenInCluster?: (draft: ClusterWorkbenchInitialDraft) => void;
+  onNotify?: (message: string, tone?: 'info' | 'ok' | 'warn' | 'danger') => void;
   onConnectMoshHost?: (host: HostRecord) => void;
   onConnectContainer?: (target: ContainerTarget) => void;
   onConnectSerial?: (req: SerialConnectRequest) => void;
@@ -140,10 +187,16 @@ export const HostsView: React.FC<HostsViewProps> = ({
   sshKeys,
   snippets,
   hostChains,
+  sessions,
   lastQuickConnect,
   t,
   onRefresh,
   onConnectHost,
+  onConnectHostsLayout,
+  onOpenHostInSplit,
+  onFocusSession,
+  onOpenInCluster,
+  onNotify,
   onConnectMoshHost,
   onConnectContainer,
   onConnectSerial,
@@ -155,10 +208,54 @@ export const HostsView: React.FC<HostsViewProps> = ({
   const [viewMode, setViewMode] = useState<'hosts' | 'containers' | 'tailscale' | 'serial'>('hosts');
   const [quickInput, setQuickInput] = useState('');
   const [search, setSearch] = useState('');
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const [selectedGroupId, setSelectedGroupId] = useState<string>('ALL');
+  const [includeSubgroups, setIncludeSubgroups] = useState<boolean>(true);
+  const [collapsedGroupIds, setCollapsedGroupIds] = useState<Set<string>>(() => {
+    try {
+      const raw = window.localStorage.getItem('flip:hosts-collapsed-groups');
+      if (raw) return new Set(JSON.parse(raw) as string[]);
+    } catch {
+      // ignore storage errors
+    }
+    return new Set();
+  });
   const [selectedTag, setSelectedTag] = useState<string>('');
+  const [quickFilter, setQuickFilter] = useState<HostQuickFilter>('all');
+  const [sortMode, setSortMode] = useState<HostSortMode>(() => {
+    try {
+      const saved = window.localStorage.getItem('flip:hosts-sort-mode') as HostSortMode | null;
+      if (saved && ['favorite_recent', 'recent', 'name', 'env', 'address'].includes(saved)) {
+        return saved;
+      }
+    } catch {
+      // ignore
+    }
+    return 'favorite_recent';
+  });
+  const [listDensity, setListDensity] = useState<'list' | 'cards'>(() => {
+    try {
+      const saved = window.localStorage.getItem('flip:hosts-density');
+      if (saved === 'cards' || saved === 'list') return saved;
+    } catch {
+      // ignore
+    }
+    return 'list';
+  });
   const [selectedHostId, setSelectedHostId] = useState<string | null>(null);
+  const lastClickedHostIdRef = useRef<string | null>(null);
   const [inspectorConfig, setInspectorConfig] = useState<MergedHostConfig | null>(null);
+  const [probeResults, setProbeResults] = useState<Record<string, HostTcpProbeResult>>({});
+  const [probingHosts, setProbingHosts] = useState(false);
+  const [inspectorTesting, setInspectorTesting] = useState(false);
+  const [inspectorTestResult, setInspectorTestResult] = useState<{
+    hostId: string;
+    result: HostTestConnectionResult;
+  } | null>(null);
+  const [hostModalTesting, setHostModalTesting] = useState(false);
+  const [hostModalTestResult, setHostModalTestResult] = useState<HostTestConnectionResult | null>(
+    null,
+  );
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
   const [unclassifiedHosts, setUnclassifiedHosts] = useState<HostEnvSuggestion[]>([]);
@@ -263,12 +360,46 @@ export const HostsView: React.FC<HostsViewProps> = ({
   const [batchGovOpen, setBatchGovOpen] = useState(false);
   const [batchGovEnv, setBatchGovEnv] = useState<'__KEEP__' | '' | HostEnvironment>('__KEEP__');
   const [batchGovProt, setBatchGovProt] = useState<'__KEEP__' | '' | HostProtectionMode>('__KEEP__');
+  const [batchSshOpen, setBatchSshOpen] = useState(false);
+  const [batchSshPort, setBatchSshPort] = useState('');
+  const [batchSshUserMode, setBatchSshUserMode] = useState<'keep' | 'set' | 'clear'>('keep');
+  const [batchSshUser, setBatchSshUser] = useState('');
+  const [batchSshKeyMode, setBatchSshKeyMode] = useState<'keep' | 'set' | 'clear'>('keep');
+  const [batchSshKeyId, setBatchSshKeyId] = useState('');
+  const [batchSshIdentityMode, setBatchSshIdentityMode] = useState<'keep' | 'set' | 'clear'>('keep');
+  const [batchSshIdentityId, setBatchSshIdentityId] = useState('');
+  const [batchSshChainMode, setBatchSshChainMode] = useState<'keep' | 'set' | 'clear'>('keep');
+  const [batchSshChainId, setBatchSshChainId] = useState('');
+  const [batchSshKeepaliveMode, setBatchSshKeepaliveMode] = useState<'keep' | 'set' | 'clear'>('keep');
+  const [batchSshKeepalive, setBatchSshKeepalive] = useState('30');
   const [dragOverGroupId, setDragOverGroupId] = useState<string | null>(null);
+  const [pointerDragGhost, setPointerDragGhost] = useState<{
+    label: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const suppressNextRowClickRef = useRef<number>(0);
+  const activePointerDragCleanupRef = useRef<(() => void) | null>(null);
   const [contextMenu, setContextMenu] = useState<{
     host: HostRecord;
     x: number;
     y: number;
   } | null>(null);
+  const [groupContextMenu, setGroupContextMenu] = useState<{
+    group: GroupRecord;
+    x: number;
+    y: number;
+    subpanel: 'none' | 'move' | 'copy';
+  } | null>(null);
+  const [cloneIncludeHosts, setCloneIncludeHosts] = useState(true);
+  const [cloneIncludeSubgroups, setCloneIncludeSubgroups] = useState(true);
+
+  // Export Hosts modal state (JSON / CSV / ~/.ssh/config)
+  const [exportOpen, setExportOpen] = useState(false);
+  const [exportFormat, setExportFormat] = useState<'ssh_config' | 'json' | 'csv'>('ssh_config');
+  const [exportDestPath, setExportDestPath] = useState('~/Downloads/flip-hosts.sshconfig');
+  const [exportBusy, setExportBusy] = useState(false);
+  const [exportSshPreview, setExportSshPreview] = useState<string | null>(null);
 
   // Termius CSV Import modal state
   const [termiusOpen, setTermiusOpen] = useState(false);
@@ -412,25 +543,80 @@ export const HostsView: React.FC<HostsViewProps> = ({
     return Array.from(s).sort();
   }, [hosts]);
 
-  const filteredHosts = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return hosts.filter((h) => {
-      if (selectedGroupId === 'UNGROUPED' && h.groupId) return false;
-      if (selectedGroupId !== 'ALL' && selectedGroupId !== 'UNGROUPED' && h.groupId !== selectedGroupId) {
-        return false;
-      }
-      if (selectedTag && !h.tags.includes(selectedTag)) return false;
-      if (!q) return true;
-      return (
-        h.label.toLowerCase().includes(q) ||
-        h.address.toLowerCase().includes(q) ||
-        h.tags.some((tg) => tg.toLowerCase().includes(q)) ||
-        (h.owner?.toLowerCase().includes(q) ?? false) ||
-        (h.purpose?.toLowerCase().includes(q) ?? false) ||
-        (h.notes?.toLowerCase().includes(q) ?? false)
+  const activeSessionsByHost = useMemo(
+    () => buildActiveSessionsByHost(sessions ?? {}),
+    [sessions],
+  );
+  const activeHostIdSet = useMemo(
+    () => new Set(activeSessionsByHost.keys()),
+    [activeSessionsByHost],
+  );
+  const groupHostCounts = useMemo(
+    () => buildGroupHostCounts(groups, hosts),
+    [groups, hosts],
+  );
+  const favoriteHostCount = useMemo(
+    () => hosts.filter((h) => h.isFavorite).length,
+    [hosts],
+  );
+
+  const filteredHosts = useMemo(
+    () =>
+      filterAndSortHosts(hosts, groups, {
+        selectedGroupId,
+        includeSubgroups,
+        selectedTag,
+        quickFilter,
+        search,
+        sortMode,
+        activeHostIds: activeHostIdSet,
+      }),
+    [
+      hosts,
+      groups,
+      selectedGroupId,
+      includeSubgroups,
+      selectedTag,
+      quickFilter,
+      search,
+      sortMode,
+      activeHostIdSet,
+    ],
+  );
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('flip:hosts-sort-mode', sortMode);
+    } catch {
+      // ignore
+    }
+  }, [sortMode]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('flip:hosts-density', listDensity);
+    } catch {
+      // ignore
+    }
+  }, [listDensity]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        'flip:hosts-collapsed-groups',
+        JSON.stringify(Array.from(collapsedGroupIds)),
       );
-    });
-  }, [hosts, selectedGroupId, selectedTag, search]);
+    } catch {
+      // ignore
+    }
+  }, [collapsedGroupIds]);
+
+  useEffect(() => {
+    return () => {
+      activePointerDragCleanupRef.current?.();
+      activePointerDragCleanupRef.current = null;
+    };
+  }, []);
 
   const refreshContainers = useCallback(async () => {
     setContainersBusy(true);
@@ -533,6 +719,8 @@ export const HostsView: React.FC<HostsViewProps> = ({
     const nextUsername = prefill?.username ?? '';
     setErrorMsg(null);
     saveHostAction.clearError();
+    setHostModalTestResult(null);
+    setHostModalTesting(false);
     setEditingHostId(null);
     setMergedPreview(null);
     setHLabel(nextLabel);
@@ -625,6 +813,8 @@ export const HostsView: React.FC<HostsViewProps> = ({
 
     setErrorMsg(null);
     saveHostAction.clearError();
+    setHostModalTestResult(null);
+    setHostModalTesting(false);
     setEditingHostId(duplicate ? null : host.id);
     setHLabel(nextLabel);
     setHAddress(host.address);
@@ -1157,16 +1347,517 @@ export const HostsView: React.FC<HostsViewProps> = ({
 
   const hostCtxMenuPresence = useAnimatedPresence(Boolean(contextMenu), { exitMs: 140 });
   const retainedContextMenu = useRetainedValue(contextMenu, hostCtxMenuPresence.mounted);
+  const groupCtxMenuPresence = useAnimatedPresence(Boolean(groupContextMenu), { exitMs: 140 });
+  const retainedGroupContextMenu = useRetainedValue(
+    groupContextMenu,
+    groupCtxMenuPresence.mounted,
+  );
 
-  // Close floating host context menu on window blur (Escape and click-outside handled by overlayStack)
+  // Close floating context menus on window blur (Escape and click-outside handled by overlayStack)
   useEffect(() => {
-    if (!contextMenu) return;
-    const onBlur = () => setContextMenu(null);
+    if (!contextMenu && !groupContextMenu) return;
+    const onBlur = () => {
+      setContextMenu(null);
+      setGroupContextMenu(null);
+    };
     window.addEventListener('blur', onBlur);
     return () => {
       window.removeEventListener('blur', onBlur);
     };
-  }, [contextMenu]);
+  }, [contextMenu, groupContextMenu]);
+
+  const notify = useCallback(
+    (msg: string, tone: 'info' | 'ok' | 'warn' | 'danger' = 'info') => {
+      if (onNotify) {
+        onNotify(msg, tone);
+      } else if (tone === 'danger') {
+        setErrorMsg(msg);
+      } else {
+        setInfoMsg(msg);
+      }
+    },
+    [onNotify],
+  );
+
+  const handleToggleGroupCollapsed = useCallback((groupId: string) => {
+    setCollapsedGroupIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(groupId)) next.delete(groupId);
+      else next.add(groupId);
+      return next;
+    });
+  }, []);
+
+  const handleConnectGroup = useCallback(
+    (group: GroupRecord, layout: GroupConnectLayout = 'grid', inclSub = includeSubgroups) => {
+      const members = getGroupMemberHosts(hosts, groups, group.id, inclSub);
+      if (members.length === 0) {
+        notify(t('hosts.groupEmptyToast'), 'info');
+        return;
+      }
+      if (onConnectHostsLayout) {
+        onConnectHostsLayout(members, { layout, title: group.label });
+      } else {
+        onConnectHost(members[0]);
+      }
+    },
+    [hosts, groups, includeSubgroups, onConnectHostsLayout, onConnectHost, notify, t],
+  );
+
+  const handleMoveGroup = useCallback(
+    async (groupId: string, targetParentId: string | null) => {
+      if (targetParentId && isGroupSelfOrDescendant(groups, targetParentId, groupId)) return;
+      setErrorMsg(null);
+      try {
+        await moveGroup(groupId, targetParentId);
+        setGroupContextMenu(null);
+        notify(t('hosts.groupMovedToast'), 'ok');
+        await onRefresh();
+      } catch (err) {
+        setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+      }
+    },
+    [groups, notify, onRefresh, t],
+  );
+
+  const handleCloneGroup = useCallback(
+    async (group: GroupRecord, targetParentId: string | null) => {
+      setErrorMsg(null);
+      try {
+        const res = await cloneGroup(
+          group.id,
+          targetParentId,
+          cloneIncludeHosts,
+          cloneIncludeSubgroups,
+        );
+        setGroupContextMenu(null);
+        notify(
+          `${t('hosts.groupClonedToast')}: ${res.rootGroup.label} (${res.groupsCreated}G / ${res.hostsCreated}H)`,
+          'ok',
+        );
+        await onRefresh();
+      } catch (err) {
+        setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+      }
+    },
+    [cloneIncludeHosts, cloneIncludeSubgroups, notify, onRefresh, t],
+  );
+
+  const handleProbeVisibleHosts = useCallback(async () => {
+    if (probingHosts || filteredHosts.length === 0) return;
+    setProbingHosts(true);
+    setErrorMsg(null);
+    try {
+      const ids = filteredHosts.map((h) => h.id);
+      const results = await probeHostsTcp(ids, 2500);
+      setProbeResults((prev) => {
+        const next = { ...prev };
+        for (const r of results) next[r.hostId] = r;
+        return next;
+      });
+      const okCount = results.filter((r) => r.reachable).length;
+      notify(`${t('hosts.probeReachability')}: ${okCount}/${results.length} OK`, 'info');
+    } catch (err) {
+      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+    } finally {
+      setProbingHosts(false);
+    }
+  }, [probingHosts, filteredHosts, notify, t]);
+
+  const handleTestInspectorHost = useCallback(
+    async (host: HostRecord) => {
+      if (inspectorTesting) return;
+      setInspectorTesting(true);
+      setInspectorTestResult(null);
+      try {
+        const res = await testHostConnection({
+          hostId: host.id,
+          verifyAuth: true,
+        });
+        setInspectorTestResult({ hostId: host.id, result: res });
+        setProbeResults((prev) => ({
+          ...prev,
+          [host.id]: {
+            hostId: host.id,
+            reachable: res.tcpOk,
+            latencyMs: res.tcpLatencyMs,
+            sshBanner: res.sshBanner,
+            via: res.via,
+            error: res.ok ? null : res.detail,
+          },
+        }));
+      } catch (err) {
+        const detail = (err as FlipErrorPayload)?.detail || String(err);
+        setInspectorTestResult({
+          hostId: host.id,
+          result: {
+            ok: false,
+            tcpOk: false,
+            tcpLatencyMs: null,
+            sshBanner: null,
+            authChecked: false,
+            authOk: false,
+            totalLatencyMs: 0,
+            via: null,
+            stage: 'tcp',
+            detail,
+          },
+        });
+      } finally {
+        setInspectorTesting(false);
+      }
+    },
+    [inspectorTesting],
+  );
+
+  const handleTestModalHost = useCallback(async () => {
+    if (hostModalTesting) return;
+    const addr = hAddress.trim();
+    if (!addr) {
+      setHostModalTestResult({
+        ok: false,
+        tcpOk: false,
+        tcpLatencyMs: null,
+        sshBanner: null,
+        authChecked: false,
+        authOk: false,
+        totalLatencyMs: 0,
+        via: null,
+        stage: 'tcp',
+        detail: 'HostName / address is required',
+      });
+      return;
+    }
+    setHostModalTesting(true);
+    setHostModalTestResult(null);
+    try {
+      // If editing an unmodified saved host, run full auth test; otherwise test draft TCP + banner
+      const useSaved = Boolean(editingHostId && !isHostDirty);
+      const res = await testHostConnection(
+        useSaved
+          ? { hostId: editingHostId, verifyAuth: true }
+          : {
+              address: addr,
+              port: Number(hPort) || 22,
+              groupId: hGroupId || null,
+              hostChainId: hChainId || null,
+              proxyCommand: hProxyCommand.trim() || null,
+              verifyAuth: false,
+            },
+      );
+      setHostModalTestResult(res);
+    } catch (err) {
+      setHostModalTestResult({
+        ok: false,
+        tcpOk: false,
+        tcpLatencyMs: null,
+        sshBanner: null,
+        authChecked: false,
+        authOk: false,
+        totalLatencyMs: 0,
+        via: null,
+        stage: 'tcp',
+        detail: (err as FlipErrorPayload)?.detail || String(err),
+      });
+    } finally {
+      setHostModalTesting(false);
+    }
+  }, [hostModalTesting, hAddress, hPort, hGroupId, hChainId, hProxyCommand, editingHostId, isHostDirty]);
+
+  const handleApplyBatchSsh = async () => {
+    const ids = Array.from(checkedHostIds);
+    if (ids.length === 0) return;
+    const patch: BatchHostSshPatch = {};
+    if (batchSshPort.trim()) {
+      const p = Number(batchSshPort.trim());
+      if (!Number.isInteger(p) || p < 1 || p > 65535) {
+        setErrorMsg('Port must be 1..65535');
+        return;
+      }
+      patch.port = p;
+    }
+    if (batchSshUserMode === 'clear') patch.clearUsername = true;
+    else if (batchSshUserMode === 'set' && batchSshUser.trim()) patch.username = batchSshUser.trim();
+    if (batchSshKeyMode === 'clear') patch.clearSshKey = true;
+    else if (batchSshKeyMode === 'set' && batchSshKeyId) patch.sshKeyId = batchSshKeyId;
+    if (batchSshIdentityMode === 'clear') patch.clearIdentity = true;
+    else if (batchSshIdentityMode === 'set' && batchSshIdentityId)
+      patch.identityId = batchSshIdentityId;
+    if (batchSshChainMode === 'clear') patch.clearHostChain = true;
+    else if (batchSshChainMode === 'set' && batchSshChainId) patch.hostChainId = batchSshChainId;
+    if (batchSshKeepaliveMode === 'clear') patch.clearKeepalive = true;
+    else if (batchSshKeepaliveMode === 'set') {
+      patch.keepaliveIntervalSecs = Math.max(0, Number(batchSshKeepalive) || 0);
+    }
+
+    const hasChange = Object.keys(patch).length > 0;
+    if (!hasChange) return;
+    setErrorMsg(null);
+    try {
+      const n = await batchUpdateHostSshConfig(ids, patch);
+      setBatchSshOpen(false);
+      setBatchSshPort('');
+      setBatchSshUserMode('keep');
+      setBatchSshKeyMode('keep');
+      setBatchSshIdentityMode('keep');
+      setBatchSshChainMode('keep');
+      setBatchSshKeepaliveMode('keep');
+      notify(`${t('hosts.batchSshUpdatedToast')} (${n})`, 'ok');
+      await onRefresh();
+    } catch (err) {
+      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+    }
+  };
+
+  const handleCopyHostEndpoint = useCallback(
+    async (host: HostRecord) => {
+      let resolved: MergedHostConfig | null = null;
+      if (inspectorConfig?.hostId === host.id) {
+        resolved = inspectorConfig;
+      } else {
+        try {
+          resolved = await resolveHostConfig(host.id);
+        } catch {
+          resolved = null;
+        }
+      }
+      const text = buildHostEndpointString(host, resolved);
+      await clipboardWriteText(text);
+      notify(`${t('hosts.copiedToast')}: ${text}`, 'ok');
+    },
+    [inspectorConfig, notify, t],
+  );
+
+  const handleCopyHostSshCommand = useCallback(
+    async (host: HostRecord) => {
+      let resolved: MergedHostConfig | null = null;
+      if (inspectorConfig?.hostId === host.id) {
+        resolved = inspectorConfig;
+      } else {
+        try {
+          resolved = await resolveHostConfig(host.id);
+        } catch {
+          resolved = null;
+        }
+      }
+      const cmd = buildSshCliCommand(
+        host,
+        resolved,
+        new Map(hosts.map((h) => [h.id, h])),
+        new Map(hostChains.map((c) => [c.id, c])),
+      );
+      await clipboardWriteText(cmd);
+      notify(`${t('hosts.copiedToast')}: ${cmd}`, 'ok');
+    },
+    [inspectorConfig, hosts, hostChains, notify, t],
+  );
+
+  const handleOpenExportModal = async () => {
+    setErrorMsg(null);
+    setExportFormat('ssh_config');
+    setExportDestPath('~/Downloads/flip-hosts.sshconfig');
+    setExportOpen(true);
+    try {
+      const scopeIds =
+        checkedHostIds.size > 0
+          ? Array.from(checkedHostIds)
+          : selectedGroupId !== 'ALL'
+            ? filteredHosts.map((h) => h.id)
+            : null;
+      const rendered = await renderHostsSshConfig(scopeIds);
+      setExportSshPreview(rendered);
+    } catch {
+      setExportSshPreview(null);
+    }
+  };
+
+  const handleCopyExportSshConfig = async () => {
+    try {
+      const scopeIds =
+        checkedHostIds.size > 0
+          ? Array.from(checkedHostIds)
+          : selectedGroupId !== 'ALL'
+            ? filteredHosts.map((h) => h.id)
+            : null;
+      const text = exportSshPreview ?? (await renderHostsSshConfig(scopeIds));
+      await clipboardWriteText(text);
+      notify(`${t('hosts.copiedToast')} (~/.ssh/config)`, 'ok');
+    } catch (err) {
+      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+    }
+  };
+
+  const handleRunExportFile = async () => {
+    const dest = exportDestPath.trim();
+    if (!dest) return;
+    setExportBusy(true);
+    setErrorMsg(null);
+    try {
+      const bytes = await exportHostsList(dest, exportFormat);
+      setExportOpen(false);
+      notify(`${t('hosts.exportSuccessToast')}: ${dest} (${bytes} B)`, 'ok');
+    } catch (err) {
+      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+    } finally {
+      setExportBusy(false);
+    }
+  };
+
+  // Pointer-event drag engine (WKWebView-safe, replaces blocked HTML5 DnD on macOS)
+  const startHostPointerDrag = (e: React.PointerEvent<HTMLDivElement>, host: HostRecord) => {
+    if (e.button !== 0) return;
+    const targetEl = e.target as HTMLElement | null;
+    if (targetEl?.closest('button, input, select, a, label')) return;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const dragIds =
+      checkedHostIds.has(host.id) && checkedHostIds.size > 0
+        ? Array.from(checkedHostIds)
+        : [host.id];
+    const ghostLabel =
+      dragIds.length > 1 ? `${dragIds.length} hosts` : host.label;
+    let active = false;
+    let hoveredDropId: string | null = null;
+
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onMove, true);
+      window.removeEventListener('pointerup', onUp, true);
+      window.removeEventListener('pointercancel', onCancel, true);
+      window.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('blur', onCancel);
+      document.body.classList.remove('is-flip-dragging');
+      setPointerDragGhost(null);
+      setDragOverGroupId(null);
+      activePointerDragCleanupRef.current = null;
+    };
+
+    const resolveDropGroup = (x: number, y: number): string | null => {
+      const els = document.elementsFromPoint(x, y);
+      for (const el of els) {
+        const hit = (el as HTMLElement).closest?.('[data-host-drop-group-id]') as HTMLElement | null;
+        if (hit) return hit.dataset.hostDropGroupId ?? null;
+      }
+      return null;
+    };
+
+    const onMove = (ev: PointerEvent) => {
+      if (!active) {
+        if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < 6) return;
+        active = true;
+        suppressNextRowClickRef.current = Date.now() + 260;
+        document.body.classList.add('is-flip-dragging');
+        window.getSelection()?.removeAllRanges();
+      }
+      setPointerDragGhost({ label: ghostLabel, x: ev.clientX, y: ev.clientY });
+      const dropId = resolveDropGroup(ev.clientX, ev.clientY);
+      if (dropId !== hoveredDropId) {
+        hoveredDropId = dropId;
+        setDragOverGroupId(dropId);
+      }
+    };
+
+    const onUp = (ev: PointerEvent) => {
+      const wasActive = active;
+      const finalDrop = wasActive ? resolveDropGroup(ev.clientX, ev.clientY) ?? hoveredDropId : null;
+      cleanup();
+      if (!wasActive || !finalDrop) return;
+      void handleMoveHostsToGroup(dragIds, finalDrop === 'UNGROUPED' ? null : finalDrop);
+    };
+
+    const onCancel = () => cleanup();
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        cleanup();
+      }
+    };
+
+    activePointerDragCleanupRef.current?.();
+    activePointerDragCleanupRef.current = cleanup;
+    window.addEventListener('pointermove', onMove, true);
+    window.addEventListener('pointerup', onUp, true);
+    window.addEventListener('pointercancel', onCancel, true);
+    window.addEventListener('keydown', onKey, true);
+    window.addEventListener('blur', onCancel);
+  };
+
+  const startGroupPointerDrag = (e: React.PointerEvent<HTMLDivElement>, group: GroupRecord) => {
+    if (e.button !== 0) return;
+    const targetEl = e.target as HTMLElement | null;
+    if (targetEl?.closest('.tree-row-actions, .tree-collapse-btn, input')) return;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let active = false;
+    let hoveredTarget: string | null = null;
+
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onMove, true);
+      window.removeEventListener('pointerup', onUp, true);
+      window.removeEventListener('pointercancel', onCancel, true);
+      window.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('blur', onCancel);
+      document.body.classList.remove('is-flip-dragging');
+      setPointerDragGhost(null);
+      setDragOverGroupId(null);
+      activePointerDragCleanupRef.current = null;
+    };
+
+    const resolveGroupDrop = (x: number, y: number): string | null => {
+      const els = document.elementsFromPoint(x, y);
+      for (const el of els) {
+        const hit = (el as HTMLElement).closest?.('[data-group-drop-parent-id]') as HTMLElement | null;
+        if (hit) {
+          const cand = hit.dataset.groupDropParentId ?? null;
+          if (!cand) return null;
+          if (cand === 'ROOT') return group.parentGroupId ? 'ROOT' : null;
+          if (isGroupSelfOrDescendant(groups, cand, group.id)) return null;
+          if (cand === group.parentGroupId) return null;
+          return cand;
+        }
+      }
+      return null;
+    };
+
+    const onMove = (ev: PointerEvent) => {
+      if (!active) {
+        if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < 7) return;
+        active = true;
+        suppressNextRowClickRef.current = Date.now() + 260;
+        document.body.classList.add('is-flip-dragging');
+        window.getSelection()?.removeAllRanges();
+      }
+      setPointerDragGhost({ label: group.label, x: ev.clientX, y: ev.clientY });
+      const dropId = resolveGroupDrop(ev.clientX, ev.clientY);
+      if (dropId !== hoveredTarget) {
+        hoveredTarget = dropId;
+        setDragOverGroupId(dropId);
+      }
+    };
+
+    const onUp = (ev: PointerEvent) => {
+      const wasActive = active;
+      const finalDrop = wasActive ? resolveGroupDrop(ev.clientX, ev.clientY) ?? hoveredTarget : null;
+      cleanup();
+      if (!wasActive || !finalDrop) return;
+      void handleMoveGroup(group.id, finalDrop === 'ROOT' ? null : finalDrop);
+    };
+
+    const onCancel = () => cleanup();
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        cleanup();
+      }
+    };
+
+    activePointerDragCleanupRef.current?.();
+    activePointerDragCleanupRef.current = cleanup;
+    window.addEventListener('pointermove', onMove, true);
+    window.addEventListener('pointerup', onUp, true);
+    window.addEventListener('pointercancel', onCancel, true);
+    window.addEventListener('keydown', onKey, true);
+    window.addEventListener('blur', onCancel);
+  };
 
   const handleScanConfig = async () => {
     setImportBusy(true);
@@ -1258,6 +1949,40 @@ export const HostsView: React.FC<HostsViewProps> = ({
     }
     return result;
   }, [groups]);
+
+  const groupChildrenSet = useMemo(() => {
+    const parents = new Set<string>();
+    for (const g of groups) {
+      if (g.parentGroupId) parents.add(g.parentGroupId);
+    }
+    return parents;
+  }, [groups]);
+
+  const visibleTreeGroups = useMemo(() => {
+    const out: Array<{ group: GroupRecord; depth: number; hasChildren: boolean }> = [];
+    const byId = new Map(groups.map((g) => [g.id, g]));
+    for (const entry of orderedGroups) {
+      let hidden = false;
+      let cur = entry.group.parentGroupId;
+      let guard = 0;
+      while (cur && guard < 20) {
+        if (collapsedGroupIds.has(cur)) {
+          hidden = true;
+          break;
+        }
+        cur = byId.get(cur)?.parentGroupId ?? null;
+        guard += 1;
+      }
+      if (!hidden) {
+        out.push({
+          ...entry,
+          hasChildren: groupChildrenSet.has(entry.group.id),
+        });
+      }
+    }
+    return out;
+  }, [orderedGroups, groups, collapsedGroupIds, groupChildrenSet]);
+
   const selectedGroupObj = useMemo(
     () => groups.find((g) => g.id === selectedGroupId) ?? null,
     [groups, selectedGroupId],
@@ -1291,24 +2016,82 @@ export const HostsView: React.FC<HostsViewProps> = ({
   }, [selectedHost?.id, groups, hosts, sshKeys, identities]);
 
   const hostRowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const modalOpenersRef = useRef({ openEditGroupModal, openEditHostModal });
+  modalOpenersRef.current = { openEditGroupModal, openEditHostModal };
 
-  // Keyboard navigation inside Hosts list (ArrowUp / ArrowDown / Enter to connect)
+  // Keyboard navigation inside Hosts list (↑↓ navigate, Enter connect, E edit, / or ⌘F search, ⌘C copy endpoint)
   useEffect(() => {
-    if (viewMode !== 'hosts' || hostModalOpen || groupModalOpen || chainsOpen || importOpen || termiusOpen || batchDeleteConfirmOpen) return;
+    if (
+      viewMode !== 'hosts' ||
+      hostModalOpen ||
+      groupModalOpen ||
+      chainsOpen ||
+      importOpen ||
+      termiusOpen ||
+      exportOpen ||
+      batchDeleteConfirmOpen
+    ) {
+      return;
+    }
     const onKey = (e: KeyboardEvent) => {
-      if (ignoreRowKey(e)) return;
       if (document.querySelector('.modal-backdrop')) return;
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName;
-      if (
+      const inTextInput =
         tag === 'INPUT' ||
         tag === 'TEXTAREA' ||
         tag === 'SELECT' ||
-        tag === 'BUTTON' ||
-        tag === 'A' ||
-        target?.closest?.('[role="listitem"], [role="tab"]') ||
-        target?.isContentEditable
+        Boolean(target?.isContentEditable);
+
+      // ⌘F / Ctrl+F focuses host search box directly
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+        return;
+      }
+
+      // ⌘C copies selected host endpoint when user has no active DOM text selection
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        !e.shiftKey &&
+        !e.altKey &&
+        e.key.toLowerCase() === 'c' &&
+        !inTextInput &&
+        selectedHost
       ) {
+        const domSel = window.getSelection()?.toString();
+        if (!domSel || domSel.length === 0) {
+          e.preventDefault();
+          void handleCopyHostEndpoint(selectedHost);
+        }
+        return;
+      }
+
+      if (ignoreRowKey(e)) return;
+      if (inTextInput || tag === 'BUTTON' || tag === 'A') return;
+
+      if (e.key === '/') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+        return;
+      }
+
+      if ((e.key === 'e' || e.key === 'E') && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        if (e.shiftKey && selectedGroupObj) {
+          e.preventDefault();
+          modalOpenersRef.current.openEditGroupModal(selectedGroupObj);
+          return;
+        }
+        if (selectedHost) {
+          e.preventDefault();
+          void modalOpenersRef.current.openEditHostModal(selectedHost);
+          return;
+        }
+      }
+
+      if (target?.closest?.('[role="listitem"], [role="tab"]')) {
         return;
       }
       if (filteredHosts.length === 0) return;
@@ -1334,13 +2117,16 @@ export const HostsView: React.FC<HostsViewProps> = ({
     viewMode,
     filteredHosts,
     selectedHost,
+    selectedGroupObj,
     hostModalOpen,
     groupModalOpen,
     chainsOpen,
     importOpen,
     termiusOpen,
+    exportOpen,
     batchDeleteConfirmOpen,
     onConnectHost,
+    handleCopyHostEndpoint,
   ]);
 
   // Suppress unused import warning on SshConnectRequest if needed
@@ -1387,6 +2173,14 @@ export const HostsView: React.FC<HostsViewProps> = ({
             >
               <FileSpreadsheet size={13} />
               <span>{t('hosts.importTermiusCsv')}</span>
+            </button>
+            <button
+              className="btn-secondary"
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+              onClick={() => void handleOpenExportModal()}
+            >
+              <Download size={13} />
+              <span>{t('hosts.exportHosts')}</span>
             </button>
             <button
               className="btn-secondary"
@@ -1900,7 +2694,8 @@ export const HostsView: React.FC<HostsViewProps> = ({
       <div className="hosts-layout hosts-master-detail">
         <div className="hosts-group-tree">
           <button
-            className={`tree-item ${selectedGroupId === 'ALL' ? 'active' : ''}`}
+            className={`tree-item ${selectedGroupId === 'ALL' ? 'active' : ''} ${dragOverGroupId === 'ROOT' ? 'is-drop-target' : ''}`}
+            data-group-drop-parent-id="ROOT"
             onClick={() => setSelectedGroupId('ALL')}
           >
             <span className="truncate">{t('hosts.allGroups')}</span>
@@ -1908,24 +2703,8 @@ export const HostsView: React.FC<HostsViewProps> = ({
           </button>
           <button
             className={`tree-item ${selectedGroupId === 'UNGROUPED' ? 'active' : ''} ${dragOverGroupId === 'UNGROUPED' ? 'is-drop-target' : ''}`}
+            data-host-drop-group-id="UNGROUPED"
             onClick={() => setSelectedGroupId('UNGROUPED')}
-            onDragOver={(e) => {
-              e.preventDefault();
-              setDragOverGroupId('UNGROUPED');
-            }}
-            onDragLeave={() => setDragOverGroupId((cur) => (cur === 'UNGROUPED' ? null : cur))}
-            onDrop={(e) => {
-              e.preventDefault();
-              setDragOverGroupId(null);
-              const raw = e.dataTransfer.getData('application/x-flip-host-ids');
-              if (!raw) return;
-              try {
-                const ids = JSON.parse(raw) as string[];
-                void handleMoveHostsToGroup(ids, null);
-              } catch {
-                // ignore
-              }
-            }}
           >
             <span className="truncate">{t('hosts.ungrouped')}</span>
             <span className="count-pill">{hosts.filter((h) => !h.groupId).length}</span>
@@ -1945,50 +2724,67 @@ export const HostsView: React.FC<HostsViewProps> = ({
             </button>
           </div>
 
-          {orderedGroups.map(({ group: g, depth }) => {
+          {visibleTreeGroups.map(({ group: g, depth, hasChildren }) => {
             const hasAuth = Boolean(
               g.sshConfig.username || g.hasPassword || g.sshConfig.sshKeyId || g.sshConfig.identityId,
             );
             const isActiveGroup = selectedGroupId === g.id;
+            const isCollapsed = collapsedGroupIds.has(g.id);
+            const counts = groupHostCounts.get(g.id) ?? { direct: 0, total: 0 };
             return (
               <div
                 key={g.id}
                 className={`tree-item-row ${isActiveGroup ? 'is-active' : ''} ${dragOverGroupId === g.id ? 'is-drop-target' : ''}`}
-                onDragOver={(e) => {
+                data-host-drop-group-id={g.id}
+                data-group-drop-parent-id={g.id}
+                onPointerDown={(e) => startGroupPointerDrag(e, g)}
+                onContextMenu={(e) => {
                   e.preventDefault();
-                  setDragOverGroupId(g.id);
-                }}
-                onDragLeave={() => setDragOverGroupId((cur) => (cur === g.id ? null : cur))}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  setDragOverGroupId(null);
-                  const raw = e.dataTransfer.getData('application/x-flip-host-ids');
-                  if (!raw) return;
-                  try {
-                    const ids = JSON.parse(raw) as string[];
-                    void handleMoveHostsToGroup(ids, g.id);
-                  } catch {
-                    // ignore
-                  }
+                  setContextMenu(null);
+                  setSelectedGroupId(g.id);
+                  const menuW = 248;
+                  const menuH = 420;
+                  const x = Math.min(e.clientX, window.innerWidth - menuW - 8);
+                  const y = Math.min(e.clientY, window.innerHeight - menuH - 8);
+                  setGroupContextMenu({
+                    group: g,
+                    x: Math.max(8, x),
+                    y: Math.max(8, y),
+                    subpanel: 'none',
+                  });
                 }}
               >
+                {hasChildren && (
+                  <button
+                    type="button"
+                    className="tree-collapse-btn"
+                    style={{ marginLeft: 4 + depth * 12 }}
+                    aria-label={isCollapsed ? `Expand ${g.label}` : `Collapse ${g.label}`}
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      handleToggleGroupCollapsed(g.id);
+                    }}
+                  >
+                    {isCollapsed ? <ChevronRight size={11} /> : <ChevronDown size={11} />}
+                  </button>
+                )}
                 <button
                   className={`tree-item ${isActiveGroup ? 'active' : ''}`}
-                  style={{ paddingLeft: 9 + depth * 12 }}
-                  onClick={() => setSelectedGroupId(g.id)}
+                  style={{ paddingLeft: hasChildren ? 4 : 18 + depth * 12 }}
+                  onClick={() => {
+                    if (Date.now() < suppressNextRowClickRef.current) return;
+                    setSelectedGroupId(g.id);
+                  }}
                   onDoubleClick={() => openEditGroupModal(g)}
                 >
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
                     {g.effectiveEnvironment && g.effectiveEnvironment !== 'unknown' && (
                       <span
                         className={`env-dot env-dot-${g.effectiveEnvironment}`}
                         title={g.effectiveEnvironment.toUpperCase()}
                       />
                     )}
-                    <span className="truncate">
-                      {depth > 0 ? '↳ ' : ''}
-                      {g.label}
-                    </span>
+                    <span className="truncate">{g.label}</span>
                     {g.effectiveProtectionMode && g.effectiveProtectionMode !== 'standard' && (
                       <span
                         className={`mini-tag ${g.effectiveProtectionMode === 'strict_readonly' ? 'text-danger' : ''}`}
@@ -2010,11 +2806,27 @@ export const HostsView: React.FC<HostsViewProps> = ({
                       />
                     )}
                   </span>
-                  <span className="count-pill">
-                    {hosts.filter((h) => h.groupId === g.id).length}
+                  <span
+                    className="count-pill"
+                    title={
+                      counts.total !== counts.direct
+                        ? `${counts.direct} direct / ${counts.total} total`
+                        : undefined
+                    }
+                  >
+                    {counts.total}
                   </span>
                 </button>
                 <div className="tree-row-actions">
+                  {counts.total > 0 && (
+                    <button
+                      className="icon-btn"
+                      title={`${t('hosts.quickConnectGroup')} (${counts.total})`}
+                      onClick={() => handleConnectGroup(g, 'grid', true)}
+                    >
+                      <Zap size={11} />
+                    </button>
+                  )}
                   <button
                     className="icon-btn"
                     title={t('knowledge.btn')}
@@ -2047,14 +2859,57 @@ export const HostsView: React.FC<HostsViewProps> = ({
 
         <div className="hosts-list-panel">
           <div className="filter-bar">
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <div className="settings-search-box" style={{ height: 34, flex: 1 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              <div className="settings-search-box" style={{ height: 34, flex: '1 1 180px' }}>
                 <Search size={13} strokeWidth={1.7} />
                 <input
+                  ref={searchInputRef}
                   value={search}
                   placeholder={t('hosts.searchPlaceholder')}
                   onChange={(e) => setSearch(e.target.value)}
                 />
+              </div>
+              <select
+                className="ui-select"
+                style={{ height: 34, fontSize: 12 }}
+                aria-label="Sort hosts"
+                value={sortMode}
+                onChange={(e) => setSortMode(e.target.value as HostSortMode)}
+              >
+                <option value="favorite_recent">{t('hosts.sortFavoriteRecent')}</option>
+                <option value="recent">{t('hosts.sortRecent')}</option>
+                <option value="name">{t('hosts.sortName')}</option>
+                <option value="env">{t('hosts.sortEnv')}</option>
+                <option value="address">{t('hosts.sortAddress')}</option>
+              </select>
+              <button
+                type="button"
+                className="btn-secondary btn-xs"
+                style={{ height: 34, whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                disabled={probingHosts || filteredHosts.length === 0}
+                title={t('hosts.probeReachability')}
+                onClick={() => void handleProbeVisibleHosts()}
+              >
+                <Activity size={12} />
+                <span>{probingHosts ? t('hosts.probing') : t('hosts.probeReachability')}</span>
+              </button>
+              <div className="hosts-density-toggle" role="group" aria-label="View layout">
+                <button
+                  type="button"
+                  className={`icon-btn ${listDensity === 'list' ? 'active' : ''}`}
+                  title={t('hosts.viewList')}
+                  onClick={() => setListDensity('list')}
+                >
+                  <List size={13} />
+                </button>
+                <button
+                  type="button"
+                  className={`icon-btn ${listDensity === 'cards' ? 'active' : ''}`}
+                  title={t('hosts.viewCards')}
+                  onClick={() => setListDensity('cards')}
+                >
+                  <LayoutGrid size={13} />
+                </button>
               </div>
               <button
                 type="button"
@@ -2064,6 +2919,9 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   if (selectMode || checkedHostIds.size > 0) {
                     setSelectMode(false);
                     setCheckedHostIds(new Set());
+                    setBatchTagsOpen(false);
+                    setBatchGovOpen(false);
+                    setBatchSshOpen(false);
                   } else {
                     setSelectMode(true);
                   }
@@ -2074,6 +2932,37 @@ export const HostsView: React.FC<HostsViewProps> = ({
               </button>
               {selectedGroupObj && (
                 <>
+                  <button
+                    type="button"
+                    className="btn-primary btn-xs"
+                    style={{ height: 34, whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                    disabled={
+                      getGroupMemberHosts(hosts, groups, selectedGroupObj.id, includeSubgroups)
+                        .length === 0
+                    }
+                    onClick={() => handleConnectGroup(selectedGroupObj, 'grid', includeSubgroups)}
+                  >
+                    <Zap size={12} />
+                    <span>
+                      {t('hosts.quickConnectGroup')} (
+                      {
+                        getGroupMemberHosts(hosts, groups, selectedGroupObj.id, includeSubgroups)
+                          .length
+                      }
+                      )
+                    </span>
+                  </button>
+                  {onOpenInCluster && (
+                    <button
+                      type="button"
+                      className="btn-secondary btn-xs"
+                      style={{ height: 34, whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                      onClick={() => onOpenInCluster({ groupId: selectedGroupObj.id })}
+                    >
+                      <Play size={11} />
+                      <span>{t('hosts.openInCluster')}</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="btn-secondary btn-xs"
@@ -2103,6 +2992,39 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 </>
               )}
             </div>
+
+            <div className="tag-filter-row" style={{ alignItems: 'center' }}>
+              {(
+                [
+                  ['all', t('hosts.filterAll')],
+                  ['favorite', `★ ${t('hosts.filterFavorite')} (${favoriteHostCount})`],
+                  ['connected', `● ${t('hosts.filterConnected')} (${activeHostIdSet.size})`],
+                  ['prod', 'PROD'],
+                  ['staging', 'STAGING'],
+                  ['dev', 'DEV'],
+                ] as Array<[HostQuickFilter, string]>
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  className={`tag-chip ${quickFilter === key ? 'active' : ''} ${key === 'prod' ? 'is-env-prod' : ''}`}
+                  onClick={() => setQuickFilter(quickFilter === key && key !== 'all' ? 'all' : key)}
+                >
+                  {label}
+                </button>
+              ))}
+              {selectedGroupObj && groupChildrenSet.has(selectedGroupObj.id) && (
+                <label className="checkbox-inline hosts-subgroups-toggle">
+                  <input
+                    type="checkbox"
+                    checked={includeSubgroups}
+                    onChange={(e) => setIncludeSubgroups(e.target.checked)}
+                  />
+                  <span>{t('hosts.includeSubgroups')}</span>
+                </label>
+              )}
+            </div>
+
             {allTags.length > 0 && (
               <div className="tag-filter-row">
                 <button
@@ -2144,6 +3066,58 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   </span>
                 </label>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  {onConnectHostsLayout && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn-primary btn-xs"
+                        disabled={checkedHostIds.size === 0}
+                        onClick={() => {
+                          const selectedList = filteredHosts.filter((h) =>
+                            checkedHostIds.has(h.id),
+                          );
+                          const allSelected =
+                            selectedList.length > 0
+                              ? selectedList
+                              : hosts.filter((h) => checkedHostIds.has(h.id));
+                          onConnectHostsLayout(allSelected, {
+                            layout: 'grid',
+                            title: `${allSelected.length} hosts`,
+                          });
+                        }}
+                      >
+                        <Zap size={11} style={{ verticalAlign: -2, marginRight: 3 }} />
+                        {t('hosts.batchConnectSplit')}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-secondary btn-xs"
+                        disabled={checkedHostIds.size === 0}
+                        onClick={() => {
+                          const selectedList = hosts.filter((h) => checkedHostIds.has(h.id));
+                          onConnectHostsLayout(selectedList, {
+                            layout: 'tabs',
+                            title: `${selectedList.length} hosts`,
+                          });
+                        }}
+                      >
+                        {t('hosts.batchConnectTabs')}
+                      </button>
+                    </>
+                  )}
+                  {onOpenInCluster && (
+                    <button
+                      type="button"
+                      className="btn-secondary btn-xs"
+                      disabled={checkedHostIds.size === 0}
+                      onClick={() =>
+                        onOpenInCluster({ hostIds: Array.from(checkedHostIds) })
+                      }
+                    >
+                      <Play size={11} style={{ verticalAlign: -2, marginRight: 3 }} />
+                      {t('hosts.openInCluster')}
+                    </button>
+                  )}
                   <select
                     className="ui-select"
                     style={{ height: 26, fontSize: 12 }}
@@ -2170,22 +3144,36 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   </select>
                   <button
                     type="button"
-                    className="btn-secondary btn-xs"
+                    className={`btn-secondary btn-xs ${batchSshOpen ? 'active' : ''}`}
+                    disabled={checkedHostIds.size === 0}
+                    onClick={() => {
+                      setBatchSshOpen((v) => !v);
+                      setBatchTagsOpen(false);
+                      setBatchGovOpen(false);
+                    }}
+                  >
+                    {t('hosts.batchSsh')}
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn-secondary btn-xs ${batchTagsOpen ? 'active' : ''}`}
                     disabled={checkedHostIds.size === 0}
                     onClick={() => {
                       setBatchTagsOpen((v) => !v);
                       setBatchGovOpen(false);
+                      setBatchSshOpen(false);
                     }}
                   >
                     {t('hosts.batchTags')}
                   </button>
                   <button
                     type="button"
-                    className="btn-secondary btn-xs"
+                    className={`btn-secondary btn-xs ${batchGovOpen ? 'active' : ''}`}
                     disabled={checkedHostIds.size === 0}
                     onClick={() => {
                       setBatchGovOpen((v) => !v);
                       setBatchTagsOpen(false);
+                      setBatchSshOpen(false);
                     }}
                   >
                     {t('hosts.batchGov')}
@@ -2207,11 +3195,181 @@ export const HostsView: React.FC<HostsViewProps> = ({
                       setCheckedHostIds(new Set());
                       setBatchTagsOpen(false);
                       setBatchGovOpen(false);
+                      setBatchSshOpen(false);
                     }}
                   >
                     {t('sftp.clearSelection')}
                   </button>
                 </div>
+              </div>
+            )}
+            {batchSshOpen && checkedHostIds.size > 0 && (
+              <div className="hosts-batch-bar hosts-batch-ssh-grid">
+                <input
+                  type="number"
+                  min={1}
+                  max={65535}
+                  style={{ height: 26, fontSize: 12, width: 92 }}
+                  placeholder={`${t('hosts.port')} (keep)`}
+                  value={batchSshPort}
+                  onChange={(e) => setBatchSshPort(e.target.value)}
+                />
+                <div className="batch-ssh-field">
+                  <select
+                    className="ui-select"
+                    style={{ height: 26, fontSize: 12 }}
+                    value={batchSshUserMode}
+                    onChange={(e) =>
+                      setBatchSshUserMode(e.target.value as 'keep' | 'set' | 'clear')
+                    }
+                  >
+                    <option value="keep">
+                      {t('hosts.username')}: {t('hosts.batchSshKeep')}
+                    </option>
+                    <option value="set">{t('hosts.username')}: Set…</option>
+                    <option value="clear">
+                      {t('hosts.username')}: {t('hosts.batchSshClear')}
+                    </option>
+                  </select>
+                  {batchSshUserMode === 'set' && (
+                    <input
+                      style={{ height: 26, fontSize: 12, width: 110 }}
+                      placeholder="root"
+                      value={batchSshUser}
+                      onChange={(e) => setBatchSshUser(e.target.value)}
+                    />
+                  )}
+                </div>
+                <div className="batch-ssh-field">
+                  <select
+                    className="ui-select"
+                    style={{ height: 26, fontSize: 12 }}
+                    value={batchSshKeyMode}
+                    onChange={(e) =>
+                      setBatchSshKeyMode(e.target.value as 'keep' | 'set' | 'clear')
+                    }
+                  >
+                    <option value="keep">
+                      {t('hosts.sshKey')}: {t('hosts.batchSshKeep')}
+                    </option>
+                    <option value="set">{t('hosts.sshKey')}: Set…</option>
+                    <option value="clear">
+                      {t('hosts.sshKey')}: {t('hosts.batchSshClear')}
+                    </option>
+                  </select>
+                  {batchSshKeyMode === 'set' && (
+                    <select
+                      className="ui-select"
+                      style={{ height: 26, fontSize: 12 }}
+                      value={batchSshKeyId}
+                      onChange={(e) => setBatchSshKeyId(e.target.value)}
+                    >
+                      <option value="">—</option>
+                      {sshKeys.map((k) => (
+                        <option key={k.id} value={k.id}>
+                          {k.label}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+                <div className="batch-ssh-field">
+                  <select
+                    className="ui-select"
+                    style={{ height: 26, fontSize: 12 }}
+                    value={batchSshIdentityMode}
+                    onChange={(e) =>
+                      setBatchSshIdentityMode(e.target.value as 'keep' | 'set' | 'clear')
+                    }
+                  >
+                    <option value="keep">
+                      {t('hosts.identity')}: {t('hosts.batchSshKeep')}
+                    </option>
+                    <option value="set">{t('hosts.identity')}: Set…</option>
+                    <option value="clear">
+                      {t('hosts.identity')}: {t('hosts.batchSshClear')}
+                    </option>
+                  </select>
+                  {batchSshIdentityMode === 'set' && (
+                    <select
+                      className="ui-select"
+                      style={{ height: 26, fontSize: 12 }}
+                      value={batchSshIdentityId}
+                      onChange={(e) => setBatchSshIdentityId(e.target.value)}
+                    >
+                      <option value="">—</option>
+                      {identities.map((id) => (
+                        <option key={id.id} value={id.id}>
+                          {id.label}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+                <div className="batch-ssh-field">
+                  <select
+                    className="ui-select"
+                    style={{ height: 26, fontSize: 12 }}
+                    value={batchSshChainMode}
+                    onChange={(e) =>
+                      setBatchSshChainMode(e.target.value as 'keep' | 'set' | 'clear')
+                    }
+                  >
+                    <option value="keep">
+                      {t('hosts.jumpChain')}: {t('hosts.batchSshKeep')}
+                    </option>
+                    <option value="set">{t('hosts.jumpChain')}: Set…</option>
+                    <option value="clear">
+                      {t('hosts.jumpChain')}: {t('hosts.batchSshClear')}
+                    </option>
+                  </select>
+                  {batchSshChainMode === 'set' && (
+                    <select
+                      className="ui-select"
+                      style={{ height: 26, fontSize: 12 }}
+                      value={batchSshChainId}
+                      onChange={(e) => setBatchSshChainId(e.target.value)}
+                    >
+                      <option value="">—</option>
+                      {hostChains.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.label}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+                <div className="batch-ssh-field">
+                  <select
+                    className="ui-select"
+                    style={{ height: 26, fontSize: 12 }}
+                    value={batchSshKeepaliveMode}
+                    onChange={(e) =>
+                      setBatchSshKeepaliveMode(e.target.value as 'keep' | 'set' | 'clear')
+                    }
+                  >
+                    <option value="keep">Keepalive: {t('hosts.batchSshKeep')}</option>
+                    <option value="set">Keepalive: Set…</option>
+                    <option value="clear">Keepalive: {t('hosts.batchSshClear')}</option>
+                  </select>
+                  {batchSshKeepaliveMode === 'set' && (
+                    <input
+                      type="number"
+                      min={0}
+                      max={600}
+                      style={{ height: 26, fontSize: 12, width: 68 }}
+                      value={batchSshKeepalive}
+                      onChange={(e) => setBatchSshKeepalive(e.target.value)}
+                    />
+                  )}
+                </div>
+                <button
+                  type="button"
+                  className="btn-primary btn-xs"
+                  onClick={() => void handleApplyBatchSsh()}
+                >
+                  {t('hosts.batchApply')}
+                </button>
               </div>
             )}
             {batchTagsOpen && checkedHostIds.size > 0 && (
@@ -2282,7 +3440,10 @@ export const HostsView: React.FC<HostsViewProps> = ({
           {filteredHosts.length === 0 ? (
             <div className="empty-state muted-text">{t('hosts.empty')}</div>
           ) : (
-            <div className="host-rows-list" role="list">
+            <div
+              className={`host-rows-list ${listDensity === 'cards' ? 'is-cards' : ''}`}
+              role="list"
+            >
               {filteredHosts.map((h, hostIdx) => {
                 const env = inferHostEnv(h);
                 const isSel = selectedHost?.id === h.id;
@@ -2290,6 +3451,8 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 const chain = h.sshConfig.hostChainId
                   ? chainMap.get(h.sshConfig.hostChainId)
                   : undefined;
+                const liveSessions = activeSessionsByHost.get(h.id) ?? [];
+                const probe = probeResults[h.id];
                 return (
                   <div
                     key={h.id}
@@ -2299,21 +3462,30 @@ export const HostsView: React.FC<HostsViewProps> = ({
                     }}
                     role="listitem"
                     tabIndex={isSel || (!selectedHost && hostIdx === 0) ? 0 : -1}
-                    draggable
                     className={`host-row-item ${isSel ? 'is-selected' : ''} ${isChecked ? 'is-checked' : ''}`}
-                    onDragStart={(e) => {
-                      const ids =
-                        isChecked && checkedHostIds.size > 0
-                          ? Array.from(checkedHostIds)
-                          : [h.id];
-                      e.dataTransfer.setData('application/x-flip-host-ids', JSON.stringify(ids));
-                      e.dataTransfer.effectAllowed = 'move';
-                    }}
+                    onPointerDown={(e) => startHostPointerDrag(e, h)}
                     onClick={(e) => {
-                      if (e.metaKey || e.ctrlKey || selectMode) {
+                      if (Date.now() < suppressNextRowClickRef.current) return;
+                      if (e.shiftKey) {
+                        const rangeIds = selectHostRange(
+                          filteredHosts.map((item) => item.id),
+                          lastClickedHostIdRef.current ?? selectedHostId,
+                          h.id,
+                        );
+                        setCheckedHostIds((prev) => {
+                          const next = new Set(prev);
+                          for (const rid of rangeIds) next.add(rid);
+                          return next;
+                        });
+                        setSelectedHostId(h.id);
+                        lastClickedHostIdRef.current = h.id;
+                      } else if (e.metaKey || e.ctrlKey || selectMode) {
                         toggleHostChecked(h.id);
+                        setSelectedHostId(h.id);
+                        lastClickedHostIdRef.current = h.id;
                       } else {
                         setSelectedHostId(h.id);
+                        lastClickedHostIdRef.current = h.id;
                       }
                     }}
                     onDoubleClick={() => {
@@ -2348,13 +3520,17 @@ export const HostsView: React.FC<HostsViewProps> = ({
                         } else {
                           setSelectedHostId(h.id);
                         }
+                      } else if ((e.key === 'e' || e.key === 'E') && !e.shiftKey) {
+                        e.preventDefault();
+                        void openEditHostModal(h);
                       }
                     }}
                     onContextMenu={(e) => {
                       e.preventDefault();
+                      setGroupContextMenu(null);
                       setSelectedHostId(h.id);
-                      const menuW = 210;
-                      const menuH = 260;
+                      const menuW = 228;
+                      const menuH = 380;
                       const x = Math.min(e.clientX, window.innerWidth - menuW - 8);
                       const y = Math.min(e.clientY, window.innerHeight - menuH - 8);
                       setContextMenu({ host: h, x: Math.max(8, x), y: Math.max(8, y) });
@@ -2389,6 +3565,40 @@ export const HostsView: React.FC<HostsViewProps> = ({
                       <div className="host-row-text">
                         <div className="host-row-title">
                           <strong className="truncate">{h.label}</strong>
+                          {liveSessions.length > 0 && (
+                            <button
+                              type="button"
+                              className="host-live-pill"
+                              title={t('hosts.focusActiveSession')}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onFocusSession?.(liveSessions[0].sessionId);
+                              }}
+                            >
+                              ● {t('hosts.activeSessionsBadge')}
+                              {liveSessions.length > 1 ? ` ×${liveSessions.length}` : ''}
+                            </button>
+                          )}
+                          {probe && (
+                            <span
+                              className={`host-probe-pill ${
+                                probe.reachable
+                                  ? (probe.latencyMs ?? 0) > 150
+                                    ? 'is-slow'
+                                    : 'is-ok'
+                                  : 'is-fail'
+                              }`}
+                              title={[
+                                probe.via ? `via ${probe.via}` : '',
+                                probe.sshBanner ?? '',
+                                probe.error ?? '',
+                              ]
+                                .filter(Boolean)
+                                .join(' · ')}
+                            >
+                              {probe.reachable ? `${probe.latencyMs ?? 1}ms` : '✕'}
+                            </span>
+                          )}
                           {env === 'prod' && <span className="tab-prod-badge">PROD</span>}
                           {h.owner && <span className="mini-tag">{h.owner}</span>}
                           {h.effectiveProtectionMode === 'strict_readonly' && (
@@ -2401,9 +3611,12 @@ export const HostsView: React.FC<HostsViewProps> = ({
                               {t('protect.badgeGuarded')}
                             </span>
                           )}
-                          {selectedGroupId === 'ALL' && h.groupId && groupMap.get(h.groupId) && (
-                            <span className="mini-tag">{groupMap.get(h.groupId)}</span>
-                          )}
+                          {(selectedGroupId === 'ALL' || includeSubgroups) &&
+                            h.groupId &&
+                            h.groupId !== selectedGroupId &&
+                            groupMap.get(h.groupId) && (
+                              <span className="mini-tag">{groupMap.get(h.groupId)}</span>
+                            )}
                           {chain && (
                             <span className="mini-tag">Jump ×{chain.hopHostIds.length}</span>
                           )}
@@ -2431,6 +3644,19 @@ export const HostsView: React.FC<HostsViewProps> = ({
                       >
                         {t('hosts.connect')}
                       </button>
+                      {onOpenHostInSplit && (
+                        <button
+                          type="button"
+                          className="btn-secondary btn-xs"
+                          title={t('hosts.openInSplitRight')}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onOpenHostInSplit(h, 'horizontal');
+                          }}
+                        >
+                          <Columns2 size={11} />
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="btn-secondary btn-xs"
@@ -2523,6 +3749,84 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   </button>
                 )}
               </div>
+
+              {(activeSessionsByHost.get(selectedHost.id)?.length ?? 0) > 0 && (
+                <button
+                  type="button"
+                  className="btn-secondary btn-xs hosts-inspector-live-btn"
+                  onClick={() => {
+                    const first = activeSessionsByHost.get(selectedHost.id)?.[0];
+                    if (first) onFocusSession?.(first.sessionId);
+                  }}
+                >
+                  <span>● {t('hosts.focusActiveSession')}</span>
+                  <span className="mono-xs muted-text">
+                    ({activeSessionsByHost.get(selectedHost.id)?.length})
+                  </span>
+                </button>
+              )}
+
+              <div className="inspector-quick-tools">
+                {onOpenHostInSplit && (
+                  <>
+                    <button
+                      type="button"
+                      className="btn-ghost btn-xs"
+                      title={t('hosts.openInSplitRight')}
+                      onClick={() => onOpenHostInSplit(selectedHost, 'horizontal')}
+                    >
+                      <Columns2 size={11} />
+                      <span>Split →</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost btn-xs"
+                      title={t('hosts.openInSplitDown')}
+                      onClick={() => onOpenHostInSplit(selectedHost, 'vertical')}
+                    >
+                      <Rows2 size={11} />
+                      <span>Split ↓</span>
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  className="btn-ghost btn-xs"
+                  disabled={inspectorTesting}
+                  onClick={() => void handleTestInspectorHost(selectedHost)}
+                >
+                  <Activity size={11} />
+                  <span>
+                    {inspectorTesting ? t('hosts.testingConnection') : t('hosts.testConnection')}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost btn-xs"
+                  onClick={() => void handleCopyHostEndpoint(selectedHost)}
+                >
+                  <Copy size={11} />
+                  <span>{t('hosts.copyEndpoint')}</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost btn-xs"
+                  onClick={() => void handleCopyHostSshCommand(selectedHost)}
+                >
+                  <Terminal size={11} />
+                  <span>{t('hosts.copySshCommand')}</span>
+                </button>
+              </div>
+
+              {inspectorTestResult && inspectorTestResult.hostId === selectedHost.id && (
+                <div
+                  className={inspectorTestResult.result.ok ? 'ok-box mono-xs' : 'err-box mono-xs'}
+                  style={{ padding: '6px 9px', wordBreak: 'break-word' }}
+                >
+                  {inspectorTestResult.result.ok ? '✓ ' : '✕ '}
+                  {inspectorTestResult.result.detail}
+                </div>
+              )}
 
               {(() => {
                 const chainId = inspectorConfig?.hostChainId ?? selectedHost.sshConfig.hostChainId;
@@ -3429,8 +4733,33 @@ export const HostsView: React.FC<HostsViewProps> = ({
                     </span>
                   </label>
                 </div>
+                {hostModalTestResult && (
+                  <div
+                    className={hostModalTestResult.ok ? 'ok-box mono-xs' : 'err-box mono-xs'}
+                    style={{ marginTop: 8, padding: '7px 10px', wordBreak: 'break-word' }}
+                  >
+                    {hostModalTestResult.ok ? '✓ ' : '✕ '}
+                    {hostModalTestResult.detail}
+                  </div>
+                )}
               </div>
               <div className="modal-footer">
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ marginRight: 'auto', display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                  disabled={hostModalTesting || !hAddress.trim()}
+                  onClick={() => void handleTestModalHost()}
+                >
+                  <Activity size={13} />
+                  <span>
+                    {hostModalTesting
+                      ? t('hosts.testingConnection')
+                      : editingHostId && !isHostDirty
+                        ? t('hosts.testConnectionAuth')
+                        : t('hosts.testConnection')}
+                  </span>
+                </button>
                 <button
                   type="button"
                   className="btn-ghost"
@@ -4447,6 +5776,21 @@ export const HostsView: React.FC<HostsViewProps> = ({
           className="context-menu-popover anim-popover"
           style={{ left: retainedContextMenu.x, top: retainedContextMenu.y }}
         >
+          {(activeSessionsByHost.get(retainedContextMenu.host.id)?.length ?? 0) > 0 && (
+            <button
+              type="button"
+              className="context-menu-item"
+              style={{ color: 'var(--ui-ok, #3fb950)' }}
+              onClick={() => {
+                const live = activeSessionsByHost.get(retainedContextMenu.host.id)?.[0];
+                setContextMenu(null);
+                if (live) onFocusSession?.(live.sessionId);
+              }}
+            >
+              <Zap size={13} />
+              <span>{t('hosts.focusActiveSession')}</span>
+            </button>
+          )}
           <button
             type="button"
             className="context-menu-item"
@@ -4459,6 +5803,34 @@ export const HostsView: React.FC<HostsViewProps> = ({
             <Terminal size={13} />
             <span>{t('hosts.connect')}</span>
           </button>
+          {onOpenHostInSplit && (
+            <>
+              <button
+                type="button"
+                className="context-menu-item"
+                onClick={() => {
+                  const target = retainedContextMenu.host;
+                  setContextMenu(null);
+                  onOpenHostInSplit(target, 'horizontal');
+                }}
+              >
+                <Columns2 size={13} />
+                <span>{t('hosts.openInSplitRight')}</span>
+              </button>
+              <button
+                type="button"
+                className="context-menu-item"
+                onClick={() => {
+                  const target = retainedContextMenu.host;
+                  setContextMenu(null);
+                  onOpenHostInSplit(target, 'vertical');
+                }}
+              >
+                <Rows2 size={13} />
+                <span>{t('hosts.openInSplitDown')}</span>
+              </button>
+            </>
+          )}
           <button
             type="button"
             className="context-menu-item"
@@ -4492,11 +5864,49 @@ export const HostsView: React.FC<HostsViewProps> = ({
             onClick={() => {
               const target = retainedContextMenu.host;
               setContextMenu(null);
+              void handleTestInspectorHost(target);
+            }}
+          >
+            <Activity size={13} />
+            <span>{t('hosts.testConnection')}</span>
+          </button>
+          <button
+            type="button"
+            className="context-menu-item"
+            onClick={() => {
+              const target = retainedContextMenu.host;
+              setContextMenu(null);
+              void handleCopyHostEndpoint(target);
+            }}
+          >
+            <Copy size={13} />
+            <span>{t('hosts.copyEndpoint')}</span>
+          </button>
+          <button
+            type="button"
+            className="context-menu-item"
+            onClick={() => {
+              const target = retainedContextMenu.host;
+              setContextMenu(null);
+              void handleCopyHostSshCommand(target);
+            }}
+          >
+            <Terminal size={13} />
+            <span>{t('hosts.copySshCommand')}</span>
+          </button>
+          <div className="context-menu-sep" />
+          <button
+            type="button"
+            className="context-menu-item"
+            onClick={() => {
+              const target = retainedContextMenu.host;
+              setContextMenu(null);
               void openEditHostModal(target);
             }}
           >
             <Edit3 size={13} />
             <span>{t('hosts.edit')}</span>
+            <kbd className="ctx-kbd">E</kbd>
           </button>
           <button
             type="button"
@@ -4553,6 +5963,372 @@ export const HostsView: React.FC<HostsViewProps> = ({
           </button>
         </Drawer>
       )}
+
+      {/* Floating Right-Click Context Menu on Group Tree Items (Termius-style + Split Layouts) */}
+      {groupCtxMenuPresence.mounted && retainedGroupContextMenu && (() => {
+        const g = retainedGroupContextMenu.group;
+        const memberCount = getGroupMemberHosts(hosts, groups, g.id, includeSubgroups).length;
+        return (
+          <Drawer
+            open={Boolean(groupContextMenu)}
+            externalPhase={groupCtxMenuPresence.phase}
+            onClose={() => setGroupContextMenu(null)}
+            modal={false}
+            closeOnClickOutside
+            autoFocus={false}
+            restoreFocus={false}
+            ariaLabel={g.label}
+            className="context-menu-popover context-menu-group-popover anim-popover"
+            style={{ left: retainedGroupContextMenu.x, top: retainedGroupContextMenu.y }}
+          >
+            <button
+              type="button"
+              className="context-menu-item is-primary-item"
+              disabled={memberCount === 0}
+              onClick={() => {
+                setGroupContextMenu(null);
+                handleConnectGroup(g, 'grid', includeSubgroups);
+              }}
+            >
+              <Zap size={13} />
+              <span>
+                {t('hosts.quickConnectGroup')} ({memberCount})
+              </span>
+            </button>
+            <div className="group-ctx-layout-row">
+              <button
+                type="button"
+                className="btn-ghost btn-xs"
+                disabled={memberCount === 0}
+                onClick={() => {
+                  setGroupContextMenu(null);
+                  handleConnectGroup(g, 'grid', includeSubgroups);
+                }}
+              >
+                <LayoutGrid size={11} />
+                <span>{t('hosts.connectGrid')}</span>
+              </button>
+              <button
+                type="button"
+                className="btn-ghost btn-xs"
+                disabled={memberCount === 0}
+                onClick={() => {
+                  setGroupContextMenu(null);
+                  handleConnectGroup(g, 'horizontal', includeSubgroups);
+                }}
+              >
+                <Columns2 size={11} />
+                <span>{t('hosts.connectHorizontal')}</span>
+              </button>
+              <button
+                type="button"
+                className="btn-ghost btn-xs"
+                disabled={memberCount === 0}
+                onClick={() => {
+                  setGroupContextMenu(null);
+                  handleConnectGroup(g, 'vertical', includeSubgroups);
+                }}
+              >
+                <Rows2 size={11} />
+                <span>{t('hosts.connectVertical')}</span>
+              </button>
+              <button
+                type="button"
+                className="btn-ghost btn-xs"
+                disabled={memberCount === 0}
+                onClick={() => {
+                  setGroupContextMenu(null);
+                  handleConnectGroup(g, 'tabs', includeSubgroups);
+                }}
+              >
+                <Terminal size={11} />
+                <span>{t('hosts.connectTabs')}</span>
+              </button>
+            </div>
+            <div className="context-menu-sep" />
+            <button
+              type="button"
+              className="context-menu-item"
+              onClick={() => {
+                setGroupContextMenu(null);
+                openEditGroupModal(g);
+              }}
+            >
+              <Edit3 size={13} />
+              <span>{t('hosts.editGroup')}</span>
+              <kbd className="ctx-kbd">⇧E</kbd>
+            </button>
+            <button
+              type="button"
+              className="context-menu-item"
+              onClick={() => {
+                setGroupContextMenu(null);
+                openNewGroupModal(g.id);
+              }}
+            >
+              <FolderPlus size={13} />
+              <span>{t('hosts.newSubgroup')}</span>
+            </button>
+            {onOpenInCluster && (
+              <button
+                type="button"
+                className="context-menu-item"
+                disabled={memberCount === 0}
+                onClick={() => {
+                  setGroupContextMenu(null);
+                  onOpenInCluster({ groupId: g.id });
+                }}
+              >
+                <Play size={13} />
+                <span>{t('hosts.openInCluster')}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="context-menu-item"
+              onClick={() => {
+                setGroupContextMenu(null);
+                setKnowledgeTarget({ scopeType: 'group', scopeId: g.id, label: g.label });
+              }}
+            >
+              <BookOpen size={13} />
+              <span>{t('knowledge.btn')}</span>
+            </button>
+            <div className="context-menu-sep" />
+            <button
+              type="button"
+              className="context-menu-item"
+              onClick={() =>
+                setGroupContextMenu((cur) =>
+                  cur
+                    ? { ...cur, subpanel: cur.subpanel === 'move' ? 'none' : 'move' }
+                    : null,
+                )
+              }
+            >
+              <FolderInput size={13} />
+              <span style={{ flex: 1 }}>{t('hosts.moveGroupTo')}</span>
+              <ChevronRight size={12} />
+            </button>
+            {retainedGroupContextMenu.subpanel === 'move' && (
+              <div className="context-menu-group-scroll">
+                <button
+                  type="button"
+                  className={`context-menu-item ${!g.parentGroupId ? 'is-current' : ''}`}
+                  onClick={() => void handleMoveGroup(g.id, null)}
+                >
+                  <span>{t('hosts.rootLevel')}</span>
+                </button>
+                {orderedGroups
+                  .filter(({ group: target }) => !isGroupSelfOrDescendant(groups, target.id, g.id))
+                  .map(({ group: target, depth }) => (
+                    <button
+                      key={target.id}
+                      type="button"
+                      className={`context-menu-item ${g.parentGroupId === target.id ? 'is-current' : ''}`}
+                      style={{ paddingLeft: 14 + depth * 10 }}
+                      onClick={() => void handleMoveGroup(g.id, target.id)}
+                    >
+                      <span className="truncate">
+                        {depth > 0 ? '↳ ' : ''}
+                        {target.label}
+                      </span>
+                    </button>
+                  ))}
+              </div>
+            )}
+            <button
+              type="button"
+              className="context-menu-item"
+              onClick={() =>
+                setGroupContextMenu((cur) =>
+                  cur
+                    ? { ...cur, subpanel: cur.subpanel === 'copy' ? 'none' : 'copy' }
+                    : null,
+                )
+              }
+            >
+              <Copy size={13} />
+              <span style={{ flex: 1 }}>{t('hosts.copyGroupTo')}</span>
+              <ChevronRight size={12} />
+            </button>
+            {retainedGroupContextMenu.subpanel === 'copy' && (
+              <div className="group-ctx-copy-box">
+                <label className="checkbox-inline" style={{ fontSize: 11.5 }}>
+                  <input
+                    type="checkbox"
+                    checked={cloneIncludeHosts}
+                    onChange={(e) => setCloneIncludeHosts(e.target.checked)}
+                  />
+                  <span>{t('hosts.copyGroupWithHosts')}</span>
+                </label>
+                <label className="checkbox-inline" style={{ fontSize: 11.5 }}>
+                  <input
+                    type="checkbox"
+                    checked={cloneIncludeSubgroups}
+                    onChange={(e) => setCloneIncludeSubgroups(e.target.checked)}
+                  />
+                  <span>{t('hosts.includeSubgroups')}</span>
+                </label>
+                <div className="context-menu-group-scroll">
+                  <button
+                    type="button"
+                    className="context-menu-item"
+                    onClick={() => void handleCloneGroup(g, null)}
+                  >
+                    <span>{t('hosts.rootLevel')}</span>
+                  </button>
+                  {orderedGroups.map(({ group: target, depth }) => (
+                    <button
+                      key={target.id}
+                      type="button"
+                      className="context-menu-item"
+                      style={{ paddingLeft: 14 + depth * 10 }}
+                      onClick={() => void handleCloneGroup(g, target.id)}
+                    >
+                      <span className="truncate">
+                        {depth > 0 ? '↳ ' : ''}
+                        {target.label}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+            <div className="context-menu-sep" />
+            <button
+              type="button"
+              className="context-menu-item is-danger"
+              onClick={() => {
+                setGroupContextMenu(null);
+                setDeleteConfirmTarget({ kind: 'group', group: g });
+              }}
+            >
+              <Trash2 size={13} />
+              <span>{t('hosts.delete')}</span>
+            </button>
+          </Drawer>
+        );
+      })()}
+
+      {/* Export Hosts Modal (~/.ssh/config, JSON, CSV) */}
+      {exportOpen && (
+        <Dialog
+          open
+          onClose={() => setExportOpen(false)}
+          ariaLabelledBy="hosts-export-modal-title"
+          cardClassName="modal-card modal-md"
+        >
+          <div className="modal-header">
+            <h3 id="hosts-export-modal-title">{t('hosts.exportHosts')}</h3>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => setExportOpen(false)}
+            >
+              <X size={14} />
+            </button>
+          </div>
+          <div className="modal-body form-grid">
+            <div className="tag-filter-row">
+              {(
+                [
+                  ['ssh_config', t('hosts.exportSshConfig'), '~/Downloads/flip-hosts.sshconfig'],
+                  ['json', t('hosts.exportJson'), '~/Downloads/flip-hosts.json'],
+                  ['csv', t('hosts.exportCsv'), '~/Downloads/flip-hosts.csv'],
+                ] as const
+              ).map(([fmt, lbl, defPath]) => (
+                <button
+                  key={fmt}
+                  type="button"
+                  className={`tag-chip ${exportFormat === fmt ? 'active' : ''}`}
+                  onClick={() => {
+                    setExportFormat(fmt);
+                    setExportDestPath(defPath);
+                  }}
+                >
+                  {lbl}
+                </button>
+              ))}
+            </div>
+            <label className="form-row">
+              <span>Destination Path (0600, sanitized, zero secrets)</span>
+              <div className="vault-form-row">
+                <input
+                  value={exportDestPath}
+                  onChange={(e) => setExportDestPath(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn-secondary btn-xs"
+                  onClick={() =>
+                    void pickLocalPath({ title: t('hosts.exportHosts'), directoryOnly: true }).then(
+                      (dir) => {
+                        if (!dir) return;
+                        const ext =
+                          exportFormat === 'ssh_config'
+                            ? 'sshconfig'
+                            : exportFormat;
+                        setExportDestPath(`${dir.replace(/\/$/, '')}/flip-hosts.${ext}`);
+                      },
+                    )
+                  }
+                >
+                  <FolderOpen size={12} />
+                </button>
+              </div>
+            </label>
+            {exportFormat === 'ssh_config' && exportSshPreview && (
+              <pre
+                className="snippet-preview mono-xs selectable"
+                style={{ maxHeight: 220, overflow: 'auto', margin: 0 }}
+              >
+                {exportSshPreview}
+              </pre>
+            )}
+          </div>
+          <div className="modal-footer">
+            {exportFormat === 'ssh_config' && (
+              <button
+                type="button"
+                className="btn-secondary"
+                style={{ marginRight: 'auto' }}
+                onClick={() => void handleCopyExportSshConfig()}
+              >
+                <Copy size={12} style={{ verticalAlign: -2, marginRight: 5 }} />
+                {t('hosts.copySshConfig')}
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={() => setExportOpen(false)}
+            >
+              {t('auth.cancel')}
+            </button>
+            <button
+              type="button"
+              className="btn-primary"
+              disabled={exportBusy || !exportDestPath.trim()}
+              onClick={() => void handleRunExportFile()}
+            >
+              <Download size={12} style={{ verticalAlign: -2, marginRight: 5 }} />
+              {t('hosts.exportHosts')}
+            </button>
+          </div>
+        </Dialog>
+      )}
+
+      {pointerDragGhost && (
+        <div
+          className="tab-drag-floating-ghost"
+          style={{ left: pointerDragGhost.x, top: pointerDragGhost.y }}
+        >
+          <FolderInput size={12} />
+          <span>{pointerDragGhost.label}</span>
+        </div>
+      )}
+
       <OpsKnowledgeModal
         target={knowledgeTarget}
         t={t}

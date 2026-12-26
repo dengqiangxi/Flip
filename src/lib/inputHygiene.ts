@@ -88,9 +88,29 @@ export function installGlobalInputHygiene(doc: Document = document): () => void 
   };
   doc.addEventListener('focusin', onFocusIn, true);
 
+  // Suppress native WKWebView/Safari "Reload / Inspect" context menu on non-editable UI chrome
+  // while preserving custom component context menus, form inputs, editors, and active text selections.
+  const onContextMenu = (event: MouseEvent) => {
+    if (event.defaultPrevented) return;
+    if (import.meta.env.DEV && event.shiftKey) return;
+    const target = event.target instanceof Element ? event.target : null;
+    if (target) {
+      const editable = target.closest(
+        'input, textarea, [contenteditable]:not([contenteditable="false"]), .cm-content',
+      );
+      if (editable && isEditableTextControl(editable)) return;
+      if (target.closest('.cm-content')) return;
+    }
+    const sel = doc.getSelection?.()?.toString();
+    if (sel && sel.trim().length > 0) return;
+    event.preventDefault();
+  };
+  doc.addEventListener('contextmenu', onContextMenu, false);
+
   return () => {
     observer?.disconnect();
     doc.removeEventListener('focusin', onFocusIn, true);
+    doc.removeEventListener('contextmenu', onContextMenu, false);
   };
 }
 

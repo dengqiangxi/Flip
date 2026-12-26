@@ -27,6 +27,25 @@ export interface TerminalSettings {
   oscNotificationsEnabled?: boolean;
   keepAliveInTray?: boolean;
   closePrivateOnHide?: boolean;
+  enableLigatures?: boolean;
+  enableInlineImages?: boolean;
+  stickyCommandHeader?: boolean;
+  globalHotkey?: string | null;
+  quakeMode?: boolean;
+  requireTouchIdOnLaunch?: boolean;
+}
+
+export interface BiometricStatus {
+  available: boolean;
+  biometryType: 'touch_id' | 'face_id' | 'none';
+  message?: string | null;
+}
+
+export interface SftpBookmark {
+  id: string;
+  hostId?: string | null;
+  label: string;
+  path: string;
 }
 
 export type UiStyle = 'obsidian' | 'quartz' | 'braun' | 'zen';
@@ -40,6 +59,7 @@ export interface SftpSettings {
   editorCommand: string;
   autoBackupOnEdit?: 'prod_and_unknown' | 'prod_only' | 'always' | 'never';
   maxRemoteBackupsPerFile?: number;
+  bookmarks?: SftpBookmark[];
 }
 
 export interface AppearanceSettings {
@@ -715,6 +735,58 @@ export interface TempProtectionUnlockStatus {
   subject: string;
   expiresAtEpochMs: number;
   remainingSecs: number;
+}
+
+export interface BatchHostSshPatch {
+  port?: number | null;
+  username?: string | null;
+  clearUsername?: boolean;
+  sshKeyId?: string | null;
+  clearSshKey?: boolean;
+  identityId?: string | null;
+  clearIdentity?: boolean;
+  hostChainId?: string | null;
+  clearHostChain?: boolean;
+  keepaliveIntervalSecs?: number | null;
+  clearKeepalive?: boolean;
+}
+
+export interface CloneGroupResult {
+  rootGroup: GroupRecord;
+  groupsCreated: number;
+  hostsCreated: number;
+}
+
+export interface HostTcpProbeResult {
+  hostId: string;
+  reachable: boolean;
+  latencyMs: number | null;
+  sshBanner: string | null;
+  via: string | null;
+  error: string | null;
+}
+
+export interface HostTestConnectionRequest {
+  hostId?: string | null;
+  address?: string | null;
+  port?: number | null;
+  groupId?: string | null;
+  hostChainId?: string | null;
+  proxyCommand?: string | null;
+  verifyAuth?: boolean;
+}
+
+export interface HostTestConnectionResult {
+  ok: boolean;
+  tcpOk: boolean;
+  tcpLatencyMs: number | null;
+  sshBanner: string | null;
+  authChecked: boolean;
+  authOk: boolean;
+  totalLatencyMs: number;
+  via: string | null;
+  stage: string;
+  detail: string;
 }
 
 export interface GroupRecord {

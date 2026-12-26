@@ -302,10 +302,28 @@ fn main() {
     let cluster = mcp.cluster();
 
     let store_boot = Arc::clone(&store);
-    let initial_keep_alive_in_tray = store
-        .get_settings()
-        .map(|s| s.terminal.keep_alive_in_tray)
-        .unwrap_or(false);
+    let initial_settings = store.get_settings().unwrap_or_default();
+    if initial_settings.terminal.require_touch_id_on_launch
+        && platform::check_biometric_status().available
+        && store.vault_status().mode == flip_core::crypto::UnlockMode::Keychain
+    {
+        let _ = store.lock_vault();
+        tracing::info!("vault locked on launch per require_touch_id_on_launch");
+    }
+    let initial_keep_alive_in_tray = initial_settings.terminal.keep_alive_in_tray;
+    let initial_global_hotkey = initial_settings.terminal.global_hotkey.clone();
+    let initial_quake_mode = initial_settings.terminal.quake_mode;
+    let initial_open_urls: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|arg| {
+            let trimmed = arg.trim();
+            trimmed.len() <= 512
+                && trimmed.len() > 6
+                && trimmed[..6].eq_ignore_ascii_case("ssh://")
+                && !trimmed.chars().any(|c| c.is_control())
+        })
+        .take(8)
+        .collect();
     let allow_exit = Arc::new(AtomicBool::new(false));
     let keep_alive_in_tray = Arc::new(AtomicBool::new(initial_keep_alive_in_tray));
     let tray_refresh_seq = Arc::new(AtomicU64::new(0));
@@ -331,6 +349,7 @@ fn main() {
         keep_alive_in_tray: Arc::clone(&keep_alive_in_tray),
         tray_refresh_seq: Arc::clone(&tray_refresh_seq),
         update_cancel: Arc::new(AtomicBool::new(false)),
+        pending_open_urls: Arc::new(std::sync::Mutex::new(initial_open_urls)),
     };
 
     let app = tauri::Builder::default()
@@ -537,6 +556,15 @@ fn main() {
 
             // Sync optional menu-bar tray icon on startup (no-op unless keep_alive_in_tray is enabled)
             tray::sync_tray(app.handle());
+
+            // Register saved macOS global hotkey / Quake toggle if configured
+            if let Err(err) = platform::sync_global_hotkey(
+                app.handle(),
+                initial_global_hotkey.as_deref(),
+                initial_quake_mode,
+            ) {
+                tracing::warn!(detail = %err.detail, "failed to register saved global hotkey on startup");
+            }
 
             // Unified broadcast forwarder that never dies silently on `RecvError::Lagged`.
             fn spawn_broadcast_forwarder<T, F>(
@@ -959,6 +987,10 @@ fn main() {
             commands::save_workspace,
             commands::unlock_vault_passphrase,
             commands::rotate_vault_kek,
+            commands::check_biometric_status_cmd,
+            commands::lock_vault_cmd,
+            commands::unlock_vault_biometric_cmd,
+            commands::take_pending_open_urls_cmd,
             commands::list_groups,
             commands::save_group,
             commands::delete_group,
@@ -1133,6 +1165,12 @@ fn main() {
             commands::batch_delete_hosts_cmd,
             commands::toggle_host_favorite_cmd,
             commands::batch_update_host_tags_cmd,
+            commands::move_group_cmd,
+            commands::clone_group_cmd,
+            commands::batch_update_host_ssh_config_cmd,
+            commands::probe_hosts_tcp_cmd,
+            commands::test_host_connection_cmd,
+            commands::render_hosts_ssh_config_cmd,
             commands::trigger_network_recovery_cmd,
             commands::recover_host_interactive_cmd,
             commands::get_recovery_status_cmd,
@@ -1229,7 +1267,34 @@ fn main() {
                 let _ = win.set_focus();
             }
         }
+        #[cfg(target_os = "macos")]
+        RunEvent::Opened { urls } => {
+            let ssh_urls: Vec<String> = urls
+                .into_iter()
+                .filter(|u| u.scheme().eq_ignore_ascii_case("ssh"))
+                .map(|u| u.to_string())
+                .filter(|s| s.len() <= 512 && !s.chars().any(|c| c.is_control()))
+                .take(8)
+                .collect();
+            if !ssh_urls.is_empty() {
+                let state = app_handle.state::<AppState>();
+                if let Ok(mut pending) = state.pending_open_urls.lock() {
+                    for u in &ssh_urls {
+                        if pending.len() < 16 && !pending.contains(u) {
+                            pending.push(u.clone());
+                        }
+                    }
+                }
+                if let Some(win) = app_handle.get_webview_window("main") {
+                    let _ = win.unminimize();
+                    let _ = win.show();
+                    let _ = win.set_focus();
+                }
+                let _ = app_handle.emit_to("main", "open_ssh_url", ());
+            }
+        }
         RunEvent::Exit => {
+            platform::unregister_global_hotkey();
             let state = app_handle.state::<AppState>();
             state.media_previews.clear();
             state.mcp.stop_control_server();

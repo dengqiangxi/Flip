@@ -287,6 +287,8 @@ const SplitViewInner: React.FC<SplitViewProps> = ({
 
 
     pendingRatioRef.current = null;
+    const resizeBodyClass = isHorizontal ? 'is-split-resizing-h' : 'is-split-resizing-v';
+    document.body.classList.add(resizeBodyClass);
 
     const onMove = (ev: PointerEvent) => {
       if (ev.pointerId !== pointerId) return;
@@ -314,6 +316,7 @@ const SplitViewInner: React.FC<SplitViewProps> = ({
       window.removeEventListener('pointerup', onEnd);
       window.removeEventListener('pointercancel', onEnd);
       target.removeEventListener('lostpointercapture', onEnd);
+      document.body.classList.remove(resizeBodyClass);
       activeDragCleanupRef.current = null;
     };
 

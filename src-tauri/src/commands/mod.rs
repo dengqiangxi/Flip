@@ -18,8 +18,8 @@ use flip_core::ai::{
 use flip_core::bundle::{
     BundleValidationReport, ExportOptions, ExportResult, ExportSensitiveSummary,
     ImportExecutionResult, ImportPreviewReport, ImportStrategy, export_bundle, export_hosts_list,
-    import_bundle_with_options, preview_export_summary, preview_import_bundle, validate_bundle,
-    write_atomic_0600,
+    import_bundle_with_options, preview_export_summary, preview_import_bundle,
+    render_hosts_ssh_config, validate_bundle, write_atomic_0600,
 };
 use flip_core::cli_install::{
     CliInstallScope, CliInstallStatus, get_cli_install_status, install_cli_entry,
@@ -102,6 +102,10 @@ use flip_core::ssh::known_hosts::{
     KnownHostsImportPreview, KnownHostsImportResult, apply_known_hosts_file_import,
     default_system_known_hosts_path, list_combined_known_hosts, preview_known_hosts_file_import,
 };
+use flip_core::ssh::probe::{
+    HostTcpProbeResult, HostTestConnectionRequest, HostTestConnectionResult, probe_hosts_tcp,
+    test_host_connection,
+};
 use flip_core::ssh::putty_import::{
     PuttyImportPreview, PuttyImportResult, apply_putty_reg_import, preview_putty_reg_import,
 };
@@ -111,11 +115,11 @@ use flip_core::ssh::termius_import::{
 };
 use flip_core::ssh::types::{AuthPromptResponse, ConnectionLogEntry, SshConnectRequest};
 use flip_core::store::entities::{
-    GroupInput, GroupRecord, HostChainRecord, HostEnvSuggestion, HostGovernanceUpdateItem,
-    HostInput, HostRecord, IdentityInput, IdentityRecord, KeyStorageMode, KnownHostRecord,
-    MergedHostConfig, PortForwardRuleRecord, SftpResumeCheckpointRecord, SnippetInput,
-    SnippetRecord, SshCertificateRecord, SshKeyGenerateInput, SshKeyImportInput, SshKeyRecord,
-    TempProtectionUnlockStatus,
+    BatchHostSshPatch, CloneGroupResult, GroupInput, GroupRecord, HostChainRecord,
+    HostEnvSuggestion, HostGovernanceUpdateItem, HostInput, HostRecord, IdentityInput,
+    IdentityRecord, KeyStorageMode, KnownHostRecord, MergedHostConfig, PortForwardRuleRecord,
+    SftpResumeCheckpointRecord, SnippetInput, SnippetRecord, SshCertificateRecord,
+    SshKeyGenerateInput, SshKeyImportInput, SshKeyRecord, TempProtectionUnlockStatus,
 };
 use flip_core::store::history::CommandHistoryRecord;
 use flip_core::store::knowledge::{
@@ -135,7 +139,7 @@ use serde::Serialize;
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Emitter, State};
 
-pub use crate::platform::{list_webkit_pids_and_rss, self_rss_mib};
+pub use crate::platform::{BiometricStatus, list_webkit_pids_and_rss, self_rss_mib};
 
 pub mod ai_mcp;
 pub mod cluster_tmux;
@@ -171,6 +175,7 @@ pub struct AppState {
     pub keep_alive_in_tray: Arc<AtomicBool>,
     pub tray_refresh_seq: Arc<AtomicU64>,
     pub update_cancel: Arc<AtomicBool>,
+    pub pending_open_urls: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 pub fn count_active_protected_work(state: &AppState) -> (usize, usize) {

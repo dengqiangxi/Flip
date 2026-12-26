@@ -12,6 +12,7 @@ import {
   Pencil,
   RefreshCw,
   Shield,
+  Star,
   Trash2,
   Unlock,
   Upload,
@@ -69,6 +70,12 @@ import {
 } from '../lib/ipc';
 import { SftpEditorModal } from './SftpEditorModal';
 import { IconButton, InlineBanner } from './ui/Controls';
+import {
+  getVisibleSftpBookmarks,
+  isSftpPathBookmarked,
+  removeSftpBookmark,
+  toggleSftpBookmark,
+} from '../lib/sftpBookmarks';
 
 interface SftpViewProps {
   hosts: HostRecord[];
@@ -79,6 +86,7 @@ interface SftpViewProps {
   pendingOpenRequest: { hostId?: string; reuseSessionId?: string; remotePath?: string } | null;
   t: (key: I18nKey) => string;
   onConsumePendingOpen: () => void;
+  onSaveSettings?: (next: AppSettings) => Promise<void>;
 }
 
 function formatBytes(n: number): string {
@@ -109,6 +117,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
   pendingOpenRequest,
   t,
   onConsumePendingOpen,
+  onSaveSettings,
 }) => {
   const [sftpSessions, setSftpSessions] = useState<SftpSessionInfo[]>([]);
   const [activeSftpId, setActiveSftpId] = useState<string>('');
@@ -1513,52 +1522,136 @@ export const SftpView: React.FC<SftpViewProps> = ({
               )}
             </div>
             {activeSftp && (
-              <div className="sftp-path-bar">
-                <IconButton
-                  className="icon-btn sftp-bar-icon"
-                  label={t('sftp.up')}
-                  title={t('sftp.up')}
-                  onClick={() => void refreshRemote(activeSftp.sftpId, parentDir(remotePath))}
-                >
-                  <ArrowUp size={13} />
-                </IconButton>
-                <input
-                  className="sftp-path-input"
-                  aria-label={t('sftp.remotePane')}
-                  value={remotePath}
-                  onChange={(e) => setRemotePath(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') void refreshRemote(activeSftp.sftpId, remotePath);
-                  }}
-                />
-                <button
-                  type="button"
-                  className="btn-secondary btn-xs sftp-bar-btn"
-                  title={t('sftp.uploadPick')}
-                  disabled={busy}
-                  onClick={() => void handlePickUpload()}
-                >
-                  <Upload size={11} aria-hidden="true" />
-                  <span>{t('sftp.upload')}</span>
-                </button>
-                <IconButton
-                  className="icon-btn sftp-bar-icon"
-                  label={t('sftp.mkdir')}
-                  title={t('sftp.mkdir')}
-                  onClick={() => void handleMkdir()}
-                >
-                  <FolderPlus size={13} />
-                </IconButton>
-                <IconButton
-                  className="icon-btn sftp-bar-icon"
-                  label={t('sftp.refresh')}
-                  title={t('sftp.refresh')}
-                  disabled={remoteLoading}
-                  onClick={() => void refreshRemote(activeSftp.sftpId, remotePath)}
-                >
-                  <RefreshCw size={12} />
-                </IconButton>
-              </div>
+              <>
+                <div className="sftp-path-bar">
+                  <IconButton
+                    className="icon-btn sftp-bar-icon"
+                    label={t('sftp.up')}
+                    title={t('sftp.up')}
+                    onClick={() => void refreshRemote(activeSftp.sftpId, parentDir(remotePath))}
+                  >
+                    <ArrowUp size={13} />
+                  </IconButton>
+                  <input
+                    className="sftp-path-input"
+                    aria-label={t('sftp.remotePane')}
+                    value={remotePath}
+                    onChange={(e) => setRemotePath(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') void refreshRemote(activeSftp.sftpId, remotePath);
+                    }}
+                  />
+                  {onSaveSettings && (
+                    <IconButton
+                      className={`icon-btn sftp-bar-icon ${
+                        isSftpPathBookmarked(settings.sftp.bookmarks, activeSftp.hostId, remotePath)
+                          ? 'is-bookmarked'
+                          : ''
+                      }`}
+                      label={
+                        isSftpPathBookmarked(settings.sftp.bookmarks, activeSftp.hostId, remotePath)
+                          ? t('sftp.bookmarkRemove')
+                          : t('sftp.bookmarkAdd')
+                      }
+                      title={
+                        isSftpPathBookmarked(settings.sftp.bookmarks, activeSftp.hostId, remotePath)
+                          ? t('sftp.bookmarkRemove')
+                          : t('sftp.bookmarkAdd')
+                      }
+                      onClick={() => {
+                        const { next } = toggleSftpBookmark(
+                          settings.sftp.bookmarks,
+                          activeSftp.hostId,
+                          remotePath,
+                        );
+                        void onSaveSettings({
+                          ...settings,
+                          sftp: { ...settings.sftp, bookmarks: next },
+                        });
+                      }}
+                    >
+                      <Star
+                        size={13}
+                        fill={
+                          isSftpPathBookmarked(settings.sftp.bookmarks, activeSftp.hostId, remotePath)
+                            ? 'currentColor'
+                            : 'none'
+                        }
+                      />
+                    </IconButton>
+                  )}
+                  <button
+                    type="button"
+                    className="btn-secondary btn-xs sftp-bar-btn"
+                    title={t('sftp.uploadPick')}
+                    disabled={busy}
+                    onClick={() => void handlePickUpload()}
+                  >
+                    <Upload size={11} aria-hidden="true" />
+                    <span>{t('sftp.upload')}</span>
+                  </button>
+                  <IconButton
+                    className="icon-btn sftp-bar-icon"
+                    label={t('sftp.mkdir')}
+                    title={t('sftp.mkdir')}
+                    onClick={() => void handleMkdir()}
+                  >
+                    <FolderPlus size={13} />
+                  </IconButton>
+                  <IconButton
+                    className="icon-btn sftp-bar-icon"
+                    label={t('sftp.refresh')}
+                    title={t('sftp.refresh')}
+                    disabled={remoteLoading}
+                    onClick={() => void refreshRemote(activeSftp.sftpId, remotePath)}
+                  >
+                    <RefreshCw size={12} />
+                  </IconButton>
+                </div>
+                {(() => {
+                  const visibleBookmarks = getVisibleSftpBookmarks(
+                    settings.sftp.bookmarks,
+                    activeSftp.hostId,
+                  );
+                  if (visibleBookmarks.length === 0) return null;
+                  return (
+                    <div
+                      className="sftp-bookmarks-bar"
+                      role="region"
+                      aria-label={t('sftp.bookmarksLabel')}
+                    >
+                      {visibleBookmarks.map((bm) => (
+                        <span key={bm.id} className="sftp-bookmark-chip" title={bm.path}>
+                          <button
+                            type="button"
+                            className="sftp-bookmark-jump"
+                            onClick={() => void refreshRemote(activeSftp.sftpId, bm.path)}
+                          >
+                            <Star size={10} />
+                            <span>{bm.label}</span>
+                          </button>
+                          {onSaveSettings && (
+                            <button
+                              type="button"
+                              className="sftp-bookmark-del"
+                              aria-label={`${t('sftp.bookmarkRemove')} ${bm.label}`}
+                              onClick={() => {
+                                const next = removeSftpBookmark(settings.sftp.bookmarks, bm.id);
+                                void onSaveSettings({
+                                  ...settings,
+                                  sftp: { ...settings.sftp, bookmarks: next },
+                                });
+                              }}
+                            >
+                              <X size={10} />
+                            </button>
+                          )}
+                        </span>
+                      ))}
+                    </div>
+                  );
+                })()}
+              </>
             )}
           </div>
 

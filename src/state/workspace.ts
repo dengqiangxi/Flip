@@ -272,6 +272,43 @@ export function splitPaneWithNode(
   };
 }
 
+/** Recursively reset every split container ratio in a split tree back to 50/50. */
+export function equalizeSplits(node: SplitNode): SplitNode {
+  if (node.kind === 'pane') return node;
+  return {
+    ...node,
+    ratio: 0.5,
+    first: equalizeSplits(node.first),
+    second: equalizeSplits(node.second),
+  };
+}
+
+/** Recursively toggle split directions between horizontal (left/right) and vertical (top/bottom). */
+export function rotateSplitDirections(node: SplitNode): SplitNode {
+  if (node.kind === 'pane') return node;
+  return {
+    ...node,
+    direction: node.direction === 'horizontal' ? 'vertical' : 'horizontal',
+    first: rotateSplitDirections(node.first),
+    second: rotateSplitDirections(node.second),
+  };
+}
+
+/** Move an existing pane inside a split tree to a new edge beside `targetPaneId`. */
+export function movePaneInSplit(
+  root: SplitNode,
+  sourcePaneId: string,
+  targetPaneId: string,
+  placement: SplitDropPlacement,
+): SplitNode {
+  if (sourcePaneId === targetPaneId) return root;
+  const sourcePane = findPane(root, sourcePaneId);
+  if (!sourcePane || !findPane(root, targetPaneId)) return root;
+  const withoutSource = removePane(root, sourcePaneId);
+  if (!withoutSource) return root;
+  return splitPaneWithNode(withoutSource, targetPaneId, sourcePane, placement);
+}
+
 export interface PersistableSession {
   kind: string;
   hostId: string | null;

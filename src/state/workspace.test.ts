@@ -4,12 +4,15 @@ import {
   buildSplitRecordingLayout,
   collectPanes,
   cyclePaneId,
+  equalizeSplits,
   findAdjacentPaneId,
   findPane,
+  movePaneInSplit,
   parseWorkspaceLayout,
   persistWorkspaceSnapshot,
   recoverLiveWindowLayout,
   removePane,
+  rotateSplitDirections,
   serializeLiveWindowLayout,
   serializeWorkspaceLayout,
   splitPane,
@@ -462,4 +465,34 @@ it('saves a revert that arrives while a different snapshot is still being writte
   await Promise.all([first, revert]);
   expect(saveWorkspace.mock.calls.map(([json]) => json)).toEqual(['B', 'A']);
   expect(tracker.lastSavedJson).toBe('A');
+});
+
+it('equalizes ratios, rotates split directions, and moves panes inside a split tree', () => {
+  const root: SplitNode = {
+    kind: 'split',
+    id: 'sp-1',
+    direction: 'vertical',
+    ratio: 0.72,
+    first: makePane('p1', 's1', 'es-1'),
+    second: {
+      kind: 'split',
+      id: 'sp-2',
+      direction: 'horizontal',
+      ratio: 0.3,
+      first: makePane('p2', 's2', 'es-2'),
+      second: makePane('p3', 's3', 'es-3'),
+    },
+  };
+
+  const eq = equalizeSplits(root);
+  expect(eq.kind === 'split' && eq.ratio).toBe(0.5);
+  expect(eq.kind === 'split' && eq.second.kind === 'split' && eq.second.ratio).toBe(0.5);
+
+  const rot = rotateSplitDirections(root);
+  expect(rot.kind === 'split' && rot.direction).toBe('horizontal');
+  expect(rot.kind === 'split' && rot.second.kind === 'split' && rot.second.direction).toBe('vertical');
+
+  const moved = movePaneInSplit(root, 'p1', 'p3', 'right');
+  expect(collectPanes(moved).map((p) => p.id)).toEqual(['p2', 'p3', 'p1']);
+  expect(movePaneInSplit(root, 'p1', 'p1', 'left')).toBe(root);
 });

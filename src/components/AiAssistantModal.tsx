@@ -85,7 +85,11 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
 }) => {
   const aiEnabled = Boolean(settings.ai?.enabled);
   const mcpBridgeEnabled = Boolean(settings.ai?.enableExternalMcpTools);
+  const aiProfiles = useMemo(() => settings.ai?.profiles ?? [], [settings.ai?.profiles]);
 
+  const [selectedProfileId, setSelectedProfileId] = useState<string | null>(
+    settings.ai?.activeProfileId ?? null,
+  );
   const [mode, setMode] = useState<'generate' | 'explain'>('generate');
   const [includeCwd, setIncludeCwd] = useState(true);
   const [includeHost, setIncludeHost] = useState(true);
@@ -130,6 +134,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
     }
     if (wasOpenRef.current) return;
     wasOpenRef.current = true;
+    setSelectedProfileId(settings.ai?.activeProfileId ?? null);
     setError(null);
     setCopiedFlag(false);
     setHandoffCopiedFlag(false);
@@ -154,7 +159,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
     requestAnimationFrame(() => {
       promptRef.current?.focus();
     });
-  }, [open, initialSelection, initialHandoff, onConsumeInitialHandoff]);
+  }, [open, initialSelection, initialHandoff, onConsumeInitialHandoff, settings.ai?.activeProfileId]);
 
   useEffect(() => {
     if (!open || !initialHandoff || !wasOpenRef.current) return;
@@ -256,7 +261,14 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
     setPreviewData(null);
     setPreviewDraft('');
     setPreviewKeepManual(false);
-  }, [prompt, selection, question, toolOutputs, includeCwd, includeHost]);
+  }, [prompt, selection, question, toolOutputs, includeCwd, includeHost, selectedProfileId]);
+
+  const activeProfileObj = useMemo(
+    () => (selectedProfileId ? aiProfiles.find((p) => p.id === selectedProfileId) ?? null : null),
+    [aiProfiles, selectedProfileId],
+  );
+  const effectiveProviderLabel = activeProfileObj?.provider ?? settings.ai?.provider ?? '';
+  const effectiveModelLabel = activeProfileObj?.model ?? settings.ai?.model ?? '';
 
   // Auto-generate mandatory outbound preview when opened from a Fault Context Handoff
   useEffect(() => {
@@ -275,6 +287,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
         selection: activeHandoff.contextText.trim(),
         question: activeHandoff.suggestedQuestion.trim() || null,
         context: contextPayload,
+        profileId: selectedProfileId,
       },
       editedUserMessage: null,
       keepManualEdit: false,
@@ -294,7 +307,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [open, aiEnabled, activeHandoff, selection, question, contextPayload]);
+  }, [open, aiEnabled, activeHandoff, selection, question, contextPayload, selectedProfileId]);
 
   const buildAttachedToolResults = (
     outputs?: ExternalMcpToolCallResult[],
@@ -332,6 +345,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                 availableMcpTools: mcpBridgeEnabled ? availableTools : [],
                 toolResults: buildAttachedToolResults(opts?.withToolOutputs ?? toolOutputs),
                 conversationHistory,
+                profileId: selectedProfileId,
               },
               editedUserMessage: opts?.editedUserMessage ?? null,
               keepManualEdit: Boolean(opts?.keepManualEdit),
@@ -343,6 +357,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                 question: question.trim() || null,
                 context: contextPayload,
                 conversationHistory,
+                profileId: selectedProfileId,
               },
               editedUserMessage: opts?.editedUserMessage ?? null,
               keepManualEdit: Boolean(opts?.keepManualEdit),
@@ -375,6 +390,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
         availableMcpTools: mcpBridgeEnabled ? availableTools : [],
         toolResults: attachedResults,
         conversationHistory,
+        profileId: selectedProfileId,
         confirmationToken,
         expectedPayloadSha256,
       });
@@ -419,6 +435,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
         question: q,
         context: contextPayload,
         conversationHistory,
+        profileId: selectedProfileId,
         confirmationToken,
         expectedPayloadSha256,
       });
@@ -504,13 +521,38 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <Sparkles size={15} style={{ color: 'var(--ui-accent)' }} />
             <h3 id="ai-assistant-modal-title" style={{ margin: 0 }}>{t('ai.title')}</h3>
-            {aiEnabled && settings.ai?.model && (
+            {aiEnabled && effectiveModelLabel && (
               <span className="mini-tag">
-                {settings.ai.provider} · {settings.ai.model}
+                {effectiveProviderLabel} · {effectiveModelLabel}
               </span>
             )}
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            {aiEnabled && aiProfiles.length > 0 && (
+              <select
+                aria-label={t('ai.profileSwitch')}
+                title={t('ai.profileSwitch')}
+                value={selectedProfileId ?? ''}
+                disabled={busy || previewBusy}
+                onChange={(e) => setSelectedProfileId(e.target.value || null)}
+                style={{
+                  height: 26,
+                  maxWidth: 200,
+                  fontSize: 11.5,
+                  padding: '0 6px',
+                  borderRadius: 6,
+                }}
+              >
+                <option value="">
+                  {t('ai.profileDefault')} ({settings.ai?.model})
+                </option>
+                {aiProfiles.map((prof) => (
+                  <option key={prof.id} value={prof.id}>
+                    {prof.name} ({prof.model})
+                  </option>
+                ))}
+              </select>
+            )}
             <button
               type="button"
               className="icon-btn"

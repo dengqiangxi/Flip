@@ -361,14 +361,22 @@ describe('WCAG 2.2 runtime contrast solver', () => {
     expect(elapsedMs / iterations).toBeLessThan(1.0);
   });
 
-  it('leaves xterm.js ANSI colors untouched in buildXtermTheme', () => {
+  it('leaves xterm.js ANSI colors untouched in buildXtermTheme and applies subtle ruler/selection polish', () => {
     for (const theme of BUILTIN_THEMES) {
       const xterm = buildXtermTheme(theme);
       expect(xterm.black).toBe(theme.colors.ansi[0]);
       expect(xterm.red).toBe(theme.colors.ansi[1]);
       expect(xterm.green).toBe(theme.colors.ansi[2]);
       expect(xterm.brightWhite).toBe(theme.colors.ansi[15]);
+      expect(xterm.overviewRulerBorder).toBe('#00000000');
+      expect(xterm.selectionInactiveBackground).toBeTruthy();
+      expect(xterm.scrollbarSliderBackground).toBeTruthy();
     }
+    const customHex = buildXtermTheme({
+      ...BUILTIN_THEMES[0],
+      colors: { ...BUILTIN_THEMES[0].colors, termSelection: '#38bdf8' },
+    });
+    expect(customHex.selectionBackground).toBe('rgba(56, 189, 248, 0.18)');
   });
 
   it('solveContrastColor returns already-passing colors unchanged', () => {

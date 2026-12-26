@@ -57,6 +57,24 @@ pub struct TerminalSettings {
     /// When `keep_alive_in_tray` hides the main window, automatically terminate active private terminal & SFTP sessions.
     #[serde(default = "default_true_term")]
     pub close_private_on_hide: bool,
+    /// Enable programming font ligatures via lazily loaded `@xterm/addon-ligatures`.
+    #[serde(default)]
+    pub enable_ligatures: bool,
+    /// Enable inline terminal images (Sixel / iTerm2 OSC 1337) via lazily loaded `@xterm/addon-image`.
+    #[serde(default)]
+    pub enable_inline_images: bool,
+    /// Pin the active OSC 133 command header at the top of the viewport while scrolling long output.
+    #[serde(default = "default_true_term")]
+    pub sticky_command_header: bool,
+    /// Optional macOS system-wide global hotkey to show/hide Flip (e.g. `Option+Space`). Off by default.
+    #[serde(default)]
+    pub global_hotkey: Option<String>,
+    /// Position Flip as a top-edge Quake drop-down window when toggled by `global_hotkey`.
+    #[serde(default)]
+    pub quake_mode: bool,
+    /// Require macOS Touch ID / biometric verification on launch to unlock the Vault.
+    #[serde(default)]
+    pub require_touch_id_on_launch: bool,
 }
 
 fn default_true_term() -> bool {
@@ -95,6 +113,12 @@ impl Default for TerminalSettings {
             osc_notifications_enabled: true,
             keep_alive_in_tray: false,
             close_private_on_hide: true,
+            enable_ligatures: false,
+            enable_inline_images: false,
+            sticky_command_header: true,
+            global_hotkey: None,
+            quake_mode: false,
+            require_touch_id_on_launch: false,
         }
     }
 }
@@ -220,6 +244,16 @@ impl Default for SshGlobalSettings {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SftpBookmark {
+    pub id: String,
+    #[serde(default)]
+    pub host_id: Option<String>,
+    pub label: String,
+    pub path: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SftpSettings {
@@ -237,6 +271,9 @@ pub struct SftpSettings {
     /// Maximum number of `.flip-bak.<name>.<ts>` backups retained per edited file (default 5).
     #[serde(default = "default_max_remote_backups")]
     pub max_remote_backups_per_file: u8,
+    /// Saved host-scoped or global SFTP quick-jump directory bookmarks.
+    #[serde(default)]
+    pub bookmarks: Vec<SftpBookmark>,
 }
 
 fn default_sftp_concurrency() -> u8 {
@@ -264,6 +301,7 @@ impl Default for SftpSettings {
             editor_command: "open -t".into(),
             auto_backup_on_edit: default_auto_backup_on_edit(),
             max_remote_backups_per_file: default_max_remote_backups(),
+            bookmarks: Vec::new(),
         }
     }
 }

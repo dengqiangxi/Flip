@@ -367,6 +367,41 @@ pub struct SshConfigData {
     pub tmux: Option<TmuxHostConfig>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchHostSshPatch {
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub clear_username: bool,
+    #[serde(default)]
+    pub ssh_key_id: Option<String>,
+    #[serde(default)]
+    pub clear_ssh_key: bool,
+    #[serde(default)]
+    pub identity_id: Option<String>,
+    #[serde(default)]
+    pub clear_identity: bool,
+    #[serde(default)]
+    pub host_chain_id: Option<String>,
+    #[serde(default)]
+    pub clear_host_chain: bool,
+    #[serde(default)]
+    pub keepalive_interval_secs: Option<u32>,
+    #[serde(default)]
+    pub clear_keepalive: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloneGroupResult {
+    pub root_group: GroupRecord,
+    pub groups_created: usize,
+    pub hosts_created: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupRecord {
@@ -2889,6 +2924,552 @@ impl Store {
         Ok(deleted)
     }
 
+    /// Move a group under a new parent group (or root when `target_parent_id` is `None`),
+    /// enforcing cycle detection and `MAX_GROUP_DEPTH` including the moved subtree height.
+    pub fn move_group(
+        &self,
+        group_id: &str,
+        target_parent_id: Option<&str>,
+    ) -> FlipResult<GroupRecord> {
+        let all_groups = self.list_groups()?;
+        let Some(_source) = all_groups.iter().find(|g| g.id == group_id) else {
+            return Err(FlipError::NotFound(format!("group not found: {group_id}")));
+        };
+        let parent_map: HashMap<&str, Option<&str>> = all_groups
+            .iter()
+            .map(|g| (g.id.as_str(), g.parent_group_id.as_deref()))
+            .collect();
+
+        // Compute height of subtree rooted at `group_id` (leaf = 1)
+        fn subtree_height(
+            id: &str,
+            groups: &[GroupRecord],
+            visited: &mut HashSet<String>,
+        ) -> usize {
+            if !visited.insert(id.to_string()) {
+                return 0;
+            }
+            let mut max_child = 0usize;
+            for g in groups {
+                if g.parent_group_id.as_deref() == Some(id) {
+                    max_child = max_child.max(subtree_height(&g.id, groups, visited));
+                }
+            }
+            1 + max_child
+        }
+
+        if let Some(pid) = target_parent_id {
+            if pid == group_id {
+                return Err(FlipError::Constraint(
+                    "group cannot be its own parent".into(),
+                ));
+            }
+            if !parent_map.contains_key(pid) {
+                return Err(FlipError::NotFound(format!(
+                    "parent group not found: {pid}"
+                )));
+            }
+            // Walk up from target_parent_id to verify no cycle & compute ancestor depth
+            let mut cursor = Some(pid);
+            let mut seen = HashSet::new();
+            let mut ancestor_depth = 0usize;
+            while let Some(cur) = cursor {
+                if cur == group_id {
+                    return Err(FlipError::Constraint(
+                        "cannot move group into its own descendant".into(),
+                    ));
+                }
+                if !seen.insert(cur) {
+                    return Err(FlipError::Constraint(
+                        "group hierarchy cycle detected".into(),
+                    ));
+                }
+                ancestor_depth += 1;
+                cursor = parent_map.get(cur).copied().flatten();
+            }
+            let height = subtree_height(group_id, &all_groups, &mut HashSet::new());
+            if ancestor_depth + height > MAX_GROUP_DEPTH {
+                return Err(FlipError::Constraint(format!(
+                    "group hierarchy exceeds maximum depth of {MAX_GROUP_DEPTH}"
+                )));
+            }
+        }
+
+        let now = now_iso_utc();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE groups SET parent_group_id = ?1, updated_at = ?2 WHERE id = ?3",
+            params![target_parent_id, now, group_id],
+        )
+        .map_err(|e| FlipError::Storage(e.to_string()))?;
+        load_group_with_governance(&conn, group_id)?
+            .ok_or_else(|| FlipError::Storage("failed to reload moved group".into()))
+    }
+
+    /// Deep-clone a group into `target_parent_id` (or root), optionally cloning member hosts
+    /// and descendant subgroups. Any encrypted Vault passwords are re-encrypted under new row IDs.
+    pub fn clone_group(
+        &self,
+        source_group_id: &str,
+        target_parent_id: Option<&str>,
+        include_hosts: bool,
+        include_subgroups: bool,
+    ) -> FlipResult<CloneGroupResult> {
+        let all_groups = self.list_groups()?;
+        let Some(root_src) = all_groups.iter().find(|g| g.id == source_group_id).cloned() else {
+            return Err(FlipError::NotFound(format!(
+                "group not found: {source_group_id}"
+            )));
+        };
+
+        let parent_map: HashMap<&str, Option<&str>> = all_groups
+            .iter()
+            .map(|g| (g.id.as_str(), g.parent_group_id.as_deref()))
+            .collect();
+        let mut target_ancestor_depth = 0usize;
+        if let Some(pid) = target_parent_id {
+            if !parent_map.contains_key(pid) {
+                return Err(FlipError::NotFound(format!(
+                    "target parent group not found: {pid}"
+                )));
+            }
+            let mut cur = Some(pid);
+            let mut seen = HashSet::new();
+            while let Some(c) = cur {
+                if !seen.insert(c) {
+                    return Err(FlipError::Constraint(
+                        "group hierarchy cycle detected".into(),
+                    ));
+                }
+                target_ancestor_depth += 1;
+                cur = parent_map.get(c).copied().flatten();
+            }
+        }
+
+        // Collect source groups in parent-before-child BFS order with relative depth
+        let mut to_clone: Vec<(GroupRecord, usize)> = vec![(root_src.clone(), 1)];
+        let mut max_rel_depth = 1usize;
+        if include_subgroups {
+            let mut idx = 0usize;
+            let mut visited: HashSet<String> = HashSet::from([root_src.id.clone()]);
+            while idx < to_clone.len() {
+                let (cur_id, cur_depth) = (to_clone[idx].0.id.clone(), to_clone[idx].1);
+                idx += 1;
+                for g in &all_groups {
+                    if g.parent_group_id.as_deref() == Some(cur_id.as_str())
+                        && visited.insert(g.id.clone())
+                    {
+                        let next_d = cur_depth + 1;
+                        max_rel_depth = max_rel_depth.max(next_d);
+                        to_clone.push((g.clone(), next_d));
+                    }
+                }
+            }
+        }
+        if target_ancestor_depth + max_rel_depth > MAX_GROUP_DEPTH {
+            return Err(FlipError::Constraint(format!(
+                "cloned group hierarchy exceeds maximum depth of {MAX_GROUP_DEPTH}"
+            )));
+        }
+
+        let mut group_id_map: HashMap<String, String> = HashMap::new();
+        for (g, _) in &to_clone {
+            group_id_map.insert(g.id.clone(), new_uuid_v7());
+        }
+
+        // Load raw encrypted blobs & member hosts before starting write transaction
+        struct RawGroupClone {
+            new_id: String,
+            label: String,
+            new_parent_id: Option<String>,
+            env: Option<String>,
+            prot: Option<String>,
+            cfg_json: String,
+            pw_enc: Option<Vec<u8>>,
+            proxy_pw_enc: Option<Vec<u8>>,
+        }
+        struct RawHostClone {
+            new_id: String,
+            label: String,
+            address: String,
+            port: i64,
+            new_group_id: String,
+            env: Option<String>,
+            prot: Option<String>,
+            ip_version: Option<String>,
+            os_name: Option<String>,
+            cfg_json: String,
+            pw_enc: Option<Vec<u8>>,
+            proxy_pw_enc: Option<Vec<u8>>,
+            is_favorite: i64,
+            notes: Option<String>,
+            owner: Option<String>,
+            purpose: Option<String>,
+            tag_ids: Vec<String>,
+        }
+
+        let mut group_rows: Vec<RawGroupClone> = Vec::with_capacity(to_clone.len());
+        let mut host_rows: Vec<RawHostClone> = Vec::new();
+        let mut need_dek = false;
+
+        let raw_groups_blobs: Vec<(String, Option<Vec<u8>>, Option<Vec<u8>>, String)> = {
+            let conn = self.conn.lock().unwrap();
+            let mut out = Vec::with_capacity(to_clone.len());
+            for (g, _) in &to_clone {
+                let row: (String, Option<Vec<u8>>, Option<Vec<u8>>) = conn
+                    .query_row(
+                        "SELECT ssh_config_json, password_enc, proxy_password_enc FROM groups WHERE id = ?1",
+                        params![g.id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .map_err(|e| FlipError::Storage(e.to_string()))?;
+                if row.1.is_some() || row.2.is_some() {
+                    need_dek = true;
+                }
+                out.push((g.id.clone(), row.1, row.2, row.0));
+            }
+            out
+        };
+
+        #[allow(clippy::type_complexity)]
+        let raw_hosts_data: Vec<(
+            String,
+            String,
+            String,
+            i64,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            String,
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Vec<String>,
+        )> = if include_hosts {
+            let conn = self.conn.lock().unwrap();
+            let mut out = Vec::new();
+            for (g, _) in &to_clone {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, label, address, port, group_id, environment, protection_mode,
+                                ip_version, os_name, ssh_config_json, password_enc, proxy_password_enc,
+                                COALESCE(is_favorite, 0), notes, owner, purpose
+                         FROM hosts WHERE group_id = ?1 ORDER BY label ASC",
+                    )
+                    .map_err(|e| FlipError::Storage(e.to_string()))?;
+                let rows = stmt
+                    .query_map(params![g.id], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, i64>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, Option<String>>(5)?,
+                            r.get::<_, Option<String>>(6)?,
+                            r.get::<_, Option<String>>(7)?,
+                            r.get::<_, Option<String>>(8)?,
+                            r.get::<_, String>(9)?,
+                            r.get::<_, Option<Vec<u8>>>(10)?,
+                            r.get::<_, Option<Vec<u8>>>(11)?,
+                            r.get::<_, i64>(12)?,
+                            r.get::<_, Option<String>>(13)?,
+                            r.get::<_, Option<String>>(14)?,
+                            r.get::<_, Option<String>>(15)?,
+                        ))
+                    })
+                    .map_err(|e| FlipError::Storage(e.to_string()))?;
+                for r in rows {
+                    let row = r.map_err(|e| FlipError::Storage(e.to_string()))?;
+                    if row.10.is_some() || row.11.is_some() {
+                        need_dek = true;
+                    }
+                    let mut tstmt = conn
+                        .prepare("SELECT tag_id FROM host_tags WHERE host_id = ?1")
+                        .map_err(|e| FlipError::Storage(e.to_string()))?;
+                    let tag_ids: Vec<String> = tstmt
+                        .query_map(params![row.0], |tr| tr.get::<_, String>(0))
+                        .map_err(|e| FlipError::Storage(e.to_string()))?
+                        .filter_map(Result::ok)
+                        .collect();
+                    out.push((
+                        row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9,
+                        row.10, row.11, row.12, row.13, row.14, row.15, tag_ids,
+                    ));
+                }
+            }
+            out
+        } else {
+            Vec::new()
+        };
+
+        let dek_opt = if need_dek {
+            Some(self.require_dek()?)
+        } else {
+            None
+        };
+
+        for ((g, _), (_, old_pw, old_proxy_pw, cfg_json)) in to_clone.iter().zip(raw_groups_blobs) {
+            let new_id = group_id_map[&g.id].clone();
+            let is_root = g.id == root_src.id;
+            let new_parent_id = if is_root {
+                target_parent_id.map(str::to_string)
+            } else {
+                g.parent_group_id
+                    .as_ref()
+                    .and_then(|pid| group_id_map.get(pid).cloned())
+            };
+            let label = if is_root && target_parent_id == root_src.parent_group_id.as_deref() {
+                format!("{} (Copy)", g.label)
+            } else {
+                g.label.clone()
+            };
+            let pw_enc = match (old_pw, &dek_opt) {
+                (Some(ct), Some(dek)) => {
+                    let pt = decrypt_db_field(dek, "groups", &g.id, "password_enc", &ct)?;
+                    Some(encrypt_db_field(
+                        dek,
+                        "groups",
+                        &new_id,
+                        "password_enc",
+                        &pt,
+                    )?)
+                }
+                _ => None,
+            };
+            let proxy_pw_enc = match (old_proxy_pw, &dek_opt) {
+                (Some(ct), Some(dek)) => {
+                    let pt = decrypt_db_field(dek, "groups", &g.id, "proxy_password_enc", &ct)?;
+                    Some(encrypt_db_field(
+                        dek,
+                        "groups",
+                        &new_id,
+                        "proxy_password_enc",
+                        &pt,
+                    )?)
+                }
+                _ => None,
+            };
+            group_rows.push(RawGroupClone {
+                new_id,
+                label,
+                new_parent_id,
+                env: g.environment.map(|e| e.as_str().to_string()),
+                prot: g.protection_mode.map(|p| p.as_str().to_string()),
+                cfg_json,
+                pw_enc,
+                proxy_pw_enc,
+            });
+        }
+
+        for h in raw_hosts_data {
+            let new_id = new_uuid_v7();
+            let new_group_id = group_id_map[&h.4].clone();
+            let pw_enc = match (h.10, &dek_opt) {
+                (Some(ct), Some(dek)) => {
+                    let pt = decrypt_db_field(dek, "hosts", &h.0, "password_enc", &ct)?;
+                    Some(encrypt_db_field(
+                        dek,
+                        "hosts",
+                        &new_id,
+                        "password_enc",
+                        &pt,
+                    )?)
+                }
+                _ => None,
+            };
+            let proxy_pw_enc = match (h.11, &dek_opt) {
+                (Some(ct), Some(dek)) => {
+                    let pt = decrypt_db_field(dek, "hosts", &h.0, "proxy_password_enc", &ct)?;
+                    Some(encrypt_db_field(
+                        dek,
+                        "hosts",
+                        &new_id,
+                        "proxy_password_enc",
+                        &pt,
+                    )?)
+                }
+                _ => None,
+            };
+            host_rows.push(RawHostClone {
+                new_id,
+                label: h.1,
+                address: h.2,
+                port: h.3,
+                new_group_id,
+                env: h.5,
+                prot: h.6,
+                ip_version: h.7,
+                os_name: h.8,
+                cfg_json: h.9,
+                pw_enc,
+                proxy_pw_enc,
+                is_favorite: h.12,
+                notes: h.13,
+                owner: h.14,
+                purpose: h.15,
+                tag_ids: h.16,
+            });
+        }
+
+        let now = now_iso_utc();
+        let root_new_id = group_id_map[&root_src.id].clone();
+        let groups_created = group_rows.len();
+        let hosts_created = host_rows.len();
+
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction()
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        for g in &group_rows {
+            tx.execute(
+                "INSERT INTO groups (id, label, parent_group_id, environment, protection_mode, ssh_config_json, password_enc, proxy_password_enc, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+                params![
+                    g.new_id,
+                    g.label,
+                    g.new_parent_id,
+                    g.env,
+                    g.prot,
+                    g.cfg_json,
+                    g.pw_enc,
+                    g.proxy_pw_enc,
+                    now,
+                ],
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        }
+        for h in &host_rows {
+            tx.execute(
+                "INSERT INTO hosts (id, label, address, port, group_id, environment, protection_mode, ip_version, os_name, ssh_config_json, password_enc, proxy_password_enc, created_at, updated_at, is_favorite, notes, owner, purpose)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, ?14, ?15, ?16, ?17)",
+                params![
+                    h.new_id,
+                    h.label,
+                    h.address,
+                    h.port,
+                    h.new_group_id,
+                    h.env,
+                    h.prot,
+                    h.ip_version,
+                    h.os_name,
+                    h.cfg_json,
+                    h.pw_enc,
+                    h.proxy_pw_enc,
+                    now,
+                    h.is_favorite,
+                    h.notes,
+                    h.owner,
+                    h.purpose,
+                ],
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+            for tid in &h.tag_ids {
+                tx.execute(
+                    "INSERT OR IGNORE INTO host_tags (host_id, tag_id) VALUES (?1, ?2)",
+                    params![h.new_id, tid],
+                )
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            }
+        }
+        tx.commit().map_err(|e| FlipError::Storage(e.to_string()))?;
+        let root_group = load_group_with_governance(&conn, &root_new_id)?
+            .ok_or_else(|| FlipError::Storage("failed to reload cloned root group".into()))?;
+        Ok(CloneGroupResult {
+            root_group,
+            groups_created,
+            hosts_created,
+        })
+    }
+
+    /// Atomically patch shared SSH settings (port, username, key, identity, jump chain, keepalive)
+    /// across a batch of hosts.
+    pub fn batch_update_host_ssh_config(
+        &self,
+        host_ids: &[String],
+        patch: &BatchHostSshPatch,
+    ) -> FlipResult<usize> {
+        if host_ids.is_empty() {
+            return Ok(0);
+        }
+        if let Some(port) = patch.port
+            && port == 0
+        {
+            return Err(FlipError::InvalidArgument("port must be 1..=65535".into()));
+        }
+        let now = now_iso_utc();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction()
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        let mut updated = 0usize;
+        for hid in host_ids {
+            let row: Option<(i64, String)> = tx
+                .query_row(
+                    "SELECT port, ssh_config_json FROM hosts WHERE id = ?1",
+                    params![hid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            let Some((cur_port, cfg_json)) = row else {
+                continue;
+            };
+            let mut cfg: SshConfigData = serde_json::from_str(&cfg_json).unwrap_or_default();
+            if patch.clear_username {
+                cfg.username = None;
+            } else if let Some(ref u) = patch.username {
+                let trimmed = u.trim();
+                if !trimmed.is_empty() {
+                    cfg.username = Some(trimmed.to_string());
+                }
+            }
+            if patch.clear_ssh_key {
+                cfg.ssh_key_id = None;
+            } else if let Some(ref k) = patch.ssh_key_id
+                && !k.trim().is_empty()
+            {
+                cfg.ssh_key_id = Some(k.trim().to_string());
+            }
+            if patch.clear_identity {
+                cfg.identity_id = None;
+            } else if let Some(ref id) = patch.identity_id
+                && !id.trim().is_empty()
+            {
+                cfg.identity_id = Some(id.trim().to_string());
+            }
+            if patch.clear_host_chain {
+                cfg.host_chain_id = None;
+            } else if let Some(ref cid) = patch.host_chain_id
+                && !cid.trim().is_empty()
+            {
+                cfg.host_chain_id = Some(cid.trim().to_string());
+            }
+            if patch.clear_keepalive {
+                cfg.keepalive_interval_secs = None;
+            } else if let Some(ka) = patch.keepalive_interval_secs {
+                cfg.keepalive_interval_secs = Some(ka);
+            }
+            let next_port = patch.port.map(i64::from).unwrap_or(cur_port);
+            let next_json =
+                serde_json::to_string(&cfg).map_err(|e| FlipError::Storage(e.to_string()))?;
+            let n = tx
+                .execute(
+                    "UPDATE hosts SET port = ?1, ssh_config_json = ?2, updated_at = ?3 WHERE id = ?4",
+                    params![next_port, next_json, now, hid],
+                )
+                .map_err(|e| FlipError::Storage(e.to_string()))?;
+            updated += n;
+        }
+        tx.commit().map_err(|e| FlipError::Storage(e.to_string()))?;
+        Ok(updated)
+    }
+
     pub fn list_certificates_for_key(
         &self,
         ssh_key_id: &str,
@@ -4793,6 +5374,87 @@ mod tests {
         assert_eq!(h_cycle.effective_environment, HostEnvironment::Unknown);
         let merged_cycle = store.resolve_merged_host_config(&h_cycle.id).unwrap();
         assert_eq!(merged_cycle.environment, HostEnvironment::Unknown);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_clone_group_and_batch_update_host_ssh_config_work() {
+        let (store, dir) = temp_store();
+
+        let root = store
+            .save_group(&GroupInput {
+                label: "Prod".into(),
+                environment: Some(HostEnvironment::Prod),
+                ssh_config: SshConfigData {
+                    username: Some("ops".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap();
+        let child = store
+            .save_group(&GroupInput {
+                label: "ES".into(),
+                parent_group_id: Some(root.id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        let other = store
+            .save_group(&GroupInput {
+                label: "Staging".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let h1 = store
+            .save_host(&HostInput {
+                label: "es-1".into(),
+                address: "10.0.1.1".into(),
+                port: 22,
+                group_id: Some(child.id.clone()),
+                tags: vec!["search".into()],
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Cycle rejection: cannot move parent into its own descendant
+        assert!(store.move_group(&root.id, Some(&child.id)).is_err());
+
+        // Move child under `other`
+        let moved = store.move_group(&child.id, Some(&other.id)).unwrap();
+        assert_eq!(moved.parent_group_id.as_deref(), Some(other.id.as_str()));
+
+        // Clone `other` including subgroups and hosts into root (same parent => "(Copy)")
+        let cloned = store.clone_group(&other.id, None, true, true).unwrap();
+        assert_eq!(cloned.root_group.label, "Staging (Copy)");
+        assert_eq!(cloned.groups_created, 2);
+        assert_eq!(cloned.hosts_created, 1);
+        let all_hosts = store.list_hosts().unwrap();
+        assert_eq!(all_hosts.len(), 2);
+        let cloned_host = all_hosts.iter().find(|h| h.id != h1.id).unwrap();
+        assert_eq!(cloned_host.label, "es-1");
+        assert_eq!(cloned_host.tags, vec!["search".to_string()]);
+
+        // Batch update SSH config
+        let updated = store
+            .batch_update_host_ssh_config(
+                &[h1.id.clone(), cloned_host.id.clone()],
+                &BatchHostSshPatch {
+                    port: Some(2222),
+                    username: Some("admin".into()),
+                    keepalive_interval_secs: Some(30),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(updated, 2);
+        let refreshed = store.list_hosts().unwrap();
+        for h in refreshed {
+            assert_eq!(h.port, 2222);
+            assert_eq!(h.ssh_config.username.as_deref(), Some("admin"));
+            assert_eq!(h.ssh_config.keepalive_interval_secs, Some(30));
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

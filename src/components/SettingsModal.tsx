@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Cloud,
   Cpu,
@@ -23,6 +23,7 @@ import {
 import type {
   AppSettings,
   AutocompleteMode,
+  BiometricStatus,
   BundleValidationReport,
   CliInstallScope,
   CliInstallStatus,
@@ -61,6 +62,7 @@ import {
   applyPuttyImport,
   applyTermiusCsvImport,
   cancelUpdateDownload,
+  checkBiometricStatus,
   checkForUpdates,
   clipboardWriteText,
   deleteCustomTheme,
@@ -79,6 +81,7 @@ import {
   importThemeJson,
   installCliEntry,
   installVerifiedUpdate,
+  lockVault,
   onUpdateDownloadProgress,
   pickLocalPath,
   previewExportBundle,
@@ -88,6 +91,7 @@ import {
   revealInFinder,
   rotateVaultKek,
   uninstallCliEntry,
+  unlockVaultBiometric,
   unlockVaultPassphrase,
   validateBundle,
 } from '../lib/ipc';
@@ -175,6 +179,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [passphrase, setPassphrase] = useState('');
   const [vaultMessage, setVaultMessage] = useState<string | null>(null);
   const [vaultError, setVaultError] = useState<string | null>(null);
+  const [biometricStatus, setBiometricStatus] = useState<BiometricStatus | null>(null);
+  const [hotkeyError, setHotkeyError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   // Highlight rule builder state
@@ -346,7 +352,33 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     if (open && tab === 'app') {
       void refreshCliStatus();
     }
+    if (open && tab === 'security') {
+      let alive = true;
+      void checkBiometricStatus()
+        .then((st) => {
+          if (alive) setBiometricStatus(st);
+        })
+        .catch(() => {
+          if (alive) setBiometricStatus(null);
+        });
+      return () => {
+        alive = false;
+      };
+    }
   }, [open, tab]);
+
+  const commit = useCallback(
+    async (next: AppSettings) => {
+      setDraft(next);
+      try {
+        await onSaveSettings(next);
+      } catch (err) {
+        setDraft(settings);
+        throw err;
+      }
+    },
+    [onSaveSettings, settings],
+  );
 
   useEffect(() => {
     if (!open || !recordingAction) return;
@@ -370,7 +402,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [open, recordingAction, draft]);
+  }, [open, recordingAction, draft, commit]);
 
   const shortcutConflicts = useMemo(
     () => findShortcutConflicts({ ...DEFAULT_SHORTCUTS, ...(draft.shortcuts ?? {}) }),
@@ -381,16 +413,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const isExiting = !open || presence.phase === 'exiting';
 
   if (!presence.mounted) return null;
-
-  const commit = async (next: AppSettings) => {
-    setDraft(next);
-    try {
-      await onSaveSettings(next);
-    } catch (err) {
-      setDraft(settings);
-      throw err;
-    }
-  };
 
   const ensureSyncSettingsPersisted = async () => {
     if ((draft.icloudSync?.folderPath ?? '') !== (settings.icloudSync?.folderPath ?? '')) {
@@ -424,6 +446,38 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       const next = await rotateVaultKek();
       onVaultUpdated(next);
       setVaultMessage(`${t('settings.rotateDone')} v${next.keyVersion}`);
+    } catch (err) {
+      const payload = err as FlipErrorPayload;
+      setVaultError(payload?.detail || String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleLockVault = async () => {
+    setVaultError(null);
+    setVaultMessage(null);
+    setBusy(true);
+    try {
+      const next = await lockVault();
+      onVaultUpdated(next);
+      setVaultMessage(t('nav.vaultLocked'));
+    } catch (err) {
+      const payload = err as FlipErrorPayload;
+      setVaultError(payload?.detail || String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUnlockBiometric = async () => {
+    setVaultError(null);
+    setVaultMessage(null);
+    setBusy(true);
+    try {
+      const next = await unlockVaultBiometric(t('vault.touchIdUnlock'));
+      onVaultUpdated(next);
+      setVaultMessage(`${t('nav.vaultUnlocked')} (v${next.keyVersion})`);
     } catch (err) {
       const payload = err as FlipErrorPayload;
       setVaultError(payload?.detail || String(err));
@@ -975,6 +1029,132 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         void commit({
                           ...draft,
                           terminal: { ...draft.terminal, skipRuntimeShells },
+                        })
+                      }
+                    />
+                  )}
+                </SettingRow>
+                <SettingRow label={t('settings.stickyCommandHeader')}>
+                  {(labelId) => (
+                    <Switch
+                      checked={draft.terminal.stickyCommandHeader !== false}
+                      ariaLabelledBy={labelId}
+                      onChange={(stickyCommandHeader) =>
+                        void commit({
+                          ...draft,
+                          terminal: { ...draft.terminal, stickyCommandHeader },
+                        })
+                      }
+                    />
+                  )}
+                </SettingRow>
+                <SettingRow label={t('settings.enableLigatures')}>
+                  {(labelId) => (
+                    <Switch
+                      checked={Boolean(draft.terminal.enableLigatures)}
+                      ariaLabelledBy={labelId}
+                      onChange={(enableLigatures) =>
+                        void commit({
+                          ...draft,
+                          terminal: { ...draft.terminal, enableLigatures },
+                        })
+                      }
+                    />
+                  )}
+                </SettingRow>
+                <SettingRow label={t('settings.enableInlineImages')}>
+                  {(labelId) => (
+                    <Switch
+                      checked={Boolean(draft.terminal.enableInlineImages)}
+                      ariaLabelledBy={labelId}
+                      onChange={(enableInlineImages) =>
+                        void commit({
+                          ...draft,
+                          terminal: { ...draft.terminal, enableInlineImages },
+                        })
+                      }
+                    />
+                  )}
+                </SettingRow>
+                <SettingRow label={t('settings.globalHotkey')}>
+                  {(labelId) => (
+                    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 4 }}>
+                      <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                        <input
+                          id={labelId}
+                          style={{ width: 170 }}
+                          value={draft.terminal.globalHotkey ?? ''}
+                          placeholder="Option+Space"
+                          onChange={(e) => {
+                            setHotkeyError(null);
+                            setDraft({
+                              ...draft,
+                              terminal: {
+                                ...draft.terminal,
+                                globalHotkey: e.target.value || null,
+                              },
+                            });
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              (e.currentTarget as HTMLInputElement).blur();
+                            }
+                          }}
+                          onBlur={() => {
+                            const normalizedHotkey = draft.terminal.globalHotkey?.trim() || null;
+                            if (normalizedHotkey === (settings.terminal.globalHotkey ?? null)) {
+                              setHotkeyError(null);
+                              return;
+                            }
+                            setHotkeyError(null);
+                            void commit({
+                              ...draft,
+                              terminal: {
+                                ...draft.terminal,
+                                globalHotkey: normalizedHotkey,
+                              },
+                            }).catch((err) => {
+                              const payload = err as FlipErrorPayload;
+                              setHotkeyError(payload?.detail || String(err));
+                            });
+                          }}
+                        />
+                        {draft.terminal.globalHotkey && (
+                          <IconButton
+                            className="btn-ghost btn-xs"
+                            label={t('pane.close')}
+                            onClick={() => {
+                              setHotkeyError(null);
+                              void commit({
+                                ...draft,
+                                terminal: { ...draft.terminal, globalHotkey: null },
+                              }).catch((err) => {
+                                const payload = err as FlipErrorPayload;
+                                setHotkeyError(payload?.detail || String(err));
+                              });
+                            }}
+                          >
+                            <X size={12} />
+                          </IconButton>
+                        )}
+                      </div>
+                      {hotkeyError && (
+                        <span className="text-danger mono-xs" style={{ maxWidth: 260, textAlign: 'right' }}>
+                          {hotkeyError}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </SettingRow>
+                <SettingRow label={t('settings.quakeMode')}>
+                  {(labelId) => (
+                    <Switch
+                      checked={Boolean(draft.terminal.quakeMode)}
+                      ariaLabelledBy={labelId}
+                      onChange={(quakeMode) =>
+                        void commit({
+                          ...draft,
+                          terminal: { ...draft.terminal, quakeMode },
                         })
                       }
                     />
@@ -2608,14 +2788,62 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
 
               {vault.unlocked && vault.keychainAvailable && (
-                <div>
+                <div className="vault-form-row" style={{ gap: 8 }}>
                   <button
+                    type="button"
                     className="btn-secondary"
                     disabled={busy}
                     onClick={() => void handleRotateKek()}
                   >
                     {t('settings.rotateKek')}
                   </button>
+                  {vault.mode === 'keychain' && (
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      disabled={busy}
+                      onClick={() => void handleLockVault()}
+                    >
+                      {t('vault.touchIdLock')}
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {vault.mode === 'keychain' && (
+                <div className="info-card">
+                  <SettingRow label={t('vault.touchIdOnLaunch')}>
+                    {(labelId) => (
+                      <Switch
+                        checked={Boolean(draft.terminal.requireTouchIdOnLaunch)}
+                        disabled={!biometricStatus?.available && !draft.terminal.requireTouchIdOnLaunch}
+                        ariaLabelledBy={labelId}
+                        onChange={(requireTouchIdOnLaunch) =>
+                          void commit({
+                            ...draft,
+                            terminal: { ...draft.terminal, requireTouchIdOnLaunch },
+                          })
+                        }
+                      />
+                    )}
+                  </SettingRow>
+                  {!vault.unlocked && (
+                    <div className="vault-form-row" style={{ marginTop: 8 }}>
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        disabled={busy || !biometricStatus?.available}
+                        onClick={() => void handleUnlockBiometric()}
+                      >
+                        {t('vault.touchIdUnlock')}
+                      </button>
+                    </div>
+                  )}
+                  {biometricStatus && !biometricStatus.available && (
+                    <p className="muted-text" style={{ marginTop: 6 }}>
+                      {biometricStatus.message || t('vault.touchIdUnavailable')}
+                    </p>
+                  )}
                 </div>
               )}
 

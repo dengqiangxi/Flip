@@ -114,7 +114,7 @@ export const KnownHostsView: React.FC<KnownHostsViewProps> = ({
             <div key={rec.id} className="entity-card">
               <div className="entity-card-main">
                 <div className="entity-card-title">
-                  <strong className="mono-sm">{rec.hostnames}</strong>
+                  <strong className="mono-sm selectable">{rec.hostnames}</strong>
                   <span className={`mini-tag source-${rec.source}`}>{rec.source}</span>
                   <span className="mini-tag">{rec.keyType}</span>
                   {rec.marker && (
@@ -130,7 +130,7 @@ export const KnownHostsView: React.FC<KnownHostsViewProps> = ({
                     <span className="tag-pill">{t('knownHosts.overridesSystem')}</span>
                   )}
                 </div>
-                <div className="mono-xs muted-text">{rec.fingerprint}</div>
+                <div className="mono-xs muted-text selectable">{rec.fingerprint}</div>
               </div>
               <div className="entity-card-actions">
                 {!rec.id.startsWith('system-') &&

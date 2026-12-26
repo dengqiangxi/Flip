@@ -19,11 +19,13 @@ import {
   ShieldAlert,
   Sparkles,
   Trash2,
+  Ungroup,
   X,
 } from 'lucide-react';
-import type { SessionInfo, TabState, WorkspacePresetRecord } from '../types';
+import type { EnvTag, SessionInfo, SplitDropPlacement, TabState, WorkspacePresetRecord } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import type { ArmedCloseState } from '../lib/closeGuard';
+import { hitTestTabDragTarget } from '../lib/tabDragHitTest';
 import { collectPanes } from '../state/workspace';
 import { Drawer } from './ui/Dialog';
 import { useAnimatedPresence, useRetainedValue } from '../lib/useAnimatedPresence';
@@ -53,6 +55,9 @@ interface TabBarProps {
   onNewTab: () => void;
   onSplitRight: (tabId?: string) => void;
   onSplitDown: (tabId?: string) => void;
+  onUnsplitTab?: (tabId: string) => void;
+  onRotateSplit?: (tabId: string) => void;
+  onEqualizeSplit?: (tabId: string) => void;
   onToggleSidebar: () => void;
   onToggleZoom: () => void;
   onCycleBroadcast?: () => void;
@@ -76,6 +81,16 @@ interface TabBarProps {
   onOpenPalette: () => void;
   onTabDragStart?: (tabId: string) => void;
   onTabDragEnd?: (tabId: string, handledInternally: boolean) => void;
+  onTabDragHoverPane?: (
+    hover: { targetTabId: string; targetPaneId: string; placement: SplitDropPlacement } | null,
+  ) => void;
+  onTabDropToSplit?: (
+    targetTabId: string,
+    sourceTabId: string,
+    targetPaneId: string,
+    placement: SplitDropPlacement,
+  ) => void;
+  onTabDragOutsideChange?: (outside: boolean) => void;
   armedClose?: ArmedCloseState | null;
   onConfirmArmedClose?: () => void;
   onCancelArmedClose?: () => void;
@@ -107,6 +122,9 @@ const TabBarInner: React.FC<TabBarProps> = ({
   onNewTab,
   onSplitRight,
   onSplitDown,
+  onUnsplitTab,
+  onRotateSplit,
+  onEqualizeSplit,
   onToggleSidebar,
   onToggleZoom,
   onCycleBroadcast,
@@ -130,6 +148,9 @@ const TabBarInner: React.FC<TabBarProps> = ({
   onOpenPalette,
   onTabDragStart,
   onTabDragEnd,
+  onTabDragHoverPane,
+  onTabDropToSplit,
+  onTabDragOutsideChange,
   armedClose = null,
   onConfirmArmedClose,
   onCancelArmedClose,
@@ -137,6 +158,14 @@ const TabBarInner: React.FC<TabBarProps> = ({
 }) => {
   const [dragTabId, setDragTabId] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
+  const [pointerDragGhost, setPointerDragGhost] = useState<{
+    tabId: string;
+    title: string;
+    envTag?: EnvTag | null;
+    x: number;
+    y: number;
+  } | null>(null);
+  const suppressNextClickRef = useRef<number>(0);
   const [editingTabId, setEditingTabId] = useState<string | null>(null);
   const [editValue, setEditValue] = useState('');
   const [ctxMenu, setCtxMenu] = useState<{ tabId: string; x: number; y: number } | null>(null);
@@ -149,6 +178,163 @@ const TabBarInner: React.FC<TabBarProps> = ({
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const renameCancelledRef = useRef(false);
   const dropHandledRef = useRef(false);
+
+  const pointerDragCallbacksRef = useRef({
+    onReorderTabs,
+    onTabDragStart,
+    onTabDragEnd,
+    onTabDragHoverPane,
+    onTabDropToSplit,
+    onTabDragOutsideChange,
+  });
+  pointerDragCallbacksRef.current = {
+    onReorderTabs,
+    onTabDragStart,
+    onTabDragEnd,
+    onTabDragHoverPane,
+    onTabDropToSplit,
+    onTabDragOutsideChange,
+  };
+
+  const startTabPointerDrag = useCallback(
+    (
+      e: React.PointerEvent<HTMLDivElement>,
+      tabId: string,
+      title: string,
+      envTag: EnvTag | null | undefined,
+    ) => {
+      if (e.button !== 0 || editingTabId === tabId) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('button, input')) return;
+
+      const startX = e.clientX;
+      const startY = e.clientY;
+      let active = false;
+      let lastHit: ReturnType<typeof hitTestTabDragTarget> = { kind: 'none' };
+      let lastPaneHoverKey = '';
+      let lastOutside = false;
+
+      const cleanup = () => {
+        window.removeEventListener('pointermove', onMove, true);
+        window.removeEventListener('pointerup', onUp, true);
+        window.removeEventListener('pointercancel', onCancel, true);
+        window.removeEventListener('keydown', onKeyDown, true);
+        window.removeEventListener('blur', onCancel);
+        document.body.style.userSelect = '';
+        document.body.classList.remove('is-flip-dragging');
+        setPointerDragGhost(null);
+        setDragTabId(null);
+        setDragOverId(null);
+        pointerDragCallbacksRef.current.onTabDragHoverPane?.(null);
+        pointerDragCallbacksRef.current.onTabDragOutsideChange?.(false);
+      };
+
+      const onMove = (ev: PointerEvent) => {
+        const dx = ev.clientX - startX;
+        const dy = ev.clientY - startY;
+        if (!active) {
+          if (Math.hypot(dx, dy) < 6) return;
+          active = true;
+          suppressNextClickRef.current = Date.now() + 250;
+          document.body.style.userSelect = 'none';
+          document.body.classList.add('is-flip-dragging');
+          window.getSelection()?.removeAllRanges();
+          setDragTabId(tabId);
+          pointerDragCallbacksRef.current.onTabDragStart?.(tabId);
+        }
+
+        setPointerDragGhost({
+          tabId,
+          title,
+          envTag,
+          x: ev.clientX,
+          y: ev.clientY,
+        });
+
+        const hit = hitTestTabDragTarget(ev.clientX, ev.clientY, tabId);
+        lastHit = hit;
+
+        if (hit.kind === 'tab' && hit.targetTabId !== tabId) {
+          setDragOverId(hit.targetTabId);
+        } else {
+          setDragOverId(null);
+        }
+
+        const nextPaneHoverKey =
+          hit.kind === 'pane' ? `${hit.targetTabId}|${hit.targetPaneId}|${hit.placement}` : '';
+        if (nextPaneHoverKey !== lastPaneHoverKey) {
+          lastPaneHoverKey = nextPaneHoverKey;
+          pointerDragCallbacksRef.current.onTabDragHoverPane?.(
+            hit.kind === 'pane'
+              ? {
+                  targetTabId: hit.targetTabId,
+                  targetPaneId: hit.targetPaneId,
+                  placement: hit.placement,
+                }
+              : null,
+          );
+        }
+
+        const nextOutside = hit.kind === 'outside';
+        if (nextOutside !== lastOutside) {
+          lastOutside = nextOutside;
+          pointerDragCallbacksRef.current.onTabDragOutsideChange?.(nextOutside);
+        }
+      };
+
+      const onUp = (ev: PointerEvent) => {
+        if (!active) {
+          cleanup();
+          return;
+        }
+        suppressNextClickRef.current = Date.now() + 250;
+        const finalHit = hitTestTabDragTarget(ev.clientX, ev.clientY, tabId);
+        const resolvedHit = finalHit.kind !== 'none' ? finalHit : lastHit;
+        cleanup();
+
+        if (resolvedHit.kind === 'tab' && resolvedHit.targetTabId !== tabId) {
+          pointerDragCallbacksRef.current.onReorderTabs(tabId, resolvedHit.targetTabId);
+          pointerDragCallbacksRef.current.onTabDragEnd?.(tabId, true);
+        } else if (
+          resolvedHit.kind === 'pane' &&
+          resolvedHit.targetTabId !== tabId &&
+          pointerDragCallbacksRef.current.onTabDropToSplit
+        ) {
+          pointerDragCallbacksRef.current.onTabDropToSplit(
+            resolvedHit.targetTabId,
+            tabId,
+            resolvedHit.targetPaneId,
+            resolvedHit.placement,
+          );
+          pointerDragCallbacksRef.current.onTabDragEnd?.(tabId, true);
+        } else {
+          pointerDragCallbacksRef.current.onTabDragEnd?.(tabId, false);
+        }
+      };
+
+      const onCancel = () => {
+        const wasActive = active;
+        cleanup();
+        if (wasActive) {
+          pointerDragCallbacksRef.current.onTabDragEnd?.(tabId, true);
+        }
+      };
+
+      const onKeyDown = (ev: KeyboardEvent) => {
+        if (ev.key === 'Escape') {
+          ev.preventDefault();
+          onCancel();
+        }
+      };
+
+      window.addEventListener('pointermove', onMove, true);
+      window.addEventListener('pointerup', onUp, true);
+      window.addEventListener('pointercancel', onCancel, true);
+      window.addEventListener('keydown', onKeyDown, true);
+      window.addEventListener('blur', onCancel);
+    },
+    [editingTabId],
+  );
 
   const updateScrollFades = useCallback(() => {
     const el = stripRef.current;
@@ -317,8 +503,9 @@ const TabBarInner: React.FC<TabBarProps> = ({
                 role="tab"
                 aria-selected={isActive}
                 tabIndex={isTabStop ? 0 : -1}
-                draggable={editingTabId !== tab.id}
+                data-tab-id={tab.id}
                 className={`tab-item ${isActive ? 'active' : ''} ${envTag === 'prod' ? 'is-env-prod' : ''} ${tab.pinned ? 'is-pinned' : ''} ${dragOverId === tab.id ? 'drag-over' : ''}`}
+                onPointerDown={(e) => startTabPointerDrag(e, tab.id, displayTitle, envTag)}
                 onDragStart={(e) => {
                   dropHandledRef.current = false;
                   setDragTabId(tab.id);
@@ -355,7 +542,10 @@ const TabBarInner: React.FC<TabBarProps> = ({
                   setDragOverId(null);
                   onTabDragEnd?.(tab.id, handled);
                 }}
-                onClick={() => onSelectTab(tab.id)}
+                onClick={() => {
+                  if (Date.now() < suppressNextClickRef.current) return;
+                  onSelectTab(tab.id);
+                }}
                 onKeyDown={(e) => {
                   if (editingTabId === tab.id || e.target !== e.currentTarget) return;
                   if (e.metaKey || e.ctrlKey) return;
@@ -557,6 +747,16 @@ const TabBarInner: React.FC<TabBarProps> = ({
             )}
           </button>
         )}
+        {isActiveTabSplit && onUnsplitTab && activeTabId && (
+          <IconButton
+            label={t('tab.unsplitAll')}
+            className="icon-btn"
+            title={t('tab.unsplitAll')}
+            onClick={() => onUnsplitTab(activeTabId)}
+          >
+            <Ungroup size={14} strokeWidth={1.65} />
+          </IconButton>
+        )}
         {onSavePreset && (
           <button
             type="button"
@@ -731,6 +931,46 @@ const TabBarInner: React.FC<TabBarProps> = ({
             <span>{t('tab.splitDown')}</span>
             <kbd>⌘⇧D</kbd>
           </button>
+          {collectPanes(retainedCtxTab.root).length > 1 && (
+            <>
+              {onUnsplitTab && (
+                <button
+                  type="button"
+                  className="ui-ctx-item"
+                  onClick={() => {
+                    onUnsplitTab(retainedCtxTab.id);
+                    setCtxMenu(null);
+                  }}
+                >
+                  <span>{t('tab.unsplitAll')}</span>
+                </button>
+              )}
+              {onRotateSplit && (
+                <button
+                  type="button"
+                  className="ui-ctx-item"
+                  onClick={() => {
+                    onRotateSplit(retainedCtxTab.id);
+                    setCtxMenu(null);
+                  }}
+                >
+                  <span>{t('tab.rotateSplit')}</span>
+                </button>
+              )}
+              {onEqualizeSplit && (
+                <button
+                  type="button"
+                  className="ui-ctx-item"
+                  onClick={() => {
+                    onEqualizeSplit(retainedCtxTab.id);
+                    setCtxMenu(null);
+                  }}
+                >
+                  <span>{t('tab.equalizeSplit')}</span>
+                </button>
+              )}
+            </>
+          )}
           <button
             type="button"
             className="ui-ctx-item"
@@ -842,6 +1082,20 @@ const TabBarInner: React.FC<TabBarProps> = ({
             <span>{t('tab.close')}</span>
           </button>
         </Drawer>
+      )}
+
+      {pointerDragGhost && (
+        <div
+          className="tab-drag-floating-ghost"
+          style={{ left: pointerDragGhost.x, top: pointerDragGhost.y }}
+          aria-hidden="true"
+        >
+          {pointerDragGhost.envTag && (
+            <span className={`env-dot env-dot-${pointerDragGhost.envTag}`} />
+          )}
+          {pointerDragGhost.envTag === 'prod' && <span className="tab-prod-badge">PROD</span>}
+          <span>{pointerDragGhost.title}</span>
+        </div>
       )}
 
       {armedClose && (

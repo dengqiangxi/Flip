@@ -1,6 +1,7 @@
 import { ignoreRowKey } from '../lib/inputHygiene';
 import { useKeyedValue } from '../lib/keyedStore';
 import { shouldPassShortcutToApp } from '../lib/shortcuts';
+import { hitTestPaneDragTarget } from '../lib/tabDragHitTest';
 import { sharedWebglContextPool } from '../lib/webglPool';
 import {
   commandBlocksStore,
@@ -14,6 +15,7 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowRightLeft,
+  ArrowUp,
   BookmarkPlus,
   Check,
   Columns2,
@@ -158,9 +160,11 @@ import { buildXtermTheme } from '../lib/theme';
 import {
   buildFailedBlockExplainContext,
   computeLineDiff,
+  findStickyCommandBlock,
   formatFoldedBlockPreview,
   getLensDisplayTitle,
   getLensShortLabel,
+  type StickyCommandMatch,
 } from '../lib/commandBlocks';
 import { AutocompletePopup, getAutocompleteOptionId } from './AutocompletePopup';
 import { GhostOverlay } from './GhostOverlay';
@@ -217,6 +221,7 @@ export interface TerminalPaneHandle {
 
 interface TerminalPaneProps {
   paneId: string;
+  tabId?: string | null;
   sessionId: string;
   sessionInfo?: SessionInfo;
   connectionLogs?: ConnectionLogEntry[];
@@ -230,7 +235,17 @@ interface TerminalPaneProps {
   isBroadcastTarget?: boolean;
   isDragOver?: boolean;
   draggingTabId?: string | null;
+  tabDropPreviewPlacement?: SplitDropPlacement | null;
   onDropTabToSplit?: (sourceTabId: string, targetPaneId: string, placement: SplitDropPlacement) => void;
+  onDetachPaneToTab?: () => void;
+  onMovePaneInSplit?: (
+    sourcePaneId: string,
+    targetPaneId: string,
+    placement: SplitDropPlacement,
+  ) => void;
+  onPaneDragHover?: (
+    hover: { targetTabId: string; targetPaneId: string; placement: SplitDropPlacement } | null,
+  ) => void;
   envTag?: EnvTag | null;
   protectionMode?: HostProtectionMode;
   mcpClientName?: string | null;
@@ -311,6 +326,7 @@ function statBarTone(pct: number | null): string {
 
 const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
   paneId,
+  tabId = null,
   sessionId,
   sessionInfo: sessionInfoProp,
   connectionLogs: connectionLogsProp,
@@ -324,7 +340,11 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
   isBroadcastTarget = false,
   isDragOver = false,
   draggingTabId = null,
+  tabDropPreviewPlacement = null,
   onDropTabToSplit,
+  onDetachPaneToTab,
+  onMovePaneInSplit,
+  onPaneDragHover,
   envTag = null,
   protectionMode = 'standard',
   mcpClientName = null,
@@ -1681,6 +1701,14 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
   highlightRulesRef.current = compiledHighlightRules;
 
   const blockLinesRef = useRef<Map<string, { start: number; end?: number }>>(new Map());
+  const oscCommandSpansRef = useRef<
+    Array<{ blockId?: string; startMarker: IMarker; endMarker?: IMarker; isFallback?: boolean; createdAt: number }>
+  >([]);
+  const fallbackEnterMarkersRef = useRef<IMarker[]>([]);
+  const blockSpanMapRef = useRef<
+    Map<string, { blockId?: string; startMarker: IMarker; endMarker?: IMarker; isFallback?: boolean; createdAt: number }>
+  >(new Map());
+  const recomputeStickyRef = useRef<() => void>(() => {});
 
   useEffect(() => {
     if (!timelineOpen || isPendingTmuxPlaceholder) return;
@@ -1818,6 +1846,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
   const [searchWholeWord, setSearchWholeWord] = useState(false);
   const [searchResults, setSearchResults] = useState<{ index: number; count: number } | null>(null);
   const [scrolledUp, setScrolledUp] = useState(false);
+  const [stickyBlock, setStickyBlock] = useState<StickyCommandMatch | null>(null);
   const [hasNewOutput, setHasNewOutput] = useState(false);
   const [bellFlash, setBellFlash] = useState(false);
   const [termCtxMenu, setTermCtxMenu] = useState<{
@@ -1832,6 +1861,111 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
   const retainedTermCtxMenu = useRetainedValue(termCtxMenu, termCtxMenuPresence.mounted);
   const [connectElapsedSec, setConnectElapsedSec] = useState(0);
   const [tabDropPlacement, setTabDropPlacement] = useState<SplitDropPlacement | null>(null);
+  const [paneDragGhost, setPaneDragGhost] = useState<{
+    x: number;
+    y: number;
+    overTabbar: boolean;
+  } | null>(null);
+
+  const paneDragCallbacksRef = useRef({
+    onDetachPaneToTab,
+    onMovePaneInSplit,
+    onPaneDragHover,
+  });
+  paneDragCallbacksRef.current = {
+    onDetachPaneToTab,
+    onMovePaneInSplit,
+    onPaneDragHover,
+  };
+
+  const startPaneHeaderDrag = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (!isSplitPane || isPip || !tabId || e.button !== 0) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('button, input')) return;
+
+      const startX = e.clientX;
+      const startY = e.clientY;
+      let active = false;
+      let lastHoverKey = '';
+      let lastHit: ReturnType<typeof hitTestPaneDragTarget> = { kind: 'none' };
+
+      const cleanup = () => {
+        window.removeEventListener('pointermove', onMove, true);
+        window.removeEventListener('pointerup', onUp, true);
+        window.removeEventListener('pointercancel', onCancel, true);
+        window.removeEventListener('keydown', onKeyDown, true);
+        window.removeEventListener('blur', onCancel);
+        document.body.style.userSelect = '';
+        document.body.classList.remove('is-flip-dragging');
+        setPaneDragGhost(null);
+        paneDragCallbacksRef.current.onPaneDragHover?.(null);
+      };
+
+      const onMove = (ev: PointerEvent) => {
+        if (!active) {
+          if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < 6) return;
+          active = true;
+          document.body.style.userSelect = 'none';
+          document.body.classList.add('is-flip-dragging');
+          window.getSelection()?.removeAllRanges();
+        }
+        const hit = hitTestPaneDragTarget(ev.clientX, ev.clientY, tabId, paneId);
+        lastHit = hit;
+        setPaneDragGhost({
+          x: ev.clientX,
+          y: ev.clientY,
+          overTabbar: hit.kind === 'tabbar',
+        });
+        const nextKey = hit.kind === 'pane' ? `${hit.targetPaneId}|${hit.placement}` : '';
+        if (nextKey !== lastHoverKey) {
+          lastHoverKey = nextKey;
+          paneDragCallbacksRef.current.onPaneDragHover?.(
+            hit.kind === 'pane'
+              ? { targetTabId: tabId, targetPaneId: hit.targetPaneId, placement: hit.placement }
+              : null,
+          );
+        }
+      };
+
+      const onUp = (ev: PointerEvent) => {
+        if (!active) {
+          cleanup();
+          return;
+        }
+        const finalHit = hitTestPaneDragTarget(ev.clientX, ev.clientY, tabId, paneId);
+        const resolved = finalHit.kind !== 'none' ? finalHit : lastHit;
+        cleanup();
+        if (resolved.kind === 'tabbar') {
+          paneDragCallbacksRef.current.onDetachPaneToTab?.();
+        } else if (resolved.kind === 'pane') {
+          paneDragCallbacksRef.current.onMovePaneInSplit?.(
+            paneId,
+            resolved.targetPaneId,
+            resolved.placement,
+          );
+        }
+      };
+
+      const onCancel = () => {
+        cleanup();
+      };
+
+      const onKeyDown = (ev: KeyboardEvent) => {
+        if (ev.key === 'Escape') {
+          ev.preventDefault();
+          cleanup();
+        }
+      };
+
+      window.addEventListener('pointermove', onMove, true);
+      window.addEventListener('pointerup', onUp, true);
+      window.addEventListener('pointercancel', onCancel, true);
+      window.addEventListener('keydown', onKeyDown, true);
+      window.addEventListener('blur', onCancel);
+    },
+    [isSplitPane, isPip, tabId, paneId],
+  );
 
   useEffect(() => {
     if (!draggingTabId) {
@@ -1840,6 +1974,10 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
   }, [draggingTabId]);
 
   const scrolledUpRef = useRef(false);
+  const commandBlocksRef = useRef(commandBlocks);
+  commandBlocksRef.current = commandBlocks;
+  const ligaturesAddonRef = useRef<{ dispose: () => void } | null>(null);
+  const imageAddonRef = useRef<{ dispose: () => void } | null>(null);
   const lastSentDimsRef = useRef<{ cols: number; rows: number }>({ cols: 0, rows: 0 });
   const receivedBytesRef = useRef(0);
   const recentTextRef = useRef<RecentTextBuffer>(createRecentTextBuffer());
@@ -2002,6 +2140,42 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
       }
     });
 
+    const blockSpanMap = blockSpanMapRef.current;
+    const refreshLiveStickyBlock = () => {
+      if (disposed) return;
+      const buf = term.buffer.active;
+      // Sync live xterm IMarker lines (which automatically track scrollback shifts)
+      for (const [blkId, span] of blockSpanMap.entries()) {
+        if (!span.startMarker.isDisposed && span.startMarker.line >= 0) {
+          const endLine =
+            span.endMarker && !span.endMarker.isDisposed && span.endMarker.line >= 0
+              ? span.endMarker.line
+              : undefined;
+          blockLinesRef.current.set(blkId, { start: span.startMarker.line, end: endLine });
+        }
+      }
+      if (settingsRef.current.terminal.stickyCommandHeader !== false) {
+        const nextSticky = findStickyCommandBlock(
+          commandBlocksRef.current,
+          blockLinesRef.current,
+          buf.viewportY,
+          buf.type !== 'normal',
+          buf.length,
+        );
+        setStickyBlock((prev) =>
+          prev?.block.id === nextSticky?.block.id &&
+          prev?.startLine === nextSticky?.startLine &&
+          prev?.block.exitCode === nextSticky?.block.exitCode &&
+          prev?.block.durationMs === nextSticky?.block.durationMs
+            ? prev
+            : nextSticky,
+        );
+      } else {
+        setStickyBlock((prev) => (prev ? null : prev));
+      }
+    };
+    recomputeStickyRef.current = refreshLiveStickyBlock;
+
     const updateScrollState = () => {
       if (disposed) return;
       const buf = term.buffer.active;
@@ -2017,8 +2191,20 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
         setScrolledUp(isUp);
         if (!isUp) setHasNewOutput(false);
       }
+      refreshLiveStickyBlock();
     };
     const scrollDisposable = term.onScroll(updateScrollState);
+    let writeStickyRaf = 0;
+    const writeParsedDisposable =
+      typeof term.onWriteParsed === 'function'
+        ? term.onWriteParsed(() => {
+            if (disposed || writeStickyRaf) return;
+            writeStickyRaf = requestAnimationFrame(() => {
+              writeStickyRaf = 0;
+              refreshLiveStickyBlock();
+            });
+          })
+        : { dispose: () => {} };
 
     const recordPromptMarker = () => {
       if (term.buffer.active.type !== 'normal') return;
@@ -2181,11 +2367,64 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
         isCommandExecutingRef.current = true;
         dismissAutocomplete();
         invalidatePathTabRef.current();
+        if (term.buffer.active.type === 'normal') {
+          const buf = term.buffer.active;
+          const curLine = buf.baseY + buf.cursorY;
+          const anchorLine = oscPromptAnchorRef.current?.absLine;
+          const offset =
+            anchorLine !== undefined && anchorLine <= curLine
+              ? Math.max(-8, anchorLine - curLine)
+              : curLine > 0
+                ? -1
+                : 0;
+          const startMarker = term.registerMarker(offset) ?? term.registerMarker(0);
+          if (startMarker && !startMarker.isDisposed && startMarker.line >= 0) {
+            // If `CommandStarted` arrived before xterm parsed `133;C` and bound a fallback Enter marker,
+            // upgrade that newest block in place so subsequent blocks never shift off-by-one.
+            const latestBlk = commandBlocksRef.current[commandBlocksRef.current.length - 1];
+            const latestSpan = latestBlk ? blockSpanMapRef.current.get(latestBlk.id) : undefined;
+            if (
+              latestBlk &&
+              latestSpan &&
+              latestSpan.isFallback &&
+              !latestSpan.endMarker &&
+              Date.now() - latestSpan.createdAt < 1500
+            ) {
+              latestSpan.startMarker.dispose();
+              latestSpan.startMarker = startMarker;
+              latestSpan.isFallback = false;
+              oscCommandSpansRef.current.push(latestSpan);
+            } else {
+              oscCommandSpansRef.current.push({ startMarker, createdAt: Date.now() });
+            }
+            while (oscCommandSpansRef.current.length > 500) {
+              const old = oscCommandSpansRef.current.shift();
+              old?.startMarker.dispose();
+              old?.endMarker?.dispose();
+            }
+          }
+          // Prefer exact OSC 133;C marker over Enter fallback
+          while (fallbackEnterMarkersRef.current.length > 0) {
+            fallbackEnterMarkersRef.current.shift()?.dispose();
+          }
+        }
       } else if (code === 'D') {
         isCommandExecutingRef.current = false;
         oscPromptAnchorRef.current = null;
         dismissAutocomplete();
         invalidatePathTabRef.current();
+        if (term.buffer.active.type === 'normal') {
+          for (let i = oscCommandSpansRef.current.length - 1; i >= 0; i -= 1) {
+            const span = oscCommandSpansRef.current[i];
+            if (!span.endMarker) {
+              const endMarker = term.registerMarker(0);
+              if (endMarker && !endMarker.isDisposed && endMarker.line >= 0) {
+                span.endMarker = endMarker;
+              }
+              break;
+            }
+          }
+        }
       }
       return false;
     });
@@ -2617,6 +2856,20 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
       }
 
       if (
+        (data.includes('\r') || data.includes('\n')) &&
+        !isCommandExecutingRef.current &&
+        term.buffer.active.type === 'normal'
+      ) {
+        const m = term.registerMarker(0);
+        if (m && !m.isDisposed && m.line >= 0) {
+          fallbackEnterMarkersRef.current.push(m);
+          while (fallbackEnterMarkersRef.current.length > 64) {
+            fallbackEnterMarkersRef.current.shift()?.dispose();
+          }
+        }
+      }
+
+      if (
         data.includes('\r') ||
         data.includes('\n') ||
         data.includes('\t') ||
@@ -2903,19 +3156,44 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
         m.dispose();
       }
       promptMarkersRef.current = [];
+      for (const sp of oscCommandSpansRef.current) {
+        sp.startMarker.dispose();
+        sp.endMarker?.dispose();
+      }
+      oscCommandSpansRef.current = [];
+      for (const m of fallbackEnterMarkersRef.current) {
+        m.dispose();
+      }
+      fallbackEnterMarkersRef.current = [];
+      blockSpanMap.clear();
+      recomputeStickyRef.current = () => {};
       activePromptJumpLineRef.current = null;
       if (resizeRaf) cancelAnimationFrame(resizeRaf);
+      if (writeStickyRaf) cancelAnimationFrame(writeStickyRaf);
       resizeObserver.disconnect();
       dismissAutocomplete();
       searchResDisposable.dispose();
       bellDisposable.dispose();
       scrollDisposable.dispose();
+      writeParsedDisposable.dispose();
       osc52Disposable.dispose();
       osc133Disposable.dispose();
       linkDisposable.dispose();
       dataDisposable.dispose();
       binaryDisposable.dispose();
       unregisterWebgl();
+      try {
+        ligaturesAddonRef.current?.dispose();
+      } catch {
+        // ignore
+      }
+      ligaturesAddonRef.current = null;
+      try {
+        imageAddonRef.current?.dispose();
+      } catch {
+        // ignore
+      }
+      imageAddonRef.current = null;
       term.dispose();
       termRef.current = null;
       fitRef.current = null;
@@ -2971,6 +3249,101 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
       sharedWebglContextPool.markHidden(sessionId);
     }
   }, [settings.terminal.renderer, isTabActive, isPaneFocused, sessionId, detachWebglAddon]);
+
+  // Lazily enable browser-native font ligatures only when explicitly enabled in Terminal Settings
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term) return;
+    if (!settings.terminal.enableLigatures) {
+      if (ligaturesAddonRef.current) {
+        try {
+          ligaturesAddonRef.current.dispose();
+        } catch {
+          // ignore
+        }
+        ligaturesAddonRef.current = null;
+      }
+      return;
+    }
+    if (ligaturesAddonRef.current) return;
+    let cancelled = false;
+    void import('../lib/terminalLigatures')
+      .then(({ FlipLigaturesAddon }) => {
+        if (cancelled || !termRef.current || ligaturesAddonRef.current) return;
+        try {
+          const addon = new FlipLigaturesAddon();
+          termRef.current.loadAddon(addon);
+          ligaturesAddonRef.current = addon;
+        } catch {
+          // Ignore ligature addon init failure in unsupported environments
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    settings.terminal.enableLigatures,
+    settings.terminal.fontFamily,
+    sessionId,
+    isPendingTmuxPlaceholder,
+  ]);
+
+  // Lazily load `@xterm/addon-image` (Sixel + iTerm2 OSC 1337) only when enabled in Terminal Settings
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term) return;
+    if (!settings.terminal.enableInlineImages) {
+      if (imageAddonRef.current) {
+        try {
+          imageAddonRef.current.dispose();
+        } catch {
+          // ignore
+        }
+        imageAddonRef.current = null;
+      }
+      return;
+    }
+    if (imageAddonRef.current) return;
+    let cancelled = false;
+    void import('@xterm/addon-image')
+      .then(({ ImageAddon }) => {
+        if (cancelled || !termRef.current || imageAddonRef.current) return;
+        try {
+          const addon = new ImageAddon({
+            sixelSupport: true,
+            iipSupport: true,
+            storageLimit: 64,
+            pixelLimit: 16_777_216,
+          });
+          termRef.current.loadAddon(addon);
+          imageAddonRef.current = addon;
+        } catch {
+          // Ignore image addon init failure in unsupported environments
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [settings.terminal.enableInlineImages, sessionId, isPendingTmuxPlaceholder]);
+
+  useEffect(() => {
+    return () => {
+      try {
+        ligaturesAddonRef.current?.dispose();
+      } catch {
+        // ignore
+      }
+      ligaturesAddonRef.current = null;
+      try {
+        imageAddonRef.current?.dispose();
+      } catch {
+        // ignore
+      }
+      imageAddonRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     if (!isTabActive) return;
@@ -3091,12 +3464,56 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
     });
   };
 
+  const clearIfBlankTerminalSelection = useCallback((term: Terminal | null): boolean => {
+    if (!term || !term.hasSelection() || typeof term.getSelectionPosition !== 'function') {
+      return false;
+    }
+    const selPos = term.getSelectionPosition();
+    if (!selPos) return false;
+    const buf = term.buffer?.active;
+    if (!buf) return false;
+    const startRow = Math.min(selPos.start.y, selPos.end.y);
+    const endRow = Math.max(selPos.start.y, selPos.end.y);
+    for (let r = startRow; r <= endRow; r += 1) {
+      if ((buf.getLine(r)?.translateToString(true).length ?? 0) > 0) {
+        return false;
+      }
+    }
+    term.clearSelection();
+    return true;
+  }, []);
+
+  const pendingBlankSelCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    return () => {
+      pendingBlankSelCleanupRef.current?.();
+      pendingBlankSelCleanupRef.current = null;
+    };
+  }, []);
+
   const handleHostMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     dismissGhost();
     if (e.button === 0 && e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
       optionMouseDownRef.current = { clientX: e.clientX, clientY: e.clientY };
     } else {
       optionMouseDownRef.current = null;
+    }
+    // Catch drag-releases that finish outside `.terminal-host` (e.g. over divider/sidebar/sibling pane)
+    // so accidental blank-area selections never remain stuck in the terminal.
+    if (e.button === 0) {
+      pendingBlankSelCleanupRef.current?.();
+      const onWindowMouseUp = () => {
+        window.removeEventListener('mouseup', onWindowMouseUp, true);
+        pendingBlankSelCleanupRef.current = null;
+        // Run after xterm's document mouseup finalizes selection
+        queueMicrotask(() => {
+          clearIfBlankTerminalSelection(termRef.current);
+        });
+      };
+      pendingBlankSelCleanupRef.current = () => {
+        window.removeEventListener('mouseup', onWindowMouseUp, true);
+      };
+      window.addEventListener('mouseup', onWindowMouseUp, true);
     }
   };
 
@@ -3153,6 +3570,12 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
       }
     }
 
+    // Clear accidental drag-selections that cover ONLY completely blank terminal rows
+    // (e.g. dragging over empty space below the prompt) so no jarring empty highlight block lingers.
+    if (clearIfBlankTerminalSelection(term)) {
+      return;
+    }
+
     if (!settingsRef.current.terminal.copyOnSelect) return;
     if (term && term.hasSelection()) {
       const sel = term.getSelection();
@@ -3169,20 +3592,76 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
   const isStarting = sessionState === 'starting';
   const isEnded = sessionState === 'exited' || sessionState === 'failed';
 
-  // Track xterm buffer line bounds for each Command Block so user can copy/export exact block output
+  // Track xterm buffer line bounds for each Command Block using live OSC 133 / Enter IMarkers
+  // so fast commands (e.g. `ls -laR`) pin exact start/end lines and sticky headers appear immediately.
   useEffect(() => {
     const term = termRef.current;
-    if (!term || commandBlocks.length === 0) return;
+    if (!term) return;
     const curAbsLine = term.buffer.active.baseY + term.buffer.active.cursorY;
     for (const blk of commandBlocks) {
-      const existing = blockLinesRef.current.get(blk.id);
-      if (!existing) {
-        blockLinesRef.current.set(blk.id, { start: Math.max(0, curAbsLine - 1) });
-      } else if (blk.exitCode !== null && existing.end === undefined) {
-        existing.end = curAbsLine;
+      let span = blockSpanMapRef.current.get(blk.id);
+      if (!span) {
+        const unlinkedOsc = oscCommandSpansRef.current.find(
+          (s) => !s.blockId && !s.startMarker.isDisposed && s.startMarker.line >= 0,
+        );
+        if (unlinkedOsc) {
+          unlinkedOsc.blockId = blk.id;
+          span = unlinkedOsc;
+          blockSpanMapRef.current.set(blk.id, span);
+        } else {
+          let enterMarker: IMarker | undefined;
+          while (fallbackEnterMarkersRef.current.length > 0 && !enterMarker) {
+            const candidate = fallbackEnterMarkersRef.current.shift();
+            if (candidate && !candidate.isDisposed && candidate.line >= 0) {
+              enterMarker = candidate;
+            }
+          }
+          if (enterMarker) {
+            span = {
+              blockId: blk.id,
+              startMarker: enterMarker,
+              isFallback: true,
+              createdAt: Date.now(),
+            };
+            blockSpanMapRef.current.set(blk.id, span);
+          }
+        }
+      }
+
+      if (span && !span.startMarker.isDisposed && span.startMarker.line >= 0) {
+        if (blk.exitCode !== null && !span.endMarker && term.buffer.active.type === 'normal') {
+          const endM = term.registerMarker(0);
+          if (endM && !endM.isDisposed && endM.line >= 0) {
+            span.endMarker = endM;
+          }
+        }
+        const endLine =
+          span.endMarker && !span.endMarker.isDisposed && span.endMarker.line >= 0
+            ? span.endMarker.line
+            : undefined;
+        blockLinesRef.current.set(blk.id, { start: span.startMarker.line, end: endLine });
+      } else {
+        const existing = blockLinesRef.current.get(blk.id);
+        if (!existing) {
+          // Fallback to previous prompt marker if available, else current cursor line
+          const livePrompts = promptMarkersRef.current.filter((m) => !m.isDisposed && m.line >= 0);
+          const prevPromptLine =
+            livePrompts.length >= 2
+              ? livePrompts[livePrompts.length - 2].line
+              : livePrompts.length === 1 && livePrompts[0].line < curAbsLine
+                ? livePrompts[0].line
+                : Math.max(0, curAbsLine - 1);
+          blockLinesRef.current.set(blk.id, {
+            start: prevPromptLine,
+            end: blk.exitCode !== null ? curAbsLine : undefined,
+          });
+        } else if (blk.exitCode !== null && existing.end === undefined) {
+          existing.end = curAbsLine;
+        }
       }
     }
-  }, [commandBlocks]);
+    recomputeStickyRef.current();
+  }, [commandBlocks, settings.terminal.stickyCommandHeader]);
 
   // Auto-close inline SFTP & stop telemetry when session ends
   useEffect(() => {
@@ -3228,45 +3707,53 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
     };
   }, [statsEnabled, isSsh, sessionState, isTabActive, sessionId]);
 
-  const extractBlockOutputWithMeta = (blockId: string): { text: string; evicted: boolean } => {
-    const term = termRef.current;
-    if (!term) return { text: '', evicted: true };
-    const buf = term.buffer.active;
-    const range = blockLinesRef.current.get(blockId);
-    if (!range) {
-      return { text: '', evicted: true };
-    }
-    const total = buf.baseY + buf.cursorY;
-    if (range.start >= buf.length) {
-      return { text: '', evicted: true };
-    }
-    const start = Math.max(0, range.start);
-    const end =
-      range.end !== undefined ? Math.min(buf.length - 1, range.end) : Math.min(buf.length - 1, total);
-    const lines: string[] = [];
-    for (let i = start; i <= end; i += 1) {
-      const ln = buf.getLine(i)?.translateToString(true);
-      if (ln !== undefined) lines.push(ln);
-    }
-    return { text: lines.join('\n').trim(), evicted: false };
-  };
+  const extractBlockOutputWithMeta = useCallback(
+    (blockId: string): { text: string; evicted: boolean } => {
+      const term = termRef.current;
+      if (!term) return { text: '', evicted: true };
+      const buf = term.buffer.active;
+      const range = blockLinesRef.current.get(blockId);
+      if (!range) {
+        return { text: '', evicted: true };
+      }
+      const total = buf.baseY + buf.cursorY;
+      if (range.start >= buf.length) {
+        return { text: '', evicted: true };
+      }
+      const start = Math.max(0, range.start);
+      const end =
+        range.end !== undefined
+          ? Math.min(buf.length - 1, range.end)
+          : Math.min(buf.length - 1, total);
+      const lines: string[] = [];
+      for (let i = start; i <= end; i += 1) {
+        const ln = buf.getLine(i)?.translateToString(true);
+        if (ln !== undefined) lines.push(ln);
+      }
+      return { text: lines.join('\n').trim(), evicted: false };
+    },
+    [],
+  );
 
-  const extractBlockOutput = (blockId: string): string => {
-    const meta = extractBlockOutputWithMeta(blockId);
-    if (!meta.evicted) return meta.text;
-    const term = termRef.current;
-    if (!term) return '';
-    const buf = term.buffer.active;
-    const total = buf.baseY + buf.cursorY;
-    const start = Math.max(0, total - 40);
-    const end = Math.min(buf.length - 1, total);
-    const lines: string[] = [];
-    for (let i = start; i <= end; i += 1) {
-      const ln = buf.getLine(i)?.translateToString(true);
-      if (ln !== undefined) lines.push(ln);
-    }
-    return lines.join('\n').trim();
-  };
+  const extractBlockOutput = useCallback(
+    (blockId: string): string => {
+      const meta = extractBlockOutputWithMeta(blockId);
+      if (!meta.evicted) return meta.text;
+      const term = termRef.current;
+      if (!term) return '';
+      const buf = term.buffer.active;
+      const total = buf.baseY + buf.cursorY;
+      const start = Math.max(0, total - 40);
+      const end = Math.min(buf.length - 1, total);
+      const lines: string[] = [];
+      for (let i = start; i <= end; i += 1) {
+        const ln = buf.getLine(i)?.translateToString(true);
+        if (ln !== undefined) lines.push(ln);
+      }
+      return lines.join('\n').trim();
+    },
+    [extractBlockOutputWithMeta],
+  );
 
   const fetchBlockDetail = useCallback(
     async (blockId: string): Promise<CommandBlockDetail | null> => {
@@ -3362,7 +3849,16 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
         }
       }
     },
-    [onFocusPane, paneId, sessionId, onFaultHandoff, onExplainError, resolveBlockOutputAsync, onNotify],
+    [
+      onFocusPane,
+      paneId,
+      sessionId,
+      onFaultHandoff,
+      onExplainError,
+      resolveBlockOutputAsync,
+      extractBlockOutput,
+      onNotify,
+    ],
   );
 
   const handleCopyBlockFaultContext = useCallback(
@@ -3525,12 +4021,20 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
   return (
     <div
       className={`terminal-pane ${isPaneFocused ? 'is-focused' : isSplitPane ? 'is-unfocused-split' : ''} ${envTag === 'prod' ? 'is-env-prod' : ''} ${isBroadcastTarget ? 'is-broadcast-target' : ''} ${bellFlash ? 'is-bell-flash' : ''}`}
+      data-pane-id={paneId}
+      data-tab-id={tabId ?? ''}
       onMouseDown={() => onFocusPane(paneId)}
       onContextMenu={handleContextMenu}
     >
       {(isSplitPane || isZoomed || broadcastMode !== 'off') && (
-        <div className={`pane-micro-hdr ${isPaneFocused ? 'is-focused' : ''} ${isBroadcastTarget ? 'is-broadcast' : ''}`}>
-          <div className="pane-micro-left">
+        <div
+          className={`pane-micro-hdr ${isPaneFocused ? 'is-focused' : ''} ${isBroadcastTarget ? 'is-broadcast' : ''} ${isSplitPane && !isPip ? 'is-draggable' : ''}`}
+          onPointerDown={startPaneHeaderDrag}
+        >
+          <div
+            className="pane-micro-left"
+            title={isSplitPane && !isPip ? t('split.dragPaneHint') : undefined}
+          >
             <span className={envTag ? `env-dot env-dot-${envTag}` : `status-dot status-${sessionState}`} />
             {envTag === 'prod' && <span className="tab-prod-badge">PROD</span>}
             {isProtectedHost && (
@@ -3584,6 +4088,20 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
               >
                 {isZoomed ? <Minimize2 size={11} /> : <Maximize2 size={11} />}
                 <span className="micro-kbd-hint">{isZoomed ? t('pane.unzoom') : '⌘⇧↵'}</span>
+              </button>
+            )}
+            {isSplitPane && onDetachPaneToTab && !isPip && (
+              <button
+                type="button"
+                className="micro-action-btn"
+                title={t('pane.detachToTab')}
+                aria-label={t('pane.detachToTab')}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onDetachPaneToTab();
+                }}
+              >
+                <ExternalLink size={11} />
               </button>
             )}
             {onParkPane && !isPip && (
@@ -3915,6 +4433,67 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
             e.preventDefault();
           }}
         />
+      )}
+
+      {stickyBlock && !isEnded && !isPendingTmuxPlaceholder && settings.terminal.stickyCommandHeader !== false && (
+        <div
+          className="sticky-cmd-header"
+          style={
+            isSplitPane || isZoomed || broadcastMode !== 'off'
+              ? { top: 32 }
+              : undefined
+          }
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            className="sticky-cmd-main"
+            title={`${stickyBlock.block.command} (${t('sticky.jumpTop')})`}
+            onClick={() => {
+              termRef.current?.scrollToLine(stickyBlock.startLine);
+              termRef.current?.focus();
+            }}
+          >
+            <span
+              className={`sticky-cmd-dot ${
+                stickyBlock.block.exitCode === null
+                  ? 'is-running'
+                  : stickyBlock.block.exitCode === 0
+                    ? 'is-ok'
+                    : 'is-err'
+              }`}
+            />
+            <code className="sticky-cmd-text">$ {stickyBlock.block.command}</code>
+            {stickyBlock.block.exitCode !== null ? (
+              <span
+                className={`sticky-cmd-meta ${stickyBlock.block.exitCode === 0 ? 'text-ok' : 'text-danger'}`}
+              >
+                exit {stickyBlock.block.exitCode}
+                {stickyBlock.block.durationMs != null
+                  ? ` · ${
+                      stickyBlock.block.durationMs >= 1000
+                        ? `${(stickyBlock.block.durationMs / 1000).toFixed(1)}s`
+                        : `${stickyBlock.block.durationMs}ms`
+                    }`
+                  : ''}
+              </span>
+            ) : (
+              <span className="sticky-cmd-meta">{t('sticky.running')}</span>
+            )}
+            <ArrowUp size={11} className="sticky-cmd-jump-ico" />
+          </button>
+          {(onFaultHandoff || onExplainError) && (
+            <button
+              type="button"
+              className="sticky-cmd-ai-btn"
+              title={t('sticky.askAi')}
+              onClick={() => void handleBlockFaultHandoff(stickyBlock.block.id, stickyBlock.block)}
+            >
+              <Sparkles size={11} />
+              <span>AI</span>
+            </button>
+          )}
+        </div>
       )}
 
       {scrolledUp && !isEnded && (
@@ -4279,6 +4858,21 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
         {activeCompletionA11y?.announcement ?? ''}
       </div>
 
+      {paneDragGhost && (
+        <div
+          className="tab-drag-floating-ghost"
+          style={{ left: paneDragGhost.x, top: paneDragGhost.y }}
+          aria-hidden="true"
+        >
+          {envTag && <span className={`env-dot env-dot-${envTag}`} />}
+          <span>
+            {paneDragGhost.overTabbar
+              ? `${t('pane.detachToTab')}: ${sessionInfo?.title ?? 'terminal'}`
+              : (sessionInfo?.title ?? 'terminal')}
+          </span>
+        </div>
+      )}
+
       {isDragOver && !draggingTabId && (
         <div className="pane-drop-overlay">
           <Upload size={26} />
@@ -4289,9 +4883,10 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
         </div>
       )}
 
-      {draggingTabId && onDropTabToSplit && (
+      {((draggingTabId && onDropTabToSplit) || tabDropPreviewPlacement) && (
         <div
           className="pane-tab-drop-zone"
+          style={tabDropPreviewPlacement ? { pointerEvents: 'none' } : undefined}
           onDragOver={(e) => {
             e.preventDefault();
             e.dataTransfer.dropEffect = 'move';
@@ -4316,24 +4911,27 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
             const srcId = e.dataTransfer.getData('application/x-flip-tab') || draggingTabId;
             const placement = tabDropPlacement ?? 'right';
             setTabDropPlacement(null);
-            if (srcId) {
+            if (srcId && onDropTabToSplit) {
               onDropTabToSplit(srcId, paneId, placement);
             }
           }}
         >
-          {tabDropPlacement && (
-            <div className={`pane-split-ghost is-${tabDropPlacement}`}>
-              <span>
-                {tabDropPlacement === 'left'
-                  ? t('split.dropLeft')
-                  : tabDropPlacement === 'right'
-                    ? t('split.dropRight')
-                    : tabDropPlacement === 'top'
-                      ? t('split.dropTop')
-                      : t('split.dropBottom')}
-              </span>
-            </div>
-          )}
+          {(tabDropPreviewPlacement ?? tabDropPlacement) && (() => {
+            const activePlacement = (tabDropPreviewPlacement ?? tabDropPlacement)!;
+            return (
+              <div className={`pane-split-ghost is-${activePlacement}`}>
+                <span>
+                  {activePlacement === 'left'
+                    ? t('split.dropLeft')
+                    : activePlacement === 'right'
+                      ? t('split.dropRight')
+                      : activePlacement === 'top'
+                        ? t('split.dropTop')
+                        : t('split.dropBottom')}
+                </span>
+              </div>
+            );
+          })()}
         </div>
       )}
 
@@ -5400,7 +5998,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
           <div className="statusbar-group">
             <button
               type="button"
-              className="statusbar-btn"
+              className="statusbar-btn statusbar-cwd"
               title={sessionInfo?.cwd ? `${t('pane.copyCwd')}: ${sessionInfo.cwd}` : sessionInfo?.title}
               onClick={() => {
                 if (sessionInfo?.cwd) {

@@ -103,3 +103,28 @@ pub async fn pick_local_paths(
             .to_payload(),
     )
 }
+
+pub fn check_biometric_status() -> super::BiometricStatus {
+    super::BiometricStatus {
+        available: false,
+        biometry_type: "none".to_string(),
+        message: Some("Biometric vault unlock is currently supported on macOS".to_string()),
+    }
+}
+
+pub async fn verify_touch_id(_reason: &str) -> Result<(), FlipErrorPayload> {
+    Err(
+        FlipError::Keychain("Touch ID vault unlock is currently supported on macOS".into())
+            .to_payload(),
+    )
+}
+
+pub fn sync_global_hotkey(
+    _app: &AppHandle,
+    _spec: Option<&str>,
+    _quake_mode: bool,
+) -> Result<(), FlipErrorPayload> {
+    Ok(())
+}
+
+pub fn unregister_global_hotkey() {}

@@ -615,15 +615,48 @@ export function applyThemeCssVars(
   }
 }
 
+function softenSelectionColor(color: string, maxAlpha: number): string {
+  const trimmed = color.trim();
+  const m = trimmed.match(/^rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([\d.]+)\s*\)$/i);
+  if (m) {
+    const alpha = Math.min(maxAlpha, Math.max(0.05, Number(m[4])));
+    return `rgba(${m[1]}, ${m[2]}, ${m[3]}, ${Number(alpha.toFixed(2))})`;
+  }
+  const rgb = parseHexColor(trimmed);
+  if (rgb) {
+    const hexAlpha =
+      trimmed.length === 9 ? parseInt(trimmed.slice(7, 9), 16) / 255 : 1;
+    const alpha = Math.min(maxAlpha, Math.max(0.05, hexAlpha));
+    return `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${Number(alpha.toFixed(2))})`;
+  }
+  return color;
+}
+
 export function buildXtermTheme(theme: ThemeDefinition): ITheme {
   const c = theme.colors;
   const a = c.ansi;
+  const light = isLightTheme(theme);
   return {
     background: c.termBackground,
     foreground: c.termForeground,
     cursor: c.termCursor,
     cursorAccent: c.termBackground,
-    selectionBackground: c.termSelection,
+    selectionBackground: softenSelectionColor(c.termSelection, light ? 0.16 : 0.18),
+    selectionInactiveBackground: light
+      ? 'rgba(100, 116, 139, 0.10)'
+      : 'rgba(148, 163, 184, 0.10)',
+    // NOTE: xterm.js css.toColor() rejects the CSS keyword 'transparent' (falls back to #ffffff!).
+    // 8-digit hex '#00000000' parses directly to { css: '#00000000', rgba: 0 }.
+    overviewRulerBorder: '#00000000',
+    scrollbarSliderBackground: light
+      ? 'rgba(15, 23, 42, 0.16)'
+      : 'rgba(255, 255, 255, 0.13)',
+    scrollbarSliderHoverBackground: light
+      ? 'rgba(15, 23, 42, 0.28)'
+      : 'rgba(255, 255, 255, 0.24)',
+    scrollbarSliderActiveBackground: light
+      ? 'rgba(15, 23, 42, 0.38)'
+      : 'rgba(255, 255, 255, 0.34)',
     black: a[0],
     red: a[1],
     green: a[2],

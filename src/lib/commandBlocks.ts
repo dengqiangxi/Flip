@@ -303,3 +303,33 @@ export function buildSinglePaneLensCsvFallback(table: StructuredTable): string {
   }
   return lines.join('\n');
 }
+
+export interface StickyCommandMatch {
+  block: CommandBlock;
+  startLine: number;
+}
+
+/**
+ * Resolve the OSC 133 command block whose header has scrolled above `viewportY` while its output
+ * still spans `viewportY` (normal buffer only; always returns null in alt-screen apps like vim/top).
+ */
+export function findStickyCommandBlock(
+  blocks: CommandBlock[],
+  blockLines: Map<string, { start: number; end?: number }>,
+  viewportY: number,
+  isAltScreen: boolean,
+  bufferLength: number,
+): StickyCommandMatch | null {
+  if (isAltScreen || viewportY <= 0 || blocks.length === 0) return null;
+  for (let i = blocks.length - 1; i >= 0; i -= 1) {
+    const block = blocks[i];
+    if (!block.command || !block.command.trim()) continue;
+    const range = blockLines.get(block.id);
+    if (!range) continue;
+    if (range.start < 0 || range.start >= bufferLength) continue;
+    if (range.start < viewportY && (range.end === undefined || range.end >= viewportY)) {
+      return { block, startLine: range.start };
+    }
+  }
+  return null;
+}

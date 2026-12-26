@@ -27,6 +27,7 @@ export interface PooledTerminalDescriptor {
   isBroadcastTarget: boolean;
   isDragOver: boolean;
   draggingTabId: string | null;
+  tabDropPreviewPlacement: SplitDropPlacement | null;
   envTag: EnvTag | null;
   protectionMode: HostProtectionMode;
   mcpClientName: string | null;
@@ -43,6 +44,16 @@ export interface PooledTerminalSharedCallbacks {
     sourceTabId: string,
     targetPaneId: string,
     placement: SplitDropPlacement,
+  ) => void;
+  onDetachPaneToTab: (tabId: string, paneId: string) => void;
+  onMovePaneInSplit: (
+    tabId: string,
+    sourcePaneId: string,
+    targetPaneId: string,
+    placement: SplitDropPlacement,
+  ) => void;
+  onPaneDragHover: (
+    hover: { targetTabId: string; targetPaneId: string; placement: SplitDropPlacement } | null,
   ) => void;
   onFocusPane: (tabId: string, paneId: string) => void;
   onToggleZoomPane: (tabId: string, paneId: string) => void;
@@ -105,6 +116,7 @@ function descriptorsEqual(a: PooledTerminalDescriptor, b: PooledTerminalDescript
     a.isBroadcastTarget === b.isBroadcastTarget &&
     a.isDragOver === b.isDragOver &&
     a.draggingTabId === b.draggingTabId &&
+    a.tabDropPreviewPlacement === b.tabDropPreviewPlacement &&
     a.envTag === b.envTag &&
     a.protectionMode === b.protectionMode &&
     a.mcpClientName === b.mcpClientName &&
@@ -132,6 +144,25 @@ const PooledTerminalPortal = React.memo<PooledTerminalPortalProps>(
       (sourceTabId: string, targetPaneId: string, placement: SplitDropPlacement) => {
         const tid = descRef.current.tabId;
         if (tid) sharedRef.current.onDropTabToSplit(tid, sourceTabId, targetPaneId, placement);
+      },
+      [],
+    );
+    const handleDetachPaneToTab = useCallback(() => {
+      const { tabId, paneId } = descRef.current;
+      if (tabId) sharedRef.current.onDetachPaneToTab(tabId, paneId);
+    }, []);
+    const handleMovePaneInSplit = useCallback(
+      (sourcePaneId: string, targetPaneId: string, placement: SplitDropPlacement) => {
+        const tid = descRef.current.tabId;
+        if (tid) sharedRef.current.onMovePaneInSplit(tid, sourcePaneId, targetPaneId, placement);
+      },
+      [],
+    );
+    const handlePaneDragHover = useCallback(
+      (
+        hover: { targetTabId: string; targetPaneId: string; placement: SplitDropPlacement } | null,
+      ) => {
+        sharedRef.current.onPaneDragHover(hover);
       },
       [],
     );
@@ -180,6 +211,7 @@ const PooledTerminalPortal = React.memo<PooledTerminalPortalProps>(
     return createPortal(
       <TerminalPane
         paneId={descriptor.paneId}
+        tabId={descriptor.tabId}
         sessionId={descriptor.sessionId}
         isTabActive={descriptor.isTabActive}
         isPaneFocused={descriptor.isPaneFocused}
@@ -190,7 +222,11 @@ const PooledTerminalPortal = React.memo<PooledTerminalPortalProps>(
         isBroadcastTarget={descriptor.isBroadcastTarget}
         isDragOver={descriptor.isDragOver}
         draggingTabId={descriptor.draggingTabId}
+        tabDropPreviewPlacement={descriptor.tabDropPreviewPlacement}
         onDropTabToSplit={isInTab ? handleDropTabToSplit : undefined}
+        onDetachPaneToTab={isInTab ? handleDetachPaneToTab : undefined}
+        onMovePaneInSplit={isInTab ? handleMovePaneInSplit : undefined}
+        onPaneDragHover={isInTab ? handlePaneDragHover : undefined}
         envTag={descriptor.envTag}
         protectionMode={descriptor.protectionMode}
         mcpClientName={descriptor.mcpClientName}

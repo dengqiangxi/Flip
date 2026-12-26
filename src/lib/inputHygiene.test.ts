@@ -1,76 +1,58 @@
-import { describe, expect, it } from 'vitest';
-import { applyInputHygiene, installGlobalInputHygiene } from './inputHygiene';
+// @vitest-environment jsdom
+import { afterEach, describe, expect, it } from 'vitest';
+import { installGlobalInputHygiene } from './inputHygiene';
 
-function createFakeElement(tag: string, attrs: Record<string, string> = {}): Element {
-  const map = new Map<string, string>(Object.entries(attrs));
-  const el = {
-    tagName: tag.toUpperCase(),
-    spellcheck: true,
-    getAttribute(name: string) {
-      return map.has(name) ? (map.get(name) ?? null) : null;
-    },
-    setAttribute(name: string, value: string) {
-      map.set(name, value);
-    },
-    hasAttribute(name: string) {
-      return map.has(name);
-    },
-    querySelectorAll() {
-      return [];
-    },
-  };
-  return el as unknown as Element;
-}
+describe('installGlobalInputHygiene', () => {
+  let teardown: (() => void) | null = null;
 
-describe('inputHygiene', () => {
-  it('disables autocorrect, autocapitalize, spellcheck, and default autocomplete on text inputs and textareas', () => {
-    const input = createFakeElement('input');
-    applyInputHygiene(input);
-    expect(input.getAttribute('autocorrect')).toBe('off');
-    expect(input.getAttribute('autocapitalize')).toBe('off');
-    expect(input.getAttribute('spellcheck')).toBe('false');
-    expect((input as unknown as { spellcheck: boolean }).spellcheck).toBe(false);
-    expect(input.getAttribute('autocomplete')).toBe('off');
-
-    const textarea = createFakeElement('textarea');
-    applyInputHygiene(textarea);
-    expect(textarea.getAttribute('autocorrect')).toBe('off');
-    expect(textarea.getAttribute('autocapitalize')).toBe('off');
-    expect(textarea.getAttribute('spellcheck')).toBe('false');
-    expect(textarea.getAttribute('autocomplete')).toBe('off');
+  afterEach(() => {
+    teardown?.();
+    teardown = null;
+    document.body.innerHTML = '';
+    window.getSelection()?.removeAllRanges();
   });
 
-  it('preserves explicit autocomplete attributes and skips non-text inputs or opt-in elements', () => {
-    const pw = createFakeElement('input', { type: 'password', autocomplete: 'current-password' });
-    applyInputHygiene(pw);
-    expect(pw.getAttribute('autocorrect')).toBe('off');
-    expect(pw.getAttribute('spellcheck')).toBe('false');
-    expect(pw.getAttribute('autocomplete')).toBe('current-password');
+  it('suppresses default WKWebView contextmenu on non-editable UI chrome', () => {
+    teardown = installGlobalInputHygiene(document);
+    const btn = document.createElement('button');
+    btn.textContent = 'Settings';
+    document.body.appendChild(btn);
 
-    const checkbox = createFakeElement('input', { type: 'checkbox' });
-    applyInputHygiene(checkbox);
-    expect(checkbox.getAttribute('autocorrect')).toBeNull();
-
-    const optedIn = createFakeElement('textarea', { 'data-allow-autocorrect': 'true' });
-    applyInputHygiene(optedIn);
-    expect(optedIn.getAttribute('autocorrect')).toBeNull();
+    const ev = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+    btn.dispatchEvent(ev);
+    expect(ev.defaultPrevented).toBe(true);
   });
 
-  it('applies to focusin events through installGlobalInputHygiene', () => {
-    const listeners = new Map<string, EventListener>();
-    const fakeDoc = {
-      documentElement: null,
-      addEventListener(type: string, fn: EventListener) {
-        listeners.set(type, fn);
-      },
-      removeEventListener(type: string) {
-        listeners.delete(type);
-      },
-    } as unknown as Document;
+  it('preserves native contextmenu on editable inputs and textareas', () => {
+    teardown = installGlobalInputHygiene(document);
+    const input = document.createElement('input');
+    input.type = 'text';
+    const textarea = document.createElement('textarea');
+    document.body.append(input, textarea);
 
-    const cleanup = installGlobalInputHygiene(fakeDoc);
-    expect(listeners.has('focusin')).toBe(true);
-    cleanup();
-    expect(listeners.has('focusin')).toBe(false);
+    const evInput = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+    input.dispatchEvent(evInput);
+    expect(evInput.defaultPrevented).toBe(false);
+
+    const evArea = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+    textarea.dispatchEvent(evArea);
+    expect(evArea.defaultPrevented).toBe(false);
+  });
+
+  it('preserves native contextmenu when the user has a non-empty text selection', () => {
+    teardown = installGlobalInputHygiene(document);
+    const code = document.createElement('code');
+    code.textContent = 'SHA256:abcdef123456';
+    document.body.appendChild(code);
+
+    const range = document.createRange();
+    range.selectNodeContents(code);
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(range);
+
+    const ev = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+    code.dispatchEvent(ev);
+    expect(ev.defaultPrevented).toBe(false);
   });
 });

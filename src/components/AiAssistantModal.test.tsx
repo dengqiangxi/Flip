@@ -184,4 +184,85 @@ describe('AiAssistantModal clipboard error feedback', () => {
       expect(screen.queryByRole('alert')).toBeNull();
     });
   });
+
+  it('allows switching AI provider profile in the modal header and forwards profileId on preview and generate', async () => {
+    const settingsWithProfiles = makeSettings(true);
+    settingsWithProfiles.ai = {
+      ...settingsWithProfiles.ai!,
+      profiles: [
+        {
+          id: 'prof-claude',
+          name: 'Work Claude',
+          provider: 'anthropic',
+          baseUrl: 'https://api.anthropic.com',
+          model: 'claude-3-5-sonnet-latest',
+          apiKeySecretName: 'FLIP_AI_KEY_CLAUDE',
+        },
+      ],
+      activeProfileId: null,
+    };
+
+    vi.mocked(aiPreviewOutbound).mockResolvedValueOnce({
+      mode: 'generate',
+      provider: 'anthropic',
+      model: 'claude-3-5-sonnet-latest',
+      endpointUrl: 'https://api.anthropic.com',
+      userMessage: 'show open ports',
+      contextSummary: 'OS=macOS',
+      hadSecrets: false,
+      manualUnredacted: false,
+      redactionHits: [],
+      confirmationToken: 'tok-claude',
+      payloadSha256: 'sha-claude',
+      expiresInSecs: 300,
+    });
+    vi.mocked(aiGenerateCommand).mockResolvedValueOnce({
+      command: 'lsof -iTCP -sTCP:LISTEN',
+      explanation: 'List listening TCP sockets',
+      isDangerous: false,
+      dangerReason: null,
+      suggestedToolCalls: [],
+      contextSummary: 'OS=macOS',
+      model: 'claude-3-5-sonnet-latest',
+      provider: 'anthropic',
+    });
+
+    render(
+      <AiAssistantModal
+        open={true}
+        settings={settingsWithProfiles}
+        activeSession={null}
+        t={t}
+        onClose={vi.fn()}
+        onOpenAiSettings={vi.fn()}
+        onInsertCommand={vi.fn()}
+        onGrabSelection={() => ''}
+        onGrabLastOutput={() => ''}
+      />,
+    );
+
+    const select = screen.getByLabelText(t('ai.profileSwitch')) as HTMLSelectElement;
+    fireEvent.change(select, { target: { value: 'prof-claude' } });
+    expect(select.value).toBe('prof-claude');
+
+    fireEvent.change(screen.getByPlaceholderText(t('ai.promptPlaceholder')), {
+      target: { value: 'show open ports' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: t('ai.previewAndGenerateBtn') }));
+
+    const confirmBtn = await screen.findByRole('button', { name: t('ai.previewConfirmSend') });
+    expect(vi.mocked(aiPreviewOutbound)).toHaveBeenCalledWith(
+      expect.objectContaining({
+        mode: 'generate',
+        request: expect.objectContaining({ profileId: 'prof-claude' }),
+      }),
+    );
+
+    fireEvent.click(confirmBtn);
+    await waitFor(() =>
+      expect(vi.mocked(aiGenerateCommand)).toHaveBeenCalledWith(
+        expect.objectContaining({ profileId: 'prof-claude' }),
+      ),
+    );
+  });
 });

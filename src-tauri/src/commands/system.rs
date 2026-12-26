@@ -27,11 +27,19 @@ pub fn get_bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapState,
 }
 
 #[tauri::command]
-pub fn save_settings(
+pub async fn save_settings(
     settings: AppSettings,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<AppSettings, FlipErrorPayload> {
+    let prev_settings = state.store.get_settings().ok();
+    let prev_hotkey = prev_settings
+        .as_ref()
+        .and_then(|s| s.terminal.global_hotkey.clone());
+    let prev_quake = prev_settings
+        .as_ref()
+        .map(|s| s.terminal.quake_mode)
+        .unwrap_or(false);
     let mut normalized = settings;
     normalized.terminal.font_size = normalized.terminal.font_size.clamp(9, 32);
     normalized.terminal.line_height = normalized.terminal.line_height.clamp(1.0, 2.2);
@@ -78,6 +86,30 @@ pub fn save_settings(
     normalized.ssh.keepalive_interval_secs = normalized.ssh.keepalive_interval_secs.min(600);
     normalized.ssh.keepalive_count_max = normalized.ssh.keepalive_count_max.clamp(1, 30);
     normalized.sftp.max_concurrent_transfers = normalized.sftp.max_concurrent_transfers.clamp(1, 8);
+    normalized
+        .sftp
+        .bookmarks
+        .retain(|b| !b.path.trim().is_empty());
+    for b in &mut normalized.sftp.bookmarks {
+        b.path = b.path.trim().to_string();
+        b.label = b.label.trim().to_string();
+    }
+    normalized.sftp.bookmarks.truncate(64);
+    normalized.terminal.global_hotkey = normalized
+        .terminal
+        .global_hotkey
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if let Some(ref spec) = normalized.terminal.global_hotkey
+        && crate::platform::parse_global_hotkey_spec(spec).is_none()
+    {
+        return Err(FlipError::InvalidArgument(format!(
+            "invalid global hotkey '{spec}' (use e.g. Option+Space, Ctrl+`, Cmd+Shift+Space, or F12)"
+        ))
+        .to_payload());
+    }
     normalized.recording.retention_days = normalized.recording.retention_days.clamp(1, 3650);
     normalized.recording.max_total_mib = normalized.recording.max_total_mib.clamp(64, 102_400);
     if !matches!(
@@ -92,6 +124,36 @@ pub fn save_settings(
     if normalized.ai.enabled {
         normalized.ai.base_url = validate_ai_base_url(&normalized.ai.base_url).map_err(map_err)?;
     }
+    let hotkey_changed = normalized.terminal.global_hotkey != prev_hotkey;
+    let quake_changed = normalized.terminal.quake_mode != prev_quake;
+    if hotkey_changed || quake_changed {
+        let app_hk = app.clone();
+        let next_hk = normalized.terminal.global_hotkey.clone();
+        let next_quake = normalized.terminal.quake_mode;
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), FlipErrorPayload>>();
+        app.run_on_main_thread(move || {
+            let res = crate::platform::sync_global_hotkey(&app_hk, next_hk.as_deref(), next_quake);
+            let _ = tx.send(res);
+        })
+        .map_err(|e| {
+            FlipError::Storage(format!("failed to schedule hotkey update: {e}")).to_payload()
+        })?;
+        if let Ok(Err(err)) = rx.await {
+            if hotkey_changed {
+                let app_rb = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    let _ = crate::platform::sync_global_hotkey(
+                        &app_rb,
+                        prev_hotkey.as_deref(),
+                        prev_quake,
+                    );
+                });
+                return Err(err);
+            }
+            tracing::warn!(detail = %err.detail, "failed to re-sync existing global hotkey");
+        }
+    }
+
     state.store.save_settings(&normalized).map_err(map_err)?;
     state
         .keep_alive_in_tray
@@ -135,6 +197,43 @@ pub async fn rotate_vault_kek(state: State<'_, AppState>) -> Result<VaultStatus,
         .await
         .map_err(|e| FlipError::Keychain(format!("task join error: {e}")).to_payload())?
         .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn check_biometric_status_cmd() -> BiometricStatus {
+    crate::platform::check_biometric_status()
+}
+
+#[tauri::command]
+pub fn lock_vault_cmd(state: State<'_, AppState>) -> VaultStatus {
+    state.store.lock_vault()
+}
+
+#[tauri::command]
+pub async fn unlock_vault_biometric_cmd(
+    reason: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<VaultStatus, FlipErrorPayload> {
+    let prompt = reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Unlock Flip credential vault");
+    crate::platform::verify_touch_id(prompt).await?;
+    let store = Arc::clone(&state.store);
+    tauri::async_runtime::spawn_blocking(move || store.unlock_vault_from_keychain())
+        .await
+        .map_err(|e| FlipError::Keychain(format!("task join error: {e}")).to_payload())?
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn take_pending_open_urls_cmd(state: State<'_, AppState>) -> Vec<String> {
+    state
+        .pending_open_urls
+        .lock()
+        .map(|mut q| std::mem::take(&mut *q))
+        .unwrap_or_default()
 }
 
 #[tauri::command]

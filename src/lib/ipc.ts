@@ -15,10 +15,13 @@ import type {
   AuthPromptResponse,
   AutomatedInputDispatchResult,
   AutomatedInputOrigin,
+  BatchHostSshPatch,
+  BiometricStatus,
   BootstrapState,
   BundleValidationReport,
   CliInstallScope,
   CliInstallStatus,
+  CloneGroupResult,
   BuiltInClusterPreset,
   ClusterCsvExportMode,
   ClusterExecutePatchCmdInput,
@@ -76,6 +79,9 @@ import type {
   HostGovernanceUpdateItem,
   HostInput,
   HostRecord,
+  HostTcpProbeResult,
+  HostTestConnectionRequest,
+  HostTestConnectionResult,
   IcloudSyncReport,
   IcloudSyncStatus,
   IdentityInput,
@@ -199,6 +205,34 @@ export function unlockVaultPassphrase(passphrase: string): Promise<VaultStatus> 
 
 export function rotateVaultKek(): Promise<VaultStatus> {
   return invoke<VaultStatus>('rotate_vault_kek');
+}
+
+export function checkBiometricStatus(): Promise<BiometricStatus> {
+  return invoke<BiometricStatus>('check_biometric_status_cmd');
+}
+
+export function lockVault(): Promise<VaultStatus> {
+  return invoke<VaultStatus>('lock_vault_cmd');
+}
+
+export function unlockVaultBiometric(reason?: string): Promise<VaultStatus> {
+  return invoke<VaultStatus>('unlock_vault_biometric_cmd', { reason: reason ?? null });
+}
+
+export function takePendingOpenUrls(): Promise<string[]> {
+  return invoke<string[]>('take_pending_open_urls_cmd');
+}
+
+export function onOpenSshUrl(cb: () => void): Promise<UnlistenFn> {
+  return listen<void>('open_ssh_url', () => cb());
+}
+
+export function onSessionStateResync(cb: (skipped: number) => void): Promise<UnlistenFn> {
+  return listen<number>('session_state_resync_required', (ev) => cb(ev.payload));
+}
+
+export function onPfStateResync(cb: (skipped: number) => void): Promise<UnlistenFn> {
+  return listen<number>('pf_state_resync_required', (ev) => cb(ev.payload));
 }
 
 // ---- M2 CRUD ----
@@ -1091,7 +1125,10 @@ export function exportBundle(
   });
 }
 
-export function exportHostsList(destPath: string, format: 'json' | 'csv'): Promise<number> {
+export function exportHostsList(
+  destPath: string,
+  format: 'json' | 'csv' | 'ssh_config',
+): Promise<number> {
   return invoke<number>('export_hosts_list_cmd', { destPath, format });
 }
 
@@ -1529,6 +1566,56 @@ export function batchUpdateHostTags(
   removeTags: string[],
 ): Promise<number> {
   return invoke<number>('batch_update_host_tags_cmd', { hostIds, addTags, removeTags });
+}
+
+export function moveGroup(
+  groupId: string,
+  targetParentId: string | null,
+): Promise<GroupRecord> {
+  return invoke<GroupRecord>('move_group_cmd', { groupId, targetParentId });
+}
+
+export function cloneGroup(
+  sourceGroupId: string,
+  targetParentId: string | null,
+  includeHosts: boolean,
+  includeSubgroups: boolean,
+): Promise<CloneGroupResult> {
+  return invoke<CloneGroupResult>('clone_group_cmd', {
+    sourceGroupId,
+    targetParentId,
+    includeHosts,
+    includeSubgroups,
+  });
+}
+
+export function batchUpdateHostSshConfig(
+  hostIds: string[],
+  patch: BatchHostSshPatch,
+): Promise<number> {
+  return invoke<number>('batch_update_host_ssh_config_cmd', { hostIds, patch });
+}
+
+export function probeHostsTcp(
+  hostIds: string[],
+  timeoutMs?: number | null,
+): Promise<HostTcpProbeResult[]> {
+  return invoke<HostTcpProbeResult[]>('probe_hosts_tcp_cmd', {
+    hostIds,
+    timeoutMs: timeoutMs ?? null,
+  });
+}
+
+export function testHostConnection(
+  request: HostTestConnectionRequest,
+): Promise<HostTestConnectionResult> {
+  return invoke<HostTestConnectionResult>('test_host_connection_cmd', { request });
+}
+
+export function renderHostsSshConfig(hostIds?: string[] | null): Promise<string> {
+  return invoke<string>('render_hosts_ssh_config_cmd', {
+    hostIds: hostIds ?? null,
+  });
 }
 
 export function showMainWindow(): Promise<void> {

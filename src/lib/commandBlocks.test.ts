@@ -4,6 +4,7 @@ import {
   buildFailedBlockExplainContext,
   buildSinglePaneLensCsvFallback,
   computeLineDiff,
+  findStickyCommandBlock,
   formatFoldedBlockPreview,
   getLensDisplayTitle,
   getLensShortLabel,
@@ -106,5 +107,54 @@ describe('V3-T3: Failed command block context, folding preview & 2-block LCS dif
     });
     expect(csv.startsWith('Severity,Anomaly,Mount,Use %')).toBe(true);
     expect(csv).toContain("'=HYPERLINK(");
+  });
+
+  it('finds the active sticky command block when scrolled past its header and hides on alt-screen', () => {
+    const blocks = [
+      {
+        id: 'b1',
+        sessionId: 's1',
+        blockSeq: 1,
+        hostId: null,
+        command: 'cargo test --workspace',
+        commandSource: 'osc1337' as const,
+        cwd: '/repo',
+        exitCode: 0,
+        startedAt: '2026-01-01T00:00:00Z',
+        endedAt: '2026-01-01T00:00:01Z',
+        durationMs: 1200,
+        outputPreview: '',
+        outputTruncated: false,
+        shell: 'zsh',
+        secretFiltered: false,
+      },
+      {
+        id: 'b2',
+        sessionId: 's1',
+        blockSeq: 2,
+        hostId: null,
+        command: 'kubectl logs -f deploy/api',
+        commandSource: 'osc1337' as const,
+        cwd: '/repo',
+        exitCode: null,
+        startedAt: '2026-01-01T00:01:00Z',
+        endedAt: null,
+        durationMs: 0,
+        outputPreview: '',
+        outputTruncated: false,
+        shell: 'zsh',
+        secretFiltered: false,
+      },
+    ];
+    const lines = new Map<string, { start: number; end?: number }>([
+      ['b1', { start: 10, end: 80 }],
+      ['b2', { start: 85 }],
+    ]);
+
+    expect(findStickyCommandBlock(blocks, lines, 5, false, 200)).toBeNull();
+    expect(findStickyCommandBlock(blocks, lines, 45, false, 200)?.block.id).toBe('b1');
+    expect(findStickyCommandBlock(blocks, lines, 85, false, 200)).toBeNull();
+    expect(findStickyCommandBlock(blocks, lines, 120, false, 200)?.block.id).toBe('b2');
+    expect(findStickyCommandBlock(blocks, lines, 120, true, 200)).toBeNull();
   });
 });

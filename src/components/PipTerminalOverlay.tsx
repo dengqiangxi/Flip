@@ -128,11 +128,21 @@ const PipTerminalOverlayInner: React.FC<PipTerminalOverlayProps> = ({
   const title = sessionInfo?.title || pipPane.title;
   const progStatus = sessionInfo?.programStatus;
 
+  const activePointerCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    return () => {
+      activePointerCleanupRef.current?.();
+      activePointerCleanupRef.current = null;
+    };
+  }, []);
+
   const startDrag = (e: React.PointerEvent<HTMLDivElement>) => {
     if ((e.target as HTMLElement).closest('button')) return;
     e.preventDefault();
+    activePointerCleanupRef.current?.();
     const target = e.currentTarget;
     target.setPointerCapture(e.pointerId);
+    document.body.classList.add('is-flip-dragging');
     dragRef.current = {
       startX: e.clientX,
       startY: e.clientY,
@@ -150,22 +160,29 @@ const PipTerminalOverlayInner: React.FC<PipTerminalOverlayProps> = ({
         bottom: Math.max(8, Math.min(maxBottom, dragRef.current.startBottom - dy)),
       });
     };
-    const onUp = () => {
+    const cleanup = () => {
       dragRef.current = null;
+      document.body.classList.remove('is-flip-dragging');
       target.removeEventListener('pointermove', onMove);
-      target.removeEventListener('pointerup', onUp);
-      target.removeEventListener('pointercancel', onUp);
+      target.removeEventListener('pointerup', cleanup);
+      target.removeEventListener('pointercancel', cleanup);
+      target.removeEventListener('lostpointercapture', cleanup);
+      activePointerCleanupRef.current = null;
     };
+    activePointerCleanupRef.current = cleanup;
     target.addEventListener('pointermove', onMove);
-    target.addEventListener('pointerup', onUp);
-    target.addEventListener('pointercancel', onUp);
+    target.addEventListener('pointerup', cleanup);
+    target.addEventListener('pointercancel', cleanup);
+    target.addEventListener('lostpointercapture', cleanup);
   };
 
   const startResize = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
     e.stopPropagation();
+    activePointerCleanupRef.current?.();
     const target = e.currentTarget;
     target.setPointerCapture(e.pointerId);
+    document.body.classList.add('is-pip-resizing');
     resizeRef.current = {
       startX: e.clientX,
       startY: e.clientY,
@@ -183,15 +200,20 @@ const PipTerminalOverlayInner: React.FC<PipTerminalOverlayProps> = ({
         height: Math.max(210, Math.min(maxH, resizeRef.current.startH + dy)),
       });
     };
-    const onUp = () => {
+    const cleanup = () => {
       resizeRef.current = null;
+      document.body.classList.remove('is-pip-resizing');
       target.removeEventListener('pointermove', onMove);
-      target.removeEventListener('pointerup', onUp);
-      target.removeEventListener('pointercancel', onUp);
+      target.removeEventListener('pointerup', cleanup);
+      target.removeEventListener('pointercancel', cleanup);
+      target.removeEventListener('lostpointercapture', cleanup);
+      activePointerCleanupRef.current = null;
     };
+    activePointerCleanupRef.current = cleanup;
     target.addEventListener('pointermove', onMove);
-    target.addEventListener('pointerup', onUp);
-    target.addEventListener('pointercancel', onUp);
+    target.addEventListener('pointerup', cleanup);
+    target.addEventListener('pointercancel', cleanup);
+    target.addEventListener('lostpointercapture', cleanup);
   };
 
   const handleHeaderKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {

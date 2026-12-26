@@ -163,6 +163,19 @@ cat > "${APP_DIR}/Contents/Info.plist" <<EOF
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
   <string>${VERSION}</string>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>CFBundleURLName</key>
+      <string>${BUNDLE_ID}.ssh</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>ssh</string>
+      </array>
+    </dict>
+  </array>
   <key>CFBundleVersion</key>
   <string>${VERSION}</string>
   <key>LSApplicationCategoryType</key>

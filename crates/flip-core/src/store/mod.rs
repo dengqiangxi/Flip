@@ -1261,6 +1261,35 @@ impl Store {
         Ok(self.vault_status())
     }
 
+    /// Lock the in-memory vault by zeroizing and dropping the cached DEK.
+    pub fn lock_vault(&self) -> VaultStatus {
+        *self.dek.lock().unwrap() = None;
+        self.vault_status()
+    }
+
+    /// Unlock a Keychain-backed vault by re-fetching the KEK from Keychain and unwrapping the DEK.
+    pub fn unlock_vault_from_keychain(&self) -> FlipResult<VaultStatus> {
+        let existing = self.vault_meta.lock().unwrap().clone();
+        let meta = match existing {
+            Some(m) => m,
+            None => self
+                .load_vault_meta()?
+                .ok_or_else(|| FlipError::Keychain("vault is not initialized yet".into()))?,
+        };
+        if meta.mode != UnlockMode::Keychain {
+            return Err(FlipError::InvalidArgument(
+                "vault is in passphrase mode; unlock using your vault passphrase".into(),
+            ));
+        }
+        let kek = self
+            .keychain
+            .get_kek()?
+            .ok_or_else(|| FlipError::Keychain("keychain KEK entry not found".into()))?;
+        let dek = unwrap_dek(&kek, meta.key_version, &meta.dek_wrapped)?;
+        *self.dek.lock().unwrap() = Some(dek);
+        Ok(self.vault_status())
+    }
+
     /// Rotate KEK by re-wrapping ONLY the single 32B DEK (zero re-encryption of business rows!).
     pub fn rotate_keychain_kek(&self) -> FlipResult<VaultStatus> {
         let dek = self.require_dek()?;
@@ -2157,6 +2186,31 @@ mod tests {
         let store3 = Store::open(&paths, kc).unwrap();
         let batch_hist = store3.list_batch_command_history(10).unwrap();
         assert_eq!(batch_hist, vec!["uptime".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vault_lock_and_keychain_unlock_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("flip-vault-lock-{}", new_uuid_v7()));
+        let paths = FlipPaths::from_data_dir(dir.clone());
+        let kc: Arc<dyn KeychainBackend> = Arc::new(InMemoryKeychain::default());
+        let store = Store::open(&paths, kc).unwrap();
+
+        assert!(store.vault_status().unlocked);
+        store.set_secret("touchid_test", b"top-secret").unwrap();
+
+        let locked = store.lock_vault();
+        assert!(!locked.unlocked);
+        assert!(matches!(
+            store.get_secret("touchid_test"),
+            Err(FlipError::VaultLocked(_))
+        ));
+
+        let unlocked = store.unlock_vault_from_keychain().unwrap();
+        assert!(unlocked.unlocked);
+        let read_back = store.get_secret("touchid_test").unwrap().unwrap();
+        assert_eq!(&*read_back, b"top-secret");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
