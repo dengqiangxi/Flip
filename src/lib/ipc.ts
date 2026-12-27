@@ -744,6 +744,10 @@ export function sftpClose(sftpId: string): Promise<void> {
   return invoke<void>('sftp_close', { sftpId });
 }
 
+export function sftpListEdits(sftpId: string): Promise<RemoteEditHandle[]> {
+  return invoke<RemoteEditHandle[]>('sftp_list_edits', { sftpId });
+}
+
 export function sftpListSessions(): Promise<SftpSessionInfo[]> {
   return invoke<SftpSessionInfo[]>('sftp_list_sessions');
 }
@@ -1992,6 +1996,10 @@ export function clusterRollbackPatch(
   req: ClusterRollbackPatchCmdInput,
 ): Promise<ManualRollbackReport> {
   return invoke<ManualRollbackReport>('cluster_rollback_patch_cmd', { req });
+}
+
+export function clusterPersistRollback(rollbackId: string): Promise<void> {
+  return invoke<void>('cluster_persist_rollback_cmd', { rollbackId });
 }
 
 export function clusterListRollbacks(): Promise<RollbackBatchSummary[]> {

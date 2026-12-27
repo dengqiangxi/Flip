@@ -132,23 +132,29 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
   activeEditRef.current = activeEdit;
   const cwdRef = useRef(cwd);
   cwdRef.current = cwd;
+  const navigation = useRef({targetPath, remoteCwd, onNotify});
+  navigation.current = {targetPath, remoteCwd, onNotify};
   const openedIdRef = useRef<string | null>(null);
   const listContainerRef = useRef<HTMLDivElement | null>(null);
 
+  const listRequest = useRef(0);
   const loadDir = useCallback(async (sftpId: string, dir: string) => {
+    if (sftpId !== openedIdRef.current) return;
+    const request = ++listRequest.current;
     setLoading(true);
     setListError(null);
     setConfirmDeletePath(null);
     setPendingConflict(null);
     try {
       const listing = await sftpListRemote(sftpId, dir);
+      if (request !== listRequest.current || sftpId !== openedIdRef.current) return;
       setCwd(listing.path);
       setPathInput(listing.path);
       setEntries(listing.entries);
     } catch (err) {
-      setListError((err as FlipErrorPayload)?.detail || String(err));
+      if (request === listRequest.current) setListError((err as FlipErrorPayload)?.detail || String(err));
     } finally {
-      setLoading(false);
+      if (request === listRequest.current) setLoading(false);
     }
   }, []);
 
@@ -169,8 +175,10 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
           return;
         }
         openedIdRef.current = info.sftpId;
+        setEntries([]);
         setSftpSession(info);
-        await loadDir(info.sftpId, targetPath || remoteCwd || info.cwd || '.');
+        const target = navigation.current;
+        await loadDir(info.sftpId, target.targetPath || target.remoteCwd || info.cwd || '.');
       } catch (err) {
         if (isCancelled?.()) return;
         const payload = err as FlipErrorPayload;
@@ -182,7 +190,7 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
         setLoading(false);
       }
     },
-    [hostId, sessionId, targetPath, remoteCwd, loadDir],
+    [hostId, sessionId, loadDir],
   );
 
   useEffect(() => {
@@ -193,14 +201,15 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
       if (openedIdRef.current) {
         const idToClose = openedIdRef.current;
         openedIdRef.current = null;
-        void sftpClose(idToClose).finally(() => {
+        void sftpClose(idToClose).catch((err) => {
+          navigation.current.onNotify?.((err as FlipErrorPayload)?.detail || String(err), 'warn');
+        }).finally(() => {
           // Clear any cached MaxSessions=2 aux-SFTP refusal now that the 2nd channel slot is free
           void releaseAuxSftp(sessionId).catch(() => {});
         });
       }
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hostId, sessionId]);
+  }, [connectDrawerSftp, sessionId]);
 
   // Navigate to explicit targetPath / highlightFileName / initialEditPath when triggered from TerminalLinkPopover
   useEffect(() => {
@@ -225,11 +234,10 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
 
   // Follow terminal OSC 7 CWD changes smoothly (unless explicitly navigated via targetPath)
   useEffect(() => {
-    if (sftpSession && remoteCwd && !targetPath && remoteCwd !== cwd) {
-      void loadDir(sftpSession.sftpId, remoteCwd);
+    if (openedIdRef.current && remoteCwd && !navigation.current.targetPath && remoteCwd !== cwdRef.current) {
+      void loadDir(openedIdRef.current, remoteCwd);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [remoteCwd]);
+  }, [remoteCwd, loadDir]);
 
   // Listen to backend in-place SFTP recovery events so drawer refreshes at restored cwd (v0.3 M1)
   useEffect(() => {
@@ -346,7 +354,7 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
       setActionBusy(false);
       return;
     }
-    await executeUpload(local, targetDir, 'overwrite');
+    await executeUpload(local, targetDir, 'skip');
   };
 
   const handleMkdir = async (e: React.FormEvent) => {
@@ -428,7 +436,7 @@ export const InlineSftpDrawer: React.FC<InlineSftpDrawerProps> = ({
       setActionBusy(false);
       return;
     }
-    await executeDownload(entry.path, entry.name, destDir, 'overwrite');
+    await executeDownload(entry.path, entry.name, destDir, 'skip');
   };
 
   const handleEdit = async (entry: SftpEntry) => {

@@ -1,3 +1,5 @@
+import { checkTransfer, recordTransfer, transferBatch } from './lib/sftpTransfer';
+import { SftpConflictDialog } from './components/SftpConflictDialog';
 import React, { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -12,6 +14,9 @@ import type {
   ConnectionLogEntry,
   ContainerTarget,
   EnvTag,
+  FlipErrorPayload,
+  SftpConflictEntry,
+  SftpConflictPolicy,
   FaultHandoffBundle,
   GroupRecord,
   HostChainRecord,
@@ -136,7 +141,6 @@ import {
   setSessionPrivateMode,
   sftpClose,
   sftpOpen,
-  sftpUploadPath,
   showMainWindow,
   startPfRule,
   startSessionRecording,
@@ -589,6 +593,39 @@ export const App: React.FC = () => {
   // M6 / v0.5 interactive MCP authorization & write-operation confirmation queue (authoritative snapshotVersion)
   const [mcpApprovalQueue, setMcpApprovalQueue] = useState<McpApprovalRequest[]>([]);
   const approvalSnapshotVersionRef = useRef<number>(0);
+  const snapshotFetch = useRef({running: false, requested: false});
+  const refreshApprovals = useCallback(() => {
+    if (IS_SECONDARY_WINDOW) return;
+    const fetch = snapshotFetch.current;
+    fetch.requested = true;
+    if (fetch.running) return;
+    fetch.running = true;
+    void (async () => {
+      try {
+        while (fetch.requested) {
+          fetch.requested = false;
+          const snap = await mcpListPendingApprovals();
+          const version = approvalSnapshotVersionRef.current;
+          if (snap.snapshotVersion < version) continue;
+          approvalSnapshotVersionRef.current = snap.snapshotVersion;
+          setMcpApprovalQueue(prev => applyApprovalSnapshot(version, prev, snap).queue);
+        }
+      } catch (err) {
+        console.warn('[flip] Failed to refresh approvals', err);
+      } finally {
+        fetch.running = false;
+      }
+    })();
+  }, []);
+  const acceptApprovalEvent = useCallback((version: number) => {
+    if (IS_SECONDARY_WINDOW) return false;
+    if (!version) return true;
+    const previous = approvalSnapshotVersionRef.current;
+    if (version <= previous) return false;
+    if (version > previous + 1) refreshApprovals();
+    approvalSnapshotVersionRef.current = version;
+    return true;
+  }, [refreshApprovals]);
   const [minimizedApprovalIds, setMinimizedApprovalIds] = useState<Set<string>>(() => new Set());
   const [inspectedApprovalId, setInspectedApprovalId] = useState<string | null>(null);
   const [approvalDrawerOpen, setApprovalDrawerOpen] = useState(false);
@@ -1183,10 +1220,33 @@ export const App: React.FC = () => {
     [estimateViewportGrid, flushEarlyPromptsForSession, handleConnectHostEntry, pushToast, t],
   );
 
+  // Drop per-session state only on close, not when parking or moving a pane.
+  const closeSessions = useCallback((ids: string[]) => {
+    if (!ids.length) return;
+    for (const id of ids) {
+      sessionEventSeqRef.current.delete(id);
+      pendingEarlyPromptsRef.current.delete(id);
+      void closeSession(id).catch((err) => console.warn('[flip] Session close failed', err));
+    }
+    const withoutClosed = <T,>(prev: Record<string, T>) => {
+      const next = { ...prev };
+      for (const id of ids) delete next[id];
+      return next;
+    };
+    sessionsRef.current = withoutClosed(sessionsRef.current);
+    setSessions(withoutClosed);
+    setCommandBlocks(withoutClosed);
+    setConnectionLogs(withoutClosed);
+    setPromptQueue((prev) => prev.filter((req) => !ids.includes(req.sessionId)));
+  }, []);
+
+  const restoringPanes = useRef(new Set<string>());
   const handleConfirmPendingTmuxRestore = useCallback(
     async (paneId: string, ref: TmuxWorkspaceRestoreRef) => {
-      const target = estimateViewportGrid();
+      if (restoringPanes.current.has(paneId)) return;
+      restoringPanes.current.add(paneId);
       try {
+        const target = estimateViewportGrid();
         const info = await connectSshSession({
           hostId: ref.hostId,
           cols: target.cols,
@@ -1202,57 +1262,39 @@ export const App: React.FC = () => {
             intent: 'workspace_restore',
           },
         });
+        const pane = tabsRef.current
+          .map((tb) => findPane(tb.root, paneId))
+          .find((node) => node?.pendingTmuxRestore);
+        if (!pane) {
+          closeSessions([info.sessionId]);
+          return;
+        }
         sessionsRef.current = { ...sessionsRef.current, [info.sessionId]: info };
         setSessions((prev) => ({ ...prev, [info.sessionId]: info }));
         setConnectionLogs((prev) => ({ ...prev, [info.sessionId]: prev[info.sessionId] ?? [] }));
         flushEarlyPromptsForSession(info.sessionId);
-        const clearPending = (node: SplitNode): SplitNode => {
-          if (node.kind === 'pane') {
-            if (node.id !== paneId) return node;
-            return {
-              kind: 'pane',
-              id: node.id,
-              sessionId: info.sessionId,
-              title: info.title,
-              pendingTmuxRestore: null,
-            };
-          }
-          return {
-            ...node,
-            first: clearPending(node.first),
-            second: clearPending(node.second),
-          };
-        };
-        let oldSessionId: string | null = null;
-        for (const tb of tabsRef.current) {
-          const hit = findPane(tb.root, paneId);
-          if (hit) {
-            oldSessionId = hit.sessionId;
-            break;
-          }
-        }
         setTabs((prev) =>
           prev.map((tb) => {
-            if (!findPane(tb.root, paneId)) return tb;
+            if (!findPane(tb.root, paneId)?.pendingTmuxRestore) return tb;
             return {
               ...tb,
               title: `${info.title} · tmux:${ref.sessionName}`,
-              root: clearPending(tb.root),
+              root: replacePaneSession(tb.root, paneId, info.sessionId, info.title),
             };
           }),
         );
-        if (oldSessionId && !oldSessionId.startsWith('pending-tmux-')) {
-          void closeSession(oldSessionId).catch(() => {});
-        }
+        if (!pane.sessionId.startsWith('pending-tmux-')) closeSessions([pane.sessionId]);
       } catch (err) {
         pushToast((err as { detail?: string })?.detail || String(err), 'warn');
         setTmuxModalTarget({
           hostId: ref.hostId,
           hostLabel: ref.hostLabel ?? undefined,
         });
+      } finally {
+        restoringPanes.current.delete(paneId);
       }
     },
-    [estimateViewportGrid, flushEarlyPromptsForSession, pushToast],
+    [closeSessions, estimateViewportGrid, flushEarlyPromptsForSession, pushToast],
   );
 
   const openMoshTab = useCallback(
@@ -1348,15 +1390,17 @@ export const App: React.FC = () => {
     [pushToast],
   );
 
+  const vaultReady = useRef(false);
+  vaultReady.current = Boolean(vault?.unlocked);
   const hydratePersistedNode = useCallback(
     async (
       node: PersistedLayoutNode,
-      stats?: { remoteFailed: number },
+      retry = false,
     ): Promise<SplitNode> => {
       if (node.kind === 'split' && node.first && node.second && node.direction) {
         const [first, second] = await Promise.all([
-          hydratePersistedNode(node.first, stats),
-          hydratePersistedNode(node.second, stats),
+          hydratePersistedNode(node.first, retry),
+          hydratePersistedNode(node.second, retry),
         ]);
         return {
           kind: 'split',
@@ -1380,57 +1424,29 @@ export const App: React.FC = () => {
           pendingTmuxRestore: node.tmuxRestore,
         };
       }
-      if (node.hostId) {
+      if (node.hostId || node.quickConnect) {
+        const { hostId, useMosh, quickConnect } = node;
+        const pending = (waitForUnlock: boolean): PaneNode => ({
+          kind: 'pane',
+          id: nextUiId('pane'),
+          sessionId: nextUiId('pending-remote'),
+          title: quickConnect || (useMosh ? 'Mosh' : 'SSH'),
+          pendingRemoteRestore: { hostId, useMosh, quickConnect, waitForUnlock },
+        });
+        if (hostId && !retry && !vaultReady.current) return pending(true);
         try {
-          const info = node.useMosh
-            ? await connectMoshSession({
-                hostId: node.hostId,
-                cols: target.cols,
-                rows: target.rows,
-              })
-            : await connectSshSession({
-                hostId: node.hostId,
-                cols: target.cols,
-                rows: target.rows,
-              });
+          const dims = { cols: target.cols, rows: target.rows };
+          const info = hostId && useMosh
+            ? await connectMoshSession({ hostId, ...dims })
+            : await connectSshSession(hostId ? { hostId, ...dims } : { quickConnect: quickConnect!, ...dims });
           sessionsRef.current = { ...sessionsRef.current, [info.sessionId]: info };
           setSessions((prev) => ({ ...prev, [info.sessionId]: info }));
           setConnectionLogs((prev) => ({ ...prev, [info.sessionId]: prev[info.sessionId] ?? [] }));
           flushEarlyPromptsForSession(info.sessionId);
-          return {
-            kind: 'pane',
-            id: nextUiId('pane'),
-            sessionId: info.sessionId,
-            title: info.title,
-          };
+          return {kind: 'pane', id: nextUiId('pane'), sessionId: info.sessionId, title: info.title};
         } catch (err) {
-          console.warn('[flip] Failed to restore remote session for hostId:', node.hostId, err);
-          if (stats) stats.remoteFailed += 1;
-        }
-      } else if (node.quickConnect) {
-        try {
-          const info = await connectSshSession({
-            quickConnect: node.quickConnect,
-            cols: target.cols,
-            rows: target.rows,
-          });
-          sessionsRef.current = { ...sessionsRef.current, [info.sessionId]: info };
-          setSessions((prev) => ({ ...prev, [info.sessionId]: info }));
-          setConnectionLogs((prev) => ({ ...prev, [info.sessionId]: prev[info.sessionId] ?? [] }));
-          flushEarlyPromptsForSession(info.sessionId);
-          return {
-            kind: 'pane',
-            id: nextUiId('pane'),
-            sessionId: info.sessionId,
-            title: info.title,
-          };
-        } catch (err) {
-          console.warn(
-            '[flip] Failed to restore quick-connect SSH session:',
-            node.quickConnect,
-            err,
-          );
-          if (stats) stats.remoteFailed += 1;
+          const locked = (err as FlipErrorPayload)?.code === 'VAULT_LOCKED';
+          return pending(locked && !vaultReady.current);
         }
       }
       const { pane } = await spawnLocalPane(node.cwd ? { cwd: node.cwd } : undefined);
@@ -1448,7 +1464,7 @@ export const App: React.FC = () => {
     ): Promise<void> => {
       if (IS_SECONDARY_WINDOW || curTabs.length === 0) return;
       const allPanesKnown = curTabs.every((tb) =>
-        collectPanes(tb.root).every((p) => Boolean(curSessions[p.sessionId])),
+        collectPanes(tb.root).every((p) => Boolean(p.pendingTmuxRestore || p.pendingRemoteRestore || curSessions[p.sessionId])),
       );
       if (!allPanesKnown) return;
       const json = serializeWorkspaceLayout(curTabs, curActiveTabId, curSessions);
@@ -1556,6 +1572,7 @@ export const App: React.FC = () => {
         setBootstrap(boot);
         setSettings(boot.settings);
         setThemes(boot.themes);
+        vaultReady.current = boot.vault.unlocked;
         setVault(boot.vault);
 
         const initialTheme =
@@ -1589,7 +1606,8 @@ export const App: React.FC = () => {
           onSessionStateChanged((ev) => {
             const prevSeq = sessionEventSeqRef.current.get(ev.sessionId) ?? 0;
             if (ev.eventSeq <= prevSeq) return;
-            sessionEventSeqRef.current.set(ev.sessionId, ev.eventSeq);
+            if (ev.state === 'closed') sessionEventSeqRef.current.delete(ev.sessionId);
+            else sessionEventSeqRef.current.set(ev.sessionId, ev.eventSeq);
             setSessions((prev) => {
               const cur = prev[ev.sessionId];
               if (!cur) return prev;
@@ -1815,7 +1833,7 @@ export const App: React.FC = () => {
             }
           }),
           onSftpProgress((progress) => {
-            setSftpTransfers((prev) => ({ ...prev, [progress.transferId]: progress }));
+            setSftpTransfers((prev) => recordTransfer(prev, progress));
           }),
           onTrzszRequested((req) => {
             if (!sessionsRef.current[req.sessionId]) return;
@@ -1863,21 +1881,11 @@ export const App: React.FC = () => {
             setPfStates((prev) => ({ ...prev, [st.ruleId]: st }));
           }),
           onMcpApprovalRequested((req) => {
-            if (IS_SECONDARY_WINDOW) return;
-            const ver = req.snapshotVersion ?? 0;
-            if (ver > 0 && ver < approvalSnapshotVersionRef.current) return;
-            if (ver > approvalSnapshotVersionRef.current) {
-              approvalSnapshotVersionRef.current = ver;
-            }
+            if (!acceptApprovalEvent(req.snapshotVersion ?? 0)) return;
             setMcpApprovalQueue((prev) => enqueueMcpApproval(pruneExpiredMcpApprovals(prev), req));
           }),
           onMcpApprovalResolved((ev) => {
-            if (IS_SECONDARY_WINDOW) return;
-            const ver = ev.snapshotVersion ?? 0;
-            if (ver > 0 && ver < approvalSnapshotVersionRef.current) return;
-            if (ver > approvalSnapshotVersionRef.current) {
-              approvalSnapshotVersionRef.current = ver;
-            }
+            if (!acceptApprovalEvent(ev.snapshotVersion ?? 0)) return;
             setMcpApprovalQueue((prev) => removeMcpApprovalById(prev, ev.requestId));
             setMinimizedApprovalIds((prev) => {
               if (!prev.has(ev.requestId)) return prev;
@@ -1887,22 +1895,7 @@ export const App: React.FC = () => {
             });
             setInspectedApprovalId((cur) => (cur === ev.requestId ? null : cur));
           }),
-          onMcpApprovalResyncRequired(() => {
-            if (IS_SECONDARY_WINDOW) return;
-            void mcpListPendingApprovals()
-              .then((snap) => {
-                setMcpApprovalQueue((prev) => {
-                  const next = applyApprovalSnapshot(
-                    approvalSnapshotVersionRef.current,
-                    prev,
-                    snap,
-                  );
-                  approvalSnapshotVersionRef.current = next.version;
-                  return next.queue;
-                });
-              })
-              .catch(() => {});
-          }),
+          onMcpApprovalResyncRequired(refreshApprovals),
           onMcpSessionOpened((ev) => {
             if (IS_SECONDARY_WINDOW) return;
             setSessions((prev) => ({ ...prev, [ev.info.sessionId]: ev.info }));
@@ -2162,6 +2155,7 @@ export const App: React.FC = () => {
         unlistenMcpApproval = uMcpApproval;
         unlistenMcpApprovalResolved = uMcpApprovalResolved;
         unlistenMcpApprovalResync = uMcpApprovalResync;
+        refreshApprovals();
         unlistenMcpSession = uMcpSession;
         unlistenMcpFocus = uMcpFocus;
         unlistenMcpSplit = uMcpSplit;
@@ -2331,41 +2325,25 @@ export const App: React.FC = () => {
             setTabs([freshTab]);
             setActiveTabId(freshTab.id);
           }
-        } else if (persisted && persisted.tabs.length > 0 && persisted.tabs.length <= 24) {
-          let totalRemoteFailed = 0;
-          const restoredTabs: TabState[] = await Promise.all(
-            persisted.tabs.map(async (tSpec) => {
-              const tabStats = { remoteFailed: 0 };
-              const root = await hydratePersistedNode(tSpec.root, tabStats);
-              totalRemoteFailed += tabStats.remoteFailed;
-              const panes = collectPanes(root);
-              const firstPane = panes[0];
-              const singleFallback = panes.length === 1 && tabStats.remoteFailed > 0;
+        } else if (persisted && persisted.tabs.length > 0) {
+          const restoredTabs: TabState[] = [];
+          // Bound concurrent PTY creation, without dropping tabs from the saved snapshot.
+          for (let i = 0; i < persisted.tabs.length && !cancelled; i += 6) {
+            const batch = await Promise.all(persisted.tabs.slice(i, i + 6).map(async (spec) => {
+              const root = await hydratePersistedNode(spec.root);
               return {
-                id: nextUiId('tab'),
-                title: singleFallback ? firstPane.title : tSpec.title || firstPane.title,
-                customTitle: tSpec.customTitle || undefined,
-                root,
-                activePaneId: firstPane.id,
-                envTag: singleFallback ? undefined : tSpec.envTag || undefined,
-                pinned: Boolean(tSpec.pinned),
-                mcpGroupPath: tSpec.groupPath ?? null,
+                id: nextUiId('tab'), title: spec.title || collectPanes(root)[0].title,
+                customTitle: spec.customTitle || undefined, root,
+                activePaneId: collectPanes(root)[0].id, envTag: spec.envTag || undefined,
+                pinned: Boolean(spec.pinned), mcpGroupPath: spec.groupPath ?? null,
               };
-            }),
-          );
-          if (!cancelled && restoredTabs.length > 0) {
+            }));
+            restoredTabs.push(...batch);
+          }
+          if (!cancelled && restoredTabs.length) {
             setTabs(restoredTabs);
             const idx = Math.min(persisted.activeTabIndex, restoredTabs.length - 1);
             setActiveTabId(restoredTabs[idx].id);
-            if (totalRemoteFailed > 0) {
-              const isEn = boot.settings.appearance.language === 'en';
-              pushToast(
-                isEn
-                  ? `${totalRemoteFailed} remote session(s) could not be restored (host missing or vault locked) and fell back to local shell`
-                  : `${totalRemoteFailed} 个远程会话未能自动恢复（主机不存在或 Vault 未解锁），已回退到本地终端`,
-                'warn',
-              );
-            }
           }
         } else {
           const { pane, info } = await spawnLocalPane();
@@ -2414,7 +2392,7 @@ export const App: React.FC = () => {
       unlistenMcpSplit?.();
       unlistenVaultStatus?.();
     };
-  }, [hydratePersistedNode, spawnLocalPane, refreshEntities, pushToast]);
+  }, [hydratePersistedNode, spawnLocalPane, refreshEntities, pushToast, acceptApprovalEvent, refreshApprovals]);
 
   // Reveal native window only after React commits the styled first frame + initial terminal tab.
   // Race double-rAF against a 48ms timer so hidden-window rAF throttling on macOS never stalls reveal.
@@ -2894,26 +2872,12 @@ export const App: React.FC = () => {
       if (target) {
         recordClosedTab(target);
         for (const p of collectPanes(target.root)) {
-          if (!p.sessionId.startsWith('pending-tmux-')) {
+          if (!p.pendingTmuxRestore && !p.pendingRemoteRestore) {
             closedIds.push(p.sessionId);
-            void closeSession(p.sessionId);
           }
         }
       }
-      if (closedIds.length > 0) {
-        setSessions((prev) => {
-          let changed = false;
-          const next = { ...prev };
-          for (const sid of closedIds) {
-            if (sid in next) {
-              delete next[sid];
-              changed = true;
-            }
-          }
-          if (changed) sessionsRef.current = next;
-          return changed ? next : prev;
-        });
-      }
+      closeSessions(closedIds);
       setZoomedPaneByTab((prev) => {
         if (!(tabId in prev)) return prev;
         const copy = { ...prev };
@@ -2936,7 +2900,7 @@ export const App: React.FC = () => {
         return next;
       });
     },
-    [recordClosedTab],
+    [recordClosedTab, closeSessions],
   );
 
   const handleCloseTab = useCallback(
@@ -3045,15 +3009,8 @@ export const App: React.FC = () => {
         };
       });
       const closingPane = findPane(ownerTab.root, paneId);
-      if (closingPane && !closingPane.sessionId.startsWith('pending-tmux-')) {
-        const closingSid = closingPane.sessionId;
-        setSessions((prevSess) => {
-          if (!(closingSid in prevSess)) return prevSess;
-          const nextSess = { ...prevSess };
-          delete nextSess[closingSid];
-          sessionsRef.current = nextSess;
-          return nextSess;
-        });
+      if (closingPane && !closingPane.pendingTmuxRestore && !closingPane.pendingRemoteRestore) {
+        closeSessions([closingPane.sessionId]);
       }
     }
     setTabs((prev) => {
@@ -3065,23 +3022,6 @@ export const App: React.FC = () => {
         if (!found) {
           out.push(tb);
           continue;
-        }
-        if (!found.sessionId.startsWith('pending-tmux-')) {
-          void closeSession(found.sessionId);
-        }
-        if (sessionsRef.current[found.sessionId]?.privateMode) {
-          setCommandBlocks((prev) => {
-            if (!(found.sessionId in prev)) return prev;
-            const next = { ...prev };
-            delete next[found.sessionId];
-            return next;
-          });
-          setConnectionLogs((prev) => {
-            if (!(found.sessionId in prev)) return prev;
-            const next = { ...prev };
-            delete next[found.sessionId];
-            return next;
-          });
         }
         const nextRoot = removePane(tb.root, paneId);
         if (!nextRoot) {
@@ -3106,7 +3046,7 @@ export const App: React.FC = () => {
       }
       return out;
     });
-  }, []);
+  }, [closeSessions]);
 
   const handleClosePane = useCallback(
     (paneId: string) => {
@@ -3144,21 +3084,49 @@ export const App: React.FC = () => {
     if (paneId) handleClosePane(paneId);
   }, [handleClosePane]);
 
+  const restoreRemotePane = useCallback(async (pane: PaneNode) => {
+    if (!pane.pendingRemoteRestore || restoringPanes.current.has(pane.id)) return;
+    restoringPanes.current.add(pane.id);
+    try {
+      const next = await hydratePersistedNode({ kind: 'pane', ...pane.pendingRemoteRestore }, true);
+      if (next.kind !== 'pane') return;
+      if (!tabsRef.current.some(tb => findPane(tb.root, pane.id)?.sessionId === pane.sessionId)) {
+        if (!next.pendingRemoteRestore) closeSessions([next.sessionId]);
+        return;
+      }
+      setTabs(prev => prev.map(tb => {
+        if (findPane(tb.root, pane.id)?.sessionId !== pane.sessionId) return tb;
+        return { ...tb, root: replacePaneSession(tb.root, pane.id, next.sessionId, next.title, next.pendingRemoteRestore) };
+      }));
+    } finally {
+      restoringPanes.current.delete(pane.id);
+    }
+  }, [hydratePersistedNode, closeSessions]);
+
+  useEffect(() => {
+    if (!vault?.unlocked) return;
+    for (const tab of tabs) {
+      for (const pane of collectPanes(tab.root)) {
+        if (restoringPanes.current.size >= 6) return;
+        if (pane.pendingRemoteRestore?.waitForUnlock) void restoreRemotePane(pane);
+      }
+    }
+  }, [vault?.unlocked, tabs, restoreRemotePane]);
+
   const handleReopenPane = useCallback(
     async (paneId: string) => {
       const owner = tabs.find((tb) => findPane(tb.root, paneId));
       const oldPane = owner ? findPane(owner.root, paneId) : null;
+      if (oldPane?.pendingRemoteRestore) return restoreRemotePane(oldPane);
       const dims = oldPane
         ? paneHandlesRef.current.get(oldPane.sessionId)?.getDimensions()
         : undefined;
       const { info } = await spawnLocalPane(dims);
+      if (oldPane && !oldPane.pendingTmuxRestore) closeSessions([oldPane.sessionId]);
       setTabs((prev) =>
         prev.map((tb) => {
           const found = findPane(tb.root, paneId);
           if (!found) return tb;
-          if (!found.sessionId.startsWith('pending-tmux-')) {
-            void closeSession(found.sessionId);
-          }
           return {
             ...tb,
             root: replacePaneSession(tb.root, paneId, info.sessionId, info.title),
@@ -3166,7 +3134,7 @@ export const App: React.FC = () => {
         }),
       );
     },
-    [tabs, spawnLocalPane],
+    [tabs, spawnLocalPane, restoreRemotePane, closeSessions],
   );
 
   const handleReconnectSsh = useCallback(async (sessionId: string) => {
@@ -3430,26 +3398,12 @@ export const App: React.FC = () => {
       for (const tb of toClose) {
         recordClosedTab(tb);
         for (const pane of collectPanes(tb.root)) {
-          if (!pane.sessionId.startsWith('pending-tmux-')) {
+          if (!pane.pendingTmuxRestore && !pane.pendingRemoteRestore) {
             closedSessionIds.push(pane.sessionId);
-            void closeSession(pane.sessionId);
           }
         }
       }
-      if (closedSessionIds.length > 0) {
-        setSessions((prev) => {
-          let changed = false;
-          const next = { ...prev };
-          for (const sid of closedSessionIds) {
-            if (sid in next) {
-              delete next[sid];
-              changed = true;
-            }
-          }
-          if (changed) sessionsRef.current = next;
-          return changed ? next : prev;
-        });
-      }
+      closeSessions(closedSessionIds);
       const closedIds = new Set(toClose.map((tb) => tb.id));
       setZoomedPaneByTab((prev) => {
         const next: Record<string, string | null> = {};
@@ -3468,7 +3422,7 @@ export const App: React.FC = () => {
       setTabs((prev) => prev.filter((tb) => !closedIds.has(tb.id)));
       setActiveTabId(keepTabId);
     },
-    [recordClosedTab],
+    [recordClosedTab, closeSessions],
   );
 
   const handleCloseOtherTabs = useCallback(
@@ -3506,26 +3460,12 @@ export const App: React.FC = () => {
       for (const tb of toClose) {
         recordClosedTab(tb);
         for (const pane of collectPanes(tb.root)) {
-          if (!pane.sessionId.startsWith('pending-tmux-')) {
+          if (!pane.pendingTmuxRestore && !pane.pendingRemoteRestore) {
             closedSessionIds.push(pane.sessionId);
-            void closeSession(pane.sessionId);
           }
         }
       }
-      if (closedSessionIds.length > 0) {
-        setSessions((prev) => {
-          let changed = false;
-          const next = { ...prev };
-          for (const sid of closedSessionIds) {
-            if (sid in next) {
-              delete next[sid];
-              changed = true;
-            }
-          }
-          if (changed) sessionsRef.current = next;
-          return changed ? next : prev;
-        });
-      }
+      closeSessions(closedSessionIds);
       const closedIds = new Set(toClose.map((tb) => tb.id));
       setZoomedPaneByTab((prev) => {
         const next: Record<string, string | null> = {};
@@ -3546,7 +3486,7 @@ export const App: React.FC = () => {
         setActiveTabId(tabId);
       }
     },
-    [recordClosedTab],
+    [recordClosedTab, closeSessions],
   );
 
   const handleCloseTabsToRight = useCallback(
@@ -4131,17 +4071,7 @@ export const App: React.FC = () => {
             return next.size === prev.size ? prev : next;
           });
         }
-        if (res.skippedIds.length > 0) {
-          void mcpListPendingApprovals()
-            .then((snap) => {
-              setMcpApprovalQueue((prev) => {
-                const next = applyApprovalSnapshot(approvalSnapshotVersionRef.current, prev, snap);
-                approvalSnapshotVersionRef.current = next.version;
-                return next.queue;
-              });
-            })
-            .catch(() => {});
-        }
+        if (res.skippedIds.length > 0) refreshApprovals();
         if (res.approvedCount > 0) {
           const skippedSuffix =
             res.skippedIds.length > 0
@@ -4158,7 +4088,7 @@ export const App: React.FC = () => {
         pushToast(String(err), 'danger');
       }
     },
-    [pushToast, t],
+    [pushToast, t, refreshApprovals],
   );
 
   const handleDenyAllMcpApprovals = useCallback(async () => {
@@ -4174,19 +4104,6 @@ export const App: React.FC = () => {
       pushToast(String(err), 'danger');
     }
   }, [pushToast, t]);
-
-  useEffect(() => {
-    if (IS_SECONDARY_WINDOW) return;
-    void mcpListPendingApprovals()
-      .then((snap) => {
-        setMcpApprovalQueue((prev) => {
-          const next = applyApprovalSnapshot(approvalSnapshotVersionRef.current, prev, snap);
-          approvalSnapshotVersionRef.current = next.version;
-          return next.queue;
-        });
-      })
-      .catch(() => {});
-  }, []);
 
   const handleRespondMcpApproval = useCallback(
     async (requestId: string, decision: McpApprovalDecision) => {
@@ -4267,8 +4184,17 @@ export const App: React.FC = () => {
     [],
   );
 
+  const [dropConflict, setDropConflict] = useState<{
+    host: string;
+    conflicts: SftpConflictEntry[];
+    resolve: (policy: SftpConflictPolicy | null) => void;
+  } | null>(null);
+  const dropBusy = useRef(false);
+  const pendingDrop = useRef<((policy: SftpConflictPolicy | null) => void) | null>(null);
+
   // P0-2: Native Tauri Finder Drag-and-Drop directly onto active Terminal canvas
   useEffect(() => {
+    let unmounted = false;
     let unlisten: (() => void) | undefined;
     void getCurrentWebview()
       .onDragDropEvent((event) => {
@@ -4301,27 +4227,32 @@ export const App: React.FC = () => {
           const sess = sessionsRef.current[pane.sessionId];
           if (sess?.kind === 'ssh' && sess.hostId && sess.state === 'running') {
             const destDir = (sess.cwd || '.').replace(/\/+$/, '') || '/';
-            pushToast(`Uploading ${paths.length} item(s) -> ${destDir}…`, 'info');
+            if (dropBusy.current) {
+              pushToast('Another terminal upload is pending', 'warn');
+              return;
+            }
+            dropBusy.current = true;
+            pushToast(`Uploading ${paths.length} item(s) → ${destDir}…`, 'info');
             void sftpOpen({ hostId: sess.hostId }, sess.sessionId)
               .then(async (sf) => {
                 try {
-                  let totalFiles = 0;
-                  let totalDirs = 0;
-                  for (const localPath of paths) {
-                    const summary = await sftpUploadPath(sf.sftpId, localPath, destDir);
-                    totalFiles += summary.filesTransferred;
-                    totalDirs += summary.dirsCreated;
-                  }
-                  pushToast(
-                    totalDirs > 0
-                      ? `Uploaded ${totalFiles} file(s), ${totalDirs} folder(s) to ${destDir}`
-                      : `Uploaded ${totalFiles} file(s) to ${destDir}`,
-                    'ok',
-                  );
+                  const conflicts = await checkTransfer(sf.sftpId, 'upload', paths, destDir);
+                  if (unmounted) return;
+                  const policy = conflicts.length
+                    ? await new Promise<SftpConflictPolicy | null>((resolve) => {
+                        pendingDrop.current = resolve;
+                        setDropConflict({host: sf.label, conflicts, resolve});
+                      })
+                    : 'skip';
+                  if (!policy || unmounted) return;
+                  const result = await transferBatch(sf.sftpId, 'upload', paths, destDir, policy);
+                  pushToast(result.message, result.level);
                 } finally {
-                  void sftpClose(sf.sftpId);
+                  pendingDrop.current = null;
+                  await sftpClose(sf.sftpId);
                 }
               })
+              .finally(() => { dropBusy.current = false; })
               .catch((err) => {
                 pushToast(
                   `Upload failed: ${(err as { detail?: string })?.detail || String(err)}`,
@@ -4346,10 +4277,13 @@ export const App: React.FC = () => {
         }
       })
       .then((fn) => {
-        unlisten = fn;
+        if (unmounted) fn();
+        else unlisten = fn;
       })
       .catch(() => {});
     return () => {
+      unmounted = true;
+      pendingDrop.current?.(null);
       unlisten?.();
     };
   }, [pushToast]);
@@ -4375,8 +4309,8 @@ export const App: React.FC = () => {
         }
         pushToast(`iCloud Sync (${rep.direction})`, 'ok');
       })
-      .catch(() => {
-        // Silent if passphrase not set yet or iCloud offline
+      .catch((err) => {
+        pushToast(`iCloud Sync: ${(err as FlipErrorPayload)?.detail || String(err)}`, 'warn', 'System');
       });
   }, [bootstrap, settings?.icloudSync?.enabled, settings?.icloudSync?.autoSync, vault?.unlocked, refreshEntities, pushToast]);
 
@@ -5201,15 +5135,8 @@ export const App: React.FC = () => {
   const handleCloseParkedOrPipSession = useCallback((sessionId: string) => {
     setParkedPanes((prev) => prev.filter((p) => p.sessionId !== sessionId));
     setPipPane((cur) => (cur?.sessionId === sessionId ? null : cur));
-    setSessions((prev) => {
-      if (!(sessionId in prev)) return prev;
-      const next = { ...prev };
-      delete next[sessionId];
-      sessionsRef.current = next;
-      return next;
-    });
-    void closeSession(sessionId);
-  }, []);
+    closeSessions([sessionId]);
+  }, [closeSessions]);
 
   const handlePeekNextWaiting = useCallback(() => {
     const target = selectNextWaitingTarget({
@@ -6430,7 +6357,7 @@ export const App: React.FC = () => {
       const tabDragOver = tabVisible && isDragOverTerminal && !draggingTabId;
 
       for (const pane of panes) {
-        if (seen.has(pane.sessionId)) continue;
+        if (pane.pendingRemoteRestore || seen.has(pane.sessionId)) continue;
         seen.add(pane.sessionId);
         const sess = sessions[pane.sessionId];
         const paneHost = sess?.hostId ? hostsById.get(sess.hostId) : undefined;
@@ -7788,6 +7715,13 @@ export const App: React.FC = () => {
         </Dialog>
       )}
 
+      {dropConflict && (
+        <SftpConflictDialog host={dropConflict.host} conflicts={dropConflict.conflicts} t={t}
+          onChoose={(policy) => {
+            dropConflict.resolve(policy);
+            setDropConflict(null);
+          }} />
+      )}
       {confirmCloseReq && (
         <Dialog
           open

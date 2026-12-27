@@ -33,7 +33,7 @@
 
 ### 1. MCP-Native AI Ops Center & Human-in-the-Loop Cluster Operations
 Unlike headless `ssh-mcp` wrappers that run blind without credential isolation or visual oversight, **Flip** makes AI operations observable, policy-bound, and interruptible:
-- **35 MCP Tools, 7 Resources, 5 Built-in Ops Prompts** over official `rmcp` (`stdio` proxy or loopback-only HTTP):
+- **37 core MCP Tools and 2 optional configuration tools, 7 Resources, 5 Built-in Ops Prompts** over official `rmcp` (`stdio` proxy or loopback-only HTTP):
   - Single-host, knowledge & session control: `connect_host`, `open_local_terminal`, `run_command`, `send_input`, `read_terminal_output`, `wait_for_session` (event-driven read-only wait for `prompt` / `idle` / `exit` / `status_change` without holding execution concurrency permits or injecting characters), `get_host_stats`, `get_host_knowledge` (plus `flip://knowledge/{hostId}` resource gated by dedicated `knowledge:read` scope), `sftp_list/read/write/patch_file`, `start/stop_port_forward`, `search_command_history`, `read_session_log`.
   - Cluster orchestration: `open_group_split` (filtered & paginated multi-pane split tabs), `broadcast_command` (parallel / canary / serial rollout, selectable `execMode` defaulting to `interactive_pty` for shell-state compatibility plus `exec_only` and `auto`, head-preserving truncation, structured lens parsing, 4-layer result integrity `allComplete` / `allIdentical` / `consensus` / `truncatedHosts` / `unknownOutcomeHosts`, and a 600s total RPC budget), `get_group_stats` (multi-mount disk telemetry, unclamped `loadRatioPct`, opt-in `sampleTrueCpu`, and opt-in `onDemandConnect` gated by `sessions:write` + PROD policy/approval), and `broadcast_sftp_patch` (unified pre-validated patching with multi-variant diff approval, hidden `.flip-bak.*` backups, 5-point conflict checks, `verifyCommand` failure vs timeout separation, conflict-safe `rollbackId`, and `pendingVerifyIds`).
 - **Fine-Grained Per-Host/Group Authorization & Defense-in-Depth**:
@@ -164,7 +164,7 @@ The same single `flip` binary dispatches CLI subcommands (`doctor`, `config`, `m
 
 ### Build & Run from Source (macOS)
 
-Prerequisites: **macOS 13+**, **Rust stable (edition 2024, `rustc 1.85+`)**, **Node.js 20+**, and Xcode Command Line Tools.
+Prerequisites: **macOS 13+**, **Rust stable (edition 2024, `rustc 1.85+`)**, **Node.js 22.24.0**, and Xcode Command Line Tools.
 
 ```bash
 git clone https://github.com/dengqiangxi/Flip.git
@@ -285,7 +285,7 @@ All bindings are customizable with conflict detection in **Settings → Shortcut
 - [x] **v0.5.2 Rich Output Cards, Cross-Session Live Block Search & Ops Lens Templates**: Pure-React Unified/Split Diff viewer (`git diff` Lens #17), XSS-safe Markdown & offline strict Mermaid renderer, cross-session live command block search (`⌘K ?` / `⇧⌘F`) across tabs/splits/Parked Panes/PiP, and 8 built-in ops custom lens templates with live preview
 - [x] **v0.6.0 Remote `tmux` Session Management**: Zero-daemon remote `tmux` discovery, creation, safe `request_pty + exec` attach, read-only observer (`-r -E`), graceful detach with pre-disconnect liveness verification, dual-layer SSH + `tmux` server/session identity-verified reconnect, workspace confirmation restore, inheritable host config, and unified anti-injection & privacy guards
 - [x] **v0.6.1 Terminal UX Polish, Inline Ghost Text, Smart Links & Built-in Media Preview**: Non-intrusive inline Ghost Text suggestions (`→` / `⌥→`, host/local/session-isolated `exit 0` same-`cwd` ranking, Ghost/Manual/Off modes), dedicated `Tab` path completion popup (Local + SSH aux-SFTP reuse) & `Ctrl+Space` command menu with unified `Enter` acceptance, context-aware macOS terminal keymap (`⌥←/→`, `⌘←/→/⌫`, `⌘/⌥+↑/↓` OSC 133 Command Block jump, `⌥+Click` prompt-safe cursor positioning, alternate-screen TUI auto-bypass), `⌘+Click` wrapped/OSC 8 link actions, one-click SSH ephemeral loopback port forwarding, built-in ≤ 50 MiB Image & PDF lightbox preview over zero-copy window-isolated `flip-preview://`, GPU micro-animations, early SSH auth-prompt/log buffering, and binary PTY output crash hardening
-- [ ] **v0.6.2+ `tmux` MCP Governance, OSC Compatibility & Cross-Platform**: Controlled MCP `tmux_*` tools with explicit forced-approval guards, real-`tmux` multi-pane OSC verification, `tmux -CC` native tab/pane mapping, cross-platform E2EE sync (Git / WebDAV / S3), native FIDO2/SK direct signing, GSSAPI/Kerberos, and Linux / Windows ports
+- [ ] **v0.6.2+ `tmux` OSC Compatibility & Cross-Platform**: Real-`tmux` multi-pane OSC verification, `tmux -CC` native tab/pane mapping, cross-platform E2EE sync (Git / WebDAV / S3), native FIDO2/SK direct signing, GSSAPI/Kerberos, and Linux / Windows ports
 
 ---
 

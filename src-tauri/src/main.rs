@@ -250,10 +250,11 @@ fn main() {
     );
 
     let lock = match AdvisoryLock::try_acquire(&paths.lock_path) {
-        Ok(l) => Some(l),
+        Ok(l) => l,
         Err(e) => {
-            tracing::warn!("advisory lock busy: {e}");
-            None
+            tracing::error!("Cannot acquire Flip data lock: {e}");
+            eprintln!("Flip cannot open this data directory: {e}");
+            std::process::exit(1);
         }
     };
 
@@ -314,13 +315,7 @@ fn main() {
     let initial_quake_mode = initial_settings.terminal.quake_mode;
     let initial_open_urls: Vec<String> = std::env::args()
         .skip(1)
-        .filter(|arg| {
-            let trimmed = arg.trim();
-            trimmed.len() <= 512
-                && trimmed.len() > 6
-                && trimmed[..6].eq_ignore_ascii_case("ssh://")
-                && !trimmed.chars().any(|c| c.is_control())
-        })
+        .filter(|arg| flip_core::cli::is_ssh_launch_url(arg))
         .take(8)
         .collect();
     let allow_exit = Arc::new(AtomicBool::new(false));
@@ -1045,6 +1040,7 @@ fn main() {
             commands::sftp_open,
             commands::sftp_close,
             commands::sftp_list_sessions,
+            commands::sftp_list_edits,
             commands::sftp_list_remote,
             commands::sftp_list_local,
             commands::sftp_mkdir,
@@ -1216,6 +1212,7 @@ fn main() {
             commands::cluster_discard_prepared_patch_cmd,
             commands::cluster_execute_patch_cmd,
             commands::cluster_rollback_patch_cmd,
+            commands::cluster_persist_rollback_cmd,
             commands::cluster_list_rollbacks_cmd,
             commands::cluster_list_pending_verifies_cmd,
             commands::cluster_verify_unknown_patch_cmd,
@@ -1264,7 +1261,7 @@ fn main() {
                 .into_iter()
                 .filter(|u| u.scheme().eq_ignore_ascii_case("ssh"))
                 .map(|u| u.to_string())
-                .filter(|s| s.len() <= 512 && !s.chars().any(|c| c.is_control()))
+                .filter(|s| flip_core::cli::is_ssh_launch_url(s))
                 .take(8)
                 .collect();
             if !ssh_urls.is_empty() {

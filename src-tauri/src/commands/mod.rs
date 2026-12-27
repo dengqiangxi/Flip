@@ -161,7 +161,7 @@ pub struct AppState {
     pub boot_time: Instant,
     pub baseline_webkit_pids: HashSet<u32>,
     pub paths: FlipPaths,
-    pub _lock: Option<AdvisoryLock>,
+    pub _lock: AdvisoryLock,
     pub store: Arc<Store>,
     pub sessions: Arc<SessionManager>,
     pub sftp: Arc<SftpManager>,

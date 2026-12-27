@@ -182,6 +182,20 @@ const SplitViewInner: React.FC<SplitViewProps> = ({
   const splitActive = isSplitRoot ?? collectPanes(node).length > 1;
 
   if (node.kind === 'pane') {
+    if (node.pendingRemoteRestore) {
+      const pending = node.pendingRemoteRestore;
+      const label = hosts?.find(h => h.id === pending.hostId)?.label || pending.quickConnect || node.title;
+      return (
+        <section className="remote-restore-pane" onClick={() => onFocusPane(node.id)}>
+          <strong>{label}</strong>
+          <span>{t(pending.waitForUnlock ? 'workspace.waitingUnlock' : 'workspace.restoreRemoteFailed')}</span>
+          <div className="row-actions">
+            <button type="button" className="btn-secondary" onClick={() => onReopenPane(node.id)}>{t('media.retry')}</button>
+            <button type="button" className="btn-ghost" onClick={() => onClosePane(node.id)}>{t('tab.close')}</button>
+          </div>
+        </section>
+      );
+    }
     if (hostPool) {
       return (
         <TerminalHostSlot

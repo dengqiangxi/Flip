@@ -332,6 +332,16 @@ impl SftpManager {
         self.edit_sync_tx.subscribe()
     }
 
+    pub fn list_edits(&self, sftp_id: &str) -> Vec<RemoteEditHandle> {
+        self.edits
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|edit| edit.sftp_id == sftp_id)
+            .cloned()
+            .collect()
+    }
+
     pub fn list_sessions(&self) -> Vec<SftpSessionInfo> {
         self.sessions
             .lock()
@@ -777,6 +787,21 @@ impl SftpManager {
     }
 
     pub fn close_sftp_session(&self, sftp_id: &str) -> FlipResult<()> {
+        let active = self.get_active(sftp_id)?;
+        if !active.private_mode.load(Ordering::Acquire) {
+            for edit in self.list_edits(sftp_id) {
+                if !edit_is_synced(&edit) {
+                    return Err(FlipError::PolicyDenied {
+                        code: "SFTP_UNSAVED_EDIT".into(),
+                        stage: "sftp".into(),
+                        message: format!(
+                            "Save or discard the pending edit before closing: {}",
+                            edit.local_temp_path
+                        ),
+                    });
+                }
+            }
+        }
         self.temp_unlocks.lock().unwrap().remove(sftp_id);
         let removed = self.sessions.lock().unwrap().remove(sftp_id);
         if removed.is_none() {
@@ -831,14 +856,21 @@ impl SftpManager {
     }
 
     pub fn close_all(&self) {
-        self.sessions.lock().unwrap().clear();
+        let sessions = std::mem::take(&mut *self.sessions.lock().unwrap());
         for (_, flag) in self.edit_watchers.lock().unwrap().drain() {
             flag.store(true, Ordering::Release);
         }
         let all_edits: Vec<RemoteEditHandle> =
             self.edits.lock().unwrap().drain().map(|(_, v)| v).collect();
         for h in all_edits {
-            let _ = fs::remove_file(&h.local_temp_path);
+            let private = sessions
+                .get(&h.sftp_id)
+                .is_some_and(|s| s.private_mode.load(Ordering::Acquire));
+            if private || edit_is_synced(&h) {
+                let _ = fs::remove_file(&h.local_temp_path);
+            } else {
+                tracing::warn!("Unsynced external edit preserved in tmp-edit");
+            }
         }
     }
 
@@ -1290,7 +1322,7 @@ impl SftpManager {
         sftp_id: &str,
         local_path: &str,
         remote_path: &str,
-        opts: SftpSafeWriteOptions,
+        mut opts: SftpSafeWriteOptions,
     ) -> FlipResult<SftpTransferProgress> {
         self.ensure_write_allowed(sftp_id, opts.caller)?;
         let active = self.get_active(sftp_id)?;
@@ -1376,6 +1408,11 @@ impl SftpManager {
                 );
                 return Err(err);
             }
+        }
+
+        // The initial conflict check is advisory. Revalidate creation before publishing.
+        if opts.conflict_policy != SftpConflictPolicy::Overwrite {
+            opts.expect_not_exists = true;
         }
 
         // v0.3 M5: Resumable large-file interactive GUI upload (>= 1 MiB, non-private, store-backed).
@@ -1819,7 +1856,8 @@ impl SftpManager {
         }
 
         let local_path_str = final_dest.display().to_string();
-        let emit_full = |bytes: u64,
+        let emit_full = |local_path: &str,
+                         bytes: u64,
                          status: TransferStatus,
                          error: Option<String>,
                          resumed_from_bytes: u64,
@@ -1829,7 +1867,7 @@ impl SftpManager {
                 transfer_id: transfer_id.clone(),
                 sftp_id: sftp_id.to_string(),
                 direction: TransferDirection::Download,
-                local_path: local_path_str.clone(),
+                local_path: local_path.to_owned(),
                 remote_path: remote_path.to_string(),
                 bytes_transferred: bytes,
                 total_bytes,
@@ -1843,7 +1881,7 @@ impl SftpManager {
             p
         };
         let emit = |bytes: u64, status: TransferStatus, error: Option<String>| {
-            emit_full(bytes, status, error, 0, false, None)
+            emit_full(&local_path_str, bytes, status, error, 0, false, None)
         };
 
         // v0.3 M5: Resumable large-file interactive GUI download (>= 1 MiB, non-editor, non-private).
@@ -2003,7 +2041,7 @@ impl SftpManager {
                 let _ = tokio::fs::remove_file(&part_path).await;
                 return Err(FlipError::Io(e));
             }
-            let _ = local_f.sync_all().await;
+            let synced = local_f.sync_all().await;
             drop(local_f);
             if let Some(reader) = sliding_reader.take() {
                 reader.close().await;
@@ -2012,6 +2050,12 @@ impl SftpManager {
                 let _ = rf.close().await;
             }
 
+            synced?;
+            if meta.size.is_some_and(|n| n != received) || tokio::fs::metadata(&part_path).await?.len() != received {
+                return Err(FlipError::Storage(format!(
+                    "Incomplete download of {remote_path}: expected {total_bytes} bytes, received {received}"
+                )));
+            }
             // Preserve original local permissions on overwrite (or keep 0600 for temp edit files)
             #[cfg(unix)]
             {
@@ -2024,15 +2068,14 @@ impl SftpManager {
                     Some(0o644)
                 };
                 if let Some(m) = target_mode {
-                    let _ = fs::set_permissions(&part_path, fs::Permissions::from_mode(m));
+                    fs::set_permissions(&part_path, fs::Permissions::from_mode(m))?;
                 }
             }
 
-            if let Err(e) = tokio::fs::rename(&part_path, &final_dest).await {
-                let _ = tokio::fs::remove_file(&part_path).await;
-                return Err(FlipError::Io(e));
+            match commit_download(&part_path, &final_dest, conflict_policy).await? {
+                Some(path) => Ok(emit_full(&path.to_string_lossy(), received, TransferStatus::Completed, None, 0, false, None)),
+                None => Ok(emit(0, TransferStatus::Skipped, None)),
             }
-            Ok(emit(received, TransferStatus::Completed, None))
         }
         .await;
 
@@ -2212,14 +2255,7 @@ impl SftpManager {
         .await?;
         set_mode_0600(&temp_path)?;
 
-        let original_sha256 = if meta.size.unwrap_or(0) <= MAX_SAFE_INTEGRITY_BYTES as u64 {
-            tokio::fs::read(&temp_path)
-                .await
-                .ok()
-                .map(|b| sha256_hex(&b))
-        } else {
-            None
-        };
+        let original_sha256 = Some(hash_edit_file(&temp_path).await?);
 
         if let Some(cmd_str) = editor_command.map(str::trim).filter(|s| !s.is_empty()) {
             let parts: Vec<&str> = cmd_str.split_whitespace().collect();
@@ -2267,21 +2303,9 @@ impl SftpManager {
         let mgr = Arc::clone(self);
         let temp_path = PathBuf::from(&handle.local_temp_path);
         tokio::spawn(async move {
-            let initial_hash = tokio::fs::read(&temp_path)
-                .await
-                .ok()
-                .map(|b| Sha256::digest(&b).to_vec());
-            let mut last_hash = initial_hash;
-            let mut last_sig = tokio::fs::metadata(&temp_path).await.ok().map(|m| {
-                (
-                    m.len(),
-                    m.modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map(|d| d.as_nanos()),
-                )
-            });
-
+            // The editor can save before this task starts. Compare against the downloaded bytes.
+            let mut last_hash = handle.original_sha256;
+            let mut last_sig = None;
             loop {
                 tokio::time::sleep(Duration::from_millis(650)).await;
                 if stop_flag.load(Ordering::Acquire) {
@@ -2304,12 +2328,11 @@ impl SftpManager {
                 if sig == last_sig {
                     continue;
                 }
-                last_sig = sig;
-                let Ok(bytes) = tokio::fs::read(&temp_path).await else {
+                let Ok(hash) = hash_edit_file(&temp_path).await else {
                     continue;
                 };
-                let hash = Some(Sha256::digest(&bytes).to_vec());
-                if hash == last_hash {
+                if Some(&hash) == last_hash.as_ref() {
+                    last_sig = sig;
                     continue;
                 }
                 // Wait briefly to let editors finish atomic write/rename bursts
@@ -2317,9 +2340,11 @@ impl SftpManager {
                 if stop_flag.load(Ordering::Acquire) {
                     break;
                 }
-                let final_bytes = tokio::fs::read(&temp_path).await.unwrap_or(bytes);
-                let final_hash = Some(Sha256::digest(&final_bytes).to_vec());
-                if final_hash == last_hash {
+                let Ok(final_hash) = hash_edit_file(&temp_path).await else {
+                    continue;
+                };
+                last_sig = sig;
+                if Some(&final_hash) == last_hash.as_ref() {
                     continue;
                 }
 
@@ -2329,7 +2354,7 @@ impl SftpManager {
                 };
                 match mgr.save_remote_edit(&edit_id, false).await {
                     Ok(SaveRemoteEditResult::Saved) => {
-                        last_hash = final_hash;
+                        last_hash = Some(final_hash);
                         let _ = mgr.edit_sync_tx.send(SftpEditSyncEvent {
                             edit_id: edit_id.clone(),
                             sftp_id: cur_handle.sftp_id,
@@ -2345,7 +2370,6 @@ impl SftpManager {
                         original_size,
                         ..
                     }) => {
-                        last_hash = final_hash;
                         let _ = mgr.edit_sync_tx.send(SftpEditSyncEvent {
                             edit_id: edit_id.clone(),
                             sftp_id: cur_handle.sftp_id,
@@ -2361,7 +2385,6 @@ impl SftpManager {
                     Err(e) => {
                         let fatal =
                             matches!(e, FlipError::SessionNotFound(_) | FlipError::NotFound(_));
-                        last_hash = final_hash;
                         let _ = mgr.edit_sync_tx.send(SftpEditSyncEvent {
                             edit_id: edit_id.clone(),
                             sftp_id: cur_handle.sftp_id,
@@ -3141,7 +3164,10 @@ impl SftpManager {
             } else {
                 Some(handle.original_size)
             },
-            expected_orig_sha256: if force_overwrite {
+            // Local drafts are always hashed. Remote checks above the read limit use size and mtime.
+            expected_orig_sha256: if force_overwrite
+                || handle.original_size > MAX_SAFE_INTEGRITY_BYTES as u64
+            {
                 None
             } else {
                 handle.original_sha256.clone()
@@ -3363,6 +3389,54 @@ async fn pick_available_remote_path(sftp: &SftpSession, desired: &str) -> FlipRe
     Ok(join_remote_path(
         &parent,
         &format!("{stem}-{short_id}{ext}"),
+    ))
+}
+
+async fn hash_edit_file(path: &Path) -> FlipResult<String> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || crate::recording::sha256_file(&path))
+        .await
+        .map_err(|e| FlipError::Storage(e.to_string()))?
+}
+
+fn edit_is_synced(edit: &RemoteEditHandle) -> bool {
+    let path = Path::new(&edit.local_temp_path);
+    match crate::recording::sha256_file(path) {
+        Ok(hash) => Some(&hash) == edit.original_sha256.as_ref(),
+        Err(FlipError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+async fn commit_download(
+    part: &Path,
+    dest: &Path,
+    policy: SftpConflictPolicy,
+) -> FlipResult<Option<PathBuf>> {
+    if policy == SftpConflictPolicy::Overwrite {
+        tokio::fs::rename(part, dest).await?;
+        return Ok(Some(dest.to_owned()));
+    }
+    let mut candidate = dest.to_owned();
+    for _ in 0..32 {
+        let (from, to) = (part.to_owned(), candidate.clone());
+        match tokio::task::spawn_blocking(move || crate::paths::rename_exclusive(&from, &to))
+            .await
+            .map_err(|e| FlipError::Storage(e.to_string()))?
+        {
+            Ok(()) => return Ok(Some(candidate)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                if policy == SftpConflictPolicy::Skip {
+                    tokio::fs::remove_file(part).await?;
+                    return Ok(None);
+                }
+                candidate = pick_available_local_path(dest).await?;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Err(FlipError::Storage(
+        "Could not reserve a unique download path".into(),
     ))
 }
 

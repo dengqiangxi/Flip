@@ -19,7 +19,7 @@ flip/
 
 - **OS**: macOS 13+ (Apple Silicon primary target; Linux & Windows ports are welcome—see Roadmap below)
 - **Rust**: Stable toolchain supporting **Rust edition 2024** (`rustc 1.85+`, tested on `1.100+`)
-- **Node.js**: `v20+` (tested on `v24`) and `npm`
+- **Node.js**: `v22.24.0` (CI) or a compatible version listed in `package.json` and `npm`
 - **macOS**: Xcode Command Line Tools (`xcode-select --install`)
 
 ## Local Development

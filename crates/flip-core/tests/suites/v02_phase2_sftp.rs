@@ -1477,3 +1477,140 @@ async fn t2_8_and_t2_9_conflicts_batch_partial_backup_rotation_and_pre_replace_c
         }
     }
 }
+
+async fn download_fixture(
+    len: usize,
+    store: Option<Arc<Store>>,
+) -> (Arc<SftpManager>, String, Arc<Mutex<MockFsState>>) {
+    let fs = Arc::new(Mutex::new(MockFsState::new()));
+    fs.lock().unwrap().nodes.insert(
+        "/etc/item".into(),
+        MockNode::File {
+            data: vec![b'R'; len],
+            mode: 0o600,
+            uid: 1000,
+            gid: 1000,
+            mtime: 1234,
+        },
+    );
+    let mgr = Arc::new(SftpManager::new());
+    let id = spawn_mock_sftp(&mgr, store, None, fs.clone(), Default::default()).await;
+    (mgr, id, fs)
+}
+
+#[tokio::test]
+async fn download_commit_rejects_premature_eof() {
+    let (mgr, id, fs) = download_fixture(8192, None).await;
+    let dir = TempDirGuard::new("short-read");
+    let path = dir.0.join("item");
+    std::fs::write(&path, b"original").unwrap();
+    let mut progress = mgr.subscribe_progress();
+    let shrink = async {
+        assert_eq!(
+            progress.recv().await.unwrap().status,
+            TransferStatus::Running
+        );
+        let mut state = fs.lock().unwrap();
+        let MockNode::File { data, .. } = state.nodes.get_mut("/etc/item").unwrap() else {
+            panic!()
+        };
+        data.truncate(13);
+    };
+    let (res, ()) = tokio::join!(mgr.download_file_exact(&id, "/etc/item", &path), shrink);
+    assert!(res.is_err());
+    assert_eq!(std::fs::read(path).unwrap(), b"original");
+    assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn download_commit_protects_a_concurrent_writer() {
+    let db = TempDirGuard::new("download-db");
+    let store = Arc::new(
+        Store::open(
+            &FlipPaths::from_data_dir(db.0.clone()),
+            Arc::new(InMemoryKeychain::default()),
+        )
+        .unwrap(),
+    );
+    // Exercise both the ordinary and checkpointed download paths.
+    for (len, checkpoint_store) in [(8192, None), (2 * 1024 * 1024, Some(store))] {
+        for policy in [
+            SftpConflictPolicy::Skip,
+            SftpConflictPolicy::Rename,
+            SftpConflictPolicy::Overwrite,
+        ] {
+            let (mgr, id, _fs) = download_fixture(len, checkpoint_store.clone()).await;
+            let dir = TempDirGuard::new("late-destination");
+            let path = dir.0.join("item");
+            let mut progress = mgr.subscribe_progress();
+            let create = async {
+                assert_eq!(
+                    progress.recv().await.unwrap().status,
+                    TransferStatus::Running
+                );
+                std::fs::write(&path, b"local").unwrap();
+            };
+            let (res, ()) = tokio::join!(
+                mgr.download_file_exact_with_options(&id, "/etc/item", &path, policy, false),
+                create
+            );
+            let res = res.unwrap();
+            if policy != SftpConflictPolicy::Overwrite {
+                assert_eq!(std::fs::read(&path).unwrap(), b"local");
+            }
+            if policy == SftpConflictPolicy::Skip {
+                assert_eq!(res.status, TransferStatus::Skipped);
+            } else {
+                assert_eq!(std::fs::metadata(res.local_path).unwrap().len(), len as u64);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn download_commit_keeps_unsaved_external_edits_on_close() {
+    let (mgr, id, _fs) = download_fixture(8192, None).await;
+    let dir = TempDirGuard::new("edit-close");
+    let edit = mgr
+        .prepare_remote_edit(&dir.0, &id, "/etc/item", None)
+        .await
+        .unwrap();
+    mgr.start_edit_watcher(edit.edit_id.clone());
+    std::fs::write(&edit.local_temp_path, b"important").unwrap();
+    assert!(mgr.close_sftp_session(&id).is_err());
+    assert_eq!(mgr.list_edits(&id).len(), 1);
+    assert!(mgr.list_edits("another-session").is_empty());
+    assert_eq!(std::fs::read(&edit.local_temp_path).unwrap(), b"important");
+    mgr.discard_remote_edit(&edit.edit_id);
+    mgr.close_sftp_session(&id).unwrap();
+}
+
+#[tokio::test]
+async fn external_edit_large_unchanged_file_closes_without_upload() {
+    let (mgr, id, _fs) =
+        download_fixture(flip_core::sftp::MAX_SAFE_INTEGRITY_BYTES + 1, None).await;
+    let dir = TempDirGuard::new("large-edit");
+    let edit = mgr
+        .prepare_remote_edit(&dir.0, &id, "/etc/item", None)
+        .await
+        .unwrap();
+    assert!(edit.original_sha256.is_some());
+    mgr.close_sftp_session(&id).unwrap();
+    assert!(!PathBuf::from(edit.local_temp_path).exists());
+}
+
+#[tokio::test]
+async fn external_edit_shutdown_preserves_only_non_private_drafts() {
+    for private in [false, true] {
+        let (mgr, id, _fs) = download_fixture(8192, None).await;
+        let dir = TempDirGuard::new("edit-shutdown");
+        mgr.set_session_private_mode(&id, private).unwrap();
+        let edit = mgr
+            .prepare_remote_edit(&dir.0, &id, "/etc/item", None)
+            .await
+            .unwrap();
+        std::fs::write(&edit.local_temp_path, b"pending").unwrap();
+        mgr.close_all();
+        assert_eq!(PathBuf::from(edit.local_temp_path).exists(), !private);
+    }
+}

@@ -44,8 +44,21 @@ pub async fn sftp_open(
 }
 
 #[tauri::command]
-pub fn sftp_close(sftp_id: String, state: State<'_, AppState>) -> Result<(), FlipErrorPayload> {
-    state.sftp.close_sftp_session(&sftp_id).map_err(map_err)
+pub async fn sftp_close(
+    sftp_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), FlipErrorPayload> {
+    // Hashing an editor file can block on disk. Keep it off the UI thread.
+    let sftp = Arc::clone(&state.sftp);
+    tokio::task::spawn_blocking(move || sftp.close_sftp_session(&sftp_id))
+        .await
+        .map_err(|e| map_err(FlipError::Storage(e.to_string())))?
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn sftp_list_edits(sftp_id: String, state: State<'_, AppState>) -> Vec<RemoteEditHandle> {
+    state.sftp.list_edits(&sftp_id)
 }
 
 #[tauri::command]

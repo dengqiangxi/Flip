@@ -238,6 +238,18 @@ where
         }
     };
 
+    if orig_meta.is_some() && opts.expect_not_exists {
+        return Ok(emit_full(
+            target_remote,
+            0,
+            TransferStatus::Skipped,
+            None,
+            0,
+            false,
+            None,
+        ));
+    }
+
     // If overwriting existing file on a server already known to lack posix_rename, delegate to
     // safe_write_remote_core (enforces PROD/Unknown non-atomic ban and creates no checkpoint).
     if orig_meta.is_some() && !active.supports_posix_rename.load(Ordering::Acquire) {
@@ -1609,13 +1621,33 @@ pub(super) async fn resumable_download_large_file<F>(
     conflict_policy: SftpConflictPolicy,
     orig_unix_mode: Option<u32>,
     cancel_flag: &Arc<AtomicBool>,
-    emit_full: &F,
+    emit_at: &F,
 ) -> FlipResult<SftpTransferProgress>
 where
-    F: Fn(u64, TransferStatus, Option<String>, u64, bool, Option<String>) -> SftpTransferProgress,
+    F: Fn(
+        &str,
+        u64,
+        TransferStatus,
+        Option<String>,
+        u64,
+        bool,
+        Option<String>,
+    ) -> SftpTransferProgress,
 {
     let sftp = &active.sftp;
     let local_path_str = final_dest.display().to_string();
+
+    let emit_full = |bytes, status, error, offset, resumable, checkpoint| {
+        emit_at(
+            &local_path_str,
+            bytes,
+            status,
+            error,
+            offset,
+            resumable,
+            checkpoint,
+        )
+    };
 
     // 1. Compute remote source head 64 KiB SHA-256
     let head_len = (total_bytes as usize).min(RESUME_FINGERPRINT_WINDOW_BYTES);
@@ -2050,7 +2082,12 @@ where
     if let Some(prev) = bg_dl_ckpt_task.take() {
         let _ = prev.await;
     }
-    if let Err(e) = local_f.flush().await {
+    if let Err(e) = async {
+        local_f.flush().await?;
+        local_f.sync_all().await
+    }
+    .await
+    {
         drop(local_f);
         if let Some(reader) = sliding_reader.take() {
             reader.close().await;
@@ -2071,7 +2108,6 @@ where
         );
         return Err(err);
     }
-    let _ = local_f.sync_all().await;
     drop(local_f);
     if let Some(reader) = sliding_reader.take() {
         reader.close().await;
@@ -2136,36 +2172,48 @@ where
         return Err(err);
     }
 
-    // 6. Restore original local permissions & atomically replace target
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let target_mode = orig_unix_mode.unwrap_or(0o644);
-        let _ = fs::set_permissions(&part_path, fs::Permissions::from_mode(target_mode));
+    let result = async {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(
+                &part_path,
+                fs::Permissions::from_mode(orig_unix_mode.unwrap_or(0o644)),
+            )?;
+        }
+        commit_download(&part_path, final_dest, conflict_policy).await
     }
-
-    if let Err(e) = tokio::fs::rename(&part_path, final_dest).await {
-        let _ = tokio::fs::remove_file(&part_path).await;
-        let _ = store.delete_sftp_resume_checkpoint(&ckpt_id);
-        let err = FlipError::Io(e);
-        emit_full(
-            received,
-            TransferStatus::Failed,
-            Some(err.to_string()),
+    .await;
+    let _ = store.delete_sftp_resume_checkpoint(&ckpt_id);
+    match result {
+        Ok(Some(path)) => Ok(emit_at(
+            &path.to_string_lossy(),
+            total_bytes,
+            TransferStatus::Completed,
+            None,
             resumed_from_bytes,
             false,
             None,
-        );
-        return Err(err);
+        )),
+        Ok(None) => Ok(emit_full(
+            0,
+            TransferStatus::Skipped,
+            None,
+            resumed_from_bytes,
+            false,
+            None,
+        )),
+        Err(err) => {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            emit_full(
+                received,
+                TransferStatus::Failed,
+                Some(err.to_string()),
+                resumed_from_bytes,
+                false,
+                None,
+            );
+            Err(err)
+        }
     }
-
-    let _ = store.delete_sftp_resume_checkpoint(&ckpt_id);
-    Ok(emit_full(
-        total_bytes,
-        TransferStatus::Completed,
-        None,
-        resumed_from_bytes,
-        false,
-        None,
-    ))
 }

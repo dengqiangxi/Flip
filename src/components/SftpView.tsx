@@ -25,7 +25,6 @@ import type {
   HostRecord,
   RemoteEditHandle,
   SessionInfo,
-  SftpBatchTransferResult,
   SftpConflictEntry,
   SftpConflictPolicy,
   SftpEntry,
@@ -35,6 +34,8 @@ import type {
   TempProtectionUnlockStatus,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import { checkTransfer, transferBatch } from '../lib/sftpTransfer';
+import { SftpConflictDialog, formatBytes } from './SftpConflictDialog';
 import { Dialog, Drawer } from './ui/Dialog';
 import { VirtualizedFileList, type VirtualizedFileListHandle } from './VirtualizedFileList';
 import { useAnimatedPresence, useRetainedValue } from '../lib/useAnimatedPresence';
@@ -46,18 +47,17 @@ import {
   pickLocalPath,
   revokeSftpTempUnlock,
   sftpCancelTransfer,
-  sftpCheckConflicts,
   sftpChmod,
   sftpClose,
   sftpDelete,
   sftpDiscardEdit,
   sftpDiscardResumeCheckpoint,
   sftpDownload,
-  sftpDownloadPath,
   sftpListLocal,
   sftpListRemote,
   sftpListResumeCheckpoints,
   sftpListSessions,
+  sftpListEdits,
   sftpMkdir,
   sftpOpen,
   sftpPrepareEdit,
@@ -66,7 +66,6 @@ import {
   sftpSaveEdit,
   sftpSetEditAutoSync,
   sftpUpload,
-  sftpUploadPath,
 } from '../lib/ipc';
 import { SftpEditorModal } from './SftpEditorModal';
 import { IconButton, InlineBanner } from './ui/Controls';
@@ -87,13 +86,6 @@ interface SftpViewProps {
   t: (key: I18nKey) => string;
   onConsumePendingOpen: () => void;
   onSaveSettings?: (next: AppSettings) => Promise<void>;
-}
-
-function formatBytes(n: number): string {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
-  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MiB`;
-  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
 }
 
 function formatMode(mode: number): string {
@@ -120,6 +112,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
   onSaveSettings,
 }) => {
   const [sftpSessions, setSftpSessions] = useState<SftpSessionInfo[]>([]);
+  const selectedSftp = useRef('');
   const [activeSftpId, setActiveSftpId] = useState<string>('');
   const [selectedHostId, setSelectedHostId] = useState<string>('');
   const [reuseActiveSsh, setReuseActiveSsh] = useState<boolean>(true);
@@ -131,6 +124,8 @@ export const SftpView: React.FC<SftpViewProps> = ({
   const [remotePath, setRemotePath] = useState<string>('/');
   const [remoteEntries, setRemoteEntries] = useState<SftpEntry[]>([]);
   const [remoteLoading, setRemoteLoading] = useState<boolean>(false);
+  const [listedPath, setListedPath] = useState<string | null>(null);
+  const remoteReady = listedPath === remotePath && !remoteLoading;
 
   // Multi-select state for batch operations
   const [selectedLocalPaths, setSelectedLocalPaths] = useState<Set<string>>(new Set());
@@ -174,14 +169,15 @@ export const SftpView: React.FC<SftpViewProps> = ({
   } | null>(null);
 
   // In-app action dialog (replaces WKWebView-unsupported window.prompt / window.confirm)
-  const [actionDialog, setActionDialog] = useState<
-    | { kind: 'mkdir'; value: string }
-    | { kind: 'rename'; entry: SftpEntry; value: string }
-    | { kind: 'chmod'; entry: SftpEntry; value: string }
-    | { kind: 'delete'; entry: SftpEntry }
-    | { kind: 'batchDelete'; entries: SftpEntry[] }
-    | null
-  >(null);
+  const [actionDialog, setActionDialog] = useState<null | (
+    { sftpId: string; directory: string } & (
+      | { kind: 'mkdir'; value: string }
+      | { kind: 'rename'; entry: SftpEntry; value: string }
+      | { kind: 'chmod'; entry: SftpEntry; value: string }
+      | { kind: 'delete'; entry: SftpEntry }
+      | { kind: 'batchDelete'; entries: SftpEntry[] }
+    )
+  )>(null);
   const [remoteRowMenu, setRemoteRowMenu] = useState<{
     entry: SftpEntry;
     x: number;
@@ -220,20 +216,23 @@ export const SftpView: React.FC<SftpViewProps> = ({
   const [sftpUnlockRemaining, setSftpUnlockRemaining] = useState<number>(0);
   const [resumeCheckpoints, setResumeCheckpoints] = useState<SftpResumeCheckpointRecord[]>([]);
 
+  const checkpointRequest = useRef(0);
   const refreshResumeCheckpoints = useCallback(async () => {
+    const request = ++checkpointRequest.current;
     if (!activeSftp) {
       setResumeCheckpoints([]);
       return;
     }
     try {
       const list = await sftpListResumeCheckpoints(activeSftp.hostId ?? null);
+      if (request !== checkpointRequest.current || activeSftp.sftpId !== selectedSftp.current) return;
       setResumeCheckpoints(
         activeSftp.hostId ? list : list.filter((ck) => ck.hostId === null),
       );
     } catch {
       // Ignore transient errors
     }
-  }, [activeSftp?.sftpId, activeSftp?.hostId]);
+  }, [activeSftp]);
 
   const transferStatusKey = Object.values(transfers)
     .map((tr) => `${tr.transferId}:${tr.status}:${tr.checkpointId ?? ''}`)
@@ -260,7 +259,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
     return () => {
       alive = false;
     };
-  }, [activeSftp?.sftpId, isActiveSftpProtected]);
+  }, [activeSftp, isActiveSftpProtected]);
 
   useEffect(() => {
     if (!sftpUnlock) return;
@@ -293,6 +292,8 @@ export const SftpView: React.FC<SftpViewProps> = ({
       setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
     }
   };
+  const sessionsListRef = useRef(sftpSessions);
+  sessionsListRef.current = sftpSessions;
   const activeSftpRef = useRef(activeSftp);
   activeSftpRef.current = activeSftp;
   const remotePathRef = useRef(remotePath);
@@ -314,47 +315,89 @@ export const SftpView: React.FC<SftpViewProps> = ({
     | null
   >(null);
 
+  const localRequest = useRef(0);
   const refreshLocal = useCallback(
     async (targetPath?: string) => {
+      const request = ++localRequest.current;
       setLocalLoading(true);
       try {
-        const res = await sftpListLocal(targetPath ?? (localPath || null));
+        const res = await sftpListLocal(targetPath || null);
+        if (request !== localRequest.current) return;
         setLocalPath(res.path);
         setLocalEntries(res.entries);
         setSelectedLocalPaths(new Set());
       } catch (err) {
-        setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+        if (request === localRequest.current) setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
       } finally {
-        setLocalLoading(false);
+        if (request === localRequest.current) setLocalLoading(false);
       }
     },
-    [localPath],
+    [],
   );
 
+  const remoteRequest = useRef(0);
+  const selectSftp = useCallback((id: string) => {
+    selectedSftp.current = id;
+    ++remoteRequest.current;
+    setActiveSftpId(id);
+    setResumeCheckpoints([]);
+    setSftpUnlock(null);
+    setConflictEdit(null);
+    setRemoteEntries([]);
+    setRemotePath('/');
+    setListedPath(null);
+    setSelectedRemotePaths(new Set());
+    setRemoteRowMenu(null);
+    setActionDialog(null);
+    setPendingConflictTransfer(null);
+    setRiskConfirm(null);
+    setRemoteLoading(false);
+    setErrorMsg(null);
+  }, []);
+
   const refreshRemote = useCallback(async (sftpId: string, path: string) => {
+    if (sftpId !== selectedSftp.current) return;
+    const request = ++remoteRequest.current;
     setRemoteLoading(true);
     try {
       const res = await sftpListRemote(sftpId, path);
+      if (request !== remoteRequest.current) return;
+      setListedPath(res.path);
       setRemotePath(res.path);
       setRemoteEntries(res.entries);
       setSelectedRemotePaths(new Set());
+      setRemoteRowMenu(null);
     } catch (err) {
-      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+      if (request === remoteRequest.current) setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
     } finally {
-      setRemoteLoading(false);
+      if (request === remoteRequest.current) setRemoteLoading(false);
     }
   }, []);
 
   useEffect(() => {
     void refreshLocal(settings.sftp.defaultLocalDir ?? undefined);
+  }, [refreshLocal, settings.sftp.defaultLocalDir]);
+
+  useEffect(() => {
     void sftpListSessions().then((list) => {
+      if (selectedSftp.current) return;
       setSftpSessions(list);
-      if (list.length > 0 && !activeSftpId) {
-        setActiveSftpId(list[0].sftpId);
+      if (list.length > 0) {
+        selectSftp(list[0].sftpId);
         void refreshRemote(list[0].sftpId, list[0].cwd);
       }
-    });
-  }, []);
+    }).catch((err) => setErrorMsg((err as FlipErrorPayload)?.detail || String(err)));
+  }, [refreshRemote, selectSftp]);
+
+  useEffect(() => {
+    if (!activeSftpId) return;
+    let cancelled = false;
+    void sftpListEdits(activeSftpId).then((edits) => {
+      if (cancelled) return;
+      setActiveEdits(prev => [...prev.filter(edit => edit.sftpId !== activeSftpId), ...edits]);
+    }).catch((err) => setErrorMsg((err as FlipErrorPayload)?.detail || String(err)));
+    return () => { cancelled = true; };
+  }, [activeSftpId]);
 
   useEffect(() => {
     if (!selectedHostId && hosts.length > 0) {
@@ -366,6 +409,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     void onSftpEditSync((ev) => {
+      if (ev.sftpId !== selectedSftp.current) return;
       if (ev.status === 'synced') {
         setInfoMsg(ev.message);
         const cur = activeSftpRef.current;
@@ -442,7 +486,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
           setIsDragOverRemote(false);
           const paths = payload.paths;
           if (!paths || paths.length === 0) return;
-          const destDir = remotePathRef.current || '/';
+          const destDir = remotePathRef.current;
           void triggerTransferRef.current?.(cur.sftpId, 'upload', paths, destDir, false);
         }
       })
@@ -463,7 +507,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
       try {
         const info = await sftpOpen({ hostId }, reuseSid ?? null);
         setSftpSessions((prev) => [...prev.filter((x) => x.sftpId !== info.sftpId), info]);
-        setActiveSftpId(info.sftpId);
+        selectSftp(info.sftpId);
         if (info.usedIndependentFallback && info.fallbackReason) {
           setInfoMsg(info.fallbackReason);
         }
@@ -474,7 +518,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
         setBusy(false);
       }
     },
-    [refreshRemote],
+    [refreshRemote, selectSftp],
   );
 
   // Consume external trigger (e.g. "Open in SFTP" button on Host card or Terminal pane)
@@ -490,18 +534,14 @@ export const SftpView: React.FC<SftpViewProps> = ({
 
   // Follow active SSH terminal CWD via OSC 7 (§6.5/§6.7)
   const activeTerminal = activeSessionId ? sessions[activeSessionId] : null;
+  const terminalHost = activeTerminal?.kind === 'ssh' ? activeTerminal.hostId : null;
+  const terminalCwd = activeTerminal?.cwd;
   useEffect(() => {
-    if (!followCwd || !activeSftp || !activeTerminal) return;
-    if (
-      activeTerminal.kind === 'ssh' &&
-      activeTerminal.hostId &&
-      activeTerminal.hostId === activeSftp.hostId &&
-      activeTerminal.cwd &&
-      activeTerminal.cwd !== remotePath
-    ) {
-      void refreshRemote(activeSftp.sftpId, activeTerminal.cwd);
+    if (followCwd && activeSftp && terminalHost && terminalHost === activeSftp.hostId &&
+        terminalCwd && terminalCwd !== remotePathRef.current) {
+      void refreshRemote(activeSftp.sftpId, terminalCwd);
     }
-  }, [followCwd, activeSftp, activeTerminal?.cwd, activeTerminal?.hostId, remotePath, refreshRemote]);
+  }, [followCwd, activeSftp, terminalHost, terminalCwd, refreshRemote]);
 
   const handleOpenSelected = () => {
     if (!selectedHostId) return;
@@ -519,20 +559,12 @@ export const SftpView: React.FC<SftpViewProps> = ({
     try {
       await sftpClose(sftpId);
       setActiveEdits((prev) => prev.filter((e) => e.sftpId !== sftpId));
-      setSftpSessions((prev) => {
-        const next = prev.filter((s) => s.sftpId !== sftpId);
-        if (activeSftpId === sftpId) {
-          const fallback = next[0];
-          setActiveSftpId(fallback?.sftpId ?? '');
-          if (fallback) {
-            void refreshRemote(fallback.sftpId, fallback.cwd);
-          } else {
-            setRemoteEntries([]);
-            setSelectedRemotePaths(new Set());
-          }
-        }
-        return next;
-      });
+      setSftpSessions((prev) => prev.filter((s) => s.sftpId !== sftpId));
+      if (selectedSftp.current === sftpId) {
+        const fallback = sessionsListRef.current.find((s) => s.sftpId !== sftpId);
+        selectSftp(fallback?.sftpId ?? '');
+        if (fallback) void refreshRemote(fallback.sftpId, fallback.cwd);
+      }
     } catch (err) {
       setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
     }
@@ -550,63 +582,18 @@ export const SftpView: React.FC<SftpViewProps> = ({
     ) => {
       setErrorMsg(null);
       setBusy(true);
-      let files = 0;
-      let dirs = 0;
-      let skipped = 0;
-      let failedCount = 0;
-      let cancelled = false;
-      const failureMsgs: string[] = [];
-
       try {
-        for (const src of sourcePaths) {
-          let summary: SftpBatchTransferResult;
-          if (direction === 'upload') {
-            summary = await sftpUploadPath(sftpId, src, destDir, {
-              conflictPolicy,
-              allowNonAtomicFallback: overrideOpts?.allowNonAtomicFallback ?? false,
-              allowOwnershipChange: overrideOpts?.allowOwnershipChange ?? false,
-            });
-          } else {
-            summary = await sftpDownloadPath(sftpId, src, destDir, conflictPolicy);
-          }
-          files += summary.filesTransferred;
-          dirs += summary.dirsCreated;
-          skipped += summary.skipped;
-          failedCount += summary.failedCount;
-          if (summary.cancelled) cancelled = true;
-          for (const f of summary.failures ?? []) {
-            failureMsgs.push(`${f.path}: ${f.error}`);
-          }
-          if (cancelled) break;
-        }
+        const result = await transferBatch(sftpId, direction, sourcePaths, destDir, conflictPolicy, overrideOpts);
+        if (sftpId !== selectedSftp.current) return;
+        if (result.level === 'danger') setErrorMsg(result.message);
+        else setInfoMsg(result.message);
 
-        const verb = direction === 'upload' ? 'Uploaded' : 'Downloaded';
-        if (cancelled) {
-          setInfoMsg(
-            `${verb} cancelled (${files} completed, ${skipped} skipped — existing destination files preserved)`,
-          );
-        } else if (failedCount > 0 && files === 0) {
-          setErrorMsg(
-            `${verb} failed (${failedCount} error(s))${failureMsgs[0] ? `: ${failureMsgs[0]}` : ''}`,
-          );
-        } else if (failedCount > 0) {
-          setErrorMsg(
-            `${verb} partially completed: ${files} ok, ${failedCount} failed${skipped > 0 ? `, ${skipped} skipped` : ''}${failureMsgs[0] ? ` (${failureMsgs[0]})` : ''}`,
-          );
-        } else {
-          const skipPart = skipped > 0 ? `, ${skipped} skipped` : '';
-          setInfoMsg(
-            dirs > 0
-              ? `${verb} ${files} file(s), ${dirs} dir(s)${skipPart} → ${destDir}`
-              : `${verb} ${files} file(s)${skipPart} → ${destDir}`,
-          );
-        }
-
-        if (clearSelectionOnDone && failedCount === 0 && !cancelled) {
+        if (clearSelectionOnDone && result.level === 'ok') {
           if (direction === 'upload') setSelectedLocalPaths(new Set());
           else setSelectedRemotePaths(new Set());
         }
       } catch (err) {
+        if (sftpId !== selectedSftp.current) return;
         const payload = err as FlipErrorPayload;
         const code = payload?.code;
         if (
@@ -672,15 +659,19 @@ export const SftpView: React.FC<SftpViewProps> = ({
       destDir: string,
       clearSelectionOnDone: boolean,
     ) => {
-      if (sourcePaths.length === 0) return;
+      if (sourcePaths.length === 0 || sftpId !== selectedSftp.current) return;
+      if (direction === 'upload' && (!remoteReady || listedPath !== destDir)) {
+        setErrorMsg(t('sftp.confirmDirectory'));
+        return;
+      }
       setErrorMsg(null);
       setBusy(true);
       try {
-        const conflicts = await sftpCheckConflicts(
-          sftpId,
-          direction,
-          sourcePaths.map((sourcePath) => ({ sourcePath, destDir })),
-        );
+        const conflicts = await checkTransfer(sftpId, direction, sourcePaths, destDir);
+        if (selectedSftp.current !== sftpId) {
+          setBusy(false);
+          return;
+        }
         if (conflicts.length > 0) {
           setPendingConflictTransfer({
             sftpId,
@@ -704,11 +695,11 @@ export const SftpView: React.FC<SftpViewProps> = ({
         direction,
         sourcePaths,
         destDir,
-        'overwrite',
+        'skip',
         clearSelectionOnDone,
       );
     },
-    [executeTransfers],
+    [executeTransfers, listedPath, remoteReady, t],
   );
   triggerTransferRef.current = triggerTransferWithConflictCheck;
 
@@ -899,34 +890,34 @@ export const SftpView: React.FC<SftpViewProps> = ({
 
   const handleMkdir = () => {
     if (!activeSftp) return;
-    setActionDialog({ kind: 'mkdir', value: '' });
+    setActionDialog({ sftpId: activeSftp.sftpId, directory: remotePath, kind: 'mkdir', value: '' });
   };
 
   const handleRename = (entry: SftpEntry) => {
     if (!activeSftp) return;
-    setActionDialog({ kind: 'rename', entry, value: entry.name });
+    setActionDialog({ sftpId: activeSftp.sftpId, directory: remotePath, kind: 'rename', entry, value: entry.name });
   };
 
   const handleChmod = (entry: SftpEntry) => {
     if (!activeSftp) return;
-    setActionDialog({ kind: 'chmod', entry, value: formatMode(entry.permissions) });
+    setActionDialog({ sftpId: activeSftp.sftpId, directory: remotePath, kind: 'chmod', entry, value: formatMode(entry.permissions) });
   };
 
   const handleDelete = (entry: SftpEntry) => {
     if (!activeSftp) return;
-    setActionDialog({ kind: 'delete', entry });
+    setActionDialog({ sftpId: activeSftp.sftpId, directory: remotePath, kind: 'delete', entry });
   };
 
   const handleBatchDeletePrompt = () => {
     if (!activeSftp || selectedRemotePaths.size === 0) return;
     const entries = remoteEntries.filter((e) => selectedRemotePaths.has(e.path));
     if (entries.length === 0) return;
-    setActionDialog({ kind: 'batchDelete', entries });
+    setActionDialog({ sftpId: activeSftp.sftpId, directory: remotePath, kind: 'batchDelete', entries });
   };
 
   const handleConfirmActionDialog = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeSftp || !actionDialog) return;
+    if (!activeSftp || !actionDialog || actionDialog.sftpId !== selectedSftp.current) return;
     setErrorMsg(null);
     const dlg = actionDialog;
     setActionDialog(null);
@@ -935,28 +926,28 @@ export const SftpView: React.FC<SftpViewProps> = ({
         const name = dlg.value.trim();
         if (!name) return;
         const full =
-          remotePath === '/' ? `/${name}` : `${remotePath.replace(/\/+$/, '')}/${name}`;
-        await sftpMkdir(activeSftp.sftpId, full);
+          dlg.directory === '/' ? `/${name}` : `${dlg.directory.replace(/\/+$/, '')}/${name}`;
+        await sftpMkdir(dlg.sftpId, full);
       } else if (dlg.kind === 'rename') {
         const nextName = dlg.value.trim();
         if (!nextName || nextName === dlg.entry.name) return;
         const dir = parentDir(dlg.entry.path);
         const newPath = dir === '/' ? `/${nextName}` : `${dir}/${nextName}`;
-        await sftpRename(activeSftp.sftpId, dlg.entry.path, newPath);
+        await sftpRename(dlg.sftpId, dlg.entry.path, newPath);
       } else if (dlg.kind === 'chmod') {
         const mode = Number.parseInt(dlg.value.trim(), 8);
         if (Number.isNaN(mode)) {
           setErrorMsg(`Invalid octal mode: ${dlg.value}`);
           return;
         }
-        await sftpChmod(activeSftp.sftpId, dlg.entry.path, mode);
+        await sftpChmod(dlg.sftpId, dlg.entry.path, mode);
       } else if (dlg.kind === 'delete') {
-        await sftpDelete(activeSftp.sftpId, dlg.entry.path, dlg.entry.isDir);
+        await sftpDelete(dlg.sftpId, dlg.entry.path, dlg.entry.isDir);
       } else if (dlg.kind === 'batchDelete') {
         let deleted = 0;
         try {
           for (const item of dlg.entries) {
-            await sftpDelete(activeSftp.sftpId, item.path, item.isDir);
+            await sftpDelete(dlg.sftpId, item.path, item.isDir);
             deleted += 1;
           }
           setInfoMsg(`Deleted ${deleted} item(s)`);
@@ -966,7 +957,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
           );
         }
       }
-      await refreshRemote(activeSftp.sftpId, remotePath);
+      await refreshRemote(dlg.sftpId, remotePath);
     } catch (err) {
       setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
     }
@@ -1061,7 +1052,9 @@ export const SftpView: React.FC<SftpViewProps> = ({
     });
   };
 
-  const transferList = Object.values(transfers).slice(-12).reverse();
+  const transferList = Object.values(transfers).reverse();
+  // Active transfers stay cancellable even if more than twelve other files finish.
+  transferList.sort((a, b) => Number(b.status === 'running') - Number(a.status === 'running'));
   const allLocalSelected =
     localEntries.length > 0 && selectedLocalPaths.size === localEntries.length;
   const allRemoteSelected =
@@ -1123,14 +1116,14 @@ export const SftpView: React.FC<SftpViewProps> = ({
                   tabIndex={isTabStop ? 0 : -1}
                   className={`sftp-session-pill ${isSelected ? 'active' : ''}`}
                   onClick={() => {
-                    setActiveSftpId(s.sftpId);
+                    selectSftp(s.sftpId);
                     void refreshRemote(s.sftpId, s.cwd);
                   }}
                   onKeyDown={(e) => {
                     if (e.target !== e.currentTarget || ignoreRowKey(e.nativeEvent)) return;
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
-                      setActiveSftpId(s.sftpId);
+                      selectSftp(s.sftpId);
                       void refreshRemote(s.sftpId, s.cwd);
                     } else if (
                       e.key === 'ArrowLeft' ||
@@ -1147,7 +1140,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
                       else if (e.key === 'Home') nextIdx = 0;
                       else if (e.key === 'End') nextIdx = sftpSessions.length - 1;
                       const nextSess = sftpSessions[nextIdx];
-                      setActiveSftpId(nextSess.sftpId);
+                      selectSftp(nextSess.sftpId);
                       void refreshRemote(nextSess.sftpId, nextSess.cwd);
                       sessionPillRefs.current.get(nextSess.sftpId)?.focus();
                     }
@@ -1247,7 +1240,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
                     <button
                       type="button"
                       className="btn-primary btn-xs"
-                      disabled={busy}
+                      disabled={busy || !remoteReady}
                       onClick={() => void handleBatchUpload()}
                     >
                       {t('sftp.uploadSelected')}
@@ -1413,7 +1406,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
                         className="icon-btn sftp-act-btn"
                         label={`${t('sftp.upload')}: ${entry.name}`}
                         title={t('sftp.upload')}
-                        disabled={busy}
+                        disabled={busy || !remoteReady}
                         onClick={() => void handleUpload(entry)}
                       >
                         <Upload size={12} />
@@ -1584,7 +1577,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
                     type="button"
                     className="btn-secondary btn-xs sftp-bar-btn"
                     title={t('sftp.uploadPick')}
-                    disabled={busy}
+                    disabled={busy || !remoteReady}
                     onClick={() => void handlePickUpload()}
                   >
                     <Upload size={11} aria-hidden="true" />
@@ -1594,6 +1587,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
                     className="icon-btn sftp-bar-icon"
                     label={t('sftp.mkdir')}
                     title={t('sftp.mkdir')}
+                    disabled={!remoteReady}
                     onClick={() => void handleMkdir()}
                   >
                     <FolderPlus size={13} />
@@ -1837,7 +1831,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
         </section>
       </div>
 
-      {remoteRowMenuPresence.mounted && retainedRemoteRowMenu && activeSftp && (
+      {remoteRowMenuPresence.mounted && retainedRemoteRowMenu && activeSftp && remoteEntries.includes(retainedRemoteRowMenu.entry) && (
         <Drawer
           open={Boolean(remoteRowMenu && activeSftp)}
           externalPhase={remoteRowMenuPresence.phase}
@@ -2200,6 +2194,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
                 </IconButton>
               </div>
               <div className="modal-body form-grid">
+                <strong>{activeSftp?.label}</strong>
                 {actionDialog.kind === 'delete' ? (
                   <p className="mono">{actionDialog.entry.path}</p>
                 ) : actionDialog.kind === 'batchDelete' ? (
@@ -2256,104 +2251,19 @@ export const SftpView: React.FC<SftpViewProps> = ({
         </Dialog>
       )}
 
-      {/* Pre-Transfer Conflict Resolution Modal */}
       {pendingConflictTransfer && (
-        <Dialog
-          open
-          onClose={() => setPendingConflictTransfer(null)}
-          ariaLabelledBy="sftp-conflict-transfer-title"
-          cardClassName="modal-card"
-        >
-            <div className="modal-header">
-              <h3 id="sftp-conflict-transfer-title">{t('sftp.conflictModalTitle')}</h3>
-              <IconButton
-                label={t('auth.cancel')}
-                onClick={() => setPendingConflictTransfer(null)}
-              >
-                <X size={14} />
-              </IconButton>
-            </div>
-            <div className="modal-body form-grid">
-              <p style={{ margin: 0, fontSize: 12.5 }}>{t('sftp.conflictModalDesc')}</p>
-              <div className="diff-list" style={{ maxHeight: 220 }}>
-                {pendingConflictTransfer.conflicts.map((c) => (
-                  <div
-                    key={c.destPath}
-                    className="diff-row mono-xs"
-                    style={{ justifyContent: 'space-between', gap: 10 }}
-                  >
-                    <span className="truncate">
-                      {c.isDir ? '📁' : '📄'} {c.name} ({formatBytes(c.existingSize)})
-                    </span>
-                    <span className="muted-text truncate">→ {c.suggestedRename}</span>
-                  </div>
-                ))}
-              </div>
-            </div>
-            <div className="modal-footer" style={{ flexWrap: 'wrap', gap: 8 }}>
-              <button
-                type="button"
-                className="btn-ghost"
-                onClick={() => setPendingConflictTransfer(null)}
-              >
-                {t('auth.cancel')}
-              </button>
-              <button
-                type="button"
-                className="btn-secondary"
-                onClick={() => {
-                  const req = pendingConflictTransfer;
-                  setPendingConflictTransfer(null);
-                  void executeTransfers(
-                    req.sftpId,
-                    req.direction,
-                    req.sourcePaths,
-                    req.destDir,
-                    'skip',
-                    Boolean(req.clearSelectionOnDone),
-                  );
-                }}
-              >
-                {t('sftp.conflictSkip')}
-              </button>
-              <button
-                type="button"
-                className="btn-secondary"
-                onClick={() => {
-                  const req = pendingConflictTransfer;
-                  setPendingConflictTransfer(null);
-                  void executeTransfers(
-                    req.sftpId,
-                    req.direction,
-                    req.sourcePaths,
-                    req.destDir,
-                    'rename',
-                    Boolean(req.clearSelectionOnDone),
-                  );
-                }}
-              >
-                {t('sftp.conflictRename')}
-              </button>
-              <button
-                type="button"
-                className="btn-primary"
-                onClick={() => {
-                  const req = pendingConflictTransfer;
-                  setPendingConflictTransfer(null);
-                  void executeTransfers(
-                    req.sftpId,
-                    req.direction,
-                    req.sourcePaths,
-                    req.destDir,
-                    'overwrite',
-                    Boolean(req.clearSelectionOnDone),
-                  );
-                }}
-              >
-                {t('sftp.conflictOverwrite')}
-              </button>
-            </div>
-        </Dialog>
+        <SftpConflictDialog
+          host={activeSftp?.label}
+          conflicts={pendingConflictTransfer.conflicts}
+          t={t}
+          onChoose={(policy) => {
+            const req = pendingConflictTransfer;
+            setPendingConflictTransfer(null);
+            if (!policy || req.sftpId !== selectedSftp.current) return;
+            void executeTransfers(req.sftpId, req.direction, req.sourcePaths, req.destDir,
+              policy, Boolean(req.clearSelectionOnDone));
+          }}
+        />
       )}
 
       {/* Explicit Risk Confirmation Modal (Dev/Staging non-atomic fallback or non-Prod ownership change) */}

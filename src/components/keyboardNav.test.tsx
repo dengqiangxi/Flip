@@ -1,11 +1,11 @@
 // @vitest-environment jsdom
+import { TEST_SETTINGS, TEST_THEME } from './terminalTestSetup';
 import React, { useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, waitFor, within } from '@testing-library/react';
 import { createTranslator } from '../lib/i18n';
 import * as ipc from '../lib/ipc';
 import type {
-  AppSettings,
   CommandBlock,
   HostRecord,
   ParkedPaneEntry,
@@ -13,98 +13,7 @@ import type {
   SessionLogRecord,
   SplitNode,
   TabState,
-  ThemeDefinition,
 } from '../types';
-
-vi.mock('@tauri-apps/api/core', () => ({
-  Channel: class MockChannel {
-    onmessage: unknown = null;
-  },
-  invoke: vi.fn(async (cmd: string) => {
-    if (cmd === 'sftp_list_local' || cmd === 'sftp_list_remote') {
-      return { path: '/tmp', entries: [] };
-    }
-    if (cmd === 'session_attach') {
-      return { sessionId: 's1', bufferedBytes: [] };
-    }
-    if (cmd.includes('home') || cmd.includes('Home')) return '/tmp';
-    return [];
-  }),
-}));
-
-vi.mock('@tauri-apps/api/event', () => ({
-  listen: vi.fn().mockResolvedValue(() => {}),
-}));
-
-vi.mock('@tauri-apps/api/webview', () => ({
-  getCurrentWebview: vi.fn(() => ({
-    onDragDropEvent: vi.fn().mockResolvedValue(() => {}),
-  })),
-}));
-
-vi.mock('@xterm/xterm', () => ({
-  Terminal: class MockTerminal {
-    options: Record<string, unknown> = { theme: {} };
-    element = document.createElement('div');
-    open = vi.fn();
-    write = vi.fn();
-    writeln = vi.fn();
-    reset = vi.fn();
-    clear = vi.fn();
-    resize = vi.fn();
-    focus = vi.fn();
-    dispose = vi.fn();
-    loadAddon = vi.fn();
-    attachCustomKeyEventHandler = vi.fn();
-    onData = vi.fn(() => ({ dispose: vi.fn() }));
-    onBinary = vi.fn(() => ({ dispose: vi.fn() }));
-    onResize = vi.fn(() => ({ dispose: vi.fn() }));
-    onBell = vi.fn(() => ({ dispose: vi.fn() }));
-    onTitleChange = vi.fn(() => ({ dispose: vi.fn() }));
-    onScroll = vi.fn(() => ({ dispose: vi.fn() }));
-    onSelectionChange = vi.fn(() => ({ dispose: vi.fn() }));
-    getSelection = vi.fn(() => '');
-    hasSelection = vi.fn(() => false);
-    scrollToBottom = vi.fn();
-    registerLinkProvider = vi.fn(() => ({ dispose: vi.fn() }));
-    parser = {
-      registerOscHandler: vi.fn(() => ({ dispose: vi.fn() })),
-      registerCsiHandler: vi.fn(() => ({ dispose: vi.fn() })),
-    };
-    buffer = {
-      active: {
-        baseY: 0,
-        viewportY: 0,
-        length: 0,
-        cursorY: 0,
-        getLine: vi.fn(() => null),
-      },
-    };
-  },
-}));
-
-vi.mock('@xterm/addon-fit', () => ({
-  FitAddon: class MockFitAddon {
-    fit = vi.fn();
-    proposeDimensions = vi.fn(() => ({ cols: 80, rows: 24 }));
-  },
-}));
-
-vi.mock('@xterm/addon-search', () => ({
-  SearchAddon: class MockSearchAddon {
-    findNext = vi.fn(() => false);
-    findPrevious = vi.fn(() => false);
-    clearDecorations = vi.fn();
-    onDidChangeResults = vi.fn(() => ({ dispose: vi.fn() }));
-  },
-}));
-
-vi.mock('@xterm/addon-webgl', () => ({
-  WebglAddon: class MockWebglAddon {
-    onContextLoss = vi.fn();
-    dispose = vi.fn();
-  },
-}));
 
 import { TabBar } from './TabBar';
 import { Segmented } from './ui/Controls';
@@ -117,155 +26,6 @@ import { SftpView } from './SftpView';
 import { TerminalPane } from './TerminalPane';
 
 const t = createTranslator('en');
-
-const TEST_THEME: ThemeDefinition = {
-  id: 'obsidian',
-  name: 'Obsidian',
-  isBuiltin: true,
-  colors: {
-    uiBg: '#0b0d12',
-    uiSurface: '#13161f',
-    uiSurfaceAlt: '#1a1e2a',
-    uiBorder: '#2a3040',
-    uiText: '#e6eaf2',
-    uiTextMuted: '#8d96a8',
-    uiAccent: '#3b82f6',
-    uiDanger: '#ef4444',
-    termBackground: '#0b0d12',
-    termForeground: '#e6eaf2',
-    termCursor: '#3b82f6',
-    termSelection: '#264f78',
-    ansi: [
-      '#000000', '#cd3131', '#0dbc79', '#e5e510',
-      '#2472c8', '#bc3fbc', '#11a8cd', '#e5e5e5',
-      '#666666', '#f14c4c', '#23d18b', '#f5f543',
-      '#3b8eea', '#d670d6', '#29b8db', '#ffffff',
-    ],
-  },
-};
-
-const TEST_SETTINGS: AppSettings = {
-  terminal: {
-    fontFamily: 'JetBrains Mono',
-    fontSize: 13,
-    lineHeight: 1.4,
-    scrollback: 10000,
-    cursorStyle: 'bar',
-    cursorBlink: true,
-    bell: false,
-    renderer: 'webgl',
-    customShell: null,
-    rightClickPaste: true,
-    macOptionIsMeta: false,
-    osc52Clipboard: true,
-    pasteConfirmBytes: 4096,
-    shellIntegrationEnabled: true,
-    skipRuntimeShells: true,
-    paddingPx: 10,
-    autocompleteEnabled: true,
-    autocompleteMode: 'ghost',
-    copyOnSelect: false,
-    confirmOnClose: true,
-    notifyBackgroundCommand: true,
-    oscNotificationsEnabled: true,
-    keepAliveInTray: true,
-    closePrivateOnHide: false,
-  },
-  appearance: {
-    themeId: 'obsidian',
-    language: 'en',
-    sidebarCollapsed: false,
-    uiStyle: 'obsidian',
-    uiDensity: 'comfortable',
-    uiFontFamily: 'Inter',
-    uiFontSize: 13,
-    tabStyle: 'auto',
-    showStatusBar: true,
-    reduceMotion: false,
-  },
-  ssh: {
-    strictHostKeyChecking: true,
-    syncSystemKnownHosts: true,
-    keepaliveIntervalSecs: 30,
-    keepaliveCountMax: 3,
-    autoReconnect: true,
-    remoteShellIntegration: true,
-  },
-  sftp: {
-    defaultLocalDir: '/tmp',
-    followCwd: true,
-    maxConcurrentTransfers: 4,
-    editorCommand: 'code',
-    autoBackupOnEdit: 'prod_and_unknown',
-    maxRemoteBackupsPerFile: 5,
-  },
-  recording: {
-    enabled: false,
-    recordInput: false,
-    encrypt: false,
-    retentionDays: 30,
-    maxTotalMib: 512,
-    confirmedFirstEnable: false,
-  },
-  shortcuts: {
-    newTab: 'Cmd+T',
-    closeTab: 'Cmd+W',
-    commandPalette: 'Cmd+K',
-    terminalSearch: 'Cmd+F',
-    settings: 'Cmd+,',
-    toggleSidebar: 'Cmd+B',
-    splitVertical: 'Cmd+D',
-    splitHorizontal: 'Cmd+Shift+D',
-    historySearch: 'Cmd+R',
-    nextTab: 'Cmd+Shift+]',
-    prevTab: 'Cmd+Shift+[',
-  },
-  mcp: {
-    serverEnabled: true,
-    autoLaunch: false,
-    approvalTimeoutSecs: 60,
-    maxOutputLines: 200,
-    maxOutputBytes: 65536,
-    maxSftpReadBytes: 65536,
-    commandTimeoutSecs: 30,
-    exposeConfigTools: false,
-    approvalPolicy: 'smart',
-    autoSplitSameGroup: true,
-    approvalPresentation: 'hybrid',
-  },
-  highlight: {
-    enabled: true,
-    rules: [],
-  },
-  icloudSync: {
-    enabled: false,
-    folderPath: '',
-    autoSync: false,
-    includeSecrets: false,
-    includeHistory: false,
-    lastSyncAt: null,
-    lastSyncStatus: null,
-    lastBundleSha256: null,
-  },
-  updates: {
-    enabled: true,
-    autoCheckOnLaunch: true,
-    endpointUrl: 'https://updates.example.com/latest.json',
-    publicKey: '',
-    skippedVersion: null,
-    lastCheckedAt: null,
-    lastKnownVersion: null,
-  },
-  ai: {
-    enabled: false,
-    provider: 'openai',
-    baseUrl: 'https://api.openai.com/v1',
-    model: 'gpt-4o',
-    apiKeySecretName: 'ai_api_key',
-    enableExternalMcpTools: false,
-  },
-  customLenses: [],
-};
 
 const makeTab = (id: string, title: string): TabState => ({
   id,
@@ -757,6 +517,31 @@ describe('Keyboard navigation standardization', () => {
     expect(remove).toHaveBeenLastCalledWith('h1');
   });
 
+  it('keeps keyboard focus, range selection and search across 500 virtualized hosts', async () => {
+    vi.spyOn(ipc, 'resolveHostConfig').mockRejectedValue(new Error('No inspector preview'));
+    const hosts = Array.from({length: 500}, (_,i) => makeHost('h'+i, 'server-'+String(i).padStart(3,'0')));
+    const onConnectHost = vi.fn();
+    const {container} = render(<HostsView hosts={hosts} groups={[]} sshKeys={[]} identities={[]}
+      hostChains={[]} snippets={[]} lastQuickConnect={null} t={t} onConnectHost={onConnectHost}
+      onOpenSftpHost={vi.fn()} onQuickConnect={vi.fn()} onDismissQuickBanner={vi.fn()} onRefresh={vi.fn()} />);
+    const rows = () => container.querySelectorAll('.host-row-item');
+    expect(rows().length).toBeLessThan(80);
+    fireEvent.click(rows()[0]);
+    fireEvent.keyDown(rows()[0], { key: 'End' });
+    await waitFor(() => expect(document.activeElement?.textContent).toContain('server-499'));
+    fireEvent.keyDown(document.activeElement!, {key:'Enter'});
+    expect(onConnectHost).toHaveBeenCalledWith(hosts[499]);
+    fireEvent.click(document.activeElement!, { shiftKey: true });
+    expect(container.querySelector('.hosts-batch-bar')?.textContent).toContain('Selected 500');
+    fireEvent.keyDown(document.activeElement!, { key: 'Home' });
+    await waitFor(() => expect(document.activeElement?.textContent).toContain('server-000'));
+    const search = within(container).getByPlaceholderText(t('hosts.searchPlaceholder'));
+    fireEvent.change(search, { target: { value: 'server-247' } });
+    await waitFor(() => expect(rows()).toHaveLength(1));
+    expect(rows()[0].textContent).toContain('server-247');
+    expect(rows()[0].classList.contains('is-checked')).toBe(true);
+  });
+
   it('HostsView supports host row keyboard navigation, scrollIntoView, and suppresses keys when modals open', async () => {
     const hosts = [makeHost('h1', 'Alpha Server'), makeHost('h2', 'Beta Server')];
     const onConnectHost = vi.fn();
@@ -876,6 +661,63 @@ describe('Keyboard navigation standardization', () => {
     await waitFor(() => {
       expect(listRemoteSpy).toHaveBeenCalledWith('sftp-1', '/var');
     });
+  });
+
+  it('reopens pending external edits for the matching SFTP session only', async () => {
+    const core = await import('@tauri-apps/api/core');
+    vi.spyOn(core, 'invoke').mockImplementation((async (command: string, args?: {sftpId: string}) => {
+      if (command === 'sftp_list_edits' && args?.sftpId === 'A') {
+        return [{editId:'unsaved',sftpId:'A',localTempPath:'/draft',remotePath:'/config'}];
+      }
+      if (command === 'sftp_list_remote' || command === 'sftp_list_local') return {path:'/',entries:[]};
+      return [];
+    }) as typeof core.invoke);
+    vi.spyOn(ipc, 'sftpListSessions').mockResolvedValue(['A','B'].map(id => ({
+      sftpId:id,hostId:id,label:id,cwd:'/',usedIndependentFallback:false,fallbackReason:null,
+    })));
+    const ui = render(<SftpView hosts={[makeHost('A','A'), makeHost('B','B')]} sessions={{}}
+      activeSessionId={null} transfers={{}} settings={TEST_SETTINGS} pendingOpenRequest={null}
+      t={t} onConsumePendingOpen={vi.fn()} />);
+    await ui.findByText('/draft');
+    fireEvent.click(ui.container.querySelectorAll('.sftp-session-pill')[1]);
+    expect(ui.queryByText('/draft')).toBeNull();
+  });
+
+  it('keeps the selected SFTP host and ignores late directory results', async () => {
+    const sessions = ['A', 'B'].map(id => ({
+      sftpId: id, hostId: id, label: id, cwd: '/' + id, usedIndependentFallback: false, fallbackReason: null,
+    }));
+    const files = (id: string) => ({
+      path: '/' + id,
+      entries: [{ name: id + '-item', path: '/' + id + '/' + id + '-item', isDir: false,
+        isSymlink: false, linkTarget: null, size: 1, permissions: 0o644, modifiedTs: null }],
+    });
+    let finish!: (value: ReturnType<typeof files>) => void;
+    const late = new Promise<ReturnType<typeof files>>(resolve => { finish = resolve; });
+    vi.spyOn(ipc, 'sftpListSessions').mockResolvedValue(sessions);
+    vi.spyOn(ipc, 'sftpListLocal').mockResolvedValue({ path: '/', entries: [] });
+    vi.spyOn(ipc, 'sftpListRemote').mockImplementation(async id => id === 'A' ? late : files(id));
+    const ui = render(<SftpView hosts={[makeHost('A','A'), makeHost('B','B')]} sessions={{}}
+      activeSessionId={null} transfers={{}} settings={TEST_SETTINGS} pendingOpenRequest={null}
+      t={t} onConsumePendingOpen={vi.fn()} />);
+    const pills = () => ui.container.querySelectorAll('.sftp-session-pill');
+    await waitFor(() => expect(pills()).toHaveLength(2));
+    const upload = () => ui.getByTitle(t('sftp.uploadPick')) as HTMLButtonElement;
+    expect(upload().disabled).toBe(true);
+    fireEvent.click(pills()[1]);
+    await ui.findByText('B-item');
+    expect(upload().disabled).toBe(false);
+    await act(async () => { finish(files('A')); });
+    expect(ui.queryByText('A-item')).toBeNull();
+    fireEvent.contextMenu(ui.getByText('B-item'));
+    fireEvent.click(await waitFor(() => {
+      const button = document.querySelector('.ui-ctx-item.is-danger');
+      expect(button).toBeTruthy();
+      return button!;
+    }));
+    expect((await ui.findByRole('alertdialog')).textContent).toContain('B');
+    fireEvent.click(pills()[0]);
+    expect(ui.queryByRole('alertdialog')).toBeNull();
   });
 
   it('SftpView supports session pill keyboard switching and local/remote file list keyboard navigation', async () => {

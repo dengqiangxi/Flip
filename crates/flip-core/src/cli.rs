@@ -349,6 +349,16 @@ pub fn try_dispatch_early() -> CliOutcome {
     try_dispatch_early_from(std::env::args_os())
 }
 
+pub fn is_ssh_launch_url(raw: &str) -> bool {
+    raw.len() <= 512
+        && !raw.chars().any(|c| c.is_control() || c.is_whitespace())
+        && raw
+            .get(..6)
+            .is_some_and(|s| s.eq_ignore_ascii_case("ssh://"))
+        && reqwest::Url::parse(raw)
+            .is_ok_and(|url| url.has_host() && url.password().is_none() && url.port() != Some(0))
+}
+
 pub fn try_dispatch_early_from<I, T>(args: I) -> CliOutcome
 where
     I: IntoIterator<Item = T>,
@@ -366,10 +376,24 @@ where
         .filter(|a| !a.to_string_lossy().starts_with("-psn_"))
         .collect();
 
-    if filtered_tail.is_empty() {
+    if filtered_tail.len() <= 8
+        && filtered_tail
+            .iter()
+            .all(|arg| arg.to_str().is_some_and(is_ssh_launch_url))
+    {
         return CliOutcome::LaunchGui;
     }
 
+    // Avoid echoing an invalid launch URL (which might contain credentials) in clap errors.
+    if filtered_tail.iter().any(|a| {
+        a.to_str().is_some_and(|s| {
+            s.get(..6)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ssh://"))
+        })
+    }) {
+        eprintln!("Invalid SSH launch URL or unexpected additional arguments");
+        return CliOutcome::Exit(2);
+    }
     let mut argv = Vec::with_capacity(filtered_tail.len() + 1);
     argv.push(bin);
     argv.extend(filtered_tail);
@@ -1519,6 +1543,22 @@ mod tests {
     #[test]
     fn early_dispatch_handles_gui_psn_version_and_invalid_args() {
         assert_eq!(try_dispatch_early_from(["flip"]), CliOutcome::LaunchGui);
+        assert_eq!(
+            try_dispatch_early_from(["flip", "ssh://user@example.invalid:2222"]),
+            CliOutcome::LaunchGui
+        );
+        for arg in [
+            "ssh://",
+            "ssh://bad host",
+            "ssh://bad\nurl",
+            "ssh://host:bad",
+            "ssh://user:pwd@host",
+        ] {
+            assert!(matches!(
+                try_dispatch_early_from(["flip", arg]),
+                CliOutcome::Exit(_)
+            ));
+        }
         assert_eq!(
             try_dispatch_early_from(["flip", "-psn_0_98765"]),
             CliOutcome::LaunchGui

@@ -2,16 +2,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use data_encoding::HEXLOWER;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::bundle::{
     ExportOptions, ImportExecutionResult, export_bundle_v2, import_bundle_for_sync,
 };
 use crate::error::{FlipError, FlipResult};
 use crate::paths::set_mode_0600;
-use crate::store::{Store, now_iso_utc};
+use crate::store::{Store, new_uuid_v7, now_iso_utc};
 
 pub const ICLOUD_SYNC_PASSPHRASE_SECRET: &str = "__flip_icloud_sync_passphrase__";
 pub const SYNC_BUNDLE_FILENAME: &str = "flip-sync.flip";
@@ -57,16 +55,12 @@ fn expand_tilde(path: &str) -> PathBuf {
 }
 
 fn sha256_file(path: &Path) -> FlipResult<(String, u64)> {
-    let data = fs::read(path).map_err(|e| {
+    crate::updater::sha256_file(path).map_err(|e| {
         FlipError::Storage(format!(
             "failed to read sync bundle {}: {e}",
             path.display()
         ))
-    })?;
-    let len = data.len() as u64;
-    let mut h = Sha256::new();
-    h.update(&data);
-    Ok((HEXLOWER.encode(&h.finalize()), len))
+    })
 }
 
 fn file_mtime_secs(path: &Path) -> Option<String> {
@@ -159,11 +153,40 @@ fn update_sync_metadata(store: &Store, status_msg: &str, sha256: Option<String>)
     store.save_settings(&all)
 }
 
+fn bundle_version(path: &Path) -> FlipResult<Option<String>> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+        Ok(meta) if meta.is_file() => sha256_file(path).map(|(digest, _)| Some(digest)),
+        Ok(_) => Err(FlipError::Storage(
+            "Expected a regular sync bundle file".into(),
+        )),
+    }
+}
+
 /// Push local state as an E2EE `.flip` bundle into the iCloud Drive sync folder atomically.
 pub fn icloud_sync_push(
     store: &Store,
     data_dir: &Path,
     passphrase_override: Option<&str>,
+) -> FlipResult<IcloudSyncReport> {
+    let dest =
+        expand_tilde(&store.get_settings()?.icloud_sync.folder_path).join(SYNC_BUNDLE_FILENAME);
+    push_checked(
+        store,
+        data_dir,
+        passphrase_override,
+        &dest,
+        bundle_version(&dest)?,
+    )
+}
+
+fn push_checked(
+    store: &Store,
+    data_dir: &Path,
+    passphrase_override: Option<&str>,
+    dest: &Path,
+    expected: Option<String>,
 ) -> FlipResult<IcloudSyncReport> {
     let cfg = store.get_settings()?.icloud_sync;
     let folder = expand_tilde(&cfg.folder_path);
@@ -175,21 +198,26 @@ pub fn icloud_sync_push(
     })?;
 
     let pass = load_sync_passphrase(store, passphrase_override)?;
-    let dest = folder.join(SYNC_BUNDLE_FILENAME);
+    if dest != folder.join(SYNC_BUNDLE_FILENAME) || bundle_version(dest)? != expected {
+        return Err(FlipError::Storage(
+            "Sync target changed. Retry sync.".into(),
+        ));
+    }
     let mut conflict_backup_path = None;
 
-    if dest.is_file()
-        && let Ok((remote_sha, _)) = sha256_file(&dest)
-        && cfg.last_bundle_sha256.as_deref() != Some(remote_sha.as_str())
-    {
-        let backup = folder.join(format!("flip-sync.conflict-{}.flip", now_iso_utc()));
-        if fs::copy(&dest, &backup).is_ok() {
-            let _ = set_mode_0600(&backup);
-            conflict_backup_path = Some(backup.display().to_string());
+    if expected.is_some() && cfg.last_bundle_sha256 != expected {
+        let backup = folder.join(format!("flip-sync.conflict-{}.flip", new_uuid_v7()));
+        fs::copy(dest, &backup)?;
+        set_mode_0600(&backup)?;
+        if bundle_version(&backup)? != expected {
+            return Err(FlipError::Storage(
+                "Sync backup does not match the remote bundle".into(),
+            ));
         }
+        conflict_backup_path = Some(backup.display().to_string());
     }
 
-    let tmp_path = folder.join(format!(".{SYNC_BUNDLE_FILENAME}.{}.tmp", now_iso_utc()));
+    let tmp_path = folder.join(format!(".{SYNC_BUNDLE_FILENAME}.{}.tmp", new_uuid_v7()));
     let opts = ExportOptions {
         with_secrets: cfg.include_secrets,
         include_history: cfg.include_history,
@@ -197,17 +225,24 @@ pub fn icloud_sync_push(
         plaintext_json: false,
     };
 
-    if let Err(e) = export_bundle_v2(store, data_dir, &tmp_path, &opts, &pass) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    let _ = set_mode_0600(&tmp_path);
-    fs::rename(&tmp_path, &dest).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        FlipError::Storage(format!("atomic rename into iCloud sync folder failed: {e}"))
-    })?;
-
-    let (sha, bytes) = sha256_file(&dest)?;
+    let result = (|| {
+        export_bundle_v2(store, data_dir, &tmp_path, &opts, &pass)?;
+        set_mode_0600(&tmp_path)?;
+        let version = sha256_file(&tmp_path)?;
+        if bundle_version(dest)? != expected {
+            return Err(FlipError::Storage(
+                "Sync bundle changed during export. Retry sync.".into(),
+            ));
+        }
+        if expected.is_none() {
+            crate::paths::rename_exclusive(&tmp_path, dest)?;
+        } else {
+            fs::rename(&tmp_path, dest)?;
+        }
+        Ok::<_, FlipError>(version)
+    })();
+    let _ = fs::remove_file(&tmp_path);
+    let (sha, bytes) = result?;
     let synced_at = now_iso_utc();
     update_sync_metadata(store, "pushed", Some(sha.clone()))?;
 
@@ -274,8 +309,8 @@ pub fn icloud_sync_now(
 
     let mut import_res: Option<ImportExecutionResult> = None;
     let mut pulled_remote = false;
-    if dest.is_file()
-        && let Ok((remote_sha, _)) = sha256_file(&dest)
+    let expected = bundle_version(&dest)?;
+    if let Some(remote_sha) = expected.clone()
         && cfg.last_bundle_sha256.as_deref() != Some(remote_sha.as_str())
     {
         let local_sync_cfg = cfg.clone();
@@ -289,7 +324,7 @@ pub fn icloud_sync_now(
         update_sync_metadata(store, "merging", Some(remote_sha))?;
     }
 
-    let mut report = icloud_sync_push(store, data_dir, Some(&pass))?;
+    let mut report = push_checked(store, data_dir, Some(&pass), &dest, expected)?;
     if pulled_remote {
         report.direction = "merged".into();
         report.import_result = import_res;
@@ -306,6 +341,42 @@ mod tests {
     use crate::keychain::InMemoryKeychain;
     use crate::paths::FlipPaths;
     use crate::store::entities::{HostInput, SshConfigData};
+
+    #[cfg(unix)]
+    #[test]
+    fn regression_sync_preserves_unreadable_bundle() {
+        let base = std::env::temp_dir().join(format!("flip-sync-{}", crate::store::new_uuid_v7()));
+        let folder = base.join("drive");
+        fs::create_dir_all(&folder).unwrap();
+        let store = Store::open(
+            &FlipPaths::from_data_dir(base.join("local")),
+            Arc::new(InMemoryKeychain::default()),
+        )
+        .unwrap();
+        let mut settings = store.get_settings().unwrap();
+        settings.icloud_sync.enabled = true;
+        settings.icloud_sync.folder_path = folder.display().to_string();
+        store.save_settings(&settings).unwrap();
+        // A missing iCloud file target must not be treated as an absent sync path.
+        let path = folder.join(SYNC_BUNDLE_FILENAME);
+        std::os::unix::fs::symlink(folder.join("not-downloaded"), &path).unwrap();
+        let out = icloud_sync_now(&store, &base.join("local"), Some("sync-test-passphrase"));
+        assert!(path.is_symlink() && out.is_err());
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, b"prior").unwrap();
+        let before = bundle_version(&path).unwrap();
+        fs::write(&path, b"newer").unwrap();
+        let stale = push_checked(
+            &store,
+            &base.join("local"),
+            Some("sync-test-passphrase"),
+            &path,
+            before,
+        );
+        assert!(stale.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"newer");
+        let _ = fs::remove_dir_all(base);
+    }
 
     #[test]
     fn icloud_folder_e2ee_two_machine_sync_roundtrip() {

@@ -161,11 +161,15 @@ const CodeMirrorSurface: React.FC<CodeMirrorSurfaceProps> = ({
     a11y: new Compartment(),
   });
   const jumpedRef = useRef(false);
+  // Seed a single editor. Subsequent prop changes update compartments without losing undo history.
+  const initial = useRef({ value, filePath, ariaLabel, ariaDescribedBy, readOnly, wordWrap, initialLine, initialCol });
+
 
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
     const comps = compartmentsRef.current;
+    const { value, filePath, ariaLabel, ariaDescribedBy, readOnly, wordWrap, initialLine, initialCol } = initial.current;
 
     const customKeys = keymap.of([
       {
@@ -258,6 +262,15 @@ const CodeMirrorSurface: React.FC<CodeMirrorSurfaceProps> = ({
       viewRef.current = null;
     };
   }, []);
+
+  useEffect(() => {
+    viewRef.current?.dispatch({
+      effects: compartmentsRef.current.a11y.reconfigure(EditorView.contentAttributes.of({
+        'aria-label': ariaLabel,
+        ...(ariaDescribedBy ? { 'aria-describedby': ariaDescribedBy } : {}),
+      })),
+    });
+  }, [ariaLabel, ariaDescribedBy]);
 
   // Sync external value updates (e.g. reload from remote) without recreating EditorView
   useEffect(() => {

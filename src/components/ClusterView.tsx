@@ -332,7 +332,7 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
     } else {
       setResultView('terminal');
     }
-  }, [activeReport?.taskId]);
+  }, [activeReport]);
 
   // Resolve target hosts/sessions for display & confirmation guards
   const matchingHosts = useMemo<HostRecord[]>(() => {

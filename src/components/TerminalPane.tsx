@@ -677,8 +677,8 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
           if (code === 'HOST_STRICT_READONLY_DENIED' || code === 'HOST_PROTECTED_DENIED') {
             onNotifyRef.current?.(
               code === 'HOST_STRICT_READONLY_DENIED'
-                ? t('protect.blockedStrict')
-                : t('protect.blockedGuarded'),
+                ? tRef.current('protect.blockedStrict')
+                : tRef.current('protect.blockedGuarded'),
               'warn',
             );
           }
@@ -686,7 +686,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
       }
       termRef.current?.focus();
     },
-    [sessionId, t],
+    [sessionId],
   );
   const sendCompletionTextRef = useRef(sendCompletionText);
   sendCompletionTextRef.current = sendCompletionText;
@@ -911,6 +911,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
   // Keep a strictly host/session-scoped history cache so ghost suggestions & Ctrl+Space
   // never suggest paths or commands from unrelated servers or local macOS inside a remote host.
   useEffect(() => {
+    const sessionInfo = sessionInfoRef.current;
     historyCacheRef.current = [];
     if (effectiveAcMode === 'off' || !sessionInfo) return;
     let cancelled = false;
@@ -2118,7 +2119,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
       macOptionIsMeta: curSettings.terminal.macOptionIsMeta,
       allowProposedApi: true,
       overviewRuler: { width: 8 },
-      theme: buildXtermTheme(theme),
+      theme: buildXtermTheme(themeRef.current),
       linkHandler: {
         allowNonHttpProtocols: false,
         activate(ev, uri) {
@@ -2911,8 +2912,8 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
               lastProtectionToastAtRef.current = now;
               onNotifyRef.current?.(
                 code === 'HOST_STRICT_READONLY_DENIED'
-                  ? t('protect.blockedStrict')
-                  : t('protect.blockedGuarded'),
+                  ? tRef.current('protect.blockedStrict')
+                  : tRef.current('protect.blockedGuarded'),
                 'warn',
               );
             }
@@ -2974,8 +2975,8 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
               lastProtectionToastAtRef.current = now;
               onNotifyRef.current?.(
                 code === 'HOST_STRICT_READONLY_DENIED'
-                  ? t('protect.blockedStrict')
-                  : t('protect.blockedGuarded'),
+                  ? tRef.current('protect.blockedStrict')
+                  : tRef.current('protect.blockedGuarded'),
                 'warn',
               );
             }
@@ -3268,8 +3269,11 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
         void sessionDetach(sessionId, attachToken);
       }
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId, isPendingTmuxPlaceholder]);
+  }, [
+    sessionId, isPendingTmuxPlaceholder, acceptAutocomplete, attachWebglAddon, detachWebglAddon,
+    dismissAutocomplete, handlePasteFromClipboard, measureCursorGrid, onRegisterHandle,
+    publishTermDims, scheduleAutocompleteRefresh, scheduleAutocompleteRefreshOnFrame,
+  ]);
 
   useEffect(() => {
     const term = termRef.current;
@@ -3881,7 +3885,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
       setResolvedBlockOutputs((prev) => ({ ...prev, [blockId]: res }));
       return res;
     },
-    [fetchBlockDetail],
+    [fetchBlockDetail, extractBlockOutputWithMeta],
   );
 
   const openLensCard = useCallback(
@@ -4069,8 +4073,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
       outB,
       diff: computeLineDiff(outA.text, outB.text),
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [compareBlockIds, effectiveBlocks, resolvedBlockOutputs]);
+  }, [compareBlockIds, effectiveBlocks, resolvedBlockOutputs, extractBlockOutputWithMeta]);
 
   const copyLogsAndError = () => {
     const lines = connectionLogs.map(

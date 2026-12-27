@@ -1460,6 +1460,19 @@ async fn plan2_transport_pool_reuse_survives_first_tab_close_and_isolates_privat
     assert_eq!(pool.pooled_transport_count(), 1);
     assert_eq!(pool.active_lease_count(), 3);
 
+    // Reconnecting one healthy channel must not disconnect siblings on the transport.
+    sessions
+        .reconnect_ssh_session_with_options(Arc::clone(&store), &t1.session_id, true)
+        .unwrap();
+    assert_eq!(
+        wait_for_session_state(&sessions, &t1.session_id, &[SessionState::Running], 8).await,
+        SessionState::Running
+    );
+    assert!(!h2.is_closed());
+    sftp.list_remote_dir(&s1.sftp_id, base_dir.to_str().unwrap())
+        .await
+        .unwrap();
+
     // 3. Close T1 -> T2 and S1 MUST remain alive and fully functional!
     sessions.close_session(&t1.session_id).unwrap();
     tokio::time::sleep(Duration::from_millis(120)).await;

@@ -360,7 +360,11 @@ pub fn sign_release_artifact(
 ) -> FlipResult<UpdateManifest> {
     let (sha256, size) = sha256_file(artifact_path)?;
     let asset_sig = sign_asset_sha256(&sha256, signing_key);
-    let mut platforms = existing_manifest.map(|m| m.platforms).unwrap_or_default();
+    let version = version.trim().trim_start_matches('v');
+    let mut platforms = existing_manifest
+        .filter(|m| m.version.trim().trim_start_matches('v') == version)
+        .map(|m| m.platforms)
+        .unwrap_or_default();
     platforms.insert(
         platform.to_string(),
         UpdatePlatformAsset {
@@ -371,7 +375,7 @@ pub fn sign_release_artifact(
         },
     );
     sign_manifest(
-        version.trim().trim_start_matches('v').to_string(),
+        version.to_string(),
         now_iso_utc(),
         notes.to_string(),
         platforms,
@@ -1208,6 +1212,21 @@ mod tests {
         .unwrap();
 
         verify_manifest(&manifest, &vk).unwrap();
+
+        for (version, expected_platforms) in [("0.2.0", 2), ("0.2.1", 1)] {
+            let merged = sign_release_artifact(
+                version,
+                "another-platform",
+                &fake_dmg,
+                &dmg_url,
+                "",
+                &sk,
+                Some(manifest.clone()),
+            )
+            .unwrap();
+            assert_eq!(merged.platforms.len(), expected_platforms);
+            verify_manifest(&merged, &vk).unwrap();
+        }
 
         // Tampering with URL or version MUST fail strict signature verification
         let mut tampered = manifest.clone();

@@ -1572,6 +1572,12 @@ export interface PaneNode {
   sessionId: string;
   title: string;
   pendingTmuxRestore?: TmuxWorkspaceRestoreRef | null;
+  pendingRemoteRestore?: {
+    hostId?: string | null;
+    quickConnect?: string | null;
+    useMosh?: boolean;
+    waitForUnlock: boolean;
+  };
 }
 
 export interface SplitBranchNode {

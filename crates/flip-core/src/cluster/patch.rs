@@ -987,14 +987,13 @@ impl ClusterPatchManager {
         }
         let actual_bytes: usize = entries.iter().map(|e| e.original_bytes.len()).sum();
         let store_opt = self.store.lock().unwrap().clone();
-        let persisted = store_opt.is_some();
-        let (rollback_id, persisted_row) = {
+        let rollback_id = {
             let mut inner = self.rollbacks.lock().unwrap();
             inner.reserved_bytes = inner.reserved_bytes.saturating_sub(reserved_bytes);
             Self::purge_expired_rollbacks(&mut inner);
             let can_keep_in_memory =
                 actual_bytes <= self.rollback_max_bytes.saturating_sub(inner.reserved_bytes);
-            if !can_keep_in_memory && !persisted {
+            if !can_keep_in_memory && store_opt.is_none() {
                 return None;
             }
             let mut final_entries = entries;
@@ -1042,7 +1041,7 @@ impl ClusterPatchManager {
                 0
             };
             let rollback_id = new_uuid_v7();
-            let rec = RollbackBatchRecord {
+            let mut rec = RollbackBatchRecord {
                 rollback_id: rollback_id.clone(),
                 task_id,
                 owner_window,
@@ -1053,22 +1052,40 @@ impl ClusterPatchManager {
                 remote_path,
                 total_bytes: actual_bytes,
                 in_memory_bytes,
-                persisted,
+                persisted: false,
                 hosts: final_entries,
             };
-            let row = if persisted {
-                Some(rec.to_persisted_row())
-            } else {
-                None
-            };
+            if let Some(st) = store_opt {
+                match st.upsert_cluster_rollback_batch(&rec.to_persisted_row()) {
+                    Ok(()) => rec.persisted = true,
+                    Err(err) => tracing::warn!("Rollback metadata is memory-only: {err}"),
+                }
+            }
             inner.used_bytes = inner.used_bytes.saturating_add(in_memory_bytes);
             inner.batches.push_back(rec);
-            (rollback_id, row)
+            rollback_id
         };
-        if let (Some(st), Some(row)) = (store_opt, persisted_row) {
-            let _ = st.upsert_cluster_rollback_batch(&row);
-        }
         Some(rollback_id)
+    }
+
+    /// Retry only local metadata. Never re-apply the remote patch or rollback.
+    pub fn persist_rollback_index(&self, owner: &str, rollback_id: &str) -> FlipResult<()> {
+        let store = self
+            .store
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| FlipError::Storage("No rollback store".into()))?;
+        let mut inner = self.rollbacks.lock().unwrap();
+        Self::purge_expired_rollbacks(&mut inner);
+        let batch = inner
+            .batches
+            .iter_mut()
+            .find(|b| b.owner_window == owner && b.rollback_id == rollback_id)
+            .ok_or_else(|| FlipError::NotFound("Rollback record not found".into()))?;
+        let result = store.upsert_cluster_rollback_batch(&batch.to_persisted_row());
+        batch.persisted = result.is_ok();
+        result
     }
 
     fn push_pending_verify(&self, rec: PendingVerifyRecord) -> String {
@@ -2467,30 +2484,24 @@ impl ClusterPatchManager {
         // Update rolled_back flags on committed batch and persist updated metadata to SQLite
         if !rolled_back_indices.is_empty() {
             let now_iso = now_iso_utc();
-            let updated_hosts_json =
-                {
-                    let mut inner = self.rollbacks.lock().unwrap();
-                    if let Some(batch) = inner.batches.iter_mut().find(|b| {
-                        b.rollback_id == rollback_id && b.owner_window == batch_owner_window
-                    }) {
-                        for idx in rolled_back_indices {
-                            if let Some(h) = batch.hosts.get_mut(idx) {
-                                h.rolled_back = true;
-                                h.rolled_back_at = Some(now_iso.clone());
-                            }
-                        }
-                        if batch.persisted {
-                            Some(batch.serialize_hosts_json())
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                };
-            if let (Some(st), Some(json)) = (self.store.lock().unwrap().clone(), updated_hosts_json)
             {
-                let _ = st.update_cluster_rollback_hosts_json(rollback_id, &json);
+                let mut inner = self.rollbacks.lock().unwrap();
+                if let Some(batch) = inner
+                    .batches
+                    .iter_mut()
+                    .find(|b| b.rollback_id == rollback_id && b.owner_window == batch_owner_window)
+                {
+                    for idx in rolled_back_indices {
+                        if let Some(h) = batch.hosts.get_mut(idx) {
+                            h.rolled_back = true;
+                            h.rolled_back_at = Some(now_iso.clone());
+                        }
+                    }
+                    batch.persisted = false;
+                }
+            }
+            if let Err(err) = self.persist_rollback_index(batch_owner_window, rollback_id) {
+                tracing::warn!("Rollback state could not be saved: {err}");
             }
         }
 
@@ -3887,7 +3898,7 @@ mod tests {
         let mgr1 = ClusterPatchManager::default();
         mgr1.attach_store(Arc::clone(&store));
 
-        let entry = RollbackHostEntry {
+        let entry = || RollbackHostEntry {
             host_id: "host-1".into(),
             host_label: "web-01".into(),
             environment: HostEnvironment::Prod,
@@ -3933,7 +3944,7 @@ mod tests {
                     owner_window: "main".into(),
                 },
                 "/etc/nginx/nginx.conf".into(),
-                vec![entry],
+                vec![entry()],
             )
             .expect("rollback id");
 
@@ -3963,6 +3974,43 @@ mod tests {
             hydrated[0].hosts[0].backup_path.as_deref(),
             Some("/etc/nginx/.flip-bak.nginx.conf.1700000001.deadbeef")
         );
+
+        store
+            .conn_lock()
+            .execute_batch("PRAGMA query_only=ON")
+            .unwrap();
+        let volatile_id = mgr1
+            .commit_rollback_batch(
+                None,
+                "task-2".into(),
+                "main".into(),
+                RollbackInitiator::HumanGui {
+                    owner_window: "main".into(),
+                },
+                "/etc/nginx/nginx.conf".into(),
+                vec![entry()],
+            )
+            .expect("rollback id");
+
+        let volatile = mgr1
+            .list_rollbacks_for_window("main")
+            .into_iter()
+            .find(|row| row.rollback_id == volatile_id)
+            .unwrap();
+        assert!(volatile.has_in_memory_bytes);
+        assert!(
+            !volatile.persisted,
+            "failed SQLite insert must not advertise restart recovery"
+        );
+        store
+            .conn_lock()
+            .execute_batch("PRAGMA query_only=OFF")
+            .unwrap();
+        assert!(mgr1.persist_rollback_index("other", &volatile_id).is_err());
+        mgr1.persist_rollback_index("main", &volatile_id).unwrap();
+        let restarted = ClusterPatchManager::default();
+        restarted.attach_store(store);
+        assert_eq!(restarted.list_rollbacks_for_window("main").len(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

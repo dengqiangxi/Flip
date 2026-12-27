@@ -31,7 +31,7 @@ Options:
   --require-signed            Fail if no fixed certificate identity is available (disallow ad-hoc fallback)
   --skip-frontend             Skip `npm run build`
   --skip-cargo                Skip `cargo build --release -p flip`
-  --install                   Atomically install signed Flip.app into /Applications/Flip.app
+  --install                   Install signed Flip.app with rollback into /Applications/Flip.app
   --install-cli               Also install `/usr/local/bin/flip` symlink pointing to the built/installed app
   --notarize                  Notarize and staple the built .dmg via `xcrun notarytool` (requires Developer ID + APPLE_NOTARY_* env vars)
   --update-secret-key <PATH>  Sign the built .dmg with Ed25519 secret key and emit dist-release/latest.json
@@ -332,14 +332,7 @@ fi
 
 if [[ "$INSTALL_APP" -eq 1 ]]; then
   echo "[flip] Installing ${APP_DIR} -> /Applications/${PRODUCT_NAME}.app ..."
-  APP_TMP="/Applications/.${PRODUCT_NAME}.app.new.$$"
-  rm -rf "$APP_TMP"
-  ditto "$APP_DIR" "$APP_TMP"
-  if [[ "$PRODUCT_NAME" != "flip" ]]; then
-    rm -rf "/Applications/flip.app"
-  fi
-  rm -rf "/Applications/${PRODUCT_NAME}.app"
-  mv "$APP_TMP" "/Applications/${PRODUCT_NAME}.app"
+  bash "$ROOT_DIR/scripts/install-macos-app.sh" "$APP_DIR" /Applications
   echo "[flip] Installed /Applications/${PRODUCT_NAME}.app"
 fi
 

@@ -561,6 +561,19 @@ pub async fn cluster_rollback_patch_cmd(
 }
 
 #[tauri::command]
+pub fn cluster_persist_rollback_cmd(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    rollback_id: String,
+) -> Result<(), FlipErrorPayload> {
+    state
+        .cluster
+        .patches()
+        .persist_rollback_index(window.label(), &rollback_id)
+        .map_err(map_err)
+}
+
+#[tauri::command]
 pub fn cluster_list_rollbacks_cmd(
     window: tauri::WebviewWindow,
     state: State<'_, AppState>,

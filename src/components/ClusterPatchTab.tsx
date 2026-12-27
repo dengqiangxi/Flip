@@ -32,6 +32,7 @@ import {
   clusterListPendingVerifies,
   clusterListRemoteBackups,
   clusterListRollbacks,
+  clusterPersistRollback,
   clusterPreparePatch,
   clusterRestoreRemoteBackup,
   clusterRollbackPatch,
@@ -961,6 +962,13 @@ export const ClusterPatchTab: React.FC<ClusterPatchTabProps> = ({
                         ? t('cluster.patchRollbackSourceMem')
                         : t('cluster.patchRollbackSourceBak')}
                     </span>
+                    {!b.persisted && (
+                      <button type="button" className="btn-secondary btn-xs" onClick={() => {
+                        setPatchError(null);
+                        void clusterPersistRollback(b.rollbackId).then(refreshPostRunLists)
+                          .catch((err) => setPatchError(extractErr(err)));
+                      }}>{t('cluster.retryRollbackSave')}</button>
+                    )}
                     <span className="cell-sub">{formatBytes(b.totalBytes)}</span>
                     <span className="cell-sub">{b.createdAt.slice(11, 19)}</span>
                   </div>

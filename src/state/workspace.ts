@@ -77,15 +77,16 @@ export function replacePaneSession(
   targetPaneId: string,
   newSessionId: string,
   title: string,
+  pendingRemoteRestore?: PaneNode['pendingRemoteRestore'],
 ): SplitNode {
   if (node.kind === 'pane') {
     if (node.id !== targetPaneId) return node;
-    return { ...node, sessionId: newSessionId, title };
+    return { kind: 'pane', id: node.id, sessionId: newSessionId, title, pendingRemoteRestore };
   }
   return {
     ...node,
-    first: replacePaneSession(node.first, targetPaneId, newSessionId, title),
-    second: replacePaneSession(node.second, targetPaneId, newSessionId, title),
+    first: replacePaneSession(node.first, targetPaneId, newSessionId, title, pendingRemoteRestore),
+    second: replacePaneSession(node.second, targetPaneId, newSessionId, title, pendingRemoteRestore),
   };
 }
 
@@ -384,6 +385,10 @@ function stripNode(
         useMosh: false,
         tmuxRestore: node.pendingTmuxRestore,
       };
+    }
+    if (node.pendingRemoteRestore) {
+      const { hostId, quickConnect, useMosh } = node.pendingRemoteRestore;
+      return { kind: 'pane', hostId, quickConnect, useMosh };
     }
     const sess = sessions?.[node.sessionId];
     // Never persist ephemeral private sessions into workspace recovery JSON

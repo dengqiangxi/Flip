@@ -60,10 +60,8 @@ function VirtualizedFileListInner<T>(
     const el = containerRef.current;
     if (!el) return;
     const maxScroll = Math.max(0, items.length * rowHeight - viewportHeight);
-    if (el.scrollTop > maxScroll) {
-      el.scrollTop = 0;
-      setScrollTop(0);
-    }
+    if (el.scrollTop > maxScroll) el.scrollTop = 0;
+    setScrollTop(el.scrollTop);
   }, [items.length, rowHeight, viewportHeight]);
 
   const scrollToIndex = useCallback(

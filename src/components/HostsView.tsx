@@ -1,3 +1,4 @@
+import { VirtualizedFileList, type VirtualizedFileListHandle } from './VirtualizedFileList';
 import { ignoreRowKey } from '../lib/inputHygiene';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -1902,13 +1903,6 @@ export const HostsView: React.FC<HostsViewProps> = ({
     }
   };
 
-  useEffect(() => {
-    if (importOpen && !importPreview) {
-      void handleScanConfig();
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [importOpen]);
-
   const parseQuickForSave = (raw: string): { label: string; address: string; port: number; username: string } => {
     const cleaned = raw.trim().replace(/^ssh:\/\//, '');
     const at = cleaned.lastIndexOf('@');
@@ -2013,9 +2007,12 @@ export const HostsView: React.FC<HostsViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [selectedHost?.id, groups, hosts, sshKeys, identities]);
+  }, [selectedHost, groups, hosts, sshKeys, identities]);
 
   const hostRowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const hostListRef = useRef<VirtualizedFileListHandle>(null);
+  const pendingFocusId = useRef<string | null>(null);
+  const virtualizeHosts = listDensity === 'list' && filteredHosts.length > 80;
   const modalOpenersRef = useRef({ openEditGroupModal, openEditHostModal });
   modalOpenersRef.current = { openEditGroupModal, openEditHostModal };
 
@@ -2105,7 +2102,8 @@ export const HostsView: React.FC<HostsViewProps> = ({
             : (curIdx + delta + filteredHosts.length) % filteredHosts.length;
         const nextHost = filteredHosts[nextIdx];
         setSelectedHostId(nextHost.id);
-        hostRowRefs.current.get(nextHost.id)?.scrollIntoView({ block: 'nearest' });
+        if (virtualizeHosts) hostListRef.current?.scrollToIndex(nextIdx);
+        else hostRowRefs.current.get(nextHost.id)?.scrollIntoView({ block: 'nearest' });
       } else if (e.key === 'Enter' && selectedHost) {
         e.preventDefault();
         onConnectHost(selectedHost);
@@ -2115,6 +2113,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
     return () => window.removeEventListener('keydown', onKey);
   }, [
     viewMode,
+    virtualizeHosts,
     filteredHosts,
     selectedHost,
     selectedGroupObj,
@@ -2157,6 +2156,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 setImportPreview(null);
                 setImportResult(null);
                 setImportOpen(true);
+                void handleScanConfig();
               }}
             >
               {t('hosts.importConfig')}
@@ -3440,11 +3440,15 @@ export const HostsView: React.FC<HostsViewProps> = ({
           {filteredHosts.length === 0 ? (
             <div className="empty-state muted-text">{t('hosts.empty')}</div>
           ) : (
-            <div
+            <VirtualizedFileList
+              ref={hostListRef}
               className={`host-rows-list ${listDensity === 'cards' ? 'is-cards' : ''}`}
-              role="list"
-            >
-              {filteredHosts.map((h, hostIdx) => {
+              items={filteredHosts}
+              virtualizeThreshold={listDensity === 'cards' ? Infinity : 80}
+              rowHeight={56}
+              fallbackViewportHeight={560}
+              getKey={(h) => h.id}
+              renderRow={(h, hostIdx) => {
                 const env = inferHostEnv(h);
                 const isSel = selectedHost?.id === h.id;
                 const isChecked = checkedHostIds.has(h.id);
@@ -3457,10 +3461,17 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   <div
                     key={h.id}
                     ref={(el) => {
-                      if (el) hostRowRefs.current.set(h.id, el);
-                      else hostRowRefs.current.delete(h.id);
+                      if (el) {
+                        hostRowRefs.current.set(h.id, el);
+                        if (pendingFocusId.current === h.id) {
+                          pendingFocusId.current = null;
+                          el.focus({preventScroll: true});
+                        }
+                      } else hostRowRefs.current.delete(h.id);
                     }}
                     role="listitem"
+                    aria-posinset={hostIdx + 1}
+                    aria-setsize={filteredHosts.length}
                     tabIndex={isSel || (!selectedHost && hostIdx === 0) ? 0 : -1}
                     className={`host-row-item ${isSel ? 'is-selected' : ''} ${isChecked ? 'is-checked' : ''}`}
                     onPointerDown={(e) => startHostPointerDrag(e, h)}
@@ -3504,8 +3515,10 @@ export const HostsView: React.FC<HostsViewProps> = ({
                         const nextHost = filteredHosts[nextIdx];
                         setSelectedHostId(nextHost.id);
                         const nextEl = hostRowRefs.current.get(nextHost.id);
-                        nextEl?.focus();
-                        nextEl?.scrollIntoView({ block: 'nearest' });
+                        pendingFocusId.current = nextEl ? null : nextHost.id;
+                        if (virtualizeHosts) hostListRef.current?.scrollToIndex(nextIdx);
+                        nextEl?.focus({preventScroll: true});
+                        if (!virtualizeHosts) nextEl?.scrollIntoView({ block: 'nearest' });
                       } else if (e.key === 'Enter') {
                         e.preventDefault();
                         if (selectMode) {
@@ -3683,8 +3696,8 @@ export const HostsView: React.FC<HostsViewProps> = ({
                     </div>
                   </div>
                 );
-              })}
-            </div>
+              }}
+            />
           )}
         </div>
 

@@ -33,7 +33,7 @@
 
 ### 1. 原生 MCP AI 运维中心与人工可视审批闭环
 不同于看不见过程、缺乏凭据隔离与审批机制的无头 `ssh-mcp` 工具，**Flip** 让每一次 AI 远程操作都**可见、可控、可审计、可随时接管**：
-- **内置 35 个 MCP Tools、7 个 Resources、5 个运维 Prompts**（基于官方 `rmcp` SDK，支持 `stdio` 与仅限本地回环的 HTTP 传输）：
+- **内置 37 个 MCP Tools 和 2 个可选配置工具、7 个 Resources、5 个运维 Prompts**（基于官方 `rmcp` SDK，支持 `stdio` 与仅限本地回环的 HTTP 传输）：
   - 单机、知识库与会话能力：`connect_host`、`open_local_terminal`、`run_command`、`send_input`、`read_terminal_output`、`wait_for_session`（事件驱动只读等待 `prompt` / `idle` / `exit` / `status_change`，不占用全局执行并发槽且不注入字符，返回脱敏有界尾输出）、`get_host_stats`、`get_host_knowledge`（以及受独立 `knowledge:read` 权限保护的 `flip://knowledge/{hostId}` Resource）、`sftp_list/read/write/patch_file`、`start/stop_port_forward`、`search_command_history`、`read_session_log`。
   - 集群编排能力：`open_group_split`（按分组/标签过滤并自动分页多窗格分屏）、`broadcast_command`（并发 / 金丝雀 / 串行发布，支持可选 `execMode`：默认 `interactive_pty` 保持 Shell 状态兼容，另支持 `exec_only` / `auto`；头部保留截断、结构化 Lens 解析、四层结果完整性语义 `allComplete` / `allIdentical` / `consensus` / `truncatedHosts` / `unknownOutcomeHosts` 与 600s 统一 RPC 超时预算）、`get_group_stats`（多挂载点磁盘采样、无截断 `loadRatioPct`、可选 `sampleTrueCpu` 与默认关闭的 `onDemandConnect`，开启需 `sessions:write` 与 PROD 策略/审批）、`broadcast_sftp_patch`（统一经由 `ClusterPatchManager` 全节点预检、多差异变体 Diff 审批、隐藏 `.flip-bak.*` 备份、5 点完整性冲突检查、`verifyCommand` 失败与超时分离、安全回滚 `rollbackId` 与未知结果核查 `pendingVerifyIds`）。
 - **按主机/分组细粒度授权与纵深护栏**：
@@ -165,7 +165,7 @@ GUI 与 CLI 共用同一个 `flip` 二进制：入口在初始化 Tauri/AppKit �
 
 ### 从源码构建与打包（macOS）
 
-前置依赖：**macOS 13+**、**Rust stable（支持 edition 2024，`rustc 1.85+`）**、**Node.js 20+** 与 Xcode Command Line Tools。
+前置依赖：**macOS 13+**、**Rust stable（支持 edition 2024，`rustc 1.85+`）**、**Node.js 22.24.0** 与 Xcode Command Line Tools。
 
 ```bash
 git clone https://github.com/dengqiangxi/Flip.git
@@ -285,7 +285,7 @@ flip update verify --manifest latest.json --pubkey release.pub
 - [x] **v0.5.2 富文本输出卡片、跨会话实时命令块搜索与运维模板库**：纯 React Unified/Split Diff 查看器（`git diff` 第 17 类 Lens）、XSS 安全 Markdown 与离线严格模式 Mermaid 渲染器、跨标签/分屏/停机坪/画中画实时命令块搜索（`⌘K ?` / `⇧⌘F`），以及 8 个一键运维自定义 Lens 模板与实时预览
 - [x] **v0.6.0 远端 `tmux` 会话管理**：零 Daemon 远端 `tmux` 发现、新建、安全 `request_pty + exec` 接入、只读观察者（`-r -E`）、断开前存活核验优雅 Detach、双层 SSH + `tmux` 服务端/会话身份复验重连、工作区确认恢复、可继承主机配置以及统一防注入与隐私护栏
 - [x] **v0.6.1 终端交互打磨、行内幽灵建议、智能链接与内置图片/PDF 预览**：零干扰行内幽灵建议（`→` / `⌥→`、严格主机/本地/会话隔离与同目录 `exit 0` 优先、幽灵/手动/关闭三模式）、专职 `Tab` 路径补全浮窗（本地 & SSH 复用辅助 SFTP）与 `Ctrl+Space` 命令浮窗统一 `Enter` 补齐、上下文感知 macOS 终端键位（`⌥←/→`、`⌘←/→/⌫`、`⌘/⌥+↑/↓` 命令块跳跃、`⌥+Click` Prompt 边界安全移光标、全屏 TUI 自动透传）、`⌘+Click` 跨行/OSC 8 智能链接菜单、一键 SSH 临时回环端口转发、基于零拷贝窗口隔离 `flip-preview://` 协议的 ≤ 50 MiB 内置图片与 PDF 预览、GPU 微动效、早期 SSH 认证提示缓冲以及二进制 PTY 输出防崩溃加固
-- [ ] **v0.6.2+ `tmux` MCP 治理、OSC 兼容与跨平台**：受控强制审批 MCP `tmux_*` 工具、真机 `tmux` 多窗格 OSC 兼容验证、`tmux -CC` 原生标签/分屏映射、跨平台 E2EE 同步（Git / WebDAV / S3）、原生 FIDO2/SK 硬件直连签名、GSSAPI/Kerberos 与 Linux / Windows 适配
+- [ ] **v0.6.2+ `tmux` OSC 兼容与跨平台**：真机 `tmux` 多窗格 OSC 兼容验证、`tmux -CC` 原生标签/分屏映射、跨平台 E2EE 同步（Git / WebDAV / S3）、原生 FIDO2/SK 硬件直连签名、GSSAPI/Kerberos 与 Linux / Windows 适配
 
 ---
 

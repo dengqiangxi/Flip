@@ -186,6 +186,7 @@ impl SessionManager {
                     generation,
                     request,
                     ssh_handle,
+                    pool_lease,
                     connected_identity_hash,
                     chain_guard,
                     ..
@@ -197,9 +198,15 @@ impl SessionManager {
                         std::mem::replace(&mut *guard, Arc::clone(&fresh_cancel))
                     };
                     old_cancel.notify_waiters();
-                    let stale_handle = ssh_handle.lock().unwrap().take();
+                    let mut stale_handle = ssh_handle.lock().unwrap().take();
                     *connected_identity_hash.lock().unwrap() = None;
-                    if let Some(cg) = chain_guard.lock().unwrap().take() {
+                    if let Some(lease) = pool_lease.lock().unwrap().take() {
+                        // The previous generation closes its own channel. Other sessions
+                        // still own the pooled transport and any jump-host chain.
+                        lease.release_now();
+                        *chain_guard.lock().unwrap() = None;
+                        stale_handle = None;
+                    } else if let Some(cg) = chain_guard.lock().unwrap().take() {
                         cg.teardown_now();
                     }
                     invalidate_ssh_conn_epoch_and_aux_sftp(&rt);

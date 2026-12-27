@@ -62,6 +62,24 @@ describe('VirtualizedFileList', () => {
     expect(tailRows).toContain('file-9999.log');
   });
 
+  it('resyncs when the browser clamps the scroll position after filtering', () => {
+    const list = (count: number) => (
+      <VirtualizedFileList
+        items={Array.from({ length: count }, (_, index) => index)}
+        fallbackViewportHeight={300}
+        getKey={String}
+        renderRow={(index) => <div>row-{index}</div>}
+      />
+    );
+    const ui = render(list(500));
+    const el = ui.getByRole('list');
+    el.scrollTop = 14500;
+    fireEvent.scroll(el);
+    el.scrollTop = 0;
+    ui.rerender(list(100));
+    expect(ui.getByText('row-0')).toBeTruthy();
+  });
+
   it('renders small directories directly without virtualization spacers', () => {
     const items = Array.from({ length: 12 }, (_, i) => ({
       path: `/tmp/f-${i}`,

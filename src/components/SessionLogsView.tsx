@@ -200,6 +200,8 @@ const SplitPlaybackPane: React.FC<SplitPlaybackPaneProps> = ({
 }) => {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
+  const themeRef = useRef(theme);
+  themeRef.current = theme;
 
   useEffect(() => {
     const el = hostRef.current;
@@ -210,7 +212,7 @@ const SplitPlaybackPane: React.FC<SplitPlaybackPaneProps> = ({
       fontFamily: 'SF Mono, Menlo, Monaco, monospace',
       fontSize: 11.5,
       scrollback: 6000,
-      theme: buildXtermTheme(theme),
+      theme: buildXtermTheme(themeRef.current),
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
@@ -243,8 +245,7 @@ const SplitPlaybackPane: React.FC<SplitPlaybackPaneProps> = ({
       term.dispose();
       termRef.current = null;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [logId]);
+  }, [logId, onRegister]);
 
   useEffect(() => {
     if (termRef.current) {
@@ -378,6 +379,8 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
 
   const termHostRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
+  const themeRef = useRef(theme);
+  themeRef.current = theme;
   const playTimerRef = useRef<number | null>(null);
   const loadGenRef = useRef<number>(0);
 
@@ -407,7 +410,7 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
       fontFamily: 'SF Mono, Menlo, Monaco, monospace',
       fontSize: 12,
       scrollback: 10000,
-      theme: buildXtermTheme(theme),
+      theme: buildXtermTheme(themeRef.current),
     });
     term.open(host);
     termRef.current = term;
@@ -416,7 +419,6 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
       term.dispose();
       termRef.current = null;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isGroupMode]);
 
   useEffect(() => {

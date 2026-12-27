@@ -6,7 +6,7 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 cd "$work"
 mkdir -p scripts src-tauri src
-cp "$root/scripts/build-macos-release.sh" scripts/
+cp "$root/scripts/build-macos-release.sh" "$root/scripts/install-macos-app.sh" scripts/
 cp "$root/src-tauri/tauri.conf.json" src-tauri/
 export CARGO_TARGET_DIR="$work/target"
 cat > Cargo.toml <<'TOML'
@@ -40,3 +40,23 @@ verify_package() {
 
 verify_package
 verify_package --skip-cargo
+
+
+# A failed final move must restore the original app, without touching /Applications.
+mkdir -p applications bin
+bash scripts/install-macos-app.sh dist-release/Flip.app applications
+old_inode="$(stat -f %i applications/Flip.app)"
+cat >bin/mv <<'SH'
+#!/bin/bash
+if [[ "$1" == */new.app ]]; then exit 79; fi
+exec /bin/mv "$@"
+SH
+chmod +x bin/mv
+if PATH="$work/bin:$PATH" bash scripts/install-macos-app.sh dist-release/Flip.app applications; then
+  echo 'Expected simulated install failure' >&2
+  exit 1
+fi
+[[ "$(stat -f %i applications/Flip.app)" == "$old_inode" ]]
+codesign --verify --deep --strict applications/Flip.app
+bash scripts/install-macos-app.sh dist-release/Flip.app applications
+[[ "$(stat -f %i applications/Flip.app)" != "$old_inode" ]]

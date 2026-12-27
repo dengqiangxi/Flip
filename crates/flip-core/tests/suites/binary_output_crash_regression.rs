@@ -206,15 +206,41 @@ async fn local_pty_cat_real_png_does_not_crash_or_poison_session_locks() {
         }
     });
 
-    // Wait briefly for initial shell prompt
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    // Construct the marker in the shell: the typed command cannot satisfy this check via echo.
+    mgr.send_input(
+        &info.session_id,
+        b"printf '__FLIP_%s__\\n' READY\n".to_vec(),
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if String::from_utf8_lossy(&captured_tail.lock().unwrap()).contains("__FLIP_READY__") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("shell readiness marker");
 
-    // Run `cat <real png>` as its own command so OSC 133;C..D wraps the raw PNG output!
     let cmd = format!("cat '{}'\n", png_path.display());
     mgr.send_input(&info.session_id, cmd.into_bytes())
         .expect("send cat png command");
-
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let blocks = mgr.get_command_blocks(&info.session_id).unwrap();
+        if blocks
+            .iter()
+            .any(|b| b.command.contains("128x128@2x.png") && b.exit_code.is_some())
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "PNG command did not complete: {blocks:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     // Immediately exercise synchronous commands that lock `osc_tracker` (the exact Thread 0 crash path!)
     let _ = mgr
@@ -223,8 +249,11 @@ async fn local_pty_cat_real_png_does_not_crash_or_poison_session_locks() {
     let _ = mgr.list_sessions();
 
     // Immediately send follow-up interactive input (exact `send_terminal_input` crash path!)
-    mgr.send_input(&info.session_id, b"echo __FLIP_PNG_ALIVE__\n".to_vec())
-        .expect("follow-up send_input must succeed without poisoned mutex");
+    mgr.send_input(
+        &info.session_id,
+        b"printf '__FLIP_%s__\\n' PNG_ALIVE\n".to_vec(),
+    )
+    .expect("follow-up send_input must succeed without poisoned mutex");
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     let mut saw_alive = false;
