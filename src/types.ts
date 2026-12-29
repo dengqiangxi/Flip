@@ -2073,6 +2073,71 @@ export interface McpClientConfigSnippet {
   notes: string[];
 }
 
+export type McpClientInstallState =
+  | 'not_installed'
+  | 'not_configured'
+  | 'configured'
+  | 'outdated'
+  | 'parse_error';
+
+export interface McpClientInstallStatus {
+  client: 'claude' | 'cursor' | 'codex' | 'vscode' | 'antigravity' | string;
+  displayName: string;
+  configPath: string;
+  configExists: boolean;
+  clientDetected: boolean;
+  status: McpClientInstallState;
+  currentCommand?: string | null;
+  recommendedCommand: string;
+  canAutoApply: boolean;
+  warning?: string | null;
+}
+
+export interface McpClientConfigPreview {
+  client: string;
+  displayName: string;
+  configPath: string;
+  action: 'install' | 'update' | 'remove' | 'noop' | string;
+  changed: boolean;
+  fileExisted: boolean;
+  beforeContent: string;
+  afterContent: string;
+  unifiedDiff: string;
+  recommendedCommand: string;
+}
+
+export interface McpClientConfigApplyResult {
+  client: string;
+  configPath: string;
+  action: string;
+  applied: boolean;
+  changed: boolean;
+  backupPath?: string | null;
+  status: McpClientInstallStatus;
+}
+
+export interface McpHandshakeCheckItem {
+  id: string;
+  label: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface McpHandshakeReport {
+  ok: boolean;
+  serverEnabled: boolean;
+  serverRunning: boolean;
+  controlPort?: number | null;
+  controlPath: string;
+  serverVersion?: string | null;
+  serverPid?: number | null;
+  resolvedCommand: string;
+  commandExecutable: boolean;
+  latencyMs: number;
+  checks: McpHandshakeCheckItem[];
+  summary: string;
+}
+
 export interface McpServerRecord {
   id: string;
   name: string;
@@ -2503,6 +2568,8 @@ export interface AiExplainSelectionRequest {
   selection: string;
   question?: string | null;
   context?: AiContextInput;
+  availableMcpTools?: ExternalMcpToolFull[];
+  toolResults?: AiToolResultInput[];
   conversationHistory?: AiChatMessage[];
   profileId?: string | null;
   confirmationToken?: string | null;
@@ -2551,6 +2618,7 @@ export interface AiExplainSelectionResponse {
   suggestedCommand: string | null;
   isDangerous: boolean;
   dangerReason: string | null;
+  suggestedToolCalls?: AiSuggestedToolCall[];
   contextSummary: string;
   model: string;
   provider: string;
@@ -2939,6 +3007,57 @@ export interface ClusterTaskReport {
   outliers: string[];
   truncatedHosts: string[];
   unknownOutcomeHosts: string[];
+}
+
+export interface ClusterBaselineHostSnapshot {
+  targetKey: string;
+  hostId?: string | null;
+  hostLabel: string;
+  environment: EnvTag;
+  status: ClusterHostStatus;
+  complete: boolean;
+  truncated: boolean;
+}
+
+export interface ClusterBaselinePayload {
+  version: number;
+  capturedAt: string;
+  command: string;
+  structured: StructuredTable;
+  hosts: ClusterBaselineHostSnapshot[];
+}
+
+export interface ClusterBaselineMeta {
+  id: string;
+  name: string;
+  command: string;
+  lensKind: ClusterLensKind | string;
+  hostCount: number;
+  rowCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ClusterBaselineRecord {
+  id: string;
+  name: string;
+  command: string;
+  lensKind: ClusterLensKind | string;
+  hostCount: number;
+  rowCount: number;
+  payload: ClusterBaselinePayload;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ClusterBaselineSaveInput {
+  name: string;
+  command: string;
+  lensKind: ClusterLensKind | string;
+  hostCount: number;
+  rowCount: number;
+  privateTask: boolean;
+  payload: ClusterBaselinePayload;
 }
 
 export interface ClusterTaskProgressEvent {

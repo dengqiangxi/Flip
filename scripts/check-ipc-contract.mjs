@@ -375,6 +375,13 @@ const DTO_PAIRS = [
   { rust: 'SftpBookmark', ts: 'SftpBookmark' },
   { rust: 'TerminalSettings', ts: 'TerminalSettings' },
   { rust: 'SftpSettings', ts: 'SftpSettings' },
+  { rust: 'McpClientInstallStatus', ts: 'McpClientInstallStatus' },
+  { rust: 'McpClientConfigPreview', ts: 'McpClientConfigPreview' },
+  { rust: 'McpClientConfigApplyResult', ts: 'McpClientConfigApplyResult' },
+  { rust: 'McpHandshakeReport', ts: 'McpHandshakeReport' },
+  { rust: 'ClusterBaselineMeta', ts: 'ClusterBaselineMeta' },
+  { rust: 'ClusterBaselineRecord', ts: 'ClusterBaselineRecord' },
+  { rust: 'ClusterBaselineSaveInput', ts: 'ClusterBaselineSaveInput' },
 ];
 
 for (const pair of DTO_PAIRS) {

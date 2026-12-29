@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { X } from 'lucide-react';
+import { CheckCircle2, RefreshCw, ShieldCheck, Wrench, X, XCircle } from 'lucide-react';
 import {
   ALL_MCP_SCOPES,
   type AppSettings,
@@ -7,9 +7,13 @@ import {
   type GroupRecord,
   type HostRecord,
   type McpAuditLogRecord,
+  type McpClientConfigPreview,
   type McpClientConfigSnippet,
+  type McpClientInstallState,
+  type McpClientInstallStatus,
   type McpClientPolicyPatch,
   type McpClientRecord,
+  type McpHandshakeReport,
   type McpServerHealthReport,
   type McpServerRecord,
   type McpServerRuntimeStatus,
@@ -17,6 +21,12 @@ import {
   type ProdAccessPolicy,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
+import {
+  MCP_POLICY_PRESETS,
+  buildPolicyPatchFromPreset,
+  detectMatchingMcpPreset,
+  type McpPolicyPreset,
+} from '../lib/mcpPresets';
 import { FormField, InlineBanner, SettingRow, Switch } from './ui/Controls';
 import {
   clipboardWriteText,
@@ -24,6 +34,7 @@ import {
   listGroups,
   listHosts,
   listSecretNames,
+  mcpApplyClientConfig,
   mcpClearAuditLogs,
   mcpDeleteServer,
   mcpExportServersJson,
@@ -31,11 +42,14 @@ import {
   mcpGetStatus,
   mcpHealthCheckServer,
   mcpImportServersJson,
+  mcpInspectClientConfigs,
   mcpListAuditLogs,
   mcpListClients,
   mcpListServers,
+  mcpPreviewClientConfigApply,
   mcpRevokeClient,
   mcpSaveServer,
+  mcpTestHandshake,
   mcpUpdateClientPolicy,
   mcpUpdateClientScopes,
   setNamedSecret,
@@ -103,6 +117,29 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
   const [hosts, setHosts] = useState<HostRecord[]>([]);
   const [groups, setGroups] = useState<GroupRecord[]>([]);
   const [expandedPolicyClientId, setExpandedPolicyClientId] = useState<string | null>(null);
+  const [clientConfigs, setClientConfigs] = useState<McpClientInstallStatus[]>([]);
+  const [inspectingConfigs, setInspectingConfigs] = useState(false);
+  const [configPreview, setConfigPreview] = useState<{
+    preview: McpClientConfigPreview;
+    remove: boolean;
+  } | null>(null);
+  const [applyingConfigClient, setApplyingConfigClient] = useState<string | null>(null);
+  const [showManualSnippet, setShowManualSnippet] = useState(false);
+  const [handshakeReport, setHandshakeReport] = useState<McpHandshakeReport | null>(null);
+  const [testingHandshake, setTestingHandshake] = useState(false);
+  const [applyingPresetClientId, setApplyingPresetClientId] = useState<string | null>(null);
+
+  const refreshClientConfigs = useCallback(async () => {
+    setInspectingConfigs(true);
+    try {
+      const cfgs = await mcpInspectClientConfigs();
+      setClientConfigs(cfgs);
+    } catch {
+      // Ignore inspection errors in mock/unit environments without fs access
+    } finally {
+      setInspectingConfigs(false);
+    }
+  }, []);
 
   const refreshAll = useCallback(async () => {
     try {
@@ -125,7 +162,8 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
     } catch (e) {
       setErr((e as FlipErrorPayload)?.detail || String(e));
     }
-  }, []);
+    void refreshClientConfigs();
+  }, [refreshClientConfigs]);
 
   useEffect(() => {
     void refreshAll();
@@ -144,6 +182,81 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
       mcp: { ...mcp, ...patch },
     });
     void mcpGetStatus().then(setStatus);
+  };
+
+  const handleRunHandshakeTest = async () => {
+    setErr(null);
+    setTestingHandshake(true);
+    try {
+      const rep = await mcpTestHandshake();
+      setHandshakeReport(rep);
+    } catch (e) {
+      setErr((e as FlipErrorPayload)?.detail || String(e));
+    } finally {
+      setTestingHandshake(false);
+    }
+  };
+
+  const handlePreviewClientConfig = async (client: string, remove: boolean) => {
+    setErr(null);
+    setMsg(null);
+    setApplyingConfigClient(client);
+    try {
+      const preview = await mcpPreviewClientConfigApply(client, remove);
+      setConfigPreview({ preview, remove });
+    } catch (e) {
+      setErr((e as FlipErrorPayload)?.detail || String(e));
+    } finally {
+      setApplyingConfigClient(null);
+    }
+  };
+
+  const handleConfirmApplyClientConfig = async () => {
+    if (!configPreview) return;
+    const { preview, remove } = configPreview;
+    setErr(null);
+    setMsg(null);
+    setApplyingConfigClient(preview.client);
+    try {
+      const res = await mcpApplyClientConfig(preview.client, remove);
+      setConfigPreview(null);
+      if (res.backupPath) {
+        setMsg(`${preview.displayName}: ${t('mcp.clientBackupCreated')} ${res.backupPath}`);
+      } else if (res.applied) {
+        setMsg(`${preview.displayName}: ${res.action} (${res.configPath})`);
+      } else {
+        setMsg(`${preview.displayName}: ${t('mcp.clientDiffNoChange')}`);
+      }
+      await refreshClientConfigs();
+    } catch (e) {
+      setErr((e as FlipErrorPayload)?.detail || String(e));
+    } finally {
+      setApplyingConfigClient(null);
+    }
+  };
+
+  const handleApplyClientPreset = async (client: McpClientRecord, preset: McpPolicyPreset) => {
+    setErr(null);
+    setMsg(null);
+    setApplyingPresetClientId(client.id);
+    let scopesUpdated = false;
+    try {
+      await mcpUpdateClientScopes(client.id, [...preset.scopes]);
+      scopesUpdated = true;
+      await mcpUpdateClientPolicy(
+        client.id,
+        buildPolicyPatchFromPreset(preset, Boolean(client.policyCorrupted)),
+      );
+      setMsg(`${client.clientName}: ${t('mcp.presetAppliedMsg')} (${t(preset.nameKey)})`);
+      await refreshAll();
+    } catch (e) {
+      setErr((e as FlipErrorPayload)?.detail || String(e));
+      if (scopesUpdated) {
+        await refreshAll();
+      }
+    } finally {
+      setApplyingPresetClientId(null);
+    }
   };
 
   const handleToggleClientScope = async (client: McpClientRecord, scope: string) => {
@@ -473,40 +586,257 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
         )}
       </div>
 
-      {/* Client Config Generator */}
+      {/* One-Click Client Auto-Config & Live Handshake Self-Test */}
       <div className="info-card form-grid">
         <div className="info-kv">
-          <strong>{t('mcp.configSnippetTitle')}</strong>
-          <div className="page-header-actions">
-            {(['claude', 'cursor', 'codex', 'vscode', 'antigravity'] as const).map((c) => (
-              <button
-                key={c}
-                type="button"
-                className={`btn-xs ${snippetClient === c ? 'btn-primary' : 'btn-secondary'}`}
-                onClick={() => setSnippetClient(c)}
-              >
-                {c}
-              </button>
-            ))}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <Wrench size={14} aria-hidden="true" />
+            <strong>{t('mcp.autoConfigTitle')}</strong>
+          </div>
+          <div className="page-header-actions" style={{ gap: 6 }}>
+            <button
+              type="button"
+              className="btn-ghost btn-xs"
+              disabled={inspectingConfigs}
+              onClick={() => void refreshClientConfigs()}
+            >
+              <RefreshCw size={11} aria-hidden="true" /> {t('mcp.refresh')}
+            </button>
+            <button
+              type="button"
+              className="btn-primary btn-xs"
+              disabled={testingHandshake}
+              onClick={() => void handleRunHandshakeTest()}
+            >
+              <ShieldCheck size={12} aria-hidden="true" />{' '}
+              {testingHandshake ? t('mcp.handshakeTesting') : t('mcp.handshakeTestBtn')}
+            </button>
           </div>
         </div>
-        {snippet && (
-          <>
-            <div className="muted-text mono-xs">Target: {snippet.targetFileHint}</div>
-            <pre className="snippet-preview-lg mono-xs">{snippet.snippet}</pre>
-            <div>
+        <p className="muted-text" style={{ margin: 0, fontSize: 11.5 }}>
+          {t('mcp.autoConfigDesc')}
+        </p>
+
+        {handshakeReport && (
+          <div
+            className="mcp-status-box"
+            role="status"
+            aria-live="polite"
+            style={{
+              borderColor: handshakeReport.ok
+                ? 'color-mix(in srgb, var(--ui-ok, #22c55e) 45%, var(--ui-border))'
+                : 'color-mix(in srgb, var(--ui-danger) 45%, var(--ui-border))',
+            }}
+          >
+            <div className="info-kv">
+              <strong className={handshakeReport.ok ? 'text-ok' : 'text-danger'}>
+                {handshakeReport.ok ? t('mcp.handshakePass') : t('mcp.handshakeFail')}
+              </strong>
+              <span className="muted-text mono-xs">{handshakeReport.latencyMs}ms</span>
+            </div>
+            <div className="muted-text" style={{ fontSize: 11.5 }}>
+              {handshakeReport.summary}
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 4 }}>
+              {handshakeReport.checks.map((chk) => (
+                <div
+                  key={chk.id}
+                  style={{ display: 'flex', alignItems: 'flex-start', gap: 6, fontSize: 11.5 }}
+                >
+                  {chk.ok ? (
+                    <CheckCircle2
+                      size={13}
+                      className="text-ok"
+                      style={{ flexShrink: 0, marginTop: 2 }}
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <XCircle
+                      size={13}
+                      className="text-danger"
+                      style={{ flexShrink: 0, marginTop: 2 }}
+                      aria-hidden="true"
+                    />
+                  )}
+                  <div>
+                    <strong>{chk.label}:</strong>{' '}
+                    <span className="muted-text">{chk.detail}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {clientConfigs.length > 0 && (
+          <div className="form-grid" style={{ gap: 6 }}>
+            {clientConfigs.map((item) => {
+              const statusMeta = (st: McpClientInstallState): { label: string; cls: string } => {
+                switch (st) {
+                  case 'configured':
+                    return { label: t('mcp.clientStatusConfigured'), cls: 'text-ok' };
+                  case 'outdated':
+                    return { label: t('mcp.clientStatusOutdated'), cls: 'text-warn' };
+                  case 'not_configured':
+                    return { label: t('mcp.clientStatusNotConfigured'), cls: '' };
+                  case 'parse_error':
+                    return { label: t('mcp.clientStatusParseError'), cls: 'text-danger' };
+                  default:
+                    return { label: t('mcp.clientStatusNotInstalled'), cls: 'muted-text' };
+                }
+              };
+              const meta = statusMeta(item.status);
+              const busyRow = applyingConfigClient === item.client;
+              return (
+                <div key={item.client} className="mcp-client-card" style={{ gap: 4 }}>
+                  <div className="info-kv">
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <strong>{item.displayName}</strong>
+                      <span className={`mini-tag ${meta.cls}`}>{meta.label}</span>
+                    </div>
+                    <div className="page-header-actions" style={{ gap: 4 }}>
+                      {item.status !== 'configured' && (
+                        <button
+                          type="button"
+                          className="btn-primary btn-xs"
+                          disabled={!item.canAutoApply || busyRow}
+                          onClick={() => void handlePreviewClientConfig(item.client, false)}
+                        >
+                          {item.status === 'outdated'
+                            ? t('mcp.clientPreviewUpdate')
+                            : t('mcp.clientPreviewInstall')}
+                        </button>
+                      )}
+                      {(item.status === 'configured' || item.status === 'outdated') && (
+                        <button
+                          type="button"
+                          className="btn-ghost btn-xs text-danger"
+                          disabled={!item.canAutoApply || busyRow}
+                          onClick={() => void handlePreviewClientConfig(item.client, true)}
+                        >
+                          {t('mcp.clientPreviewRemove')}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="muted-text mono-xs" style={{ wordBreak: 'break-all' }}>
+                    {item.configPath}
+                  </div>
+                  {item.warning && (
+                    <div
+                      className={item.status === 'parse_error' ? 'text-danger' : 'text-warn'}
+                      style={{ fontSize: 11 }}
+                    >
+                      {item.warning}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {configPreview && (
+          <div
+            className="mcp-status-box"
+            style={{
+              borderColor: 'color-mix(in srgb, var(--ui-accent) 45%, var(--ui-border))',
+              gap: 6,
+            }}
+          >
+            <div className="info-kv">
+              <strong>
+                {t('mcp.clientDiffTitle')} · {configPreview.preview.displayName}
+              </strong>
+              <span className="mini-tag">{configPreview.preview.action}</span>
+            </div>
+            <div className="muted-text mono-xs" style={{ wordBreak: 'break-all' }}>
+              {configPreview.preview.configPath}
+            </div>
+            {configPreview.preview.changed ? (
+              <pre
+                className="snippet-preview-lg mono-xs"
+                style={{ maxHeight: 220, overflow: 'auto', margin: 0 }}
+              >
+                {configPreview.preview.unifiedDiff || configPreview.preview.afterContent}
+              </pre>
+            ) : (
+              <div className="muted-text" style={{ fontSize: 11.5 }}>
+                {t('mcp.clientDiffNoChange')}
+              </div>
+            )}
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
               <button
                 type="button"
-                className="btn-secondary btn-xs"
-                onClick={() => {
-                  void clipboardWriteText(snippet.snippet);
-                  setMsg(`Copied ${snippet.client} MCP config snippet.`);
-                }}
+                className="btn-ghost btn-xs"
+                onClick={() => setConfigPreview(null)}
               >
-                {t('mcp.copySnippet')}
+                {t('auth.cancel')}
               </button>
+              {configPreview.preview.changed && (
+                <button
+                  type="button"
+                  className={configPreview.remove ? 'btn-danger btn-xs' : 'btn-primary btn-xs'}
+                  disabled={Boolean(applyingConfigClient)}
+                  onClick={() => void handleConfirmApplyClientConfig()}
+                >
+                  {configPreview.remove
+                    ? t('mcp.clientRemoveConfirm')
+                    : t('mcp.clientApplyConfirm')}
+                </button>
+              )}
             </div>
-          </>
+          </div>
+        )}
+
+        <div>
+          <button
+            type="button"
+            className="btn-ghost btn-xs"
+            aria-expanded={showManualSnippet}
+            onClick={() => setShowManualSnippet((v) => !v)}
+          >
+            {showManualSnippet ? '▾ ' : '▸ '}
+            {t('mcp.clientManualSnippetToggle')}
+          </button>
+        </div>
+
+        {showManualSnippet && (
+          <div className="form-grid" style={{ gap: 6 }}>
+            <div className="info-kv">
+              <strong style={{ fontSize: 12 }}>{t('mcp.configSnippetTitle')}</strong>
+              <div className="page-header-actions">
+                {(['claude', 'cursor', 'codex', 'vscode', 'antigravity'] as const).map((c) => (
+                  <button
+                    key={c}
+                    type="button"
+                    className={`btn-xs ${snippetClient === c ? 'btn-primary' : 'btn-secondary'}`}
+                    onClick={() => setSnippetClient(c)}
+                  >
+                    {c}
+                  </button>
+                ))}
+              </div>
+            </div>
+            {snippet && (
+              <>
+                <div className="muted-text mono-xs">Target: {snippet.targetFileHint}</div>
+                <pre className="snippet-preview-lg mono-xs">{snippet.snippet}</pre>
+                <div>
+                  <button
+                    type="button"
+                    className="btn-secondary btn-xs"
+                    onClick={() => {
+                      void clipboardWriteText(snippet.snippet);
+                      setMsg(`Copied ${snippet.client} MCP config snippet.`);
+                    }}
+                  >
+                    {t('mcp.copySnippet')}
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
         )}
       </div>
 
@@ -529,6 +859,24 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
           <div className="form-grid">
             {clients.map((cl) => {
               const revoked = Boolean(cl.revokedAt);
+              const matchedPresetId = !revoked
+                ? detectMatchingMcpPreset({
+                    scopes: cl.scopes,
+                    prodAccess: cl.policy?.prodAccess,
+                    targetScopeMode: cl.policy?.targetScopeMode,
+                    allowLocalSessions: cl.policy?.allowLocalSessions,
+                    hasAutoApprove:
+                      (cl.policy?.autoApproveGroupIds?.length ?? 0) +
+                        (cl.policy?.autoApproveHostIds?.length ?? 0) >
+                      0,
+                    hasOverridesOrDenies:
+                      (cl.policy?.deniedGroupIds?.length ?? 0) +
+                        (cl.policy?.deniedHostIds?.length ?? 0) +
+                        Object.keys(cl.policy?.groupOverrides ?? {}).length +
+                        Object.keys(cl.policy?.hostOverrides ?? {}).length >
+                      0,
+                  })
+                : null;
               return (
                 <div key={cl.id} className="mcp-client-card">
                   <div className="info-kv">
@@ -591,6 +939,29 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
                           </button>
                         </InlineBanner>
                       )}
+                      <div className="info-kv" style={{ marginTop: 6, marginBottom: 4 }}>
+                        <span className="muted-text" style={{ fontSize: 11.5 }}>
+                          {t('mcp.presetsLabel')}
+                        </span>
+                        <div className="page-header-actions" style={{ gap: 4, flexWrap: 'wrap' }}>
+                          {MCP_POLICY_PRESETS.map((preset) => {
+                            const active = matchedPresetId === preset.id;
+                            return (
+                              <button
+                                key={preset.id}
+                                type="button"
+                                className={`btn-xs ${active ? 'btn-primary' : 'btn-secondary'}`}
+                                aria-pressed={active}
+                                disabled={applyingPresetClientId === cl.id}
+                                title={t(preset.descKey)}
+                                onClick={() => void handleApplyClientPreset(cl, preset)}
+                              >
+                                {t(preset.nameKey)}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
                       <div className="info-kv" style={{ marginTop: 6, marginBottom: 6 }}>
                         <span className="muted-text" style={{ fontSize: 11.5 }}>
                           {t('mcp.prodPolicyLabel')}

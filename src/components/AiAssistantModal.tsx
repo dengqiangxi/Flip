@@ -35,13 +35,17 @@ import { IconButton } from './ui/Controls';
 import {
   aiExplainSelection,
   aiGenerateCommand,
+  aiListBuiltinTools,
   aiPreviewOutbound,
+  aiRunBuiltinTool,
   clipboardWriteText,
   mcpCallExternalTool,
   mcpListExternalTools,
   onAiStreamDelta,
 } from '../lib/ipc';
 import { SafeMarkdownView } from './SafeMarkdownView';
+
+const FLIP_BUILTIN_AI_TOOL_SERVER_ID = '__flip_local__';
 
 function detectLocalOsName(): string {
   if (typeof navigator === 'undefined') return 'POSIX';
@@ -116,7 +120,10 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
   const [previewKeepManual, setPreviewKeepManual] = useState(false);
   const [previewBusy, setPreviewBusy] = useState(false);
 
-  // External MCP tool discovery & human-approved execution state
+  // External MCP & Flip built-in read-only tool discovery & human-approved execution state
+  const [builtinTools, setBuiltinTools] = useState<ExternalMcpToolFull[]>([]);
+  const [builtinToolsLoaded, setBuiltinToolsLoaded] = useState(false);
+  const [enableBuiltinTools, setEnableBuiltinTools] = useState(true);
   const [availableTools, setAvailableTools] = useState<ExternalMcpToolFull[]>([]);
   const [loadingTools, setLoadingTools] = useState(false);
   const [runningToolKey, setRunningToolKey] = useState<string | null>(null);
@@ -125,11 +132,28 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
   const promptRef = useRef<HTMLTextAreaElement | null>(null);
   const wasOpenRef = useRef(false);
   const autoPreviewedHandoffRef = useRef<FaultHandoffBundle | null>(null);
+  const prevSessionIdRef = useRef<string | null>(activeSession?.sessionId ?? null);
+  const previewBoundRequestRef = useRef<{
+    tools: ExternalMcpToolFull[];
+    toolOutputs: ExternalMcpToolCallResult[];
+    conversationHistory: AiChatMessage[];
+  } | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const handoffCopyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      if (handoffCopyTimerRef.current !== null) window.clearTimeout(handoffCopyTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     if (!open) {
       wasOpenRef.current = false;
       autoPreviewedHandoffRef.current = null;
+      previewBoundRequestRef.current = null;
+      setToolOutputs([]);
       return;
     }
     if (wasOpenRef.current) return;
@@ -141,6 +165,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
     setPreviewData(null);
     setPreviewDraft('');
     setPreviewKeepManual(false);
+    previewBoundRequestRef.current = null;
     if (initialHandoff) {
       setActiveHandoff(initialHandoff);
       setSelection(initialHandoff.contextText);
@@ -170,6 +195,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
     setPreviewData(null);
     setPreviewDraft('');
     setPreviewKeepManual(false);
+    previewBoundRequestRef.current = null;
     setActiveHandoff(initialHandoff);
     setSelection(initialHandoff.contextText);
     setQuestion(initialHandoff.suggestedQuestion);
@@ -177,6 +203,46 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
     setMode('explain');
     onConsumeInitialHandoff?.();
   }, [open, initialHandoff, activeHandoff, onConsumeInitialHandoff]);
+
+  // Clear collected local/MCP evidence & session-scoped responses whenever the active session switches
+  const activeSessionId = activeSession?.sessionId ?? null;
+  useEffect(() => {
+    if (prevSessionIdRef.current !== activeSessionId) {
+      prevSessionIdRef.current = activeSessionId;
+      setToolOutputs([]);
+      setPreviewData(null);
+      setPreviewDraft('');
+      setPreviewKeepManual(false);
+      previewBoundRequestRef.current = null;
+      setGenResp(null);
+      setExplainResp(null);
+    }
+  }, [activeSessionId]);
+
+  useEffect(() => {
+    if (!open || !aiEnabled) {
+      setBuiltinToolsLoaded(false);
+      return;
+    }
+    let cancelled = false;
+    setBuiltinToolsLoaded(false);
+    void aiListBuiltinTools()
+      .then((list) => {
+        if (!cancelled) {
+          setBuiltinTools(list);
+          setBuiltinToolsLoaded(true);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setBuiltinTools([]);
+          setBuiltinToolsLoaded(true);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, aiEnabled]);
 
   const refreshMcpTools = useCallback(async () => {
     if (!aiEnabled || !mcpBridgeEnabled) {
@@ -246,6 +312,32 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
     };
   }, [activeSession, activeHostLabel, activeHandoff, includeCwd, includeHost, settings.appearance.language]);
 
+  const applicableBuiltinTools = useMemo(() => {
+    if (!enableBuiltinTools || contextPayload.privateSession) return [];
+    return builtinTools.filter((tool) => {
+      if (tool.toolName === 'get_host_stats') {
+        return activeSession?.kind === 'ssh' && activeSession.state === 'running';
+      }
+      if (tool.toolName === 'get_host_knowledge') {
+        return Boolean(activeSession?.hostId);
+      }
+      if (tool.toolName === 'sftp_read_file') {
+        return Boolean(
+          activeSession && (activeSession.kind !== 'ssh' || activeSession.state === 'running'),
+        );
+      }
+      if (tool.toolName === 'read_recent_command_blocks') {
+        return Boolean(activeSession);
+      }
+      return true;
+    });
+  }, [enableBuiltinTools, contextPayload.privateSession, builtinTools, activeSession]);
+
+  const effectiveTools = useMemo<ExternalMcpToolFull[]>(() => {
+    const ext = mcpBridgeEnabled ? availableTools : [];
+    return [...applicableBuiltinTools, ...ext];
+  }, [applicableBuiltinTools, mcpBridgeEnabled, availableTools]);
+
   const contextPreviewChips = useMemo(() => {
     const chips: string[] = [];
     if (contextPayload.os) chips.push(`OS=${contextPayload.os}`);
@@ -253,15 +345,28 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
     if (contextPayload.sessionKind) chips.push(`session=${contextPayload.sessionKind}`);
     if (contextPayload.hostLabel) chips.push(`host=${contextPayload.hostLabel}`);
     if (contextPayload.cwd) chips.push(`cwd=${contextPayload.cwd}`);
+    if (applicableBuiltinTools.length > 0) {
+      chips.push(`localTools=${applicableBuiltinTools.length}`);
+    }
     if (contextPayload.privateSession) chips.push(t('ai.privateSessionBadge'));
     return chips;
-  }, [contextPayload, t]);
+  }, [contextPayload, applicableBuiltinTools.length, t]);
 
   useEffect(() => {
     setPreviewData(null);
     setPreviewDraft('');
     setPreviewKeepManual(false);
-  }, [prompt, selection, question, toolOutputs, includeCwd, includeHost, selectedProfileId]);
+    previewBoundRequestRef.current = null;
+  }, [
+    prompt,
+    selection,
+    question,
+    toolOutputs,
+    includeCwd,
+    includeHost,
+    enableBuiltinTools,
+    selectedProfileId,
+  ]);
 
   const activeProfileObj = useMemo(
     () => (selectedProfileId ? aiProfiles.find((p) => p.id === selectedProfileId) ?? null : null),
@@ -274,11 +379,15 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
   useEffect(() => {
     if (!open || !aiEnabled || !activeHandoff) return;
     if (autoPreviewedHandoffRef.current === activeHandoff) return;
+    if (enableBuiltinTools && !contextPayload.privateSession && !builtinToolsLoaded) {
+      return;
+    }
     if (selection !== activeHandoff.contextText || question !== activeHandoff.suggestedQuestion) {
       return;
     }
     autoPreviewedHandoffRef.current = activeHandoff;
     let cancelled = false;
+    const snapTools = effectiveTools;
     setPreviewBusy(true);
     setError(null);
     void aiPreviewOutbound({
@@ -287,6 +396,8 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
         selection: activeHandoff.contextText.trim(),
         question: activeHandoff.suggestedQuestion.trim() || null,
         context: contextPayload,
+        availableMcpTools: snapTools,
+        toolResults: [],
         profileId: selectedProfileId,
       },
       editedUserMessage: null,
@@ -294,6 +405,11 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
     })
       .then((resp) => {
         if (cancelled) return;
+        previewBoundRequestRef.current = {
+          tools: snapTools,
+          toolOutputs: [],
+          conversationHistory: [],
+        };
         setPreviewData(resp);
         setPreviewDraft(resp.userMessage);
       })
@@ -307,7 +423,18 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [open, aiEnabled, activeHandoff, selection, question, contextPayload, selectedProfileId]);
+  }, [
+    open,
+    aiEnabled,
+    activeHandoff,
+    selection,
+    question,
+    contextPayload,
+    effectiveTools,
+    enableBuiltinTools,
+    builtinToolsLoaded,
+    selectedProfileId,
+  ]);
 
   const buildAttachedToolResults = (
     outputs?: ExternalMcpToolCallResult[],
@@ -334,7 +461,11 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
     if (targetMode === 'explain' && !selection.trim()) return;
     setPreviewBusy(true);
     setError(null);
+    const snapTools = effectiveTools;
+    const snapOutputs = opts?.withToolOutputs ?? toolOutputs;
+    const snapHistory = conversationHistory;
     try {
+      const attached = buildAttachedToolResults(snapOutputs);
       const resp =
         targetMode === 'generate'
           ? await aiPreviewOutbound({
@@ -342,9 +473,9 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
               request: {
                 prompt: prompt.trim(),
                 context: contextPayload,
-                availableMcpTools: mcpBridgeEnabled ? availableTools : [],
-                toolResults: buildAttachedToolResults(opts?.withToolOutputs ?? toolOutputs),
-                conversationHistory,
+                availableMcpTools: snapTools,
+                toolResults: attached,
+                conversationHistory: snapHistory,
                 profileId: selectedProfileId,
               },
               editedUserMessage: opts?.editedUserMessage ?? null,
@@ -356,12 +487,19 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                 selection: selection.trim(),
                 question: question.trim() || null,
                 context: contextPayload,
-                conversationHistory,
+                availableMcpTools: snapTools,
+                toolResults: attached,
+                conversationHistory: snapHistory,
                 profileId: selectedProfileId,
               },
               editedUserMessage: opts?.editedUserMessage ?? null,
               keepManualEdit: Boolean(opts?.keepManualEdit),
             });
+      previewBoundRequestRef.current = {
+        tools: snapTools,
+        toolOutputs: snapOutputs,
+        conversationHistory: snapHistory,
+      };
       setPreviewData(resp);
       setPreviewDraft(resp.userMessage);
     } catch (e) {
@@ -382,14 +520,16 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
     setStreamPreview('');
     setError(null);
     setCopiedFlag(false);
+    const bound = previewBoundRequestRef.current;
+    const boundOutputs = bound?.toolOutputs ?? withToolOutputs;
     try {
-      const attachedResults = buildAttachedToolResults(withToolOutputs);
+      const attachedResults = buildAttachedToolResults(boundOutputs);
       const res = await aiGenerateCommand({
         prompt: p,
         context: contextPayload,
-        availableMcpTools: mcpBridgeEnabled ? availableTools : [],
+        availableMcpTools: bound?.tools ?? effectiveTools,
         toolResults: attachedResults,
-        conversationHistory,
+        conversationHistory: bound?.conversationHistory ?? conversationHistory,
         profileId: selectedProfileId,
         confirmationToken,
         expectedPayloadSha256,
@@ -407,7 +547,8 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
       setPreviewData(null);
       setPreviewDraft('');
       setPreviewKeepManual(false);
-      if (!withToolOutputs) {
+      previewBoundRequestRef.current = null;
+      if (!boundOutputs || boundOutputs.length === 0) {
         setToolOutputs([]);
       }
     } catch (e) {
@@ -419,6 +560,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
   };
 
   const handleConfirmedExplain = async (
+    withToolOutputs: ExternalMcpToolCallResult[] | undefined,
     confirmationToken: string,
     expectedPayloadSha256: string,
   ) => {
@@ -428,13 +570,17 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
     setStreamPreview('');
     setError(null);
     setCopiedFlag(false);
+    const bound = previewBoundRequestRef.current;
     try {
       const q = question.trim() || null;
+      const attachedResults = buildAttachedToolResults(bound?.toolOutputs ?? withToolOutputs);
       const res = await aiExplainSelection({
         selection: sel,
         question: q,
         context: contextPayload,
-        conversationHistory,
+        availableMcpTools: bound?.tools ?? effectiveTools,
+        toolResults: attachedResults,
+        conversationHistory: bound?.conversationHistory ?? conversationHistory,
         profileId: selectedProfileId,
         confirmationToken,
         expectedPayloadSha256,
@@ -448,6 +594,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
       setPreviewData(null);
       setPreviewDraft('');
       setPreviewKeepManual(false);
+      previewBoundRequestRef.current = null;
     } catch (e) {
       setError((e as FlipErrorPayload)?.detail || String(e));
     } finally {
@@ -462,7 +609,13 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
       await clipboardWriteText(activeHandoff.markdown);
       setError(null);
       setHandoffCopiedFlag(true);
-      window.setTimeout(() => setHandoffCopiedFlag(false), 1600);
+      if (handoffCopyTimerRef.current !== null) {
+        window.clearTimeout(handoffCopyTimerRef.current);
+      }
+      handoffCopyTimerRef.current = window.setTimeout(() => {
+        handoffCopyTimerRef.current = null;
+        setHandoffCopiedFlag(false);
+      }, 1600);
     } catch (e) {
       setHandoffCopiedFlag(false);
       setError(
@@ -481,17 +634,37 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
     setRunningToolKey(key);
     setError(null);
     try {
-      const result = await mcpCallExternalTool(
-        call.serverId,
-        call.toolName,
-        call.arguments ?? {},
-      );
-      setToolOutputs((prev) => [...prev, result]);
+      const result =
+        call.serverId === FLIP_BUILTIN_AI_TOOL_SERVER_ID
+          ? await aiRunBuiltinTool({
+              sessionId: activeSession?.sessionId ?? null,
+              hostId: activeSession?.hostId ?? null,
+              toolName: call.toolName,
+              args: call.arguments ?? {},
+            })
+          : await mcpCallExternalTool(call.serverId, call.toolName, call.arguments ?? {});
+      setToolOutputs((prev) => [...prev.slice(-5), result]);
     } catch (e) {
       setError((e as FlipErrorPayload)?.detail || String(e));
     } finally {
       setRunningToolKey(null);
     }
+  };
+
+  const handleQuickGatherBuiltinTool = async (
+    toolName: 'get_host_stats' | 'get_host_knowledge' | 'read_recent_command_blocks',
+  ) => {
+    if (contextPayload.privateSession || runningToolKey) return;
+    await handleApproveAndRunTool(
+      {
+        serverId: FLIP_BUILTIN_AI_TOOL_SERVER_ID,
+        serverName: 'Flip Local (Read-Only)',
+        toolName,
+        arguments: {},
+        reason: null,
+      },
+      -1,
+    );
   };
 
   const handleCopy = async (text: string) => {
@@ -500,13 +673,94 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
       await clipboardWriteText(text);
       setError(null);
       setCopiedFlag(true);
-      window.setTimeout(() => setCopiedFlag(false), 1600);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopiedFlag(false);
+      }, 1600);
     } catch (e) {
       setCopiedFlag(false);
       setError(
         (e as FlipErrorPayload)?.detail || (e instanceof Error ? e.message : String(e)),
       );
     }
+  };
+
+  const renderSuggestedToolCalls = (calls: AiSuggestedToolCall[]) => {
+    if (!calls.length) return null;
+    const hasLocal = calls.some((c) => c.serverId === FLIP_BUILTIN_AI_TOOL_SERVER_ID);
+    const hasExt = calls.some((c) => c.serverId !== FLIP_BUILTIN_AI_TOOL_SERVER_ID);
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 4 }}>
+        <div
+          className="muted-text"
+          style={{ fontSize: 11.5, display: 'flex', alignItems: 'center', gap: 5 }}
+        >
+          <ShieldAlert size={13} aria-hidden="true" />{' '}
+          {hasLocal && !hasExt ? t('ai.builtinToolsHint') : t('ai.mcpToolsHint')}
+        </div>
+        {calls.map((call, idx) => {
+          const k = `${call.serverId}:${call.toolName}:${idx}`;
+          const isRunning = runningToolKey === k;
+          const isLocal = call.serverId === FLIP_BUILTIN_AI_TOOL_SERVER_ID;
+          return (
+            <div key={k} className="info-card" style={{ padding: '8px 10px' }}>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                }}
+              >
+                <div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <strong style={{ fontSize: 12 }}>
+                      {call.serverName} / {call.toolName}
+                    </strong>
+                    {isLocal && (
+                      <span className="mini-tag text-ok">{t('ai.builtinLocalBadge')}</span>
+                    )}
+                  </div>
+                  {call.reason && (
+                    <div className="muted-text" style={{ fontSize: 11.5 }}>
+                      {call.reason}
+                    </div>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  className="btn-primary btn-xs"
+                  disabled={Boolean(runningToolKey) || (isLocal && contextPayload.privateSession)}
+                  onClick={() => void handleApproveAndRunTool(call, idx)}
+                >
+                  <Play size={11} aria-hidden="true" />{' '}
+                  {isRunning
+                    ? '...'
+                    : isLocal
+                      ? t('ai.builtinApproveRun')
+                      : t('ai.mcpApproveRun')}
+                </button>
+              </div>
+              <pre
+                style={{
+                  margin: '6px 0 0',
+                  padding: '6px 8px',
+                  borderRadius: 4,
+                  background: 'var(--ui-bg)',
+                  fontSize: 11,
+                  overflowX: 'auto',
+                }}
+              >
+                {JSON.stringify(call.arguments ?? {}, null, 2)}
+              </pre>
+            </div>
+          );
+        })}
+      </div>
+    );
   };
 
   return (
@@ -603,7 +857,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
           ) : (
             <>
               {/* Mode tabs */}
-              <div style={{ display: 'flex', gap: 6 }}>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
                 <button
                   type="button"
                   className={mode === 'generate' ? 'btn-primary btn-xs' : 'btn-secondary btn-xs'}
@@ -624,7 +878,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                 >
                   {t('ai.tabExplain')}
                 </button>
-                {mcpBridgeEnabled && mode === 'generate' && (
+                {mcpBridgeEnabled && (
                   <button
                     type="button"
                     className="btn-ghost btn-xs"
@@ -644,9 +898,9 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                 className="info-card"
                 style={{ padding: '8px 10px', fontSize: 11.5, display: 'flex', flexDirection: 'column', gap: 6 }}
               >
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
                   <span className="muted-text">{t('ai.contextLabel')}</span>
-                  <div style={{ display: 'flex', gap: 10 }}>
+                  <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
                     <label style={{ display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
                       <input
                         type="checkbox"
@@ -662,6 +916,28 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                         onChange={(e) => setIncludeHost(e.target.checked)}
                       />
                       host
+                    </label>
+                    <label
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 4,
+                        cursor: contextPayload.privateSession ? 'not-allowed' : 'pointer',
+                        opacity: contextPayload.privateSession ? 0.6 : 1,
+                      }}
+                      title={
+                        contextPayload.privateSession
+                          ? t('ai.builtinToolsPrivateBlocked')
+                          : t('ai.builtinToolsHint')
+                      }
+                    >
+                      <input
+                        type="checkbox"
+                        checked={enableBuiltinTools && !contextPayload.privateSession}
+                        disabled={contextPayload.privateSession}
+                        onChange={(e) => setEnableBuiltinTools(e.target.checked)}
+                      />
+                      {t('ai.builtinToolsToggle')}
                     </label>
                   </div>
                 </div>
@@ -683,6 +959,58 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                     </button>
                   )}
                 </div>
+                {!contextPayload.privateSession && activeSession && enableBuiltinTools && (
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      flexWrap: 'wrap',
+                      paddingTop: 4,
+                      borderTop: '1px solid var(--ui-border)',
+                    }}
+                  >
+                    <span className="muted-text" style={{ fontSize: 11 }}>
+                      <Wrench size={11} style={{ verticalAlign: -1, marginRight: 3 }} aria-hidden="true" />
+                      {t('ai.builtinQuickGather')}:
+                    </span>
+                    {activeSession.kind === 'ssh' && activeSession.state === 'running' && (
+                      <button
+                        type="button"
+                        className="btn-secondary btn-xs"
+                        disabled={Boolean(runningToolKey)}
+                        onClick={() => void handleQuickGatherBuiltinTool('get_host_stats')}
+                      >
+                        {runningToolKey === `${FLIP_BUILTIN_AI_TOOL_SERVER_ID}:get_host_stats:-1`
+                          ? '...'
+                          : t('ai.builtinQuickStats')}
+                      </button>
+                    )}
+                    {activeSession.hostId && (
+                      <button
+                        type="button"
+                        className="btn-secondary btn-xs"
+                        disabled={Boolean(runningToolKey)}
+                        onClick={() => void handleQuickGatherBuiltinTool('get_host_knowledge')}
+                      >
+                        {runningToolKey === `${FLIP_BUILTIN_AI_TOOL_SERVER_ID}:get_host_knowledge:-1`
+                          ? '...'
+                          : t('ai.builtinQuickKnowledge')}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn-secondary btn-xs"
+                      disabled={Boolean(runningToolKey)}
+                      onClick={() => void handleQuickGatherBuiltinTool('read_recent_command_blocks')}
+                    >
+                      {runningToolKey ===
+                      `${FLIP_BUILTIN_AI_TOOL_SERVER_ID}:read_recent_command_blocks:-1`
+                        ? '...'
+                        : t('ai.builtinQuickBlocks')}
+                    </button>
+                  </div>
+                )}
               </div>
 
               {busy && streamPreview && (
@@ -883,101 +1211,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                         <SafeMarkdownView markdown={genResp.explanation} t={t} />
                       )}
 
-                      {/* Human-confirmed External MCP Tool Calls */}
-                      {genResp.suggestedToolCalls.length > 0 && (
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 4 }}>
-                          <div className="muted-text" style={{ fontSize: 11.5, display: 'flex', alignItems: 'center', gap: 5 }}>
-                            <ShieldAlert size={13} /> {t('ai.mcpToolsHint')}
-                          </div>
-                          {genResp.suggestedToolCalls.map((call, idx) => {
-                            const k = `${call.serverId}:${call.toolName}:${idx}`;
-                            const isRunning = runningToolKey === k;
-                            return (
-                              <div key={k} className="info-card" style={{ padding: '8px 10px' }}>
-                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                                  <div>
-                                    <strong style={{ fontSize: 12 }}>
-                                      {call.serverName} / {call.toolName}
-                                    </strong>
-                                    {call.reason && (
-                                      <div className="muted-text" style={{ fontSize: 11.5 }}>
-                                        {call.reason}
-                                      </div>
-                                    )}
-                                  </div>
-                                  <button
-                                    type="button"
-                                    className="btn-primary btn-xs"
-                                    disabled={Boolean(runningToolKey)}
-                                    onClick={() => void handleApproveAndRunTool(call, idx)}
-                                  >
-                                    <Play size={11} /> {isRunning ? '...' : t('ai.mcpApproveRun')}
-                                  </button>
-                                </div>
-                                <pre
-                                  style={{
-                                    margin: '6px 0 0',
-                                    padding: '6px 8px',
-                                    borderRadius: 4,
-                                    background: 'var(--ui-bg)',
-                                    fontSize: 11,
-                                    overflowX: 'auto',
-                                  }}
-                                >
-                                  {JSON.stringify(call.arguments ?? {}, null, 2)}
-                                </pre>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
-
-                      {toolOutputs.length > 0 && (
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                          {toolOutputs.map((out, i) => (
-                            <div
-                              key={`${out.serverId}:${out.toolName}:${i}`}
-                              className="info-card"
-                              style={{ padding: '8px 10px', borderColor: 'var(--ui-border)' }}
-                            >
-                              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
-                                <span className="mini-tag">
-                                  {t('ai.mcpUntrustedBadge')} · {out.serverName}/{out.toolName}
-                                </span>
-                                <span className="muted-text" style={{ fontSize: 11 }}>
-                                  {out.latencyMs}ms{out.truncated ? ' · truncated' : ''}
-                                </span>
-                              </div>
-                              <pre
-                                style={{
-                                  margin: 0,
-                                  maxHeight: 160,
-                                  overflow: 'auto',
-                                  fontSize: 11,
-                                  whiteSpace: 'pre-wrap',
-                                  wordBreak: 'break-word',
-                                }}
-                              >
-                                {out.outputText}
-                              </pre>
-                            </div>
-                          ))}
-                          <div>
-                            <button
-                              type="button"
-                              className="btn-secondary btn-xs"
-                              disabled={busy || previewBusy}
-                              onClick={() =>
-                                void handleRequestPreview('generate', {
-                                  withToolOutputs: toolOutputs,
-                                })
-                              }
-                            >
-                              <RefreshCw size={11} /> {t('ai.mcpRegenerateWithTools')}
-                            </button>
-                          </div>
-                        </div>
-                      )}
+                      {renderSuggestedToolCalls(genResp.suggestedToolCalls)}
                     </div>
                   )}
                 </>
@@ -1170,6 +1404,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                           disabled={busy || previewBusy || previewDirty}
                           onClick={() =>
                             void handleConfirmedExplain(
+                              toolOutputs,
                               previewData.confirmationToken,
                               previewData.payloadSha256,
                             )
@@ -1241,9 +1476,88 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                           </div>
                         </>
                       )}
+
+                      {renderSuggestedToolCalls(explainResp.suggestedToolCalls ?? [])}
                     </div>
                   )}
                 </>
+              )}
+
+              {toolOutputs.length > 0 && (
+                <div className="settings-subcard" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  {toolOutputs.map((out, i) => {
+                    const isLocal = out.serverId === FLIP_BUILTIN_AI_TOOL_SERVER_ID;
+                    return (
+                      <div
+                        key={`${out.serverId}:${out.toolName}:${i}`}
+                        className="info-card"
+                        style={{ padding: '8px 10px', borderColor: 'var(--ui-border)' }}
+                      >
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 8,
+                            marginBottom: 4,
+                            flexWrap: 'wrap',
+                          }}
+                        >
+                          <span className={`mini-tag ${isLocal ? 'text-ok' : ''}`}>
+                            {isLocal ? t('ai.builtinLocalBadge') : t('ai.mcpUntrustedBadge')} ·{' '}
+                            {out.toolName}
+                          </span>
+                          <span className="muted-text" style={{ fontSize: 11 }}>
+                            {out.latencyMs}ms
+                            {out.redacted ? ' · redacted' : ''}
+                            {out.truncated ? ' · truncated' : ''}
+                          </span>
+                        </div>
+                        <pre
+                          style={{
+                            margin: 0,
+                            maxHeight: 160,
+                            overflow: 'auto',
+                            fontSize: 11,
+                            whiteSpace: 'pre-wrap',
+                            wordBreak: 'break-word',
+                          }}
+                        >
+                          {out.outputText}
+                        </pre>
+                      </div>
+                    );
+                  })}
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className="btn-secondary btn-xs"
+                      disabled={
+                        busy ||
+                        previewBusy ||
+                        (mode === 'generate' ? !prompt.trim() : !selection.trim())
+                      }
+                      onClick={() =>
+                        void handleRequestPreview(mode, {
+                          withToolOutputs: toolOutputs,
+                        })
+                      }
+                    >
+                      <RefreshCw size={11} />{' '}
+                      {mode === 'generate'
+                        ? t('ai.mcpRegenerateWithTools')
+                        : t('ai.builtinReanalyzeWithTools')}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost btn-xs"
+                      disabled={busy || previewBusy}
+                      onClick={() => setToolOutputs([])}
+                    >
+                      {t('ai.builtinClearEvidence')}
+                    </button>
+                  </div>
+                </div>
               )}
 
             </>

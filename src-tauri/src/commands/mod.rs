@@ -10,10 +10,11 @@ use std::time::Instant;
 use flip_core::ai::{
     AiConnectionTestResult, AiExplainSelectionRequest, AiExplainSelectionResponse,
     AiGenerateCommandRequest, AiGenerateCommandResponse, AiOutboundGate, AiOutboundPreviewResponse,
-    AiPreviewOutboundRequest, AiStatus, FaultHandoffBundle, FaultHandoffSource, ai_clear_api_key,
-    ai_explain_selection_streaming_with_gate, ai_generate_command_streaming_with_gate,
-    ai_get_status, ai_preview_outbound, ai_set_api_key, ai_test_connection,
-    build_fault_handoff_bundle, validate_ai_base_url,
+    AiPreviewOutboundRequest, AiStatus, FaultHandoffBundle, FaultHandoffSource,
+    ai_builtin_readonly_tools, ai_clear_api_key, ai_explain_selection_streaming_with_gate,
+    ai_generate_command_streaming_with_gate, ai_get_status, ai_preview_outbound,
+    ai_run_builtin_tool, ai_set_api_key, ai_test_connection, build_fault_handoff_bundle,
+    validate_ai_base_url,
 };
 use flip_core::bundle::{
     BundleValidationReport, ExportOptions, ExportResult, ExportSensitiveSummary,
@@ -53,11 +54,16 @@ use flip_core::discovery::{
 use flip_core::error::{FlipError, FlipErrorPayload, FlipResult};
 use flip_core::mcp::ALL_MCP_SCOPES;
 use flip_core::mcp::client::{
-    ExternalMcpToolCallResult, ExternalMcpToolListResult, McpServerHealthReport,
-    call_external_mcp_tool, export_mcp_servers_json, health_check_mcp_server,
-    import_mcp_servers_json, list_enabled_external_mcp_tools,
+    ExternalMcpToolCallResult, ExternalMcpToolFull, ExternalMcpToolListResult,
+    McpServerHealthReport, call_external_mcp_tool, export_mcp_servers_json,
+    health_check_mcp_server, import_mcp_servers_json, list_enabled_external_mcp_tools,
 };
-use flip_core::mcp::config_gen::{McpClientConfigSnippet, generate_client_config_snippet};
+use flip_core::mcp::config_gen::{
+    McpClientConfigApplyResult, McpClientConfigPreview, McpClientConfigSnippet,
+    McpClientInstallStatus, McpHandshakeReport, apply_client_config,
+    generate_client_config_snippet, inspect_client_configs, preview_client_config_apply,
+    run_mcp_handshake_test,
+};
 use flip_core::mcp::control::{
     BatchApproveResult, InteractiveSessionLease, McpApprovalDecision, McpRuntime,
     McpServerRuntimeStatus, PendingApprovalSnapshot,
@@ -114,6 +120,9 @@ use flip_core::ssh::termius_import::{
     TermiusImportPreview, TermiusImportResult, apply_termius_csv_import, preview_termius_csv_import,
 };
 use flip_core::ssh::types::{AuthPromptResponse, ConnectionLogEntry, SshConnectRequest};
+use flip_core::store::baselines::{
+    ClusterBaselineMeta, ClusterBaselineRecord, ClusterBaselineSaveInput,
+};
 use flip_core::store::entities::{
     BatchHostSshPatch, CloneGroupResult, GroupInput, GroupRecord, HostChainRecord,
     HostEnvSuggestion, HostGovernanceUpdateItem, HostInput, HostRecord, IdentityInput,

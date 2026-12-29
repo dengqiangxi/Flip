@@ -153,6 +153,40 @@ pub fn mcp_generate_client_config_cmd(
 }
 
 #[tauri::command]
+pub fn mcp_inspect_client_configs_cmd() -> Result<Vec<McpClientInstallStatus>, FlipErrorPayload> {
+    inspect_client_configs().map_err(map_err)
+}
+
+#[tauri::command]
+pub fn mcp_preview_client_config_apply_cmd(
+    client: String,
+    remove: Option<bool>,
+) -> Result<McpClientConfigPreview, FlipErrorPayload> {
+    preview_client_config_apply(&client, remove.unwrap_or(false)).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn mcp_apply_client_config_cmd(
+    client: String,
+    remove: Option<bool>,
+) -> Result<McpClientConfigApplyResult, FlipErrorPayload> {
+    apply_client_config(&client, remove.unwrap_or(false)).map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn mcp_test_handshake_cmd(
+    state: State<'_, AppState>,
+) -> Result<McpHandshakeReport, FlipErrorPayload> {
+    let server_enabled = state
+        .store
+        .get_settings()
+        .map(|s| s.mcp.server_enabled)
+        .unwrap_or(false);
+    let status = state.mcp.status();
+    Ok(run_mcp_handshake_test(&state.paths.data_dir, server_enabled, &status).await)
+}
+
+#[tauri::command]
 pub fn mcp_list_servers_cmd(
     state: State<'_, AppState>,
 ) -> Result<Vec<McpServerRecord>, FlipErrorPayload> {
@@ -355,6 +389,33 @@ pub async fn mcp_call_external_tool_cmd(
     call_external_mcp_tool(&state.store, &server_id, &tool_name, arguments)
         .await
         .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn ai_list_builtin_tools_cmd() -> Vec<ExternalMcpToolFull> {
+    ai_builtin_readonly_tools()
+}
+
+#[tauri::command]
+pub async fn ai_run_builtin_tool_cmd(
+    session_id: Option<String>,
+    host_id: Option<String>,
+    tool_name: String,
+    arguments: serde_json::Value,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<ExternalMcpToolCallResult, FlipErrorPayload> {
+    ai_run_builtin_tool(
+        &state.store,
+        &state.sessions,
+        window.label(),
+        session_id.as_deref(),
+        host_id.as_deref(),
+        &tool_name,
+        arguments,
+    )
+    .await
+    .map_err(map_err)
 }
 
 #[tauri::command]

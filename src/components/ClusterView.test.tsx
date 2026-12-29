@@ -9,17 +9,27 @@ vi.mock('../lib/ipc', () => ({
   clipboardWriteText: vi.fn().mockResolvedValue(undefined),
   clusterCancelTask: vi.fn().mockResolvedValue(undefined),
   clusterClearHistory: vi.fn().mockResolvedValue(undefined),
+  clusterDeleteBaseline: vi.fn().mockResolvedValue(true),
   clusterExportCsv: vi.fn().mockResolvedValue(''),
+  clusterGetBaseline: vi.fn(),
   clusterGetTaskSnapshot: vi.fn().mockResolvedValue(null),
   clusterHealthCheck: vi.fn(),
+  clusterListBaselines: vi.fn().mockResolvedValue([]),
   clusterListHistory: vi.fn().mockResolvedValue([]),
   clusterListPresets: vi.fn().mockResolvedValue([]),
   clusterRunTask: vi.fn(),
+  clusterSaveBaseline: vi.fn(),
   exportTextFile: vi.fn().mockResolvedValue(0),
   onClusterTaskProgress: vi.fn().mockResolvedValue(() => {}),
 }));
 
-import { clusterClearHistory, clusterListHistory } from '../lib/ipc';
+import {
+  clusterClearHistory,
+  clusterGetBaseline,
+  clusterListBaselines,
+  clusterListHistory,
+  clusterSaveBaseline,
+} from '../lib/ipc';
 import { ClusterView, MAX_CLUSTER_TARGETS } from './ClusterView';
 
 const t = createTranslator('en');
@@ -300,6 +310,151 @@ describe('ClusterView target cap feedback and history clear error handling', () 
     fireEvent.click(screen.getByRole('button', { name: t('confirm.clearAction') }));
     await waitFor(() => {
       expect(screen.getByRole('button', { name: `${t('cluster.history')} (0)` })).toBeTruthy();
+    });
+  });
+
+  it('saves a structured Lens report as baseline and displays cell-level drift in Baseline Drift tab', async () => {
+    const structuredReport: ClusterTaskReport = {
+      ...makeHistoryReport('task-docker-1'),
+      command: "docker ps -a --format '{{json .}}'",
+      summary: {
+        ...makeHistoryReport('task-docker-1').summary,
+        targetTotal: 1,
+        succeeded: 1,
+        parseStatus: 'parsed',
+      },
+      results: [
+        {
+          index: 0,
+          targetKey: 'host:host-1',
+          hostId: 'host-1',
+          sessionId: null,
+          hostLabel: 'web-001',
+          environment: 'prod',
+          status: 'succeeded',
+          channelUsed: 'exec',
+          exitCode: 0,
+          stdout: '',
+          stderr: '',
+          stdoutTruncated: false,
+          stderrTruncated: false,
+          truncated: false,
+          parseStatus: 'parsed',
+          durationMs: 90,
+        },
+      ],
+      structured: {
+        lens: 'docker_ps',
+        title: 'Containers (docker ps)',
+        columns: [
+          { key: 'name', label: 'Name', align: 'left', numeric: false },
+          { key: 'image', label: 'Image', align: 'left', numeric: false },
+        ],
+        rows: [
+          {
+            hostLabel: 'web-001',
+            targetKey: 'host:host-1',
+            environment: 'prod',
+            severity: 'normal',
+            cells: ['api', 'app:2.0.0'],
+          },
+        ],
+        parsedHostCount: 1,
+        fallbackHostCount: 0,
+        skippedIncompleteHosts: [],
+        anomalyRowCount: 0,
+      },
+    };
+
+    const existingBaselineMeta = {
+      id: 'base-old',
+      name: 'Golden v1',
+      command: structuredReport.command,
+      lensKind: 'docker_ps',
+      hostCount: 1,
+      rowCount: 1,
+      createdAt: '2026-12-28T10:00:00Z',
+      updatedAt: '2026-12-28T10:00:00Z',
+    };
+
+    vi.mocked(clusterListHistory).mockResolvedValue([structuredReport]);
+    vi.mocked(clusterListBaselines).mockResolvedValue([existingBaselineMeta]);
+    vi.mocked(clusterGetBaseline).mockResolvedValue({
+      ...existingBaselineMeta,
+      payload: {
+        version: 1,
+        capturedAt: '2026-12-28T10:00:00Z',
+        command: structuredReport.command,
+        hosts: [
+          {
+            targetKey: 'host:host-1',
+            hostId: 'host-1',
+            hostLabel: 'web-001',
+            environment: 'prod',
+            status: 'succeeded',
+            complete: true,
+            truncated: false,
+          },
+        ],
+        structured: {
+          ...structuredReport.structured!,
+          rows: [
+            {
+              hostLabel: 'web-001',
+              targetKey: 'host:host-1',
+              environment: 'prod',
+              severity: 'normal',
+              cells: ['api', 'app:1.0.0'],
+            },
+          ],
+        },
+      },
+    });
+    vi.mocked(clusterSaveBaseline).mockResolvedValue({
+      id: 'base-new',
+      name: 'Post-Deploy v2',
+      command: structuredReport.command,
+      lensKind: 'docker_ps',
+      hostCount: 1,
+      rowCount: 1,
+      createdAt: '2026-12-29T10:00:00Z',
+      updatedAt: '2026-12-29T10:00:00Z',
+    });
+
+    render(
+      <ClusterView
+        hosts={[makeHost(1)]}
+        groups={[]}
+        sessions={{}}
+        t={t}
+        onConnectHost={vi.fn()}
+      />,
+    );
+
+    // Switch to Batch tab so result bar is visible
+    fireEvent.click(screen.getByRole('tab', { name: t('cluster.tabBatch') }));
+
+    // Open Baseline Drift tab and confirm cell delta app:1.0.0 -> app:2.0.0
+    const driftTab = await screen.findByRole('tab', {
+      name: new RegExp(t('cluster.viewBaselineDiff')),
+    });
+    fireEvent.click(driftTab);
+    expect(await screen.findByText('app:1.0.0')).toBeTruthy();
+    expect(await screen.findByText(/→ app:2\.0\.0/)).toBeTruthy();
+
+    // Save current table as a new encrypted baseline
+    fireEvent.click(screen.getByRole('button', { name: t('cluster.baselineSaveBtn') }));
+    const nameInput = screen.getByLabelText(t('cluster.baselineNameLabel'));
+    fireEvent.change(nameInput, { target: { value: 'Post-Deploy v2' } });
+    fireEvent.click(screen.getByRole('button', { name: t('cluster.baselineSaveConfirm') }));
+    await waitFor(() => {
+      expect(vi.mocked(clusterSaveBaseline)).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: 'Post-Deploy v2',
+          lensKind: 'docker_ps',
+          privateTask: false,
+        }),
+      );
     });
   });
 });

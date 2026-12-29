@@ -3,6 +3,7 @@ import {
   Activity,
   AlertTriangle,
   ArrowUpDown,
+  BookmarkPlus,
   Check,
   CheckCircle2,
   Clock,
@@ -10,6 +11,7 @@ import {
   Download,
   EyeOff,
   FileCode2,
+  GitCompare,
   History,
   Layers,
   Play,
@@ -26,6 +28,8 @@ import {
 } from 'lucide-react';
 import type {
   BuiltInClusterPreset,
+  ClusterBaselineMeta,
+  ClusterBaselineRecord,
   ClusterExecMode,
   ClusterHealthHostRow,
   ClusterHealthReport,
@@ -45,12 +49,16 @@ import {
   clipboardWriteText,
   clusterCancelTask,
   clusterClearHistory,
+  clusterDeleteBaseline,
   clusterExportCsv,
+  clusterGetBaseline,
   clusterGetTaskSnapshot,
   clusterHealthCheck,
+  clusterListBaselines,
   clusterListHistory,
   clusterListPresets,
   clusterRunTask,
+  clusterSaveBaseline,
   exportTextFile,
   onClusterTaskProgress,
 } from '../lib/ipc';
@@ -64,7 +72,9 @@ import {
   pickDefaultDiffPair,
   selectAnomalyHostResults,
 } from '../lib/clusterHelpers';
+import { buildClusterBaselinePayload } from '../lib/clusterBaseline';
 import { isDangerousSnippet } from '../lib/highlighter';
+import { ClusterBaselineDiffView } from './ClusterBaselineDiffView';
 import { ClusterLogsTab } from './ClusterLogsTab';
 import { ClusterPatchTab } from './ClusterPatchTab';
 import { InlineBanner } from './ui/Controls';
@@ -94,7 +104,7 @@ interface ClusterViewProps {
 
 type ClusterSubTab = 'health' | 'batch' | 'patch' | 'logs';
 type TargetSelectionMode = 'group' | 'hosts' | 'sessions';
-type ResultViewMode = 'terminal' | 'aggregated' | 'anomaly';
+type ResultViewMode = 'terminal' | 'aggregated' | 'anomaly' | 'baseline';
 
 function buildGroupPathList(groups: GroupRecord[]): Array<{ id: string; path: string }> {
   const byId = new Map(groups.map((g) => [g.id, g]));
@@ -220,6 +230,15 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
   const [diffBaseKey, setDiffBaseKey] = useState<string>('');
   const [diffCompareKey, setDiffCompareKey] = useState<string>('');
   const [copiedFlag, setCopiedFlag] = useState<'csv' | 'json' | 'handoff' | null>(null);
+
+  // Encrypted Structured Lens Baseline snapshots & drift comparison state
+  const [baselines, setBaselines] = useState<ClusterBaselineMeta[]>([]);
+  const [selectedBaselineId, setSelectedBaselineId] = useState<string>('');
+  const [selectedBaseline, setSelectedBaseline] = useState<ClusterBaselineRecord | null>(null);
+  const [loadingBaseline, setLoadingBaseline] = useState(false);
+  const [saveBaselineOpen, setSaveBaselineOpen] = useState(false);
+  const [baselineNameDraft, setBaselineNameDraft] = useState('');
+  const [savingBaseline, setSavingBaseline] = useState(false);
 
   const runningTaskIdRef = useRef<string | null>(null);
   const lastSeqRef = useRef<number>(0);
@@ -644,6 +663,126 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
     if (!hostId) return;
     const host = hostMap.get(hostId);
     if (host) onConnectHost(host);
+  };
+
+  const activeLensKind = activeReport?.structured?.lens ?? null;
+
+  useEffect(() => {
+    setSaveBaselineOpen(false);
+    if (!activeLensKind) {
+      setBaselines([]);
+      setSelectedBaselineId('');
+      setSelectedBaseline(null);
+      setResultView((prev) => (prev === 'baseline' ? 'terminal' : prev));
+      return;
+    }
+    let cancelled = false;
+    void clusterListBaselines(activeLensKind)
+      .then((list) => {
+        if (cancelled) return;
+        setBaselines(list);
+        setSelectedBaselineId((prev) =>
+          prev && list.some((b) => b.id === prev) ? prev : (list[0]?.id ?? ''),
+        );
+      })
+      .catch(() => {
+        if (!cancelled) setBaselines([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeLensKind]);
+
+  useEffect(() => {
+    if (!selectedBaselineId) {
+      setSelectedBaseline(null);
+      setLoadingBaseline(false);
+      return;
+    }
+    let cancelled = false;
+    setLoadingBaseline(true);
+    void clusterGetBaseline(selectedBaselineId)
+      .then((rec) => {
+        if (!cancelled) setSelectedBaseline(rec);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setSelectedBaseline(null);
+          setTaskError(extractErrorMessage(err));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingBaseline(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedBaselineId]);
+
+  const handleOpenSaveBaseline = () => {
+    if (!activeReport?.structured) return;
+    if (activeReport.privateTask) {
+      onNotify?.(t('cluster.baselinePrivateBlocked'), 'warn');
+      return;
+    }
+    const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
+    setBaselineNameDraft(`${activeReport.structured.title} — ${stamp}`);
+    setSaveBaselineOpen(true);
+  };
+
+  const handleConfirmSaveBaseline = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeReport?.structured || savingBaseline) return;
+    const trimmed = baselineNameDraft.trim();
+    if (!trimmed) return;
+    setSavingBaseline(true);
+    setTaskError(null);
+    try {
+      const payload = buildClusterBaselinePayload(activeReport);
+      const meta = await clusterSaveBaseline({
+        name: trimmed,
+        command: activeReport.command,
+        lensKind: activeReport.structured.lens,
+        hostCount: activeReport.results.length,
+        rowCount: activeReport.structured.rows.length,
+        privateTask: activeReport.privateTask,
+        payload,
+      });
+      setSaveBaselineOpen(false);
+      setBaselines((prev) => [meta, ...prev.filter((b) => b.id !== meta.id)]);
+      setSelectedBaselineId(meta.id);
+      onNotify?.(`${t('cluster.baselineSavedMsg')}: ${meta.name}`, 'ok');
+    } catch (err) {
+      setTaskError(extractErrorMessage(err));
+    } finally {
+      setSavingBaseline(false);
+    }
+  };
+
+  const handleDeleteBaseline = async (id: string) => {
+    setTaskError(null);
+    try {
+      await clusterDeleteBaseline(id);
+      setBaselines((prev) => {
+        const next = prev.filter((b) => b.id !== id);
+        setSelectedBaselineId((cur) => (cur === id ? (next[0]?.id ?? '') : cur));
+        return next;
+      });
+      onNotify?.(t('cluster.baselineDeletedMsg'), 'info');
+    } catch (err) {
+      setTaskError(extractErrorMessage(err));
+    }
+  };
+
+  const handleCopyBaselineMarkdown = async (markdown: string): Promise<boolean> => {
+    try {
+      await clipboardWriteText(markdown);
+      onNotify?.(t('cluster.copied'), 'ok');
+      return true;
+    } catch (err) {
+      setTaskError(extractErrorMessage(err));
+      return false;
+    }
   };
 
   return (
@@ -1531,6 +1670,20 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
                       {t('cluster.viewAnomaly')} ({anomalyResults.length})
                     </span>
                   </button>
+                  {activeReport.structured && (
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={resultView === 'baseline'}
+                      className={`cluster-seg-btn ${resultView === 'baseline' ? 'active' : ''}`}
+                      onClick={() => setResultView('baseline')}
+                    >
+                      <GitCompare size={12} />
+                      <span>
+                        {t('cluster.viewBaselineDiff')} ({baselines.length})
+                      </span>
+                    </button>
+                  )}
                 </div>
 
                 {/* Four-Layer Decoupled Status Pills */}
@@ -1571,6 +1724,16 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
                 </div>
 
                 <div className="cluster-export-actions">
+                  {activeReport.structured && !activeReport.privateTask && (
+                    <button
+                      type="button"
+                      className="btn-secondary btn-xs"
+                      onClick={handleOpenSaveBaseline}
+                    >
+                      <BookmarkPlus size={12} />
+                      <span>{t('cluster.baselineSaveBtn')}</span>
+                    </button>
+                  )}
                   {!activeReport.privateTask && onFaultHandoff && (
                     <button
                       type="button"
@@ -1609,6 +1772,52 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
                   </button>
                 </div>
               </div>
+
+              {saveBaselineOpen && activeReport.structured && !activeReport.privateTask && (
+                <form
+                  className="info-card"
+                  onSubmit={(e) => void handleConfirmSaveBaseline(e)}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    flexWrap: 'wrap',
+                    padding: '8px 12px',
+                  }}
+                >
+                  <label
+                    htmlFor="cluster-baseline-name-input"
+                    className="muted-text"
+                    style={{ fontSize: 12 }}
+                  >
+                    {t('cluster.baselineNameLabel')}
+                  </label>
+                  <input
+                    id="cluster-baseline-name-input"
+                    type="text"
+                    value={baselineNameDraft}
+                    maxLength={120}
+                    placeholder={t('cluster.baselineNamePlaceholder')}
+                    onChange={(e) => setBaselineNameDraft(e.target.value)}
+                    style={{ flex: '1 1 240px', minWidth: 200, height: 28, fontSize: 12 }}
+                  />
+                  <button
+                    type="submit"
+                    className="btn-primary btn-xs"
+                    disabled={savingBaseline || !baselineNameDraft.trim()}
+                  >
+                    <BookmarkPlus size={12} />
+                    <span>{t('cluster.baselineSaveConfirm')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-ghost btn-xs"
+                    onClick={() => setSaveBaselineOpen(false)}
+                  >
+                    {t('cluster.confirmCancel')}
+                  </button>
+                </form>
+              )}
 
               {/* VIEW 1: TERMINAL VIEW */}
               {resultView === 'terminal' && (
@@ -1964,6 +2173,21 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
                     </div>
                   )}
                 </div>
+              )}
+
+              {/* VIEW 4: BASELINE DRIFT COMPARISON VIEW */}
+              {resultView === 'baseline' && (
+                <ClusterBaselineDiffView
+                  activeReport={activeReport}
+                  baselines={baselines}
+                  selectedBaselineId={selectedBaselineId}
+                  selectedBaseline={selectedBaseline}
+                  loadingBaseline={loadingBaseline}
+                  onSelectBaseline={(id) => setSelectedBaselineId(id)}
+                  onDeleteBaseline={(id) => void handleDeleteBaseline(id)}
+                  onCopyMarkdown={handleCopyBaselineMarkdown}
+                  t={t}
+                />
               )}
             </>
           )}

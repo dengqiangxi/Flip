@@ -7,14 +7,23 @@ import type { AppSettings, FaultHandoffBundle } from '../types';
 vi.mock('../lib/ipc', () => ({
   aiExplainSelection: vi.fn(),
   aiGenerateCommand: vi.fn(),
+  aiListBuiltinTools: vi.fn().mockResolvedValue([]),
   aiPreviewOutbound: vi.fn(),
+  aiRunBuiltinTool: vi.fn(),
   clipboardWriteText: vi.fn().mockResolvedValue(undefined),
   mcpCallExternalTool: vi.fn(),
-  mcpListExternalTools: vi.fn().mockResolvedValue([]),
+  mcpListExternalTools: vi.fn().mockResolvedValue({ tools: [], errors: [] }),
   onAiStreamDelta: vi.fn().mockResolvedValue(() => {}),
 }));
 
-import { aiGenerateCommand, aiPreviewOutbound, clipboardWriteText } from '../lib/ipc';
+import {
+  aiGenerateCommand,
+  aiListBuiltinTools,
+  aiPreviewOutbound,
+  aiRunBuiltinTool,
+  clipboardWriteText,
+  mcpCallExternalTool,
+} from '../lib/ipc';
 import { AiAssistantModal } from './AiAssistantModal';
 
 const t = createTranslator('en');
@@ -264,5 +273,223 @@ describe('AiAssistantModal clipboard error feedback', () => {
         expect.objectContaining({ profileId: 'prof-claude' }),
       ),
     );
+  });
+
+  it('routes __flip_local__ suggested tools to aiRunBuiltinTool and requires re-preview before resending', async () => {
+    vi.mocked(aiListBuiltinTools).mockResolvedValue([
+      {
+        serverId: '__flip_local__',
+        serverName: 'Flip Local (Read-Only)',
+        toolName: 'get_host_stats',
+        description: 'Collect live host stats',
+        inputSchema: { type: 'object', properties: {} },
+        readOnlyHint: true,
+        destructiveHint: false,
+      },
+    ]);
+    vi.mocked(aiPreviewOutbound).mockResolvedValue({
+      mode: 'generate',
+      provider: 'openai',
+      model: 'gpt-4o-mini',
+      endpointUrl: 'https://api.openai.com/v1',
+      userMessage: 'preview payload',
+      contextSummary: 'host=web-01',
+      hadSecrets: false,
+      manualUnredacted: false,
+      redactionHits: [],
+      confirmationToken: 'tok-local',
+      payloadSha256: 'sha-local',
+      expiresInSecs: 300,
+    });
+    vi.mocked(aiGenerateCommand).mockResolvedValueOnce({
+      command: '',
+      explanation: 'Need host stats first',
+      isDangerous: false,
+      dangerReason: null,
+      suggestedToolCalls: [
+        {
+          serverId: '__flip_local__',
+          serverName: 'Flip Local (Read-Only)',
+          toolName: 'get_host_stats',
+          arguments: {},
+          reason: 'Check CPU and memory pressure',
+        },
+      ],
+      contextSummary: 'host=web-01',
+      model: 'gpt-4o-mini',
+      provider: 'openai',
+    });
+    vi.mocked(aiRunBuiltinTool).mockResolvedValueOnce({
+      serverId: '__flip_local__',
+      serverName: 'Flip Local (Read-Only)',
+      toolName: 'get_host_stats',
+      isError: false,
+      outputText: '{"cpuUsagePct": 88.2}',
+      truncated: false,
+      redacted: false,
+      latencyMs: 42,
+    });
+
+    const sshSession: import('../types').SessionInfo = {
+      sessionId: 'sess-ssh-1',
+      kind: 'ssh',
+      title: 'web-01',
+      shell: '/bin/bash',
+      cwd: '/srv/app',
+      hostId: 'host-1',
+      state: 'running',
+      connectionStage: null,
+      exitCode: null,
+      error: null,
+      errorPayload: null,
+      negotiatedKex: null,
+      autoReconnect: false,
+      reconnectAttempt: 0,
+      cols: 120,
+      rows: 34,
+      pid: null,
+      shellIntegrationStatus: 'active',
+      recordingLogId: null,
+      createdAt: '2026-12-29T00:00:00Z',
+      privateMode: false,
+    };
+
+    render(
+      <AiAssistantModal
+        open={true}
+        settings={makeSettings(true)}
+        activeSession={sshSession}
+        t={t}
+        onClose={vi.fn()}
+        onOpenAiSettings={vi.fn()}
+        onInsertCommand={vi.fn()}
+        onGrabSelection={() => ''}
+        onGrabLastOutput={() => ''}
+      />,
+    );
+
+    await waitFor(() => expect(vi.mocked(aiListBuiltinTools)).toHaveBeenCalled());
+
+    fireEvent.change(screen.getByPlaceholderText(t('ai.promptPlaceholder')), {
+      target: { value: 'why is server slow?' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: t('ai.previewAndGenerateBtn') }));
+    fireEvent.click(await screen.findByRole('button', { name: t('ai.previewConfirmSend') }));
+
+    const runLocalBtn = await screen.findByRole('button', { name: t('ai.builtinApproveRun') });
+    fireEvent.click(runLocalBtn);
+
+    await waitFor(() => {
+      expect(vi.mocked(aiRunBuiltinTool)).toHaveBeenCalledWith({
+        sessionId: 'sess-ssh-1',
+        hostId: 'host-1',
+        toolName: 'get_host_stats',
+        args: {},
+      });
+    });
+    expect(vi.mocked(mcpCallExternalTool)).not.toHaveBeenCalled();
+    expect(await screen.findByText('{"cpuUsagePct": 88.2}')).toBeTruthy();
+
+    // Clicking re-generate must open outbound preview again with toolResults attached (never bypass gate)
+    fireEvent.click(screen.getByRole('button', { name: t('ai.mcpRegenerateWithTools') }));
+    await waitFor(() => {
+      expect(vi.mocked(aiPreviewOutbound)).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          mode: 'generate',
+          request: expect.objectContaining({
+            toolResults: expect.arrayContaining([
+              expect.objectContaining({
+                serverId: '__flip_local__',
+                toolName: 'get_host_stats',
+                outputText: '{"cpuUsagePct": 88.2}',
+              }),
+            ]),
+          }),
+        }),
+      );
+    });
+  });
+
+  it('blocks built-in local tools on private sessions', async () => {
+    vi.mocked(aiListBuiltinTools).mockResolvedValue([
+      {
+        serverId: '__flip_local__',
+        serverName: 'Flip Local (Read-Only)',
+        toolName: 'read_recent_command_blocks',
+        description: 'Read blocks',
+        inputSchema: { type: 'object', properties: {} },
+        readOnlyHint: true,
+        destructiveHint: false,
+      },
+    ]);
+    vi.mocked(aiPreviewOutbound).mockResolvedValueOnce({
+      mode: 'generate',
+      provider: 'openai',
+      model: 'gpt-4o-mini',
+      endpointUrl: 'https://api.openai.com/v1',
+      userMessage: 'preview',
+      contextSummary: 'private',
+      hadSecrets: false,
+      manualUnredacted: false,
+      redactionHits: [],
+      confirmationToken: 'tok-p',
+      payloadSha256: 'sha-p',
+      expiresInSecs: 300,
+    });
+
+    render(
+      <AiAssistantModal
+        open={true}
+        settings={makeSettings(true)}
+        activeSession={{
+          sessionId: 'sess-priv',
+          kind: 'ssh',
+          title: 'secret-prod',
+          shell: '/bin/bash',
+          cwd: '/',
+          hostId: 'host-p',
+          state: 'running',
+          connectionStage: null,
+          exitCode: null,
+          error: null,
+          errorPayload: null,
+          negotiatedKex: null,
+          autoReconnect: false,
+          reconnectAttempt: 0,
+          cols: 120,
+          rows: 34,
+          pid: null,
+          shellIntegrationStatus: 'active',
+          recordingLogId: null,
+          createdAt: '2026-12-29T00:00:00Z',
+          privateMode: true,
+        }}
+        t={t}
+        onClose={vi.fn()}
+        onOpenAiSettings={vi.fn()}
+        onInsertCommand={vi.fn()}
+        onGrabSelection={() => ''}
+        onGrabLastOutput={() => ''}
+      />,
+    );
+
+    const toggle = screen.getByLabelText(t('ai.builtinToolsToggle')) as HTMLInputElement;
+    expect(toggle.disabled).toBe(true);
+    expect(toggle.checked).toBe(false);
+
+    fireEvent.change(screen.getByPlaceholderText(t('ai.promptPlaceholder')), {
+      target: { value: 'check memory' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: t('ai.previewAndGenerateBtn') }));
+    await waitFor(() => {
+      expect(vi.mocked(aiPreviewOutbound)).toHaveBeenCalledWith(
+        expect.objectContaining({
+          mode: 'generate',
+          request: expect.objectContaining({
+            availableMcpTools: [],
+          }),
+        }),
+      );
+    });
   });
 });

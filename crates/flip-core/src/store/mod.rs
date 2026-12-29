@@ -1,3 +1,4 @@
+pub mod baselines;
 pub mod entities;
 pub mod history;
 pub mod identity;
@@ -1078,6 +1079,43 @@ impl Store {
             .map_err(|e| FlipError::Storage(e.to_string()))?;
             tx.commit()
                 .map_err(|e| FlipError::Storage(format!("schema v10 commit failed: {e}")))?;
+        }
+
+        // Schema v11: DEK-encrypted Cluster Structured Lens baseline snapshots
+        let has_v11: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 11)",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        if !has_v11 {
+            let tx = conn
+                .transaction()
+                .map_err(|e| FlipError::Storage(format!("schema v11 begin failed: {e}")))?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS cluster_baselines (
+                     id TEXT PRIMARY KEY,
+                     name TEXT NOT NULL,
+                     command TEXT NOT NULL,
+                     lens_kind TEXT NOT NULL,
+                     host_count INTEGER NOT NULL DEFAULT 0,
+                     row_count INTEGER NOT NULL DEFAULT 0,
+                     payload_enc BLOB NOT NULL,
+                     created_at TEXT NOT NULL,
+                     updated_at TEXT NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_cluster_baselines_lens_created
+                     ON cluster_baselines(lens_kind, created_at DESC);",
+            )
+            .map_err(|e| FlipError::Storage(format!("schema v11 cluster_baselines failed: {e}")))?;
+            tx.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (11, ?1)",
+                params![now_iso_utc()],
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+            tx.commit()
+                .map_err(|e| FlipError::Storage(format!("schema v11 commit failed: {e}")))?;
         }
 
         Ok(fresh_install)

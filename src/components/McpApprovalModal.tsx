@@ -14,6 +14,11 @@ import {
   computeApprovalRemainingMs,
   computeApprovalRemainingSecs,
 } from '../lib/mcpApproval';
+import {
+  MCP_POLICY_PRESETS,
+  detectMatchingMcpPreset,
+  type McpPolicyPreset,
+} from '../lib/mcpPresets';
 import { useAnimatedPresence, useRetainedValue } from '../lib/useAnimatedPresence';
 import { Dialog } from './ui/Dialog';
 import { InlineBanner } from './ui/Controls';
@@ -210,6 +215,44 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
                 <code>
                   {d.requestedTool} (scope: {d.requiredScope})
                 </code>
+              </div>
+            </div>
+
+            <div className="info-card" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <span className="muted-text" style={{ fontSize: 11.5 }}>
+                {t('mcp.presetsLabel')}
+              </span>
+              <div className="page-header-actions" style={{ flexWrap: 'wrap', gap: 6 }}>
+                {MCP_POLICY_PRESETS.map((preset: McpPolicyPreset) => {
+                  const matchedId = detectMatchingMcpPreset({
+                    scopes: selectedScopes,
+                    prodAccess: initialProdPolicy,
+                    targetScopeMode: initialScopeMode,
+                    allowLocalSessions: initialAllowLocal,
+                  });
+                  const active = matchedId === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      className={`btn-xs ${active ? 'btn-primary' : 'btn-secondary'}`}
+                      aria-pressed={active}
+                      title={t(preset.descKey)}
+                      disabled={isExiting}
+                      onClick={() => {
+                        if (isExiting) return;
+                        setSelectedScopes([...preset.scopes]);
+                        setInitialProdPolicy(preset.prodAccess);
+                        setInitialScopeMode(preset.targetScopeMode);
+                        setInitialAllowedGroupIds([]);
+                        setInitialAllowedHostIds([]);
+                        setInitialAllowLocal(preset.allowLocalSessions);
+                      }}
+                    >
+                      {t(preset.nameKey)}
+                    </button>
+                  );
+                })}
               </div>
             </div>
 

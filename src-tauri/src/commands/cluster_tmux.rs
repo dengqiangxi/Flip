@@ -953,3 +953,38 @@ pub fn tmux_detach_session_cmd(
         .detach_tmux_session(&session_id)
         .map_err(map_err)
 }
+
+#[tauri::command]
+pub fn cluster_list_baselines_cmd(
+    lens_kind: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Vec<ClusterBaselineMeta>, FlipErrorPayload> {
+    state
+        .store
+        .list_cluster_baselines(lens_kind.as_deref())
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn cluster_get_baseline_cmd(
+    id: String,
+    state: State<'_, AppState>,
+) -> Result<ClusterBaselineRecord, FlipErrorPayload> {
+    state.store.get_cluster_baseline(&id).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn cluster_save_baseline_cmd(
+    input: ClusterBaselineSaveInput,
+    state: State<'_, AppState>,
+) -> Result<ClusterBaselineMeta, FlipErrorPayload> {
+    state.store.save_cluster_baseline(&input).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn cluster_delete_baseline_cmd(
+    id: String,
+    state: State<'_, AppState>,
+) -> Result<bool, FlipErrorPayload> {
+    state.store.delete_cluster_baseline(&id).map_err(map_err)
+}

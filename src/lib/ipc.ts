@@ -23,6 +23,9 @@ import type {
   CliInstallStatus,
   CloneGroupResult,
   BuiltInClusterPreset,
+  ClusterBaselineMeta,
+  ClusterBaselineRecord,
+  ClusterBaselineSaveInput,
   ClusterCsvExportMode,
   ClusterExecutePatchCmdInput,
   ClusterHealthCheckCmdInput,
@@ -62,6 +65,7 @@ import type {
   TmuxOpResult,
   TmuxRenameSessionRequest,
   ExternalMcpToolCallResult,
+  ExternalMcpToolFull,
   ExternalMcpToolListResult,
   TailscaleDiscoveryResult,
   TrzszProgressEvent,
@@ -102,10 +106,14 @@ import type {
   McpAuditLogRecord,
   McpAuditQueryFilter,
   McpBatchApproveResult,
+  McpClientConfigApplyResult,
+  McpClientConfigPreview,
   McpClientConfigSnippet,
+  McpClientInstallStatus,
   McpClientPolicyPatch,
   McpClientRecord,
   McpFocusSessionEvent,
+  McpHandshakeReport,
   McpServerHealthReport,
   McpServerImportResult,
   McpServerInput,
@@ -1341,6 +1349,34 @@ export function mcpGenerateClientConfig(
   return invoke<McpClientConfigSnippet>('mcp_generate_client_config_cmd', { client });
 }
 
+export function mcpInspectClientConfigs(): Promise<McpClientInstallStatus[]> {
+  return invoke<McpClientInstallStatus[]>('mcp_inspect_client_configs_cmd');
+}
+
+export function mcpPreviewClientConfigApply(
+  client: string,
+  remove = false,
+): Promise<McpClientConfigPreview> {
+  return invoke<McpClientConfigPreview>('mcp_preview_client_config_apply_cmd', {
+    client,
+    remove,
+  });
+}
+
+export function mcpApplyClientConfig(
+  client: string,
+  remove = false,
+): Promise<McpClientConfigApplyResult> {
+  return invoke<McpClientConfigApplyResult>('mcp_apply_client_config_cmd', {
+    client,
+    remove,
+  });
+}
+
+export function mcpTestHandshake(): Promise<McpHandshakeReport> {
+  return invoke<McpHandshakeReport>('mcp_test_handshake_cmd');
+}
+
 export function mcpListServers(): Promise<McpServerRecord[]> {
   return invoke<McpServerRecord[]>('mcp_list_servers_cmd');
 }
@@ -1856,6 +1892,24 @@ export function mcpCallExternalTool(
   });
 }
 
+export function aiListBuiltinTools(): Promise<ExternalMcpToolFull[]> {
+  return invoke<ExternalMcpToolFull[]>('ai_list_builtin_tools_cmd');
+}
+
+export function aiRunBuiltinTool(params: {
+  sessionId?: string | null;
+  hostId?: string | null;
+  toolName: string;
+  args?: Record<string, unknown>;
+}): Promise<ExternalMcpToolCallResult> {
+  return invoke<ExternalMcpToolCallResult>('ai_run_builtin_tool_cmd', {
+    sessionId: params.sessionId ?? null,
+    hostId: params.hostId ?? null,
+    toolName: params.toolName,
+    arguments: params.args ?? {},
+  });
+}
+
 export function onConfirmCloseRequested(
   handler: (req: ConfirmCloseRequest) => void,
 ): Promise<UnlistenFn> {
@@ -1974,6 +2028,28 @@ export function clusterExportCsv(opts: {
     mode: opts.mode ?? 'structured',
     report: opts.report ?? null,
   });
+}
+
+export function clusterListBaselines(
+  lensKind?: string | null,
+): Promise<ClusterBaselineMeta[]> {
+  return invoke<ClusterBaselineMeta[]>('cluster_list_baselines_cmd', {
+    lensKind: lensKind ?? null,
+  });
+}
+
+export function clusterGetBaseline(id: string): Promise<ClusterBaselineRecord> {
+  return invoke<ClusterBaselineRecord>('cluster_get_baseline_cmd', { id });
+}
+
+export function clusterSaveBaseline(
+  input: ClusterBaselineSaveInput,
+): Promise<ClusterBaselineMeta> {
+  return invoke<ClusterBaselineMeta>('cluster_save_baseline_cmd', { input });
+}
+
+export function clusterDeleteBaseline(id: string): Promise<boolean> {
+  return invoke<boolean>('cluster_delete_baseline_cmd', { id });
 }
 
 export function onClusterTaskProgress(
