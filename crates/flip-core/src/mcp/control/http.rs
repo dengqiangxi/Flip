@@ -466,6 +466,7 @@ mod tests {
             client_id: "c1".into(),
             client_name: "codex".into(),
             tool: "run_command".into(),
+            exec_mode: Some("exec_only".into()),
             target_label: "ts/gateway".into(),
             session_id: Some("s1".into()),
             summary: "nginx -t".into(),
@@ -481,6 +482,11 @@ mod tests {
         };
         let cv = serde_json::to_value(&confirm_ev).unwrap();
         assert_eq!(cv["kind"], "toolConfirm");
+        assert_eq!(cv["execMode"], "exec_only");
+        let mut legacy = cv.clone();
+        legacy.as_object_mut().unwrap().remove("execMode");
+        let old: McpApprovalKind = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(serde_json::to_value(old).unwrap(), legacy);
         assert_eq!(cv["clientName"], "codex");
         assert_eq!(cv["targetLabel"], "ts/gateway");
         assert_eq!(cv["canAllowSessionPrefix"], true);

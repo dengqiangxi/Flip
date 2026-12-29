@@ -62,7 +62,8 @@ async function boot(tabs: unknown[], locked = false, conflict = false) {
   }) as typeof invoke);
   const { App } = await import('../App');
   const ui = render(<App />);
-  await waitFor(() => expect(commands).toContain('show_main_window'));
+  // The 25-tab restore can exceed the library's 1s wait on a busy runner. Startup timing has a native smoke test.
+  await waitFor(() => expect(commands).toContain('show_main_window'), { timeout: 3000 });
   return { ui, writes, events, commands, snapshot, unlock() {
     locked = false;
     events.vault_status_changed({payload:{unlocked:true}});

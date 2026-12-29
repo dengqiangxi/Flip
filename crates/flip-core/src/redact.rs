@@ -125,6 +125,13 @@ fn re_cli_long_secret_flag() -> &'static Regex {
     })
 }
 
+fn re_json_secret() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(
+        r#"(?im)("[A-Z0-9_.-]*(?:PASS(?:WORD|WD|PHRASE)?|SECRET|TOKEN|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|CREDENTIALS?|MYSQL_PWD|PGPASSWORD|AUTHORIZATION|COOKIE)"\s*:\s*)("(?:[^"\\\r\n]|\\.)*(?:"|\\?\r?$)|[0-9.e+-]+)"#
+    ).expect("valid JSON secret regex"))
+}
+
 fn re_kv_secret() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -173,6 +180,17 @@ pub fn redact_text(input: &str, extra_literals: &[&str]) -> RedactionResult {
         .replace_all(&text, |_caps: &regex::Captures<'_>| {
             record_hit(&mut counts, "pem_private_key");
             "[REDACTED:PRIVATE_KEY_TRUNCATED]"
+        })
+        .into_owned();
+
+    // Protect quoted JSON fields before any other rule can split an escaped string.
+    text = re_json_secret()
+        .replace_all(&text, |caps: &regex::Captures<'_>| {
+            if is_safe_placeholder_value(&caps[2]) {
+                return caps[0].to_string();
+            }
+            record_hit(&mut counts, "kv_secret");
+            format!("{}\"[REDACTED:KV_SECRET]\"", &caps[1])
         })
         .into_owned();
 
@@ -440,6 +458,26 @@ mod tests {
             "log header\n[REDACTED:PRIVATE_KEY_TRUNCATED]"
         );
         assert!(!rt.redacted_text.contains("MIIEpA"));
+    }
+
+    #[test]
+    fn masks_json_log_credentials_without_breaking_json() {
+        let input = r#"{"status":502,"db":{"password":"a\"b,c"},"x-api-key":"private","accessToken":12345}"#;
+        let result = redact_text(input, &[]);
+        let report: serde_json::Value = serde_json::from_str(&result.redacted_text).unwrap();
+        assert_eq!(report["status"], 502);
+        for value in [
+            &report["db"]["password"],
+            &report["x-api-key"],
+            &report["accessToken"],
+        ] {
+            assert_eq!(value, "[REDACTED:KV_SECRET]");
+        }
+        assert!(
+            !redact_text(r#"{"password":"cut short"#, &[])
+                .redacted_text
+                .contains("cut")
+        );
     }
 
     #[test]

@@ -191,7 +191,7 @@ impl SessionManager {
                     chain_guard,
                     ..
                 } => {
-                    let my_gen = generation.fetch_add(1, Ordering::AcqRel) + 1;
+                    let my_gen = self.retire_ssh_prompts(session_id, generation);
                     let fresh_cancel = Arc::new(Notify::new());
                     let old_cancel = {
                         let mut guard = cancel.lock().unwrap();
@@ -283,9 +283,13 @@ impl SessionManager {
     ) {
         let events_tx = self.events_tx.clone();
         let logs_tx = self.logs_tx.clone();
-        let prompts_tx = self.prompts_tx.clone();
+        let SessionTransport::Ssh { generation, .. } = &rt.transport else {
+            return;
+        };
+        let session_id = rt.info.lock().unwrap().session_id.clone();
+        let prompt =
+            self.prompt_requester_for(session_id.clone(), Some((Arc::clone(generation), my_gen)));
         let shell_events_tx = self.shell_events_tx.clone();
-        let pending_prompts = Arc::clone(&self.pending_prompts);
         let base_delay_ms = self.reconnect_base_delay_ms.load(Ordering::Acquire);
         let ssh_data_dir = self.data_dir.lock().unwrap().clone();
         let sup_data_dir = ssh_data_dir.clone();
@@ -296,7 +300,6 @@ impl SessionManager {
 
         tokio::spawn(async move {
             let worker = tokio::spawn(async move {
-                let session_id = rt.info.lock().unwrap().session_id.clone();
                 let generation = match &rt.transport {
                     SessionTransport::Ssh { generation, .. } => Arc::clone(generation),
                     _ => return,
@@ -385,20 +388,7 @@ impl SessionManager {
                     let request_prompt: PromptRequester = if use_non_interactive {
                         make_non_interactive_prompt_requester()
                     } else {
-                        let pm_map = Arc::clone(&pending_prompts);
-                        let pm_tx = prompts_tx.clone();
-                        let sid_pm = session_id.clone();
-                        Arc::new(
-                            move |prompt_req: AuthPromptRequest,
-                                  responder: oneshot::Sender<AuthPromptResponse>| {
-                                pm_map.lock().unwrap().insert(
-                                    prompt_req.request_id.clone(),
-                                    (sid_pm.clone(), responder),
-                                );
-                                let _ = pm_tx.send(prompt_req);
-                                Ok(())
-                            },
-                        )
+                        Arc::clone(&prompt)
                     };
 
                     let ctx = Arc::new(SshConnectContext {

@@ -1877,6 +1877,7 @@ export type McpApprovalDetail =
     }
   | {
       kind: 'toolConfirm';
+      execMode?: 'pty' | 'exec_only' | null;
       clientId: string;
       clientName: string;
       tool: string;
