@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use flip_core::cli::{CliOutcome, default_keychain_backend, try_dispatch_early};
+use flip_core::k8s::{KubeLogStreamManager, KubePortForwardManager};
 use flip_core::mcp::control::McpRuntime;
 use flip_core::paths::{AdvisoryLock, FlipPaths, set_mode_0600};
 use flip_core::pf::PortForwardManager;
@@ -21,6 +22,7 @@ use flip_core::session::{SessionManager, SessionState};
 use flip_core::sftp::SftpManager;
 use flip_core::store::Store;
 use flip_core::store::settings::WindowGeometry;
+use flip_core::tmux_cc::TmuxControlManager;
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize, RunEvent, WindowEvent};
 use tracing_subscriber::EnvFilter;
@@ -291,6 +293,9 @@ fn main() {
     }
     let pf = Arc::new(PortForwardManager::new());
     pf.set_transport_pool(Arc::clone(&ssh_pool));
+    let kube_pf = Arc::new(KubePortForwardManager::new());
+    let kube_logs = Arc::new(KubeLogStreamManager::new());
+    let tmux_cc = Arc::new(TmuxControlManager::new());
     let recovery = Arc::new(RecoveryOrchestrator::new(
         Arc::clone(&store),
         Arc::clone(&sessions),
@@ -332,6 +337,9 @@ fn main() {
         sessions: Arc::clone(&sessions),
         sftp: Arc::clone(&sftp),
         pf: Arc::clone(&pf),
+        kube_pf: Arc::clone(&kube_pf),
+        kube_logs: Arc::clone(&kube_logs),
+        tmux_cc: Arc::clone(&tmux_cc),
         recovery: Arc::clone(&recovery),
         mcp: Arc::clone(&mcp),
         cluster: Arc::clone(&cluster),
@@ -471,6 +479,11 @@ fn main() {
                     state.media_previews.release_for_window(window.label());
                     state.sessions.mark_window_closed(window.label());
                     if window.label() != "main" {
+                        for cc in state.tmux_cc.list() {
+                            if cc.owner_window.as_deref() == Some(window.label()) {
+                                state.tmux_cc.detach(&cc.cc_id);
+                            }
+                        }
                         let closed = state.sessions.close_sessions_for_window(window.label());
                         if closed > 0 {
                             tracing::info!(
@@ -1010,6 +1023,44 @@ fn main() {
                 },
             );
 
+            // 9. Phase 3: Forward Kubernetes port-forward status, redacted Pod log chunks,
+            //    and window-scoped native `tmux -CC` control-mode state transitions.
+            let handle_kube_pf = app.handle().clone();
+            spawn_broadcast_forwarder(
+                "kube_pf_changed",
+                kube_pf.subscribe(),
+                None,
+                move |ev| {
+                    let _ = handle_kube_pf.emit("kube_pf_changed", ev);
+                },
+            );
+
+            let handle_kube_logs = app.handle().clone();
+            spawn_broadcast_forwarder(
+                "kube_log_chunk",
+                kube_logs.subscribe(),
+                None,
+                move |ev| {
+                    let _ = handle_kube_logs.emit("kube_log_chunk", ev);
+                },
+            );
+
+            let handle_tmux_cc = app.handle().clone();
+            spawn_broadcast_forwarder(
+                "tmux_cc_state",
+                tmux_cc.subscribe(),
+                None,
+                move |ev| {
+                    if let Some(target_win) = ev.state.owner_window.clone()
+                        && handle_tmux_cc.get_webview_window(&target_win).is_some()
+                    {
+                        let _ = handle_tmux_cc.emit_to(&target_win, "tmux_cc_state", ev);
+                    } else {
+                        let _ = handle_tmux_cc.emit("tmux_cc_state", ev);
+                    }
+                },
+            );
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1304,6 +1355,25 @@ fn main() {
             commands::get_uptime_ms,
             commands::get_runtime_metrics,
             commands::finish_smoke_test,
+            commands::list_kube_contexts_cmd,
+            commands::kube_pf_list_cmd,
+            commands::kube_pf_start_cmd,
+            commands::kube_pf_stop_cmd,
+            commands::kube_logs_fetch_cmd,
+            commands::kube_logs_start_stream_cmd,
+            commands::kube_logs_stop_stream_cmd,
+            commands::cloud_list_proxy_templates_cmd,
+            commands::cloud_discover_instances_cmd,
+            commands::cloud_import_instances_cmd,
+            commands::tmux_cc_list_cmd,
+            commands::tmux_cc_attach_cmd,
+            commands::tmux_cc_new_window_cmd,
+            commands::tmux_cc_split_pane_cmd,
+            commands::tmux_cc_kill_pane_cmd,
+            commands::tmux_cc_kill_window_cmd,
+            commands::tmux_cc_rename_window_cmd,
+            commands::tmux_cc_refresh_size_cmd,
+            commands::tmux_cc_detach_cmd,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build flip Tauri application");
@@ -1347,6 +1417,9 @@ fn main() {
             let state = app_handle.state::<AppState>();
             state.media_previews.clear();
             state.mcp.stop_control_server();
+            state.kube_pf.stop_all();
+            state.kube_logs.stop_all();
+            state.tmux_cc.detach_all();
             tauri::async_runtime::block_on(async {
                 flip_core::mcp::client::shutdown_mcp_client_pool().await;
                 if state.sessions.shutdown().await.is_err() {

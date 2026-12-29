@@ -43,6 +43,7 @@ import type {
   TabState,
   ThemeDefinition,
   TmuxAttachConfig,
+  TmuxCcSessionState,
   TmuxWorkspaceRestoreRef,
   TrzszProgressEvent,
   VaultStatus,
@@ -50,6 +51,7 @@ import type {
 } from './types';
 import { createTranslator, syncDocumentLanguage, type I18nKey } from './lib/i18n';
 import { resolveBroadcastTypingPlan } from './lib/broadcastTyping';
+import { findTmuxPaneIdForNode, reconcileTmuxCcTabs } from './lib/tmuxControlLayout';
 import { matchSavedHostForSshUrl } from './lib/sshUrl';
 import { useSshUrlHandler } from './hooks/useSshUrlHandler';
 import { useToastNotifications } from './hooks/useToastNotifications';
@@ -122,6 +124,7 @@ import {
   onVaultStatusChanged,
   onSftpProgress,
   onShellEvent,
+  onTmuxCcState,
   onTrzszProgress,
   onTrzszRequested,
   openNewWindow,
@@ -145,6 +148,11 @@ import {
   startPfRule,
   startSessionRecording,
   stopSessionRecording,
+  tmuxCcAttach,
+  tmuxCcDetach,
+  tmuxCcKillPane,
+  tmuxCcKillWindow,
+  tmuxCcSplitPane,
   tmuxDetachSession,
   upsertRecordingGroup,
 } from './lib/ipc';
@@ -363,7 +371,7 @@ interface TabSplitViewportProps {
   onOpenTmuxAttach: (
     hostId: string,
     attach: TmuxAttachConfig,
-    opts?: { privateMode?: boolean },
+    opts?: { privateMode?: boolean; controlMode?: boolean },
   ) => void;
   onFocusExistingSession: (sessionId: string) => void;
   onToggleRecording: (sessionId: string) => void;
@@ -727,6 +735,8 @@ export const App: React.FC = () => {
   settingsRef.current = settings;
   const sessionsRef = useRef(sessions);
   sessionsRef.current = sessions;
+  const hostsRef = useRef(hosts);
+  hostsRef.current = hosts;
   const activeTabIdRef = useRef(activeTabId);
   activeTabIdRef.current = activeTabId;
   const activeSectionRef = useRef(activeSection);
@@ -931,14 +941,102 @@ export const App: React.FC = () => {
     [hosts, flushEarlyPromptsForSession],
   );
 
+  const applyTmuxCcSessionState = useCallback(
+    async (ccState: TmuxCcSessionState, kind: 'state' | 'exit' | string) => {
+      if (kind !== 'exit' && ccState.connected) {
+        const neededIds: string[] = [];
+        for (const win of ccState.windows) {
+          for (const sid of Object.values(win.paneSessions)) {
+            if (!sessionsRef.current[sid]) neededIds.push(sid);
+          }
+        }
+        if (neededIds.length > 0) {
+          try {
+            const allSessions = await listSessions();
+            const map: Record<string, SessionInfo> = { ...sessionsRef.current };
+            for (const s of allSessions) {
+              map[s.sessionId] = s;
+            }
+            sessionsRef.current = map;
+            setSessions(map);
+          } catch {
+            // best-effort hydration
+          }
+        }
+      }
+
+      const host = hostsRef.current.find((h) => h.id === ccState.hostId);
+      const envTag = host ? inferHostEnv(host) : null;
+
+      setTabs((prev) => {
+        const res = reconcileTmuxCcTabs(prev, ccState, kind, envTag);
+        if (res.activateTabId) {
+          setActiveTabId(res.activateTabId);
+          setActiveSection('terminals');
+        } else if (
+          res.removedTabIds.length > 0 &&
+          res.removedTabIds.includes(activeTabIdRef.current)
+        ) {
+          const fallback = res.nextTabs[res.nextTabs.length - 1];
+          setActiveTabId(fallback?.id ?? '');
+        }
+        return res.nextTabs;
+      });
+
+      if (kind === 'exit') {
+        pushToast(
+          `${t('tmux.ccDetachedToast')}: ${ccState.hostLabel} (${ccState.tmuxSessionName})`,
+          'info',
+        );
+      }
+    },
+    [pushToast, t],
+  );
+
+  const applyTmuxCcSessionStateRef = useRef(applyTmuxCcSessionState);
+  applyTmuxCcSessionStateRef.current = applyTmuxCcSessionState;
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void onTmuxCcState((ev) => {
+      if (!active) return;
+      void applyTmuxCcSessionStateRef.current(ev.state, ev.kind);
+    })
+      .then((fn) => {
+        if (!active) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
+
   const handleAttachTmuxSession = useCallback(
     async (
       hostId: string,
       attach: TmuxAttachConfig,
-      opts?: { privateMode?: boolean },
+      opts?: { privateMode?: boolean; controlMode?: boolean },
     ) => {
       try {
         const target = estimateViewportGrid();
+        if (opts?.controlMode) {
+          const ccState = await tmuxCcAttach({
+            hostId,
+            attach,
+            cols: target.cols,
+            rows: target.rows,
+            privateMode: Boolean(opts?.privateMode),
+          });
+          await applyTmuxCcSessionState(ccState, 'state');
+          pushToast(
+            `${t('tmux.ccAttachedToast')}: ${ccState.hostLabel} (${ccState.tmuxSessionName})`,
+            'ok',
+          );
+          return;
+        }
         await openSshTab({
           hostId,
           cols: target.cols,
@@ -954,7 +1052,7 @@ export const App: React.FC = () => {
         );
       }
     },
-    [estimateViewportGrid, openSshTab, pushToast],
+    [applyTmuxCcSessionState, estimateViewportGrid, openSshTab, pushToast, t],
   );
 
   const handleConnectHostEntry = useCallback(
@@ -2868,6 +2966,20 @@ export const App: React.FC = () => {
   const executeCloseTab = useCallback(
     (tabId: string) => {
       const target = tabsRef.current.find((tb) => tb.id === tabId);
+      if (target?.tmuxCc) {
+        const { ccId, windowId, readOnly } = target.tmuxCc;
+        const ccTabCount = tabsRef.current.filter((tb) => tb.tmuxCc?.ccId === ccId).length;
+        if (readOnly || ccTabCount <= 1) {
+          void tmuxCcDetach(ccId).catch((err) => {
+            pushToast((err as { detail?: string })?.detail || String(err), 'danger');
+          });
+        } else {
+          void tmuxCcKillWindow(ccId, windowId).catch((err) => {
+            pushToast((err as { detail?: string })?.detail || String(err), 'danger');
+          });
+        }
+        return;
+      }
       const closedIds: string[] = [];
       if (target) {
         recordClosedTab(target);
@@ -2900,7 +3012,7 @@ export const App: React.FC = () => {
         return next;
       });
     },
-    [recordClosedTab, closeSessions],
+    [recordClosedTab, closeSessions, pushToast],
   );
 
   const handleCloseTab = useCallback(
@@ -2941,11 +3053,28 @@ export const App: React.FC = () => {
         return;
       }
 
+      const activePane =
+        findPane(targetTab.root, targetTab.activePaneId) ?? collectPanes(targetTab.root)[0];
+
+      if (targetTab.tmuxCc && activePane) {
+        const tmuxPaneId = findTmuxPaneIdForNode(activePane, targetTab.tmuxCc.ccId);
+        if (tmuxPaneId) {
+          try {
+            await tmuxCcSplitPane(
+              targetTab.tmuxCc.ccId,
+              tmuxPaneId,
+              direction === 'horizontal',
+            );
+          } catch (err) {
+            pushToast((err as { detail?: string })?.detail || String(err), 'danger');
+          }
+          return;
+        }
+      }
+
       // Compute exact post-split dimensions BEFORE spawning so:
       // 1) the existing pane receives SIGWINCH immediately (preventing zsh PROMPT_SP width races)
       // 2) the new pane's PTY spawns at its real split dimensions from byte 0
-      const activePane =
-        findPane(targetTab.root, targetTab.activePaneId) ?? collectPanes(targetTab.root)[0];
       const liveDims = activePane
         ? paneHandlesRef.current.get(activePane.sessionId)?.getDimensions()
         : undefined;
@@ -2976,11 +3105,29 @@ export const App: React.FC = () => {
       setActiveTabId(tid);
       setActiveSection('terminals');
     },
-    [tabs, activeTabId, handleNewTab, spawnLocalPane, estimateViewportGrid],
+    [tabs, activeTabId, handleNewTab, spawnLocalPane, estimateViewportGrid, pushToast],
   );
 
   const executeClosePane = useCallback((paneId: string) => {
     const ownerTab = tabsRef.current.find((tb) => findPane(tb.root, paneId));
+    if (ownerTab?.tmuxCc) {
+      const { ccId, readOnly } = ownerTab.tmuxCc;
+      const closingPane = findPane(ownerTab.root, paneId);
+      const tmuxPaneId = closingPane ? findTmuxPaneIdForNode(closingPane, ccId) : null;
+      const totalCcPanes = tabsRef.current
+        .filter((tb) => tb.tmuxCc?.ccId === ccId)
+        .reduce((acc, tb) => acc + collectPanes(tb.root).length, 0);
+      if (readOnly || totalCcPanes <= 1 || !tmuxPaneId) {
+        void tmuxCcDetach(ccId).catch((err) => {
+          pushToast((err as { detail?: string })?.detail || String(err), 'danger');
+        });
+      } else {
+        void tmuxCcKillPane(ccId, tmuxPaneId).catch((err) => {
+          pushToast((err as { detail?: string })?.detail || String(err), 'danger');
+        });
+      }
+      return;
+    }
     if (ownerTab) {
       const remaining = collectPanes(ownerTab.root).filter((p) => p.id !== paneId);
       setZoomedPaneByTab((prev) => {
@@ -3046,7 +3193,7 @@ export const App: React.FC = () => {
       }
       return out;
     });
-  }, [closeSessions]);
+  }, [closeSessions, pushToast]);
 
   const handleClosePane = useCallback(
     (paneId: string) => {
@@ -6219,7 +6366,11 @@ export const App: React.FC = () => {
   );
 
   const handleOpenTmuxAttachVoid = useCallback(
-    (hid: string, attach: TmuxAttachConfig, opts?: { privateMode?: boolean }) => {
+    (
+      hid: string,
+      attach: TmuxAttachConfig,
+      opts?: { privateMode?: boolean; controlMode?: boolean },
+    ) => {
       void handleAttachTmuxSession(hid, attach, opts);
     },
     [handleAttachTmuxSession],

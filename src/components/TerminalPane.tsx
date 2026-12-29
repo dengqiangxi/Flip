@@ -109,6 +109,8 @@ import {
   startEphemeralLocalForward,
   statSessionPath,
   stopEphemeralLocalForward,
+  tmuxCcDetach,
+  tmuxCcNewWindow,
   tmuxDetachSession,
 } from '../lib/ipc';
 import {
@@ -270,7 +272,7 @@ interface TerminalPaneProps {
   onOpenTmuxAttach?: (
     hostId: string,
     attach: TmuxAttachConfig,
-    opts?: { privateMode?: boolean },
+    opts?: { privateMode?: boolean; controlMode?: boolean },
   ) => void;
   onFocusExistingSession?: (sessionId: string) => void;
   onToggleRecording?: (sessionId: string) => void;
@@ -4852,12 +4854,20 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
               className="ui-ctx-item"
               onClick={() => {
                 setTermCtxMenu(null);
-                void tmuxDetachSession(sessionId).catch((err) => {
+                const ccId =
+                  sessionInfo.tmuxBinding?.controlMode
+                    ? sessionInfo.tmuxBinding.controlClientId
+                    : null;
+                const req = ccId ? tmuxCcDetach(ccId) : tmuxDetachSession(sessionId);
+                void req.catch((err) => {
                   onNotify?.(String((err as { detail?: string })?.detail || err), 'danger');
                 });
               }}
             >
-              <span className="ctx-item-label"><Unlink size={12} /> {t('tmux.detach')}</span>
+              <span className="ctx-item-label">
+                <Unlink size={12} />{' '}
+                {sessionInfo.tmuxBinding.controlMode ? t('tmux.ccDetach') : t('tmux.detach')}
+              </span>
             </button>
           )}
         </Drawer>
@@ -6379,24 +6389,53 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
                 <Layers size={11} />
                 <span>
                   {sessionInfo.tmuxBinding
-                    ? `tmux: ${sessionInfo.tmuxBinding.sessionName}${sessionInfo.tmuxBinding.readOnly ? ' (RO)' : ''}`
+                    ? `${sessionInfo.tmuxBinding.controlMode ? 'tmux -CC' : 'tmux'}: ${sessionInfo.tmuxBinding.sessionName}${sessionInfo.tmuxBinding.readOnly ? ' (RO)' : ''}`
                     : 'tmux'}
                 </span>
               </button>
             )}
+            {sessionInfo?.tmuxBinding?.controlMode &&
+              sessionInfo.tmuxBinding.controlClientId &&
+              !sessionInfo.tmuxBinding.readOnly &&
+              !isEnded && (
+                <button
+                  type="button"
+                  className="statusbar-btn"
+                  title={t('tmux.ccNewWindow')}
+                  onClick={() => {
+                    const ccId = sessionInfo.tmuxBinding?.controlClientId;
+                    if (!ccId) return;
+                    void tmuxCcNewWindow(ccId).catch((err) => {
+                      onNotify?.(String((err as { detail?: string })?.detail || err), 'danger');
+                    });
+                  }}
+                >
+                  <span>+ {t('tmux.ccNewWindow')}</span>
+                </button>
+              )}
             {sessionInfo?.tmuxBinding && !isEnded && (
               <button
                 type="button"
                 className="statusbar-btn"
-                title={t('tmux.detachTooltip')}
+                title={
+                  sessionInfo.tmuxBinding.controlMode
+                    ? t('tmux.ccDetach')
+                    : t('tmux.detachTooltip')
+                }
                 onClick={() => {
-                  void tmuxDetachSession(sessionId).catch((err) => {
+                  const ccId = sessionInfo.tmuxBinding?.controlMode
+                    ? sessionInfo.tmuxBinding.controlClientId
+                    : null;
+                  const req = ccId ? tmuxCcDetach(ccId) : tmuxDetachSession(sessionId);
+                  void req.catch((err) => {
                     onNotify?.(String((err as { detail?: string })?.detail || err), 'danger');
                   });
                 }}
               >
                 <Unlink size={11} />
-                <span>{t('tmux.detach')}</span>
+                <span>
+                  {sessionInfo.tmuxBinding.controlMode ? t('tmux.ccDetach') : t('tmux.detach')}
+                </span>
               </button>
             )}
             {isProtectedHost && !isEnded && (

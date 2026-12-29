@@ -64,7 +64,7 @@ export interface TmuxDrawerProps {
   onAttachSession: (
     hostId: string,
     attach: TmuxAttachConfig,
-    opts?: { privateMode?: boolean },
+    opts?: { privateMode?: boolean; controlMode?: boolean },
   ) => void;
   onFocusExistingSession?: (sessionId: string) => void;
   onNotify?: (text: string, tone?: 'ok' | 'info' | 'warn' | 'danger') => void;
@@ -166,7 +166,12 @@ export const TmuxDrawer: React.FC<TmuxDrawerProps> = ({
   const canKill = inventory ? isTmuxKillAllowed(inventory) : false;
   const supportsStartDir = inventory ? inventory.capabilities.supportsStartDir : true;
 
-  const handleAttach = (sess: TmuxSessionInfo, readOnly: boolean, windowId?: string) => {
+  const handleAttach = (
+    sess: TmuxSessionInfo,
+    readOnly: boolean,
+    windowId?: string,
+    controlMode = false,
+  ) => {
     if (!inventory || !canAttach) return;
     onAttachSession(
       hostId,
@@ -181,7 +186,7 @@ export const TmuxDrawer: React.FC<TmuxDrawerProps> = ({
         tmuxVersion: inventory.versionMajorMinor ?? null,
         intent: 'manual_initial',
       },
-      { privateMode: sourcePrivateMode },
+      { privateMode: sourcePrivateMode, controlMode },
     );
     if (mode === 'modal') onClose();
   };
@@ -752,6 +757,17 @@ export const TmuxDrawer: React.FC<TmuxDrawerProps> = ({
                         onClick={() => handleAttach(sess, false)}
                       >
                         <Play size={11} /> {t('tmux.attach')}
+                      </button>
+                    )}
+                    {inventory.capabilities.supportsStrongIdentity && (
+                      <button
+                        type="button"
+                        className="btn-secondary btn-xs"
+                        disabled={!canAttach || busy}
+                        title={t('tmux.ccAttachTooltip')}
+                        onClick={() => handleAttach(sess, false, undefined, true)}
+                      >
+                        <Layers size={11} /> {t('tmux.ccAttachBtn')}
                       </button>
                     )}
                     <button

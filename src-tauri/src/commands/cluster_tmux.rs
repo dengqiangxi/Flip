@@ -988,3 +988,102 @@ pub fn cluster_delete_baseline_cmd(
 ) -> Result<bool, FlipErrorPayload> {
     state.store.delete_cluster_baseline(&id).map_err(map_err)
 }
+
+// ---- Phase 3: Native tmux -CC Control Mode ----
+
+#[tauri::command]
+pub fn tmux_cc_list_cmd(state: State<'_, AppState>) -> Vec<TmuxCcSessionState> {
+    state.tmux_cc.list()
+}
+
+#[tauri::command]
+pub async fn tmux_cc_attach_cmd(
+    mut req: TmuxCcAttachRequest,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<TmuxCcSessionState, FlipErrorPayload> {
+    enforce_tmux_source_session_window(&state.sessions, &window, req.source_session_id.as_deref())?;
+    req.owner_window = Some(window.label().to_string());
+    state
+        .tmux_cc
+        .attach(Arc::clone(&state.store), Arc::clone(&state.sessions), req)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn tmux_cc_new_window_cmd(
+    cc_id: String,
+    window_name: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<(), FlipErrorPayload> {
+    state
+        .tmux_cc
+        .new_window(&cc_id, window_name.as_deref())
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn tmux_cc_split_pane_cmd(
+    cc_id: String,
+    pane_id: String,
+    horizontal: bool,
+    state: State<'_, AppState>,
+) -> Result<(), FlipErrorPayload> {
+    state
+        .tmux_cc
+        .split_pane(&cc_id, &pane_id, horizontal)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn tmux_cc_kill_pane_cmd(
+    cc_id: String,
+    pane_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), FlipErrorPayload> {
+    state.tmux_cc.kill_pane(&cc_id, &pane_id).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn tmux_cc_kill_window_cmd(
+    cc_id: String,
+    window_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), FlipErrorPayload> {
+    state
+        .tmux_cc
+        .kill_window(&cc_id, &window_id)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn tmux_cc_rename_window_cmd(
+    cc_id: String,
+    window_id: String,
+    new_name: String,
+    state: State<'_, AppState>,
+) -> Result<(), FlipErrorPayload> {
+    state
+        .tmux_cc
+        .rename_window(&cc_id, &window_id, &new_name)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn tmux_cc_refresh_size_cmd(
+    cc_id: String,
+    cols: u16,
+    rows: u16,
+    state: State<'_, AppState>,
+) -> Result<(), FlipErrorPayload> {
+    state
+        .tmux_cc
+        .refresh_size(&cc_id, cols, rows)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn tmux_cc_detach_cmd(cc_id: String, state: State<'_, AppState>) -> bool {
+    state.tmux_cc.detach(&cc_id)
+}

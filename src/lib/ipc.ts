@@ -22,6 +22,11 @@ import type {
   CliInstallScope,
   CliInstallStatus,
   CloneGroupResult,
+  CloudDiscoverRequest,
+  CloudDiscoveryResult,
+  CloudImportRequest,
+  CloudImportResult,
+  CloudProxyTemplate,
   BuiltInClusterPreset,
   ClusterBaselineMeta,
   ClusterBaselineRecord,
@@ -56,6 +61,9 @@ import type {
   CustomLensTestResult,
   LiveBlockSearchHit,
   LiveBlockSearchQuery,
+  TmuxCcAttachRequest,
+  TmuxCcEvent,
+  TmuxCcSessionState,
   TmuxCreateSessionRequest,
   TmuxCreateWindowRequest,
   TmuxDetachClientRequest,
@@ -97,6 +105,12 @@ import type {
   KnownHostRecord,
   KnownHostsImportPreview,
   KnownHostsImportResult,
+  KubeContextsResult,
+  KubeLogChunkEvent,
+  KubePodLogRequest,
+  KubePodLogSnapshot,
+  KubePortForwardInfo,
+  KubePortForwardStartRequest,
   LiveWindowLayoutSaveResult,
   LiveWindowLayoutSnapshot,
   InteractiveSessionLease,
@@ -1474,8 +1488,12 @@ export function listSshCertificateSummaries(): Promise<SshCertificateSummary[]> 
   return invoke<SshCertificateSummary[]>('list_ssh_certificate_summaries_cmd');
 }
 
-export function discoverContainers(): Promise<ContainerDiscoveryResult> {
-  return invoke<ContainerDiscoveryResult>('discover_containers_cmd');
+export function discoverContainers(
+  kubeContext?: string | null,
+): Promise<ContainerDiscoveryResult> {
+  return invoke<ContainerDiscoveryResult>('discover_containers_cmd', {
+    kubeContext: kubeContext ?? null,
+  });
 }
 
 export function discoverTailscale(): Promise<TailscaleDiscoveryResult> {
@@ -2252,4 +2270,113 @@ export function listCustomLensTemplates(): Promise<CustomLensTemplate[]> {
 
 export function servicesDatabase(req: ServicesDatabaseInput): Promise<string> {
   return invoke<string>('services_database', { req });
+}
+
+// =========================================================================
+// Phase 3: Kubernetes Context / Port-Forward / Pod Logs, Cloud Import, tmux -CC
+// =========================================================================
+
+export function listKubeContexts(): Promise<KubeContextsResult> {
+  return invoke<KubeContextsResult>('list_kube_contexts_cmd');
+}
+
+export function kubePfList(): Promise<KubePortForwardInfo[]> {
+  return invoke<KubePortForwardInfo[]>('kube_pf_list_cmd');
+}
+
+export function kubePfStart(req: KubePortForwardStartRequest): Promise<KubePortForwardInfo> {
+  return invoke<KubePortForwardInfo>('kube_pf_start_cmd', { req });
+}
+
+export function kubePfStop(id: string): Promise<boolean> {
+  return invoke<boolean>('kube_pf_stop_cmd', { id });
+}
+
+export function onKubePfChanged(
+  handler: (list: KubePortForwardInfo[]) => void,
+): Promise<UnlistenFn> {
+  return listen<KubePortForwardInfo[]>('kube_pf_changed', (ev) => handler(ev.payload));
+}
+
+export function kubeLogsFetch(req: KubePodLogRequest): Promise<KubePodLogSnapshot> {
+  return invoke<KubePodLogSnapshot>('kube_logs_fetch_cmd', { req });
+}
+
+export function kubeLogsStartStream(req: KubePodLogRequest): Promise<string> {
+  return invoke<string>('kube_logs_start_stream_cmd', { req });
+}
+
+export function kubeLogsStopStream(streamId: string): Promise<boolean> {
+  return invoke<boolean>('kube_logs_stop_stream_cmd', { streamId });
+}
+
+export function onKubeLogChunk(
+  handler: (ev: KubeLogChunkEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<KubeLogChunkEvent>('kube_log_chunk', (ev) => handler(ev.payload));
+}
+
+export function cloudListProxyTemplates(): Promise<CloudProxyTemplate[]> {
+  return invoke<CloudProxyTemplate[]>('cloud_list_proxy_templates_cmd');
+}
+
+export function cloudDiscoverInstances(
+  req: CloudDiscoverRequest,
+): Promise<CloudDiscoveryResult> {
+  return invoke<CloudDiscoveryResult>('cloud_discover_instances_cmd', { req });
+}
+
+export function cloudImportInstances(req: CloudImportRequest): Promise<CloudImportResult> {
+  return invoke<CloudImportResult>('cloud_import_instances_cmd', { req });
+}
+
+export function tmuxCcList(): Promise<TmuxCcSessionState[]> {
+  return invoke<TmuxCcSessionState[]>('tmux_cc_list_cmd');
+}
+
+export function tmuxCcAttach(req: TmuxCcAttachRequest): Promise<TmuxCcSessionState> {
+  return invoke<TmuxCcSessionState>('tmux_cc_attach_cmd', { req });
+}
+
+export function tmuxCcNewWindow(ccId: string, windowName?: string | null): Promise<void> {
+  return invoke<void>('tmux_cc_new_window_cmd', {
+    ccId,
+    windowName: windowName ?? null,
+  });
+}
+
+export function tmuxCcSplitPane(
+  ccId: string,
+  paneId: string,
+  horizontal: boolean,
+): Promise<void> {
+  return invoke<void>('tmux_cc_split_pane_cmd', { ccId, paneId, horizontal });
+}
+
+export function tmuxCcKillPane(ccId: string, paneId: string): Promise<void> {
+  return invoke<void>('tmux_cc_kill_pane_cmd', { ccId, paneId });
+}
+
+export function tmuxCcKillWindow(ccId: string, windowId: string): Promise<void> {
+  return invoke<void>('tmux_cc_kill_window_cmd', { ccId, windowId });
+}
+
+export function tmuxCcRenameWindow(
+  ccId: string,
+  windowId: string,
+  newName: string,
+): Promise<void> {
+  return invoke<void>('tmux_cc_rename_window_cmd', { ccId, windowId, newName });
+}
+
+export function tmuxCcRefreshSize(ccId: string, cols: number, rows: number): Promise<void> {
+  return invoke<void>('tmux_cc_refresh_size_cmd', { ccId, cols, rows });
+}
+
+export function tmuxCcDetach(ccId: string): Promise<boolean> {
+  return invoke<boolean>('tmux_cc_detach_cmd', { ccId });
+}
+
+export function onTmuxCcState(handler: (ev: TmuxCcEvent) => void): Promise<UnlistenFn> {
+  return listen<TmuxCcEvent>('tmux_cc_state', (ev) => handler(ev.payload));
 }

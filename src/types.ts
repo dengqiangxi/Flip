@@ -559,6 +559,10 @@ export interface TmuxSessionBinding {
   postExitState: TmuxPostExitState;
   postExitDetail?: string | null;
   tmuxVersion?: string | null;
+  controlMode?: boolean;
+  controlClientId?: string | null;
+  controlPaneId?: string | null;
+  controlWindowId?: string | null;
 }
 
 export interface TmuxCapabilities {
@@ -1623,6 +1627,14 @@ export type SplitNode = PaneNode | SplitBranchNode;
 
 export type EnvTag = 'prod' | 'staging' | 'dev' | 'unknown' | 'local';
 
+export interface TabTmuxCcBinding {
+  ccId: string;
+  windowId: string;
+  hostId: string;
+  sessionName: string;
+  readOnly: boolean;
+}
+
 export interface TabState {
   id: string;
   title: string;
@@ -1635,6 +1647,7 @@ export interface TabState {
   pinned?: boolean;
   unreadActivity?: boolean;
   bgAlert?: 'ok' | 'err' | 'bell' | null;
+  tmuxCc?: TabTmuxCcBinding | null;
 }
 
 export interface ConfirmCloseRequest {
@@ -2270,14 +2283,32 @@ export interface ContainerTarget {
   name: string;
   namespace: string | null;
   containerName: string | null;
+  containers?: string[];
+  ports?: number[];
   image: string;
   status: string;
   context: string | null;
 }
 
+export interface KubeContextInfo {
+  name: string;
+  cluster: string;
+  user: string;
+  namespace?: string | null;
+  isCurrent: boolean;
+}
+
+export interface KubeContextsResult {
+  kubectlAvailable: boolean;
+  currentContext?: string | null;
+  contexts: KubeContextInfo[];
+  warnings: string[];
+}
+
 export interface ContainerDiscoveryResult {
   dockerAvailable: boolean;
   kubectlAvailable: boolean;
+  activeKubeContext?: string | null;
   targets: ContainerTarget[];
   warnings: string[];
 }
@@ -3754,4 +3785,192 @@ export interface ResolvedHostOpsKnowledge {
   runbooks: ResolvedOpsRunbookEntry[];
   hasOwnKnowledge: boolean;
   updatedAt?: string | null;
+}
+
+// =========================================================================
+// Phase 3: Kubernetes Port-Forward & Pod Logs, Cloud Dynamic Import, tmux -CC
+// =========================================================================
+
+export interface KubePortForwardStartRequest {
+  context?: string | null;
+  namespace: string;
+  resource: string;
+  bindAddress?: string | null;
+  localPort?: number;
+  remotePort: number;
+}
+
+export interface KubePortForwardInfo {
+  id: string;
+  context?: string | null;
+  namespace: string;
+  resource: string;
+  bindAddress: string;
+  localPort: number;
+  remotePort: number;
+  status: 'starting' | 'running' | 'stopped' | 'error' | string;
+  nonLoopbackWarning: boolean;
+  error?: string | null;
+  startedAt: string;
+}
+
+export interface KubePodLogRequest {
+  context?: string | null;
+  namespace: string;
+  pod: string;
+  container?: string | null;
+  tailLines?: number | null;
+  since?: string | null;
+  timestamps?: boolean;
+  follow?: boolean;
+}
+
+export interface KubeLogChunkEvent {
+  streamId: string;
+  context?: string | null;
+  namespace: string;
+  pod: string;
+  container?: string | null;
+  lines: string[];
+  redactedCount: number;
+  ended: boolean;
+  error?: string | null;
+}
+
+export interface KubePodLogSnapshot {
+  context?: string | null;
+  namespace: string;
+  pod: string;
+  container?: string | null;
+  lines: string[];
+  redactedCount: number;
+  truncated: boolean;
+}
+
+export type CloudProviderKind =
+  | 'aws_ssm'
+  | 'gcp_iap'
+  | 'hetzner'
+  | 'aliyun_ecs'
+  | 'tencent_cvm';
+
+export interface CloudProxyTemplate {
+  id: string;
+  provider: string;
+  label: string;
+  description: string;
+  proxyCommand: string;
+  addressHint: string;
+  cliBinary: string;
+  cliAvailable: boolean;
+}
+
+export interface CloudDiscoverRequest {
+  provider: CloudProviderKind;
+  region?: string | null;
+  profile?: string | null;
+  project?: string | null;
+  usePrivateTunnel?: boolean;
+}
+
+export interface CloudInstanceItem {
+  provider: CloudProviderKind;
+  instanceId: string;
+  name: string;
+  address: string;
+  privateIp?: string | null;
+  publicIp?: string | null;
+  regionOrZone?: string | null;
+  state: string;
+  osName?: string | null;
+  inferredEnvironment: HostEnvironment;
+  tags: string[];
+  recommendedProxyCommand?: string | null;
+  recommendedUsername?: string | null;
+}
+
+export interface CloudDiscoveryResult {
+  provider: CloudProviderKind;
+  cliBinary: string;
+  cliAvailable: boolean;
+  instances: CloudInstanceItem[];
+  warnings: string[];
+}
+
+export interface CloudImportRequest {
+  provider: CloudProviderKind;
+  groupName: string;
+  groupByEnvironment?: boolean;
+  defaultUsername?: string | null;
+  applyRecommendedProxyCommand?: boolean;
+  instances: CloudInstanceItem[];
+}
+
+export interface CloudImportResult {
+  groupId: string;
+  groupName: string;
+  groupsCreated: number;
+  hostsAdded: number;
+  hostsUpdated: number;
+  skipped: number;
+}
+
+export type TmuxLayoutOrientation = 'horizontal' | 'vertical';
+
+export type TmuxLayoutNode =
+  | {
+      kind: 'pane';
+      paneId: string;
+      width: number;
+      height: number;
+      x: number;
+      y: number;
+    }
+  | {
+      kind: 'split';
+      orientation: TmuxLayoutOrientation;
+      width: number;
+      height: number;
+      x: number;
+      y: number;
+      children: TmuxLayoutNode[];
+    };
+
+export interface TmuxCcAttachRequest {
+  hostId: string;
+  sourceSessionId?: string | null;
+  attach: TmuxAttachConfig;
+  cols?: number;
+  rows?: number;
+  ownerWindow?: string | null;
+  privateMode?: boolean;
+  acceptNewHostKeys?: boolean;
+}
+
+export interface TmuxCcWindowState {
+  windowId: string;
+  name: string;
+  active: boolean;
+  activePaneId?: string | null;
+  layout: TmuxLayoutNode;
+  paneSessions: Record<string, string>;
+}
+
+export interface TmuxCcSessionState {
+  ccId: string;
+  hostId: string;
+  hostLabel: string;
+  tmuxSessionId: string;
+  tmuxSessionName: string;
+  readOnly: boolean;
+  privateMode: boolean;
+  ownerWindow?: string | null;
+  connected: boolean;
+  windows: TmuxCcWindowState[];
+  exitReason?: string | null;
+}
+
+export interface TmuxCcEvent {
+  kind: 'state' | 'exit' | string;
+  state: TmuxCcSessionState;
 }

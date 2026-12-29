@@ -8,6 +8,7 @@ import {
   CheckSquare,
   ChevronDown,
   ChevronRight,
+  Cloud,
   Columns2,
   Copy,
   Cpu,
@@ -36,9 +37,11 @@ import {
 } from 'lucide-react';
 import { inferHostEnv } from './Sidebar';
 import { OpsKnowledgeModal } from './OpsKnowledgeModal';
+import { CloudImportModal } from './CloudImportModal';
 import type { ClusterWorkbenchInitialDraft } from './ClusterView';
 import type {
   BatchHostSshPatch,
+  CloudProxyTemplate,
   ContainerDiscoveryResult,
   ContainerTarget,
   FlipErrorPayload,
@@ -54,6 +57,7 @@ import type {
   HostTestConnectionResult,
   IdentityRecord,
   KeyStorageMode,
+  KubeContextInfo,
   MergedHostConfig,
   MoshAvailability,
   ProxyType,
@@ -108,6 +112,7 @@ import {
   checkMoshAvailability,
   clipboardWriteText,
   cloneGroup,
+  cloudListProxyTemplates,
   deleteGroup,
   deleteHost,
   deleteHostChain,
@@ -115,6 +120,7 @@ import {
   discoverTailscale,
   exportHostsList,
   importSshKey,
+  listKubeContexts,
   listSerialPorts,
   listSshAgents,
   listUnclassifiedHosts,
@@ -271,6 +277,10 @@ export const HostsView: React.FC<HostsViewProps> = ({
   const [containers, setContainers] = useState<ContainerDiscoveryResult | null>(null);
   const [containersBusy, setContainersBusy] = useState(false);
   const [containerFilter, setContainerFilter] = useState('');
+  const [kubeContexts, setKubeContexts] = useState<KubeContextInfo[]>([]);
+  const [selectedKubeContext, setSelectedKubeContext] = useState<string>('');
+  const [cloudImportOpen, setCloudImportOpen] = useState(false);
+  const [proxyTemplates, setProxyTemplates] = useState<CloudProxyTemplate[]>([]);
 
   // Tailscale peer discovery state
   const [tailscale, setTailscale] = useState<TailscaleDiscoveryResult | null>(null);
@@ -619,17 +629,31 @@ export const HostsView: React.FC<HostsViewProps> = ({
     };
   }, []);
 
-  const refreshContainers = useCallback(async () => {
-    setContainersBusy(true);
-    setErrorMsg(null);
-    try {
-      setContainers(await discoverContainers());
-    } catch (err) {
-      setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
-    } finally {
-      setContainersBusy(false);
-    }
-  }, []);
+  const refreshContainers = useCallback(
+    async (ctxOverride?: string) => {
+      setContainersBusy(true);
+      setErrorMsg(null);
+      const effectiveCtx = ctxOverride !== undefined ? ctxOverride : selectedKubeContext;
+      try {
+        const [disc, ctxRes] = await Promise.all([
+          discoverContainers(effectiveCtx || null),
+          listKubeContexts().catch(() => null),
+        ]);
+        setContainers(disc);
+        if (ctxRes) {
+          setKubeContexts(ctxRes.contexts);
+          if (!effectiveCtx && ctxRes.currentContext) {
+            setSelectedKubeContext(ctxRes.currentContext);
+          }
+        }
+      } catch (err) {
+        setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+      } finally {
+        setContainersBusy(false);
+      }
+    },
+    [selectedKubeContext],
+  );
 
   const refreshTailscale = useCallback(async () => {
     setTailscaleBusy(true);
@@ -710,6 +734,19 @@ export const HostsView: React.FC<HostsViewProps> = ({
     if (viewMode === 'tailscale' && !tailscale) void refreshTailscale();
     if (viewMode === 'serial') void refreshSerial(serialIncludeBt);
   }, [viewMode, containers, tailscale, refreshContainers, refreshTailscale, refreshSerial, serialIncludeBt]);
+
+  useEffect(() => {
+    if (!hostModalOpen || proxyTemplates.length > 0) return;
+    let active = true;
+    void cloudListProxyTemplates()
+      .then((list) => {
+        if (active) setProxyTemplates(list);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [hostModalOpen, proxyTemplates.length]);
 
   const openNewHostModal = (prefill?: { label?: string; address?: string; port?: number; username?: string }) => {
     const nextLabel = prefill?.label ?? '';
@@ -2151,6 +2188,15 @@ export const HostsView: React.FC<HostsViewProps> = ({
         {viewMode === 'hosts' ? (
           <div className="page-header-actions">
             <button
+              type="button"
+              className="btn-secondary"
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+              onClick={() => setCloudImportOpen(true)}
+            >
+              <Cloud size={13} />
+              <span>{t('cloud.importBtn')}</span>
+            </button>
+            <button
               className="btn-secondary"
               onClick={() => {
                 setImportPreview(null);
@@ -2236,6 +2282,30 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 <span className={`status-dot ${containers?.kubectlAvailable ? 'status-running' : 'dot-stopped'}`} style={{ marginRight: 5 }} />
                 Kubernetes (kubectl) {containers?.kubectlAvailable ? 'Ready' : 'Not found'}
               </span>
+              {containers?.kubectlAvailable && kubeContexts.length > 0 && (
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
+                  <span className="muted-text">{t('k8s.contextLabel')}:</span>
+                  <select
+                    aria-label={t('k8s.contextLabel')}
+                    className="ui-select ui-select-sm"
+                    value={selectedKubeContext}
+                    disabled={containersBusy}
+                    onChange={(e) => {
+                      const nextCtx = e.target.value;
+                      setSelectedKubeContext(nextCtx);
+                      void refreshContainers(nextCtx);
+                    }}
+                  >
+                    <option value="">{t('k8s.contextDefault')}</option>
+                    {kubeContexts.map((c) => (
+                      <option key={c.name} value={c.name}>
+                        {c.name}
+                        {c.isCurrent ? ' *' : ''}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
             </div>
             <input
               className="filter-input"
@@ -2277,6 +2347,11 @@ export const HostsView: React.FC<HostsViewProps> = ({
                         <strong>{ct.name}</strong>
                         {ct.namespace && <span className="mini-tag">ns: {ct.namespace}</span>}
                         {ct.context && <span className="mini-tag">ctx: {ct.context}</span>}
+                        {ct.ports && ct.ports.length > 0 && (
+                          <span className="mini-tag mono-xs">
+                            ports: {ct.ports.slice(0, 4).join(', ')}
+                          </span>
+                        )}
                       </div>
                       <div className="mono-xs muted-text">
                         {ct.image} · {ct.status}
@@ -4515,6 +4590,32 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   />
                 </label>
 
+                {proxyTemplates.length > 0 && (
+                  <label className="form-row">
+                    <span>{t('cloud.proxyTemplatesLabel')}</span>
+                    <select
+                      aria-label={t('cloud.proxyTemplatesLabel')}
+                      value=""
+                      onChange={(e) => {
+                        const tpl = proxyTemplates.find((item) => item.id === e.target.value);
+                        if (!tpl) return;
+                        setHProxyCommand(tpl.proxyCommand);
+                        if (!hAddress.trim()) {
+                          setHAddress(tpl.addressHint);
+                        }
+                        setInfoMsg(t('cloud.proxyTemplateApplied'));
+                      }}
+                    >
+                      <option value="">{t('cloud.proxyTemplatePlaceholder')}</option>
+                      {proxyTemplates.map((tpl) => (
+                        <option key={tpl.id} value={tpl.id}>
+                          {tpl.label} {tpl.cliAvailable ? '✓' : `(${tpl.cliBinary})`}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+
                 <div className="form-split-2">
                   <label className="form-row">
                     <span>{t('hosts.startupSnippet')}</span>
@@ -6346,6 +6447,18 @@ export const HostsView: React.FC<HostsViewProps> = ({
         target={knowledgeTarget}
         t={t}
         onClose={() => setKnowledgeTarget(null)}
+      />
+
+      <CloudImportModal
+        open={cloudImportOpen}
+        onClose={() => setCloudImportOpen(false)}
+        onImported={(res) => {
+          setInfoMsg(
+            `${t('cloud.importDoneToast')}: +${res.hostsAdded} / ↻${res.hostsUpdated} (${res.groupName})`,
+          );
+          void onRefresh();
+        }}
+        t={t}
       />
     </div>
   );

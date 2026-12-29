@@ -138,6 +138,10 @@ pub struct ContainerTarget {
     pub name: String,
     pub namespace: Option<String>,
     pub container_name: Option<String>,
+    #[serde(default)]
+    pub containers: Vec<String>,
+    #[serde(default)]
+    pub ports: Vec<u16>,
     pub image: String,
     pub status: String,
     pub context: Option<String>,
@@ -145,9 +149,32 @@ pub struct ContainerTarget {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct KubeContextInfo {
+    pub name: String,
+    pub cluster: String,
+    pub user: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    pub is_current: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KubeContextsResult {
+    pub kubectl_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_context: Option<String>,
+    pub contexts: Vec<KubeContextInfo>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ContainerDiscoveryResult {
     pub docker_available: bool,
     pub kubectl_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_kube_context: Option<String>,
     pub targets: Vec<ContainerTarget>,
     pub warnings: Vec<String>,
 }
@@ -182,15 +209,28 @@ fn default_rows() -> u16 {
     34
 }
 
-fn find_cli_binary(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_cli_binary(name: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let candidates: Vec<String> = vec![
+        format!("{name}.exe"),
+        format!("{name}.cmd"),
+        format!("{name}.bat"),
+        name.to_string(),
+    ];
+    #[cfg(not(windows))]
+    let candidates: Vec<String> = vec![name.to_string()];
+
     if let Ok(path_env) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_env) {
-            let cand = dir.join(name);
-            if cand.is_file() {
-                return Some(cand);
+            for cand_name in &candidates {
+                let cand = dir.join(cand_name);
+                if cand.is_file() {
+                    return Some(cand);
+                }
             }
         }
     }
+    #[cfg(not(windows))]
     for prefix in [
         "/opt/homebrew/bin",
         "/usr/local/bin",
@@ -228,7 +268,11 @@ fn drain_bounded<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
 
 /// Runs a discovery CLI with dedicated stdout/stderr drain threads so outputs > 64 KiB
 /// (e.g. large `kubectl get pods -A -o json` clusters) NEVER deadlock the OS pipe buffer.
-fn run_command_bounded(bin: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
+pub(crate) fn run_command_bounded(
+    bin: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<String, String> {
     let mut child = Command::new(bin)
         .args(args)
         .stdin(Stdio::null())
@@ -282,7 +326,156 @@ fn run_command_bounded(bin: &Path, args: &[&str], timeout: Duration) -> Result<S
     }
 }
 
+pub(crate) fn parse_kube_contexts_json(raw: &str) -> Result<KubeContextsResult, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("invalid kubectl config JSON: {e}"))?;
+    let current = val["current-context"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut contexts = Vec::new();
+    if let Some(arr) = val["contexts"].as_array() {
+        for item in arr.iter().take(100) {
+            let name = item["name"].as_str().unwrap_or("").trim().to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let ctx_obj = &item["context"];
+            let cluster = ctx_obj["cluster"].as_str().unwrap_or("").trim().to_string();
+            let user = ctx_obj["user"].as_str().unwrap_or("").trim().to_string();
+            let namespace = ctx_obj["namespace"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let is_current = current.as_deref() == Some(name.as_str());
+            contexts.push(KubeContextInfo {
+                name,
+                cluster,
+                user,
+                namespace,
+                is_current,
+            });
+        }
+    }
+    contexts.sort_by(|a, b| b.is_current.cmp(&a.is_current).then(a.name.cmp(&b.name)));
+    Ok(KubeContextsResult {
+        kubectl_available: true,
+        current_context: current,
+        contexts,
+        warnings: Vec::new(),
+    })
+}
+
+/// Discover all kubeconfig contexts read-only via `kubectl config view -o json`.
+pub fn list_kube_contexts() -> KubeContextsResult {
+    let Some(bin) = find_cli_binary("kubectl") else {
+        return KubeContextsResult {
+            kubectl_available: false,
+            current_context: None,
+            contexts: Vec::new(),
+            warnings: Vec::new(),
+        };
+    };
+    match run_command_bounded(
+        &bin,
+        &["config", "view", "-o", "json"],
+        Duration::from_secs(3),
+    ) {
+        Ok(stdout) => match parse_kube_contexts_json(&stdout) {
+            Ok(res) => res,
+            Err(e) => KubeContextsResult {
+                kubectl_available: true,
+                current_context: None,
+                contexts: Vec::new(),
+                warnings: vec![format!("Kubernetes config: {e}")],
+            },
+        },
+        Err(e) => KubeContextsResult {
+            kubectl_available: true,
+            current_context: None,
+            contexts: Vec::new(),
+            warnings: vec![format!("Kubernetes config: {e}")],
+        },
+    }
+}
+
+pub(crate) fn parse_k8s_pods_json(raw: &str, context: Option<&str>) -> Vec<ContainerTarget> {
+    let mut targets = Vec::new();
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return targets;
+    };
+    let Some(items) = val["items"].as_array() else {
+        return targets;
+    };
+    let ctx_owned = context.map(str::to_string);
+    for pod in items.iter().take(120) {
+        let pod_name = pod["metadata"]["name"].as_str().unwrap_or("").to_string();
+        let ns = pod["metadata"]["namespace"]
+            .as_str()
+            .unwrap_or("default")
+            .to_string();
+        let phase = pod["status"]["phase"]
+            .as_str()
+            .unwrap_or("Running")
+            .to_string();
+        if pod_name.is_empty() {
+            continue;
+        }
+        let containers_arr = pod["spec"]["containers"].as_array();
+        let mut container_names = Vec::new();
+        let mut ports = Vec::new();
+        let mut first_image = String::new();
+        if let Some(arr) = containers_arr {
+            for (idx, c) in arr.iter().enumerate() {
+                if let Some(cn) = c["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    container_names.push(cn.to_string());
+                }
+                if idx == 0 {
+                    first_image = c["image"].as_str().unwrap_or("").to_string();
+                }
+                if let Some(ps) = c["ports"].as_array() {
+                    for p in ps {
+                        if let Some(cp) = p["containerPort"].as_u64()
+                            && cp > 0
+                            && cp <= u16::MAX as u64
+                        {
+                            let port_u16 = cp as u16;
+                            if !ports.contains(&port_u16) {
+                                ports.push(port_u16);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let cname = container_names.first().cloned();
+        let id = match ctx_owned.as_deref() {
+            Some(ctx) => format!("k8s:{ctx}:{ns}/{pod_name}"),
+            None => format!("k8s:{ns}/{pod_name}"),
+        };
+        targets.push(ContainerTarget {
+            id,
+            runtime: "k8s".into(),
+            name: pod_name,
+            namespace: Some(ns),
+            container_name: cname,
+            containers: container_names,
+            ports,
+            image: first_image,
+            status: phase,
+            context: ctx_owned.clone(),
+        });
+    }
+    targets
+}
+
 pub fn discover_containers() -> ContainerDiscoveryResult {
+    discover_containers_with_context(None)
+}
+
+pub fn discover_containers_with_context(kube_context: Option<&str>) -> ContainerDiscoveryResult {
     let mut targets = Vec::new();
     let mut warnings = Vec::new();
 
@@ -308,6 +501,8 @@ pub fn discover_containers() -> ContainerDiscoveryResult {
                                 name,
                                 namespace: None,
                                 container_name: Some(id),
+                                containers: Vec::new(),
+                                ports: Vec::new(),
                                 image,
                                 status,
                                 context: None,
@@ -322,63 +517,43 @@ pub fn discover_containers() -> ContainerDiscoveryResult {
 
     let kubectl_bin = find_cli_binary("kubectl");
     let kubectl_available = kubectl_bin.is_some();
+    let mut active_kube_context = None;
     if let Some(ref bin) = kubectl_bin {
-        let current_ctx =
+        let requested_ctx = match kube_context.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(ctx) => match validate_safe_cli_token(ctx, "Kubernetes context") {
+                Ok(safe) => Some(safe),
+                Err(e) => {
+                    warnings.push(format!("Kubernetes: {e}"));
+                    None
+                }
+            },
+            None => None,
+        };
+        let resolved_ctx = requested_ctx.clone().or_else(|| {
             run_command_bounded(bin, &["config", "current-context"], Duration::from_secs(2))
                 .ok()
                 .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
+                .filter(|s| !s.is_empty())
+        });
+        active_kube_context = resolved_ctx.clone();
 
-        match run_command_bounded(
-            bin,
-            &[
-                "get",
-                "pods",
-                "-A",
-                "--field-selector=status.phase=Running",
-                "-o",
-                "json",
-            ],
-            Duration::from_secs(4),
-        ) {
+        let mut args: Vec<&str> = Vec::new();
+        if let Some(ref ctx) = requested_ctx {
+            args.push("--context");
+            args.push(ctx.as_str());
+        }
+        args.extend([
+            "get",
+            "pods",
+            "-A",
+            "--field-selector=status.phase=Running",
+            "-o",
+            "json",
+        ]);
+
+        match run_command_bounded(bin, &args, Duration::from_secs(5)) {
             Ok(stdout) => {
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&stdout)
-                    && let Some(items) = val["items"].as_array()
-                {
-                    for pod in items.iter().take(120) {
-                        let pod_name = pod["metadata"]["name"].as_str().unwrap_or("").to_string();
-                        let ns = pod["metadata"]["namespace"]
-                            .as_str()
-                            .unwrap_or("default")
-                            .to_string();
-                        let phase = pod["status"]["phase"]
-                            .as_str()
-                            .unwrap_or("Running")
-                            .to_string();
-                        if pod_name.is_empty() {
-                            continue;
-                        }
-                        let containers = pod["spec"]["containers"].as_array();
-                        let first_c = containers.and_then(|arr| arr.first());
-                        let cname = first_c
-                            .and_then(|c| c["name"].as_str())
-                            .map(|s| s.to_string());
-                        let image = first_c
-                            .and_then(|c| c["image"].as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        targets.push(ContainerTarget {
-                            id: format!("k8s:{ns}/{pod_name}"),
-                            runtime: "k8s".into(),
-                            name: pod_name,
-                            namespace: Some(ns),
-                            container_name: cname,
-                            image,
-                            status: phase,
-                            context: current_ctx.clone(),
-                        });
-                    }
-                }
+                targets.extend(parse_k8s_pods_json(&stdout, resolved_ctx.as_deref()));
             }
             Err(e) => warnings.push(format!("Kubernetes: {e}")),
         }
@@ -387,12 +562,13 @@ pub fn discover_containers() -> ContainerDiscoveryResult {
     ContainerDiscoveryResult {
         docker_available,
         kubectl_available,
+        active_kube_context,
         targets,
         warnings,
     }
 }
 
-fn validate_safe_cli_token(val: &str, label: &str) -> FlipResult<String> {
+pub(crate) fn validate_safe_cli_token(val: &str, label: &str) -> FlipResult<String> {
     let trimmed = val.trim();
     if trimmed.is_empty()
         || trimmed.starts_with('-')
@@ -791,5 +967,44 @@ mod tests {
         assert_eq!(res.peers[0].dns_name, "prod-gateway.tailnet-1234.ts.net");
         assert_eq!(res.peers[1].host_name, "archive-box");
         assert!(!res.peers[1].online);
+    }
+
+    #[test]
+    fn kube_contexts_and_pods_parsers_extract_multi_context_containers_and_ports() {
+        let cfg_json = r#"{
+            "current-context": "prod-eks",
+            "contexts": [
+                { "name": "staging-gke", "context": { "cluster": "gke-stg", "user": "ops", "namespace": "apps" } },
+                { "name": "prod-eks", "context": { "cluster": "eks-prod", "user": "sre" } }
+            ]
+        }"#;
+        let ctxs = parse_kube_contexts_json(cfg_json).unwrap();
+        assert!(ctxs.kubectl_available);
+        assert_eq!(ctxs.current_context.as_deref(), Some("prod-eks"));
+        assert_eq!(ctxs.contexts.len(), 2);
+        assert_eq!(ctxs.contexts[0].name, "prod-eks");
+        assert!(ctxs.contexts[0].is_current);
+        assert_eq!(ctxs.contexts[1].name, "staging-gke");
+        assert_eq!(ctxs.contexts[1].namespace.as_deref(), Some("apps"));
+
+        let pods_json = r#"{
+            "items": [
+                {
+                    "metadata": { "name": "api-7f9b", "namespace": "payments" },
+                    "status": { "phase": "Running" },
+                    "spec": {
+                        "containers": [
+                            { "name": "app", "image": "acme/api:v2", "ports": [{ "containerPort": 8080 }, { "containerPort": 9090 }] },
+                            { "name": "envoy", "image": "envoyproxy/envoy:v1", "ports": [{ "containerPort": 8080 }, { "containerPort": 15000 }] }
+                        ]
+                    }
+                }
+            ]
+        }"#;
+        let pods = parse_k8s_pods_json(pods_json, Some("prod-eks"));
+        assert_eq!(pods.len(), 1);
+        assert_eq!(pods[0].context.as_deref(), Some("prod-eks"));
+        assert_eq!(pods[0].containers, vec!["app", "envoy"]);
+        assert_eq!(pods[0].ports, vec![8080, 9090, 15000]);
     }
 }

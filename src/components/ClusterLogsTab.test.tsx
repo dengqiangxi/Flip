@@ -5,12 +5,18 @@ import axe from 'axe-core';
 import { ClusterLogsTab } from './ClusterLogsTab';
 import { createTranslator } from '../lib/i18n';
 import * as ipc from '../lib/ipc';
-import type { FaultHandoffBundle, HostRecord, SessionInfo } from '../types';
+import type { FaultHandoffBundle, HostRecord, KubeLogChunkEvent, SessionInfo } from '../types';
 
 vi.mock('../lib/ipc', () => ({
   buildFaultHandoff: vi.fn(),
   clipboardWriteText: vi.fn().mockResolvedValue(undefined),
   clusterRunTask: vi.fn(),
+  discoverContainers: vi.fn(),
+  kubeLogsFetch: vi.fn(),
+  kubeLogsStartStream: vi.fn(),
+  kubeLogsStopStream: vi.fn().mockResolvedValue(true),
+  listKubeContexts: vi.fn(),
+  onKubeLogChunk: vi.fn().mockResolvedValue(() => {}),
   redactCheckText: vi.fn(),
 }));
 
@@ -185,5 +191,88 @@ describe('ClusterLogsTab', () => {
       runOnly: { type: 'rule', values: ['button-name', 'select-name', 'label'] },
     });
     expect(a11y.violations).toEqual([]);
+  });
+
+  it('switches to Kubernetes Pods mode, streams redacted pod logs, and cleans up stream on unmount', async () => {
+    const chunkRef: { current: ((ev: KubeLogChunkEvent) => void) | null } = { current: null };
+    vi.mocked(ipc.onKubeLogChunk).mockImplementation(async (cb) => {
+      chunkRef.current = cb;
+      return () => {};
+    });
+    vi.mocked(ipc.listKubeContexts).mockResolvedValueOnce({
+      kubectlAvailable: true,
+      currentContext: 'prod-k8s',
+      contexts: [{ name: 'prod-k8s', cluster: 'c1', user: 'u1', isCurrent: true }],
+      warnings: [],
+    });
+    vi.mocked(ipc.discoverContainers).mockResolvedValueOnce({
+      dockerAvailable: false,
+      kubectlAvailable: true,
+      activeKubeContext: 'prod-k8s',
+      targets: [
+        {
+          id: 'k8s:prod-k8s:default:checkout-0',
+          runtime: 'k8s',
+          name: 'checkout-0',
+          namespace: 'default',
+          containerName: 'app',
+          containers: ['app', 'sidecar'],
+          ports: [8080],
+          image: 'checkout:v1',
+          status: 'Running',
+          context: 'prod-k8s',
+        },
+      ],
+      warnings: [],
+    });
+    vi.mocked(ipc.kubeLogsStartStream).mockResolvedValueOnce('klog-stream-1');
+
+    const { unmount } = render(
+      <ClusterLogsTab
+        isActive
+        targetMode="hosts"
+        resolvedHosts={HOSTS}
+        selectedSessionIds={[]}
+        sessions={SESSIONS}
+        hosts={HOSTS}
+        t={t}
+        onConnectHost={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('radio', { name: t('k8s.logsModePods') }));
+    await screen.findByRole('option', { name: 'default/checkout-0' });
+
+    fireEvent.click(screen.getByRole('button', { name: t('k8s.logsFollowStart') }));
+    await waitFor(() =>
+      expect(ipc.kubeLogsStartStream).toHaveBeenCalledWith(
+        expect.objectContaining({
+          context: 'prod-k8s',
+          namespace: 'default',
+          pod: 'checkout-0',
+          container: 'app',
+          follow: true,
+        }),
+      ),
+    );
+
+    await waitFor(() => expect(chunkRef.current).not.toBeNull());
+    chunkRef.current?.({
+      streamId: 'klog-stream-1',
+      context: 'prod-k8s',
+      namespace: 'default',
+      pod: 'checkout-0',
+      container: 'app',
+      lines: ['2026-12-29T10:00:00Z ERROR payment timeout token=[REDACTED]'],
+      redactedCount: 1,
+      ended: false,
+      error: null,
+    });
+
+    expect(await screen.findByText(/ERROR payment timeout token=\[REDACTED\]/)).toBeTruthy();
+    expect(screen.getByText(/Redacted: 1/)).toBeTruthy();
+
+    unmount();
+    expect(ipc.kubeLogsStopStream).toHaveBeenCalledWith('klog-stream-1');
   });
 });

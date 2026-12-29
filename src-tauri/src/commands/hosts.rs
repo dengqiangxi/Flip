@@ -626,3 +626,35 @@ pub fn render_hosts_ssh_config_cmd(
 ) -> Result<String, FlipErrorPayload> {
     render_hosts_ssh_config(&state.store, host_ids.as_deref()).map_err(map_err)
 }
+
+// =========================================================================
+// Phase 3: Zero-Public-IP Cloud Proxy Templates & Dynamic Host Import
+// =========================================================================
+
+#[tauri::command]
+pub async fn cloud_list_proxy_templates_cmd() -> Result<Vec<CloudProxyTemplate>, FlipErrorPayload> {
+    tauri::async_runtime::spawn_blocking(list_cloud_proxy_templates)
+        .await
+        .map_err(|e| FlipError::Storage(format!("cloud template listing failed: {e}")).to_payload())
+}
+
+#[tauri::command]
+pub async fn cloud_discover_instances_cmd(
+    req: CloudDiscoverRequest,
+) -> Result<CloudDiscoveryResult, FlipErrorPayload> {
+    tauri::async_runtime::spawn_blocking(move || discover_cloud_instances(&req))
+        .await
+        .map_err(|e| FlipError::Storage(format!("cloud discovery task failed: {e}")).to_payload())?
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn cloud_import_instances_cmd(
+    req: CloudImportRequest,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<CloudImportResult, FlipErrorPayload> {
+    let res = import_cloud_instances(&state.store, &req).map_err(map_err)?;
+    crate::tray::refresh_tray_if_enabled(&app);
+    Ok(res)
+}

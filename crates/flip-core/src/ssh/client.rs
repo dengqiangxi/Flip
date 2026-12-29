@@ -2169,6 +2169,10 @@ pub async fn open_ssh_shell_connection_with_pool(
             post_exit_state: flip_primitives::tmux::TmuxPostExitState::Active,
             post_exit_detail: None,
             tmux_version: resolved_version_raw,
+            control_mode: false,
+            control_client_id: None,
+            control_pane_id: None,
+            control_window_id: None,
         };
 
         ctx.stage(ConnectionStage::Connected);

@@ -33,6 +33,10 @@ impl SessionManager {
                     post_exit_state: crate::tmux::TmuxPostExitState::Active,
                     post_exit_detail: None,
                     tmux_version: ta.tmux_version.map(|(ma, mi)| format!("tmux {ma}.{mi}")),
+                    control_mode: false,
+                    control_client_id: None,
+                    control_pane_id: None,
+                    control_window_id: None,
                 });
 
         let initial_si_status = if req.tmux_attach.is_some() {
@@ -240,7 +244,9 @@ impl SessionManager {
                     }
                     (new_in_rx, new_resize_rx, fresh_cancel, my_gen, stale_handle)
                 }
-                SessionTransport::Local { .. } | SessionTransport::Serial { .. } => {
+                SessionTransport::Local { .. }
+                | SessionTransport::Serial { .. }
+                | SessionTransport::TmuxControlPane { .. } => {
                     return Err(FlipError::InvalidArgument(
                         "reconnect_ssh_session only applies to SSH sessions".into(),
                     ));

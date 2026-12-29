@@ -60,7 +60,7 @@ interface SplitViewProps {
   onOpenTmuxAttach?: (
     hostId: string,
     attach: TmuxAttachConfig,
-    opts?: { privateMode?: boolean },
+    opts?: { privateMode?: boolean; controlMode?: boolean },
   ) => void;
   onFocusExistingSession?: (sessionId: string) => void;
   onToggleRecording?: (sessionId: string) => void;

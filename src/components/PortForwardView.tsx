@@ -23,6 +23,7 @@ import {
 } from '../lib/ipc';
 import { IconButton, SettingRow, Switch } from './ui/Controls';
 import { SessionTunnelsPanel } from './SessionTunnelsPanel';
+import { KubePortForwardPanel } from './KubePortForwardPanel';
 
 interface PortForwardViewProps {
   hosts: HostRecord[];
@@ -406,6 +407,8 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
       )}
 
       {sessions && <SessionTunnelsPanel hosts={hosts} sessions={sessions} t={t} />}
+
+      <KubePortForwardPanel t={t} />
 
       {modalOpen && (
         <Dialog

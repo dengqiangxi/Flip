@@ -439,3 +439,48 @@ pub fn team_catalog_export_snapshot_cmd(
 ) -> Result<TeamCatalogExportResult, FlipErrorPayload> {
     export_team_catalog_json(&state.store, group_id.as_deref(), &catalog_name).map_err(map_err)
 }
+
+// =========================================================================
+// Phase 3: Kubernetes Managed Port-Forward & Redacted Pod Log Streaming
+// =========================================================================
+
+#[tauri::command]
+pub fn kube_pf_list_cmd(state: State<'_, AppState>) -> Vec<KubePortForwardInfo> {
+    state.kube_pf.list()
+}
+
+#[tauri::command]
+pub async fn kube_pf_start_cmd(
+    req: KubePortForwardStartRequest,
+    state: State<'_, AppState>,
+) -> Result<KubePortForwardInfo, FlipErrorPayload> {
+    state.kube_pf.start(req).await.map_err(map_err)
+}
+
+#[tauri::command]
+pub fn kube_pf_stop_cmd(id: String, state: State<'_, AppState>) -> bool {
+    state.kube_pf.stop(&id)
+}
+
+#[tauri::command]
+pub async fn kube_logs_fetch_cmd(
+    req: KubePodLogRequest,
+) -> Result<KubePodLogSnapshot, FlipErrorPayload> {
+    tauri::async_runtime::spawn_blocking(move || KubeLogStreamManager::fetch_snapshot(&req))
+        .await
+        .map_err(|e| FlipError::Storage(format!("kubectl logs task failed: {e}")).to_payload())?
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn kube_logs_start_stream_cmd(
+    req: KubePodLogRequest,
+    state: State<'_, AppState>,
+) -> Result<String, FlipErrorPayload> {
+    state.kube_logs.start_stream(req).await.map_err(map_err)
+}
+
+#[tauri::command]
+pub fn kube_logs_stop_stream_cmd(stream_id: String, state: State<'_, AppState>) -> bool {
+    state.kube_logs.stop_stream(&stream_id)
+}

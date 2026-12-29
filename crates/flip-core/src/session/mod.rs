@@ -114,6 +114,14 @@ impl Drop for RawHandleGuard {
     }
 }
 
+pub struct TmuxControlPaneHandle {
+    pub session_id: String,
+    pub output_tx: mpsc::Sender<Vec<u8>>,
+    pub input_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    pub resize_rx: mpsc::UnboundedReceiver<(u16, u16)>,
+    pub close_notify: Arc<Notify>,
+}
+
 #[allow(clippy::large_enum_variant)]
 enum SessionTransport {
     Local {
@@ -123,6 +131,10 @@ enum SessionTransport {
     },
     #[cfg_attr(windows, allow(dead_code))]
     Serial { stop_flag: Arc<AtomicBool> },
+    TmuxControlPane {
+        resize_tx: Mutex<mpsc::UnboundedSender<(u16, u16)>>,
+        close_notify: Arc<Notify>,
+    },
     Ssh {
         resize_tx: Mutex<mpsc::UnboundedSender<(u16, u16)>>,
         cancel: Mutex<Arc<Notify>>,
@@ -1279,7 +1291,9 @@ impl SessionManager {
         let rt = self.get_runtime(session_id).ok()?;
         match &rt.transport {
             SessionTransport::Ssh { ssh_handle, .. } => ssh_handle.lock().unwrap().clone(),
-            SessionTransport::Local { .. } | SessionTransport::Serial { .. } => None,
+            SessionTransport::Local { .. }
+            | SessionTransport::Serial { .. }
+            | SessionTransport::TmuxControlPane { .. } => None,
         }
     }
 
@@ -1291,7 +1305,9 @@ impl SessionManager {
                 connected_identity_hash,
                 ..
             } => connected_identity_hash.lock().unwrap().clone(),
-            SessionTransport::Local { .. } | SessionTransport::Serial { .. } => None,
+            SessionTransport::Local { .. }
+            | SessionTransport::Serial { .. }
+            | SessionTransport::TmuxControlPane { .. } => None,
         }
     }
 
@@ -1301,7 +1317,9 @@ impl SessionManager {
         let rt = self.get_runtime(session_id).ok()?;
         match &rt.transport {
             SessionTransport::Ssh { generation, .. } => Some(generation.load(Ordering::Acquire)),
-            SessionTransport::Local { .. } | SessionTransport::Serial { .. } => None,
+            SessionTransport::Local { .. }
+            | SessionTransport::Serial { .. }
+            | SessionTransport::TmuxControlPane { .. } => None,
         }
     }
 
@@ -1314,7 +1332,9 @@ impl SessionManager {
             SessionTransport::Ssh { ssh_conn_epoch, .. } => {
                 Some(ssh_conn_epoch.load(Ordering::Acquire))
             }
-            SessionTransport::Local { .. } | SessionTransport::Serial { .. } => None,
+            SessionTransport::Local { .. }
+            | SessionTransport::Serial { .. }
+            | SessionTransport::TmuxControlPane { .. } => None,
         }
     }
 
@@ -1346,8 +1366,189 @@ impl SessionManager {
                 }
                 Some((handle, epoch, host_id))
             }
-            SessionTransport::Local { .. } | SessionTransport::Serial { .. } => None,
+            SessionTransport::Local { .. }
+            | SessionTransport::Serial { .. }
+            | SessionTransport::TmuxControlPane { .. } => None,
         }
+    }
+
+    /// Register a virtual Flip terminal session backed by one pane of a remote `tmux -CC` client.
+    /// Automatically wires Flip's native coalesced output pump, ring buffer, OSC block tracker,
+    /// search, recording, and input/resize/close channels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_tmux_control_pane_session(
+        &self,
+        host_id: String,
+        title: String,
+        binding: crate::tmux::TmuxSessionBinding,
+        cols: u16,
+        rows: u16,
+        owner_window: Option<String>,
+        private_mode: bool,
+    ) -> FlipResult<(SessionInfo, TmuxControlPaneHandle)> {
+        let session_id = new_uuid_v7();
+        let c = cols.clamp(2, 1000);
+        let r = rows.clamp(1, 500);
+        let info = SessionInfo {
+            session_id: session_id.clone(),
+            kind: SessionKind::Ssh,
+            title,
+            shell: "tmux -CC".into(),
+            cwd: None,
+            host_id: Some(host_id),
+            state: SessionState::Running,
+            connection_stage: Some(ConnectionStage::Connected),
+            exit_code: None,
+            error: None,
+            error_payload: None,
+            negotiated_kex: None,
+            auto_reconnect: false,
+            reconnect_attempt: 0,
+            cols: c,
+            rows: r,
+            pid: None,
+            shell_integration_status: ShellIntegrationStatus::Active,
+            recording_log_id: None,
+            owner_window: owner_window.clone(),
+            private_mode,
+            program_status: None,
+            program_status_message: None,
+            program_status_updated_at_ms: None,
+            tmux_binding: Some(binding),
+            ssh_conn_epoch: 0,
+            created_at: now_iso_utc(),
+        };
+
+        let buffer = Arc::new(SessionBuffer::new(DEFAULT_RING_CAPACITY));
+        let (rt_input_tx, mut rt_input_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (pane_input_tx, pane_input_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (resize_tx, resize_rx) = mpsc::unbounded_channel::<(u16, u16)>();
+        let input_queued_bytes = Arc::new(AtomicUsize::new(0));
+        let inflight_bytes = Arc::new(AtomicUsize::new(0));
+        let ack_notify = Arc::new(Notify::new());
+        let attached_flag = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(Notify::new());
+        let close_notify = Arc::new(Notify::new());
+        let metrics = Arc::new(SessionMetrics::default());
+        let store = self.store.lock().unwrap().clone();
+        let mut osc_tracker =
+            CoreOscTracker::new(session_id.clone(), None, ShellIntegrationStatus::Active);
+        osc_tracker.set_private_mode(private_mode);
+        osc_tracker.set_custom_lenses_source(Arc::clone(&self.custom_lenses));
+        let prompt_input_dirty = osc_tracker.prompt_dirty_flag();
+        let osc_post_tx = spawn_osc_post_worker();
+
+        let rt = Arc::new(SessionRuntime {
+            info: Mutex::new(info.clone()),
+            buffer,
+            transport: SessionTransport::TmuxControlPane {
+                resize_tx: Mutex::new(resize_tx),
+                close_notify: Arc::clone(&close_notify),
+            },
+            input_tx: Mutex::new(rt_input_tx),
+            input_queued_bytes: Arc::clone(&input_queued_bytes),
+            inflight_bytes,
+            ack_notify,
+            attached_flag,
+            attach_seq: AtomicU64::new(0),
+            owner_window: Mutex::new(owner_window),
+            shutdown,
+            logs: Mutex::new(VecDeque::new()),
+            osc_tracker: Mutex::new(osc_tracker),
+            prompt_input_dirty,
+            osc_post_tx,
+            status_notify: Arc::new(Notify::new()),
+            recorder: Mutex::new(None),
+            shell_persistence: self.shell_persistence.clone(),
+            store,
+            metrics: Arc::clone(&metrics),
+            trzsz_detector: Mutex::new(TrzszDetector::new()),
+            trzsz_active: Mutex::new(None),
+            trzsz_hub: Arc::clone(&self.trzsz_hub),
+        });
+
+        self.sessions
+            .lock()
+            .unwrap()
+            .insert(session_id.clone(), Arc::clone(&rt));
+
+        emit_state_event(
+            &self.events_tx,
+            &rt,
+            SessionState::Running,
+            Some(ConnectionStage::Connected),
+            None,
+            None,
+            None,
+        );
+
+        let (output_tx, raw_rx) = mpsc::channel::<Vec<u8>>(128);
+        let pump_rt = Arc::clone(&rt);
+        let pump_shell_tx = self.shell_events_tx.clone();
+        tokio::spawn(run_raw_rx_coalesced_pump(raw_rx, pump_rt, pump_shell_tx));
+
+        // Forward session writes while maintaining accurate input_queued_bytes & metrics accounting
+        let q_bytes = Arc::clone(&input_queued_bytes);
+        let m_bytes = Arc::clone(&metrics);
+        let close_in = Arc::clone(&close_notify);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = close_in.notified() => break,
+                    maybe_data = rt_input_rx.recv() => {
+                        let Some(data) = maybe_data else { break };
+                        let len = data.len();
+                        q_bytes.fetch_sub(len, Ordering::AcqRel);
+                        m_bytes.bytes_in.fetch_add(len as u64, Ordering::Relaxed);
+                        if pane_input_tx.send(data).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok((
+            info,
+            TmuxControlPaneHandle {
+                session_id,
+                output_tx,
+                input_rx: pane_input_rx,
+                resize_rx,
+                close_notify,
+            },
+        ))
+    }
+
+    /// Transition a `tmux -CC` virtual pane session cleanly to `Exited` when remote tmux closes it.
+    pub fn mark_tmux_control_pane_exited(&self, session_id: &str, detail: Option<String>) {
+        let Ok(rt) = self.get_runtime(session_id) else {
+            return;
+        };
+        {
+            let mut info = rt.info.lock().unwrap();
+            if info.state == SessionState::Closed || info.state == SessionState::Exited {
+                return;
+            }
+            if let Some(ref mut binding) = info.tmux_binding {
+                binding.post_exit_state = crate::tmux::TmuxPostExitState::DetachedAlive;
+                binding.post_exit_detail = detail.clone();
+            }
+        }
+        if let SessionTransport::TmuxControlPane { close_notify, .. } = &rt.transport {
+            close_notify.notify_waiters();
+        }
+        let (dead_tx, _) = mpsc::unbounded_channel();
+        *rt.input_tx.lock().unwrap() = dead_tx;
+        emit_state_event(
+            &self.events_tx,
+            &rt,
+            SessionState::Exited,
+            Some(ConnectionStage::Disconnected),
+            Some(0),
+            detail,
+            None,
+        );
     }
 }
 
@@ -3350,7 +3551,9 @@ impl SessionManager {
                         (master_fd.is_some_and(is_password_prompt_fd), false)
                     }
                     SessionTransport::Serial { .. } => (false, false),
-                    SessionTransport::Ssh { .. } => (false, true),
+                    SessionTransport::Ssh { .. } | SessionTransport::TmuxControlPane { .. } => {
+                        (false, true)
+                    }
                 };
                 rec.try_record_input(&data, local_pw, is_ssh);
             }
@@ -3383,7 +3586,8 @@ impl SessionManager {
                     })
                     .map_err(|e| FlipError::Pty(format!("resize failed: {e}")))?;
             }
-            SessionTransport::Ssh { resize_tx, .. } => {
+            SessionTransport::Ssh { resize_tx, .. }
+            | SessionTransport::TmuxControlPane { resize_tx, .. } => {
                 let _ = resize_tx.lock().unwrap().send((c, r));
             }
             SessionTransport::Serial { .. } => {}
@@ -3405,7 +3609,9 @@ impl SessionManager {
             SessionTransport::Local { master_fd, .. } => {
                 Ok(master_fd.is_some_and(is_password_prompt_fd))
             }
-            SessionTransport::Serial { .. } | SessionTransport::Ssh { .. } => Ok(false),
+            SessionTransport::Serial { .. }
+            | SessionTransport::Ssh { .. }
+            | SessionTransport::TmuxControlPane { .. } => Ok(false),
         }
     }
 
@@ -3459,6 +3665,9 @@ impl SessionManager {
             }
             SessionTransport::Serial { stop_flag } => {
                 stop_flag.store(true, Ordering::Release);
+            }
+            SessionTransport::TmuxControlPane { close_notify, .. } => {
+                close_notify.notify_waiters();
             }
             SessionTransport::Ssh {
                 cancel,

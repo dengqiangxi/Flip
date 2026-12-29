@@ -26,6 +26,11 @@ use flip_core::cli_install::{
     CliInstallScope, CliInstallStatus, get_cli_install_status, install_cli_entry,
     uninstall_cli_entry,
 };
+use flip_core::cloud::{
+    CloudDiscoverRequest, CloudDiscoveryResult, CloudImportRequest, CloudImportResult,
+    CloudProxyTemplate, discover_cloud_instances, import_cloud_instances,
+    list_cloud_proxy_templates,
+};
 use flip_core::cluster::health::{
     ClusterHealthReport, ClusterHealthRequest, HealthThresholds, collect_cluster_health,
 };
@@ -48,10 +53,15 @@ use flip_core::cluster::{
 };
 use flip_core::crypto::VaultStatus;
 use flip_core::discovery::{
-    ContainerDiscoveryResult, ContainerExecRequest, SshAgentOption, TailscaleDiscoveryResult,
-    discover_containers, discover_ssh_agents, discover_tailscale_peers,
+    ContainerDiscoveryResult, ContainerExecRequest, KubeContextsResult, SshAgentOption,
+    TailscaleDiscoveryResult, discover_containers_with_context, discover_ssh_agents,
+    discover_tailscale_peers, list_kube_contexts,
 };
 use flip_core::error::{FlipError, FlipErrorPayload, FlipResult};
+use flip_core::k8s::{
+    KubeLogStreamManager, KubePodLogRequest, KubePodLogSnapshot, KubePortForwardInfo,
+    KubePortForwardManager, KubePortForwardStartRequest,
+};
 use flip_core::mcp::ALL_MCP_SCOPES;
 use flip_core::mcp::client::{
     ExternalMcpToolCallResult, ExternalMcpToolFull, ExternalMcpToolListResult,
@@ -148,6 +158,7 @@ use flip_core::sync::{
     inspect_icloud_sync, set_icloud_sync_passphrase, set_sync_transport_secret,
     test_sync_transport,
 };
+use flip_core::tmux_cc::{TmuxCcAttachRequest, TmuxCcSessionState, TmuxControlManager};
 use flip_core::updater::{
     UpdateCheckResult, UpdateDownloadResult, UpdateInstallResult, check_for_updates_async,
     download_verified_update_async, install_verified_update_macos,
@@ -185,6 +196,9 @@ pub struct AppState {
     pub sessions: Arc<SessionManager>,
     pub sftp: Arc<SftpManager>,
     pub pf: Arc<PortForwardManager>,
+    pub kube_pf: Arc<KubePortForwardManager>,
+    pub kube_logs: Arc<KubeLogStreamManager>,
+    pub tmux_cc: Arc<TmuxControlManager>,
     pub recovery: Arc<RecoveryOrchestrator>,
     pub mcp: Arc<McpRuntime>,
     pub cluster: Arc<ClusterManager>,
@@ -216,13 +230,19 @@ pub fn count_active_protected_work(state: &AppState) -> (usize, usize) {
             )
         })
         .count();
-    let active_tunnels = state
+    let active_ssh_tunnels = state
         .pf
         .list_states()
         .into_iter()
         .filter(|st| matches!(st.status, flip_core::pf::PfRuntimeStatus::Running))
         .count();
-    (active_remote, active_tunnels)
+    let active_kube_tunnels = state
+        .kube_pf
+        .list()
+        .into_iter()
+        .filter(|k| matches!(k.status.as_str(), "running" | "starting"))
+        .count();
+    (active_remote, active_ssh_tunnels + active_kube_tunnels)
 }
 
 #[derive(Debug, Serialize)]

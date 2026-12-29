@@ -831,11 +831,22 @@ pub fn connect_mosh_session_cmd(
 }
 
 #[tauri::command]
-pub async fn discover_containers_cmd() -> Result<ContainerDiscoveryResult, FlipErrorPayload> {
-    tauri::async_runtime::spawn_blocking(discover_containers)
+pub async fn discover_containers_cmd(
+    kube_context: Option<String>,
+) -> Result<ContainerDiscoveryResult, FlipErrorPayload> {
+    tauri::async_runtime::spawn_blocking(move || {
+        discover_containers_with_context(kube_context.as_deref())
+    })
+    .await
+    .map_err(|e| FlipError::Storage(format!("container discovery task failed: {e}")).to_payload())
+}
+
+#[tauri::command]
+pub async fn list_kube_contexts_cmd() -> Result<KubeContextsResult, FlipErrorPayload> {
+    tauri::async_runtime::spawn_blocking(list_kube_contexts)
         .await
         .map_err(|e| {
-            FlipError::Storage(format!("container discovery task failed: {e}")).to_payload()
+            FlipError::Storage(format!("kube context discovery task failed: {e}")).to_payload()
         })
 }
 

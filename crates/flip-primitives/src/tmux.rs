@@ -213,6 +213,14 @@ pub struct TmuxSessionBinding {
     pub post_exit_detail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tmux_version: Option<String>,
+    #[serde(default)]
+    pub control_mode: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_pane_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_window_id: Option<String>,
 }
 
 pub fn validate_tmux_session_name(raw: &str) -> FlipResult<String> {
