@@ -355,12 +355,17 @@ impl KubePortForwardManager {
                 let mut lines = BufReader::new(out).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     if let Some(bound_port) = parse_kubectl_forwarding_port(&line) {
-                        {
+                        let first_bind = {
                             let mut guard = info_c.lock().unwrap();
-                            guard.local_port = bound_port;
-                            guard.status = "running".into();
-                        }
-                        if let Some(tx) = ready_tx_c.lock().unwrap().take() {
+                            if guard.status != "running" {
+                                guard.local_port = bound_port;
+                                guard.status = "running".into();
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if first_bind && let Some(tx) = ready_tx_c.lock().unwrap().take() {
                             let _ = tx.send(Ok(bound_port));
                         }
                     }
@@ -591,8 +596,13 @@ impl KubeLogStreamManager {
         snap_req.follow = false;
         let (args, context, ns, pod, container) = Self::build_kubectl_logs_args(&snap_req)?;
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let raw = run_command_bounded(&kubectl_bin, &arg_refs, Duration::from_secs(12))
-            .map_err(|e| FlipError::Storage(format!("kubectl logs failed: {e}")))?;
+        let raw =
+            run_command_bounded(&kubectl_bin, &arg_refs, Duration::from_secs(12)).map_err(|e| {
+                FlipError::Storage(format!(
+                    "kubectl logs failed: {}",
+                    redact_text(&e, &[]).redacted_text
+                ))
+            })?;
 
         let truncated = raw.len() > MAX_KUBE_LOG_SNAPSHOT_BYTES;
         let slice = if truncated {

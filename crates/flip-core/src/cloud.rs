@@ -252,15 +252,30 @@ pub(crate) fn infer_environment_from_tags_and_name(name: &str, tags: &[String]) 
     }
 }
 
+fn is_safe_cloud_identifier(val: &str) -> bool {
+    !val.is_empty()
+        && !val.starts_with('-')
+        && val.len() <= 128
+        && val
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/'))
+}
+
 fn build_aws_ssm_proxy_command(region: Option<&str>, profile: Option<&str>) -> String {
     let mut cmd = String::from(
         "aws ssm start-session --target %h --document-name AWS-StartSSHSession --parameters 'portNumber=%p'",
     );
-    if let Some(r) = region.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(r) = region
+        .map(str::trim)
+        .filter(|s| is_safe_cloud_identifier(s))
+    {
         cmd.push_str(" --region ");
         cmd.push_str(&shell_quote_arg(r));
     }
-    if let Some(p) = profile.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(p) = profile
+        .map(str::trim)
+        .filter(|s| is_safe_cloud_identifier(s))
+    {
         cmd.push_str(" --profile ");
         cmd.push_str(&shell_quote_arg(p));
     }
@@ -269,11 +284,14 @@ fn build_aws_ssm_proxy_command(region: Option<&str>, profile: Option<&str>) -> S
 
 fn build_gcp_iap_proxy_command(zone: Option<&str>, project: Option<&str>) -> String {
     let mut cmd = String::from("gcloud compute start-iap-tunnel %h %p --listen-on-stdin --quiet");
-    if let Some(z) = zone.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(z) = zone.map(str::trim).filter(|s| is_safe_cloud_identifier(s)) {
         cmd.push_str(" --zone=");
         cmd.push_str(&shell_quote_arg(z));
     }
-    if let Some(p) = project.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(p) = project
+        .map(str::trim)
+        .filter(|s| is_safe_cloud_identifier(s))
+    {
         cmd.push_str(" --project=");
         cmd.push_str(&shell_quote_arg(p));
     }
@@ -906,7 +924,11 @@ pub fn import_cloud_instances(
     let mut skipped = 0usize;
 
     for inst in &req.instances {
-        if inst.instance_id.trim().is_empty() || inst.address.trim().is_empty() {
+        if inst.instance_id.trim().is_empty()
+            || inst.address.trim().is_empty()
+            || inst.instance_id.chars().any(|c| c.is_control())
+            || inst.address.chars().any(|c| c.is_control())
+        {
             skipped += 1;
             continue;
         }
@@ -972,8 +994,9 @@ pub fn import_cloud_instances(
         if req.apply_recommended_proxy_command
             && let Some(ref pcmd) = inst.recommended_proxy_command
             && !pcmd.trim().is_empty()
+            && !pcmd.chars().any(|c| c.is_control())
         {
-            ssh_cfg.proxy_command = Some(pcmd.clone());
+            ssh_cfg.proxy_command = Some(pcmd.trim().to_string());
         }
 
         let mut merged_tags: Vec<String> = Vec::new();
@@ -1304,6 +1327,78 @@ mod tests {
         assert!(synced.is_favorite);
         assert_eq!(synced.ssh_config.username.as_deref(), Some("sre-personal"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cloud_proxy_command_blocks_malicious_metadata_and_control_chars() {
+        let aws_cmd =
+            build_aws_ssm_proxy_command(Some("--endpoint-url=http://evil"), Some("ok;rm"));
+        assert!(!aws_cmd.contains("--region"));
+        assert!(!aws_cmd.contains("--profile"));
+        assert!(!aws_cmd.contains("evil"));
+
+        let gcp_cmd = build_gcp_iap_proxy_command(Some("us-central1-a\n$(id)"), Some("-bad-proj"));
+        assert!(!gcp_cmd.contains("--zone"));
+        assert!(!gcp_cmd.contains("--project"));
+        assert!(!gcp_cmd.contains("$(id)"));
+
+        let dir = std::env::temp_dir().join(format!("flip-cloud-sec-test-{}", new_uuid_v7()));
+        let store = Store::open(
+            &FlipPaths::from_data_dir(dir.clone()),
+            Arc::new(InMemoryKeychain::default()),
+        )
+        .unwrap();
+        let res = import_cloud_instances(
+            &store,
+            &CloudImportRequest {
+                provider: CloudProviderKind::AwsSsm,
+                group_name: "AWS Sec".into(),
+                group_by_environment: false,
+                default_username: None,
+                apply_recommended_proxy_command: true,
+                instances: vec![
+                    CloudInstanceItem {
+                        provider: CloudProviderKind::AwsSsm,
+                        instance_id: "i-good".into(),
+                        name: "good-host".into(),
+                        address: "i-good".into(),
+                        private_ip: None,
+                        public_ip: None,
+                        region_or_zone: None,
+                        state: "running".into(),
+                        os_name: None,
+                        inferred_environment: HostEnvironment::Dev,
+                        tags: vec![],
+                        recommended_proxy_command: Some("aws ssm\nrm -rf /".into()),
+                        recommended_username: None,
+                    },
+                    CloudInstanceItem {
+                        provider: CloudProviderKind::AwsSsm,
+                        instance_id: "i-bad".into(),
+                        name: "bad-host".into(),
+                        address: "10.0.0.1\nProxyCommand evil".into(),
+                        private_ip: None,
+                        public_ip: None,
+                        region_or_zone: None,
+                        state: "running".into(),
+                        os_name: None,
+                        inferred_environment: HostEnvironment::Dev,
+                        tags: vec![],
+                        recommended_proxy_command: None,
+                        recommended_username: None,
+                    },
+                ],
+            },
+        )
+        .unwrap();
+        assert_eq!(res.hosts_added, 1);
+        assert_eq!(res.skipped, 1);
+        let host = store.list_hosts().unwrap().remove(0);
+        assert!(
+            host.ssh_config.proxy_command.is_none(),
+            "control-char ProxyCommand must be rejected"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

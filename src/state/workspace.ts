@@ -446,8 +446,50 @@ export function serializeWorkspaceLayout(
   sessions?: Record<string, PersistableSession>,
 ): string {
   const persistedTabs: PersistedWorkspace['tabs'] = [];
+  const ccIdToPersistedIndex = new Map<string, number>();
   let nextActiveIdx = 0;
   for (const t of tabs) {
+    if (t.tmuxCc) {
+      const existingIdx = ccIdToPersistedIndex.get(t.tmuxCc.ccId);
+      if (existingIdx !== undefined) {
+        if (t.id === activeTabId) {
+          nextActiveIdx = existingIdx;
+        }
+        continue;
+      }
+      const panes = collectPanes(t.root);
+      const firstSess = panes.map((p) => sessions?.[p.sessionId]).find(Boolean);
+      if (firstSess?.privateMode) continue;
+      const tb = firstSess?.tmuxBinding ?? null;
+      const singlePane: PersistedLayoutNode = {
+        kind: 'pane',
+        hostId: t.tmuxCc.hostId,
+        useMosh: false,
+        tmuxRestore: {
+          hostId: t.tmuxCc.hostId,
+          hostLabel: firstSess?.title ?? t.title,
+          sessionName: tb?.sessionName ?? t.tmuxCc.sessionName,
+          sessionId: tb?.sessionId ?? null,
+          socketName: tb?.socketName ?? null,
+          readOnly: Boolean(tb?.readOnly ?? t.tmuxCc.readOnly),
+          expectedIdentity: tb?.identity ?? null,
+        },
+      };
+      const idx = persistedTabs.length;
+      ccIdToPersistedIndex.set(t.tmuxCc.ccId, idx);
+      if (t.id === activeTabId) {
+        nextActiveIdx = idx;
+      }
+      persistedTabs.push({
+        title: t.customTitle || t.title,
+        ...(t.customTitle ? { customTitle: t.customTitle } : {}),
+        ...(t.envTag ? { envTag: t.envTag } : {}),
+        ...(t.pinned ? { pinned: true } : {}),
+        ...(t.mcpGroupPath ? { groupPath: t.mcpGroupPath } : {}),
+        root: singlePane,
+      });
+      continue;
+    }
     const stripped = stripNode(t.root, sessions);
     if (!stripped) continue;
     if (t.id === activeTabId) {
@@ -540,16 +582,20 @@ function toLiveLayoutNode(node: SplitNode): LiveLayoutNode {
 /**
  * Serialize this window's live tab + split tree (bound by real `sessionId`) for RAM-only
  * WebView reload recovery (v0.2 M4). Isolated per window by the Rust backend.
+ * Native `tmux -CC` tabs are excluded here because they hydrate authoritatively from `tmuxCcList()`.
  */
 export function serializeLiveWindowLayout(
   tabs: TabState[],
   activeTabId: string,
   zoomedPaneByTab?: Record<string, string | null>,
 ): string {
+  const nonCcTabs = tabs.filter((t) => !t.tmuxCc);
   const doc: LiveWindowLayoutDoc = {
     version: 1,
-    activeTabId,
-    tabs: tabs.map((t) => {
+    activeTabId: nonCcTabs.some((t) => t.id === activeTabId)
+      ? activeTabId
+      : nonCcTabs[0]?.id ?? '',
+    tabs: nonCcTabs.map((t) => {
       const panes = collectPanes(t.root);
       const rawZoom = zoomedPaneByTab?.[t.id] ?? null;
       const zoomedPaneId =

@@ -27,8 +27,9 @@ use tokio::sync::{Notify, broadcast, mpsc};
 
 use crate::cluster::exec::dial_non_interactive_ssh_handle;
 use crate::error::{FlipError, FlipResult};
-use crate::session::{SessionManager, TmuxControlPaneHandle};
+use crate::session::{SessionKind, SessionManager, SessionState, TmuxControlPaneHandle};
 use crate::ssh::client::{FlipSshHandler, JumpChainGuard};
+use crate::store::identity::ConnectionIdentitySnapshot;
 use crate::store::{Store, new_uuid_v7};
 use crate::tmux::ensure_host_allows_tmux_attach;
 
@@ -507,6 +508,8 @@ impl TmuxControlStateMachine {
 struct RunningCcClient {
     state: Arc<Mutex<TmuxCcSessionState>>,
     read_only: bool,
+    private_mode: bool,
+    owner_window: Option<String>,
     cmd_tx: mpsc::UnboundedSender<OutboundCcCommand>,
     stop_notify: Arc<Notify>,
 }
@@ -544,6 +547,37 @@ impl TmuxControlManager {
             .collect()
     }
 
+    /// Return active `-CC` clients visible to `window_label`, excluding any private clients or
+    /// window-owned clients belonging to other windows.
+    pub fn list_for_window(&self, window_label: &str) -> Vec<TmuxCcSessionState> {
+        self.clients
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|c| match c.owner_window.as_deref() {
+                Some(owner) => owner == window_label,
+                None => !c.private_mode,
+            })
+            .map(|c| c.state.lock().unwrap().clone())
+            .collect()
+    }
+
+    /// Enforce cross-window private isolation before allowing any control command on `cc_id`.
+    pub fn check_window_access(&self, cc_id: &str, window_label: &str) -> FlipResult<()> {
+        let guard = self.clients.lock().unwrap();
+        if let Some(client) = guard.get(cc_id)
+            && client.private_mode
+            && client.owner_window.as_deref() != Some(window_label)
+        {
+            return Err(FlipError::PolicyDenied {
+                code: "CROSS_WINDOW_PRIVATE_DENIED".into(),
+                stage: "tmux_cc".into(),
+                message: "Cannot access a private tmux -CC session owned by another window.".into(),
+            });
+        }
+        Ok(())
+    }
+
     /// Attach to a remote tmux session in native `-CC` Control Mode.
     pub async fn attach(
         &self,
@@ -553,19 +587,56 @@ impl TmuxControlManager {
     ) -> FlipResult<TmuxCcSessionState> {
         ensure_host_allows_tmux_attach(&store, &req.host_id)?;
         let host = store.get_host(&req.host_id)?;
+        let expected_conn_hash =
+            ConnectionIdentitySnapshot::for_host(&store, &req.host_id)?.identity_hash;
         let exec_cmd = build_control_mode_exec_command(&req.attach)?;
 
-        // Prefer reusing an existing SSH handle for this host; fall back to on-demand dial.
+        // Prefer reusing an existing SSH handle whose frozen connect-time identity hash matches
+        // `expected_conn_hash` (CR P1-03); fail closed on invalid/drifted explicit `source_session_id`.
         let mut owned_handle: Option<Arc<russh::client::Handle<FlipSshHandler>>> = None;
         let mut owned_chain_guard: Option<Arc<JumpChainGuard>> = None;
-        let ssh_handle = if let Some(ref sid) = req.source_session_id
-            && let Some(h) = sessions.get_ssh_handle(sid)
-            && !h.is_closed()
-        {
+        let ssh_handle = if let Some(ref sid) = req.source_session_id {
+            let Ok(info) = sessions.get_session(sid) else {
+                return Err(FlipError::PolicyDenied {
+                    code: "TMUX_SOURCE_SESSION_UNAVAILABLE".into(),
+                    stage: "tmux_cc".into(),
+                    message: "Source SSH session is no longer available. Reconnect before starting tmux -CC.".into(),
+                });
+            };
+            if info.kind != SessionKind::Ssh
+                || info.state != SessionState::Running
+                || info.host_id.as_deref() != Some(req.host_id.as_str())
+            {
+                return Err(FlipError::PolicyDenied {
+                    code: "TMUX_SOURCE_SESSION_UNAVAILABLE".into(),
+                    stage: "tmux_cc".into(),
+                    message: "Source SSH session is no longer running for this host. Reconnect before starting tmux -CC.".into(),
+                });
+            }
+            let Some(h) = sessions.get_ssh_handle(sid).filter(|h| !h.is_closed()) else {
+                return Err(FlipError::PolicyDenied {
+                    code: "TMUX_SOURCE_SESSION_UNAVAILABLE".into(),
+                    stage: "tmux_cc".into(),
+                    message: "Source SSH transport is closed. Reconnect before starting tmux -CC."
+                        .into(),
+                });
+            };
+            if sessions.get_ssh_connected_identity_hash(sid).as_deref()
+                != Some(expected_conn_hash.as_str())
+            {
+                return Err(FlipError::PolicyDenied {
+                    code: "TMUX_CONNECTION_IDENTITY_DRIFT".into(),
+                    stage: "tmux_cc".into(),
+                    message: "Host SSH connection settings changed after this terminal was opened. Reconnect to the updated host before starting tmux -CC.".into(),
+                });
+            }
             h
         } else if !req.private_mode
-            && let Some((_sid, _gen, h)) =
-                sessions.get_non_private_ssh_handle_for_host(&req.host_id)
+            && let Some((_sid, _gen, h)) = sessions
+                .get_non_private_ssh_handle_for_host_with_identity(
+                    &req.host_id,
+                    &expected_conn_hash,
+                )
             && !h.is_closed()
         {
             h
@@ -643,6 +714,8 @@ impl TmuxControlManager {
                 RunningCcClient {
                     state: Arc::clone(&state_arc),
                     read_only: req.attach.read_only,
+                    private_mode: req.private_mode,
+                    owner_window: req.owner_window.clone(),
                     cmd_tx: cmd_tx.clone(),
                     stop_notify: Arc::clone(&stop_notify),
                 },
@@ -1017,6 +1090,81 @@ mod tests {
         assert!(
             res.is_err(),
             "read-only tmux -CC must never forward user input"
+        );
+    }
+
+    #[test]
+    fn tmux_cc_window_isolation_enforces_private_owner() {
+        let mgr = TmuxControlManager::new();
+        let (tx1, _rx1) = mpsc::unbounded_channel::<OutboundCcCommand>();
+        let (tx2, _rx2) = mpsc::unbounded_channel::<OutboundCcCommand>();
+        let priv_state = TmuxCcSessionState {
+            cc_id: "cc-priv".into(),
+            host_id: "h1".into(),
+            host_label: "secret-prod".into(),
+            tmux_session_id: "$0".into(),
+            tmux_session_name: "priv".into(),
+            read_only: false,
+            private_mode: true,
+            owner_window: Some("win-2".into()),
+            connected: true,
+            windows: Vec::new(),
+            exit_reason: None,
+        };
+        let pub_state = TmuxCcSessionState {
+            cc_id: "cc-pub".into(),
+            host_id: "h2".into(),
+            host_label: "dev".into(),
+            tmux_session_id: "$1".into(),
+            tmux_session_name: "dev".into(),
+            read_only: false,
+            private_mode: false,
+            owner_window: Some("main".into()),
+            connected: true,
+            windows: Vec::new(),
+            exit_reason: None,
+        };
+        {
+            let mut guard = mgr.clients.lock().unwrap();
+            guard.insert(
+                "cc-priv".into(),
+                RunningCcClient {
+                    state: Arc::new(Mutex::new(priv_state)),
+                    read_only: false,
+                    private_mode: true,
+                    owner_window: Some("win-2".into()),
+                    cmd_tx: tx1,
+                    stop_notify: Arc::new(Notify::new()),
+                },
+            );
+            guard.insert(
+                "cc-pub".into(),
+                RunningCcClient {
+                    state: Arc::new(Mutex::new(pub_state)),
+                    read_only: false,
+                    private_mode: false,
+                    owner_window: Some("main".into()),
+                    cmd_tx: tx2,
+                    stop_notify: Arc::new(Notify::new()),
+                },
+            );
+        }
+
+        let main_list = mgr.list_for_window("main");
+        assert_eq!(main_list.len(), 1);
+        assert_eq!(main_list[0].cc_id, "cc-pub");
+
+        let win2_list = mgr.list_for_window("win-2");
+        assert_eq!(win2_list.len(), 1);
+        assert_eq!(win2_list[0].cc_id, "cc-priv");
+
+        assert!(mgr.check_window_access("cc-priv", "win-2").is_ok());
+        let err = mgr
+            .check_window_access("cc-priv", "main")
+            .expect_err("other window must not access private tmux -CC client");
+        assert!(
+            matches!(err, FlipError::PolicyDenied { ref code, .. } if code == "CROSS_WINDOW_PRIVATE_DENIED"),
+            "unexpected error: {err:?}"
         );
     }
 }

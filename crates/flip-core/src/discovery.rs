@@ -389,14 +389,20 @@ pub fn list_kube_contexts() -> KubeContextsResult {
                 kubectl_available: true,
                 current_context: None,
                 contexts: Vec::new(),
-                warnings: vec![format!("Kubernetes config: {e}")],
+                warnings: vec![format!(
+                    "Kubernetes config: {}",
+                    crate::redact::redact_text(&e, &[]).redacted_text
+                )],
             },
         },
         Err(e) => KubeContextsResult {
             kubectl_available: true,
             current_context: None,
             contexts: Vec::new(),
-            warnings: vec![format!("Kubernetes config: {e}")],
+            warnings: vec![format!(
+                "Kubernetes config: {}",
+                crate::redact::redact_text(&e, &[]).redacted_text
+            )],
         },
     }
 }
@@ -511,24 +517,34 @@ pub fn discover_containers_with_context(kube_context: Option<&str>) -> Container
                     }
                 }
             }
-            Err(e) => warnings.push(format!("Docker: {e}")),
+            Err(e) => warnings.push(format!(
+                "Docker: {}",
+                crate::redact::redact_text(&e, &[]).redacted_text
+            )),
         }
     }
 
     let kubectl_bin = find_cli_binary("kubectl");
     let kubectl_available = kubectl_bin.is_some();
     let mut active_kube_context = None;
-    if let Some(ref bin) = kubectl_bin {
-        let requested_ctx = match kube_context.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(ctx) => match validate_safe_cli_token(ctx, "Kubernetes context") {
-                Ok(safe) => Some(safe),
-                Err(e) => {
-                    warnings.push(format!("Kubernetes: {e}"));
-                    None
-                }
-            },
-            None => None,
-        };
+    let mut kube_context_invalid = false;
+    let requested_ctx = match kube_context.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ctx) => match validate_safe_cli_token(ctx, "Kubernetes context") {
+            Ok(safe) => Some(safe),
+            Err(e) => {
+                warnings.push(format!(
+                    "Kubernetes: {}",
+                    crate::redact::redact_text(&e.to_string(), &[]).redacted_text
+                ));
+                kube_context_invalid = true;
+                None
+            }
+        },
+        None => None,
+    };
+    if let Some(ref bin) = kubectl_bin
+        && !kube_context_invalid
+    {
         let resolved_ctx = requested_ctx.clone().or_else(|| {
             run_command_bounded(bin, &["config", "current-context"], Duration::from_secs(2))
                 .ok()
@@ -555,7 +571,10 @@ pub fn discover_containers_with_context(kube_context: Option<&str>) -> Container
             Ok(stdout) => {
                 targets.extend(parse_k8s_pods_json(&stdout, resolved_ctx.as_deref()));
             }
-            Err(e) => warnings.push(format!("Kubernetes: {e}")),
+            Err(e) => warnings.push(format!(
+                "Kubernetes: {}",
+                crate::redact::redact_text(&e, &[]).redacted_text
+            )),
         }
     }
 
@@ -1006,5 +1025,19 @@ mod tests {
         assert_eq!(pods[0].context.as_deref(), Some("prod-eks"));
         assert_eq!(pods[0].containers, vec!["app", "envoy"]);
         assert_eq!(pods[0].ports, vec![8080, 9090, 15000]);
+    }
+
+    #[test]
+    fn discover_containers_rejects_invalid_kube_context_without_falling_back() {
+        let res = discover_containers_with_context(Some("--kubeconfig=/etc/passwd"));
+        assert!(res.active_kube_context.is_none());
+        assert!(res.targets.iter().all(|t| t.runtime != "k8s"));
+        assert!(
+            res.warnings
+                .iter()
+                .any(|w| w.contains("invalid Kubernetes context")),
+            "expected invalid context warning, got: {:?}",
+            res.warnings
+        );
     }
 }

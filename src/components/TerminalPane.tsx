@@ -272,7 +272,7 @@ interface TerminalPaneProps {
   onOpenTmuxAttach?: (
     hostId: string,
     attach: TmuxAttachConfig,
-    opts?: { privateMode?: boolean; controlMode?: boolean },
+    opts?: { privateMode?: boolean; controlMode?: boolean; sourceSessionId?: string | null },
   ) => void;
   onFocusExistingSession?: (sessionId: string) => void;
   onToggleRecording?: (sessionId: string) => void;
@@ -5251,7 +5251,14 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
             mode="drawer"
             hostId={(sessionInfo?.hostId ?? pendingTmuxRestore?.hostId)!}
             hostLabel={sessionInfo?.title ?? pendingTmuxRestore?.hostLabel ?? undefined}
-            sourceSessionId={isSsh && sessionInfo?.hostId && sessionInfo.state === 'running' ? sessionId : null}
+            sourceSessionId={
+              isSsh &&
+              sessionInfo?.hostId &&
+              sessionInfo.state === 'running' &&
+              !sessionInfo.tmuxBinding?.controlMode
+                ? sessionId
+                : null
+            }
             sourcePrivateMode={Boolean(sessionInfo?.privateMode)}
             socketName={sessionInfo?.tmuxBinding?.socketName ?? pendingTmuxRestore?.socketName ?? null}
             phase={tmuxDrawerPresence.phase}

@@ -1051,11 +1051,11 @@ fn main() {
                 tmux_cc.subscribe(),
                 None,
                 move |ev| {
-                    if let Some(target_win) = ev.state.owner_window.clone()
-                        && handle_tmux_cc.get_webview_window(&target_win).is_some()
-                    {
-                        let _ = handle_tmux_cc.emit_to(&target_win, "tmux_cc_state", ev);
-                    } else {
+                    if let Some(target_win) = ev.state.owner_window.clone() {
+                        if handle_tmux_cc.get_webview_window(&target_win).is_some() {
+                            let _ = handle_tmux_cc.emit_to(&target_win, "tmux_cc_state", ev);
+                        }
+                    } else if !ev.state.private_mode {
                         let _ = handle_tmux_cc.emit("tmux_cc_state", ev);
                     }
                 },

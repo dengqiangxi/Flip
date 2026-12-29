@@ -64,7 +64,7 @@ export interface TmuxDrawerProps {
   onAttachSession: (
     hostId: string,
     attach: TmuxAttachConfig,
-    opts?: { privateMode?: boolean; controlMode?: boolean },
+    opts?: { privateMode?: boolean; controlMode?: boolean; sourceSessionId?: string | null },
   ) => void;
   onFocusExistingSession?: (sessionId: string) => void;
   onNotify?: (text: string, tone?: 'ok' | 'info' | 'warn' | 'danger') => void;
@@ -186,7 +186,11 @@ export const TmuxDrawer: React.FC<TmuxDrawerProps> = ({
         tmuxVersion: inventory.versionMajorMinor ?? null,
         intent: 'manual_initial',
       },
-      { privateMode: sourcePrivateMode, controlMode },
+      {
+        privateMode: sourcePrivateMode,
+        controlMode,
+        sourceSessionId: controlMode ? (sourceSessionId ?? null) : null,
+      },
     );
     if (mode === 'modal') onClose();
   };

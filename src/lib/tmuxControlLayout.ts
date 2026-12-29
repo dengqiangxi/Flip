@@ -94,6 +94,7 @@ export interface ReconcileTmuxCcTabsResult {
   nextTabs: TabState[];
   activateTabId?: string;
   removedTabIds: string[];
+  removedSessionIds: string[];
 }
 
 /**
@@ -107,9 +108,13 @@ export function reconcileTmuxCcTabs(
   envTag?: EnvTag | null,
 ): ReconcileTmuxCcTabsResult {
   const existingForCc = new Map<string, TabState>();
+  const prevCcSessionIds = new Set<string>();
   for (const tb of tabs) {
     if (tb.tmuxCc?.ccId === state.ccId) {
       existingForCc.set(tb.tmuxCc.windowId, tb);
+      for (const pane of collectPanes(tb.root)) {
+        prevCcSessionIds.add(pane.sessionId);
+      }
     }
   }
 
@@ -118,11 +123,12 @@ export function reconcileTmuxCcTabs(
       .filter((tb) => tb.tmuxCc?.ccId === state.ccId)
       .map((tb) => tb.id);
     if (removedTabIds.length === 0) {
-      return { nextTabs: tabs, removedTabIds: [] };
+      return { nextTabs: tabs, removedTabIds: [], removedSessionIds: [] };
     }
     return {
       nextTabs: tabs.filter((tb) => tb.tmuxCc?.ccId !== state.ccId),
       removedTabIds,
+      removedSessionIds: [...prevCcSessionIds],
     };
   }
 
@@ -205,6 +211,16 @@ export function reconcileTmuxCcTabs(
     }
   }
 
+  const nextCcSessionIds = new Set<string>();
+  for (const tb of nextTabs) {
+    if (tb.tmuxCc?.ccId === state.ccId) {
+      for (const pane of collectPanes(tb.root)) {
+        nextCcSessionIds.add(pane.sessionId);
+      }
+    }
+  }
+  const removedSessionIds = [...prevCcSessionIds].filter((sid) => !nextCcSessionIds.has(sid));
+
   // Activate the active remote tmux window on initial attach (when no tabs existed for this ccId)
   const activateTabId =
     existingForCc.size === 0
@@ -212,5 +228,5 @@ export function reconcileTmuxCcTabs(
         (orderedWindowIds[0] ? makeTmuxCcTabId(state.ccId, orderedWindowIds[0]) : undefined)
       : undefined;
 
-  return { nextTabs, activateTabId, removedTabIds };
+  return { nextTabs, activateTabId, removedTabIds, removedSessionIds };
 }
