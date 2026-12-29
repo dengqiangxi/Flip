@@ -35,100 +35,81 @@ pub fn resolve_flip_command() -> String {
 
 /// Generate zero-secret MCP client configuration snippet for Claude Desktop, Cursor, Codex, or VS Code (§6.16A).
 pub fn generate_client_config_snippet(client: &str) -> FlipResult<McpClientConfigSnippet> {
-    let cmd = resolve_flip_command();
-    let norm = client.trim().to_ascii_lowercase();
-    let notes = vec![
-        "Ensure MCP Server is enabled in flip Settings -> MCP (OFF by default).".into(),
-        "No secrets or tokens are embedded in this stdio config snippet.".into(),
-        "First connection triggers an interactive client authorization card in flip.".into(),
-    ];
+    generate_client_config(client, false)
+}
 
-    match norm.as_str() {
-        "claude" | "claude-desktop" => {
-            let val = serde_json::json!({
-                "mcpServers": {
-                    "flip": {
-                        "command": cmd,
-                        "args": ["mcp", "serve", "--stdio"]
-                    }
-                }
-            });
-            Ok(McpClientConfigSnippet {
-                client: "claude".into(),
-                target_file_hint: "~/Library/Application Support/Claude/claude_desktop_config.json"
+pub(crate) fn generate_client_config(
+    client: &str,
+    standalone: bool,
+) -> FlipResult<McpClientConfigSnippet> {
+    let cmd = if standalone || cfg!(windows) {
+        let exe = std::env::current_exe()?;
+        #[cfg(windows)]
+        let exe = if exe
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("flip.exe"))
+        {
+            exe.with_file_name("flip-cli.exe")
+        } else {
+            exe
+        };
+        exe.display().to_string()
+    } else {
+        resolve_flip_command()
+    };
+    let mut args = vec!["mcp", "serve", "--stdio"];
+    let (server, notes) = if standalone {
+        args.push("--standalone");
+        ("flip_offline", vec![
+            "Offline stdio analysis accepts only the output you supply. No desktop or host access.".into(),
+            "Review sensitive text locally with flip inspect before sharing it with an AI client.".into(),
+        ])
+    } else {
+        (
+            "flip",
+            vec![
+                "Ensure MCP Server is enabled in flip Settings -> MCP (OFF by default).".into(),
+                "No secrets or tokens are embedded in this stdio config snippet.".into(),
+                "First connection triggers an interactive client authorization card in flip."
                     .into(),
-                command_resolved: cmd,
-                snippet: serde_json::to_string_pretty(&val).unwrap_or_default(),
-                notes,
-            })
+            ],
+        )
+    };
+    let (client, target) = match client.trim().to_ascii_lowercase().as_str() {
+        "claude" | "claude-desktop" => (
+            "claude",
+            if cfg!(windows) {
+                r"%APPDATA%\Claude\claude_desktop_config.json"
+            } else {
+                "~/Library/Application Support/Claude/claude_desktop_config.json"
+            },
+        ),
+        "cursor" => ("cursor", "~/.cursor/mcp.json"),
+        "codex" => ("codex", "~/.codex/config.toml"),
+        "vscode" | "vs-code" => ("vscode", ".vscode/mcp.json"),
+        "antigravity" | "agy" => ("antigravity", "~/.gemini/config/mcp_config.json"),
+        other => {
+            return Err(FlipError::InvalidArgument(format!(
+                "unsupported MCP client '{other}'; expected one of: claude, cursor, codex, vscode, antigravity"
+            )));
         }
-        "cursor" => {
-            let val = serde_json::json!({
-                "mcpServers": {
-                    "flip": {
-                        "command": cmd,
-                        "args": ["mcp", "serve", "--stdio"]
-                    }
-                }
-            });
-            Ok(McpClientConfigSnippet {
-                client: "cursor".into(),
-                target_file_hint: "~/.cursor/mcp.json".into(),
-                command_resolved: cmd,
-                snippet: serde_json::to_string_pretty(&val).unwrap_or_default(),
-                notes,
-            })
-        }
-        "codex" => {
-            let snippet = format!(
-                "[mcp_servers.flip]\ncommand = {:?}\nargs = [\"mcp\", \"serve\", \"--stdio\"]\n",
-                cmd
-            );
-            Ok(McpClientConfigSnippet {
-                client: "codex".into(),
-                target_file_hint: "~/.codex/config.toml".into(),
-                command_resolved: cmd,
-                snippet,
-                notes,
-            })
-        }
-        "vscode" | "vs-code" => {
-            let val = serde_json::json!({
-                "servers": {
-                    "flip": {
-                        "type": "stdio",
-                        "command": cmd,
-                        "args": ["mcp", "serve", "--stdio"]
-                    }
-                }
-            });
-            Ok(McpClientConfigSnippet {
-                client: "vscode".into(),
-                target_file_hint: ".vscode/mcp.json".into(),
-                command_resolved: cmd,
-                snippet: serde_json::to_string_pretty(&val).unwrap_or_default(),
-                notes,
-            })
-        }
-        "antigravity" | "agy" => {
-            let val = serde_json::json!({
-                "mcpServers": {
-                    "flip": {
-                        "command": cmd,
-                        "args": ["mcp", "serve", "--stdio"]
-                    }
-                }
-            });
-            Ok(McpClientConfigSnippet {
-                client: "antigravity".into(),
-                target_file_hint: "~/.gemini/config/mcp_config.json".into(),
-                command_resolved: cmd,
-                snippet: serde_json::to_string_pretty(&val).unwrap_or_default(),
-                notes,
-            })
-        }
-        other => Err(FlipError::InvalidArgument(format!(
-            "unsupported MCP client '{other}'; expected one of: claude, cursor, codex, vscode, antigravity"
-        ))),
-    }
+    };
+    let snippet = match client {
+        "codex" => format!("[mcp_servers.{server}]\ncommand = {cmd:?}\nargs = {args:?}\n"),
+        "vscode" => serde_json::to_string_pretty(&serde_json::json!({
+            "servers": {(server): {"type": "stdio", "command": cmd, "args": args}}
+        }))
+        .unwrap_or_default(),
+        _ => serde_json::to_string_pretty(&serde_json::json!({
+            "mcpServers": {(server): {"command": cmd, "args": args}}
+        }))
+        .unwrap_or_default(),
+    };
+    Ok(McpClientConfigSnippet {
+        client: client.into(),
+        target_file_hint: target.into(),
+        command_resolved: cmd,
+        snippet,
+        notes,
+    })
 }

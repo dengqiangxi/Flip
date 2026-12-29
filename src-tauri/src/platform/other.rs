@@ -44,12 +44,16 @@ pub fn reveal_in_file_manager(path: &Path) -> Result<(), FlipErrorPayload> {
     Ok(())
 }
 
+fn clipboard_unavailable() -> FlipErrorPayload {
+    FlipError::NotFound("The system WebView clipboard is unavailable".into()).to_payload()
+}
+
 pub async fn clipboard_read_text() -> Result<String, FlipErrorPayload> {
-    Ok(String::new())
+    Err(clipboard_unavailable())
 }
 
 pub async fn clipboard_write_text(_text: String) -> Result<(), FlipErrorPayload> {
-    Ok(())
+    Err(clipboard_unavailable())
 }
 
 pub fn list_webkit_pids_and_rss() -> Vec<(u32, f64)> {

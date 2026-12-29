@@ -26,8 +26,11 @@ impl FlipPaths {
         {
             PathBuf::from(custom)
         } else {
-            dirs::data_dir()
-                .ok_or_else(|| FlipError::Storage("cannot locate user data directory".into()))?
+            #[cfg(windows)]
+            let base = dirs::data_local_dir();
+            #[cfg(not(windows))]
+            let base = dirs::data_dir();
+            base.ok_or_else(|| FlipError::Storage("cannot locate user data directory".into()))?
                 .join("flip")
         };
         Ok(Self::from_data_dir(data_dir))
@@ -147,6 +150,13 @@ impl AdvisoryLock {
                 )));
             }
         }
+        #[cfg(windows)]
+        file.try_lock().map_err(|e| {
+            FlipError::LockConflict(format!(
+                "cannot acquire Flip lock at {}: {e}",
+                lock_path.display()
+            ))
+        })?;
         Ok(Self { file })
     }
 }

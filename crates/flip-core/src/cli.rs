@@ -1,3 +1,5 @@
+mod standalone;
+
 use std::ffi::OsString;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::PathBuf;
@@ -17,7 +19,7 @@ use crate::cli_install::{
 use crate::crypto::VaultStatus;
 use crate::keychain::{KeychainBackend, MacOsKeychain, UnavailableKeychain};
 use crate::mcp::ControlFile;
-use crate::mcp::config_gen::generate_client_config_snippet;
+use crate::mcp::config_gen::generate_client_config;
 use crate::mcp::proxy::{probe_running_control, run_mcp_http_proxy, run_mcp_stdio_proxy};
 use crate::paths::{AdvisoryLock, FlipPaths};
 use crate::pty::{detect_default_shell, list_available_shells};
@@ -41,6 +43,18 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Inspect UTF-8 terminal output on stdin offline. Nothing is executed or stored
+    Inspect {
+        /// Original command label to select a parser, e.g. "df -Pk" (omit secrets)
+        #[arg(long, default_value = "")]
+        command: String,
+        /// Exit code of the original command, assuming success if omitted
+        #[arg(long, default_value_t = 0)]
+        exit_code: i32,
+        /// Mark input incomplete and skip structured analysis
+        #[arg(long)]
+        truncated: bool,
+    },
     /// Run local environment, storage, permissions, and vault health checks
     Doctor {
         /// Output machine-readable JSON
@@ -189,6 +203,9 @@ enum McpAction {
         /// Run MCP server over stdio (default; stdout strictly reserved for JSON-RPC)
         #[arg(long)]
         stdio: bool,
+        /// Offline stdio tools for supplied text only, without Flip Desktop or host access
+        #[arg(long, conflicts_with = "http")]
+        standalone: bool,
         /// Optional loopback HTTP JSON-RPC listen address (e.g. 127.0.0.1:48321; non-loopback refused)
         #[arg(long)]
         http: Option<String>,
@@ -198,6 +215,9 @@ enum McpAction {
         /// Target MCP client: claude, cursor, codex, or vscode
         #[arg(long, default_value = "claude")]
         client: String,
+        /// Generate config for the independent offline server
+        #[arg(long)]
+        standalone: bool,
         /// Output machine-readable JSON metadata + snippet
         #[arg(long)]
         json: bool,
@@ -401,6 +421,11 @@ where
     match Cli::try_parse_from(argv) {
         Ok(cli) => match cli.command {
             None => CliOutcome::LaunchGui,
+            Some(Commands::Inspect {
+                command,
+                exit_code,
+                truncated,
+            }) => CliOutcome::Exit(standalone::inspect_stdin(command, exit_code, truncated)),
             Some(Commands::Doctor { json }) => CliOutcome::Exit(run_doctor(json)),
             Some(Commands::Config { action }) => CliOutcome::Exit(run_config(action)),
             Some(Commands::Mcp { action }) => CliOutcome::Exit(run_mcp(action)),
@@ -468,13 +493,9 @@ fn prompt_tty_passphrase(prompt: &str) -> io::Result<Zeroizing<String>> {
 }
 
 #[cfg(not(unix))]
-fn prompt_tty_passphrase(prompt: &str) -> io::Result<Zeroizing<String>> {
-    eprint!("{prompt}");
-    let _ = io::stderr().flush();
-    let mut line = String::new();
-    io::stdin().lock().read_line(&mut line)?;
-    Ok(Zeroizing::new(
-        line.trim_end_matches(['\r', '\n']).to_string(),
+fn prompt_tty_passphrase(_prompt: &str) -> io::Result<Zeroizing<String>> {
+    Err(io::Error::other(
+        "Use --passphrase-stdin from a secure pipe or --passphrase-env",
     ))
 }
 
@@ -1026,18 +1047,15 @@ fn run_config(action: ConfigAction) -> i32 {
 
 fn run_mcp(action: McpAction) -> i32 {
     match action {
-        McpAction::Serve { stdio, http } => {
+        McpAction::Serve {
+            stdio,
+            http,
+            standalone,
+        } => {
             if stdio && http.is_some() {
                 eprintln!("flip mcp serve error: --stdio and --http cannot be used together");
                 return 2;
             }
-            let paths = match FlipPaths::resolve() {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!("flip mcp serve error: {e}");
-                    return 1;
-                }
-            };
             let rt = match tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
@@ -1048,10 +1066,13 @@ fn run_mcp(action: McpAction) -> i32 {
                     return 1;
                 }
             };
-            let res = if let Some(addr) = http {
-                rt.block_on(run_mcp_http_proxy(paths.data_dir, &addr))
+            let res = if standalone {
+                rt.block_on(standalone::serve())
             } else {
-                rt.block_on(run_mcp_stdio_proxy(paths.data_dir))
+                FlipPaths::resolve().and_then(|paths| match http {
+                    Some(addr) => rt.block_on(run_mcp_http_proxy(paths.data_dir, &addr)),
+                    None => rt.block_on(run_mcp_stdio_proxy(paths.data_dir)),
+                })
             };
             match res {
                 Ok(()) => 0,
@@ -1061,7 +1082,11 @@ fn run_mcp(action: McpAction) -> i32 {
                 }
             }
         }
-        McpAction::Config { client, json } => match generate_client_config_snippet(&client) {
+        McpAction::Config {
+            client,
+            json,
+            standalone,
+        } => match generate_client_config(&client, standalone) {
             Ok(cfg) => {
                 if json {
                     println!(

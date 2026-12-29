@@ -9,6 +9,7 @@ pub mod store;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
 
 use data_encoding::HEXLOWER;
@@ -1278,6 +1279,7 @@ pub struct McpCallerIdentity {
     pub fingerprint: String,
 }
 
+#[cfg(unix)]
 fn is_shell_wrapper(comm: &str) -> bool {
     let base = Path::new(comm)
         .file_name()
@@ -1294,11 +1296,12 @@ fn is_shell_wrapper(comm: &str) -> bool {
 /// Walk parent process chain on Unix (`ps -o ppid=,comm=`) skipping shell wrappers to identify
 /// the launching MCP host application (Claude Desktop, Cursor, Codex, VS Code, etc.) (§6.16A).
 pub fn resolve_stdio_client_identity(client_name: &str, client_version: &str) -> McpCallerIdentity {
-    let mut ancestors = Vec::new();
-    let mut primary_exec: Option<String> = None;
-
+    #[cfg(not(unix))]
+    let (ancestors, primary_exec) = (Vec::new(), None::<String>);
     #[cfg(unix)]
-    {
+    let (ancestors, primary_exec) = {
+        let mut ancestors = Vec::new();
+        let mut primary_exec: Option<String> = None;
         let mut pid = std::process::id();
         for _ in 0..10 {
             let out = Command::new("ps")
@@ -1329,7 +1332,8 @@ pub fn resolve_stdio_client_identity(client_name: &str, client_version: &str) ->
             }
             pid = ppid;
         }
-    }
+        (ancestors, primary_exec)
+    };
 
     let eff_name = if !client_name.trim().is_empty() {
         client_name.trim().to_string()
@@ -1345,6 +1349,9 @@ pub fn resolve_stdio_client_identity(client_name: &str, client_version: &str) ->
 
     let mut hasher = Sha256::new();
     hasher.update(b"flip-mcp-client:v1:stdio:");
+    // Without a parent executable, never reuse a saved grant solely by client-supplied name.
+    #[cfg(windows)]
+    hasher.update(new_uuid_v7().as_bytes());
     hasher.update(eff_name.as_bytes());
     hasher.update(b":");
     if let Some(ref exe) = primary_exec {

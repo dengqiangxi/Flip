@@ -605,11 +605,20 @@ export function openExternalUrl(url: string): Promise<void> {
   return invoke<void>('open_external_url', { url });
 }
 
+// Keep the initiating user gesture in the WebView for Windows and Linux permissions.
+function webviewClipboard(): Clipboard | undefined {
+  return /^(Win|Linux)/i.test(navigator.platform) ? navigator.clipboard : undefined;
+}
+
 export function clipboardReadText(): Promise<string> {
+  const clipboard = webviewClipboard();
+  if (clipboard) return clipboard.readText();
   return invoke<string>('clipboard_read_text');
 }
 
 export function clipboardWriteText(text: string): Promise<void> {
+  const clipboard = webviewClipboard();
+  if (clipboard) return clipboard.writeText(text);
   return invoke<void>('clipboard_write_text', { text });
 }
 

@@ -1619,7 +1619,7 @@ pub(super) async fn resumable_download_large_file<F>(
     total_bytes: u64,
     source_mtime: Option<u64>,
     conflict_policy: SftpConflictPolicy,
-    orig_unix_mode: Option<u32>,
+    #[cfg_attr(windows, allow(unused_variables))] orig_unix_mode: Option<u32>,
     cancel_flag: &Arc<AtomicBool>,
     emit_at: &F,
 ) -> FlipResult<SftpTransferProgress>

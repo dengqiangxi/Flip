@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  workflow_dispatch:
   push:
     branches: [main]
     paths-ignore:
@@ -96,6 +97,63 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check
+
+      - name: Test the offline console client and MCP server
+        run: CARGO_PROFILE_DEV_DEBUG=0 cargo test --locked -p flip-core --test standalone
+
+      - name: Build Linux desktop and console preview
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          cargo build --release --locked -p flip -p flip-core --bins
+          tar -C target/release -czf flip-linux-x64.tar.gz flip flip-cli
+
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: flip-linux-x64
+          path: flip-linux-x64.tar.gz
+          if-no-files-found: error
+
+  rust-windows:
+    name: Windows desktop and console client
+    runs-on: windows-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.24.0
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build frontend assets
+        run: npm run build
+
+      - name: Compile Windows binaries and run offline CLI and MCP tests
+        run: cargo test --locked -p flip-core --test standalone
+
+      - name: Check Windows desktop
+        run: cargo check --locked -p flip
+
+      - name: Build Windows desktop and console preview
+        if: github.event_name == 'workflow_dispatch'
+        run: cargo build --release --locked -p flip -p flip-core --bins
+
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: flip-windows-x64
+          path: |
+            target/release/flip.exe
+            target/release/flip-cli.exe
+          if-no-files-found: error
 
   rust-macos:
     name: Rust Tests, Benchmarks & Packaging (macOS arm64)

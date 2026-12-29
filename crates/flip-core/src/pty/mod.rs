@@ -72,6 +72,29 @@ pub struct SpawnedPty {
     pub runtime_init_cmd: Option<String>,
 }
 
+#[cfg(windows)]
+pub fn detect_default_shell() -> String {
+    list_available_shells()
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| r"C:\Windows\System32\cmd.exe".into())
+}
+
+#[cfg(windows)]
+pub fn list_available_shells() -> Vec<String> {
+    let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let system = Path::new(&windows).join("System32");
+    [
+        system.join(r"WindowsPowerShell\v1.0\powershell.exe"),
+        system.join("cmd.exe"),
+    ]
+    .iter()
+    .filter(|p| p.is_file())
+    .map(|p| p.display().to_string())
+    .collect()
+}
+
+#[cfg(unix)]
 pub fn detect_default_shell() -> String {
     if let Ok(shell) = std::env::var("SHELL")
         && !shell.trim().is_empty()
@@ -87,6 +110,7 @@ pub fn detect_default_shell() -> String {
     "/bin/sh".to_string()
 }
 
+#[cfg(unix)]
 pub fn list_available_shells() -> Vec<String> {
     let candidates = [
         "/bin/zsh",
@@ -168,7 +192,10 @@ pub fn spawn_local_pty(opts: &LocalPtyOptions) -> FlipResult<SpawnedPty> {
         c.env("BASH_SILENCE_DEPRECATION_WARNING", "1");
         c
     } else {
+        #[cfg(unix)]
         let mut c = CommandBuilder::new_default_prog();
+        #[cfg(windows)]
+        let mut c = CommandBuilder::new(&shell_path);
         c.env("SHELL", &shell_path);
         c
     };
@@ -232,7 +259,10 @@ pub fn spawn_local_pty(opts: &LocalPtyOptions) -> FlipResult<SpawnedPty> {
     drop(pair.slave);
 
     let pid = child.process_id();
+    #[cfg(unix)]
     let master_fd = pair.master.as_raw_fd();
+    #[cfg(windows)]
+    let master_fd = None;
     let reader = pair
         .master
         .try_clone_reader()
@@ -307,7 +337,10 @@ pub fn spawn_command_pty(
     drop(pair.slave);
 
     let pid = child.process_id();
+    #[cfg(unix)]
     let master_fd = pair.master.as_raw_fd();
+    #[cfg(windows)]
+    let master_fd = None;
     let reader = pair
         .master
         .try_clone_reader()
