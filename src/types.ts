@@ -3071,6 +3071,7 @@ export interface ClusterHealthCheckCmdInput {
 }
 
 export interface ClusterRunTaskCmdInput {
+  omitHistory?: boolean;
   taskId?: string | null;
   groupId?: string | null;
   hostIds?: string[] | null;
@@ -3088,6 +3089,19 @@ export interface ClusterRunTaskCmdInput {
   maxBytesPerHost?: number;
   stripAnsi?: boolean;
   confirmedProtectedHostIds?: string[] | null;
+}
+
+export type ServicesDatabaseEngine = 'mysql' | 'postgres' | 'redis';
+export type ServicesDatabaseView = 'catalog' | 'status';
+
+export interface ServicesDatabaseInput {
+  sessionId: string;
+  ruleId: string;
+  engine: ServicesDatabaseEngine;
+  view?: ServicesDatabaseView;
+  username: string;
+  database: string;
+  password: string;
 }
 
 export type ClusterCsvExportMode = 'structured' | 'raw_summary';

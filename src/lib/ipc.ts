@@ -139,6 +139,7 @@ import type {
   SaveRemoteEditResult,
   SerialConnectRequest,
   SerialPortInfo,
+  ServicesDatabaseInput,
   EphemeralForwardInfo,
   PathCompletionResult,
   SessionEvent,
@@ -2096,4 +2097,8 @@ export function testCustomLens(
 
 export function listCustomLensTemplates(): Promise<CustomLensTemplate[]> {
   return invoke<CustomLensTemplate[]>('list_custom_lens_templates_cmd');
+}
+
+export function servicesDatabase(req: ServicesDatabaseInput): Promise<string> {
+  return invoke<string>('services_database', { req });
 }

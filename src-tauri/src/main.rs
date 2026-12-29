@@ -1185,6 +1185,7 @@ fn main() {
             commands::set_session_private_mode,
             commands::list_batch_command_history,
             commands::clear_command_history,
+            commands::services_database,
             commands::redact_check_text,
             commands::sftp_check_conflicts,
             commands::list_unclassified_hosts_cmd,

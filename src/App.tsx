@@ -6976,6 +6976,7 @@ export const App: React.FC = () => {
               <PortForwardView
                 hosts={hosts}
                 pfStates={pfStates}
+                sessions={sessions}
                 t={t}
                 onStatesLoaded={handlePfStatesLoaded}
               />
