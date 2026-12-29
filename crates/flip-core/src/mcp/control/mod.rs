@@ -152,6 +152,8 @@ pub enum McpApprovalKind {
         client_id: String,
         client_name: String,
         tool: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exec_mode: Option<String>,
         target_label: String,
         session_id: Option<String>,
         summary: String,
@@ -333,6 +335,18 @@ pub struct InteractiveSessionLease {
     pub expires_at_ms: u64,
 }
 
+// Keep the transport binding private. The public lease DTO remains unchanged.
+struct BoundInteractiveLease {
+    grant: InteractiveSessionLease,
+    ssh_epoch: Option<u64>,
+}
+
+impl BoundInteractiveLease {
+    fn active(&self, now: u64, ssh_epoch: Option<u64>) -> bool {
+        now < self.grant.expires_at_ms && self.ssh_epoch == ssh_epoch
+    }
+}
+
 fn default_true_mcp() -> bool {
     true
 }
@@ -414,7 +428,7 @@ pub struct McpRuntime {
     /// `(client_id, session_id) -> allowed command prefixes` (strictly ONLY for clean `run_command`!)
     session_prefix_allowlist: Mutex<HashMap<(String, String), Vec<String>>>,
     /// `(client_id, session_id) -> time-limited interactive input lease` (`send_input` / `send_and_expect`, ALL environments).
-    interactive_session_leases: Mutex<HashMap<(String, String), InteractiveSessionLease>>,
+    interactive_session_leases: Mutex<HashMap<(String, String), BoundInteractiveLease>>,
     /// Clients explicitly trusted for the remainder of this flip run (bypass non-catastrophic prompts).
     trusted_clients: Mutex<std::collections::HashSet<String>>,
     approvals_tx: broadcast::Sender<McpApprovalRequest>,
@@ -713,8 +727,9 @@ impl McpRuntime {
     pub fn list_interactive_leases(&self) -> Vec<InteractiveSessionLease> {
         let now = now_unix_ms();
         let mut map = self.interactive_session_leases.lock().unwrap();
-        map.retain(|_, lease| now < lease.expires_at_ms);
-        let mut out: Vec<InteractiveSessionLease> = map.values().cloned().collect();
+        map.retain(|(_, sid), lease| lease.active(now, self.sessions.get_ssh_conn_epoch(sid)));
+        let mut out: Vec<InteractiveSessionLease> =
+            map.values().map(|lease| lease.grant.clone()).collect();
         out.sort_by_key(|l| l.expires_at_ms);
         out
     }
@@ -2018,6 +2033,11 @@ impl McpRuntime {
         };
 
         let is_interactive_tool = matches!(tool, "send_input" | "send_and_expect");
+        // An automatic SSH reconnect can preserve the session id. Capture the
+        // connection before consulting the lease or waiting for human approval.
+        let ssh_epoch = session_id
+            .as_deref()
+            .and_then(|sid| self.sessions.get_ssh_conn_epoch(sid));
         let dangerous_input = raw_command_for_allowlist.is_some_and(is_dangerous_command);
         let can_grant_interactive_lease =
             is_interactive_tool && session_id.is_some() && !dangerous_input && !catastrophic;
@@ -2030,7 +2050,9 @@ impl McpRuntime {
             let mut leases = self.interactive_session_leases.lock().unwrap();
             let key = (client_id.to_string(), sid.clone());
             if let Some(lease) = leases.get(&key) {
-                if now < lease.expires_at_ms && lease.target_environment == target_environment {
+                if lease.active(now, ssh_epoch)
+                    && lease.grant.target_environment == target_environment
+                {
                     call_ctx.audit.approval_outcome = Some("interactive_lease".into());
                     return Ok(());
                 }
@@ -2054,6 +2076,12 @@ impl McpRuntime {
                     client_id: client_id.to_string(),
                     client_name: client_name.to_string(),
                     tool: tool.to_string(),
+                    exec_mode: (tool == "run_command").then(|| {
+                        args.get("execMode")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("pty")
+                            .to_owned()
+                    }),
                     target_label,
                     session_id: session_id.clone(),
                     summary,
@@ -2104,6 +2132,15 @@ impl McpRuntime {
             resolved,
         )?;
 
+        if let Some(sid) = session_id.as_deref()
+            && ssh_epoch != self.sessions.get_ssh_conn_epoch(sid)
+        {
+            return Err((
+                "POLICY_CHANGED_DURING_APPROVAL",
+                "SSH connection changed during approval; request fresh confirmation".into(),
+            ));
+        }
+
         // Explicitly granted time-limited single-session interactive input lease (ALL environments).
         if can_grant_interactive_lease
             && let (Some(sid), Some(raw_secs)) =
@@ -2114,14 +2151,17 @@ impl McpRuntime {
             let now = now_unix_ms();
             self.interactive_session_leases.lock().unwrap().insert(
                 (client_id.to_string(), sid.clone()),
-                InteractiveSessionLease {
-                    client_id: client_id.to_string(),
-                    client_name: client_name.to_string(),
-                    session_id: sid.clone(),
-                    session_label: lease_target_label,
-                    target_environment: lease_target_env,
-                    granted_at_ms: now,
-                    expires_at_ms: now.saturating_add(secs.saturating_mul(1000)),
+                BoundInteractiveLease {
+                    ssh_epoch,
+                    grant: InteractiveSessionLease {
+                        client_id: client_id.to_string(),
+                        client_name: client_name.to_string(),
+                        session_id: sid.clone(),
+                        session_label: lease_target_label,
+                        target_environment: lease_target_env,
+                        granted_at_ms: now,
+                        expires_at_ms: now.saturating_add(secs.saturating_mul(1000)),
+                    },
                 },
             );
         }
@@ -2197,6 +2237,7 @@ mod tests {
             client_id: "client-1".into(),
             client_name: "codex".into(),
             tool: "run_command".into(),
+            exec_mode: Some("pty".into()),
             target_label: "prod-01".into(),
             session_id: Some("sess-1".into()),
             summary: "systemctl reload nginx".into(),
@@ -2342,6 +2383,7 @@ mod tests {
             client_id: "client-1".into(),
             client_name: "codex".into(),
             tool: "run_command".into(),
+            exec_mode: Some("pty".into()),
             target_label: "dev-01".into(),
             session_id: Some("sess-1".into()),
             summary: cmd.into(),
@@ -2359,6 +2401,7 @@ mod tests {
             client_id: "client-1".into(),
             client_name: "codex".into(),
             tool: "run_command".into(),
+            exec_mode: Some("pty".into()),
             target_label: "dev-01".into(),
             session_id: Some("sess-1".into()),
             summary: "sudo rm -rf /tmp/x".into(),
@@ -2518,6 +2561,35 @@ mod tests {
         assert!(w_prod.await.unwrap().is_err());
         assert!(w_danger.await.unwrap().is_err());
         assert!(w_auth.await.unwrap().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interactive_lease_tracks_connection_even_if_session_id_survives_reconnect() {
+        let (rt, dir) = make_test_runtime();
+        let now = now_unix_ms();
+        let lease = BoundInteractiveLease {
+            ssh_epoch: Some(12),
+            grant: InteractiveSessionLease {
+                client_id: "client".into(),
+                client_name: "codex".into(),
+                session_id: "ssh".into(),
+                session_label: "prod-01".into(),
+                target_environment: Some("prod".into()),
+                granted_at_ms: now,
+                expires_at_ms: now + 300_000,
+            },
+        };
+        assert!(lease.active(now, Some(12)));
+        assert!(!lease.active(now, Some(13)));
+        assert!(!lease.active(now, None));
+        assert!(!lease.active(now + 300_000, Some(12)));
+        rt.interactive_session_leases
+            .lock()
+            .unwrap()
+            .insert(("client".into(), "ssh".into()), lease);
+        assert!(rt.list_interactive_leases().is_empty());
+        assert!(!rt.revoke_interactive_lease("client", "ssh"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2717,56 +2789,60 @@ mod tests {
         assert!(rt.revoke_interactive_lease(&cid, "sess-prod-1"));
         assert!(rt.list_interactive_leases().is_empty());
 
-        // 4b. A lease granted while target was `dev` must NOT bypass prompting if target escalates to `prod`.
-        {
+        // Both an environment escalation and a disconnected SSH lease on the
+        // same PROD session id must prompt again and evict the stale grant.
+        for (env, ssh_epoch) in [("dev", None), ("prod", Some(17))] {
             let now = now_unix_ms();
             rt.interactive_session_leases.lock().unwrap().insert(
                 (cid.clone(), "sess-prod-1".into()),
-                InteractiveSessionLease {
-                    client_id: cid.clone(),
-                    client_name: "codex".into(),
-                    session_id: "sess-prod-1".into(),
-                    session_label: "prod-01".into(),
-                    target_environment: Some("dev".into()),
-                    granted_at_ms: now,
-                    expires_at_ms: now + 600_000,
+                BoundInteractiveLease {
+                    ssh_epoch,
+                    grant: InteractiveSessionLease {
+                        client_id: cid.clone(),
+                        client_name: "codex".into(),
+                        session_id: "sess-prod-1".into(),
+                        session_label: "prod-01".into(),
+                        target_environment: Some(env.into()),
+                        granted_at_ms: now,
+                        expires_at_ms: now + 600_000,
+                    },
                 },
             );
-        }
-        let rt_esc = Arc::clone(&rt);
-        let prod_esc = prod_resolved.clone();
-        let cid_esc = cid.clone();
-        let w_esc = tokio::spawn(async move {
-            let mut ctx = make_ctx();
-            rt_esc
-                .confirm_write_op(
-                    &cid_esc,
-                    "codex",
-                    &["sessions:exec"],
-                    "send_input",
-                    &serde_json::json!({ "sessionId": "sess-prod-1", "data": "y\n" }),
-                    &prod_esc,
-                    "prod-01".into(),
-                    Some("sess-prod-1".into()),
-                    "y".into(),
-                    Some("y\n"),
-                    &mut ctx,
-                )
+            let rt_esc = Arc::clone(&rt);
+            let prod_esc = prod_resolved.clone();
+            let cid_esc = cid.clone();
+            let w_esc = tokio::spawn(async move {
+                let mut ctx = make_ctx();
+                rt_esc
+                    .confirm_write_op(
+                        &cid_esc,
+                        "codex",
+                        &["sessions:exec"],
+                        "send_input",
+                        &serde_json::json!({ "sessionId": "sess-prod-1", "data": "y\n" }),
+                        &prod_esc,
+                        "prod-01".into(),
+                        Some("sess-prod-1".into()),
+                        "y".into(),
+                        Some("y\n"),
+                        &mut ctx,
+                    )
+                    .await
+            });
+            let req_esc = tokio::time::timeout(Duration::from_secs(2), rx_req.recv())
                 .await
-        });
-        let req_esc = tokio::time::timeout(Duration::from_secs(2), rx_req.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(rt.respond_approval(
-            &req_esc.request_id,
-            McpApprovalDecision {
-                approved: false,
-                ..Default::default()
-            },
-        ));
-        assert!(w_esc.await.unwrap().is_err());
-        assert!(rt.list_interactive_leases().is_empty());
+                .unwrap()
+                .unwrap();
+            assert!(rt.respond_approval(
+                &req_esc.request_id,
+                McpApprovalDecision {
+                    approved: false,
+                    ..Default::default()
+                },
+            ));
+            assert!(w_esc.await.unwrap().is_err());
+            assert!(rt.list_interactive_leases().is_empty());
+        }
 
         // 5. Verify send_and_expect audit redaction never leaks `data`.
         let summary = summarize_tool_params_allowlist(

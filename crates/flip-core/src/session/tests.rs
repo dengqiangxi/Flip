@@ -521,3 +521,38 @@ async fn read_raw_sftp_sliding_window_handles_concurrency_and_short_reads() {
     drop(raw);
     let _ = server_task.await;
 }
+
+#[test]
+fn retired_ssh_handshake_cannot_publish_or_answer_prompts() {
+    let sessions = SessionManager::new();
+    let mut events = sessions.subscribe_prompts();
+    let generation = Arc::new(AtomicU64::new(1));
+    let old = sessions.prompt_requester_for("ssh".into(), Some((Arc::clone(&generation), 1)));
+    let request = |id: &str| AuthPromptRequest {
+        session_id: "ssh".into(),
+        request_id: id.into(),
+        kind: crate::ssh::types::AuthPromptKind::Password {
+            host: "test".into(),
+            username: "test".into(),
+            retry_reason: None,
+        },
+    };
+    let (tx, mut rx) = oneshot::channel();
+    old(request("first"), tx).unwrap();
+    assert_eq!(events.try_recv().unwrap().request_id, "first");
+    let new = sessions.retire_ssh_prompts("ssh", &generation);
+    assert!(matches!(
+        rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Closed)
+    ));
+    assert!(
+        sessions
+            .respond_auth_prompt("first", AuthPromptResponse::Cancel)
+            .is_err()
+    );
+    assert!(old(request("stale"), oneshot::channel().0).is_err());
+    assert!(events.try_recv().is_err());
+    let current = sessions.prompt_requester_for("ssh".into(), Some((generation, new)));
+    current(request("next"), oneshot::channel().0).unwrap();
+    assert_eq!(events.try_recv().unwrap().request_id, "next");
+}

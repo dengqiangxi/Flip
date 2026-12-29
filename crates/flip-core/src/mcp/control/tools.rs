@@ -48,6 +48,30 @@ use super::{
 };
 
 impl McpRuntime {
+    // Waiting on a busy session's write lock can span a reconnect. Never
+    // submit input approved for the previous transport to the replacement.
+    fn check_input_target(
+        &self,
+        sid: &str,
+        info: &crate::session::SessionInfo,
+    ) -> Result<(), McpControlRpcResponse> {
+        if self.sessions.is_session_private(sid) {
+            return Err(McpControlRpcResponse::err(
+                "NOT_FOUND",
+                format!("session '{sid}' not found"),
+            ));
+        }
+        if info.kind == crate::session::SessionKind::Ssh
+            && self.sessions.get_ssh_conn_epoch(sid) != Some(info.ssh_conn_epoch)
+        {
+            return Err(McpControlRpcResponse::err(
+                "POLICY_CHANGED_DURING_APPROVAL",
+                "SSH connection changed before input",
+            ));
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn execute_authorized_tool(
         self: &Arc<Self>,
@@ -1341,7 +1365,7 @@ impl McpRuntime {
                         "send_input",
                         args,
                         resolved,
-                        info.title,
+                        info.title.clone(),
                         Some(sid.to_string()),
                         format!(
                             "Send raw input ({} bytes): {:?}",
@@ -1355,14 +1379,11 @@ impl McpRuntime {
                 {
                     return McpControlRpcResponse::err(code, msg);
                 }
-                if self.sessions.is_session_private(sid) {
-                    return McpControlRpcResponse::err(
-                        "NOT_FOUND",
-                        format!("session '{sid}' not found"),
-                    );
-                }
                 let lock = self.session_write_lock(sid);
                 let _guard = lock.lock().await;
+                if let Err(err) = self.check_input_target(sid, &info) {
+                    return err;
+                }
                 let before_offset = self.sessions.session_output_offset(sid).unwrap_or(0);
                 match self.sessions.send_input_with_actor(
                     sid,
@@ -1468,7 +1489,7 @@ impl McpRuntime {
                         "send_and_expect",
                         args,
                         resolved,
-                        info.title,
+                        info.title.clone(),
                         Some(sid.to_string()),
                         format!(
                             "Send interactive input ({} bytes): {:?}{}",
@@ -1487,15 +1508,12 @@ impl McpRuntime {
                     return McpControlRpcResponse::err(code, msg);
                 }
 
-                if self.sessions.is_session_private(sid) {
-                    return McpControlRpcResponse::err(
-                        "NOT_FOUND",
-                        format!("session '{sid}' not found"),
-                    );
-                }
                 let before_offset = {
                     let lock = self.session_write_lock(sid);
                     let _guard = lock.lock().await;
+                    if let Err(err) = self.check_input_target(sid, &info) {
+                        return err;
+                    }
                     let off = self.sessions.session_output_offset(sid).unwrap_or(0);
                     if let Err(e) = self.sessions.send_input_with_actor(
                         sid,

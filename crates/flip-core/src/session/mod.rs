@@ -1139,18 +1139,40 @@ impl SessionManager {
     /// Build a reusable interactive `PromptRequester` bridged to the same `auth_prompt_requested`
     /// / `respond_auth_prompt` UI flow (used by SFTP and Port Forwarding connections).
     pub fn make_prompt_requester(&self, owner_id: String) -> PromptRequester {
-        let pm_map = Arc::clone(&self.pending_prompts);
-        let pm_tx = self.prompts_tx.clone();
-        Arc::new(
-            move |prompt_req: AuthPromptRequest, responder: oneshot::Sender<AuthPromptResponse>| {
-                pm_map
-                    .lock()
-                    .unwrap()
-                    .insert(prompt_req.request_id.clone(), (owner_id.clone(), responder));
-                let _ = pm_tx.send(prompt_req);
-                Ok(())
-            },
-        )
+        self.prompt_requester_for(owner_id, None)
+    }
+
+    fn prompt_requester_for(
+        &self,
+        owner_id: String,
+        generation: Option<(Arc<AtomicU64>, u64)>,
+    ) -> PromptRequester {
+        let pending = Arc::clone(&self.pending_prompts);
+        let events = self.prompts_tx.clone();
+        Arc::new(move |request, responder| {
+            // Serialize publication with close/reconnect so a late handshake cannot ask for credentials.
+            let mut prompts = pending.lock().unwrap();
+            if generation
+                .as_ref()
+                .is_some_and(|(live, expected)| live.load(Ordering::Acquire) != *expected)
+            {
+                return Err(FlipError::SessionNotFound(owner_id.clone()));
+            }
+            let id = request.request_id.clone();
+            prompts.insert(id.clone(), (owner_id.clone(), responder));
+            if events.send(request).is_err() {
+                prompts.remove(&id);
+                return Err(FlipError::SessionNotFound(owner_id.clone()));
+            }
+            Ok(())
+        })
+    }
+
+    fn retire_ssh_prompts(&self, session_id: &str, generation: &AtomicU64) -> u64 {
+        let mut prompts = self.pending_prompts.lock().unwrap();
+        let next = generation.fetch_add(1, Ordering::AcqRel) + 1;
+        prompts.retain(|_, (sid, _)| sid != session_id);
+        next
     }
 
     pub fn get_command_blocks(&self, session_id: &str) -> FlipResult<Vec<CommandBlock>> {
@@ -1585,7 +1607,7 @@ impl SessionManager {
                 pool_lease,
                 ..
             } => {
-                generation.fetch_add(1, Ordering::AcqRel);
+                self.retire_ssh_prompts(session_id, generation);
                 let old_cancel = {
                     let mut guard = cancel.lock().unwrap();
                     std::mem::replace(&mut *guard, Arc::new(Notify::new()))
@@ -3397,10 +3419,8 @@ impl SessionManager {
             .remove(session_id)
             .ok_or_else(|| FlipError::SessionNotFound(session_id.to_string()))?;
 
-        // Drop any pending auth prompts for this session so blocked tasks exit immediately
-        {
-            let mut prompts = self.pending_prompts.lock().unwrap();
-            prompts.retain(|_, (sid, _)| sid != session_id);
+        if let SessionTransport::Ssh { generation, .. } = &rt.transport {
+            self.retire_ssh_prompts(session_id, generation);
         }
 
         // Finish active recording cleanly before closing session + enforce retention quota
@@ -3442,13 +3462,11 @@ impl SessionManager {
             }
             SessionTransport::Ssh {
                 cancel,
-                generation,
                 ssh_handle,
                 chain_guard,
                 pool_lease,
                 ..
             } => {
-                generation.fetch_add(1, Ordering::AcqRel);
                 *ssh_handle.lock().unwrap() = None;
                 if let Some(lease) = pool_lease.lock().unwrap().take() {
                     *chain_guard.lock().unwrap() = None;
