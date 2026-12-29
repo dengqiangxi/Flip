@@ -382,6 +382,17 @@ const DTO_PAIRS = [
   { rust: 'ClusterBaselineMeta', ts: 'ClusterBaselineMeta' },
   { rust: 'ClusterBaselineRecord', ts: 'ClusterBaselineRecord' },
   { rust: 'ClusterBaselineSaveInput', ts: 'ClusterBaselineSaveInput' },
+  { rust: 'GitSyncConfig', ts: 'GitSyncConfig' },
+  { rust: 'WebDavSyncConfig', ts: 'WebDavSyncConfig' },
+  { rust: 'S3SyncConfig', ts: 'S3SyncConfig' },
+  { rust: 'IcloudSyncStatus', ts: 'IcloudSyncStatus' },
+  { rust: 'IcloudSyncReport', ts: 'IcloudSyncReport' },
+  { rust: 'SyncTransportTestResult', ts: 'SyncTransportTestResult' },
+  { rust: 'TeamCatalogSourceRecord', ts: 'TeamCatalogSourceRecord' },
+  { rust: 'TeamCatalogSourceInput', ts: 'TeamCatalogSourceInput' },
+  { rust: 'TeamCatalogSyncPreview', ts: 'TeamCatalogSyncPreview' },
+  { rust: 'TeamCatalogSyncResult', ts: 'TeamCatalogSyncResult' },
+  { rust: 'TeamCatalogExportResult', ts: 'TeamCatalogExportResult' },
 ];
 
 for (const pair of DTO_PAIRS) {

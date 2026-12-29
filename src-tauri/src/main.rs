@@ -16,9 +16,7 @@ use flip_core::mcp::control::McpRuntime;
 use flip_core::paths::{AdvisoryLock, FlipPaths, set_mode_0600};
 use flip_core::pf::PortForwardManager;
 use flip_core::recording::{enforce_recording_retention, recover_orphaned_recordings};
-use flip_core::recovery::RecoveryOrchestrator;
-#[cfg(target_os = "macos")]
-use flip_core::recovery::RecoveryTrigger;
+use flip_core::recovery::{RecoveryOrchestrator, RecoveryTrigger};
 use flip_core::session::{SessionManager, SessionState};
 use flip_core::sftp::SftpManager;
 use flip_core::store::Store;
@@ -766,6 +764,51 @@ fn main() {
                 std::mem::forget(wake_obs);
             }
 
+            // 1d. Cross-platform (Linux / Windows) suspend/resume detector -> Rust recovery orchestrator
+            #[cfg(not(target_os = "macos"))]
+            {
+                let rec_wake = Arc::clone(&recovery);
+                tauri::async_runtime::spawn(async move {
+                    let poll_interval = std::time::Duration::from_secs(5);
+                    let mut last_wall = std::time::SystemTime::now();
+                    let mut last_mono = std::time::Instant::now();
+                    loop {
+                        tokio::time::sleep(poll_interval).await;
+                        let now_wall = std::time::SystemTime::now();
+                        let now_mono = std::time::Instant::now();
+                        let wall_delta = now_wall
+                            .duration_since(last_wall)
+                            .unwrap_or_default();
+                        let mono_delta = now_mono.saturating_duration_since(last_mono);
+                        last_wall = now_wall;
+                        last_mono = now_mono;
+                        // Detect OS suspend/hibernate: wall clock jumped >= 20s ahead of monotonic tick
+                        if wall_delta > mono_delta.saturating_add(std::time::Duration::from_secs(20))
+                        {
+                            tracing::info!(
+                                "System resume detected via wall-clock gap ({}s vs {}s monotonic); scheduling recovery",
+                                wall_delta.as_secs(),
+                                mono_delta.as_secs()
+                            );
+                            rec_wake.on_system_will_sleep();
+                            let epoch = rec_wake.on_system_did_wake();
+                            let rec_task = Arc::clone(&rec_wake);
+                            tauri::async_runtime::spawn(async move {
+                                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                                if rec_task.current_wake_epoch() != epoch
+                                    || rec_task.is_sleeping()
+                                {
+                                    return;
+                                }
+                                let _ = rec_task
+                                    .run_recovery(RecoveryTrigger::SystemWake, None)
+                                    .await;
+                            });
+                        }
+                    }
+                });
+            }
+
             // 2. Forward live connection logs (already redacted in core)
             let handle_log = app.handle().clone();
             spawn_broadcast_forwarder("connection_log", sessions.subscribe_logs(), None, move |ev| {
@@ -1146,6 +1189,15 @@ fn main() {
             commands::icloud_sync_push_cmd,
             commands::icloud_sync_pull_cmd,
             commands::icloud_sync_now_cmd,
+            commands::sync_set_transport_secret_cmd,
+            commands::sync_clear_transport_secret_cmd,
+            commands::sync_test_transport_cmd,
+            commands::team_catalog_list_sources_cmd,
+            commands::team_catalog_save_source_cmd,
+            commands::team_catalog_delete_source_cmd,
+            commands::team_catalog_preview_sync_cmd,
+            commands::team_catalog_apply_sync_cmd,
+            commands::team_catalog_export_snapshot_cmd,
             commands::apply_group_defaults_to_members_cmd,
             commands::pick_local_path_cmd,
             commands::pick_local_paths_cmd,

@@ -17,7 +17,7 @@ use crate::cli_install::{
     CliInstallScope, get_cli_install_status, install_cli_entry, uninstall_cli_entry,
 };
 use crate::crypto::VaultStatus;
-use crate::keychain::{KeychainBackend, MacOsKeychain, UnavailableKeychain};
+use crate::keychain::{KeychainBackend, platform_keychain_backend};
 use crate::mcp::ControlFile;
 use crate::mcp::config_gen::generate_client_config;
 use crate::mcp::proxy::{probe_running_control, run_mcp_http_proxy, run_mcp_stdio_proxy};
@@ -441,14 +441,7 @@ where
 }
 
 pub fn default_keychain_backend() -> Arc<dyn KeychainBackend> {
-    if std::env::var("FLIP_DISABLE_KEYCHAIN")
-        .ok()
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-    {
-        Arc::new(UnavailableKeychain)
-    } else {
-        Arc::new(MacOsKeychain::new_default())
-    }
+    platform_keychain_backend()
 }
 
 fn open_cli_store(paths: &FlipPaths) -> Result<Store, String> {

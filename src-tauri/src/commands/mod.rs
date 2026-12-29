@@ -135,10 +135,18 @@ use flip_core::store::knowledge::{
     OpsKnowledgeInput, OpsKnowledgeRecord, OpsKnowledgeScopeType, ResolvedHostOpsKnowledge,
 };
 use flip_core::store::settings::{AppSettings, ThemeDefinition, parse_external_theme_json};
+use flip_core::store::team_catalog::{TeamCatalogSourceInput, TeamCatalogSourceRecord};
 use flip_core::store::{McpServerRecord, Store, WorkspaceRecord, new_uuid_v7};
+use flip_core::sync::team_catalog::{
+    TeamCatalogExportResult, TeamCatalogSyncPreview, TeamCatalogSyncResult,
+    apply_team_catalog_sync, delete_team_catalog_source_with_cleanup, export_team_catalog_json,
+    preview_team_catalog_sync, save_validated_team_catalog_source,
+};
 use flip_core::sync::{
-    IcloudSyncReport, IcloudSyncStatus, clear_icloud_sync_passphrase, icloud_sync_now,
-    icloud_sync_pull, icloud_sync_push, inspect_icloud_sync, set_icloud_sync_passphrase,
+    IcloudSyncReport, IcloudSyncStatus, SyncTransportTestResult, clear_icloud_sync_passphrase,
+    clear_sync_transport_secret, icloud_sync_now, icloud_sync_pull, icloud_sync_push,
+    inspect_icloud_sync, set_icloud_sync_passphrase, set_sync_transport_secret,
+    test_sync_transport,
 };
 use flip_core::updater::{
     UpdateCheckResult, UpdateDownloadResult, UpdateInstallResult, check_for_updates_async,

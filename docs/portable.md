@@ -49,8 +49,9 @@ cargo build --release --locked -p flip -p flip-core --bins
 
 在 `target/release` 中运行 `flip` 或 `flip.exe`。Windows 上请把 `flip-cli.exe` 放在同目录。手动运行 GitHub Actions 的 CI 工作流时会构建 Linux x64 和 Windows x64 两份未签名预览包。常规 CI 保留编译与测试，不发布安装包。
 
-## 预览版限制
+## 跨平台能力与限制
 
-- Linux 和 Windows 使用口令保险库。Windows 默认存储到用户的 `%LOCALAPPDATA%\flip`，文件继承父目录访问控制。请使用私有本地目录，不要把 `FLIP_DATA_DIR` 指向共享位置。
-- Windows 仅允许通过 `\\.\pipe\openssh-ssh-agent` 访问本机 OpenSSH Agent。可在启动前设置 `SSH_AUTH_SOCK` 选择它。口令导入导出请用安全管道和 `--passphrase-stdin`。
-- Touch ID、原生路径选择器及全局热键仍为 macOS 功能。Windows 暂无串口支持。不同平台的快捷键及休眠恢复尚需实机复核。
+- **系统钥匙串**：macOS 使用 Apple Keychain；Windows 使用原生 Windows Credential Manager（`CredReadW`/`CredWriteW`）；Linux 桌面优先使用 Freedesktop Secret Service（需安装 `secret-tool` / `libsecret-tools` 且存在 D-Bus 会话），无桌面环境时自动降级到本地 Argon2id 口令保险库。Windows 默认数据目录为 `%LOCALAPPDATA%\flip`，请勿将 `FLIP_DATA_DIR` 指向共享位置。
+- **跨端加密同步**：除 iCloud / 本地文件夹外，支持私有 Git 仓库、WebDAV 与 S3/R2/MinIO 端到端加密同步，以及只读 Git 团队共享主机目录（Team Catalog，零密钥导出并保留成员本地 SSH 密钥绑定）。
+- **桌面集成**：Windows 支持原生文件/目录选择器、Win32 剪贴板、`ShellExecuteW` 打开链接与 Explorer 定位、托盘左键恢复窗口以及系统休眠唤醒断线自动恢复；Linux 支持 `zenity`/`kdialog` 原生选择器、`wl-clipboard`/`xclip`/`xsel` 剪贴板、`xdg-open` 与 `FileManager1` 定位、托盘及休眠唤醒恢复。
+- **平台差异**：Windows 仅允许通过 `\\.\pipe\openssh-ssh-agent` 访问本机 OpenSSH Agent（可在启动前设置 `SSH_AUTH_SOCK`）。Touch ID 生物识别解锁、全局热键与串口支持目前为 macOS / Unix 功能。Release 工作流正式产出 macOS `.dmg`、Linux `.AppImage`/`.deb` 与 Windows `.msi`/`-setup.exe` 及多平台签名 `latest.json`。

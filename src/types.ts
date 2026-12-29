@@ -140,9 +140,39 @@ export interface HighlightSettings {
   rules: HighlightRule[];
 }
 
+export type SyncTransportKind = 'folder' | 'git' | 'webdav' | 's3';
+
+export interface GitSyncConfig {
+  repoUrl: string;
+  branch: string;
+  filePath: string;
+  sshKeyPath?: string | null;
+  username?: string | null;
+}
+
+export interface WebDavSyncConfig {
+  endpointUrl: string;
+  remotePath: string;
+  username?: string | null;
+  authMode: 'basic' | 'bearer' | string;
+}
+
+export interface S3SyncConfig {
+  endpointUrl: string;
+  region: string;
+  bucket: string;
+  objectKey: string;
+  accessKeyId: string;
+  forcePathStyle: boolean;
+}
+
 export interface IcloudSyncSettings {
   enabled: boolean;
+  transport?: SyncTransportKind;
   folderPath: string;
+  git?: GitSyncConfig;
+  webdav?: WebDavSyncConfig;
+  s3?: S3SyncConfig;
   autoSync: boolean;
   includeSecrets: boolean;
   includeHistory: boolean;
@@ -2353,6 +2383,8 @@ export interface WorkspacePresetRecord {
 
 export interface IcloudSyncStatus {
   enabled: boolean;
+  transport: SyncTransportKind;
+  locationLabel: string;
   folderPath: string;
   icloudDriveAvailable: boolean;
   folderExists: boolean;
@@ -2361,6 +2393,7 @@ export interface IcloudSyncStatus {
   remoteBundleSha256: string | null;
   remoteUpdatedAt: string | null;
   hasSyncPassphrase: boolean;
+  hasTransportSecret: boolean;
   vaultUnlocked: boolean;
   lastSyncAt: string | null;
   lastSyncStatus: string | null;
@@ -2369,12 +2402,93 @@ export interface IcloudSyncStatus {
 
 export interface IcloudSyncReport {
   direction: 'pushed' | 'pulled' | 'merged' | 'noop';
+  transport: SyncTransportKind;
   bundlePath: string;
   bundleSha256: string;
   bytes: number;
   conflictBackupPath: string | null;
   importResult: ImportExecutionResult | null;
   syncedAt: string;
+}
+
+export interface SyncTransportTestResult {
+  ok: boolean;
+  transport: SyncTransportKind;
+  locationLabel: string;
+  remoteBundleExists: boolean;
+  remoteBundleBytes: number;
+  remoteBundleSha256?: string | null;
+  latencyMs: number;
+  message: string;
+}
+
+export interface TeamCatalogSourceRecord {
+  id: string;
+  name: string;
+  repoUrl: string;
+  branch: string;
+  filePath: string;
+  sshKeyPath?: string | null;
+  username?: string | null;
+  hasToken: boolean;
+  autoRefresh: boolean;
+  lastCommitSha?: string | null;
+  lastSyncedAt?: string | null;
+  lastStatus?: string | null;
+  syncedGroupCount: number;
+  syncedHostCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TeamCatalogSourceInput {
+  id?: string | null;
+  name: string;
+  repoUrl: string;
+  branch?: string;
+  filePath?: string;
+  sshKeyPath?: string | null;
+  username?: string | null;
+  token?: string | null;
+  clearToken?: boolean;
+  autoRefresh?: boolean;
+}
+
+export interface TeamCatalogSyncPreview {
+  sourceId: string;
+  sourceName: string;
+  catalogName: string;
+  commitSha?: string | null;
+  groupsToAdd: string[];
+  groupsToUpdate: string[];
+  hostsToAdd: string[];
+  hostsToUpdate: string[];
+  hostsToRemove: string[];
+  knowledgeToUpsert: number;
+  warnings: string[];
+}
+
+export interface TeamCatalogSyncResult {
+  sourceId: string;
+  catalogName: string;
+  commitSha?: string | null;
+  groupsAdded: number;
+  groupsUpdated: number;
+  hostsAdded: number;
+  hostsUpdated: number;
+  hostsRemoved: number;
+  knowledgeUpserted: number;
+  warnings: string[];
+  syncedAt: string;
+}
+
+export interface TeamCatalogExportResult {
+  catalogName: string;
+  groupCount: number;
+  hostCount: number;
+  knowledgeCount: number;
+  redactedFieldCount: number;
+  json: string;
 }
 
 export type CliInstallScope = 'system' | 'user';

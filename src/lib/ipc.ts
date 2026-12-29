@@ -181,6 +181,13 @@ import type {
   SshKeyGenerateInput,
   SshKeyImportInput,
   SshKeyRecord,
+  SyncTransportKind,
+  SyncTransportTestResult,
+  TeamCatalogExportResult,
+  TeamCatalogSourceInput,
+  TeamCatalogSourceRecord,
+  TeamCatalogSyncPreview,
+  TeamCatalogSyncResult,
   TempProtectionUnlockStatus,
   TermiusImportPreview,
   TermiusImportResult,
@@ -1537,6 +1544,65 @@ export function icloudSyncPull(passphrase?: string | null): Promise<IcloudSyncRe
 
 export function icloudSyncNow(passphrase?: string | null): Promise<IcloudSyncReport> {
   return invoke<IcloudSyncReport>('icloud_sync_now_cmd', { passphrase: passphrase ?? null });
+}
+
+export function syncSetTransportSecret(
+  transport: SyncTransportKind | string,
+  secret: string,
+): Promise<void> {
+  return invoke<void>('sync_set_transport_secret_cmd', { transport, secret });
+}
+
+export function syncClearTransportSecret(transport: SyncTransportKind | string): Promise<void> {
+  return invoke<void>('sync_clear_transport_secret_cmd', { transport });
+}
+
+export function syncTestTransport(): Promise<SyncTransportTestResult> {
+  return invoke<SyncTransportTestResult>('sync_test_transport_cmd');
+}
+
+export function teamCatalogListSources(): Promise<TeamCatalogSourceRecord[]> {
+  return invoke<TeamCatalogSourceRecord[]>('team_catalog_list_sources_cmd');
+}
+
+export function teamCatalogSaveSource(
+  input: TeamCatalogSourceInput,
+): Promise<TeamCatalogSourceRecord> {
+  return invoke<TeamCatalogSourceRecord>('team_catalog_save_source_cmd', { input });
+}
+
+export function teamCatalogDeleteSource(
+  id: string,
+  removeSyncedEntries?: boolean,
+): Promise<boolean> {
+  return invoke<boolean>('team_catalog_delete_source_cmd', {
+    id,
+    removeSyncedEntries: removeSyncedEntries ?? false,
+  });
+}
+
+export function teamCatalogPreviewSync(sourceId: string): Promise<TeamCatalogSyncPreview> {
+  return invoke<TeamCatalogSyncPreview>('team_catalog_preview_sync_cmd', { sourceId });
+}
+
+export function teamCatalogApplySync(
+  sourceId: string,
+  pruneRemoved?: boolean,
+): Promise<TeamCatalogSyncResult> {
+  return invoke<TeamCatalogSyncResult>('team_catalog_apply_sync_cmd', {
+    sourceId,
+    pruneRemoved: pruneRemoved ?? false,
+  });
+}
+
+export function teamCatalogExportSnapshot(
+  catalogName: string,
+  groupId?: string | null,
+): Promise<TeamCatalogExportResult> {
+  return invoke<TeamCatalogExportResult>('team_catalog_export_snapshot_cmd', {
+    groupId: groupId ?? null,
+    catalogName,
+  });
 }
 
 export function applyGroupDefaultsToMembers(

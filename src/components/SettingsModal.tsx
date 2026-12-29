@@ -31,8 +31,6 @@ import type {
   FlipErrorPayload,
   HighlightRule,
   HostRecord,
-  IcloudSyncReport,
-  IcloudSyncStatus,
   ImportPreviewReport,
   ImportStrategy,
   PuttyImportPreview,
@@ -71,12 +69,6 @@ import {
   exportHostsList,
   exportThemeJson,
   getCliInstallStatus,
-  icloudSyncClearPassphrase,
-  icloudSyncNow,
-  icloudSyncPull,
-  icloudSyncPush,
-  icloudSyncSetPassphrase,
-  icloudSyncStatus,
   importBundle,
   importThemeJson,
   installCliEntry,
@@ -106,6 +98,7 @@ import {
 import { DEFAULT_MCP_SETTINGS, McpSettingsPanel } from './McpSettingsPanel';
 import { AiSettingsPanel } from './AiSettingsPanel';
 import { CustomLensesSettingsPanel } from './CustomLensesSettingsPanel';
+import { SyncSettingsPanel, normalizeSyncSettings } from './SyncSettingsPanel';
 import { useAnimatedPresence } from '../lib/useAnimatedPresence';
 import { Dialog } from './ui/Dialog';
 
@@ -190,13 +183,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [newHlBold, setNewHlBold] = useState(true);
   const [newHlHostId, setNewHlHostId] = useState('');
   const [hlErr, setHlErr] = useState<string | null>(null);
-
-  // iCloud Drive Sync state
-  const [syncInfo, setSyncInfo] = useState<IcloudSyncStatus | null>(null);
-  const [syncPassInput, setSyncPassInput] = useState('');
-  const [syncMsg, setSyncMsg] = useState<string | null>(null);
-  const [syncErr, setSyncErr] = useState<string | null>(null);
-  const [syncReport, setSyncReport] = useState<IcloudSyncReport | null>(null);
 
   // Shortcuts tab state
   const [recordingAction, setRecordingAction] = useState<ShortcutAction | null>(null);
@@ -295,10 +281,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setTermiusPreview(null);
       setOsc52ConfirmOpen(false);
       setHlErr(null);
-      setSyncMsg(null);
-      setSyncErr(null);
-      setSyncReport(null);
-      setSyncPassInput('');
       setCliMsg(null);
       setCliErr(null);
       setUpdateErr(null);
@@ -314,28 +296,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         shortcuts: { ...DEFAULT_SHORTCUTS, ...(settings.shortcuts ?? {}) },
         mcp: { ...DEFAULT_MCP_SETTINGS, ...(settings.mcp ?? {}) },
         highlight: settings.highlight ?? DEFAULT_HIGHLIGHT_SETTINGS,
-        icloudSync: settings.icloudSync ?? {
-          enabled: false,
-          folderPath: '~/Library/Mobile Documents/com~apple~CloudDocs/FlipSync',
-          autoSync: false,
-          includeSecrets: true,
-          includeHistory: false,
-          lastSyncAt: null,
-          lastSyncStatus: null,
-          lastBundleSha256: null,
-        },
+        icloudSync: normalizeSyncSettings(settings.icloudSync),
         updates: { ...DEFAULT_UPDATE_SETTINGS, ...(settings.updates ?? {}) },
       });
     }
   }, [open, settings]);
-
-  const refreshSyncStatus = async () => {
-    try {
-      setSyncInfo(await icloudSyncStatus());
-    } catch (err) {
-      setSyncErr((err as FlipErrorPayload)?.detail || String(err));
-    }
-  };
 
   const refreshCliStatus = async () => {
     try {
@@ -346,9 +311,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   useEffect(() => {
-    if (open && tab === 'sync') {
-      void refreshSyncStatus();
-    }
     if (open && tab === 'app') {
       void refreshCliStatus();
     }
@@ -413,12 +375,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const isExiting = !open || presence.phase === 'exiting';
 
   if (!presence.mounted) return null;
-
-  const ensureSyncSettingsPersisted = async () => {
-    if ((draft.icloudSync?.folderPath ?? '') !== (settings.icloudSync?.folderPath ?? '')) {
-      await commit(draft);
-    }
-  };
 
   const handleUnlockPassphrase = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -3059,351 +3015,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           )}
 
           {tab === 'sync' && (
-            <div className="form-grid">
-              {syncMsg && <div className="ok-box">{syncMsg}</div>}
-              {syncErr && <div className="err-box">{syncErr}</div>}
-
-              <div className="info-card form-grid">
-                <div className="info-kv">
-                  <strong>{t('sync.title')}</strong>
-                  <IconButton
-                    className="btn-ghost btn-xs"
-                    label={t('sftp.refresh')}
-                    onClick={() => void refreshSyncStatus()}
-                  >
-                    <RefreshCw size={12} />
-                  </IconButton>
-                </div>
-                {syncInfo && (
-                  <>
-                    <div className="info-kv">
-                      <span className="muted-text">iCloud Drive</span>
-                      <span className={syncInfo.icloudDriveAvailable ? 'text-ok' : 'text-danger'}>
-                        {syncInfo.icloudDriveAvailable ? 'Detected' : 'Not Found (Custom folder still supported)'}
-                      </span>
-                    </div>
-                    <div className="info-kv">
-                      <span className="muted-text">Remote Bundle</span>
-                      <code className="mono-xs">
-                        {syncInfo.remoteBundleExists
-                          ? `flip-sync.flip (${syncInfo.remoteBundleBytes} B · ${syncInfo.remoteBundleSha256?.slice(0, 10) ?? ''})`
-                          : 'Not yet pushed'}
-                      </code>
-                    </div>
-                    <div className="info-kv">
-                      <span className="muted-text">Last Sync</span>
-                      <code className="mono-xs">
-                        {syncInfo.lastSyncStatus ?? 'Never'}
-                        {syncInfo.lastSyncAt
-                          ? ` · ${new Date(Number(syncInfo.lastSyncAt) * 1000).toLocaleString()}`
-                          : ''}
-                      </code>
-                    </div>
-                  </>
-                )}
-              </div>
-
-              <div className="info-card form-grid">
-                <label className="form-row">
-                  <span>{t('sync.folder')}</span>
-                  <div className="vault-form-row">
-                    <input
-                      value={draft.icloudSync?.folderPath ?? ''}
-                      onChange={(e) =>
-                        setDraft({
-                          ...draft,
-                          icloudSync: {
-                            ...(draft.icloudSync ?? {
-                              enabled: false,
-                              folderPath: '',
-                              autoSync: false,
-                              includeSecrets: true,
-                              includeHistory: false,
-                              lastSyncAt: null,
-                              lastSyncStatus: null,
-                              lastBundleSha256: null,
-                            }),
-                            folderPath: e.target.value,
-                          },
-                        })
-                      }
-                      onBlur={() => void commit(draft).then(refreshSyncStatus)}
-                    />
-                    <button
-                      type="button"
-                      className="btn-secondary btn-xs"
-                      onClick={() => {
-                        void pickLocalPath({
-                          title: t('sync.folder'),
-                          defaultDir: draft.icloudSync?.folderPath || '~/Library/Mobile Documents/com~apple~CloudDocs',
-                          directoryOnly: true,
-                          showHidden: true,
-                        })
-                          .then((picked) => {
-                            if (!picked) return;
-                            const next: AppSettings = {
-                              ...draft,
-                              icloudSync: {
-                                ...(draft.icloudSync ?? {
-                                  enabled: false,
-                                  folderPath: picked,
-                                  autoSync: false,
-                                  includeSecrets: true,
-                                  includeHistory: false,
-                                  lastSyncAt: null,
-                                  lastSyncStatus: null,
-                                  lastBundleSha256: null,
-                                }),
-                                folderPath: picked,
-                              },
-                            };
-                            void commit(next).then(refreshSyncStatus);
-                          })
-                          .catch((err) =>
-                            setSyncErr((err as FlipErrorPayload)?.detail || String(err)),
-                          );
-                      }}
-                    >
-                      <FolderOpen size={12} />
-                      <span>{t('common.browse')}</span>
-                    </button>
-                  </div>
-                </label>
-                <SettingRow label={t('sync.enable')}>
-                  {(labelId) => (
-                    <Switch
-                      checked={Boolean(draft.icloudSync?.enabled)}
-                      ariaLabelledBy={labelId}
-                      onChange={(enabled) =>
-                        void commit({
-                          ...draft,
-                          icloudSync: {
-                            ...(draft.icloudSync ?? {
-                              enabled: false,
-                              folderPath: '~/Library/Mobile Documents/com~apple~CloudDocs/FlipSync',
-                              autoSync: false,
-                              includeSecrets: true,
-                              includeHistory: false,
-                              lastSyncAt: null,
-                              lastSyncStatus: null,
-                              lastBundleSha256: null,
-                            }),
-                            enabled,
-                          },
-                        }).then(refreshSyncStatus)
-                      }
-                    />
-                  )}
-                </SettingRow>
-                <SettingRow label={t('sync.autoSync')}>
-                  {(labelId) => (
-                    <Switch
-                      checked={Boolean(draft.icloudSync?.autoSync)}
-                      ariaLabelledBy={labelId}
-                      onChange={(autoSync) =>
-                        void commit({
-                          ...draft,
-                          icloudSync: {
-                            ...(draft.icloudSync ?? {
-                              enabled: false,
-                              folderPath: '~/Library/Mobile Documents/com~apple~CloudDocs/FlipSync',
-                              autoSync: false,
-                              includeSecrets: true,
-                              includeHistory: false,
-                              lastSyncAt: null,
-                              lastSyncStatus: null,
-                              lastBundleSha256: null,
-                            }),
-                            autoSync,
-                          },
-                        })
-                      }
-                    />
-                  )}
-                </SettingRow>
-                <SettingRow label={t('data.withSecrets')}>
-                  {(labelId) => (
-                    <Switch
-                      checked={draft.icloudSync?.includeSecrets !== false}
-                      ariaLabelledBy={labelId}
-                      onChange={(includeSecrets) =>
-                        void commit({
-                          ...draft,
-                          icloudSync: {
-                            ...(draft.icloudSync ?? {
-                              enabled: false,
-                              folderPath: '~/Library/Mobile Documents/com~apple~CloudDocs/FlipSync',
-                              autoSync: false,
-                              includeSecrets: true,
-                              includeHistory: false,
-                              lastSyncAt: null,
-                              lastSyncStatus: null,
-                              lastBundleSha256: null,
-                            }),
-                            includeSecrets,
-                          },
-                        })
-                      }
-                    />
-                  )}
-                </SettingRow>
-                <SettingRow label={t('data.includeHistory')}>
-                  {(labelId) => (
-                    <Switch
-                      checked={Boolean(draft.icloudSync?.includeHistory)}
-                      ariaLabelledBy={labelId}
-                      onChange={(includeHistory) =>
-                        void commit({
-                          ...draft,
-                          icloudSync: {
-                            ...(draft.icloudSync ?? {
-                              enabled: false,
-                              folderPath: '~/Library/Mobile Documents/com~apple~CloudDocs/FlipSync',
-                              autoSync: false,
-                              includeSecrets: true,
-                              includeHistory: false,
-                              lastSyncAt: null,
-                              lastSyncStatus: null,
-                              lastBundleSha256: null,
-                            }),
-                            includeHistory,
-                          },
-                        })
-                      }
-                    />
-                  )}
-                </SettingRow>
-              </div>
-
-              <div className="info-card form-grid">
-                <div className="info-kv">
-                  <span>{t('sync.passphrase')}</span>
-                  <span className={syncInfo?.hasSyncPassphrase ? 'text-ok' : 'muted-text'}>
-                    {syncInfo?.hasSyncPassphrase ? 'Configured (Vault E2EE)' : 'Not set'}
-                  </span>
-                </div>
-                <div className="vault-form-row">
-                  <input
-                    type="password"
-                    value={syncPassInput}
-                    placeholder="Min 8 characters — same passphrase on all your Macs"
-                    onChange={(e) => setSyncPassInput(e.target.value)}
-                  />
-                  <button
-                    type="button"
-                    className="btn-secondary btn-xs"
-                    disabled={busy || syncPassInput.trim().length < 8}
-                    onClick={() => {
-                      setSyncErr(null);
-                      setSyncMsg(null);
-                      setBusy(true);
-                      void icloudSyncSetPassphrase(syncPassInput.trim())
-                        .then(async () => {
-                          setSyncPassInput('');
-                          setSyncMsg('Sync passphrase stored encrypted in local Vault.');
-                          await refreshSyncStatus();
-                        })
-                        .catch((err) => setSyncErr((err as FlipErrorPayload)?.detail || String(err)))
-                        .finally(() => setBusy(false));
-                    }}
-                  >
-                    Save Passphrase
-                  </button>
-                  {syncInfo?.hasSyncPassphrase && (
-                    <button
-                      type="button"
-                      className="btn-ghost btn-xs text-danger"
-                      disabled={busy}
-                      onClick={() => {
-                        void icloudSyncClearPassphrase()
-                          .then(refreshSyncStatus)
-                          .catch((err) => setSyncErr((err as FlipErrorPayload)?.detail || String(err)));
-                      }}
-                    >
-                      Clear
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              <div className="page-header-actions">
-                <button
-                  type="button"
-                  className="btn-primary"
-                  disabled={busy || !syncInfo?.hasSyncPassphrase}
-                  onClick={() => {
-                    setSyncErr(null);
-                    setSyncMsg(null);
-                    setBusy(true);
-                    void ensureSyncSettingsPersisted()
-                      .then(() => icloudSyncNow())
-                      .then(async (rep) => {
-                        setSyncReport(rep);
-                        setSyncMsg(`Sync complete (${rep.direction}) — ${rep.bytes} bytes`);
-                        await refreshSyncStatus();
-                        await onDataImported();
-                      })
-                      .catch((err) => setSyncErr((err as FlipErrorPayload)?.detail || String(err)))
-                      .finally(() => setBusy(false));
-                  }}
-                >
-                  {t('sync.now')}
-                </button>
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  disabled={busy || !syncInfo?.hasSyncPassphrase}
-                  onClick={() => {
-                    setSyncErr(null);
-                    setSyncMsg(null);
-                    setBusy(true);
-                    void ensureSyncSettingsPersisted()
-                      .then(() => icloudSyncPush())
-                      .then(async (rep) => {
-                        setSyncReport(rep);
-                        setSyncMsg(`Pushed encrypted bundle (${rep.bytes} bytes)`);
-                        await refreshSyncStatus();
-                      })
-                      .catch((err) => setSyncErr((err as FlipErrorPayload)?.detail || String(err)))
-                      .finally(() => setBusy(false));
-                  }}
-                >
-                  {t('sync.push')}
-                </button>
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  disabled={busy || !syncInfo?.hasSyncPassphrase || !syncInfo?.remoteBundleExists}
-                  onClick={() => {
-                    setSyncErr(null);
-                    setSyncMsg(null);
-                    setBusy(true);
-                    void ensureSyncSettingsPersisted()
-                      .then(() => icloudSyncPull())
-                      .then(async (rep) => {
-                        setSyncReport(rep);
-                        setSyncMsg(`Pulled & merged encrypted bundle (${rep.bytes} bytes)`);
-                        await refreshSyncStatus();
-                        await onDataImported();
-                      })
-                      .catch((err) => setSyncErr((err as FlipErrorPayload)?.detail || String(err)))
-                      .finally(() => setBusy(false));
-                  }}
-                >
-                  {t('sync.pull')}
-                </button>
-              </div>
-
-              {syncReport && (
-                <div className="info-card mono-xs muted-text">
-                  <div>Path: {syncReport.bundlePath}</div>
-                  <div>SHA-256: {syncReport.bundleSha256}</div>
-                  {syncReport.conflictBackupPath && (
-                    <div className="text-danger">Conflict backup: {syncReport.conflictBackupPath}</div>
-                  )}
-                </div>
-              )}
-            </div>
+            <SyncSettingsPanel
+              draft={draft}
+              settings={settings}
+              setDraft={setDraft}
+              onCommitSettings={commit}
+              onDataImported={onDataImported}
+              t={t}
+            />
           )}
 
           {tab === 'app' && (() => {

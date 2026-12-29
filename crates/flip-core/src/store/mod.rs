@@ -4,6 +4,7 @@ pub mod history;
 pub mod identity;
 pub mod knowledge;
 pub mod settings;
+pub mod team_catalog;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1116,6 +1117,54 @@ impl Store {
             .map_err(|e| FlipError::Storage(e.to_string()))?;
             tx.commit()
                 .map_err(|e| FlipError::Storage(format!("schema v11 commit failed: {e}")))?;
+        }
+
+        // Schema v12: Read-only Git-backed Team Catalog subscriptions & entity mappings
+        let has_v12: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 12)",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+        if !has_v12 {
+            let tx = conn
+                .transaction()
+                .map_err(|e| FlipError::Storage(format!("schema v12 begin failed: {e}")))?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS team_catalog_sources (
+                     id TEXT PRIMARY KEY,
+                     name TEXT NOT NULL,
+                     repo_url TEXT NOT NULL,
+                     branch TEXT NOT NULL DEFAULT 'main',
+                     file_path TEXT NOT NULL DEFAULT 'flip-team-catalog.json',
+                     ssh_key_path TEXT,
+                     username TEXT,
+                     auto_refresh INTEGER NOT NULL DEFAULT 0,
+                     last_commit_sha TEXT,
+                     last_synced_at TEXT,
+                     last_status TEXT,
+                     created_at TEXT NOT NULL,
+                     updated_at TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS team_catalog_mappings (
+                     source_id TEXT NOT NULL,
+                     entity_kind TEXT NOT NULL,
+                     remote_key TEXT NOT NULL,
+                     local_id TEXT NOT NULL,
+                     PRIMARY KEY (source_id, entity_kind, remote_key)
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_team_catalog_mappings_local
+                     ON team_catalog_mappings(source_id, local_id);",
+            )
+            .map_err(|e| FlipError::Storage(format!("schema v12 team_catalog failed: {e}")))?;
+            tx.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (12, ?1)",
+                params![now_iso_utc()],
+            )
+            .map_err(|e| FlipError::Storage(e.to_string()))?;
+            tx.commit()
+                .map_err(|e| FlipError::Storage(format!("schema v12 commit failed: {e}")))?;
         }
 
         Ok(fresh_install)

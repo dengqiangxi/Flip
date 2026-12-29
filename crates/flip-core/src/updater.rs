@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -148,12 +148,17 @@ pub fn current_platform_key() -> &'static str {
     {
         "windows-x86_64"
     }
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    {
+        "windows-aarch64"
+    }
     #[cfg(not(any(
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "macos", target_arch = "x86_64"),
         all(target_os = "linux", target_arch = "x86_64"),
         all(target_os = "linux", target_arch = "aarch64"),
         all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "aarch64"),
     )))]
     {
         "unknown"
@@ -851,7 +856,14 @@ fn sanitize_download_filename(url: &str, version: &str) -> String {
     if !cleaned.is_empty() && !cleaned.starts_with('.') {
         cleaned
     } else {
-        format!("flip_{}_{}.dmg", version, current_platform_key())
+        let ext = if cfg!(target_os = "windows") {
+            "exe"
+        } else if cfg!(target_os = "linux") {
+            "AppImage"
+        } else {
+            "dmg"
+        };
+        format!("flip_{}_{}.{}", version, current_platform_key(), ext)
     }
 }
 
@@ -1142,14 +1154,42 @@ pub fn install_verified_update_macos(dmg_path: &Path) -> FlipResult<UpdateInstal
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn install_verified_update_macos(dmg_path: &Path) -> FlipResult<UpdateInstallResult> {
+pub fn install_verified_update_macos(artifact_path: &Path) -> FlipResult<UpdateInstallResult> {
+    if !artifact_path.is_file() {
+        return Err(FlipError::NotFound(format!(
+            "update artifact not found: {}",
+            artifact_path.display()
+        )));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if artifact_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("appimage"))
+        {
+            let _ = fs::set_permissions(artifact_path, fs::Permissions::from_mode(0o755));
+        }
+        let target_dir = artifact_path.parent().unwrap_or(artifact_path);
+        let _ = Command::new("xdg-open").arg(target_dir).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let abs = fs::canonicalize(artifact_path).unwrap_or_else(|_| artifact_path.to_path_buf());
+        let clean = abs.display().to_string();
+        let clean = clean.strip_prefix(r"\\?\").unwrap_or(&clean);
+        let _ = Command::new("explorer.exe")
+            .arg(format!("/select,{clean}"))
+            .spawn();
+    }
     Ok(UpdateInstallResult {
         installed: false,
-        target_app_path: None,
-        fallback_revealed_in_finder: false,
+        target_app_path: Some(artifact_path.display().to_string()),
+        fallback_revealed_in_finder: true,
         message: format!(
-            "已校验更新包：{}，请使用当前平台安装包完成更新。",
-            dmg_path.display()
+            "已完成 SHA-256 与签名校验并在系统文件管理器中定位安装包：{}，请双击运行完成升级。",
+            artifact_path.display()
         ),
     })
 }

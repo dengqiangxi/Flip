@@ -154,7 +154,7 @@ pub fn sync_tray(app: &AppHandle) {
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
         .tooltip(&tooltip)
-        .show_menu_on_left_click(true)
+        .show_menu_on_left_click(cfg!(target_os = "macos"))
         .on_menu_event(|app_handle, event| {
             let id = event.id().as_ref();
             if id == "tray_show_window" {
@@ -170,6 +170,21 @@ pub fn sync_tray(app: &AppHandle) {
                 handle_request_quit(app_handle);
             }
         });
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
+        builder = builder.on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window_now(tray.app_handle());
+            }
+        });
+    }
 
     #[cfg(target_os = "macos")]
     {

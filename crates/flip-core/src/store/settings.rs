@@ -593,13 +593,140 @@ impl Default for HighlightSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncTransportKind {
+    #[default]
+    Folder,
+    Git,
+    Webdav,
+    S3,
+}
+
+impl SyncTransportKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Folder => "folder",
+            Self::Git => "git",
+            Self::Webdav => "webdav",
+            Self::S3 => "s3",
+        }
+    }
+}
+
+fn default_git_sync_branch() -> String {
+    "main".into()
+}
+
+fn default_sync_bundle_file() -> String {
+    "flip-sync.flip".into()
+}
+
+fn default_webdav_auth_mode() -> String {
+    "basic".into()
+}
+
+fn default_s3_region() -> String {
+    "auto".into()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitSyncConfig {
+    #[serde(default)]
+    pub repo_url: String,
+    #[serde(default = "default_git_sync_branch")]
+    pub branch: String,
+    #[serde(default = "default_sync_bundle_file")]
+    pub file_path: String,
+    #[serde(default)]
+    pub ssh_key_path: Option<String>,
+    #[serde(default)]
+    pub username: Option<String>,
+}
+
+impl Default for GitSyncConfig {
+    fn default() -> Self {
+        Self {
+            repo_url: String::new(),
+            branch: default_git_sync_branch(),
+            file_path: default_sync_bundle_file(),
+            ssh_key_path: None,
+            username: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebDavSyncConfig {
+    #[serde(default)]
+    pub endpoint_url: String,
+    #[serde(default = "default_sync_bundle_file")]
+    pub remote_path: String,
+    #[serde(default)]
+    pub username: Option<String>,
+    /// `"basic"` | `"bearer"`
+    #[serde(default = "default_webdav_auth_mode")]
+    pub auth_mode: String,
+}
+
+impl Default for WebDavSyncConfig {
+    fn default() -> Self {
+        Self {
+            endpoint_url: String::new(),
+            remote_path: default_sync_bundle_file(),
+            username: None,
+            auth_mode: default_webdav_auth_mode(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct S3SyncConfig {
+    #[serde(default)]
+    pub endpoint_url: String,
+    #[serde(default = "default_s3_region")]
+    pub region: String,
+    #[serde(default)]
+    pub bucket: String,
+    #[serde(default = "default_sync_bundle_file")]
+    pub object_key: String,
+    #[serde(default)]
+    pub access_key_id: String,
+    #[serde(default = "default_true")]
+    pub force_path_style: bool,
+}
+
+impl Default for S3SyncConfig {
+    fn default() -> Self {
+        Self {
+            endpoint_url: String::new(),
+            region: default_s3_region(),
+            bucket: String::new(),
+            object_key: default_sync_bundle_file(),
+            access_key_id: String::new(),
+            force_path_style: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IcloudSyncSettings {
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default)]
+    pub transport: SyncTransportKind,
     #[serde(default = "default_icloud_sync_folder")]
     pub folder_path: String,
+    #[serde(default)]
+    pub git: GitSyncConfig,
+    #[serde(default)]
+    pub webdav: WebDavSyncConfig,
+    #[serde(default)]
+    pub s3: S3SyncConfig,
     #[serde(default)]
     pub auto_sync: bool,
     #[serde(default = "default_true")]
@@ -616,22 +743,40 @@ pub struct IcloudSyncSettings {
 
 pub fn default_icloud_sync_folder() -> String {
     if let Some(home) = dirs::home_dir() {
-        return home
-            .join("Library")
-            .join("Mobile Documents")
-            .join("com~apple~CloudDocs")
-            .join("FlipSync")
-            .display()
-            .to_string();
+        #[cfg(target_os = "macos")]
+        {
+            return home
+                .join("Library")
+                .join("Mobile Documents")
+                .join("com~apple~CloudDocs")
+                .join("FlipSync")
+                .display()
+                .to_string();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            return home.join("FlipSync").display().to_string();
+        }
     }
-    "~/Library/Mobile Documents/com~apple~CloudDocs/FlipSync".into()
+    #[cfg(target_os = "macos")]
+    {
+        "~/Library/Mobile Documents/com~apple~CloudDocs/FlipSync".into()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "~/FlipSync".into()
+    }
 }
 
 impl Default for IcloudSyncSettings {
     fn default() -> Self {
         Self {
             enabled: false,
+            transport: SyncTransportKind::Folder,
             folder_path: default_icloud_sync_folder(),
+            git: GitSyncConfig::default(),
+            webdav: WebDavSyncConfig::default(),
+            s3: S3SyncConfig::default(),
             auto_sync: false,
             include_secrets: true,
             include_history: false,

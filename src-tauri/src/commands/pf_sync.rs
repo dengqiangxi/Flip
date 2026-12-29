@@ -340,3 +340,102 @@ pub async fn icloud_sync_now_cmd(
     state.sessions.refresh_custom_lenses();
     Ok(res)
 }
+
+#[tauri::command]
+pub fn sync_set_transport_secret_cmd(
+    transport: String,
+    secret: String,
+    state: State<'_, AppState>,
+) -> Result<(), FlipErrorPayload> {
+    set_sync_transport_secret(&state.store, &transport, &secret).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn sync_clear_transport_secret_cmd(
+    transport: String,
+    state: State<'_, AppState>,
+) -> Result<(), FlipErrorPayload> {
+    clear_sync_transport_secret(&state.store, &transport).map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn sync_test_transport_cmd(
+    state: State<'_, AppState>,
+) -> Result<SyncTransportTestResult, FlipErrorPayload> {
+    let store = Arc::clone(&state.store);
+    let data_dir = state.paths.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || test_sync_transport(&store, &data_dir))
+        .await
+        .map_err(|e| FlipError::Storage(format!("sync test task error: {e}")).to_payload())?
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn team_catalog_list_sources_cmd(
+    state: State<'_, AppState>,
+) -> Result<Vec<TeamCatalogSourceRecord>, FlipErrorPayload> {
+    state.store.list_team_catalog_sources().map_err(map_err)
+}
+
+#[tauri::command]
+pub fn team_catalog_save_source_cmd(
+    input: TeamCatalogSourceInput,
+    state: State<'_, AppState>,
+) -> Result<TeamCatalogSourceRecord, FlipErrorPayload> {
+    save_validated_team_catalog_source(&state.store, &input).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn team_catalog_delete_source_cmd(
+    id: String,
+    remove_synced_entries: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<bool, FlipErrorPayload> {
+    delete_team_catalog_source_with_cleanup(
+        &state.store,
+        &id,
+        remove_synced_entries.unwrap_or(false),
+    )
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn team_catalog_preview_sync_cmd(
+    source_id: String,
+    state: State<'_, AppState>,
+) -> Result<TeamCatalogSyncPreview, FlipErrorPayload> {
+    let store = Arc::clone(&state.store);
+    let data_dir = state.paths.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        preview_team_catalog_sync(&store, &data_dir, &source_id)
+    })
+    .await
+    .map_err(|e| FlipError::Storage(format!("team catalog preview task error: {e}")).to_payload())?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn team_catalog_apply_sync_cmd(
+    source_id: String,
+    prune_removed: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<TeamCatalogSyncResult, FlipErrorPayload> {
+    let store = Arc::clone(&state.store);
+    let data_dir = state.paths.data_dir.clone();
+    let prune = prune_removed.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        apply_team_catalog_sync(&store, &data_dir, &source_id, prune)
+    })
+    .await
+    .map_err(|e| FlipError::Storage(format!("team catalog sync task error: {e}")).to_payload())?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn team_catalog_export_snapshot_cmd(
+    group_id: Option<String>,
+    catalog_name: String,
+    state: State<'_, AppState>,
+) -> Result<TeamCatalogExportResult, FlipErrorPayload> {
+    export_team_catalog_json(&state.store, group_id.as_deref(), &catalog_name).map_err(map_err)
+}
