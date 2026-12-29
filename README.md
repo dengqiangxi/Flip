@@ -19,7 +19,7 @@
 
 **Flip** combines a pure-Rust SSH/SFTP/PTY/Cluster engine with a lightweight Tauri 2 + WebGL `xterm.js 6.0` interface (~9.8 MB macOS `.dmg`). Everything runs locally with zero cloud accounts and zero telemetry—pairing a unified **Cluster Operations Workbench**, production-grade file safety, environment governance, and wake-resilient recovery with a hardened, human-in-the-loop **Model Context Protocol (MCP)** server so external AI agents (Codex, Cursor, VS Code, Antigravity, etc.) can inspect hosts, open live split-screen terminals, and patch remote configs under your real-time visual approval.
 
-> **Platform status**: Currently a **macOS 13+ (Apple Silicon)** preview. The Rust core is structured for cross-platform expansion; Linux and Windows ports are on the [Roadmap](#roadmap).
+> **Platform status**: **macOS 13+ (Apple Silicon)** is the primary platform. Windows and Linux are source previews, and a standalone offline `flip-cli` / MCP server is available—see [desktop preview and offline CLI/MCP notes](docs/portable.md) (Chinese) and the [Roadmap](#roadmap).
 
 <p align="center">
   <img src="docs/assets/demo.gif" alt="Flip demo: MCP 2x2 cluster split, interactive approval modal, outlier highlight, and batch broadcast with PROD guard" width="960" />

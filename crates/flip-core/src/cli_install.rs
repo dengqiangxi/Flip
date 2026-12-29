@@ -397,6 +397,11 @@ pub fn install_symlink_at(
     exe_path: &Path,
     allow_elevation: bool,
 ) -> FlipResult<()> {
+    if !cfg!(unix) {
+        return Err(FlipError::Storage(
+            "On Windows add the folder containing flip-cli.exe to PATH".into(),
+        ));
+    }
     if !exe_path.is_file() {
         return Err(FlipError::InvalidArgument(format!(
             "executable does not exist: {}",
@@ -441,8 +446,6 @@ pub fn install_symlink_at(
         }
         #[cfg(unix)]
         std::os::unix::fs::symlink(&exe_canon, target_link)?;
-        #[cfg(not(unix))]
-        return Err(FlipError::Storage("symlink install requires Unix".into()));
         return Ok(());
     }
 
@@ -463,6 +466,11 @@ pub fn install_symlink_at(
 }
 
 pub fn uninstall_symlink_at(target_link: &Path, allow_elevation: bool) -> FlipResult<()> {
+    if !cfg!(unix) {
+        return Err(FlipError::Storage(
+            "Removing a CLI symlink requires Unix".into(),
+        ));
+    }
     let Ok(meta) = fs::symlink_metadata(target_link) else {
         return Ok(());
     };

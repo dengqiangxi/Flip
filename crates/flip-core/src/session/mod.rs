@@ -25,6 +25,7 @@ use crate::pty::{LocalPtyOptions, is_password_prompt_fd, spawn_command_pty, spaw
 use crate::recording::{
     AsyncSessionRecorder, SessionLogRecord, SessionRecorder, delete_session_log,
 };
+#[cfg(unix)]
 use crate::serial::{SerialConnectRequest, open_serial_port};
 use crate::shell_integration::osc::{
     CommandBlock, CommandBlockDetail, CoreOscTracker, DeferredOscItem, ProgramStatusKind,
@@ -120,9 +121,8 @@ enum SessionTransport {
         master_fd: Option<i32>,
         killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
     },
-    Serial {
-        stop_flag: Arc<AtomicBool>,
-    },
+    #[cfg_attr(windows, allow(dead_code))]
+    Serial { stop_flag: Arc<AtomicBool> },
     Ssh {
         resize_tx: Mutex<mpsc::UnboundedSender<(u16, u16)>>,
         cancel: Mutex<Arc<Notify>>,

@@ -1801,7 +1801,10 @@ impl SftpManager {
             .insert(transfer_id.clone(), Arc::clone(&cancel_flag));
 
         let mut final_dest = dest_path.to_path_buf();
+        #[cfg(unix)]
         let mut orig_unix_mode: Option<u32> = None;
+        #[cfg(windows)]
+        let orig_unix_mode = None;
 
         if let Ok(existing_meta) = tokio::fs::symlink_metadata(&final_dest).await {
             if existing_meta.file_type().is_symlink() {

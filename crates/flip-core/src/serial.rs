@@ -1,8 +1,10 @@
 use std::fs;
+#[cfg(unix)]
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(unix)]
 use crate::error::{FlipError, FlipResult};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -206,7 +208,7 @@ pub fn open_serial_port(req: &SerialConnectRequest) -> FlipResult<(std::fs::File
     Ok((reader, writer))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::io::{Read, Write};

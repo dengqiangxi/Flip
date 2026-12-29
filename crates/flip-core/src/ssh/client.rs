@@ -9,7 +9,7 @@ use russh::keys::agent::client::AgentClient;
 use russh::keys::{PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{Channel, ChannelMsg, MethodKind, MethodSet};
 use ssh_key::{Certificate, HashAlg, PublicKey};
-use tokio::net::{TcpStream, UnixStream};
+use tokio::net::TcpStream;
 use tokio::sync::{Notify, oneshot};
 use zeroize::Zeroizing;
 
@@ -27,6 +27,37 @@ use crate::ssh::types::{
 };
 use crate::store::entities::{ProxyConfig, SshKeyRecord};
 use crate::store::{Store, new_uuid_v7, now_iso_utc};
+
+#[cfg(unix)]
+async fn open_agent(path: &Path) -> std::io::Result<tokio::net::UnixStream> {
+    tokio::net::UnixStream::connect(path).await
+}
+
+#[cfg(windows)]
+async fn open_agent(
+    path: &Path,
+) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    // Never follow a remote UNC path or forward to an unrelated local pipe.
+    if !is_agent_path(path) {
+        return Err(std::io::Error::other(
+            "Only the local Windows OpenSSH agent is supported",
+        ));
+    }
+    tokio::net::windows::named_pipe::ClientOptions::new().open(path)
+}
+
+#[cfg(windows)]
+const WINDOWS_AGENT_PIPE: &str = r"\\.\pipe\openssh-ssh-agent";
+
+#[cfg(windows)]
+fn is_agent_path(path: &Path) -> bool {
+    path.as_os_str() == std::ffi::OsStr::new(WINDOWS_AGENT_PIPE)
+}
+
+#[cfg(unix)]
+fn is_agent_path(path: &Path) -> bool {
+    path.exists()
+}
 
 /// Safe upper bound on blind `ssh-agent` public-key attempts when `identities_only=false`
 /// so excessive agent keys do not prematurely trigger OpenSSH `MaxAuthTries` (default 6).
@@ -773,7 +804,7 @@ impl client::Handler for FlipSshHandler {
             let sock = sock_path.clone();
             reply.accept().await;
             tokio::spawn(async move {
-                if let Ok(mut uds) = UnixStream::connect(&sock).await {
+                if let Ok(mut uds) = open_agent(&sock).await {
                     let mut ch = channel.into_stream();
                     let _ = tokio::io::copy_bidirectional(&mut ch, &mut uds).await;
                 }
@@ -2348,7 +2379,7 @@ async fn authenticate_session(
         if !pubkey_partial_success
             && allowed.iter().any(|m| m == "publickey")
             && let Some(ref sock_path) = target.agent_sock_path
-            && sock_path.exists()
+            && is_agent_path(sock_path)
             && (!target.identities_only || explicit_pub_key.is_some())
         {
             match try_auth_with_agent(
@@ -2812,13 +2843,13 @@ async fn try_auth_with_agent(
     sock_path: &Path,
     filter_pubkey: Option<&PublicKey>,
 ) -> FlipResult<AuthStepOutcome> {
-    let mut agent =
-        AgentClient::connect_uds(sock_path)
-            .await
-            .map_err(|e| FlipError::SshAuthFailed {
-                stage: "authenticating".into(),
-                message: format!("failed to connect to ssh-agent: {e}"),
-            })?;
+    let stream = open_agent(sock_path)
+        .await
+        .map_err(|e| FlipError::SshAuthFailed {
+            stage: "authenticating".into(),
+            message: format!("failed to connect to ssh-agent: {e}"),
+        })?;
+    let mut agent = AgentClient::connect(stream);
     let identities = agent
         .request_identities()
         .await

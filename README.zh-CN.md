@@ -19,7 +19,7 @@
 
 **Flip** 采用纯 Rust 单进程 SSH/SFTP/PTY/集群引擎 + 轻量 Tauri 2 / WebGL `xterm.js 6.0` 界面（macOS `.dmg` 安装包约 **9.8 MB**）。全部核心能力离线可用、无云端账号、零遥测——在提供统一 **集群运维工作台**、生产级文件安全、环境治理与休眠无缝恢复的同时，内置具备完整审批与审计护栏的 **Model Context Protocol (MCP)** 服务，让 Codex、Cursor、VS Code、Antigravity 等外部 AI Agent 能在你的实时可视化监督下连接主机、分屏巡检集群、执行命令或安全修补远程配置。
 
-> **当前平台状态**：首发预览版面向 **macOS 13+（Apple Silicon）**。Rust 核心已按跨平台分层设计，Linux 与 Windows 适配见下方 [路线图](#路线图)。
+> **当前平台状态**：**macOS 13+（Apple Silicon）** 为主要平台；Windows 与 Linux 提供源码预览，并提供独立离线命令行与 MCP 工具 `flip-cli`，构建方式、平台限制与用法见[跨平台与独立 CLI/MCP 说明](docs/portable.md)及下方[路线图](#路线图)。
 
 <p align="center">
   <img src="docs/assets/demo.gif" alt="Flip 实机演示：MCP 触发 2×2 集群分屏、人工审批弹窗、异常节点高亮与 PROD 批量广播护栏" width="960" />
