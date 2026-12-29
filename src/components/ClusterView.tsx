@@ -14,6 +14,7 @@ import {
   Layers,
   Play,
   RefreshCw,
+  ScrollText,
   Search,
   Server,
   ShieldAlert,
@@ -64,6 +65,7 @@ import {
   selectAnomalyHostResults,
 } from '../lib/clusterHelpers';
 import { isDangerousSnippet } from '../lib/highlighter';
+import { ClusterLogsTab } from './ClusterLogsTab';
 import { ClusterPatchTab } from './ClusterPatchTab';
 import { InlineBanner } from './ui/Controls';
 import { inferHostEnv } from './Sidebar';
@@ -90,7 +92,7 @@ interface ClusterViewProps {
   onNotify?: (message: string, tone?: 'info' | 'ok' | 'warn' | 'danger') => void;
 }
 
-type ClusterSubTab = 'health' | 'batch' | 'patch';
+type ClusterSubTab = 'health' | 'batch' | 'patch' | 'logs';
 type TargetSelectionMode = 'group' | 'hosts' | 'sessions';
 type ResultViewMode = 'terminal' | 'aggregated' | 'anomaly';
 
@@ -171,6 +173,7 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
 }) => {
   const [subTab, setSubTab] = useState<ClusterSubTab>('health');
   const [patchTabMounted, setPatchTabMounted] = useState(false);
+  const [logsTabMounted, setLogsTabMounted] = useState(false);
   const [targetMode, setTargetMode] = useState<TargetSelectionMode>('group');
   const [selectedGroupId, setSelectedGroupId] = useState<string>('');
   const [includeSubgroups, setIncludeSubgroups] = useState(true);
@@ -245,6 +248,8 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
   useEffect(() => {
     if (subTab === 'patch') {
       setPatchTabMounted(true);
+    } else if (subTab === 'logs') {
+      setLogsTabMounted(true);
     }
   }, [subTab]);
 
@@ -687,6 +692,16 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
             >
               <FileCode2 size={13} />
               <span>{t('cluster.tabPatch')}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={subTab === 'logs'}
+              className={`cluster-subtab-btn ${subTab === 'logs' ? 'active' : ''}`}
+              onClick={() => setSubTab('logs')}
+            >
+              <ScrollText size={13} />
+              <span>{t('cluster.tabLogs')}</span>
             </button>
           </div>
 
@@ -1966,6 +1981,22 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
           onChangeAcceptNewHostKeys={setAcceptNewHostKeys}
           t={t}
           onSwitchToGroupMode={() => setTargetMode('group')}
+          onNotify={onNotify}
+        />
+      )}
+
+      {/* SUB-TAB 4: CROSS-HOST LOG SEARCH (kept mounted once opened) */}
+      {(logsTabMounted || subTab === 'logs') && (
+        <ClusterLogsTab
+          isActive={subTab === 'logs'}
+          targetMode={targetMode}
+          resolvedHosts={resolvedHosts}
+          selectedSessionIds={selectedSessionIds}
+          sessions={sessions}
+          hosts={hosts}
+          t={t}
+          onConnectHost={onConnectHost}
+          onFaultHandoff={onFaultHandoff}
           onNotify={onNotify}
         />
       )}

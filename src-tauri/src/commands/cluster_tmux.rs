@@ -19,6 +19,7 @@ pub struct ClusterHealthCheckCmdInput {
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClusterRunTaskCmdInput {
+    pub omit_history: Option<bool>,
     pub task_id: Option<String>,
     pub group_id: Option<String>,
     pub host_ids: Option<Vec<String>>,
@@ -175,7 +176,7 @@ pub async fn cluster_run_task_cmd(
 
     let explicit_sessions = req.session_ids.as_deref().filter(|s| !s.is_empty());
 
-    let frozen_set = if let Some(sids) = explicit_sessions {
+    let mut frozen_set = if let Some(sids) = explicit_sessions {
         let capped: Vec<String> = sids.iter().take(MAX_CLUSTER_BATCH_HOSTS).cloned().collect();
         FrozenTargetSet::from_sessions(&state.store, &state.sessions, &capped).map_err(map_err)?
     } else {
@@ -194,6 +195,9 @@ pub async fn cluster_run_task_cmd(
         }
         FrozenTargetSet::from_hosts(&state.store, &hosts).map_err(map_err)?
     };
+
+    // Sensitive reads such as application logs must not appear in shared task history.
+    frozen_set.private_task |= req.omit_history.unwrap_or(false);
 
     let is_builtin_preset = builtin_cluster_presets()
         .iter()

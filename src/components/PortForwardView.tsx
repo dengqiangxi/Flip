@@ -5,6 +5,7 @@ import type {
   HostRecord,
   PortForwardRuleRecord,
   PortForwardState,
+  SessionInfo,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import { Dialog } from './ui/Dialog';
@@ -21,10 +22,12 @@ import {
   stopPfRule,
 } from '../lib/ipc';
 import { IconButton, SettingRow, Switch } from './ui/Controls';
+import { SessionTunnelsPanel } from './SessionTunnelsPanel';
 
 interface PortForwardViewProps {
   hosts: HostRecord[];
   pfStates: Record<string, PortForwardState>;
+  sessions?: Record<string, SessionInfo>;
   t: (key: I18nKey) => string;
   onStatesLoaded: (states: PortForwardState[]) => void;
 }
@@ -43,6 +46,7 @@ function formatBytes(n: number): string {
 export const PortForwardView: React.FC<PortForwardViewProps> = ({
   hosts,
   pfStates,
+  sessions,
   t,
   onStatesLoaded,
 }) => {
@@ -400,6 +404,8 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
           })}
         </div>
       )}
+
+      {sessions && <SessionTunnelsPanel hosts={hosts} sessions={sessions} t={t} />}
 
       {modalOpen && (
         <Dialog

@@ -5103,5 +5103,289 @@ button:disabled {
   }
 }
 
+/* ---- Session Port Discovery, Temporary Tunnels & Read-Only DB Check ---- */
+.pf-discovery-panel {
+  margin-top: 18px;
+  padding: 16px;
+  border-radius: var(--radius-lg, 10px);
+  border: 1px solid var(--ui-border);
+  background: var(--ui-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.pf-discovery-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.pf-discovery-head h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.pf-discovery-desc {
+  margin: 4px 0 0;
+  font-size: 12px;
+}
+
+.pf-session-picker {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.pf-session-discovery-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pf-discovery-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pf-listener-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.pf-listener-chip.is-forwarded {
+  border-color: color-mix(in srgb, var(--ui-ok) 45%, transparent);
+  color: var(--ui-ok);
+}
+
+.pf-ephemeral-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--ui-border);
+}
+
+.pf-ephemeral-subhead {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ui-text-muted);
+}
+
+.pf-ephemeral-empty {
+  font-size: 12px;
+}
+
+.pf-ephemeral-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pf-ephemeral-card {
+  border: 1px solid var(--ui-border);
+  border-radius: var(--radius-md, 8px);
+  background: var(--ui-bg);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pf-ephemeral-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.pf-db-inspector {
+  border-top: 1px solid var(--ui-border);
+  padding-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pf-db-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pf-db-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.pf-db-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--ui-text-muted);
+}
+
+.pf-db-submit {
+  display: flex;
+  align-items: flex-end;
+}
+
+.pf-db-hint {
+  margin: 0;
+  font-size: 11px;
+}
+
+.pf-db-output {
+  margin: 0;
+  padding: 10px;
+  border-radius: var(--radius-sm, 6px);
+  background: var(--ui-surface);
+  border: 1px solid var(--ui-border);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 240px;
+  overflow: auto;
+  user-select: text;
+}
+
+/* ---- Cluster Cross-Host Logs Sub-Tab ---- */
+.cluster-logs-subtitle {
+  margin: 0;
+  font-size: 12px;
+}
+
+.cluster-logs-connect-strip {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-inline-start: 8px;
+}
+
+.cluster-logs-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: var(--radius-md, 8px);
+  border: 1px solid var(--ui-border);
+  background: var(--ui-surface);
+}
+
+.cluster-logs-query-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+}
+
+.cluster-logs-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--ui-text-muted);
+  min-width: 160px;
+}
+
+.cluster-logs-path-field {
+  flex: 1 1 260px;
+}
+
+.cluster-logs-fetch-wrap {
+  display: flex;
+  align-items: flex-end;
+}
+
+.cluster-logs-cmd-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11px;
+}
+
+.cluster-logs-warnings {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cluster-logs-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+}
+
+.cluster-logs-filter-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-inline-start: auto;
+}
+
+.cluster-logs-filter-hint {
+  margin: 0;
+  font-size: 11px;
+}
+
+.cluster-logs-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px;
+  border-radius: var(--radius-md, 8px);
+  border: 1px solid var(--ui-border);
+  background: var(--ui-bg);
+  max-height: 460px;
+  overflow: auto;
+}
+
+.cluster-log-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 8px;
+  padding: 3px 4px;
+  border-radius: var(--radius-sm, 4px);
+}
+
+.cluster-log-row:hover {
+  background: var(--ui-hover);
+}
+
+.cluster-log-host {
+  white-space: nowrap;
+}
+
+.cluster-log-text {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+}
+
+.cluster-log-ai-btn {
+  min-width: var(--hit-target-min, 24px);
+  min-height: var(--hit-target-min, 24px);
+}
+
 
 
