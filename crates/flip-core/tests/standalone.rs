@@ -76,6 +76,8 @@ fn platform_lock_is_exclusive_until_drop() {
 #[test]
 fn windows_conpty_accepts_input() {
     use flip_core::pty::{LocalPtyOptions, list_available_shells, spawn_local_pty};
+    use std::io::Read;
+
     let shell = list_available_shells()
         .into_iter()
         .find(|p| p.ends_with("cmd.exe"))
@@ -85,15 +87,33 @@ fn windows_conpty_accepts_input() {
         ..Default::default()
     })
     .unwrap();
-    pty.writer.write_all(b"exit 0\r").unwrap();
-    for _ in 0..100 {
+    let mut reader = pty.reader;
+    let drain = std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+        }
+    });
+    for i in 0..100 {
+        if i == 0 || i == 10 || i == 30 {
+            let _ = pty.writer.write_all(b"exit 0\r\n");
+            let _ = pty.writer.flush();
+        }
         if let Some(status) = pty.child.try_wait().unwrap() {
+            drop(pty.writer);
+            drop(pty.master);
+            let _ = drain.join();
             assert!(status.success());
             return;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
     let _ = pty.child.kill();
+    drop(pty.writer);
+    drop(pty.master);
+    let _ = drain.join();
     panic!("cmd.exe did not accept ConPTY input");
 }
 
