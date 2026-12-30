@@ -1,31 +1,68 @@
 <div align="center">
-  <img src="public/flip-logo.png" alt="Flip logo" width="96" height="96" />
+  <img src="public/flip-logo.png" alt="Flip logo" width="88" height="88" />
   <h1>Flip</h1>
-  <p><strong>Local-first, zero-telemetry, MCP-native SSH &amp; terminal workbench built with Rust and Tauri 2.</strong></p>
+  <p><strong>The production-safe SSH, cluster operations, and human-in-the-loop AI Ops workbench.</strong></p>
+  <p><sub>Local-first · Zero telemetry · Pure-Rust engine + Tauri 2 · macOS, Linux &amp; Windows</sub></p>
 
   <p>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MITNC--1.0-blue.svg" alt="License: MITNC-1.0" /></a>
-    <img src="https://img.shields.io/badge/platform-macOS%2013%2B%20(arm64)-000000.svg" alt="Platform: macOS 13+ (arm64)" />
+    <img src="https://img.shields.io/badge/platform-macOS%20%C2%B7%20Linux%20%C2%B7%20Windows-0f172a.svg" alt="Platform: macOS, Linux, Windows" />
     <img src="https://img.shields.io/badge/core-Rust%202024%20%2B%20Tauri%202-orange.svg" alt="Rust + Tauri 2" />
-    <img src="https://img.shields.io/badge/MCP-35%20Tools%20%7C%207%20Resources%20%7C%205%20Prompts-10b981.svg" alt="MCP Native" />
+    <img src="https://img.shields.io/badge/MCP-39%20Tools%20%7C%207%20Resources%20%7C%205%20Prompts-10b981.svg" alt="MCP Native" />
   </p>
 
   <p>
     <strong>English</strong> · <a href="./README.zh-CN.md">简体中文</a>
+    &nbsp;&nbsp;|&nbsp;&nbsp;
+    <a href="#why-flip">Why Flip</a> · <a href="#highlights">Deep Dive</a> · <a href="#quick-start">Quick Start</a> · <a href="#connect-an-ai-agent-via-mcp">Connect AI</a> · <a href="./SECURITY.md">Security</a>
   </p>
 </div>
 
 ---
 
-**Flip** combines a pure-Rust SSH/SFTP/PTY/Cluster engine with a lightweight Tauri 2 + WebGL `xterm.js 6.0` interface (~9.8 MB macOS `.dmg`). Everything runs locally with zero cloud accounts and zero telemetry—pairing a unified **Cluster Operations Workbench**, production-grade file safety, environment governance, and wake-resilient recovery with a hardened, human-in-the-loop **Model Context Protocol (MCP)** server so external AI agents (Codex, Cursor, VS Code, Antigravity, etc.) can inspect hosts, open live split-screen terminals, and patch remote configs under your real-time visual approval.
+Most SSH clients assume one human typing into one server at a time. **Flip** is built for engineers operating multi-environment infrastructure—and connecting AI agents (**Claude Code, Codex, Cursor, VS Code, Antigravity**) to real hosts **without handing them blind shell access**.
 
-> **Platform status**: **macOS 13+ (Apple Silicon)** is the primary platform. Windows and Linux are source previews, and a standalone offline `flip-cli` / MCP server is available—see [desktop preview and offline CLI/MCP notes](docs/portable.md) (Chinese) and the [Roadmap](#roadmap).
+Everything runs locally on a single-process pure-Rust engine with native OS keychain isolation, zero cloud accounts, and zero telemetry (~9.8 MB macOS `.dmg`, plus Linux `.AppImage`/`.deb`, Windows `.msi`/`.exe`, and standalone offline `flip-cli`).
 
 <p align="center">
   <img src="docs/assets/demo.gif" alt="Flip demo: MCP 2x2 cluster split, interactive approval modal, outlier highlight, and batch broadcast with PROD guard" width="960" />
   <br />
-  <sub><em>Live demo: MCP <code>open_group_split</code> (4-node cluster) → interactive approval modal → parallel reload with outlier highlight → docked Batch Command Bar with PROD guard.</em></sub>
+  <sub><em>Live demo: MCP <code>open_group_split</code> (4-node cluster) → visual approval modal → parallel reload with outlier highlight → docked Batch Command Bar with PROD guard.</em></sub>
 </p>
+
+## Why Flip
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>AI Ops With Real Guardrails</h3>
+      One-click MCP auto-config, live handshake self-test, and reusable policy presets (<code>Read-Only Auditor</code>, <code>Dev &amp; Staging</code>, <code>Strict PROD</code>) for Claude, Cursor, Codex, VS Code &amp; Antigravity. Watch AI sessions live in split panes, approve mutations via a non-invasive Hybrid queue, audit redacted Diffs, and roll back changes in one click. Built-in AI (<code>⌘I</code>) adds a controlled read-only tool loop behind a mandatory outbound confirmation gate.
+    </td>
+    <td width="50%" valign="top">
+      <h3>Production Safety &amp; Atomic SFTP</h3>
+      Formal <code>dev / staging / prod</code> environment inheritance with Rust-enforced <strong>Guarded</strong> and <strong>Strict Read-Only</strong> modes plus Private Mode sessions. Every SFTP upload, edit, and patch stages atomically (<code>0600</code> + <code>posix-rename</code>) with UID/GID preservation, hidden <code>.flip-bak.*</code> backups, 5-point conflict checks, sliding-window downloads, and dual SHA-256 large-file resume.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>Cluster Ops, Baseline Drift &amp; Multi-Host Logs</h3>
+      Run health checks and Parallel / Canary / Serial rollouts across up to <strong>100 hosts</strong>, inspect output through <strong>18 structured Command Lenses</strong>, capture <strong>Baseline Snapshots &amp; Drift Diffs</strong>, compare outliers with side-by-side LCS Diff, tail cross-host SSH &amp; Kubernetes Pod logs together, and apply multi-hunk batch config patches with persistent rollback.
+    </td>
+    <td width="50%" valign="top">
+      <h3>Cloud-Native, <code>tmux -CC</code> &amp; Local-First Sync</h3>
+      Zero-credential CLI discovery for <strong>AWS SSM, GCP IAP, Hetzner, Alibaba Cloud ECS, Tencent Cloud CVM</strong>, Tailscale &amp; Kubernetes (<code>exec</code> + managed <code>kubectl port-forward</code>), native <strong><code>tmux -CC</code></strong> tab/split mapping, session port discovery with read-only DB tunnel checks, multi-backend E2EE sync (<strong>iCloud / Git / WebDAV / S3</strong>), read-only <strong>Git Team Catalog</strong>, and native OS keychains on macOS, Linux &amp; Windows.
+    </td>
+  </tr>
+</table>
+
+| When you need to... | How Flip handles it |
+| :--- | :--- |
+| **Let AI agents touch real servers** | Visual split-pane takeover, per-host/group Deny-Wins policies, PROD gates, redacted Diff audit & one-click human rollback—never blind headless `ssh-mcp`. |
+| **Edit or roll out production configs** | Inherited environment locks (`Guarded` / `Strict Read-Only`), multi-variant Diff preview, atomic replacement, post-write `verifyCommand` & persisted rollback + `.flip-bak.*` recovery. |
+| **Triage 10–100 servers & K8s Pods** | Dual-channel `exec`/PTY rollouts, output consensus & Baseline Drift Diff, cross-host + Pod live logs, session port discovery & read-only DB tunnel checks. |
+| **Sync hosts across devices & teams** | Local-first E2EE `.flip` bundles over iCloud / Folder / Git / WebDAV / S3 + zero-secret Git Team Catalog—no proprietary cloud account required. |
+
+> **Platform & CLI**: **macOS (Apple Silicon & Intel)** is the primary battle-tested platform; **Linux** (`.AppImage`/`.deb`, Secret Service keychain) and **Windows** (`.msi`/`.exe`, Win32 Credential Manager) desktop parity and multi-platform release pipelines are built in alongside standalone offline `flip-cli` ([cross-platform & offline CLI/MCP notes](docs/portable.md)).
 
 ---
 
@@ -189,20 +226,17 @@ npm run package:install
 
 ### Connect an AI Agent via MCP
 
-1. Install the `flip` CLI symlink (from **Settings → App & Updates**, or via terminal):
+1. Open **Flip** and enable **Settings → MCP → Enable MCP Server**.
+2. Use **Auto-Configure Client** in **Settings → MCP** to detect **Claude Desktop, Cursor, Codex, VS Code, or Antigravity**, preview the unified diff, atomically merge only Flip's entry (with `.flip-bak.*` backup), and run the live `/v1/health` handshake self-test—or generate a snippet manually via CLI:
    ```bash
-   /Applications/Flip.app/Contents/MacOS/Flip cli install --user
-   ```
-2. Open **Flip** and enable **Settings → MCP → Enable MCP Server**.
-3. Generate a zero-secret client configuration snippet:
-   ```bash
+   flip cli install --user
    flip mcp config --client codex        # Codex
    flip mcp config --client cursor       # Cursor
    flip mcp config --client vscode       # VS Code
    flip mcp config --client antigravity  # Antigravity
    flip mcp config --client claude       # Claude Desktop
    ```
-4. Paste the generated snippet into your MCP client and restart it. On first connection, Flip displays an interactive authorization card where you choose allowed scopes and production environment access policy.
+3. Restart your MCP client. On first connection, Flip displays an interactive authorization card with reusable policy presets (**Read-Only Auditor**, **Dev & Staging Operator**, **Strict PROD Operator**) and per-host/group scope controls.
 
 ---
 
@@ -285,7 +319,9 @@ All bindings are customizable with conflict detection in **Settings → Shortcut
 - [x] **v0.5.2 Rich Output Cards, Cross-Session Live Block Search & Ops Lens Templates**: Pure-React Unified/Split Diff viewer (`git diff` Lens #17), XSS-safe Markdown & offline strict Mermaid renderer, cross-session live command block search (`⌘K ?` / `⇧⌘F`) across tabs/splits/Parked Panes/PiP, and 8 built-in ops custom lens templates with live preview
 - [x] **v0.6.0 Remote `tmux` Session Management**: Zero-daemon remote `tmux` discovery, creation, safe `request_pty + exec` attach, read-only observer (`-r -E`), graceful detach with pre-disconnect liveness verification, dual-layer SSH + `tmux` server/session identity-verified reconnect, workspace confirmation restore, inheritable host config, and unified anti-injection & privacy guards
 - [x] **v0.6.1 Terminal UX Polish, Inline Ghost Text, Smart Links & Built-in Media Preview**: Non-intrusive inline Ghost Text suggestions (`→` / `⌥→`, host/local/session-isolated `exit 0` same-`cwd` ranking, Ghost/Manual/Off modes), dedicated `Tab` path completion popup (Local + SSH aux-SFTP reuse) & `Ctrl+Space` command menu with unified `Enter` acceptance, context-aware macOS terminal keymap (`⌥←/→`, `⌘←/→/⌫`, `⌘/⌥+↑/↓` OSC 133 Command Block jump, `⌥+Click` prompt-safe cursor positioning, alternate-screen TUI auto-bypass), `⌘+Click` wrapped/OSC 8 link actions, one-click SSH ephemeral loopback port forwarding, built-in ≤ 50 MiB Image & PDF lightbox preview over zero-copy window-isolated `flip-preview://`, GPU micro-animations, early SSH auth-prompt/log buffering, and binary PTY output crash hardening
-- [ ] **v0.6.2+ `tmux` OSC Compatibility & Cross-Platform**: Real-`tmux` multi-pane OSC verification, `tmux -CC` native tab/pane mapping, cross-platform E2EE sync (Git / WebDAV / S3), native FIDO2/SK direct signing, GSSAPI/Kerberos, and Linux / Windows ports
+- [x] **v0.7.0 Scale, SFTP Engine & Cross-Host Observability**: Virtualized large SFTP directories & lazy CodeMirror 6 conflict-diff editor, 16-in-flight sliding-window SFTP downloads, persistent rollback index & remote `.flip-bak.*` recovery, multi-hunk patch UI, 100-host batches, standalone offline `flip-cli` / MCP (`inspect_output`), session port discovery & read-only DB tunnel checks, and Cross-Host Logs tab
+- [x] **v0.8.0 (on `main`) AI Baselines, Multi-Transport Sync, Cloud/K8s & Native `tmux -CC`**: One-click MCP client auto-configuration, handshake self-test & policy presets; built-in AI strictly read-only tool-calling loop; DEK-encrypted Cluster Baseline Snapshots & structured Drift Diff across all 18 lenses; multi-transport E2EE sync (Folder/iCloud, Git, WebDAV, S3/R2/MinIO) & read-only Git Team Catalog; Windows Credential Manager & Linux Secret Service parity with multi-platform release pipelines; Kubernetes `kubectl port-forward` & redacted Pod live logs; zero-credential Cloud CLI discovery/import (AWS SSM, GCP IAP, Hetzner, Alibaba Cloud ECS, Tencent Cloud CVM, plus macOS Homebrew one-click install); native `tmux -CC` control mode tab/split mapping; and unified responsive workbench UI
+- [ ] **Next**: Native FIDO2/SK direct signing, GSSAPI/Kerberos, and expanded real-hardware Linux / Windows validation
 
 ---
 

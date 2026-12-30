@@ -1,31 +1,68 @@
 <div align="center">
-  <img src="public/flip-logo.png" alt="Flip logo" width="96" height="96" />
+  <img src="public/flip-logo.png" alt="Flip logo" width="88" height="88" />
   <h1>Flip</h1>
-  <p><strong>本地优先、零遥测、原生支持 MCP 安全编排的现代 SSH 与终端工作台（Rust + Tauri 2）。</strong></p>
+  <p><strong>面向生产安全、集群运维与人工可控 AI Ops 的现代 SSH 工作台。</strong></p>
+  <p><sub>本地优先 · 零遥测 · 纯 Rust 引擎 + Tauri 2 · macOS / Linux / Windows</sub></p>
 
   <p>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MITNC--1.0-blue.svg" alt="License: MITNC-1.0" /></a>
-    <img src="https://img.shields.io/badge/platform-macOS%2013%2B%20(arm64)-000000.svg" alt="Platform: macOS 13+ (arm64)" />
+    <img src="https://img.shields.io/badge/platform-macOS%20%C2%B7%20Linux%20%C2%B7%20Windows-0f172a.svg" alt="Platform: macOS, Linux, Windows" />
     <img src="https://img.shields.io/badge/core-Rust%202024%20%2B%20Tauri%202-orange.svg" alt="Rust + Tauri 2" />
-    <img src="https://img.shields.io/badge/MCP-35%20Tools%20%7C%207%20Resources%20%7C%205%20Prompts-10b981.svg" alt="MCP Native" />
+    <img src="https://img.shields.io/badge/MCP-39%20Tools%20%7C%207%20Resources%20%7C%205%20Prompts-10b981.svg" alt="MCP Native" />
   </p>
 
   <p>
     <a href="./README.md">English</a> · <strong>简体中文</strong>
+    &nbsp;&nbsp;|&nbsp;&nbsp;
+    <a href="#为什么是-flip">为什么是 Flip</a> · <a href="#核心特性">详细特性</a> · <a href="#快速开始">快速开始</a> · <a href="#接入-ai-agentmcp">接入 AI</a> · <a href="./SECURITY.md">安全架构</a>
   </p>
 </div>
 
 ---
 
-**Flip** 采用纯 Rust 单进程 SSH/SFTP/PTY/集群引擎 + 轻量 Tauri 2 / WebGL `xterm.js 6.0` 界面（macOS `.dmg` 安装包约 **9.8 MB**）。全部核心能力离线可用、无云端账号、零遥测——在提供统一 **集群运维工作台**、生产级文件安全、环境治理与休眠无缝恢复的同时，内置具备完整审批与审计护栏的 **Model Context Protocol (MCP)** 服务，让 Codex、Cursor、VS Code、Antigravity 等外部 AI Agent 能在你的实时可视化监督下连接主机、分屏巡检集群、执行命令或安全修补远程配置。
+大多数 SSH 客户端只围绕“一个人手动连一台服务器”设计。**Flip** 专为同时维护多套环境、又想让 AI Agent（**Claude Code、Codex、Cursor、VS Code、Antigravity**）安全参与排障与变更的工程师打造——让每一次远程操作都在实时可视化监督、生产护栏与一键回滚之下执行，而不是把裸 SSH 盲交给模型。
 
-> **当前平台状态**：**macOS 13+（Apple Silicon）** 为主要平台；Windows 与 Linux 提供源码预览，并提供独立离线命令行与 MCP 工具 `flip-cli`，构建方式、平台限制与用法见[跨平台与独立 CLI/MCP 说明](docs/portable.md)及下方[路线图](#路线图)。
+全部核心能力运行在单进程纯 Rust 引擎上，接入三大平台原生钥匙串隔离，无云端账号、零遥测（macOS `.dmg` 约 **9.8 MB**，同时内置 Linux `.AppImage`/`.deb`、Windows `.msi`/`.exe` 及独立离线 `flip-cli`）。
 
 <p align="center">
   <img src="docs/assets/demo.gif" alt="Flip 实机演示：MCP 触发 2×2 集群分屏、人工审批弹窗、异常节点高亮与 PROD 批量广播护栏" width="960" />
   <br />
   <sub><em>实机录屏：MCP <code>open_group_split</code> 一键 4 节点分屏 → 人工写操作审批弹窗 → 并发重载与异常节点高亮 → 底部批量命令栏与 PROD 生产二次确认护栏。</em></sub>
 </p>
+
+## 为什么是 Flip
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>带硬护栏的 AI Ops 与 MCP 控制面</h3>
+      支持 Claude、Cursor、Codex、VS Code、Antigravity <strong>一键自动配置</strong>、实时握手自检与可复用策略预设（<code>只读审计</code> / <code>开发与预发运维</code> / <code>严格生产运维</code>）。MCP 会话直接呈现在分屏里随时人工接管，搭配混合非侵入审批队列、脱敏 Diff 审计与一键人工回滚；内置 AI（<code>⌘I</code>）支持严格只读工具循环与后端强制出站确认门禁。
+    </td>
+    <td width="50%" valign="top">
+      <h3>生产环境治理与原子安全 SFTP</h3>
+      主机与多级分组支持 <code>dev / staging / prod</code> 正式环境继承，Rust 内核强制执行<strong>操作保护（Guarded）</strong>与<strong>严格只读（Strict Read-Only）</strong>模式及无痕隐私会话。上传、编辑、批量 Patch 均走 <code>0600</code> 暂存 + <code>posix-rename</code> 原子替换，保留 UID/GID、自动轮转隐藏备份 <code>.flip-bak.*</code>，并支持滑动窗口高速下载与双 SHA-256 断点续传。
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>集群运维、基线漂移与跨主机日志</h3>
+      支持最高 <strong>100 台主机</strong>的即时体检与 Parallel / Canary / Serial 可控发布；内置 <strong>18 类结构化 Command Lenses</strong>、<strong>集群基线快照与漂移对比（Baseline Drift Diff）</strong>、异常节点 LCS Diff、跨主机 SSH 与 Kubernetes Pod 实时日志聚合，以及带持久化回滚索引的多块（Multi-Hunk）批量配置修补。
+    </td>
+    <td width="50%" valign="top">
+      <h3>云原生发现、原生 <code>tmux -CC</code> 与多后端 E2EE 同步</h3>
+      零凭据复用本机 CLI 动态发现并导入 <strong>AWS SSM、GCP IAP、Hetzner、阿里云 ECS、腾讯云 CVM</strong>（macOS 支持一键 Homebrew 安装）、Tailscale 与 Kubernetes（<code>exec</code> + 托管 <code>kubectl port-forward</code>）；原生 <strong><code>tmux -CC</code></strong> 控制模式直接映射为标签与分屏；支持会话端口发现与只读 DB 隧道检查、多传输 E2EE 同步（<strong>iCloud / Git / WebDAV / S3</strong>）及只读 <strong>Git 团队主机目录</strong>。
+    </td>
+  </tr>
+</table>
+
+| 当你需要…… | Flip 的做法 |
+| :--- | :--- |
+| **让 AI Agent 操作真实服务器** | 实时分屏可见可接管、按主机/分组 Deny-Wins 策略、PROD 护栏、脱敏 Diff 审计与人工一键回滚，告别看不见过程的盲跑 `ssh-mcp`。 |
+| **修改或批量下发生产配置** | 环境继承保护锁（`Guarded` / `Strict Read-Only`）、多变体 Diff 预检、原子替换、写后 `verifyCommand` 验证与持久化回滚 + `.flip-bak.*` 恢复。 |
+| **同时排查 10～100 台机器与 Pod** | 双通道 `exec`/PTY 发布、结果一致性聚类与基线漂移 Diff、跨主机 + K8s Pod 实时日志、会话端口发现与只读 DB 隧道核查。 |
+| **多设备同步或团队共享主机清单** | 本地优先 E2EE `.flip` 加密包支持 iCloud / 目录 / Git / WebDAV / S3，另提供无密钥只读 Git Team Catalog，无需绑定第三方云账号。 |
+
+> **平台支持与独立 CLI**：**macOS（Apple Silicon & Intel）** 为主力深度验证平台；**Linux**（`.AppImage`/`.deb`、Secret Service 钥匙串）与 **Windows**（`.msi`/`.exe`、Win32 Credential Manager）已完成桌面端能力对齐与多平台发布流水线，同时提供独立离线工具 `flip-cli`（详见[跨平台与独立 CLI/MCP 说明](docs/portable.md)）。
 
 ---
 
@@ -189,20 +226,17 @@ npm run package:install
 
 ### 接入 AI Agent（MCP）
 
-1. 安装 `flip` CLI 软链（可在 **设置 → 应用与更新** 一键安装，或在终端运行）：
+1. 打开 **Flip**，进入 **设置 → MCP** 开启 **启用 MCP Server**。
+2. 直接在 **设置 → MCP** 使用 **一键自动配置**，自动检测 **Claude Desktop、Cursor、Codex、VS Code 或 Antigravity** 配置文件，预览统一 Diff、带 `.flip-bak.*` 备份地原子合并 Flip 条目，并执行本地 `/v1/health` 握手自检；也可通过命令行手动生成配置片段：
    ```bash
-   /Applications/Flip.app/Contents/MacOS/Flip cli install --user
-   ```
-2. 打开 **Flip**，进入 **设置 → MCP** 开启 **启用 MCP Server**。
-3. 生成不含任何密钥的客户端配置片段：
-   ```bash
+   flip cli install --user
    flip mcp config --client codex        # Codex
    flip mcp config --client cursor       # Cursor
    flip mcp config --client vscode       # VS Code
    flip mcp config --client antigravity  # Antigravity
    flip mcp config --client claude       # Claude Desktop
    ```
-4. 将配置片段粘贴到对应客户端并重启。首次连接时 Flip 会弹出授权卡片供你勾选允许的权限范围与生产环境访问策略。
+3. 重启对应 MCP 客户端。首次连接时 Flip 会弹出授权卡片，支持直接套用策略预设（**只读审计** / **开发与预发运维** / **严格生产运维**）并细粒度控制主机/分组访问范围。
 
 ---
 
@@ -285,7 +319,9 @@ flip update verify --manifest latest.json --pubkey release.pub
 - [x] **v0.5.2 富文本输出卡片、跨会话实时命令块搜索与运维模板库**：纯 React Unified/Split Diff 查看器（`git diff` 第 17 类 Lens）、XSS 安全 Markdown 与离线严格模式 Mermaid 渲染器、跨标签/分屏/停机坪/画中画实时命令块搜索（`⌘K ?` / `⇧⌘F`），以及 8 个一键运维自定义 Lens 模板与实时预览
 - [x] **v0.6.0 远端 `tmux` 会话管理**：零 Daemon 远端 `tmux` 发现、新建、安全 `request_pty + exec` 接入、只读观察者（`-r -E`）、断开前存活核验优雅 Detach、双层 SSH + `tmux` 服务端/会话身份复验重连、工作区确认恢复、可继承主机配置以及统一防注入与隐私护栏
 - [x] **v0.6.1 终端交互打磨、行内幽灵建议、智能链接与内置图片/PDF 预览**：零干扰行内幽灵建议（`→` / `⌥→`、严格主机/本地/会话隔离与同目录 `exit 0` 优先、幽灵/手动/关闭三模式）、专职 `Tab` 路径补全浮窗（本地 & SSH 复用辅助 SFTP）与 `Ctrl+Space` 命令浮窗统一 `Enter` 补齐、上下文感知 macOS 终端键位（`⌥←/→`、`⌘←/→/⌫`、`⌘/⌥+↑/↓` 命令块跳跃、`⌥+Click` Prompt 边界安全移光标、全屏 TUI 自动透传）、`⌘+Click` 跨行/OSC 8 智能链接菜单、一键 SSH 临时回环端口转发、基于零拷贝窗口隔离 `flip-preview://` 协议的 ≤ 50 MiB 内置图片与 PDF 预览、GPU 微动效、早期 SSH 认证提示缓冲以及二进制 PTY 输出防崩溃加固
-- [ ] **v0.6.2+ `tmux` OSC 兼容与跨平台**：真机 `tmux` 多窗格 OSC 兼容验证、`tmux -CC` 原生标签/分屏映射、跨平台 E2EE 同步（Git / WebDAV / S3）、原生 FIDO2/SK 硬件直连签名、GSSAPI/Kerberos 与 Linux / Windows 适配
+- [x] **v0.7.0 大规模集群、高速 SFTP 与跨主机可观测性**：大目录虚拟滚动与懒加载 CodeMirror 6 冲突 Diff 编辑器、16 并发滑动窗口 SFTP 下载、持久化回滚索引与远端 `.flip-bak.*` 恢复、多块（Multi-Hunk）批量 Patch UI、百台主机集群批量执行、独立离线 `flip-cli` / MCP（`inspect_output`）、会话端口发现与只读 DB 隧道检查以及跨主机日志页签
+- [x] **v0.8.0（已合入 `main`）AI 基线漂移、多传输同步、云/K8s 与原生 `tmux -CC`**：MCP 客户端一键自动配置、握手自检与策略预设；内置 AI 严格只读工具调用循环；DEK 加密集群基线快照与全 18 类 Lens 结构化漂移 Diff；多传输 E2EE 同步（目录/iCloud、Git、WebDAV、S3/R2/MinIO）与只读 Git 团队主机目录；Windows Credential Manager 与 Linux Secret Service 原生钥匙串及多平台发布流水线；Kubernetes `kubectl port-forward` 与脱敏 Pod 实时日志；零凭据云 CLI 动态发现导入（AWS SSM、GCP IAP、Hetzner、阿里云 ECS、腾讯云 CVM，macOS 支持一键 Homebrew 安装）；原生 `tmux -CC` 控制模式标签/分屏映射；以及统一响应式工作区 UI
+- [ ] **后续计划**：原生 FIDO2/SK 硬件直连签名、GSSAPI/Kerberos 与更多 Linux / Windows 真机环境验证
 
 ---
 
