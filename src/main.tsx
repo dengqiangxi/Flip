@@ -4,6 +4,9 @@ import { App } from './App';
 import { installGlobalInputHygiene } from './lib/inputHygiene';
 import './styles/app.css';
 import './styles/design-2035.css';
+import './styles/hosts.css';
+import './styles/hosts-rows.css';
+import './styles/hosts-inspector.css';
 
 installGlobalInputHygiene();
 

@@ -8,6 +8,7 @@ import * as ipc from '../lib/ipc';
 import type {
   CommandBlock,
   HostRecord,
+  MergedHostConfig,
   ParkedPaneEntry,
   RecordingGroupRecord,
   SessionLogRecord,
@@ -515,6 +516,74 @@ describe('Keyboard navigation standardization', () => {
     await waitFor(() => expect(queryByRole('alertdialog')).toBeNull());
     expect(remove).toHaveBeenCalledTimes(2);
     expect(remove).toHaveBeenLastCalledWith('h1');
+  });
+
+  it('keeps search, filters, management actions and quick connect separate', async () => {
+    const hosts = [
+      { ...makeHost('h1', 'Alpha'), tags: ['web'], isFavorite: true },
+      { ...makeHost('h2', 'Beta'), tags: ['db'] },
+    ];
+    const onConnectHost = vi.fn();
+    const onQuickConnect = vi.fn();
+    const ui = render(<HostsView hosts={hosts} groups={[]} sshKeys={[]} identities={[]}
+      hostChains={[]} snippets={[]} lastQuickConnect={null} t={t} onConnectHost={onConnectHost}
+      onOpenSftpHost={vi.fn()} onQuickConnect={onQuickConnect} onDismissQuickBanner={vi.fn()} onRefresh={vi.fn()} />);
+    const button = (name: string) => ui.getByRole('button', { name });
+    fireEvent.click(button(t('hosts.manageMore')));
+    for (const key of ['hosts.importConfig', 'hosts.importTermiusCsv', 'cloud.importBtn', 'hosts.exportHosts'] as const) {
+      expect(button(t(key))).toBeTruthy();
+    }
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(ui.queryByRole('dialog')).toBeNull();
+    fireEvent.click(button(t('hosts.filters')));
+    fireEvent.change(ui.getByLabelText(t('hosts.filterTags')), { target: { value: 'db' } });
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(ui.getByRole('listitem').textContent).toContain('Beta');
+    fireEvent.click(button('#db'));
+    expect(ui.getAllByRole('listitem')).toHaveLength(2);
+    fireEvent.click(button(t('hosts.viewOptions')));
+    fireEvent.click(button(t('hosts.selectMode')));
+    fireEvent.click(ui.getByLabelText('Alpha'));
+    expect(ui.container.querySelector('.hosts-batch-bar')?.textContent).toContain('Selected 1');
+    fireEvent.click(button(t('sftp.clearSelection')));
+    fireEvent.keyDown(ui.getByRole('searchbox'), { key: 'Enter' });
+    fireEvent.click(button(t('nav.quickConnect')));
+    const input = await ui.findByPlaceholderText(t('hosts.quickPlaceholder'));
+    fireEvent.change(input, { target: { value: ' ops@example.test:2222 ' } });
+    fireEvent.submit(input.closest('form')!);
+    expect(onQuickConnect).toHaveBeenCalledWith('ops@example.test:2222');
+    expect(onConnectHost).not.toHaveBeenCalled();
+  });
+
+  it('keeps host actions on the selected target while its config is loading', async () => {
+    const hosts = [makeHost('h1', 'Alpha'), makeHost('h2', 'Beta')];
+    vi.spyOn(ipc, 'resolveHostConfig')
+      .mockResolvedValueOnce({hostId: 'h1', username: 'first', fieldSources: {}} as MergedHostConfig)
+      .mockImplementation(() => new Promise(() => {}));
+    const onConnectHost = vi.fn();
+    const onOpenHostInSplit = vi.fn();
+    const ui = render(<HostsView hosts={hosts} groups={[]} sshKeys={[]} identities={[]}
+      hostChains={[]} snippets={[]} lastQuickConnect={null} t={t} onConnectHost={onConnectHost}
+      onOpenHostInSplit={onOpenHostInSplit} onOpenSftpHost={vi.fn()} onQuickConnect={vi.fn()}
+      onDismissQuickBanner={vi.fn()} onRefresh={vi.fn()} />);
+    const details = () => ui.getByRole('complementary');
+    await waitFor(() => expect(details().textContent).toContain('first@h1.example.com'));
+    fireEvent.keyDown(ui.getByText(t('hosts.detailConfig')), { key: 'Enter' });
+    const row = ui.getAllByRole('listitem')[1];
+    const more = within(row).getByRole('button', {name: t('hosts.rowMore') + ' · Beta'});
+    more.focus();
+    fireEvent.click(more);
+    expect(details().textContent).toContain('root@h2.example.com');
+    expect(details().textContent).not.toContain('first@');
+    const menu = await ui.findByRole('dialog', {name: 'Beta'});
+    await waitFor(() => expect(menu.contains(document.activeElement)).toBe(true));
+    fireEvent.keyDown(row, {key: 'Enter'});
+    expect(onConnectHost).not.toHaveBeenCalled();
+    fireEvent.keyDown(window, {key: 'Escape'});
+    expect(document.activeElement).toBe(more);
+    fireEvent.click(more);
+    fireEvent.click(within(await ui.findByRole('dialog', {name: 'Beta'})).getByText(t('hosts.openInSplitRight')));
+    expect(onOpenHostInSplit).toHaveBeenCalledWith(hosts[1], 'horizontal');
   });
 
   it('keeps keyboard focus, range selection and search across 500 virtualized hosts', async () => {

@@ -14,24 +14,32 @@ import {
   Cpu,
   Download,
   Edit3,
+  Ellipsis,
   FileSpreadsheet,
+  Folder,
   FolderInput,
   FolderOpen,
   FolderPlus,
   GitBranch,
+  Inbox,
+  KeyRound,
   Layers,
   LayoutGrid,
   List,
+  ListFilter,
+  PanelRight,
   Play,
+  Plus,
   RefreshCw,
   Rows2,
   Search,
   Server,
   ShieldAlert,
+  ShieldCheck,
+  SlidersHorizontal,
   Star,
   Terminal,
   Trash2,
-  Wifi,
   X,
   Zap,
 } from 'lucide-react';
@@ -69,7 +77,6 @@ import type {
   SshAgentOption,
   SshConfigImportPreview,
   SshConfigImportResult,
-  SshConnectRequest,
   SshImportDuplicateStrategy,
   SshKeyRecord,
   TailscaleDiscoveryResult,
@@ -213,6 +220,24 @@ export const HostsView: React.FC<HostsViewProps> = ({
   onDismissQuickBanner,
 }) => {
   const [viewMode, setViewMode] = useState<'hosts' | 'containers' | 'tailscale' | 'serial'>('hosts');
+  const [tool, setTool] = useState<'manage' | 'quick' | 'filters' | 'view' | null>(null);
+  const layoutRef = useRef<HTMLDivElement>(null);
+  const [compact, setCompact] = useState(false);
+  const [detailsOpen, setDetailsOpen] = useState(true);
+  useEffect(() => {
+    const layout = layoutRef.current;
+    if (!layout || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(([entry]) => {
+      const narrow = entry.contentRect.width < 890;
+      if (narrow !== compact) {
+        setCompact(narrow);
+        setDetailsOpen(!narrow);
+      }
+    });
+    observer.observe(layout);
+    return () => observer.disconnect();
+  }, [viewMode, compact]);
+  const quickInputRef = useRef<HTMLInputElement>(null);
   const [quickInput, setQuickInput] = useState('');
   const [search, setSearch] = useState('');
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -254,7 +279,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
   const [inspectorConfig, setInspectorConfig] = useState<MergedHostConfig | null>(null);
   const [probeResults, setProbeResults] = useState<Record<string, HostTcpProbeResult>>({});
   const [probingHosts, setProbingHosts] = useState(false);
-  const [inspectorTesting, setInspectorTesting] = useState(false);
+  const [testingHostId, setTestingHostId] = useState<string | null>(null);
   const [inspectorTestResult, setInspectorTestResult] = useState<{
     hostId: string;
     result: HostTestConnectionResult;
@@ -395,11 +420,13 @@ export const HostsView: React.FC<HostsViewProps> = ({
     host: HostRecord;
     x: number;
     y: number;
+    keyboard: boolean;
   } | null>(null);
   const [groupContextMenu, setGroupContextMenu] = useState<{
     group: GroupRecord;
     x: number;
     y: number;
+    keyboard: boolean;
     subpanel: 'none' | 'move' | 'copy';
   } | null>(null);
   const [cloneIncludeHosts, setCloneIncludeHosts] = useState(true);
@@ -1383,6 +1410,30 @@ export const HostsView: React.FC<HostsViewProps> = ({
     }
   };
 
+  const rowMenuPosition = (e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const keyboard = e.type === 'click' && e.detail === 0;
+    const anchor = e.type === 'click' ? e.currentTarget.getBoundingClientRect() : null;
+    return {
+      x: Math.max(8, Math.min(anchor?.left ?? e.clientX, window.innerWidth - 256)),
+      y: Math.max(8, Math.min(anchor?.bottom ?? e.clientY, window.innerHeight - 560)),
+      keyboard,
+    };
+  };
+
+  const openHostMenu = (host: HostRecord, e: React.MouseEvent) => {
+    setGroupContextMenu(null);
+    setSelectedHostId(host.id);
+    setContextMenu({ host, ...rowMenuPosition(e) });
+  };
+
+  const openGroupMenu = (group: GroupRecord, e: React.MouseEvent) => {
+    setContextMenu(null);
+    setSelectedGroupId(group.id);
+    setGroupContextMenu({ group, subpanel: 'none', ...rowMenuPosition(e) });
+  };
+
   const hostCtxMenuPresence = useAnimatedPresence(Boolean(contextMenu), { exitMs: 140 });
   const retainedContextMenu = useRetainedValue(contextMenu, hostCtxMenuPresence.mounted);
   const groupCtxMenuPresence = useAnimatedPresence(Boolean(groupContextMenu), { exitMs: 140 });
@@ -1504,8 +1555,9 @@ export const HostsView: React.FC<HostsViewProps> = ({
 
   const handleTestInspectorHost = useCallback(
     async (host: HostRecord) => {
-      if (inspectorTesting) return;
-      setInspectorTesting(true);
+      if (testingHostId) return;
+      setDetailsOpen(true);
+      setTestingHostId(host.id);
       setInspectorTestResult(null);
       try {
         const res = await testHostConnection({
@@ -1542,10 +1594,10 @@ export const HostsView: React.FC<HostsViewProps> = ({
           },
         });
       } finally {
-        setInspectorTesting(false);
+        setTestingHostId(null);
       }
     },
-    [inspectorTesting],
+    [testingHostId],
   );
 
   const handleTestModalHost = useCallback(async () => {
@@ -2027,6 +2079,23 @@ export const HostsView: React.FC<HostsViewProps> = ({
     () => filteredHosts.find((h) => h.id === selectedHostId) ?? filteredHosts[0] ?? null,
     [filteredHosts, selectedHostId],
   );
+  const detailConfig = inspectorConfig?.hostId === selectedHost?.id ? inspectorConfig : null;
+  const detailUser = detailConfig?.username ?? selectedHost?.sshConfig.username;
+  const detailEnv = selectedHost ? inferHostEnv(selectedHost) : 'unknown';
+  const detailProtection = selectedHost?.effectiveProtectionMode ?? selectedHost?.protectionMode;
+  const detailProtectionLabel = detailProtection === 'strict_readonly'
+    ? t('protect.badgeStrict')
+    : detailProtection === 'guarded' ? t('hosts.detailGuarded') : t('hosts.detailStandard');
+  const detailSessions = selectedHost ? activeSessionsByHost.get(selectedHost.id) : undefined;
+  const detailChainId = detailConfig ? detailConfig.hostChainId : selectedHost?.sshConfig.hostChainId;
+  const detailChain = detailChainId ? chainMap.get(detailChainId) : undefined;
+  const detailProxy = detailConfig ? detailConfig.proxy : selectedHost?.sshConfig.proxy;
+  const agent = detailConfig?.identityAgent?.trim();
+  const detailAuth = detailConfig && [
+    detailConfig.sshKeyId && t('keychain.keysTab'),
+    detailConfig.hasPassword && t('hosts.detailPassword'),
+    agent && agent.toLowerCase() !== 'none' && 'SSH Agent',
+  ].filter(Boolean).join(' + ');
 
   useEffect(() => {
     if (!selectedHost) {
@@ -2068,7 +2137,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
       return;
     }
     const onKey = (e: KeyboardEvent) => {
-      if (document.querySelector('.modal-backdrop')) return;
+      if (document.querySelector('.modal-backdrop, .hosts-page [role="dialog"]')) return;
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName;
       const inTextInput =
@@ -2103,7 +2172,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
       }
 
       if (ignoreRowKey(e)) return;
-      if (inTextInput || tag === 'BUTTON' || tag === 'A') return;
+      if (inTextInput || tag === 'BUTTON' || tag === 'A' || tag === 'SUMMARY') return;
 
       if (e.key === '/') {
         e.preventDefault();
@@ -2165,16 +2234,374 @@ export const HostsView: React.FC<HostsViewProps> = ({
     handleCopyHostEndpoint,
   ]);
 
-  // Suppress unused import warning on SshConnectRequest if needed
-  const _unused: SshConnectRequest | null = null;
-  void _unused;
+  const filterOptions: [HostQuickFilter, string][] = [
+    ['all', t('hosts.filterAll')],
+    ['favorite', `${t('hosts.filterFavorite')} (${favoriteHostCount})`],
+    ['connected', `${t('hosts.filterConnected')} (${activeHostIdSet.size})`],
+    ['prod', 'PROD'],
+    ['staging', 'STAGING'],
+    ['dev', 'DEV'],
+  ];
+  const selecting = selectMode || checkedHostIds.size > 0;
+  const clearSelection = () => {
+    setSelectMode(false);
+    setCheckedHostIds(new Set());
+    setBatchTagsOpen(false);
+    setBatchGovOpen(false);
+    setBatchSshOpen(false);
+  };
+  const filtering = quickFilter !== 'all' || selectedTag !== '';
+  const closeTool = () => setTool(null);
+  const toolButton = (name: NonNullable<typeof tool>) => ({
+    'aria-haspopup': 'dialog' as const,
+    'aria-expanded': tool === name,
+    onMouseDown: (e: React.MouseEvent) => {
+      if (tool === name) e.stopPropagation();
+    },
+    onClick: (e: React.MouseEvent<HTMLButtonElement>) => {
+      e.currentTarget.focus();
+      setTool(tool === name ? null : name);
+    },
+  });
+
+  const inspector = viewMode === 'hosts' && detailsOpen && (
+    <aside
+      key={selectedHost?.id}
+      className="hosts-inspector"
+      aria-label={t('hosts.toggleDetails')}
+      onMouseDownCapture={compact && contextMenu ? () => setContextMenu(null) : undefined}
+    >
+      {compact && (
+        <button className="icon-btn inspector-close" aria-label={t('settings.close')} onClick={() => setDetailsOpen(false)}>
+          <X size={15} />
+        </button>
+      )}
+      {!selectedHost ? (
+        <div className="muted-text">{t('hosts.detailEmpty')}</div>
+      ) : (
+        <>
+          <header className="inspector-identity">
+            <h3>{selectedHost.label}</h3>
+            <span className={`host-env-label is-${detailEnv}`}>
+              {detailEnv === 'unknown' ? t('hosts.rowUnknown') : detailEnv.toUpperCase()}
+            </span>
+            <code>
+              {detailUser ? `${detailUser}@` : ''}
+              {selectedHost.address}:{detailConfig?.port ?? selectedHost.port}
+            </code>
+          </header>
+          <div className="inspector-protection">
+            <ShieldCheck size={15} />
+            {t('hosts.detailProtection')} · {detailProtectionLabel}
+          </div>
+          <div className="inspector-primary-actions">
+            <button
+              type="button"
+              className="btn-primary"
+              onClick={() => onConnectHost(selectedHost)}
+            >
+              <Terminal size={14} />
+              {t('hosts.connect')}
+            </button>
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => onOpenSftpHost(selectedHost)}
+            >
+              SFTP
+            </button>
+            {onOpenTmuxHost && (
+              <button
+                type="button"
+                className="btn-secondary"
+                title={t('tmux.drawerTooltip')}
+                onClick={() => onOpenTmuxHost(selectedHost)}
+              >
+                tmux
+              </button>
+            )}
+            {onConnectMoshHost && (selectedHost.sshConfig.mosh?.enabled || moshAvail?.available) && (
+              <button
+                type="button"
+                className="btn-secondary"
+                title={moshAvail?.available ? `Mosh (${moshAvail.binaryPath})` : t('mosh.notInstalled')}
+                onClick={() => onConnectMoshHost(selectedHost)}
+              >
+                Mosh
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn-secondary inspector-more"
+              title={t('hosts.detailMore')}
+              aria-label={t('hosts.detailMore')}
+              aria-haspopup="dialog"
+              aria-expanded={contextMenu?.host.id === selectedHost.id}
+              onClick={(e) => openHostMenu(selectedHost, e)}
+            >
+              <Ellipsis size={16} />
+            </button>
+          </div>
+          {testingHostId === selectedHost.id && <span role="status">{t('hosts.testingConnection')}</span>}
+          {inspectorTestResult && inspectorTestResult.hostId === selectedHost.id && (
+            <div
+              role="status"
+              className={inspectorTestResult.result.ok ? 'ok-box mono-xs' : 'err-box mono-xs'}
+            >
+              {inspectorTestResult.result.ok ? '✓ ' : '✕ '}
+              {inspectorTestResult.result.detail}
+            </div>
+          )}
+          <dl className="inspector-overview">
+            <dt>{t('hosts.group')}</dt>
+            <dd>{(selectedHost.groupId && groupMap.get(selectedHost.groupId)) || t('hosts.ungrouped')}</dd>
+            <dt>{t('hosts.detailPath')}</dt>
+            <dd>
+              {detailChain?.label ?? detailChainId ?? detailProxy?.host ??
+                (detailConfig?.proxyCommand
+                  ? t('hosts.detailProxy')
+                  : detailConfig ? t('hosts.detailDirect') : '—')}
+            </dd>
+            <dt>{t('hosts.detailAuth')}</dt>
+            <dd>{detailConfig ? detailAuth || t('hosts.detailDefault') : '—'}</dd>
+            <dt>{t('hosts.detailSession')}</dt>
+            <dd>
+              {detailSessions?.length ? (
+                <button
+                  type="button"
+                  className="inspector-session"
+                  title={t('hosts.focusActiveSession')}
+                  onClick={() => onFocusSession?.(detailSessions[0].sessionId)}
+                >
+                  {t('hosts.filterConnected')} ({detailSessions.length})
+                </button>
+              ) : t('hosts.detailInactive')}
+            </dd>
+          </dl>
+          <details>
+            <summary>{t('hosts.detailConfig')}</summary>
+            <div className="info-kv">
+              <span className="muted-text">{t('env.label')}</span>
+              <code className={detailEnv === 'prod' ? 'text-danger' : ''}>
+                {detailEnv.toUpperCase()}
+                {detailConfig?.fieldSources.environment
+                  ? ` (${detailConfig.fieldSources.environment})`
+                  : ''}
+              </code>
+            </div>
+            <div className="info-kv">
+              <span className="muted-text">{t('protect.label')}</span>
+              <code className={detailProtection === 'strict_readonly' ? 'text-danger' : ''}>
+                {detailProtectionLabel}
+                {detailConfig?.fieldSources.protectionMode
+                  ? ` (${detailConfig.fieldSources.protectionMode})`
+                  : ''}
+              </code>
+            </div>
+            {detailConfig && (
+              <>
+                {detailConfig.hasPassword && (
+                  <div className="info-kv">
+                    <span className="muted-text">{t('hosts.detailPassword')}</span>
+                    <code
+                      className="text-ok"
+                      title={`${t('hosts.detailPassword')} (${detailConfig.fieldSources.password ?? 'set'})`}
+                    >
+                      ••••••
+                      {detailConfig.fieldSources.password
+                        ? ` (${detailConfig.fieldSources.password})`
+                        : ''}
+                    </code>
+                  </div>
+                )}
+                {detailConfig.sshKeyId && (
+                  <div className="info-kv">
+                    <span className="muted-text">{t('keychain.keysTab')}</span>
+                    <code
+                      title={`${keyMap.get(detailConfig.sshKeyId)?.label ?? detailConfig.sshKeyId}${detailConfig.fieldSources.sshKeyId ? ` (${detailConfig.fieldSources.sshKeyId})` : ''}`}
+                    >
+                      {keyMap.get(detailConfig.sshKeyId)?.label ?? detailConfig.sshKeyId.slice(0, 8)}
+                      {detailConfig.fieldSources.sshKeyId
+                        ? ` (${detailConfig.fieldSources.sshKeyId})`
+                        : ''}
+                    </code>
+                  </div>
+                )}
+                {detailConfig.identityId && (
+                  <div className="info-kv">
+                    <span className="muted-text">{t('hosts.identity')}</span>
+                    <code>
+                      {identMap.get(detailConfig.identityId)?.label ?? detailConfig.identityId.slice(0, 8)}
+                    </code>
+                  </div>
+                )}
+                <div className="info-kv">
+                  <span className="muted-text">{t('hosts.detailHostKey')}</span>
+                  <code className={detailConfig.strictHostKeyChecking ? 'text-ok' : ''}>
+                    {detailConfig.strictHostKeyChecking ? t('hosts.detailStrict') : t('hosts.detailAsk')}
+                  </code>
+                </div>
+                <div className="info-kv">
+                  <span className="muted-text">{t('hosts.detailKeepalive')}</span>
+                  <code>{detailConfig.keepaliveIntervalSecs}s</code>
+                </div>
+                <div className="info-kv">
+                  <span className="muted-text">{t('hosts.detailReconnect')}</span>
+                  <code>{detailConfig.autoReconnect ? t('hosts.detailOn') : t('hosts.detailOff')}</code>
+                </div>
+                <div className="info-kv">
+                  <span className="muted-text">{t('hosts.detailMultiplex')}</span>
+                  <code>{detailConfig.multiplexingEnabled === false ? t('hosts.detailOff') : t('hosts.detailOn')}</code>
+                </div>
+                {detailConfig.identityAgent && (
+                  <div className="info-kv">
+                    <span className="muted-text">SSH Agent</span>
+                    <code>{detailConfig.identityAgent}</code>
+                  </div>
+                )}
+                {detailConfig.mosh?.enabled && (
+                  <div className="info-kv">
+                    <span className="muted-text">Mosh</span>
+                    <code className="text-ok">
+                      {detailConfig.mosh.predictMode ?? 'adaptive'}
+                      {detailConfig.mosh.portRange ? ` (${detailConfig.mosh.portRange})` : ''}
+                    </code>
+                  </div>
+                )}
+                {detailConfig.tmux &&
+                  (detailConfig.tmux.autoAttachMode !== 'off' ||
+                    detailConfig.tmux.defaultSessionName ||
+                    detailConfig.tmux.socketName ||
+                    detailConfig.tmux.binaryPath) && (
+                    <div className="info-kv">
+                      <span className="muted-text">tmux</span>
+                      <code>
+                        {detailConfig.tmux.autoAttachMode ?? 'off'}
+                        {detailConfig.tmux.defaultSessionName
+                          ? ` · ${detailConfig.tmux.defaultSessionName}`
+                          : ''}
+                        {detailConfig.tmux.socketName
+                          ? ` (-L ${detailConfig.tmux.socketName})`
+                          : ''}
+                      </code>
+                    </div>
+                  )}
+                {detailConfig.proxyCommand && (
+                  <div className="info-kv">
+                    <span className="muted-text">ProxyCommand</span>
+                    <code title={detailConfig.proxyCommand}>{detailConfig.proxyCommand}</code>
+                  </div>
+                )}
+                {detailConfig.hostKeyAlias && (
+                  <div className="info-kv">
+                    <span className="muted-text">{t('hosts.detailHostAlias')}</span>
+                    <code title={detailConfig.hostKeyAlias}>{detailConfig.hostKeyAlias}</code>
+                  </div>
+                )}
+                {detailConfig.charset && (
+                  <div className="info-kv">
+                    <span className="muted-text">{t('hosts.charset')}</span>
+                    <code>{detailConfig.charset}</code>
+                  </div>
+                )}
+                {detailConfig.envVariables && detailConfig.envVariables.length > 0 && (
+                  <div className="info-kv">
+                    <span className="muted-text">{t('hosts.detailVars')}</span>
+                    <code
+                      title={detailConfig.envVariables.map(([k, v]) => `${k}=${v}`).join('\n')}
+                    >
+                      {detailConfig.envVariables.map(([k]) => k).join(', ')}
+                    </code>
+                  </div>
+                )}
+              </>
+            )}
+            {selectedHost.tags.length > 0 && (
+              <div className="entity-tags">
+                {selectedHost.tags.map((tg) => (
+                  <span key={tg} className="mini-tag">
+                    #{tg}
+                  </span>
+                ))}
+              </div>
+            )}
+          </details>
+
+          <details>
+            <summary>{t('hosts.detailTopology')}</summary>
+            <div className="hop-topology">
+              <GitBranch size={13} />
+              {t('hosts.detailLocal')}
+              {detailProxy && <span>→ {detailProxy.host}:{detailProxy.port}</span>}
+              {detailConfig?.proxyCommand && <span>→ ProxyCommand</span>}
+              {detailChain?.hopHostIds.map((id, index) => (
+                <span key={`${id}-${index}`}>→ {hostMap.get(id)?.label ?? id.slice(0, 8)}</span>
+              ))}
+              <span>→ {selectedHost.label}</span>
+            </div>
+          </details>
+          {(selectedHost.owner || selectedHost.purpose || selectedHost.notes) && (
+            <details>
+              <summary>{t('hosts.detailMetadata')}</summary>
+              {selectedHost.owner && (
+                <div className="info-kv">
+                  <span className="muted-text">{t('hosts.owner')}</span>
+                  <span>{selectedHost.owner}</span>
+                </div>
+              )}
+              {selectedHost.purpose && (
+                <div className="info-kv">
+                  <span className="muted-text">{t('hosts.purpose')}</span>
+                  <span>{selectedHost.purpose}</span>
+                </div>
+              )}
+              {selectedHost.notes && <div className="inspector-notes">{selectedHost.notes}</div>}
+            </details>
+          )}
+          <div className="inspector-secondary-actions">
+            <button
+              type="button"
+              className="btn-ghost btn-xs"
+              onClick={() =>
+                setKnowledgeTarget({
+                  scopeType: 'host',
+                  scopeId: selectedHost.id,
+                  label: selectedHost.label,
+                })
+              }
+            >
+              <BookOpen size={12} />
+              {t('knowledge.btn')}
+            </button>
+            <button
+              type="button"
+              className="btn-ghost btn-xs"
+              onClick={() => void openEditHostModal(selectedHost)}
+            >
+              <Edit3 size={12} />
+              {t('hosts.edit')}
+            </button>
+            <button
+              type="button"
+              className="btn-ghost btn-xs text-danger"
+              onClick={() => setDeleteConfirmTarget({ kind: 'host', host: selectedHost })}
+            >
+              <Trash2 size={12} />
+              {t('hosts.delete')}
+            </button>
+          </div>
+        </>
+      )}
+    </aside>
+  );
 
   return (
-    <div className="page-shell">
-      <div className="page-header">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
+    <div className={`page-shell hosts-page ${viewMode === 'hosts' ? 'is-ssh' : ''}`}>
+      <div className="hosts-heading">
+        <div className="page-header">
           <h2>{t('hosts.title')}</h2>
           <Segmented<'hosts' | 'containers' | 'tailscale' | 'serial'>
+            ariaLabel={t('hosts.title')}
             value={viewMode}
             options={[
               { value: 'hosts', label: t('runtime.hostsTab') },
@@ -2182,105 +2609,114 @@ export const HostsView: React.FC<HostsViewProps> = ({
               { value: 'tailscale', label: t('runtime.tailscale') },
               { value: 'serial', label: t('runtime.serial') },
             ]}
-            onChange={setViewMode}
+            onChange={(mode) => { closeTool(); setViewMode(mode); }}
           />
+          {viewMode === 'hosts' ? (
+            <div className="page-header-actions">
+              <button type="button" className="btn-ghost" {...toolButton('quick')}>
+                <Zap size={14} /> {t('nav.quickConnect')}
+              </button>
+              <button type="button" className="btn-secondary" onClick={() => openNewHostModal()}>
+                + {t('hosts.newHost')}
+              </button>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label={t('hosts.manageMore')}
+                title={t('hosts.manageMore')}
+                {...toolButton('manage')}
+              >
+                <Ellipsis size={17} />
+              </button>
+              <Drawer
+                open={tool === 'manage'}
+                onClose={closeTool}
+                closeOnClickOutside
+                animated={false}
+                ariaLabel={t('hosts.manageMore')}
+                className="hosts-popover"
+              >
+                <button
+                  className="context-menu-item"
+                  onClick={() => {
+                    closeTool();
+                    setImportPreview(null);
+                    setImportResult(null);
+                    setImportOpen(true);
+                    void handleScanConfig();
+                  }}
+                >
+                  <Terminal size={14} /> {t('hosts.importConfig')}
+                </button>
+                <button
+                  className="context-menu-item"
+                  onClick={() => {
+                    closeTool();
+                    setErrorMsg(null);
+                    setTermiusPreview(null);
+                    setTermiusResult(null);
+                    setTermiusOpen(true);
+                  }}
+                >
+                  <FileSpreadsheet size={14} /> {t('hosts.importTermiusCsv')}
+                </button>
+                <button className="context-menu-item" onClick={() => { closeTool(); setCloudImportOpen(true); }}>
+                  <Cloud size={14} /> {t('cloud.importBtn')}
+                </button>
+                <button className="context-menu-item" onClick={() => { closeTool(); void handleOpenExportModal(); }}>
+                  <Download size={14} /> {t('hosts.exportHosts')}
+                </button>
+                <div className="context-menu-sep" />
+                <button
+                  className="context-menu-item"
+                  onClick={() => {
+                    closeTool();
+                    setCEditId(null);
+                    setCLabel('');
+                    setCHops([]);
+                    setCNextHop('');
+                    setChainInitialSnapshot(
+                      JSON.stringify({ cEditId: null, cLabel: '', cHops: [] as string[] }),
+                    );
+                    setChainsOpen(true);
+                  }}
+                >
+                  <GitBranch size={14} /> {t('hosts.manageChains')} ({hostChains.length})
+                </button>
+              </Drawer>
+            </div>
+          ) : (
+            <div className="page-header-actions">
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() =>
+                  viewMode === 'containers'
+                    ? void refreshContainers()
+                    : viewMode === 'tailscale'
+                      ? void refreshTailscale()
+                      : void refreshSerial(serialIncludeBt)
+                }
+              >
+                <RefreshCw size={12} style={{ verticalAlign: -2, marginRight: 5 }} />
+                {t('runtime.refresh')}
+              </button>
+            </div>
+          )}
         </div>
-        {viewMode === 'hosts' ? (
-          <div className="page-header-actions">
-            <button
-              type="button"
-              className="btn-secondary"
-              style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
-              onClick={() => setCloudImportOpen(true)}
-            >
-              <Cloud size={13} />
-              <span>{t('cloud.importBtn')}</span>
-            </button>
-            <button
-              className="btn-secondary"
-              onClick={() => {
-                setImportPreview(null);
-                setImportResult(null);
-                setImportOpen(true);
-                void handleScanConfig();
-              }}
-            >
-              {t('hosts.importConfig')}
-            </button>
-            <button
-              className="btn-secondary"
-              style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
-              onClick={() => {
-                setErrorMsg(null);
-                setTermiusPreview(null);
-                setTermiusResult(null);
-                setTermiusOpen(true);
-              }}
-            >
-              <FileSpreadsheet size={13} />
-              <span>{t('hosts.importTermiusCsv')}</span>
-            </button>
-            <button
-              className="btn-secondary"
-              style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
-              onClick={() => void handleOpenExportModal()}
-            >
-              <Download size={13} />
-              <span>{t('hosts.exportHosts')}</span>
-            </button>
-            <button
-              className="btn-secondary"
-              onClick={() => {
-                setCEditId(null);
-                setCLabel('');
-                setCHops([]);
-                setCNextHop('');
-                setChainInitialSnapshot(
-                  JSON.stringify({ cEditId: null, cLabel: '', cHops: [] as string[] }),
-                );
-                setChainsOpen(true);
-              }}
-            >
-              ⇄ {t('hosts.manageChains')} ({hostChains.length})
-            </button>
-            <button className="btn-secondary" onClick={() => openNewGroupModal()}>
-              + {t('hosts.newGroup')}
-            </button>
-            <button className="btn-primary" onClick={() => openNewHostModal()}>
-              + {t('hosts.newHost')}
-            </button>
-          </div>
-        ) : (
-          <div className="page-header-actions">
-            <button
-              type="button"
-              className="btn-secondary"
-              onClick={() =>
-                viewMode === 'containers'
-                  ? void refreshContainers()
-                  : viewMode === 'tailscale'
-                    ? void refreshTailscale()
-                    : void refreshSerial(serialIncludeBt)
-              }
-            >
-              <RefreshCw size={12} style={{ verticalAlign: -2, marginRight: 5 }} />
-              {t('runtime.refresh')}
-            </button>
-          </div>
-        )}
       </div>
 
       {viewMode === 'containers' && (
         <div className="form-grid" style={{ flex: 1, minHeight: 0, overflowY: 'auto' }}>
-          <div className="info-card" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+          <div className="hosts-runtime-tools">
             <div className="tag-filter-row">
               <span className="mini-tag">
                 <span className={`status-dot ${containers?.dockerAvailable ? 'status-running' : 'dot-stopped'}`} style={{ marginRight: 5 }} />
-                Docker {containers?.dockerAvailable ? 'Ready' : 'Not found'}
+                Docker {containers?.dockerAvailable ? t('runtime.ready') : t('runtime.notFound')}
               </span>
               <span className="mini-tag">
                 <span className={`status-dot ${containers?.kubectlAvailable ? 'status-running' : 'dot-stopped'}`} style={{ marginRight: 5 }} />
-                Kubernetes (kubectl) {containers?.kubectlAvailable ? 'Ready' : 'Not found'}
+                Kubernetes (kubectl) {containers?.kubectlAvailable ? t('runtime.ready') : t('runtime.notFound')}
               </span>
               {containers?.kubectlAvailable && kubeContexts.length > 0 && (
                 <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
@@ -2310,7 +2746,8 @@ export const HostsView: React.FC<HostsViewProps> = ({
             <input
               className="filter-input"
               style={{ maxWidth: 260, padding: '5px 10px' }}
-              placeholder="Filter containers / pods…"
+              aria-label={t('runtime.findContainers')}
+              placeholder={t('runtime.findContainers')}
               value={containerFilter}
               onChange={(e) => setContainerFilter(e.target.value)}
             />
@@ -2321,10 +2758,10 @@ export const HostsView: React.FC<HostsViewProps> = ({
             </InlineBanner>
           ))}
           {containersBusy ? (
-            <div className="empty-state muted-text">Discovering Docker containers & Kubernetes pods…</div>
+            <div className="empty-state muted-text">{t('runtime.loadingContainers')}</div>
           ) : !containers || containers.targets.length === 0 ? (
             <div className="empty-state muted-text">
-              No running Docker containers or Kubernetes pods discovered.
+              {t('runtime.emptyContainers')}
             </div>
           ) : (
             <div className="entity-grid">
@@ -2376,16 +2813,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
 
       {viewMode === 'tailscale' && (
         <div className="form-grid" style={{ flex: 1, minHeight: 0, overflowY: 'auto' }}>
-          <div
-            className="info-card"
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 10,
-              flexWrap: 'wrap',
-            }}
-          >
+          <div className="hosts-runtime-tools">
             <div className="tag-filter-row">
               <span className="mini-tag">
                 <span
@@ -2394,10 +2822,10 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 />
                 Tailscale{' '}
                 {!tailscale?.tailscaleAvailable
-                  ? 'Not found'
-                  : (tailscale.backendState ?? 'Detected')}
+                  ? t('runtime.notFound')
+                  : (tailscale.backendState ?? t('runtime.detected'))}
               </span>
-              {tailscale?.selfHost && <span className="mini-tag">Self: {tailscale.selfHost}</span>}
+              {tailscale?.selfHost && <span className="mini-tag">{t('runtime.self')} · {tailscale.selfHost}</span>}
               {tailscale?.magicDnsSuffix && (
                 <span className="mini-tag mono-xs">{tailscale.magicDnsSuffix}</span>
               )}
@@ -2406,14 +2834,16 @@ export const HostsView: React.FC<HostsViewProps> = ({
               <input
                 className="filter-input"
                 style={{ maxWidth: 140, padding: '5px 8px' }}
-                placeholder="SSH user (opt)"
+                aria-label={t('runtime.peerUser')}
+                placeholder={t('runtime.peerUser')}
                 value={tailscaleUser}
                 onChange={(e) => setTailscaleUser(e.target.value)}
               />
               <input
                 className="filter-input"
                 style={{ maxWidth: 220, padding: '5px 10px' }}
-                placeholder="Filter Tailscale peers…"
+                aria-label={t('runtime.findPeers')}
+                placeholder={t('runtime.findPeers')}
                 value={tailscaleFilter}
                 onChange={(e) => setTailscaleFilter(e.target.value)}
               />
@@ -2423,7 +2853,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   checked={tailscaleOnlineOnly}
                   onChange={(e) => setTailscaleOnlineOnly(e.target.checked)}
                 />
-                <span>Online only</span>
+                <span>{t('runtime.online')}</span>
               </label>
             </div>
           </div>
@@ -2435,13 +2865,13 @@ export const HostsView: React.FC<HostsViewProps> = ({
           ))}
 
           {tailscaleBusy ? (
-            <div className="empty-state muted-text">Discovering Tailscale peers…</div>
+            <div className="empty-state muted-text">{t('runtime.loadingPeers')}</div>
           ) : !tailscale || !tailscale.tailscaleAvailable ? (
             <div className="empty-state muted-text">
-              Tailscale CLI not found. Install Tailscale (macOS app or Homebrew) and sign in to discover peers.
+              {t('runtime.missingTailscale')}
             </div>
           ) : tailscale.peers.length === 0 ? (
-            <div className="empty-state muted-text">No Tailscale peers discovered in current tailnet.</div>
+            <div className="empty-state muted-text">{t('runtime.emptyPeers')}</div>
           ) : (
             <div className="entity-grid">
               {tailscale.peers
@@ -2477,7 +2907,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                           {peer.sshHostKeysPresent && (
                             <span className="pill-badge">Tailscale SSH</span>
                           )}
-                          {peer.exitNode && <span className="mini-tag">exit-node</span>}
+                          {peer.exitNode && <span className="mini-tag">{t('runtime.exitNode')}</span>}
                           {peer.tags.map((tg) => (
                             <span key={tg} className="mini-tag">
                               #{tg}
@@ -2503,7 +2933,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                             });
                           }}
                         >
-                          + Save
+                          + {t('hosts.saveAsHost')}
                         </button>
                         <button
                           type="button"
@@ -2524,18 +2954,18 @@ export const HostsView: React.FC<HostsViewProps> = ({
       )}
 
       {viewMode === 'serial' && (
-        <div className="form-grid" style={{ maxWidth: 680 }}>
-          <div className="info-card form-grid">
+        <div className="form-grid hosts-serial">
+          <div className="form-grid">
             <div className="info-kv">
               <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                 <Cpu size={14} />
-                <span>{t('runtime.serial')} (/dev/cu.*)</span>
+                <span>{t('runtime.serial')}</span>
               </strong>
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
-                <span className="muted-text">Include Bluetooth</span>
+                <span className="muted-text">{t('runtime.bluetooth')}</span>
                 <Switch
                   checked={serialIncludeBt}
-                  ariaLabel="Include Bluetooth"
+                  ariaLabel={t('runtime.bluetooth')}
                   onChange={(v) => {
                     setSerialIncludeBt(v);
                     void refreshSerial(v);
@@ -2546,12 +2976,12 @@ export const HostsView: React.FC<HostsViewProps> = ({
 
             <div className="form-split-2">
               <label className="form-row">
-                <span>Detected Device</span>
+                <span>{t('runtime.device')}</span>
                 <select
                   value={serialPortPath}
                   onChange={(e) => setSerialPortPath(e.target.value)}
                 >
-                  <option value="">— Select or enter path —</option>
+                  <option value="">— {t('runtime.selectDevice')} —</option>
                   {serialPorts.map((sp) => (
                     <option key={sp.path} value={sp.path}>
                       {sp.name} [{sp.kind}]
@@ -2560,7 +2990,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 </select>
               </label>
               <label className="form-row">
-                <span>Device Path</span>
+                <span>{t('runtime.path')}</span>
                 <input
                   value={serialPortPath}
                   placeholder="/dev/cu.usbserial-0001"
@@ -2571,7 +3001,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
 
             <div className="form-split-2">
               <label className="form-row">
-                <span>Baud Rate</span>
+                <span>{t('runtime.baud')}</span>
                 <select
                   value={serialBaud}
                   onChange={(e) => setSerialBaud(Number(e.target.value))}
@@ -2584,10 +3014,10 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 </select>
               </label>
               <div className="form-row">
-                <span>Data / Parity / Stop</span>
-                <div style={{ display: 'flex', gap: 6 }}>
+                <span>{t('runtime.dataBits')} / {t('runtime.parity')} / {t('runtime.stopBits')}</span>
+                <div className="hosts-serial-format">
                   <select
-                    aria-label="Data bits"
+                    aria-label={t('runtime.dataBits')}
                     value={serialDataBits}
                     onChange={(e) => setSerialDataBits(Number(e.target.value))}
                   >
@@ -2595,7 +3025,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                     <option value={7}>7</option>
                   </select>
                   <select
-                    aria-label="Parity"
+                    aria-label={t('runtime.parity')}
                     value={serialParity}
                     onChange={(e) => setSerialParity(e.target.value as 'none' | 'odd' | 'even')}
                   >
@@ -2604,7 +3034,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                     <option value="odd">O</option>
                   </select>
                   <select
-                    aria-label="Stop bits"
+                    aria-label={t('runtime.stopBits')}
                     value={serialStopBits}
                     onChange={(e) => setSerialStopBits(Number(e.target.value))}
                   >
@@ -2641,27 +3071,42 @@ export const HostsView: React.FC<HostsViewProps> = ({
       {viewMode === 'hosts' && (
         <>
 
-      {/* Quick Connect Bar */}
-      <form
-        className="quick-connect-bar"
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (quickInput.trim()) {
+      <Dialog
+        open={tool === 'quick'}
+        onClose={closeTool}
+        initialFocusRef={quickInputRef}
+        ariaLabelledBy="hosts-quick-title"
+        cardClassName="modal-card hosts-quick-dialog"
+      >
+        <div className="modal-header">
+          <h3 id="hosts-quick-title">{t('nav.quickConnect')}</h3>
+          <button className="icon-btn" aria-label={t('settings.close')} onClick={closeTool}>
+            <X size={15} />
+          </button>
+        </div>
+        <form
+          className="quick-connect-bar"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!quickInput.trim()) return;
             onQuickConnect(quickInput.trim());
             setQuickInput('');
-          }
-        }}
-      >
-        <input
-          className="quick-connect-input"
-          value={quickInput}
-          placeholder={t('hosts.quickPlaceholder')}
-          onChange={(e) => setQuickInput(e.target.value)}
-        />
-        <button type="submit" className="btn-primary" disabled={!quickInput.trim()}>
-          {t('hosts.connect')}
-        </button>
-      </form>
+            closeTool();
+          }}
+        >
+          <input
+            ref={quickInputRef}
+            className="quick-connect-input"
+            aria-label={t('nav.quickConnect')}
+            value={quickInput}
+            placeholder={t('hosts.quickPlaceholder')}
+            onChange={(e) => setQuickInput(e.target.value)}
+          />
+          <button type="submit" className="btn-primary" disabled={!quickInput.trim()}>
+            {t('hosts.connect')}
+          </button>
+        </form>
+      </Dialog>
 
       {lastQuickConnect && (
         <div className="quick-save-banner">
@@ -2766,39 +3211,42 @@ export const HostsView: React.FC<HostsViewProps> = ({
         </div>
       )}
 
-      <div className="hosts-layout hosts-master-detail">
+      <div ref={layoutRef} className="hosts-layout hosts-master-detail">
         <div className="hosts-group-tree">
+          <div className="tree-section-head">
+            <span>{t('hosts.rowGroups')}</span>
+            <button
+              type="button"
+              className="icon-btn btn-compact"
+              title={t('hosts.newGroup')}
+              aria-label={t('hosts.newGroup')}
+              onClick={() => openNewGroupModal()}
+            >
+              <Plus size={15} />
+            </button>
+          </div>
           <button
             className={`tree-item ${selectedGroupId === 'ALL' ? 'active' : ''} ${dragOverGroupId === 'ROOT' ? 'is-drop-target' : ''}`}
+            aria-pressed={selectedGroupId === 'ALL'}
             data-group-drop-parent-id="ROOT"
             onClick={() => setSelectedGroupId('ALL')}
           >
+            <Server size={14} />
             <span className="truncate">{t('hosts.allGroups')}</span>
             <span className="count-pill">{hosts.length}</span>
           </button>
           <button
             className={`tree-item ${selectedGroupId === 'UNGROUPED' ? 'active' : ''} ${dragOverGroupId === 'UNGROUPED' ? 'is-drop-target' : ''}`}
+            aria-pressed={selectedGroupId === 'UNGROUPED'}
             data-host-drop-group-id="UNGROUPED"
             onClick={() => setSelectedGroupId('UNGROUPED')}
           >
+            <Inbox size={14} />
             <span className="truncate">{t('hosts.ungrouped')}</span>
             <span className="count-pill">{hosts.filter((h) => !h.groupId).length}</span>
           </button>
 
           <div className="tree-divider" />
-          <div className="tree-section-head">
-            <span>{t('hosts.group')}</span>
-            <button
-              type="button"
-              className="icon-btn btn-compact"
-              style={{ fontSize: 13 }}
-              title={t('hosts.newGroup')}
-              onClick={() => openNewGroupModal()}
-            >
-              +
-            </button>
-          </div>
-
           {visibleTreeGroups.map(({ group: g, depth, hasChildren }) => {
             const hasAuth = Boolean(
               g.sshConfig.username || g.hasPassword || g.sshConfig.sshKeyId || g.sshConfig.identityId,
@@ -2813,53 +3261,41 @@ export const HostsView: React.FC<HostsViewProps> = ({
                 data-host-drop-group-id={g.id}
                 data-group-drop-parent-id={g.id}
                 onPointerDown={(e) => startGroupPointerDrag(e, g)}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  setContextMenu(null);
-                  setSelectedGroupId(g.id);
-                  const menuW = 248;
-                  const menuH = 420;
-                  const x = Math.min(e.clientX, window.innerWidth - menuW - 8);
-                  const y = Math.min(e.clientY, window.innerHeight - menuH - 8);
-                  setGroupContextMenu({
-                    group: g,
-                    x: Math.max(8, x),
-                    y: Math.max(8, y),
-                    subpanel: 'none',
-                  });
-                }}
+                onContextMenu={(e) => openGroupMenu(g, e)}
+                style={{ paddingLeft: Math.min(depth, 3) * 12 }}
               >
                 {hasChildren && (
                   <button
                     type="button"
                     className="tree-collapse-btn"
-                    style={{ marginLeft: 4 + depth * 12 }}
-                    aria-label={isCollapsed ? `Expand ${g.label}` : `Collapse ${g.label}`}
+                    aria-label={`${t(isCollapsed ? 'hosts.rowExpand' : 'hosts.rowCollapse')} ${g.label}`}
+                    aria-expanded={!isCollapsed}
                     onClick={(ev) => {
                       ev.stopPropagation();
                       handleToggleGroupCollapsed(g.id);
                     }}
                   >
-                    {isCollapsed ? <ChevronRight size={11} /> : <ChevronDown size={11} />}
+                    {isCollapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
                   </button>
                 )}
                 <button
                   className={`tree-item ${isActiveGroup ? 'active' : ''}`}
-                  style={{ paddingLeft: hasChildren ? 4 : 18 + depth * 12 }}
+                  aria-pressed={isActiveGroup}
+                  title={g.label}
                   onClick={() => {
                     if (Date.now() < suppressNextRowClickRef.current) return;
                     setSelectedGroupId(g.id);
                   }}
                   onDoubleClick={() => openEditGroupModal(g)}
                 >
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
-                    {g.effectiveEnvironment && g.effectiveEnvironment !== 'unknown' && (
-                      <span
-                        className={`env-dot env-dot-${g.effectiveEnvironment}`}
-                        title={g.effectiveEnvironment.toUpperCase()}
-                      />
-                    )}
+                  {!hasChildren && <Folder size={14} />}
+                  <span className="tree-group-name">
                     <span className="truncate">{g.label}</span>
+                    {g.effectiveEnvironment && g.effectiveEnvironment !== 'unknown' && (
+                      <span className={`host-env-label is-${g.effectiveEnvironment}`}>
+                        {g.effectiveEnvironment.toUpperCase()}
+                      </span>
+                    )}
                     {g.effectiveProtectionMode && g.effectiveProtectionMode !== 'standard' && (
                       <span
                         className={`mini-tag ${g.effectiveProtectionMode === 'strict_readonly' ? 'text-danger' : ''}`}
@@ -2869,7 +3305,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                     )}
                     {hasAuth && (
                       <span
-                        className="status-dot status-running"
+                        className="tree-group-key"
                         title={[
                           g.sshConfig.username ? `user=${g.sshConfig.username}` : '',
                           g.hasPassword ? 'password' : '',
@@ -2878,7 +3314,9 @@ export const HostsView: React.FC<HostsViewProps> = ({
                         ]
                           .filter(Boolean)
                           .join(' · ')}
-                      />
+                      >
+                        <KeyRound size={12} />
+                      </span>
                     )}
                   </span>
                   <span
@@ -2893,38 +3331,16 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   </span>
                 </button>
                 <div className="tree-row-actions">
-                  {counts.total > 0 && (
-                    <button
-                      className="icon-btn"
-                      title={`${t('hosts.quickConnectGroup')} (${counts.total})`}
-                      onClick={() => handleConnectGroup(g, 'grid', true)}
-                    >
-                      <Zap size={11} />
-                    </button>
-                  )}
                   <button
+                    type="button"
                     className="icon-btn"
-                    title={t('knowledge.btn')}
-                    onClick={() =>
-                      setKnowledgeTarget({ scopeType: 'group', scopeId: g.id, label: g.label })
-                    }
+                    title={t('hosts.rowMore')}
+                    aria-label={`${t('hosts.rowMore')} · ${g.label}`}
+                    aria-haspopup="dialog"
+                    aria-expanded={groupContextMenu?.group.id === g.id}
+                    onClick={(e) => openGroupMenu(g, e)}
                   >
-                    <BookOpen size={11} />
-                  </button>
-                  <button
-                    className="icon-btn"
-                    title={t('hosts.editGroup')}
-                    onClick={() => openEditGroupModal(g)}
-                  >
-                    <Edit3 size={11} />
-                  </button>
-                  <button
-                    className="icon-btn"
-                    title={t('hosts.delete')}
-                    aria-label={`${t('hosts.delete')} ${g.label}`}
-                    onClick={() => setDeleteConfirmTarget({ kind: 'group', group: g })}
-                  >
-                    <X size={12} />
+                    <Ellipsis size={15} />
                   </button>
                 </div>
               </div>
@@ -2933,193 +3349,158 @@ export const HostsView: React.FC<HostsViewProps> = ({
         </div>
 
         <div className="hosts-list-panel">
-          <div className="filter-bar">
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-              <div className="settings-search-box" style={{ height: 34, flex: '1 1 180px' }}>
-                <Search size={13} strokeWidth={1.7} />
-                <input
-                  ref={searchInputRef}
-                  value={search}
-                  placeholder={t('hosts.searchPlaceholder')}
-                  onChange={(e) => setSearch(e.target.value)}
-                />
-              </div>
-              <select
-                className="ui-select"
-                style={{ height: 34, fontSize: 12 }}
-                aria-label="Sort hosts"
-                value={sortMode}
-                onChange={(e) => setSortMode(e.target.value as HostSortMode)}
-              >
-                <option value="favorite_recent">{t('hosts.sortFavoriteRecent')}</option>
-                <option value="recent">{t('hosts.sortRecent')}</option>
-                <option value="name">{t('hosts.sortName')}</option>
-                <option value="env">{t('hosts.sortEnv')}</option>
-                <option value="address">{t('hosts.sortAddress')}</option>
-              </select>
-              <button
-                type="button"
-                className="btn-secondary btn-xs"
-                style={{ height: 34, whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: 5 }}
-                disabled={probingHosts || filteredHosts.length === 0}
-                title={t('hosts.probeReachability')}
-                onClick={() => void handleProbeVisibleHosts()}
-              >
-                <Activity size={12} />
-                <span>{probingHosts ? t('hosts.probing') : t('hosts.probeReachability')}</span>
-              </button>
-              <div className="hosts-density-toggle" role="group" aria-label="View layout">
-                <button
-                  type="button"
-                  className={`icon-btn ${listDensity === 'list' ? 'active' : ''}`}
-                  title={t('hosts.viewList')}
-                  onClick={() => setListDensity('list')}
-                >
-                  <List size={13} />
-                </button>
-                <button
-                  type="button"
-                  className={`icon-btn ${listDensity === 'cards' ? 'active' : ''}`}
-                  title={t('hosts.viewCards')}
-                  onClick={() => setListDensity('cards')}
-                >
-                  <LayoutGrid size={13} />
-                </button>
-              </div>
-              <button
-                type="button"
-                className={`btn-secondary btn-xs ${selectMode || checkedHostIds.size > 0 ? 'active' : ''}`}
-                style={{ height: 34, whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: 5 }}
-                onClick={() => {
-                  if (selectMode || checkedHostIds.size > 0) {
-                    setSelectMode(false);
-                    setCheckedHostIds(new Set());
-                    setBatchTagsOpen(false);
-                    setBatchGovOpen(false);
-                    setBatchSshOpen(false);
-                  } else {
-                    setSelectMode(true);
-                  }
-                }}
-              >
-                <CheckSquare size={12} />
-                <span>{t('hosts.selectMode')}</span>
-              </button>
-              {selectedGroupObj && (
-                <>
-                  <button
-                    type="button"
-                    className="btn-primary btn-xs"
-                    style={{ height: 34, whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: 5 }}
-                    disabled={
-                      getGroupMemberHosts(hosts, groups, selectedGroupObj.id, includeSubgroups)
-                        .length === 0
-                    }
-                    onClick={() => handleConnectGroup(selectedGroupObj, 'grid', includeSubgroups)}
-                  >
-                    <Zap size={12} />
-                    <span>
-                      {t('hosts.quickConnectGroup')} (
-                      {
-                        getGroupMemberHosts(hosts, groups, selectedGroupObj.id, includeSubgroups)
-                          .length
-                      }
-                      )
-                    </span>
-                  </button>
-                  {onOpenInCluster && (
-                    <button
-                      type="button"
-                      className="btn-secondary btn-xs"
-                      style={{ height: 34, whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: 5 }}
-                      onClick={() => onOpenInCluster({ groupId: selectedGroupObj.id })}
-                    >
-                      <Play size={11} />
-                      <span>{t('hosts.openInCluster')}</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="btn-secondary btn-xs"
-                    style={{ height: 34, whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: 5 }}
-                    onClick={() =>
-                      setKnowledgeTarget({
-                        scopeType: 'group',
-                        scopeId: selectedGroupObj.id,
-                        label: selectedGroupObj.label,
-                      })
-                    }
-                  >
-                    <BookOpen size={12} />
-                    <span>{t('knowledge.btn')}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-secondary btn-xs"
-                    style={{ height: 34, whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: 5 }}
-                    onClick={() => openEditGroupModal(selectedGroupObj)}
-                  >
-                    <Edit3 size={12} />
-                    <span>
-                      {t('hosts.editGroup')}: {selectedGroupObj.label}
-                    </span>
-                  </button>
-                </>
-              )}
+          <div className="hosts-list-tools">
+            <div className="settings-search-box">
+              <Search size={14} strokeWidth={1.7} />
+              <input
+                type="search"
+                ref={searchInputRef}
+                value={search}
+                aria-label={t('hosts.searchPlaceholder')}
+                placeholder={t('hosts.searchPlaceholder')}
+                onChange={(e) => setSearch(e.target.value)}
+              />
+              {!search && <kbd className="ctx-kbd">⌘F</kbd>}
             </div>
-
-            <div className="tag-filter-row" style={{ alignItems: 'center' }}>
-              {(
-                [
-                  ['all', t('hosts.filterAll')],
-                  ['favorite', `★ ${t('hosts.filterFavorite')} (${favoriteHostCount})`],
-                  ['connected', `● ${t('hosts.filterConnected')} (${activeHostIdSet.size})`],
-                  ['prod', 'PROD'],
-                  ['staging', 'STAGING'],
-                  ['dev', 'DEV'],
-                ] as Array<[HostQuickFilter, string]>
-              ).map(([key, label]) => (
-                <button
-                  key={key}
-                  type="button"
-                  className={`tag-chip ${quickFilter === key ? 'active' : ''} ${key === 'prod' ? 'is-env-prod' : ''}`}
-                  onClick={() => setQuickFilter(quickFilter === key && key !== 'all' ? 'all' : key)}
-                >
-                  {label}
-                </button>
-              ))}
-              {selectedGroupObj && groupChildrenSet.has(selectedGroupObj.id) && (
-                <label className="checkbox-inline hosts-subgroups-toggle">
-                  <input
-                    type="checkbox"
-                    checked={includeSubgroups}
-                    onChange={(e) => setIncludeSubgroups(e.target.checked)}
-                  />
-                  <span>{t('hosts.includeSubgroups')}</span>
-                </label>
-              )}
-            </div>
-
-            {allTags.length > 0 && (
+            <button
+              className={`btn-ghost hosts-filter-toggle ${filtering ? 'is-active' : ''}`}
+              aria-label={t('hosts.filters')}
+              title={t('hosts.filters')}
+              {...toolButton('filters')}
+            >
+              <ListFilter size={15} />
+              <span>{t('hosts.filters')}</span>
+            </button>
+            <button
+              className="icon-btn"
+              aria-label={t('hosts.viewOptions')}
+              title={t('hosts.viewOptions')}
+              {...toolButton('view')}
+            >
+              <SlidersHorizontal size={15} />
+            </button>
+            <button
+              className="icon-btn"
+              title={t('hosts.toggleDetails')}
+              aria-label={t('hosts.toggleDetails')}
+              aria-expanded={detailsOpen}
+              onClick={() => setDetailsOpen(!detailsOpen)}
+            >
+              <PanelRight size={16} />
+            </button>
+            <Drawer
+              open={tool === 'filters'}
+              onClose={closeTool}
+              ariaLabel={t('hosts.filters')}
+              className="hosts-popover hosts-filters"
+              animated={false}
+              closeOnClickOutside
+            >
               <div className="tag-filter-row">
-                <button
-                  className={`tag-chip ${selectedTag === '' ? 'active' : ''}`}
-                  onClick={() => setSelectedTag('')}
-                >
-                  All
-                </button>
-                {allTags.map((tg) => (
+                {filterOptions.map(([key, label]) => (
                   <button
-                    key={tg}
-                    className={`tag-chip ${selectedTag === tg ? 'active' : ''}`}
-                    onClick={() => setSelectedTag(selectedTag === tg ? '' : tg)}
+                    key={key}
+                    className={`tag-chip ${quickFilter === key ? 'active' : ''}`}
+                    aria-pressed={quickFilter === key}
+                    onClick={() => setQuickFilter(quickFilter === key ? 'all' : key)}
                   >
-                    #{tg}
+                    {label}
                   </button>
                 ))}
               </div>
+              {(allTags.length > 0 || selectedTag) && (
+                <label>
+                  {t('hosts.filterTags')}
+                  <select className="ui-select" value={selectedTag} onChange={(e) => setSelectedTag(e.target.value)}>
+                    <option value="">{t('hosts.allTags')}</option>
+                    {allTags.map((tg) => <option key={tg} value={tg}>#{tg}</option>)}
+                  </select>
+                </label>
+              )}
+            </Drawer>
+            <Drawer
+              open={tool === 'view'}
+              onClose={closeTool}
+              ariaLabel={t('hosts.viewOptions')}
+              className="hosts-popover"
+              animated={false}
+              closeOnClickOutside
+            >
+              <label>
+                {t('hosts.sortBy')}
+                <select className="ui-select" value={sortMode} onChange={(e) => setSortMode(e.target.value as HostSortMode)}>
+                  <option value="favorite_recent">{t('hosts.sortFavoriteRecent')}</option>
+                  <option value="recent">{t('hosts.sortRecent')}</option>
+                  <option value="name">{t('hosts.sortName')}</option>
+                  <option value="env">{t('hosts.sortEnv')}</option>
+                  <option value="address">{t('hosts.sortAddress')}</option>
+                </select>
+              </label>
+              <div className="hosts-density-toggle" role="group" aria-label={t('hosts.viewOptions')}>
+                <button
+                  className="btn-ghost"
+                  aria-pressed={listDensity === 'list'}
+                  onClick={() => setListDensity('list')}
+                >
+                  <List size={14} /> {t('hosts.viewList')}
+                </button>
+                <button
+                  className="btn-ghost"
+                  aria-pressed={listDensity === 'cards'}
+                  onClick={() => setListDensity('cards')}
+                >
+                  <LayoutGrid size={14} /> {t('hosts.viewCards')}
+                </button>
+              </div>
+              <div className="context-menu-sep" />
+              <button
+                className="context-menu-item"
+                disabled={probingHosts || filteredHosts.length === 0}
+                onClick={() => { closeTool(); void handleProbeVisibleHosts(); }}
+              >
+                <Activity size={14} /> {probingHosts ? t('hosts.probing') : t('hosts.probeReachability')}
+              </button>
+              <button
+                className="context-menu-item"
+                aria-pressed={selecting}
+                onClick={() => {
+                  closeTool();
+                  if (selecting) clearSelection();
+                  else setSelectMode(true);
+                }}
+              >
+                <CheckSquare size={14} /> {t('hosts.selectMode')}
+              </button>
+            </Drawer>
+          </div>
+
+          <div className="hosts-list-content">
+            <div className="filter-bar">
+            {selectedGroupObj && groupChildrenSet.has(selectedGroupObj.id) && (
+              <label className="checkbox-inline hosts-subgroups-toggle">
+                <input
+                  type="checkbox"
+                  checked={includeSubgroups}
+                  onChange={(e) => setIncludeSubgroups(e.target.checked)}
+                />
+                <span>{t('hosts.includeSubgroups')}</span>
+              </label>
             )}
-            {(selectMode || checkedHostIds.size > 0) && (
+            {filtering && (
+              <div className="tag-filter-row">
+                {quickFilter !== 'all' && (
+                  <button className="tag-chip active" onClick={() => setQuickFilter('all')}>
+                    {filterOptions.find(([key]) => key === quickFilter)?.[1]} <X size={12} />
+                  </button>
+                )}
+                {selectedTag && (
+                  <button className="tag-chip active" onClick={() => setSelectedTag('')}>
+                    <span className="truncate">#{selectedTag}</span> <X size={12} />
+                  </button>
+                )}
+              </div>
+            )}
+            {selecting && (
               <div className="hosts-batch-bar">
                 <label className="checkbox-inline" style={{ fontSize: 12 }}>
                   <input
@@ -3197,6 +3578,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                     className="ui-select"
                     style={{ height: 26, fontSize: 12 }}
                     disabled={checkedHostIds.size === 0}
+                    aria-label={t('hosts.moveToGroup')}
                     value=""
                     onChange={(e) => {
                       const val = e.target.value;
@@ -3265,13 +3647,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   <button
                     type="button"
                     className="btn-ghost btn-xs"
-                    onClick={() => {
-                      setSelectMode(false);
-                      setCheckedHostIds(new Set());
-                      setBatchTagsOpen(false);
-                      setBatchGovOpen(false);
-                      setBatchSshOpen(false);
-                    }}
+                    onClick={clearSelection}
                   >
                     {t('sftp.clearSelection')}
                   </button>
@@ -3513,7 +3889,18 @@ export const HostsView: React.FC<HostsViewProps> = ({
           </div>
 
           {filteredHosts.length === 0 ? (
-            <div className="empty-state muted-text">{t('hosts.empty')}</div>
+            <div className="empty-state muted-text">
+              {hosts.length === 0 ? t('hosts.empty') : t('hosts.noMatches')}
+              {(filtering || search) && (
+                <button className="btn-ghost" onClick={() => {
+                  setSearch('');
+                  setQuickFilter('all');
+                  setSelectedTag('');
+                }}>
+                  {t('hosts.resetSearch')}
+                </button>
+              )}
+            </div>
           ) : (
             <VirtualizedFileList
               ref={hostListRef}
@@ -3574,11 +3961,12 @@ export const HostsView: React.FC<HostsViewProps> = ({
                         lastClickedHostIdRef.current = h.id;
                       }
                     }}
-                    onDoubleClick={() => {
-                      if (!selectMode) onConnectHost(h);
+                    onDoubleClick={(e) => {
+                      if (!selectMode && !(e.target as Element).closest('button, input')) onConnectHost(h);
                     }}
                     onKeyDown={(e) => {
                       if (e.target !== e.currentTarget || ignoreRowKey(e.nativeEvent)) return;
+                      if (document.querySelector('.modal-backdrop, .hosts-page [role="dialog"]')) return;
                       if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
                         e.preventDefault();
                         if (filteredHosts.length === 0) return;
@@ -3613,21 +4001,13 @@ export const HostsView: React.FC<HostsViewProps> = ({
                         void openEditHostModal(h);
                       }
                     }}
-                    onContextMenu={(e) => {
-                      e.preventDefault();
-                      setGroupContextMenu(null);
-                      setSelectedHostId(h.id);
-                      const menuW = 228;
-                      const menuH = 380;
-                      const x = Math.min(e.clientX, window.innerWidth - menuW - 8);
-                      const y = Math.min(e.clientY, window.innerHeight - menuH - 8);
-                      setContextMenu({ host: h, x: Math.max(8, x), y: Math.max(8, y) });
-                    }}
+                    onContextMenu={(e) => openHostMenu(h, e)}
                   >
                     <div className="host-row-main">
                       {(selectMode || checkedHostIds.size > 0) && (
                         <input
                           type="checkbox"
+                          aria-label={h.label}
                           checked={isChecked}
                           onClick={(e) => e.stopPropagation()}
                           onChange={() => toggleHostChecked(h.id)}
@@ -3637,6 +4017,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                       <button
                         type="button"
                         className="icon-btn btn-compact"
+                        aria-pressed={h.isFavorite}
                         title={h.isFavorite ? t('hosts.unfavorite') : t('hosts.favoritePin')}
                         onClick={(e) => {
                           e.stopPropagation();
@@ -3644,51 +4025,14 @@ export const HostsView: React.FC<HostsViewProps> = ({
                         }}
                       >
                         <Star
-                          size={12}
+                          size={14}
                           fill={h.isFavorite ? 'currentColor' : 'none'}
                           style={{ color: h.isFavorite ? 'var(--ui-warn)' : 'var(--ui-text-muted)' }}
                         />
                       </button>
-                      <span className={`env-dot env-dot-${env}`} />
                       <div className="host-row-text">
                         <div className="host-row-title">
-                          <strong className="truncate">{h.label}</strong>
-                          {liveSessions.length > 0 && (
-                            <button
-                              type="button"
-                              className="host-live-pill"
-                              title={t('hosts.focusActiveSession')}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onFocusSession?.(liveSessions[0].sessionId);
-                              }}
-                            >
-                              ● {t('hosts.activeSessionsBadge')}
-                              {liveSessions.length > 1 ? ` ×${liveSessions.length}` : ''}
-                            </button>
-                          )}
-                          {probe && (
-                            <span
-                              className={`host-probe-pill ${
-                                probe.reachable
-                                  ? (probe.latencyMs ?? 0) > 150
-                                    ? 'is-slow'
-                                    : 'is-ok'
-                                  : 'is-fail'
-                              }`}
-                              title={[
-                                probe.via ? `via ${probe.via}` : '',
-                                probe.sshBanner ?? '',
-                                probe.error ?? '',
-                              ]
-                                .filter(Boolean)
-                                .join(' · ')}
-                            >
-                              {probe.reachable ? `${probe.latencyMs ?? 1}ms` : '✕'}
-                            </span>
-                          )}
-                          {env === 'prod' && <span className="tab-prod-badge">PROD</span>}
-                          {h.owner && <span className="mini-tag">{h.owner}</span>}
+                          <strong className="truncate" title={h.label}>{h.label}</strong>
                           {h.effectiveProtectionMode === 'strict_readonly' && (
                             <span className="protection-pill is-strict">
                               {t('protect.badgeStrict')}
@@ -3699,6 +4043,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                               {t('protect.badgeGuarded')}
                             </span>
                           )}
+                          {h.owner && <span className="mini-tag">{h.owner}</span>}
                           {(selectedGroupId === 'ALL' || includeSubgroups) &&
                             h.groupId &&
                             h.groupId !== selectedGroupId &&
@@ -3706,7 +4051,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                               <span className="mini-tag">{groupMap.get(h.groupId)}</span>
                             )}
                           {chain && (
-                            <span className="mini-tag">Jump ×{chain.hopHostIds.length}</span>
+                            <span className="mini-tag">{t('hosts.rowJump')} ×{chain.hopHostIds.length}</span>
                           )}
                           {h.sshConfig.proxy && (
                             <span className="mini-tag">{h.sshConfig.proxy.proxyType}</span>
@@ -3721,476 +4066,91 @@ export const HostsView: React.FC<HostsViewProps> = ({
                         </div>
                       </div>
                     </div>
+                    {liveSessions.length > 0 && (
+                      <button
+                        type="button"
+                        className="host-live-pill"
+                        aria-label={t('hosts.focusActiveSession')}
+                        title={t('hosts.focusActiveSession')}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onFocusSession?.(liveSessions[0].sessionId);
+                        }}
+                      >
+                        <span className="status-dot status-running" />
+                        <span className="host-live-text">{t('hosts.activeSessionsBadge')}</span>
+                        {liveSessions.length > 1 ? ` ×${liveSessions.length}` : ''}
+                      </button>
+                    )}
+                    {probe && (
+                      <span
+                        className={`host-probe-pill ${
+                          probe.reachable
+                            ? (probe.latencyMs ?? 0) > 150
+                              ? 'is-slow'
+                              : 'is-ok'
+                            : 'is-fail'
+                        }`}
+                        title={[
+                          probe.via ? `via ${probe.via}` : '',
+                          probe.sshBanner ?? '',
+                          probe.error ?? '',
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
+                      >
+                        {probe.reachable ? `${probe.latencyMs ?? 1}ms` : '✕'}
+                      </span>
+                    )}
+                    <span className={`host-env-label is-${env}`}>
+                      {env === 'unknown' ? t('hosts.rowUnknown') : env.toUpperCase()}
+                    </span>
                     <div className="host-row-hover-actions">
                       <button
                         type="button"
-                        className="btn-primary btn-xs"
+                        className="btn-ghost btn-xs host-row-connect"
+                        title={t('hosts.connect')}
+                        aria-label={`${t('hosts.connect')} · ${h.label}`}
                         onClick={(e) => {
                           e.stopPropagation();
                           onConnectHost(h);
                         }}
                       >
-                        {t('hosts.connect')}
+                        <Terminal size={14} />
+                        <span>{t('hosts.connect')}</span>
                       </button>
-                      {onOpenHostInSplit && (
-                        <button
-                          type="button"
-                          className="btn-secondary btn-xs"
-                          title={t('hosts.openInSplitRight')}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onOpenHostInSplit(h, 'horizontal');
-                          }}
-                        >
-                          <Columns2 size={11} />
-                        </button>
-                      )}
                       <button
                         type="button"
-                        className="btn-secondary btn-xs"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onOpenSftpHost(h);
-                        }}
+                        className="icon-btn btn-compact"
+                        title={t('hosts.rowMore')}
+                        aria-label={`${t('hosts.rowMore')} · ${h.label}`}
+                        aria-haspopup="dialog"
+                        aria-expanded={contextMenu?.host.id === h.id}
+                        onClick={(e) => openHostMenu(h, e)}
                       >
-                        {t('hosts.openSftp')}
+                        <Ellipsis size={15} />
                       </button>
-                      {onOpenTmuxHost && (
-                        <button
-                          type="button"
-                          className="btn-secondary btn-xs"
-                          title={t('tmux.drawerTooltip')}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onOpenTmuxHost(h);
-                          }}
-                        >
-                          tmux
-                        </button>
-                      )}
                     </div>
                   </div>
                 );
               }}
             />
           )}
+          </div>
         </div>
 
-        <aside className="hosts-inspector">
-          {!selectedHost ? (
-            <div className="muted-text" style={{ padding: 12 }}>
-              {t('hosts.empty')}
-            </div>
-          ) : (
-            <>
-              <div className="info-kv">
-                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-                  <span className={`env-dot env-dot-${inferHostEnv(selectedHost)}`} />
-                  <strong style={{ fontSize: 14 }}>{selectedHost.label}</strong>
-                </div>
-                {selectedHost.groupId && groupMap.get(selectedHost.groupId) && (
-                  <span className="mini-tag">{groupMap.get(selectedHost.groupId)}</span>
-                )}
-              </div>
-
-              <div className="inspector-primary-actions">
-                <button
-                  type="button"
-                  className="btn-primary"
-                  style={{ flex: 1, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}
-                  onClick={() => onConnectHost(selectedHost)}
-                >
-                  <Terminal size={13} />
-                  <span>{t('hosts.connect')}</span>
-                </button>
-                {onConnectMoshHost && (selectedHost.sshConfig.mosh?.enabled || moshAvail?.available) && (
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    title={moshAvail?.available ? `Mosh (${moshAvail.binaryPath})` : t('mosh.notInstalled')}
-                    style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
-                    onClick={() => onConnectMoshHost(selectedHost)}
-                  >
-                    <Wifi size={13} />
-                    <span>Mosh</span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
-                  onClick={() => onOpenSftpHost(selectedHost)}
-                >
-                  <FolderOpen size={13} />
-                  <span>SFTP</span>
-                </button>
-                {onOpenTmuxHost && (
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
-                    title={t('tmux.drawerTooltip')}
-                    onClick={() => onOpenTmuxHost(selectedHost)}
-                  >
-                    <Layers size={13} />
-                    <span>tmux</span>
-                  </button>
-                )}
-              </div>
-
-              {(activeSessionsByHost.get(selectedHost.id)?.length ?? 0) > 0 && (
-                <button
-                  type="button"
-                  className="btn-secondary btn-xs hosts-inspector-live-btn"
-                  onClick={() => {
-                    const first = activeSessionsByHost.get(selectedHost.id)?.[0];
-                    if (first) onFocusSession?.(first.sessionId);
-                  }}
-                >
-                  <span>● {t('hosts.focusActiveSession')}</span>
-                  <span className="mono-xs muted-text">
-                    ({activeSessionsByHost.get(selectedHost.id)?.length})
-                  </span>
-                </button>
-              )}
-
-              <div className="inspector-quick-tools">
-                {onOpenHostInSplit && (
-                  <>
-                    <button
-                      type="button"
-                      className="btn-ghost btn-xs"
-                      title={t('hosts.openInSplitRight')}
-                      onClick={() => onOpenHostInSplit(selectedHost, 'horizontal')}
-                    >
-                      <Columns2 size={11} />
-                      <span>Split →</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-ghost btn-xs"
-                      title={t('hosts.openInSplitDown')}
-                      onClick={() => onOpenHostInSplit(selectedHost, 'vertical')}
-                    >
-                      <Rows2 size={11} />
-                      <span>Split ↓</span>
-                    </button>
-                  </>
-                )}
-                <button
-                  type="button"
-                  className="btn-ghost btn-xs"
-                  disabled={inspectorTesting}
-                  onClick={() => void handleTestInspectorHost(selectedHost)}
-                >
-                  <Activity size={11} />
-                  <span>
-                    {inspectorTesting ? t('hosts.testingConnection') : t('hosts.testConnection')}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  className="btn-ghost btn-xs"
-                  onClick={() => void handleCopyHostEndpoint(selectedHost)}
-                >
-                  <Copy size={11} />
-                  <span>{t('hosts.copyEndpoint')}</span>
-                </button>
-                <button
-                  type="button"
-                  className="btn-ghost btn-xs"
-                  onClick={() => void handleCopyHostSshCommand(selectedHost)}
-                >
-                  <Terminal size={11} />
-                  <span>{t('hosts.copySshCommand')}</span>
-                </button>
-              </div>
-
-              {inspectorTestResult && inspectorTestResult.hostId === selectedHost.id && (
-                <div
-                  className={inspectorTestResult.result.ok ? 'ok-box mono-xs' : 'err-box mono-xs'}
-                  style={{ padding: '6px 9px', wordBreak: 'break-word' }}
-                >
-                  {inspectorTestResult.result.ok ? '✓ ' : '✕ '}
-                  {inspectorTestResult.result.detail}
-                </div>
-              )}
-
-              {(() => {
-                const chainId = inspectorConfig?.hostChainId ?? selectedHost.sshConfig.hostChainId;
-                const chain = chainId ? chainMap.get(chainId) : undefined;
-                const hops = chain
-                  ? chain.hopHostIds.map((id) => hostMap.get(id)?.label ?? id.slice(0, 8))
-                  : [];
-                const nodes = ['Local', ...hops, selectedHost.label];
-                return (
-                  <div className="info-card">
-                    <div className="sidebar-group-title" style={{ padding: 0 }}>
-                      <GitBranch size={11} style={{ verticalAlign: -1, marginRight: 4 }} />
-                      Topology
-                    </div>
-                    <div className="hop-topology">
-                      {nodes.map((node, idx) => (
-                        <React.Fragment key={`${node}-${idx}`}>
-                          {idx > 0 && <span className="muted-text">→</span>}
-                          <span className="hop-pill">{node}</span>
-                        </React.Fragment>
-                      ))}
-                    </div>
-                  </div>
-                );
-              })()}
-
-                {(selectedHost.owner || selectedHost.purpose || selectedHost.notes) && (
-                  <div className="info-card">
-                    <div className="sidebar-group-title" style={{ padding: 0 }}>
-                      {t('hosts.assetSection')}
-                    </div>
-                    {selectedHost.owner && (
-                      <div className="info-kv">
-                        <span className="muted-text">{t('hosts.owner')}</span>
-                        <span>{selectedHost.owner}</span>
-                      </div>
-                    )}
-                    {selectedHost.purpose && (
-                      <div className="info-kv">
-                        <span className="muted-text">{t('hosts.purpose')}</span>
-                        <span>{selectedHost.purpose}</span>
-                      </div>
-                    )}
-                    {selectedHost.notes && (
-                      <div
-                        className="mono-xs"
-                        style={{
-                          whiteSpace: 'pre-wrap',
-                          marginTop: 6,
-                          padding: '6px 8px',
-                          background: 'var(--ui-surface)',
-                          borderRadius: 6,
-                          border: '1px solid var(--ui-border)',
-                        }}
-                      >
-                        {selectedHost.notes}
-                      </div>
-                    )}
-                  </div>
-                )}
-
-              <div className="info-card">
-                <div className="sidebar-group-title" style={{ padding: 0 }}>
-                  Resolved Config
-                </div>
-                <div className="info-kv">
-                  <span className="muted-text">{t('env.label')}</span>
-                  <code className={inferHostEnv(selectedHost) === 'prod' ? 'text-danger' : ''}>
-                    {inferHostEnv(selectedHost).toUpperCase()}
-                    {inspectorConfig?.fieldSources.environment
-                      ? ` (${inspectorConfig.fieldSources.environment})`
-                      : ''}
-                  </code>
-                </div>
-                <div className="info-kv">
-                  <span className="muted-text">{t('protect.label')}</span>
-                  <code
-                    className={
-                      (selectedHost.effectiveProtectionMode ?? 'standard') === 'strict_readonly'
-                        ? 'text-danger'
-                        : ''
-                    }
-                  >
-                    {(selectedHost.effectiveProtectionMode ?? 'standard') === 'strict_readonly'
-                      ? t('protect.badgeStrict')
-                      : (selectedHost.effectiveProtectionMode ?? 'standard') === 'guarded'
-                        ? t('protect.badgeGuarded')
-                        : t('protect.standard')}
-                    {inspectorConfig?.fieldSources.protectionMode
-                      ? ` (${inspectorConfig.fieldSources.protectionMode})`
-                      : ''}
-                  </code>
-                </div>
-                <div className="info-kv">
-                  <span className="muted-text">Address</span>
-                  <code
-                    title={`${(inspectorConfig?.username ?? selectedHost.sshConfig.username) ? `${inspectorConfig?.username ?? selectedHost.sshConfig.username}@` : ''}${selectedHost.address}:${selectedHost.port}`}
-                  >
-                    {(inspectorConfig?.username ?? selectedHost.sshConfig.username)
-                      ? `${inspectorConfig?.username ?? selectedHost.sshConfig.username}@`
-                      : ''}
-                    {selectedHost.address}:{selectedHost.port}
-                  </code>
-                </div>
-                {inspectorConfig && (
-                  <>
-                    {inspectorConfig.hasPassword && (
-                      <div className="info-kv">
-                        <span className="muted-text">{t('keychain.password')}</span>
-                        <code
-                          className="text-ok"
-                          title={`Password (${inspectorConfig.fieldSources.password ?? 'set'})`}
-                        >
-                          ••••••
-                          {inspectorConfig.fieldSources.password
-                            ? ` (${inspectorConfig.fieldSources.password})`
-                            : ''}
-                        </code>
-                      </div>
-                    )}
-                    {inspectorConfig.sshKeyId && (
-                      <div className="info-kv">
-                        <span className="muted-text">{t('hosts.sshKey')}</span>
-                        <code
-                          title={`${keyMap.get(inspectorConfig.sshKeyId)?.label ?? inspectorConfig.sshKeyId}${inspectorConfig.fieldSources.sshKeyId ? ` (${inspectorConfig.fieldSources.sshKeyId})` : ''}`}
-                        >
-                          {keyMap.get(inspectorConfig.sshKeyId)?.label ?? inspectorConfig.sshKeyId.slice(0, 8)}
-                          {inspectorConfig.fieldSources.sshKeyId
-                            ? ` (${inspectorConfig.fieldSources.sshKeyId})`
-                            : ''}
-                        </code>
-                      </div>
-                    )}
-                    {inspectorConfig.identityId && (
-                      <div className="info-kv">
-                        <span className="muted-text">{t('hosts.identity')}</span>
-                        <code>
-                          {identMap.get(inspectorConfig.identityId)?.label ?? inspectorConfig.identityId.slice(0, 8)}
-                        </code>
-                      </div>
-                    )}
-                    <div className="info-kv">
-                      <span className="muted-text">Strict HostKey</span>
-                      <code className={inspectorConfig.strictHostKeyChecking ? 'text-ok' : ''}>
-                        {inspectorConfig.strictHostKeyChecking ? 'Strict' : 'Ask'}
-                      </code>
-                    </div>
-                    <div className="info-kv">
-                      <span className="muted-text">Keepalive</span>
-                      <code>{inspectorConfig.keepaliveIntervalSecs}s</code>
-                    </div>
-                    <div className="info-kv">
-                      <span className="muted-text">Auto Reconnect</span>
-                      <code>{inspectorConfig.autoReconnect ? 'ON' : 'OFF'}</code>
-                    </div>
-                    <div className="info-kv">
-                      <span className="muted-text">SSH Multiplexing</span>
-                      <code>{inspectorConfig.multiplexingEnabled === false ? 'OFF' : 'ON'}</code>
-                    </div>
-                    {inspectorConfig.identityAgent && (
-                      <div className="info-kv">
-                        <span className="muted-text">SSH Agent</span>
-                        <code>{inspectorConfig.identityAgent}</code>
-                      </div>
-                    )}
-                    {inspectorConfig.mosh?.enabled && (
-                      <div className="info-kv">
-                        <span className="muted-text">Mosh</span>
-                        <code className="text-ok">
-                          {inspectorConfig.mosh.predictMode ?? 'adaptive'}
-                          {inspectorConfig.mosh.portRange ? ` (${inspectorConfig.mosh.portRange})` : ''}
-                        </code>
-                      </div>
-                    )}
-                    {inspectorConfig.tmux &&
-                      (inspectorConfig.tmux.autoAttachMode !== 'off' ||
-                        inspectorConfig.tmux.defaultSessionName ||
-                        inspectorConfig.tmux.socketName ||
-                        inspectorConfig.tmux.binaryPath) && (
-                        <div className="info-kv">
-                          <span className="muted-text">tmux</span>
-                          <code>
-                            {inspectorConfig.tmux.autoAttachMode ?? 'off'}
-                            {inspectorConfig.tmux.defaultSessionName
-                              ? ` · ${inspectorConfig.tmux.defaultSessionName}`
-                              : ''}
-                            {inspectorConfig.tmux.socketName
-                              ? ` (-L ${inspectorConfig.tmux.socketName})`
-                              : ''}
-                          </code>
-                        </div>
-                      )}
-                    {inspectorConfig.proxyCommand && (
-                      <div className="info-kv">
-                        <span className="muted-text">ProxyCommand</span>
-                        <code title={inspectorConfig.proxyCommand}>{inspectorConfig.proxyCommand}</code>
-                      </div>
-                    )}
-                    {inspectorConfig.hostKeyAlias && (
-                      <div className="info-kv">
-                        <span className="muted-text">HostKey Alias</span>
-                        <code title={inspectorConfig.hostKeyAlias}>{inspectorConfig.hostKeyAlias}</code>
-                      </div>
-                    )}
-                    {inspectorConfig.charset && (
-                      <div className="info-kv">
-                        <span className="muted-text">{t('hosts.charset')}</span>
-                        <code>{inspectorConfig.charset}</code>
-                      </div>
-                    )}
-                    {inspectorConfig.envVariables && inspectorConfig.envVariables.length > 0 && (
-                      <div className="info-kv">
-                        <span className="muted-text">Env Vars</span>
-                        <code
-                          title={inspectorConfig.envVariables.map(([k, v]) => `${k}=${v}`).join('\n')}
-                        >
-                          {inspectorConfig.envVariables.map(([k]) => k).join(', ')}
-                        </code>
-                      </div>
-                    )}
-                  </>
-                )}
-                {selectedHost.tags.length > 0 && (
-                  <div className="entity-tags" style={{ marginTop: 4 }}>
-                    {selectedHost.tags.map((tg) => (
-                      <span key={tg} className="mini-tag">
-                        #{tg}
-                      </span>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              <div className="inspector-secondary-actions">
-                <button
-                  type="button"
-                  className="btn-secondary btn-xs"
-                  onClick={() =>
-                    setKnowledgeTarget({
-                      scopeType: 'host',
-                      scopeId: selectedHost.id,
-                      label: selectedHost.label,
-                    })
-                  }
-                >
-                  <BookOpen size={12} style={{ verticalAlign: -2, marginRight: 4 }} />
-                  {t('knowledge.btn')}
-                </button>
-                <button
-                  type="button"
-                  className="btn-secondary btn-xs"
-                  onClick={() => void openEditHostModal(selectedHost)}
-                >
-                  <Edit3 size={12} style={{ verticalAlign: -2, marginRight: 4 }} />
-                  {t('hosts.edit')}
-                </button>
-                <button
-                  type="button"
-                  className="btn-ghost btn-xs"
-                  onClick={() => void openEditHostModal(selectedHost, true)}
-                >
-                  <Copy size={12} style={{ verticalAlign: -2, marginRight: 4 }} />
-                  {t('hosts.duplicate')}
-                </button>
-                <button
-                  type="button"
-                  className="btn-ghost btn-xs text-danger"
-                  onClick={() => setDeleteConfirmTarget({ kind: 'host', host: selectedHost })}
-                >
-                  <Trash2 size={12} style={{ verticalAlign: -2, marginRight: 4 }} />
-                  {t('hosts.delete')}
-                </button>
-              </div>
-            </>
-          )}
-        </aside>
+        {compact ? (
+          <Dialog
+            open={detailsOpen}
+            onClose={() => { setContextMenu(null); setDetailsOpen(false); }}
+            animated={false}
+            ariaLabel={t('hosts.toggleDetails')}
+            backdropClassName="hosts-details-backdrop"
+            cardClassName="hosts-details-card"
+          >
+            {inspector}
+          </Dialog>
+        ) : inspector}
       </div>
         </>
       )}
@@ -5884,11 +5844,15 @@ export const HostsView: React.FC<HostsViewProps> = ({
           onClose={() => setContextMenu(null)}
           modal={false}
           closeOnClickOutside
-          autoFocus={false}
-          restoreFocus={false}
+          autoFocus={retainedContextMenu.keyboard}
+          restoreFocus={retainedContextMenu.keyboard}
           ariaLabel={retainedContextMenu.host.label}
           className="context-menu-popover anim-popover"
-          style={{ left: retainedContextMenu.x, top: retainedContextMenu.y }}
+          style={{
+            left: retainedContextMenu.x,
+            top: retainedContextMenu.y,
+            maxHeight: `calc(100vh - ${retainedContextMenu.y + 8}px)`,
+          }}
         >
           {(activeSessionsByHost.get(retainedContextMenu.host.id)?.length ?? 0) > 0 && (
             <button
@@ -5975,6 +5939,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
           <button
             type="button"
             className="context-menu-item"
+            disabled={testingHostId !== null}
             onClick={() => {
               const target = retainedContextMenu.host;
               setContextMenu(null);
@@ -5982,7 +5947,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
             }}
           >
             <Activity size={13} />
-            <span>{t('hosts.testConnection')}</span>
+            <span>{testingHostId ? t('hosts.testingConnection') : t('hosts.testConnection')}</span>
           </button>
           <button
             type="button"
@@ -6089,11 +6054,15 @@ export const HostsView: React.FC<HostsViewProps> = ({
             onClose={() => setGroupContextMenu(null)}
             modal={false}
             closeOnClickOutside
-            autoFocus={false}
-            restoreFocus={false}
+            autoFocus={retainedGroupContextMenu.keyboard}
+            restoreFocus={retainedGroupContextMenu.keyboard}
             ariaLabel={g.label}
             className="context-menu-popover context-menu-group-popover anim-popover"
-            style={{ left: retainedGroupContextMenu.x, top: retainedGroupContextMenu.y }}
+            style={{
+              left: retainedGroupContextMenu.x,
+              top: retainedGroupContextMenu.y,
+              maxHeight: `calc(100vh - ${retainedGroupContextMenu.y + 8}px)`,
+            }}
           >
             <button
               type="button"
@@ -6187,7 +6156,6 @@ export const HostsView: React.FC<HostsViewProps> = ({
               <button
                 type="button"
                 className="context-menu-item"
-                disabled={memberCount === 0}
                 onClick={() => {
                   setGroupContextMenu(null);
                   onOpenInCluster({ groupId: g.id });

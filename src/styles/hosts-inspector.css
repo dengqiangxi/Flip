@@ -1,0 +1,149 @@
+.hosts-inspector {
+  padding: 18px 15px 12px;
+  gap: 0;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.hosts-inspector > * {
+  flex-shrink: 0;
+}
+
+.inspector-identity {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 7px;
+}
+
+.inspector-identity h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: -0.2px;
+}
+
+.inspector-identity code {
+  flex-basis: 100%;
+  font: 11.5px/1.5 var(--font-mono);
+  color: var(--ui-text-muted);
+  user-select: text;
+}
+
+.inspector-protection {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 15px 0 13px;
+}
+
+.hosts-inspector .inspector-primary-actions {
+  gap: 4px;
+}
+
+.inspector-primary-actions button,
+.inspector-secondary-actions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 4px;
+  font-size: 12px;
+  white-space: nowrap;
+  min-height: 29px;
+}
+
+.inspector-primary-actions button {
+  flex: 1;
+  border-color: var(--ui-border);
+}
+
+.inspector-primary-actions .btn-primary {
+  flex: 1.55;
+  border-color: transparent;
+}
+
+.inspector-primary-actions .inspector-more {
+  flex: 0 0 29px;
+}
+
+.inspector-primary-actions:has(:nth-child(5)) .btn-primary svg {
+  display: none;
+}
+
+.hosts-inspector > [role='status'] {
+  margin-top: 10px;
+  padding: 6px 8px;
+}
+
+.inspector-overview {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 11px;
+  margin: 18px 0 10px;
+  padding: 16px 0;
+  border-block: 1px solid var(--ui-border);
+  line-height: 1.4;
+}
+
+.inspector-overview dt,
+.hosts-inspector summary {
+  color: var(--ui-text-muted);
+}
+
+.inspector-overview dd {
+  margin: 0;
+  text-align: right;
+}
+
+.inspector-session {
+  background: none;
+  border: 0;
+  padding: 0;
+  color: var(--ui-ok);
+  font: inherit;
+  cursor: pointer;
+}
+
+.inspector-session:hover {
+  text-decoration: underline;
+}
+
+.hosts-inspector summary {
+  padding: 7px 0;
+  cursor: pointer;
+}
+
+.hosts-inspector summary:hover,
+.hosts-inspector details[open] summary {
+  color: var(--ui-text);
+}
+
+.hosts-inspector details > :not(summary) {
+  margin: 5px 0 10px;
+}
+
+.hosts-inspector details .info-kv {
+  align-items: baseline;
+}
+
+.hosts-inspector details .info-kv > :last-child {
+  flex-shrink: 1;
+  white-space: normal;
+  text-align: right;
+}
+
+.inspector-notes {
+  white-space: pre-wrap;
+}
+
+.hosts-inspector .inspector-secondary-actions {
+  margin-top: auto;
+  padding-top: 16px;
+  gap: 2px;
+  justify-content: space-between;
+}
+
+.inspector-secondary-actions .text-danger:hover {
+  color: var(--ui-danger);
+}

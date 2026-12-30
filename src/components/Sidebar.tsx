@@ -157,8 +157,14 @@ const SidebarInner: React.FC<SidebarProps> = ({
     setRailTip(null);
   };
 
+  const hostMarker = (env: EnvTag) => activeSection === 'hosts' ? (
+    <span className={`host-env-label is-${env}`}>
+      {env === 'unknown' ? t('hosts.rowUnknown') : env.toUpperCase()}
+    </span>
+  ) : <span className={`env-dot env-dot-${env}`} />;
+
   return (
-    <aside className={`sidebar ${collapsed ? 'is-minimal' : ''}`} onMouseLeave={hideRailTip}>
+    <aside className={`sidebar ${collapsed ? 'is-minimal' : ''}`} data-section={activeSection} onMouseLeave={hideRailTip}>
       <div className="sidebar-top-row" data-tauri-drag-region>
         {!collapsed && (
           <>
@@ -302,7 +308,7 @@ const SidebarInner: React.FC<SidebarProps> = ({
                     title={`${host.label} (${host.address}:${host.port})${host.purpose ? ` · ${host.purpose}` : ''}`}
                     onClick={() => onQuickConnectHost(host)}
                   >
-                    <span className={`env-dot env-dot-${env}`} />
+                    {hostMarker(env)}
                     <span className="sidebar-quick-host-label">{host.label}</span>
                     <Star
                       size={10}
@@ -328,7 +334,7 @@ const SidebarInner: React.FC<SidebarProps> = ({
                   title={`${host.label} (${host.address}:${host.port})`}
                   onClick={() => onQuickConnectHost(host)}
                 >
-                  <span className={`env-dot env-dot-${env}`} />
+                  {hostMarker(env)}
                   <span className="sidebar-quick-host-label">{host.label}</span>
                   <span className="nav-count">{host.port}</span>
                 </button>
