@@ -1,0 +1,174 @@
+.resources-page .workbench-body[hidden] {
+  display: none;
+}
+
+.resources-page .workbench-body {
+  container: resources / inline-size;
+  overflow-wrap: anywhere;
+  scroll-padding-top: 62px;
+}
+
+.resources-page .workbench-body > * {
+  flex-shrink: 0;
+}
+
+.resources-page .workbench-tools {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  background: var(--term-bg);
+  box-shadow: 0 -16px var(--term-bg), 0 10px var(--term-bg);
+}
+
+.resource-count {
+  margin-left: auto;
+  font: 11.5px var(--font-mono);
+  color: var(--ui-text-muted);
+}
+
+.resource-folder {
+  max-width: min(230px, 42%);
+  height: 33px;
+  font-size: 12px;
+}
+
+.resource-hint,
+.resource-agents,
+.resource-agents > *,
+.resource-auto,
+.resource-state {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ui-text-muted);
+}
+
+.resource-hint svg { flex-shrink: 0; }
+.resource-agents { flex-wrap: wrap; gap: 8px 18px; }
+.resource-agents strong { color: var(--ui-text); font-weight: 550; }
+
+.resources-page .entity-grid {
+  gap: 0;
+}
+
+.resources-page .entity-card {
+  padding: 13px 8px;
+  border-radius: var(--radius-sm);
+  box-shadow: none;
+  background: transparent;
+  border: 0;
+  gap: 12px;
+}
+
+.resources-page .entity-card + .entity-card {
+  border-top: 1px solid var(--ui-border);
+}
+
+.resources-page .entity-card:is(:hover, :focus-within) {
+  background: var(--ui-hover);
+}
+
+.resources-page .entity-card-main {
+  gap: 5px;
+}
+
+.resources-page .entity-card-title strong {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.resources-page .entity-card-title :is(.mini-tag, .pill-badge, .tag-pill) {
+  background: var(--ui-hover);
+  border: 0;
+  padding: 2px 5px;
+  line-height: 1.35;
+  white-space: normal;
+}
+
+.resources-page .entity-card-title .text-danger {
+  background: color-mix(in srgb, var(--ui-danger) 10%, transparent);
+  color: var(--ui-danger);
+  font-weight: 600;
+}
+
+.resources-page .entity-card-actions {
+  gap: 4px;
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+
+.resources-page .entity-card-actions button:not(.ui-switch) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 5px 7px;
+  min-height: 28px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.resources-page .entity-card-actions .resource-action {
+  color: var(--ui-accent);
+  font-weight: 600;
+}
+
+.resources-page .entity-card-main .mono-xs,
+.resources-page .entity-card-main .snippet-preview {
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.resources-page .entity-card-main .snippet-preview {
+  background: transparent;
+  color: var(--ui-text-muted);
+  border: none;
+  padding: 0;
+  margin: 0;
+}
+
+.resources-page .workbench-body > .empty-state {
+  background: transparent;
+  border: 0;
+  padding: 40px 16px;
+}
+
+.resources-page .workbench-body > :is(.pf-discovery-panel, .info-card) {
+  padding: 0;
+  margin-top: 0 !important;
+  box-shadow: none;
+  border: 0;
+  background: transparent;
+}
+
+.resources-page .pf-session-picker { max-width: 100%; flex-wrap: wrap; }
+.resources-page .pf-session-picker select { max-width: 100%; }
+.resources-page .pf-discovery-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.resources-page .pf-socks-auth-row { flex-wrap: wrap; }
+.resources-page .pf-socks-auth-row input { min-width: 0; flex: 1 1 180px; }
+.resources-page .pf-socks-auth-row input::placeholder { color: var(--ui-text-muted); }
+.resources-page .hop-pill { border: 0; padding: 1px 0; background: transparent; }
+.resource-state.is-running { color: var(--ui-ok); }
+.resource-state.is-error { color: var(--ui-danger); }
+.resource-state.is-starting { color: var(--ui-warn); }
+.resource-state .status-dot { background: currentColor; }
+.resource-auto { margin-right: 8px; }
+
+@container resources (max-width: 730px) {
+  .resources-page .entity-card:has(.resource-action, .resource-auto, .entity-card-actions > :nth-child(3)) {
+    align-items: stretch;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .resources-page .entity-card-actions {
+    justify-content: flex-end;
+  }
+
+  .resource-auto { margin-right: auto; }
+}

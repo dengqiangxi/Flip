@@ -163,7 +163,7 @@ function parseEnvLines(raw: string): Array<[string, string]> {
   }
   return out;
 }
-import { InlineBanner, Segmented, SettingRow, Switch } from './ui/Controls';
+import { EnvironmentBadge, InlineBanner, Segmented, SettingRow, Switch } from './ui/Controls';
 
 interface HostsViewProps {
   hosts: HostRecord[];
@@ -2282,9 +2282,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
         <>
           <header className="inspector-identity">
             <h3>{selectedHost.label}</h3>
-            <span className={`host-env-label is-${detailEnv}`}>
-              {detailEnv === 'unknown' ? t('hosts.rowUnknown') : detailEnv.toUpperCase()}
-            </span>
+            <EnvironmentBadge env={detailEnv} t={t} />
             <code>
               {detailUser ? `${detailUser}@` : ''}
               {selectedHost.address}:{detailConfig?.port ?? selectedHost.port}
@@ -3292,9 +3290,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                   <span className="tree-group-name">
                     <span className="truncate">{g.label}</span>
                     {g.effectiveEnvironment && g.effectiveEnvironment !== 'unknown' && (
-                      <span className={`host-env-label is-${g.effectiveEnvironment}`}>
-                        {g.effectiveEnvironment.toUpperCase()}
-                      </span>
+                      <EnvironmentBadge env={g.effectiveEnvironment} t={t} />
                     )}
                     {g.effectiveProtectionMode && g.effectiveProtectionMode !== 'standard' && (
                       <span
@@ -4102,9 +4098,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
                         {probe.reachable ? `${probe.latencyMs ?? 1}ms` : '✕'}
                       </span>
                     )}
-                    <span className={`host-env-label is-${env}`}>
-                      {env === 'unknown' ? t('hosts.rowUnknown') : env.toUpperCase()}
-                    </span>
+                    <EnvironmentBadge env={env} t={t} />
                     <div className="host-row-hover-actions">
                       <button
                         type="button"

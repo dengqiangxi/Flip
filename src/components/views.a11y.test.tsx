@@ -317,28 +317,44 @@ describe('Core workspace views axe-core accessibility (button-name, select-name,
     'lenses',
   ];
 
+  const renderSettings = (tab: SettingsTab) => render(
+    <SettingsModal
+      open={true}
+      initialTab={tab}
+      settings={TEST_SETTINGS}
+      themes={[TEST_THEME]}
+      hosts={TEST_HOSTS}
+      vault={TEST_VAULT}
+      dataDir="/tmp/flip"
+      defaultShell="/bin/zsh"
+      availableShells={['/bin/zsh', '/bin/bash']}
+      t={t}
+      onClose={vi.fn()}
+      onSaveSettings={vi.fn().mockResolvedValue(undefined)}
+      onVaultUpdated={vi.fn()}
+      onThemesReloaded={vi.fn().mockResolvedValue(undefined)}
+      onDataImported={vi.fn().mockResolvedValue(undefined)}
+    />,
+  );
+
+  it('keeps the current settings section identified when filtering and clearing navigation', () => {
+    const ui = renderSettings('terminal');
+    const search = ui.getByRole('searchbox', { name: t('settings.filter') });
+    fireEvent.change(search, { target: { value: ' KeepAlive ' } });
+    const title = t('settings.tab.ssh');
+    expect(ui.getByRole('button', { current: 'page', name: title })).toBeTruthy();
+    expect(ui.getByRole('region', { name: title })).toBeTruthy();
+    fireEvent.change(search, { target: { value: '__none__' } });
+    expect(ui.getByText(t('settings.noResults'))).toBeTruthy();
+    fireEvent.change(search, { target: { value: '' } });
+    expect(ui.getByRole('button', { current: 'page', name: title })).toBeTruthy();
+    fireEvent.click(ui.getByRole('button', { name: t('settings.tab.terminal') }));
+    expect(ui.getByRole('region', { name: t('settings.tab.terminal') })).toBeTruthy();
+  });
+
   for (const tab of settingsTabs) {
     it(`SettingsModal (${tab} tab) has zero button-name, select-name, and label violations`, async () => {
-      const { container } = render(
-        <SettingsModal
-          open={true}
-          initialTab={tab}
-          settings={TEST_SETTINGS}
-          themes={[TEST_THEME]}
-          hosts={TEST_HOSTS}
-          vault={TEST_VAULT}
-          dataDir="/tmp/flip"
-          defaultShell="/bin/zsh"
-          availableShells={['/bin/zsh', '/bin/bash']}
-          t={t}
-          onClose={vi.fn()}
-          onSaveSettings={vi.fn().mockResolvedValue(undefined)}
-          onVaultUpdated={vi.fn()}
-          onThemesReloaded={vi.fn().mockResolvedValue(undefined)}
-          onDataImported={vi.fn().mockResolvedValue(undefined)}
-        />,
-      );
-
+      const { container } = renderSettings(tab);
       await waitFor(() => expect(container.querySelector('[role="dialog"], .settings-modal, .modal-backdrop')).toBeTruthy());
       await expectNoNameOrLabelViolations(container);
     });

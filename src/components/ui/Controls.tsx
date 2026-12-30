@@ -1,7 +1,16 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { Check, Copy, X } from 'lucide-react';
+import type { I18nKey } from '../../lib/i18n';
 import { isReducedMotionActive } from '../../lib/useAnimatedPresence';
 import { copyTextToClipboard } from '../../lib/notificationCenter';
+
+export function EnvironmentBadge({ env, t }: { env: string; t: (key: I18nKey) => string }) {
+  return (
+    <span className="host-env-label" data-env={env}>
+      {env === 'unknown' ? t('hosts.rowUnknown') : env.toUpperCase()}
+    </span>
+  );
+}
 
 type SwitchAccessibleName =
   | { ariaLabel: string; ariaLabelledBy?: never }
@@ -44,6 +53,7 @@ export interface SegmentedOption<T extends string> {
 }
 
 export interface SegmentedProps<T extends string> {
+  role?: 'radiogroup' | 'tablist';
   options: Array<SegmentedOption<T>>;
   value: T;
   onChange: (next: T) => void;
@@ -53,6 +63,7 @@ export interface SegmentedProps<T extends string> {
 }
 
 export function Segmented<T extends string>({
+  role = 'radiogroup',
   options,
   value,
   onChange,
@@ -85,7 +96,7 @@ export function Segmented<T extends string>({
   return (
     <div
       className="ui-segmented"
-      role="radiogroup"
+      role={role}
       aria-label={ariaLabel}
       aria-labelledby={ariaLabelledBy}
     >
@@ -96,8 +107,9 @@ export function Segmented<T extends string>({
             btnRefs.current[idx] = el;
           }}
           type="button"
-          role="radio"
-          aria-checked={value === opt.value}
+          role={role === 'tablist' ? 'tab' : 'radio'}
+          aria-selected={role === 'tablist' ? value === opt.value : undefined}
+          aria-checked={role === 'radiogroup' ? value === opt.value : undefined}
           tabIndex={disabled ? -1 : idx === tabStopIdx ? 0 : -1}
           disabled={disabled}
           className={`ui-seg-opt ${value === opt.value ? 'active' : ''}`}

@@ -165,6 +165,9 @@ describe('ClusterView target cap feedback and history clear error handling', () 
     const statusBanner = screen.getByRole('status');
     expect(statusBanner.textContent).toContain(String(MAX_CLUSTER_TARGETS));
     expect(statusBanner.textContent).toContain(String(totalCount));
+    const preview = screen.getByRole('table', { name: t('cluster.noHealthYet') });
+    expect(preview.querySelectorAll('tbody tr')).toHaveLength(MAX_CLUSTER_TARGETS);
+    expect(preview.textContent).not.toContain('web-101');
 
     // Switch to grp-large (largeCount hosts) -> still capped at MAX_CLUSTER_TARGETS / largeCount
     const groupSelect = screen.getByLabelText(t('cluster.allGroups'));
@@ -178,6 +181,9 @@ describe('ClusterView target cap feedback and history clear error handling', () 
     fireEvent.change(groupSelect, { target: { value: 'grp-small' } });
     expect(screen.getByText(`${t('cluster.selectedTargets')}: 2`)).toBeTruthy();
     expect(screen.queryByRole('status')).toBeNull();
+    expect(preview.querySelectorAll('tbody tr')).toHaveLength(2);
+    expect(preview.textContent).toContain('web-500');
+    expect(preview.textContent).not.toContain('web-001');
   });
 
   it('guards host chip selection at MAX_CLUSTER_TARGETS items, disables extra chips, and shows a cap-reached banner', () => {
@@ -292,6 +298,11 @@ describe('ClusterView target cap feedback and history clear error handling', () 
     );
 
     const historyToggle = await screen.findByRole('button', { name: `${t('cluster.history')} (1)` });
+    fireEvent.click(historyToggle);
+    expect(screen.getByRole('dialog', { name: t('cluster.history') })).toBeTruthy();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(document.activeElement).toBe(historyToggle);
     fireEvent.click(historyToggle);
     fireEvent.click(screen.getByRole('button', { name: t('cluster.clearHistory') }));
     expect(clusterClearHistory).not.toHaveBeenCalled();

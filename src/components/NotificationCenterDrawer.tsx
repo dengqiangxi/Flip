@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Drawer } from './ui/Dialog';
+import { Segmented } from './ui/Controls';
 import { AlertCircle, AlertTriangle, Check, Copy, X } from 'lucide-react';
 import type { I18nKey } from '../lib/i18n';
 import {
@@ -73,36 +74,18 @@ export const NotificationCenterDrawer: React.FC<NotificationCenterDrawerProps> =
         </div>
       </div>
 
-      <div className="notif-drawer-filters" role="tablist" aria-label={t('notif.title')}>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={filter === 'all'}
-          className={`notif-filter-pill ${filter === 'all' ? 'active' : ''}`}
-          onClick={() => setFilter('all')}
-        >
-          {t('notif.filterAll')}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={filter === 'danger'}
-          className={`notif-filter-pill ${filter === 'danger' ? 'active' : ''}`}
-          onClick={() => setFilter('danger')}
-        >
-          {t('notif.filterErrors')}
-          {errorCount > 0 && <span className="notif-filter-count">{errorCount}</span>}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={filter === 'warn'}
-          className={`notif-filter-pill ${filter === 'warn' ? 'active' : ''}`}
-          onClick={() => setFilter('warn')}
-        >
-          {t('notif.filterWarnings')}
-          {warnCount > 0 && <span className="notif-filter-count">{warnCount}</span>}
-        </button>
+      <div className="notif-drawer-filters">
+        <Segmented<NotificationFilter>
+          role="tablist"
+          ariaLabel={t('notif.title')}
+          value={filter}
+          onChange={setFilter}
+          options={[
+            { value: 'all', label: t('notif.filterAll') },
+            { value: 'danger', label: t('notif.filterErrors') + (errorCount ? ` (${errorCount})` : '') },
+            { value: 'warn', label: t('notif.filterWarnings') + (warnCount ? ` (${warnCount})` : '') },
+          ]}
+        />
       </div>
 
       <div className="notif-drawer-list">

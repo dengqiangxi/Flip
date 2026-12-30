@@ -5,12 +5,17 @@ import {
   Download,
   ExternalLink,
   FileEdit,
+  FileText,
+  Folder,
   FolderOpen,
   FolderPlus,
+  Laptop,
+  Link2,
   Lock,
   MoreHorizontal,
   Pencil,
   RefreshCw,
+  Server,
   Shield,
   Star,
   Trash2,
@@ -68,7 +73,7 @@ import {
   sftpUpload,
 } from '../lib/ipc';
 import { SftpEditorModal } from './SftpEditorModal';
-import { IconButton, InlineBanner } from './ui/Controls';
+import { EnvironmentBadge, IconButton, InlineBanner } from './ui/Controls';
 import {
   getVisibleSftpBookmarks,
   isSftpPathBookmarked,
@@ -90,6 +95,16 @@ interface SftpViewProps {
 
 function formatMode(mode: number): string {
   return (mode & 0o7777).toString(8).padStart(4, '0');
+}
+
+function FileName({ entry }: { entry: SftpEntry }) {
+  const Icon = entry.isSymlink ? Link2 : entry.isDir ? Folder : FileText;
+  return (
+    <span className="sftp-name" title={entry.name}>
+      <Icon size={15} className={entry.isDir ? 'is-folder' : undefined} />
+      <span className="truncate">{entry.name}</span>
+    </span>
+  );
 }
 
 function parentDir(path: string): string {
@@ -1059,14 +1074,19 @@ export const SftpView: React.FC<SftpViewProps> = ({
     localEntries.length > 0 && selectedLocalPaths.size === localEntries.length;
   const allRemoteSelected =
     remoteEntries.length > 0 && selectedRemotePaths.size === remoteEntries.length;
+  const columnLabels = (
+    <>
+      <span>{t('sftp.name')}</span>
+      <span>{t('sftp.size')}</span>
+      <span>{t('sftp.mode')}</span>
+    </>
+  );
 
   return (
-    <div className="entity-view sftp-view">
-      <div className="entity-header">
-        <div>
-          <h2>{t('sftp.title')}</h2>
-        </div>
-        <div className="entity-toolbar">
+    <div className="page-shell workbench-page sftp-view">
+      <div className="page-header">
+        <h2>{t('sftp.browserTitle')}</h2>
+        <div className="page-header-actions">
           <select
             className="ui-select"
             aria-label={t('sftp.connectHost')}
@@ -1080,13 +1100,14 @@ export const SftpView: React.FC<SftpViewProps> = ({
               </option>
             ))}
           </select>
-          <label className="checkbox-inline">
+          <label className="checkbox-inline" title={t('sftp.reuseActive')}>
             <input
               type="checkbox"
+              aria-label={t('sftp.reuseActive')}
               checked={reuseActiveSsh}
               onChange={(e) => setReuseActiveSsh(e.target.checked)}
             />
-            <span>{t('sftp.reuseActive')}</span>
+            <span>{t('sftp.reuseShort')}</span>
           </label>
           <button
             className="btn-primary"
@@ -1146,8 +1167,12 @@ export const SftpView: React.FC<SftpViewProps> = ({
                     }
                   }}
                 >
-                  <span>{s.label}</span>
-                  {s.usedIndependentFallback && <span className="pill-badge">fallback</span>}
+                  <span className="truncate" title={s.label}>{s.label}</span>
+                  {s.usedIndependentFallback && (
+                    <span className="pill-badge" title={s.fallbackReason ?? undefined}>
+                      {t('sftp.fallback')}
+                    </span>
+                  )}
                   <IconButton
                     className="btn-ghost btn-xs"
                     label={`${t('tab.close')}: ${s.label}`}
@@ -1216,23 +1241,14 @@ export const SftpView: React.FC<SftpViewProps> = ({
         {/* Local Pane */}
         <section className="sftp-pane">
           <div className="sftp-pane-header">
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-              <label className="checkbox-inline" style={{ fontWeight: 600 }}>
-                <input
-                  type="checkbox"
-                  checked={allLocalSelected}
-                  onChange={(e) => {
-                    if (e.target.checked) {
-                      setSelectedLocalPaths(new Set(localEntries.map((x) => x.path)));
-                    } else {
-                      setSelectedLocalPaths(new Set());
-                    }
-                  }}
-                />
+            <div className="sftp-pane-heading">
+              <div className="sftp-pane-title">
+                <Laptop size={15} />
                 <strong>{t('sftp.localPane')}</strong>
-              </label>
+                <span className="tabular-nums">{localEntries.length}</span>
+              </div>
               {selectedLocalPaths.size > 0 && (
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <div className="sftp-batch-actions">
                   <span className="mini-tag">
                     {t('sftp.selectedCount')} {selectedLocalPaths.size}
                   </span>
@@ -1241,9 +1257,10 @@ export const SftpView: React.FC<SftpViewProps> = ({
                       type="button"
                       className="btn-primary btn-xs"
                       disabled={busy || !remoteReady}
+                      aria-label={t('sftp.uploadSelected')}
                       onClick={() => void handleBatchUpload()}
                     >
-                      {t('sftp.uploadSelected')}
+                      {t('sftp.uploadShort')}
                     </button>
                   )}
                   <button
@@ -1294,10 +1311,27 @@ export const SftpView: React.FC<SftpViewProps> = ({
             </div>
           </div>
 
+          <div className="sftp-column-header">
+            <label className="sftp-check-cell">
+              <input
+                type="checkbox"
+                aria-label={`${t('batch.selectAll')} · ${t('sftp.localPane')}`}
+                checked={allLocalSelected}
+                onChange={(e) => {
+                  if (e.target.checked) {
+                    setSelectedLocalPaths(new Set(localEntries.map((x) => x.path)));
+                  } else {
+                    setSelectedLocalPaths(new Set());
+                  }
+                }}
+              />
+            </label>
+            {columnLabels}
+          </div>
           <VirtualizedFileList
             ref={localListRef}
             items={localEntries}
-            rowHeight={30}
+            rowHeight={34}
             className="sftp-file-list"
             role="list"
             ariaBusy={localLoading}
@@ -1308,7 +1342,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
                   {t('sftp.loading')}
                 </div>
               ) : (
-                <div className="empty-state muted-text">{t('sftp.emptyDir')}</div>
+                <div className="empty-state"><FolderOpen size={22} />{t('sftp.emptyDir')}</div>
               )
             }
             header={
@@ -1393,12 +1427,9 @@ export const SftpView: React.FC<SftpViewProps> = ({
                       checked={checked}
                       onChange={() => toggleLocalSelect(entry.path)}
                     />
-                    <span className="sr-only">{entry.name}</span>
                   </label>
-                  <span className="sftp-name">
-                    {entry.isDir ? '📁' : entry.isSymlink ? '🔗' : '📄'} {entry.name}
-                  </span>
-                  <span className="sftp-meta">{entry.isDir ? 'dir' : formatBytes(entry.size)}</span>
+                  <FileName entry={entry} />
+                  <span className="sftp-meta">{entry.isDir ? '—' : formatBytes(entry.size)}</span>
                   <span className="sftp-meta mono">{formatMode(entry.permissions)}</span>
                   <div className="sftp-row-actions">
                     {activeSftp && (
@@ -1420,27 +1451,18 @@ export const SftpView: React.FC<SftpViewProps> = ({
         </section>
 
         {/* Remote Pane */}
-        <section className="sftp-pane" style={{ position: 'relative' }}>
+        <section className="sftp-pane sftp-remote-pane">
           <div className="sftp-pane-header">
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-              <label className="checkbox-inline" style={{ fontWeight: 600 }}>
-                <input
-                  type="checkbox"
-                  disabled={!activeSftp}
-                  checked={allRemoteSelected}
-                  onChange={(e) => {
-                    if (e.target.checked) {
-                      setSelectedRemotePaths(new Set(remoteEntries.map((x) => x.path)));
-                    } else {
-                      setSelectedRemotePaths(new Set());
-                    }
-                  }}
-                />
-                <strong>
-                  {t('sftp.remotePane')}
-                  {activeSftp ? ` — ${activeSftp.label}` : ''}
-                </strong>
-                {activeSftpEnv === 'prod' && <span className="tab-prod-badge">PROD</span>}
+            <div className="sftp-pane-heading">
+              <div className="sftp-pane-title">
+                <Server size={15} />
+                <strong>{t('sftp.remotePane')}</strong>
+                {activeSftp && (
+                  <>
+                    <span className="truncate" title={activeSftp.label}>{activeSftp.label}</span>
+                    <EnvironmentBadge env={activeSftpEnv ?? 'unknown'} t={t} />
+                  </>
+                )}
                 {activeSftp && isActiveSftpProtected && (
                   <button
                     type="button"
@@ -1482,9 +1504,9 @@ export const SftpView: React.FC<SftpViewProps> = ({
                     )}
                   </button>
                 )}
-              </label>
+              </div>
               {selectedRemotePaths.size > 0 && activeSftp && (
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <div className="sftp-batch-actions">
                   <span className="mini-tag">
                     {t('sftp.selectedCount')} {selectedRemotePaths.size}
                   </span>
@@ -1492,17 +1514,19 @@ export const SftpView: React.FC<SftpViewProps> = ({
                     type="button"
                     className="btn-primary btn-xs"
                     disabled={busy}
+                    aria-label={t('sftp.downloadSelected')}
                     onClick={() => void handleBatchDownload()}
                   >
-                    {t('sftp.downloadSelected')}
+                    {t('sftp.downloadShort')}
                   </button>
                   <button
                     type="button"
                     className="btn-danger-ghost btn-xs"
                     disabled={busy}
+                    aria-label={t('sftp.deleteSelected')}
                     onClick={handleBatchDeletePrompt}
                   >
-                    {t('sftp.deleteSelected')}
+                    {t('sftp.delete')}
                   </button>
                   <button
                     type="button"
@@ -1577,11 +1601,12 @@ export const SftpView: React.FC<SftpViewProps> = ({
                     type="button"
                     className="btn-secondary btn-xs sftp-bar-btn"
                     title={t('sftp.uploadPick')}
+                    aria-label={t('sftp.uploadPick')}
                     disabled={busy || !remoteReady}
                     onClick={() => void handlePickUpload()}
                   >
-                    <Upload size={11} aria-hidden="true" />
-                    <span>{t('sftp.upload')}</span>
+                    <Upload size={14} aria-hidden="true" />
+                    <span>{t('sftp.uploadShort')}</span>
                   </button>
                   <IconButton
                     className="icon-btn sftp-bar-icon"
@@ -1649,13 +1674,36 @@ export const SftpView: React.FC<SftpViewProps> = ({
             )}
           </div>
 
+          {activeSftp && (
+            <div className="sftp-column-header">
+              <label className="sftp-check-cell">
+                <input
+                  type="checkbox"
+                  aria-label={`${t('batch.selectAll')} · ${t('sftp.remotePane')}`}
+                  checked={allRemoteSelected}
+                  onChange={(e) => {
+                    if (e.target.checked) {
+                      setSelectedRemotePaths(new Set(remoteEntries.map((x) => x.path)));
+                    } else {
+                      setSelectedRemotePaths(new Set());
+                    }
+                  }}
+                />
+              </label>
+              {columnLabels}
+            </div>
+          )}
           {!activeSftp ? (
-            <div className="empty-state">{t('sftp.emptySessions')}</div>
+            <div className="empty-state sftp-disconnected">
+              <Server size={28} strokeWidth={1.5} />
+              <strong>{t('sftp.notConnected')}</strong>
+              <span>{t('sftp.emptySessions')}</span>
+            </div>
           ) : (
             <VirtualizedFileList
               ref={remoteListRef}
               items={remoteEntries}
-              rowHeight={30}
+              rowHeight={34}
               className="sftp-file-list"
               role="list"
               ariaBusy={remoteLoading}
@@ -1666,7 +1714,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
                     {t('sftp.loading')}
                   </div>
                 ) : (
-                  <div className="empty-state muted-text">{t('sftp.emptyDir')}</div>
+                  <div className="empty-state"><FolderOpen size={22} />{t('sftp.emptyDir')}</div>
                 )
               }
               header={
@@ -1767,13 +1815,10 @@ export const SftpView: React.FC<SftpViewProps> = ({
                         checked={checked}
                         onChange={() => toggleRemoteSelect(entry.path)}
                       />
-                      <span className="sr-only">{entry.name}</span>
                     </label>
-                    <span className="sftp-name" title={entry.name}>
-                      {entry.isDir ? '📁' : entry.isSymlink ? '🔗' : '📄'} {entry.name}
-                    </span>
+                    <FileName entry={entry} />
                     <span className="sftp-meta tabular-nums">
-                      {entry.isDir ? 'dir' : formatBytes(entry.size)}
+                      {entry.isDir ? '—' : formatBytes(entry.size)}
                     </span>
                     <span className="sftp-meta mono tabular-nums">{formatMode(entry.permissions)}</span>
                     <div className="sftp-row-actions">
@@ -2000,14 +2045,14 @@ export const SftpView: React.FC<SftpViewProps> = ({
                   >
                     <div className="sftp-transfer-row">
                       <span className="pill-badge">
-                        {tr.direction === 'upload' ? '↑ UP' : '↓ DN'}
+                        {tr.direction === 'upload' ? t('sftp.uploadShort') : t('sftp.downloadShort')}
                       </span>
-                      <span className="mono truncate">{tr.remotePath}</span>
+                      <span className="mono truncate" title={tr.remotePath}>{tr.remotePath}</span>
                       <div className="progress-track">
                         <div className="progress-fill" style={{ width: `${pct}%` }} />
                       </div>
                       <span className="muted-text">
-                        {formatBytes(tr.bytesTransferred)} / {formatBytes(tr.totalBytes)} ({tr.status})
+                        {formatBytes(tr.bytesTransferred)} / {formatBytes(tr.totalBytes)} ({t(`sftp.status.${tr.status}`)})
                         {tr.resumedFromBytes && tr.resumedFromBytes > 0
                           ? ` · ${t('sftp.resumedFrom')} ${formatBytes(tr.resumedFromBytes)}`
                           : ''}
@@ -2096,7 +2141,7 @@ export const SftpView: React.FC<SftpViewProps> = ({
                     )}
                     <div className="sftp-transfer-row">
                       <span className="pill-badge">
-                        {ck.direction === 'upload' ? '↑ UP' : '↓ DN'}
+                        {ck.direction === 'upload' ? t('sftp.uploadShort') : t('sftp.downloadShort')}
                       </span>
                       <span className="mono truncate" title={`${ck.localPath} ↔ ${ck.remotePath}`}>
                         {ck.remotePath}

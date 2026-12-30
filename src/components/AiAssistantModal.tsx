@@ -31,7 +31,7 @@ import type {
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import { Dialog } from './ui/Dialog';
-import { IconButton } from './ui/Controls';
+import { IconButton, Segmented } from './ui/Controls';
 import {
   aiExplainSelection,
   aiGenerateCommand,
@@ -768,15 +768,14 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
       open={open}
       onClose={onClose}
       ariaLabelledBy="ai-assistant-modal-title"
-      cardClassName="modal-card"
-      cardStyle={{ width: 'min(680px, 92vw)', maxHeight: '86vh', display: 'flex', flexDirection: 'column' }}
+      cardClassName="modal-card assistant-dialog"
     >
         <div className="modal-header">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <div className="assistant-title">
             <Sparkles size={15} style={{ color: 'var(--ui-accent)' }} />
             <h3 id="ai-assistant-modal-title" style={{ margin: 0 }}>{t('ai.title')}</h3>
             {aiEnabled && effectiveModelLabel && (
-              <span className="mini-tag">
+              <span className="mini-tag truncate" title={`${effectiveProviderLabel} · ${effectiveModelLabel}`}>
                 {effectiveProviderLabel} · {effectiveModelLabel}
               </span>
             )}
@@ -824,7 +823,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
           </div>
         </div>
 
-        <div style={{ overflowY: 'auto', padding: '12px 16px 16px', display: 'flex', flexDirection: 'column', gap: 12 }}>
+        <div className="modal-body assistant-body">
           {!aiEnabled ? (
             <div className="settings-subcard" style={{ textAlign: 'center', padding: '24px 16px' }}>
               <Sparkles size={24} style={{ color: 'var(--ui-accent)', marginBottom: 8 }} />
@@ -856,28 +855,20 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
             </div>
           ) : (
             <>
-              {/* Mode tabs */}
-              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-                <button
-                  type="button"
-                  className={mode === 'generate' ? 'btn-primary btn-xs' : 'btn-secondary btn-xs'}
-                  onClick={() => {
-                    setMode('generate');
+              <div className="assistant-modes">
+                <Segmented<typeof mode>
+                  role="tablist"
+                  ariaLabel={t('ai.title')}
+                  value={mode}
+                  options={[
+                    { value: 'generate', label: t('ai.tabGenerate') },
+                    { value: 'explain', label: t('ai.tabExplain') },
+                  ]}
+                  onChange={(next) => {
+                    setMode(next);
                     setPreviewData(null);
                   }}
-                >
-                  {t('ai.tabGenerate')}
-                </button>
-                <button
-                  type="button"
-                  className={mode === 'explain' ? 'btn-primary btn-xs' : 'btn-secondary btn-xs'}
-                  onClick={() => {
-                    setMode('explain');
-                    setPreviewData(null);
-                  }}
-                >
-                  {t('ai.tabExplain')}
-                </button>
+                />
                 {mcpBridgeEnabled && (
                   <button
                     type="button"
@@ -894,10 +885,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
               </div>
 
               {/* Minimal context transparency bar */}
-              <div
-                className="info-card"
-                style={{ padding: '8px 10px', fontSize: 11.5, display: 'flex', flexDirection: 'column', gap: 6 }}
-              >
+              <div className="assistant-context">
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
                   <span className="muted-text">{t('ai.contextLabel')}</span>
                   <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
@@ -907,7 +895,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                         checked={includeCwd}
                         onChange={(e) => setIncludeCwd(e.target.checked)}
                       />
-                      cwd
+                      {t('ai.contextCwd')}
                     </label>
                     <label style={{ display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
                       <input
@@ -915,7 +903,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                         checked={includeHost}
                         onChange={(e) => setIncludeHost(e.target.checked)}
                       />
-                      host
+                      {t('ai.contextHost')}
                     </label>
                     <label
                       style={{
@@ -1043,6 +1031,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                       ref={promptRef}
                       rows={3}
                       value={prompt}
+                      aria-label={t('ai.promptPlaceholder')}
                       placeholder={t('ai.promptPlaceholder')}
                       onChange={(e) => setPrompt(e.target.value)}
                       onKeyDown={(e) => {
@@ -1092,6 +1081,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                       </div>
                       <textarea
                         rows={6}
+                        aria-label={t('ai.previewTitle')}
                         value={previewDraft}
                         onChange={(e) => setPreviewDraft(e.target.value)}
                         style={{ fontFamily: 'var(--term-font-family, monospace)', fontSize: 11.5 }}
@@ -1303,6 +1293,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                     <textarea
                       rows={5}
                       value={selection}
+                      aria-label={t('ai.selectionPlaceholder')}
                       placeholder={t('ai.selectionPlaceholder')}
                       style={{ fontFamily: 'var(--term-font-family, monospace)', fontSize: 11.5 }}
                       onChange={(e) => setSelection(e.target.value)}
@@ -1311,6 +1302,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                   <div className="form-field">
                     <input
                       value={question}
+                      aria-label={t('ai.questionPlaceholder')}
                       placeholder={t('ai.questionPlaceholder')}
                       onChange={(e) => setQuestion(e.target.value)}
                       onKeyDown={(e) => {
@@ -1360,6 +1352,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                       </div>
                       <textarea
                         rows={6}
+                        aria-label={t('ai.previewTitle')}
                         value={previewDraft}
                         onChange={(e) => setPreviewDraft(e.target.value)}
                         style={{ fontFamily: 'var(--term-font-family, monospace)', fontSize: 11.5 }}

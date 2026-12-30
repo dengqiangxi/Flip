@@ -5,7 +5,7 @@ import {
   RefreshCw,
   RotateCcw,
   Settings,
-  ShieldAlert,
+  Search,
   ShieldCheck,
   Trash2,
 } from 'lucide-react';
@@ -22,6 +22,7 @@ import type {
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import { Dialog } from './ui/Dialog';
+import { EnvironmentBadge, Segmented } from './ui/Controls';
 import {
   clusterListMcpPendingVerifies,
   clusterListMcpRollbacks,
@@ -368,111 +369,52 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
 
   const activeRollbackIds = new Set(mcpRollbacks.map((r) => r.rollbackId));
 
+  const outcomes = new Map([
+    ['succeeded', t('aiOps.success')],
+    ['partial_failure', t('aiOps.partial')],
+    ['outcome_unknown', t('aiOps.unknown')],
+    ['pending_verify', t('aiOps.pendingVerify')],
+    ['rollback_failed', t('aiOps.rollbackFailed')],
+    ['failed', t('aiOps.failed')],
+    ['denied', t('aiOps.denied')],
+    ['timed_out', t('aiOps.timeout')],
+  ]);
+  const actors = new Map([
+    ['mcp', 'MCP Agent'],
+    ['builtin_ai', t('aiOps.builtinAI')],
+    ['human_takeover', t('aiOps.takeover')],
+  ]);
+  const verifyCount = mcpVerifies.length ? ` · ${t('aiOps.pendingVerify')} ${mcpVerifies.length}` : '';
+
   return (
-    <div className="page-container" style={{ display: 'flex', flexDirection: 'column', gap: 14, height: '100%' }}>
-      <div className="page-header" style={{ flexWrap: 'wrap', gap: 10 }}>
-        <div>
-          <h2 className="page-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <ShieldAlert size={18} />
-            {t('aiOps.title')}
-          </h2>
-          <p className="page-subtitle">{t('aiOps.subtitle')}</p>
-        </div>
-        <div className="page-header-actions" style={{ display: 'flex', gap: 8 }}>
-          <button type="button" className="btn-secondary btn-sm" onClick={() => void refreshData()} disabled={loading}>
-            <RefreshCw size={13} />
-            <span>{loading ? '...' : 'Refresh'}</span>
+    <div className={`page-shell workbench-page ai-ops${pendingQueue.length ? ' has-pending-approvals' : ''}`}>
+      <div className="page-header">
+        <h2 title={t('aiOps.subtitle')}>{t('aiOps.title')}</h2>
+        <Segmented<AiOpsTab>
+          value={tab}
+          onChange={setTab}
+          ariaLabel={t('aiOps.title')}
+          options={[
+            { value: 'queue', label: `${t('aiOps.tabQueue')} (${pendingQueue.length})` },
+            { value: 'timeline', label: `${t('aiOps.tabTimeline')} (${auditLogs.length})` },
+            { value: 'rollbacks', label: `${t('aiOps.tabRollbacks')} (${mcpRollbacks.length})${verifyCount}` },
+          ]}
+        />
+        <div className="page-header-actions">
+          <button type="button" className="btn-ghost" onClick={() => void refreshData()} disabled={loading}>
+            <RefreshCw size={14} className={loading ? 'spin' : ''} />
+            {t('mcp.refresh')}
           </button>
-          <button type="button" className="btn-secondary btn-sm" onClick={onOpenMcpSettings}>
-            <Settings size={13} />
-            <span>{t('aiOps.openSettings')}</span>
+          <button type="button" className="btn-secondary" onClick={onOpenMcpSettings}>
+            <Settings size={14} />
+            {t('aiOps.openSettings')}
           </button>
         </div>
-      </div>
-
-      {/* Summary KPI strip */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 10 }}>
-        <button
-          type="button"
-          className="info-card"
-          onClick={() => setTab('queue')}
-          style={{
-            textAlign: 'left',
-            cursor: 'pointer',
-            borderColor: tab === 'queue' ? 'var(--ui-accent)' : undefined,
-          }}
-        >
-          <div className="muted-text" style={{ fontSize: 11.5 }}>{t('aiOps.tabQueue')}</div>
-          <div style={{ fontSize: 22, fontWeight: 700, marginTop: 2 }} className={pendingQueue.length > 0 ? 'text-danger' : ''}>
-            {pendingQueue.length}
-          </div>
-        </button>
-        <button
-          type="button"
-          className="info-card"
-          onClick={() => setTab('timeline')}
-          style={{
-            textAlign: 'left',
-            cursor: 'pointer',
-            borderColor: tab === 'timeline' ? 'var(--ui-accent)' : undefined,
-          }}
-        >
-          <div className="muted-text" style={{ fontSize: 11.5 }}>{t('aiOps.tabTimeline')}</div>
-          <div style={{ fontSize: 22, fontWeight: 700, marginTop: 2 }}>{auditLogs.length}</div>
-        </button>
-        <button
-          type="button"
-          className="info-card"
-          onClick={() => setTab('rollbacks')}
-          style={{
-            textAlign: 'left',
-            cursor: 'pointer',
-            borderColor: tab === 'rollbacks' ? 'var(--ui-accent)' : undefined,
-          }}
-        >
-          <div className="muted-text" style={{ fontSize: 11.5 }}>{t('aiOps.tabRollbacks')}</div>
-          <div style={{ fontSize: 22, fontWeight: 700, marginTop: 2 }}>
-            {mcpRollbacks.length}
-            {mcpVerifies.length > 0 && (
-              <span className="mini-tag text-warn" style={{ marginLeft: 8, fontSize: 11 }}>
-                {mcpVerifies.length} verify
-              </span>
-            )}
-          </div>
-        </button>
-      </div>
-
-      {/* Tab Switcher */}
-      <div style={{ display: 'flex', gap: 6, borderBottom: '1px solid var(--ui-border)', paddingBottom: 8 }}>
-        <button
-          type="button"
-          className={tab === 'queue' ? 'btn-primary btn-sm' : 'btn-secondary btn-sm'}
-          onClick={() => setTab('queue')}
-        >
-          <ShieldAlert size={13} />
-          <span>{t('aiOps.tabQueue')} ({pendingQueue.length})</span>
-        </button>
-        <button
-          type="button"
-          className={tab === 'timeline' ? 'btn-primary btn-sm' : 'btn-secondary btn-sm'}
-          onClick={() => setTab('timeline')}
-        >
-          <Activity size={13} />
-          <span>{t('aiOps.tabTimeline')}</span>
-        </button>
-        <button
-          type="button"
-          className={tab === 'rollbacks' ? 'btn-primary btn-sm' : 'btn-secondary btn-sm'}
-          onClick={() => setTab('rollbacks')}
-        >
-          <RotateCcw size={13} />
-          <span>{t('aiOps.tabRollbacks')} ({mcpRollbacks.length + mcpVerifies.length})</span>
-        </button>
       </div>
 
       {/* Tab 1: Pending Queue */}
       {tab === 'queue' && (
-        <div style={{ flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 10 }}>
+        <div className="workbench-body">
           {interactiveLeases.filter((l) => l.expiresAtMs > nowMs).length > 0 && (
             <div className="info-card" style={{ display: 'flex', flexDirection: 'column', gap: 8, padding: '10px 12px' }}>
               <strong style={{ fontSize: 12.5 }}>{t('aiOps.interactiveLeasesTitle')}</strong>
@@ -483,7 +425,6 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
                   const remSecs = Math.max(0, Math.ceil((lease.expiresAtMs - nowMs) / 1000));
                   const mins = Math.floor(remSecs / 60);
                   const secs = remSecs % 60;
-                  const isProd = lease.targetEnvironment === 'prod';
                   return (
                     <div
                       key={key}
@@ -500,9 +441,7 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
                         <span className="muted-text">→</span>
                         <code className="mono-xs">{lease.sessionLabel}</code>
                         {lease.targetEnvironment && (
-                          <span className={`mini-tag ${isProd ? 'text-danger' : ''}`}>
-                            {lease.targetEnvironment.toUpperCase()}
-                          </span>
+                          <EnvironmentBadge env={lease.targetEnvironment} t={t} />
                         )}
                         <span className="mini-tag tabular-nums">
                           {mins}:{String(secs).padStart(2, '0')}
@@ -551,7 +490,7 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
                     )}
                     <button
                       type="button"
-                      className={selectedEligibleIds.length > 0 ? 'btn-secondary btn-sm' : 'btn-primary btn-sm'}
+                      className="btn-secondary btn-sm"
                       disabled={denyingAll}
                       onClick={() => void runBatchApprove(eligibleIds)}
                     >
@@ -564,7 +503,7 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
               </div>
               <button
                 type="button"
-                className="btn-danger btn-sm"
+                className="btn-ghost btn-sm text-danger"
                 disabled={denyingAll}
                 onClick={async () => {
                   if (denyingAll) return;
@@ -583,7 +522,8 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
             </div>
           )}
           {pendingQueue.length === 0 ? (
-            <div className="info-card muted-text" style={{ textAlign: 'center', padding: 36 }}>
+            <div className="empty-state">
+              <ShieldCheck size={28} strokeWidth={1.5} />
               {t('aiOps.drawerEmpty')}
             </div>
           ) : (
@@ -606,9 +546,6 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
                   key={req.requestId}
                   className="info-card"
                   style={{
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 8,
                     borderColor: isHigh
                       ? 'color-mix(in srgb, var(--ui-danger) 55%, var(--ui-border))'
                       : isSelected
@@ -616,7 +553,7 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
                         : undefined,
                   }}
                 >
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                  <div className="workbench-tools ai-ops-request">
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                       {canQuickApprove && (
                         <input
@@ -632,9 +569,7 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
                       </span>
                       <strong>{cardTitle}</strong>
                       {targetEnv && (
-                        <span className={`mini-tag ${targetEnv === 'prod' ? 'text-danger' : ''}`}>
-                          {targetEnv.toUpperCase()}
-                        </span>
+                        <EnvironmentBadge env={targetEnv} t={t} />
                       )}
                       {hasMeta && (
                         <span className="mini-tag text-warn">{t('aiOps.shellMetaTag')}</span>
@@ -644,16 +579,16 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
                   </div>
                   <div className="muted-text" style={{ fontSize: 12 }}>
                     {detail.kind === 'clientAuthorize'
-                      ? `${detail.requestedTool} · scope: ${detail.requiredScope}`
+                      ? `${detail.requestedTool} · ${t('aiOps.scope')}: ${detail.requiredScope}`
                       : detail.targetLabel}
                   </div>
-                  <pre className="snippet-preview mono-xs" style={{ margin: 0, maxHeight: 110, overflow: 'auto' }}>
+                  <pre className="snippet-preview mono-xs">
                     {detail.kind === 'clientAuthorize' ? detail.caller.fingerprint : detail.summary}
                   </pre>
-                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                  <div className="workbench-tools ai-ops-decisions">
                     <button
                       type="button"
-                      className="btn-secondary btn-sm"
+                      className="btn-ghost btn-sm text-danger"
                       disabled={denyingAll || Boolean(rowBusy)}
                       onClick={() =>
                         void runSingleRespond(req.requestId, 'deny', {
@@ -700,40 +635,33 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
 
       {/* Tab 2: Activity Timeline */}
       {tab === 'timeline' && (
-        <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', gap: 10 }}>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
-            <select className="ui-select" aria-label={t('aiOps.filterActor')} style={{ width: 'auto' }} value={actorFilter} onChange={(e) => setActorFilter(e.target.value)}>
-              <option value="all">{t('aiOps.filterActor')}: All</option>
-              <option value="mcp">MCP Agent</option>
-              <option value="builtin_ai">Built-in AI</option>
-              <option value="human_takeover">Human Takeover</option>
+        <div className="workbench-body">
+          <div className="workbench-tools ai-ops-filters">
+            <div className="workbench-search">
+              <Search size={14} />
+              <input
+                type="search"
+                aria-label={t('aiOps.searchPlaceholder')}
+                placeholder={t('aiOps.searchPlaceholder')}
+                value={searchText}
+                onChange={(e) => setSearchText(e.target.value)}
+              />
+            </div>
+            <select className="ui-select" aria-label={t('aiOps.filterActor')} value={actorFilter} onChange={(e) => setActorFilter(e.target.value)}>
+              <option value="all">{t('aiOps.filterActor')} · {t('hosts.filterAll')}</option>
+              {Array.from(actors, ([value, label]) => <option key={value} value={value}>{label}</option>)}
             </select>
-            <select className="ui-select" aria-label={t('aiOps.filterOutcome')} style={{ width: 'auto' }} value={outcomeFilter} onChange={(e) => setOutcomeFilter(e.target.value)}>
-              <option value="all">{t('aiOps.filterOutcome')}: All</option>
-              <option value="succeeded">succeeded</option>
-              <option value="partial_failure">partial_failure</option>
-              <option value="outcome_unknown">outcome_unknown</option>
-              <option value="pending_verify">pending_verify</option>
-              <option value="rollback_failed">rollback_failed</option>
-              <option value="failed">failed</option>
-              <option value="denied">denied</option>
-              <option value="timed_out">timed_out</option>
+            <select className="ui-select" aria-label={t('aiOps.filterOutcome')} value={outcomeFilter} onChange={(e) => setOutcomeFilter(e.target.value)}>
+              <option value="all">{t('aiOps.filterOutcome')} · {t('hosts.filterAll')}</option>
+              {Array.from(outcomes, ([value, label]) => <option key={value} value={value}>{label}</option>)}
             </select>
-            <select className="ui-select" aria-label={t('aiOps.filterEnv')} style={{ width: 'auto' }} value={envFilter} onChange={(e) => setEnvFilter(e.target.value)}>
-              <option value="all">{t('aiOps.filterEnv')}: All</option>
+            <select className="ui-select" aria-label={t('aiOps.filterEnv')} value={envFilter} onChange={(e) => setEnvFilter(e.target.value)}>
+              <option value="all">{t('aiOps.filterEnv')} · {t('hosts.filterAll')}</option>
               <option value="prod">PROD</option>
               <option value="staging">STAGING</option>
               <option value="dev">DEV</option>
-              <option value="unknown">UNKNOWN</option>
+              <option value="unknown">{t('aiOps.unknownEnv')}</option>
             </select>
-            <input
-              className="input"
-              aria-label={t('aiOps.searchPlaceholder')}
-              style={{ flex: 1, minWidth: 180 }}
-              placeholder={t('aiOps.searchPlaceholder')}
-              value={searchText}
-              onChange={(e) => setSearchText(e.target.value)}
-            />
             <button
               type="button"
               className={clearAuditGuard.armed ? 'btn-danger btn-sm' : 'btn-secondary btn-sm'}
@@ -752,9 +680,10 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
             </button>
           </div>
 
-          <div style={{ flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div className="ai-ops-events">
             {auditLogs.length === 0 ? (
-              <div className="info-card muted-text" style={{ textAlign: 'center', padding: 32 }}>
+              <div className="empty-state">
+                <Activity size={28} strokeWidth={1.5} />
                 {t('aiOps.noTimeline')}
               </div>
             ) : (
@@ -764,22 +693,20 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
                   ? mcpRollbacks.find((b) => b.rollbackId === row.rollbackId) ?? null
                   : null;
                 return (
-                  <div key={row.id} className="info-card" style={{ display: 'flex', flexDirection: 'column', gap: 6, padding: '10px 12px' }}>
+                  <div key={row.id} className="ai-ops-event">
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                        <span className="mini-tag">{row.actorKind ?? 'mcp'}</span>
+                        <span className="mini-tag" title={row.actorKind}>{actors.get(row.actorKind ?? 'mcp') ?? row.actorKind}</span>
                         <strong>{row.clientName || row.clientId}</strong>
                         <code className="mono-xs">{row.tool}</code>
                         {row.maxEnv && (
-                          <span className={`mini-tag ${row.maxEnv === 'prod' ? 'text-danger' : ''}`}>
-                            {row.maxEnv.toUpperCase()}
-                          </span>
+                          <EnvironmentBadge env={row.maxEnv} t={t} />
                         )}
-                        <span className={`mini-tag ${outcomeTone(outcome)}`}>{outcome}</span>
+                        <span className={`mini-tag ${outcomeTone(outcome)}`} title={outcome}>{outcomes.get(outcome) ?? outcome}</span>
                         {row.approvalOutcome && (
-                          <span className="mini-tag">approval:{row.approvalOutcome}</span>
+                          <span className="mini-tag">{t('aiOps.approval')} · {row.approvalOutcome}</span>
                         )}
-                        {row.privateSession && <span className="mini-tag">PRIVATE</span>}
+                        {row.privateSession && <span className="mini-tag">{t('aiOps.private')}</span>}
                       </div>
                       <div className="mono-xs muted-text" style={{ display: 'flex', gap: 8 }}>
                         {typeof row.durationMs === 'number' && <span>{row.durationMs}ms</span>}
@@ -789,7 +716,7 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
 
                     {row.targetHosts && row.targetHosts.length > 0 && (
                       <div className="muted-text" style={{ fontSize: 11.5 }}>
-                        Hosts: <code className="mono-xs">{row.targetHosts.join(', ')}</code>
+                        {t('cluster.host')} · <code className="mono-xs">{row.targetHosts.join(', ')}</code>
                       </div>
                     )}
 
@@ -797,7 +724,7 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
                       <code className="mono-xs muted-text" style={{ wordBreak: 'break-all', flex: 1 }}>
                         {row.paramsSummary}
                       </code>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                         {row.changeStats && (
                           <span className="mono-xs">
                             <span className="text-ok">+{row.changeStats.addedLines}</span> /{' '}
@@ -805,13 +732,13 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
                           </span>
                         )}
                         {(row.failedHostCount ?? 0) > 0 && (
-                          <span className="mini-tag text-danger">failed:{row.failedHostCount}</span>
+                          <span className="mini-tag text-danger">{t('aiOps.failed')} {row.failedHostCount}</span>
                         )}
                         {(row.unknownHostCount ?? 0) > 0 && (
-                          <span className="mini-tag text-warn">unknown:{row.unknownHostCount}</span>
+                          <span className="mini-tag text-warn">{t('aiOps.unknown')} {row.unknownHostCount}</span>
                         )}
                         {(row.pendingVerifyCount ?? 0) > 0 && (
-                          <span className="mini-tag text-warn">verify:{row.pendingVerifyCount}</span>
+                          <span className="mini-tag text-warn">{t('aiOps.pendingVerify')} {row.pendingVerifyCount}</span>
                         )}
                         {row.hasRuntimeDiff && (
                           <button
@@ -850,13 +777,13 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
 
       {/* Tab 3: MCP Rollbacks & Pending Verifies */}
       {tab === 'rollbacks' && (
-        <div style={{ flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 14 }}>
+        <div className="workbench-body">
           {lastRollbackReport && (
             <div className="info-card" style={{ borderColor: lastRollbackReport.conflicted > 0 ? 'var(--ui-danger)' : 'var(--ui-ok)' }}>
               <strong>
-                Rollback Result ({lastRollbackReport.remotePath}): {lastRollbackReport.succeeded} ok ·{' '}
-                {lastRollbackReport.conflicted} conflicted · {lastRollbackReport.blocked} blocked ·{' '}
-                {lastRollbackReport.failed} failed
+                {t('aiOps.rollbackResult')} ({lastRollbackReport.remotePath}) · {t('aiOps.success')} {lastRollbackReport.succeeded} ·{' '}
+                {t('aiOps.conflicted')} {lastRollbackReport.conflicted} · {t('aiOps.blocked')} {lastRollbackReport.blocked} ·{' '}
+                {t('aiOps.failed')} {lastRollbackReport.failed}
               </strong>
               <div style={{ marginTop: 6, display: 'flex', flexDirection: 'column', gap: 4 }}>
                 {lastRollbackReport.results.map((r) => (
@@ -870,7 +797,8 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             {mcpRollbacks.length === 0 ? (
-              <div className="info-card muted-text" style={{ textAlign: 'center', padding: 28 }}>
+              <div className="empty-state">
+                <RotateCcw size={28} strokeWidth={1.5} />
                 {t('aiOps.noRollbacks')}
               </div>
             ) : (
@@ -886,7 +814,7 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
                         <span className="mini-tag">MCP: {origin}</span>
                         <code className="mono-sm">{batch.remotePath}</code>
                         <span className="mini-tag">
-                          {batch.remainingRollbackableCount}/{batch.hostCount} rollbackable
+                          {batch.remainingRollbackableCount}/{batch.hostCount} {t('aiOps.rollBackable')}
                         </span>
                       </div>
                       <button
@@ -906,7 +834,7 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
                       {batch.hosts.map((h) => (
                         <span key={h.hostId} className={`mini-tag ${h.environment === 'prod' ? 'text-danger' : ''}`}>
-                          {h.hostLabel} [{h.environment.toUpperCase()}]{h.rolledBack ? ' ✓ rolled back' : ''}
+                          {h.hostLabel} [{h.environment.toUpperCase()}]{h.rolledBack ? ` ✓ ${t('aiOps.rolledBack')}` : ''}
                         </span>
                       ))}
                     </div>
@@ -922,16 +850,14 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
               {mcpVerifies.map((v) => (
                 <div key={v.verifyId} className="info-card" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                       <strong>{v.hostLabel}</strong>
-                      <span className={`mini-tag ${v.environment === 'prod' ? 'text-danger' : ''}`}>
-                        {v.environment.toUpperCase()}
-                      </span>
+                      <EnvironmentBadge env={v.environment} t={t} />
                       <code className="mono-xs">{v.resolvedPath}</code>
                     </div>
                     <div className="mono-xs muted-text">
-                      orig: {v.originalSha256.slice(0, 12)}… · target: {v.writtenSha256.slice(0, 12)}…
-                      {v.lastCheck && ` · status: ${v.lastCheck.state}`}
+                      {t('aiOps.original')} {v.originalSha256.slice(0, 12)}… · {t('aiOps.target')} {v.writtenSha256.slice(0, 12)}…
+                      {v.lastCheck && ` · ${t('cluster.status')} ${v.lastCheck.state}`}
                     </div>
                   </div>
                   <button
@@ -966,7 +892,7 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
                 </div>
               </div>
               <button type="button" className="btn-secondary btn-xs" onClick={() => setActiveDiff(null)}>
-                Close
+                {t('settings.close')}
               </button>
             </div>
             <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -994,7 +920,7 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
               <div className="err-box">{t('aiOps.takeoverWarn')}</div>
               <div className="info-card">
                 <div className="info-kv">
-                  <span>Origin MCP Agent</span>
+                  <span>{t('aiOps.origin')}</span>
                   <strong>
                     {takeoverTarget.initiatedBy?.kind === 'mcp'
                       ? takeoverTarget.initiatedBy.clientName
@@ -1002,11 +928,11 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
                   </strong>
                 </div>
                 <div className="info-kv">
-                  <span>Remote Path</span>
+                  <span>{t('aiOps.remotePath')}</span>
                   <code className="mono-xs">{takeoverTarget.remotePath}</code>
                 </div>
                 <div className="info-kv">
-                  <span>Targets</span>
+                  <span>{t('aiOps.targets')}</span>
                   <span style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
                     {takeoverTarget.hosts
                       .filter((h) => !h.rolledBack)
@@ -1046,7 +972,7 @@ export const AiOpsCenterView: React.FC<AiOpsCenterViewProps> = ({
                 disabled={takeoverBusy}
                 onClick={() => setTakeoverTarget(null)}
               >
-                Cancel
+                {t('auth.cancel')}
               </button>
               <button
                 type="button"

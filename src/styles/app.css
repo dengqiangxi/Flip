@@ -420,25 +420,6 @@ select {
   color: var(--ui-text);
 }
 
-.palette-trigger {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  height: 26px;
-  padding: 0 9px;
-  border-radius: 6px;
-  border: 1px solid var(--ui-border);
-  background: var(--ui-bg);
-  color: var(--ui-text-muted);
-  font-size: 12px;
-  cursor: pointer;
-}
-
-.palette-trigger:hover {
-  border-color: var(--ui-accent);
-  color: var(--ui-text);
-}
-
 kbd {
   font-family: 'SF Mono', Menlo, monospace;
   font-size: 11px;
@@ -617,6 +598,9 @@ kbd {
 
 .pane-search-bar {
   position: absolute;
+  max-width: calc(100% - 20px);
+  flex-wrap: wrap;
+  justify-content: flex-end;
   top: 8px;
   right: 14px;
   z-index: 20;
@@ -632,6 +616,8 @@ kbd {
 
 .pane-search-input {
   width: 200px;
+  min-width: 0;
+  flex: 1 1 150px;
   padding: 4px 8px;
   border-radius: 5px;
   border: 1px solid var(--ui-border);
@@ -674,12 +660,14 @@ kbd {
 
 .pane-ended-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
 }
 
 /* Placeholder & Modals */
 .placeholder-view {
   flex: 1;
+  overflow: auto;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -746,7 +734,7 @@ kbd {
 
 .palette-list {
   max-height: 340px;
-  overflow-y: auto;
+  overflow-y: scroll;
   padding: 6px;
 }
 
@@ -3767,7 +3755,7 @@ button:disabled {
   max-width: calc(100vw - 24px);
   background: var(--ui-surface);
   border: 1px solid var(--ui-border);
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   box-shadow: 0 14px 40px rgba(0, 0, 0, 0.36);
   z-index: 850;
   display: flex;
@@ -3795,7 +3783,7 @@ button:disabled {
 .approval-preview {
   margin: 0;
   padding: 6px 8px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   background: var(--ui-surface-alt);
   border: 1px solid var(--ui-border);
   max-height: 120px;
@@ -4747,7 +4735,6 @@ button:disabled {
 
 /* Status-bar persistent Ephemeral Loopback Port Forward capsule & popover */
 .ephemeral-pf-anchor {
-  position: relative;
   display: inline-flex;
   align-items: center;
 }
@@ -4770,12 +4757,17 @@ button:disabled {
   border-color: color-mix(in srgb, var(--ui-accent) 55%, transparent);
 }
 
+/* Anchor to the pane so the scrolling status bar does not clip the menu. */
 .ephemeral-pf-popover {
   position: absolute;
-  right: 0;
-  top: -6px;
+  left: 6px;
+  top: calc(100% - var(--statusbar-h) - 6px);
+  max-width: calc(100% - 12px);
+  max-height: calc(100% - var(--statusbar-h) - 12px);
+  display: flex;
+  flex-direction: column;
   z-index: 70;
-  width: 310px;
+  width: 380px;
   border-radius: var(--radius-md, 9px);
   border: 1px solid var(--ui-border-strong);
   background: color-mix(in srgb, var(--ui-surface) 97%, transparent);
@@ -4819,9 +4811,7 @@ button:disabled {
 .ephemeral-pf-info {
   flex: 1;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .ephemeral-pf-actions {

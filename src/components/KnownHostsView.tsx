@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { X } from 'lucide-react';
+import { Import, Search, ShieldCheck, X } from 'lucide-react';
 import type {
   FlipErrorPayload,
   KnownHostRecord,
@@ -42,12 +42,14 @@ export const KnownHostsView: React.FC<KnownHostsViewProps> = ({
         r.hostnames.toLowerCase().includes(q) ||
         r.fingerprint.toLowerCase().includes(q) ||
         r.keyType.toLowerCase().includes(q) ||
+        r.marker?.toLowerCase().includes(q) ||
         r.source.toLowerCase().includes(q),
     );
   }, [records, query]);
 
   const handlePreview = async () => {
     setBusy(true);
+    setPreview(null);
     setErrorMsg(null);
     setStatusMsg(null);
     try {
@@ -66,7 +68,7 @@ export const KnownHostsView: React.FC<KnownHostsViewProps> = ({
     try {
       const res = await applyKnownHostsImport(importPath.trim() || null, asSystemSource);
       setStatusMsg(
-        `Imported ${res.imported} entries (skipped ${res.skipped} duplicates, source=${res.source})`,
+        `${t('resources.imported')} ${res.imported} · ${t('resources.skip')} ${res.skipped} · ${t('resources.source')} ${res.source}`,
       );
       setPreview(null);
       setImportOpen(false);
@@ -79,39 +81,49 @@ export const KnownHostsView: React.FC<KnownHostsViewProps> = ({
   };
 
   return (
-    <div className="page-shell">
+    <div className="page-shell workbench-page resources-page">
       <div className="page-header">
-        <h2>
-          {t('knownHosts.title')} ({records.length})
-        </h2>
-        <button
-          className="btn-secondary"
-          onClick={() => {
-            setPreview(null);
-            setErrorMsg(null);
-            setImportOpen(true);
-          }}
-        >
-          {t('knownHosts.importBtn')}
-        </button>
+        <h2>{t('knownHosts.title')}</h2>
+        <div className="page-header-actions">
+          <button
+            className="btn-secondary"
+            onClick={() => {
+              setPreview(null);
+              setErrorMsg(null);
+              setImportOpen(true);
+            }}
+          >
+            <Import size={14} /> {t('knownHosts.importBtn')}
+          </button>
+        </div>
       </div>
-      <p className="muted-text">{t('knownHosts.readonlyHint')}</p>
-      {statusMsg && <div className="ok-box">{statusMsg}</div>}
-      {errorMsg && !importOpen && <div className="err-box">{errorMsg}</div>}
-
-      <input
-        className="filter-input"
-        value={query}
-        placeholder={t('knownHosts.search')}
-        onChange={(e) => setQuery(e.target.value)}
-      />
+      <div className="workbench-body">
+        <div className="workbench-tools">
+          <label className="workbench-search">
+            <Search size={14} />
+            <input
+              type="search"
+              value={query}
+              aria-label={t('knownHosts.search')}
+              placeholder={t('knownHosts.search')}
+              onChange={(e) => {
+                setConfirmDeleteId(null);
+                setQuery(e.target.value);
+              }}
+            />
+          </label>
+          <span className="resource-count">{filtered.length} / {records.length}</span>
+        </div>
+        <div className="resource-hint"><ShieldCheck size={14} />{t('knownHosts.readonlyHint')}</div>
+        {statusMsg && <div className="ok-box" role="status">{statusMsg}</div>}
+        {errorMsg && !importOpen && <div className="err-box" role="alert">{errorMsg}</div>}
 
       {filtered.length === 0 ? (
-        <div className="empty-state muted-text">{t('knownHosts.empty')}</div>
+        <div className="empty-state muted-text">{t(query.trim() ? 'resources.noMatches' : 'knownHosts.empty')}</div>
       ) : (
-        <div className="entity-grid">
+        <div className="entity-grid" role="list">
           {filtered.map((rec) => (
-            <div key={rec.id} className="entity-card">
+            <div key={rec.id} className="entity-card" role="listitem">
               <div className="entity-card-main">
                 <div className="entity-card-title">
                   <strong className="mono-sm selectable">{rec.hostnames}</strong>
@@ -170,27 +182,35 @@ export const KnownHostsView: React.FC<KnownHostsViewProps> = ({
         </div>
       )}
 
+      </div>
+
       {importOpen && (
         <Dialog
           open
+          closeOnBackdrop={!busy}
+          closeOnEscape={!busy}
           onClose={() => setImportOpen(false)}
           ariaLabelledBy="known-hosts-import-title"
           cardClassName="modal-card modal-lg"
         >
             <div className="modal-header">
               <h3 id="known-hosts-import-title">{t('knownHosts.importTitle')}</h3>
-              <button className="icon-btn" onClick={() => setImportOpen(false)}>
+              <button className="icon-btn" aria-label={t('settings.close')} disabled={busy} onClick={() => setImportOpen(false)}>
                 <X size={14} />
               </button>
             </div>
             <div className="modal-body form-grid">
               <label className="form-row">
-                <span>known_hosts Path</span>
+                <span>known_hosts · {t('resources.path')}</span>
                 <div className="vault-form-row">
                   <input
                     value={importPath}
                     placeholder="~/.ssh/known_hosts"
-                    onChange={(e) => setImportPath(e.target.value)}
+                    disabled={busy}
+                    onChange={(e) => {
+                      setPreview(null);
+                      setImportPath(e.target.value);
+                    }}
                   />
                   <button
                     type="button"
@@ -206,12 +226,10 @@ export const KnownHostsView: React.FC<KnownHostsViewProps> = ({
                 <input
                   type="checkbox"
                   checked={asSystemSource}
+                  disabled={busy}
                   onChange={(e) => setAsSystemSource(e.target.checked)}
                 />
-                <span>
-                  Mark imported entries as <code>source=system</code> (uncheck for unverified{' '}
-                  <code>source=import</code> candidates)
-                </span>
+                <span>{t('resources.systemSource')}</span>
               </label>
 
               {errorMsg && <div className="err-box">{errorMsg}</div>}
@@ -219,21 +237,20 @@ export const KnownHostsView: React.FC<KnownHostsViewProps> = ({
               {preview && (
                 <div className="info-card">
                   <div className="info-kv">
-                    <span>Source</span>
+                    <span>{t('resources.source')}</span>
                     <code>{preview.sourcePath}</code>
                   </div>
                   <div className="info-kv">
-                    <span>Summary</span>
+                    <span>{t('resources.total')} {preview.totalEntries}</span>
                     <strong>
-                      +{preview.newEntries} new / {preview.duplicateEntries} duplicates (
-                      {preview.totalEntries} total)
+                      {t('resources.newEntries')} {preview.newEntries} · {t('resources.duplicates')} {preview.duplicateEntries}
                     </strong>
                   </div>
                   <div className="diff-list">
                     {preview.entries.slice(0, 60).map((item, idx) => (
                       <div key={idx} className="diff-row">
                         <span className={`mini-tag ${item.duplicate ? '' : 'tag-pill'}`}>
-                          {item.duplicate ? 'skip' : 'new'}
+                          {t(item.duplicate ? 'resources.skip' : 'resources.newEntries')}
                         </span>
                         <span className="mono-xs">{item.hostnames}</span>
                         <span className="mini-tag">{item.keyType}</span>
@@ -248,6 +265,7 @@ export const KnownHostsView: React.FC<KnownHostsViewProps> = ({
               <button
                 type="button"
                 className="btn-ghost"
+                disabled={busy}
                 onClick={() => setImportOpen(false)}
               >
                 {t('auth.cancel')}

@@ -19,6 +19,7 @@ import { ignoreRowKey } from '../lib/inputHygiene';
 import { parsePaletteQuery } from '../lib/paletteSearch';
 import { useAnimatedPresence, useRetainedValue } from '../lib/useAnimatedPresence';
 import { Dialog } from './ui/Dialog';
+import { EnvironmentBadge } from './ui/Controls';
 
 export type PaletteCategory =
   | 'quick'
@@ -99,17 +100,11 @@ function categoryIcon(cat: PaletteCategory, cmd: PaletteCommand): React.ReactNod
     if (cmd.isFavorite) {
       return <Star size={12} fill="currentColor" style={{ color: 'var(--ui-warn)' }} />;
     }
-    if (cmd.envTag) {
-      return <span className={`env-dot env-dot-${cmd.envTag}`} />;
-    }
     return <Server size={13} strokeWidth={1.7} />;
   }
   if (cat === 'pane') {
     if (cmd.isPrivate) {
       return <EyeOff size={12} style={{ color: 'var(--ui-warn)' }} />;
-    }
-    if (cmd.envTag) {
-      return <span className={`env-dot env-dot-${cmd.envTag}`} />;
     }
     return <Terminal size={13} strokeWidth={1.7} />;
   }
@@ -511,24 +506,15 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           <kbd>ESC</kbd>
         </div>
 
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: 5,
-            padding: '5px 12px',
-            borderBottom: '1px solid var(--ui-border)',
-            flexWrap: 'wrap',
-          }}
-        >
+        <div className="palette-filters">
           {prefixChips.map((chip) => {
             const active = parsed.prefix === chip.prefix;
             return (
               <button
                 key={chip.prefix}
                 type="button"
-                className={active ? 'btn-primary btn-xs btn-compact' : 'btn-ghost btn-xs btn-compact'}
-                style={{ fontSize: 11, padding: '0 7px' }}
+                className="btn-ghost btn-xs btn-compact"
+                aria-pressed={active}
                 onClick={() => applyPrefixChip(chip.prefix)}
               >
                 <span className="mono-xs" style={{ fontWeight: 700, marginRight: 3 }}>
@@ -590,6 +576,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                         >
                           {cmd.label}
                         </span>
+                        {cmd.envTag && cmd.envTag !== 'local' && <EnvironmentBadge env={cmd.envTag} t={t} />}
                         {cmd.badge && (
                           <span
                             className="mini-tag"
@@ -628,7 +615,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                 : t('palette.unifiedFooterHint')}
             </span>
           </span>
-          <span className="mono-xs">flip ⌘K</span>
         </div>
     </Dialog>
   );

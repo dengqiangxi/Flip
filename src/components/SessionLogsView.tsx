@@ -3,7 +3,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ChevronDown,
   ChevronRight,
-  Clock,
+  CirclePlay,
   Columns2,
   Download,
   FolderOpen,
@@ -753,7 +753,7 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
         }
         setCursorIdx(preview);
       }
-      setInfoMsg(`Seeked to frame #${entry.frameSeq} (${formatElapsedMs(entry.elapsedMs)})`);
+      setInfoMsg(`${t('logs.frame')} #${entry.frameSeq} · ${formatElapsedMs(entry.elapsedMs)}`);
     } catch (err) {
       setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
     }
@@ -964,36 +964,39 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
   const canPlay = isGroupMode
     ? Boolean(activeGroup && activeGroup.tracks.some((tr) => tr.events.length > 0))
     : events.length > 0;
+  const hasRecordings = logs.length > 0 || groups.length > 0;
+  const showPlayer = Boolean(activeGroup || selectedId);
+  const markerCount = isGroupMode ? filteredGroupMarkers.length : filteredSingleEntries.length;
 
   return (
-    <div className="entity-view">
-      <div className="entity-header">
-        <h2>{t('logs.title')}</h2>
-        <div className="row-actions">
+    <div className="page-shell workbench-page logs-page">
+      <div className="page-header">
+        <h2 title={t('logs.title')}>{t('nav.logs')}</h2>
+        <div className="page-header-actions">
           {emptyCleanableCount > 0 && (
             <button
               type="button"
               className="btn-ghost btn-xs"
               onClick={() => setCleanEmptyOpen(true)}
             >
-              <Trash2 size={12} /> {t('logs.cleanEmpty')} ({emptyCleanableCount})
+              <Trash2 size={14} /> {t('logs.cleanEmpty')} ({emptyCleanableCount})
             </button>
           )}
           <button type="button" className="btn-ghost btn-xs" onClick={() => void refresh()}>
-            <RefreshCw size={12} /> {t('sftp.refresh')}
+            <RefreshCw size={14} /> {t('sftp.refresh')}
           </button>
         </div>
       </div>
 
-      {errorMsg && <div className="banner-error">{errorMsg}</div>}
-      {infoMsg && <div className="banner-info">{infoMsg}</div>}
+      {errorMsg && <div className="banner-error" role="alert">{errorMsg}</div>}
+      {infoMsg && <div className="banner-info" role="status">{infoMsg}</div>}
 
-      <div className="logs-layout">
+      <div className={`logs-layout${hasRecordings ? '' : ' is-empty'}`}>
         {/* Left: Unified Split-Group + Standalone Recordings List */}
         <section className="logs-list-pane">
           <div className="logs-list-toolbar">
             <div className="logs-search-wrap">
-              <Search size={12} aria-hidden="true" className="muted-text" />
+              <Search size={15} aria-hidden="true" className="muted-text" />
               <input
                 className="logs-search-input"
                 aria-label={t('logs.searchPlaceholder')}
@@ -1025,6 +1028,7 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
                 <button
                   key={id}
                   type="button"
+                  aria-pressed={filterMode === id}
                   className={`tag-chip ${filterMode === id ? 'active' : ''}`}
                   onClick={() => setFilterMode(id)}
                 >
@@ -1036,7 +1040,19 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
 
           <div className="logs-items-scroll" ref={logsListRef} role="list">
             {visibleItems.length === 0 ? (
-              <div className="empty-state">{t('logs.empty')}</div>
+              <div className="logs-empty" role="listitem">
+                {t('logs.noMatches')}
+                <button
+                  type="button"
+                  className="btn-secondary btn-xs"
+                  onClick={() => {
+                    setSearchQuery('');
+                    setFilterMode('all');
+                  }}
+                >
+                  {t('logs.clearFilters')}
+                </button>
+              </div>
             ) : (() => {
               const allRowKeys: string[] = [];
               for (const item of visibleItems) {
@@ -1104,6 +1120,7 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
                       tabIndex={rowKey === activeTabStopKey ? 0 : -1}
                       data-log-row="true"
                       data-log-row-key={rowKey}
+                      aria-current={isActive}
                       className={`logs-item ${isActive ? 'active' : ''}`}
                       onFocus={() => setFocusedRowKey(rowKey)}
                       onClick={() => void loadGroup(g)}
@@ -1163,7 +1180,7 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
                           </span>
                         )}
                         <span className="muted-text mono-xs tabular-nums">
-                          {formatBytes(g.totalSize)} · {g.totalCommandCount} cmds
+                          {formatBytes(g.totalSize)} · {g.totalCommandCount} {t('logs.commandUnit')}
                           {dur ? ` · ${dur}` : ''}
                         </span>
                       </div>
@@ -1187,7 +1204,7 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
                         <button
                           type="button"
                           className="btn-ghost btn-xs"
-                          style={{ padding: '2px 5px', fontSize: 10.5 }}
+                          aria-expanded={expanded}
                           onClick={(e) => {
                             e.stopPropagation();
                             setExpandedGroups((prev) => ({ ...prev, [g.id]: !prev[g.id] }));
@@ -1249,6 +1266,7 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
                                 tabIndex={subKey === activeTabStopKey ? 0 : -1}
                                 data-log-row="true"
                                 data-log-row-key={subKey}
+                                aria-current={selectedId === pane.id}
                                 className={`logs-group-subitem ${selectedId === pane.id ? 'active' : ''}`}
                                 onFocus={() => setFocusedRowKey(subKey)}
                                 onClick={() => void loadLog(pane)}
@@ -1284,7 +1302,7 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
                               >
                               <span className="truncate mono-xs">{pane.hostLabel}</span>
                               <span className="muted-text mono-xs tabular-nums">
-                                {formatBytes(pane.size)} · {pane.commandCount} cmds
+                                {formatBytes(pane.size)} · {pane.commandCount} {t('logs.commandUnit')}
                               </span>
                               <IconButton
                                 style={{ width: 20, height: 20 }}
@@ -1323,6 +1341,7 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
                     tabIndex={rowKey === activeTabStopKey ? 0 : -1}
                     data-log-row="true"
                     data-log-row-key={rowKey}
+                    aria-current={!isGroupMode && selectedId === log.id}
                     className={`logs-item ${!isGroupMode && selectedId === log.id ? 'active' : ''}`}
                     onFocus={() => setFocusedRowKey(rowKey)}
                     onClick={() => void loadLog(log)}
@@ -1370,7 +1389,7 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
                         </span>
                       )}
                       <span className="muted-text mono-xs tabular-nums">
-                        {formatBytes(log.size)} · {log.commandCount} cmds
+                        {formatBytes(log.size)} · {log.commandCount} {t('logs.commandUnit')}
                         {dur ? ` · ${dur}` : ''}
                       </span>
                     </div>
@@ -1382,18 +1401,11 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
                       </div>
                     )}
 
-                    <div className="logs-item-preview mono-xs" title={log.commandPreview ?? ''}>
-                      <TermIcon size={11} />
-                      <span>
-                        {log.commandPreview ? `$ ${log.commandPreview}` : t('logs.noCommandsHint')}
-                      </span>
-                    </div>
-
                     <div className="logs-item-footer">
-                      <span className="muted-text mono-xs tabular-nums" title={fullTime}>
-                        <Clock size={10} style={{ verticalAlign: -1, marginRight: 3 }} />
-                        {fullTime}
-                      </span>
+                      <div className="logs-item-preview mono-xs" title={log.commandPreview ?? ''}>
+                        <TermIcon size={11} />
+                        <span>{log.commandPreview || t('logs.noCommandsHint')}</span>
+                      </div>
                       <div className="logs-item-actions">
                         <IconButton
                           label={t('logs.renameTitle')}
@@ -1440,7 +1452,14 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
         </section>
 
         {/* Right: Single-Pane OR Synchronized Multi-Pane Split Playback Theater */}
-        <section className="logs-player-pane">
+        <section className={`logs-player-pane${showPlayer ? '' : ' is-idle'}`}>
+          {!showPlayer && (
+            <div className="logs-empty">
+              <CirclePlay size={32} strokeWidth={1.5} />
+              <strong>{t(hasRecordings ? 'logs.selectRecording' : 'logs.emptyTitle')}</strong>
+              {!hasRecordings && <span>{t('logs.recordHint')}</span>}
+            </div>
+          )}
           <div className="logs-controls">
             <button
               type="button"
@@ -1480,7 +1499,7 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
             </button>
             <select
               className="ui-select"
-              aria-label={`${t('logs.play')} (${speed}x)`}
+              aria-label={t('logs.speed')}
               value={speed}
               onChange={(e) => setSpeed(Number(e.target.value))}
             >
@@ -1494,7 +1513,7 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
               <>
                 <input
                   type="range"
-                  aria-label={t('logs.replay')}
+                  aria-label={t('logs.position')}
                   aria-valuetext={`${formatElapsedMs(groupMasterMs)} / ${formatElapsedMs(activeGroup.totalDurationMs)}`}
                   min={0}
                   max={activeGroup.totalDurationMs}
@@ -1513,7 +1532,7 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
               <>
                 <input
                   type="range"
-                  aria-label={t('logs.replay')}
+                  aria-label={t('logs.position')}
                   aria-valuetext={`${cursorIdx} / ${events.length}`}
                   min={0}
                   max={events.length}
@@ -1547,15 +1566,23 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
             )}
 
             <div className="logs-markers-pane">
-              <div className="sftp-bottom-title">{t('logs.markers')}</div>
-              <input
-                className="sftp-path-input"
-                aria-label={t('logs.filterMarkers')}
-                placeholder={t('logs.filterMarkers')}
-                value={markerFilter}
-                onChange={(e) => setMarkerFilter(e.target.value)}
-              />
+              <strong title={t('logs.markers')}>{t('logs.markerTitle')}</strong>
+              <div className="logs-search-wrap">
+                <Search size={14} aria-hidden="true" className="muted-text" />
+                <input
+                  className="logs-search-input"
+                  aria-label={t('logs.filterMarkers')}
+                  placeholder={t('logs.filterMarkers')}
+                  value={markerFilter}
+                  onChange={(e) => setMarkerFilter(e.target.value)}
+                />
+              </div>
               <div className="logs-markers-list">
+                {markerCount === 0 && (
+                  <div className="muted-text">
+                    {t(markerFilter.trim() ? 'logs.noMarkerMatches' : 'logs.noMarkers')}
+                  </div>
+                )}
                 {isGroupMode && activeGroup
                   ? filteredGroupMarkers.map((entry, idx) => (
                       <button
@@ -1571,7 +1598,7 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
                           {entry.command ??
                             (entry.cols
                               ? `${entry.cols}x${entry.rows}`
-                              : `frame #${entry.frameSeq}`)}
+                              : `${t('logs.frame')} #${entry.frameSeq}`)}
                         </span>
                         <span className="muted-text tabular-nums">
                           {formatElapsedMs(entry.elapsedMs)}
@@ -1585,12 +1612,14 @@ export const SessionLogsView: React.FC<SessionLogsViewProps> = ({ dataDir, theme
                         className="marker-btn"
                         onClick={() => void handleSeekIndexEntry(entry)}
                       >
-                        <span className="pill-badge">{entry.kind}</span>
+                        {entry.command
+                          ? <TermIcon size={13} aria-label={t('pane.timeline')} />
+                          : <span className="pill-badge">{entry.kind}</span>}
                         <span className="truncate mono" style={{ flex: 1 }}>
                           {entry.command ??
                             (entry.cols
                               ? `${entry.cols}x${entry.rows}`
-                              : `frame #${entry.frameSeq}`)}
+                              : `${t('logs.frame')} #${entry.frameSeq}`)}
                         </span>
                         <span className="muted-text tabular-nums">
                           {formatElapsedMs(entry.elapsedMs)}

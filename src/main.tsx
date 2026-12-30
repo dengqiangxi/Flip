@@ -4,9 +4,14 @@ import { App } from './App';
 import { installGlobalInputHygiene } from './lib/inputHygiene';
 import './styles/app.css';
 import './styles/design-2035.css';
+import './styles/workbench.css';
 import './styles/hosts.css';
 import './styles/hosts-rows.css';
 import './styles/hosts-inspector.css';
+import './styles/resources.css';
+import './styles/operations.css';
+import './styles/transfers.css';
+import './styles/preferences.css';
 
 installGlobalInputHygiene();
 

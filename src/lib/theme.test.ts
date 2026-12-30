@@ -170,7 +170,7 @@ describe('WCAG 2.2 runtime contrast solver', () => {
     const { props } = createMockDom();
     const styles = appCss + '\n' + designCss;
     const rule = (selector: string) => styles.split(selector + ' {').slice(1).at(-1)?.split('}')[0] ?? '';
-    expect(rule('.notif-filter-count')).not.toContain('opacity:');
+    expect(rule('.notif-drawer-filters')).not.toContain('opacity:');
     const pairs = [
       '.tab-close-confirm-btn.is-confirm',
       '.tab-close-confirm-btn.is-cancel',

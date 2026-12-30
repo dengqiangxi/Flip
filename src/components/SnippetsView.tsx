@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Folder, ShieldAlert, X } from 'lucide-react';
+import { Folder, Plus, Search, Send, ShieldAlert, X } from 'lucide-react';
 import type { SnippetExpandPreview, SnippetRecord } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import { Dialog } from './ui/Dialog';
@@ -36,7 +36,7 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({
   onRunSnippetRecord,
 }) => {
   const [query, setQuery] = useState('');
-  const [selectedFolder, setSelectedFolder] = useState<string>('ALL');
+  const [folderFilter, setSelectedFolder] = useState('');
   const [modalOpen, setModalOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [label, setLabel] = useState('');
@@ -69,10 +69,11 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({
     return Array.from(set).sort();
   }, [snippets]);
 
+  const selectedFolder = folders.includes(folderFilter) ? folderFilter : '';
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return snippets.filter((s) => {
-      if (selectedFolder !== 'ALL' && (s.folder ?? '') !== selectedFolder) return false;
+      if (selectedFolder && s.folder?.trim() !== selectedFolder) return false;
       if (!q) return true;
       return (
         s.label.toLowerCase().includes(q) ||
@@ -118,70 +119,62 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({
   };
 
   return (
-    <div className="page-shell">
+    <div className="page-shell workbench-page resources-page">
       <div className="page-header">
-        <h2>{t('snippets.title')}</h2>
-        <button
-          className="btn-primary"
-          onClick={() => {
-            const nextFolder = selectedFolder !== 'ALL' ? selectedFolder : '';
-            setEditingId(null);
-            setLabel('');
-            setFolder(nextFolder);
-            setConfirmBeforeRun(false);
-            setScript('');
-            setTags('');
-            saveAction.clearError();
-            setModalOpen(true);
-          }}
-        >
-          + {t('snippets.new')}
-        </button>
+        <h2>{t('nav.snippets')}</h2>
+        <div className="page-header-actions">
+          <button
+            className="btn-secondary"
+            onClick={() => {
+              setEditingId(null);
+              setLabel('');
+              setFolder(selectedFolder);
+              setConfirmBeforeRun(false);
+              setScript('');
+              setTags('');
+              saveAction.clearError();
+              setModalOpen(true);
+            }}
+          >
+            <Plus size={14} /> {t('snippets.new')}
+          </button>
+        </div>
       </div>
 
-      <p className="muted-text">
-        {t('snippets.varsHint')} · <code>{'{{var:default}}'}</code>
-      </p>
-
-      <input
-        className="filter-input"
-        value={query}
-        placeholder={t('snippets.search')}
-        onChange={(e) => setQuery(e.target.value)}
-      />
-
-      {folders.length > 0 && (
-        <div className="tag-filter-row">
-          <button
-            type="button"
-            className={`tag-chip ${selectedFolder === 'ALL' ? 'active' : ''}`}
-            onClick={() => setSelectedFolder('ALL')}
-          >
-            All ({snippets.length})
-          </button>
-          {folders.map((f) => (
-            <button
-              key={f}
-              type="button"
-              className={`tag-chip ${selectedFolder === f ? 'active' : ''}`}
-              onClick={() => setSelectedFolder(selectedFolder === f ? 'ALL' : f)}
+      <div className="workbench-body">
+        <div className="workbench-tools">
+          <label className="workbench-search">
+            <Search size={14} />
+            <input
+              type="search"
+              value={query}
+              aria-label={t('snippets.search')}
+              placeholder={t('snippets.search')}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+          </label>
+          {folders.length > 0 && (
+            <select
+              className="ui-select resource-folder"
+              aria-label={t('snippet.folder')}
+              value={selectedFolder}
+              onChange={(e) => setSelectedFolder(e.target.value)}
             >
-              <Folder size={10} style={{ verticalAlign: -1, marginRight: 4 }} />
-              {f}
-            </button>
-          ))}
+              <option value="">{t('resources.folders')}</option>
+              {folders.map((f) => <option key={f} value={f}>{f}</option>)}
+            </select>
+          )}
+          <span className="resource-count">{filtered.length} / {snippets.length}</span>
         </div>
-      )}
-
       {filtered.length === 0 ? (
-        <div className="empty-state muted-text">{t('snippets.empty')}</div>
+        <div className="empty-state muted-text">{t(snippets.length ? 'resources.noMatches' : 'snippets.empty')}</div>
       ) : (
-        <div className="entity-grid">
+        <div className="entity-grid" role="list">
           {filtered.map((s) => {
             const customVars = extractSnippetCustomVars(s.script);
             const danger = isDangerousSnippet(s.script);
             return (
-              <div key={s.id} className="entity-card">
+              <div key={s.id} className="entity-card" role="listitem">
                 <div className="entity-card-main">
                   <div className="entity-card-title">
                     <strong>{s.label}</strong>
@@ -192,12 +185,12 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({
                       </span>
                     )}
                     {customVars.length > 0 && (
-                      <span className="pill-badge">{customVars.length} vars</span>
+                      <span className="pill-badge">{customVars.length} {t('resources.vars')}</span>
                     )}
                     {(s.confirmBeforeRun || danger) && (
                       <span className="mini-tag text-danger">
                         <ShieldAlert size={9} style={{ verticalAlign: -1, marginRight: 3 }} />
-                        confirm
+                        {t('resources.confirm')}
                       </span>
                     )}
                     {s.tags.map((tg) => (
@@ -210,11 +203,11 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({
                 </div>
                 <div className="entity-card-actions">
                   <button
-                    className="btn-primary btn-xs"
+                    className="btn-ghost btn-xs resource-action"
                     disabled={!hasActiveTerminal}
                     onClick={() => void handleRunClick(s)}
                   >
-                    {t('snippets.run')}
+                    <Send size={13} /> {t('snippets.run')}
                   </button>
                   <button
                     className="btn-ghost btn-xs"
@@ -246,6 +239,8 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({
           })}
         </div>
       )}
+
+      </div>
 
       {/* Create / Edit Snippet Modal */}
       {modalOpen && (
@@ -382,7 +377,7 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({
               </pre>
               {previewTarget.preview.unresolvedVars.length > 0 && (
                 <InlineBanner tone="warn" className="warn-box">
-                  Unresolved variables kept verbatim:{' '}
+                  {t('resources.unresolved')} ·{' '}
                   <code>{previewTarget.preview.unresolvedVars.join(', ')}</code>
                 </InlineBanner>
               )}

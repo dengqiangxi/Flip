@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -10,13 +10,10 @@ import {
   Copy,
   Download,
   EyeOff,
-  FileCode2,
   GitCompare,
   History,
-  Layers,
   Play,
   RefreshCw,
-  ScrollText,
   Search,
   Server,
   ShieldAlert,
@@ -77,7 +74,8 @@ import { isDangerousSnippet } from '../lib/highlighter';
 import { ClusterBaselineDiffView } from './ClusterBaselineDiffView';
 import { ClusterLogsTab } from './ClusterLogsTab';
 import { ClusterPatchTab } from './ClusterPatchTab';
-import { InlineBanner } from './ui/Controls';
+import { EnvironmentBadge, InlineBanner, Segmented } from './ui/Controls';
+import { Drawer } from './ui/Dialog';
 import { inferHostEnv } from './Sidebar';
 
 export const MAX_CLUSTER_TARGETS = 100;
@@ -336,8 +334,8 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
     };
   }, []);
 
-  // Re-sync default diff hosts and best default result tab when activeReport changes
-  useEffect(() => {
+  // Apply report defaults before a first interaction can change the sort or filters.
+  useLayoutEffect(() => {
     if (!activeReport) return;
     const pair = pickDefaultDiffPair(activeReport);
     setDiffBaseKey(pair.baseTargetKey ?? '');
@@ -787,127 +785,95 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
 
   return (
     <div
-      className="page-shell cluster-view"
+      className="page-shell workbench-page cluster-view"
       style={isActive ? undefined : { display: 'none' }}
     >
-      {/* Header */}
-      <div className="cluster-header">
-        <div className="cluster-header-left">
-          <div className="cluster-title-row">
-            <Layers size={18} strokeWidth={1.7} />
-            <h2>{t('cluster.title')}</h2>
-          </div>
-          <span className="cluster-subtitle">{t('cluster.subtitle')}</span>
-        </div>
-
-        <div className="cluster-header-right">
-          <div className="cluster-subtabs" role="tablist">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={subTab === 'health'}
-              className={`cluster-subtab-btn ${subTab === 'health' ? 'active' : ''}`}
-              onClick={() => setSubTab('health')}
-            >
-              <Activity size={13} />
-              <span>{t('cluster.tabHealth')}</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={subTab === 'batch'}
-              className={`cluster-subtab-btn ${subTab === 'batch' ? 'active' : ''}`}
-              onClick={() => setSubTab('batch')}
-            >
-              <Terminal size={13} />
-              <span>{t('cluster.tabBatch')}</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={subTab === 'patch'}
-              className={`cluster-subtab-btn ${subTab === 'patch' ? 'active' : ''}`}
-              onClick={() => setSubTab('patch')}
-            >
-              <FileCode2 size={13} />
-              <span>{t('cluster.tabPatch')}</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={subTab === 'logs'}
-              className={`cluster-subtab-btn ${subTab === 'logs' ? 'active' : ''}`}
-              onClick={() => setSubTab('logs')}
-            >
-              <ScrollText size={13} />
-              <span>{t('cluster.tabLogs')}</span>
-            </button>
-          </div>
-
-          <div className="cluster-history-wrap">
-            <button
-              type="button"
-              className={`btn-secondary btn-xs ${historyOpen ? 'is-active' : ''}`}
-              onClick={() => setHistoryOpen((v) => !v)}
-            >
-              <History size={13} />
-              <span>
-                {t('cluster.history')} ({history.length})
-              </span>
-            </button>
-            {historyOpen && (
-              <div className="cluster-history-popover">
-                <div className="cluster-history-head">
-                  <span>{t('cluster.history')}</span>
-                  {history.length > 0 && (
-                    <button
-                      type="button"
-                      className={clearHistoryGuard.armed ? 'btn-danger btn-xs' : 'btn-ghost btn-xs'}
-                      disabled={clearHistoryGuard.busy}
-                      onClick={() => void clearHistoryGuard.trigger()}
-                      onBlur={() => clearHistoryGuard.disarm()}
-                    >
-                      <Trash2 size={11} />
+      <div className="page-header">
+        <h2 title={t('cluster.subtitle')}>{t('cluster.title')}</h2>
+        <Segmented<ClusterSubTab>
+          role="tablist"
+          ariaLabel={t('cluster.title')}
+          value={subTab}
+          onChange={setSubTab}
+          options={[
+            { value: 'health', label: t('cluster.tabHealth') },
+            { value: 'batch', label: t('cluster.tabBatch') },
+            { value: 'patch', label: t('cluster.tabPatch') },
+            { value: 'logs', label: t('cluster.tabLogs') },
+          ]}
+        />
+        <div className="page-header-actions cluster-history-wrap">
+          <button
+            type="button"
+            className="btn-secondary"
+            aria-haspopup="dialog"
+            aria-expanded={historyOpen}
+            onMouseDown={(e) => { if (historyOpen) e.stopPropagation(); }}
+            onClick={(e) => {
+              e.currentTarget.focus();
+              setHistoryOpen((open) => !open);
+            }}
+          >
+            <History size={14} />
+            {t('cluster.history')} ({history.length})
+          </button>
+          <Drawer
+            open={isActive && historyOpen}
+            onClose={() => setHistoryOpen(false)}
+            closeOnClickOutside
+            animated={false}
+            ariaLabel={t('cluster.history')}
+            className="cluster-history-popover"
+          >
+            <div className="cluster-history-head">
+              <span>{t('cluster.history')}</span>
+              {history.length > 0 && (
+                <button
+                  type="button"
+                  className={clearHistoryGuard.armed ? 'btn-danger btn-xs' : 'btn-ghost btn-xs'}
+                  disabled={clearHistoryGuard.busy}
+                  onClick={() => void clearHistoryGuard.trigger()}
+                  onBlur={() => clearHistoryGuard.disarm()}
+                >
+                  <Trash2 size={11} />
+                  <span>
+                    {clearHistoryGuard.busy
+                      ? t('confirm.clearing')
+                      : clearHistoryGuard.armed
+                        ? t('confirm.clearAction')
+                        : t('cluster.clearHistory')}
+                  </span>
+                </button>
+              )}
+            </div>
+            {history.length === 0 ? (
+              <div className="cluster-history-empty">{t('cluster.noHistory')}</div>
+            ) : (
+              <div className="cluster-history-list">
+                {history.map((item) => (
+                  <button
+                    key={item.taskId}
+                    type="button"
+                    className={`cluster-history-item ${activeReport?.taskId === item.taskId ? 'active' : ''}`}
+                    onClick={() => {
+                      setActiveReport(item);
+                      setSubTab('batch');
+                      setHistoryOpen(false);
+                    }}
+                  >
+                    <div className="cluster-history-cmd">{item.command}</div>
+                    <div className="cluster-history-meta">
                       <span>
-                        {clearHistoryGuard.busy
-                          ? t('confirm.clearing')
-                          : clearHistoryGuard.armed
-                            ? t('confirm.clearAction')
-                            : t('cluster.clearHistory')}
+                        {item.summary.succeeded}/{item.summary.targetTotal} OK
                       </span>
-                    </button>
-                  )}
-                </div>
-                {history.length === 0 ? (
-                  <div className="cluster-history-empty">{t('cluster.noHistory')}</div>
-                ) : (
-                  <div className="cluster-history-list">
-                    {history.map((item) => (
-                      <button
-                        key={item.taskId}
-                        type="button"
-                        className={`cluster-history-item ${activeReport?.taskId === item.taskId ? 'active' : ''}`}
-                        onClick={() => {
-                          setActiveReport(item);
-                          setSubTab('batch');
-                          setHistoryOpen(false);
-                        }}
-                      >
-                        <div className="cluster-history-cmd">{item.command}</div>
-                        <div className="cluster-history-meta">
-                          <span>
-                            {item.summary.succeeded}/{item.summary.targetTotal} OK
-                          </span>
-                          <span>{item.execMode}</span>
-                          <span>{item.createdAt.slice(11, 19)}</span>
-                        </div>
-                      </button>
-                    ))}
-                  </div>
-                )}
+                      <span>{item.execMode}</span>
+                      <span>{item.createdAt.slice(11, 19)}</span>
+                    </div>
+                  </button>
+                ))}
               </div>
             )}
-          </div>
+          </Drawer>
         </div>
       </div>
 
@@ -917,6 +883,7 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
           <div className="cluster-seg-group">
             <button
               type="button"
+              aria-pressed={targetMode === 'group'}
               className={`cluster-seg-btn ${targetMode === 'group' ? 'active' : ''}`}
               onClick={() => setTargetMode('group')}
             >
@@ -924,6 +891,7 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
             </button>
             <button
               type="button"
+              aria-pressed={targetMode === 'hosts'}
               className={`cluster-seg-btn ${targetMode === 'hosts' ? 'active' : ''}`}
               onClick={() => setTargetMode('hosts')}
             >
@@ -931,6 +899,7 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
             </button>
             <button
               type="button"
+              aria-pressed={targetMode === 'sessions'}
               className={`cluster-seg-btn ${targetMode === 'sessions' ? 'active' : ''}`}
               onClick={() => {
                 setTargetMode('sessions');
@@ -981,7 +950,7 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
             {protectedHostTargets.length > 0 && (
               <span className="cluster-pill tone-warn">
                 <ShieldAlert size={11} />
-                <span>Protected ×{protectedHostTargets.length}</span>
+                <span>{t('cluster.protected')} ×{protectedHostTargets.length}</span>
               </span>
             )}
           </div>
@@ -990,10 +959,11 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
         {targetMode === 'hosts' && (
           <div className="cluster-picker-box">
             <div className="cluster-picker-toolbar">
-              <div className="cluster-search-input">
+              <div className="workbench-search">
                 <Search size={12} />
                 <input
-                  type="text"
+                  type="search"
+                  aria-label={t('cluster.filterTargets')}
                   value={targetFilter}
                   onChange={(e) => setTargetFilter(e.target.value)}
                   placeholder={t('cluster.filterTargets')}
@@ -1019,6 +989,7 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
               </button>
             </div>
             <div className="cluster-chip-list">
+              {!visibleHostPickerList.length && <span className="muted-text">{t('hosts.noMatches')}</span>}
               {visibleHostPickerList.map((h) => {
                 const checked = selectedHostIds.includes(h.id);
                 const disabled = !checked && selectedHostIds.length >= MAX_CLUSTER_TARGETS;
@@ -1028,6 +999,7 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
                     key={h.id}
                     type="button"
                     disabled={disabled}
+                    aria-pressed={checked}
                     className={`cluster-target-chip ${checked ? 'selected' : ''} env-${env}`}
                     onClick={() =>
                       setSelectedHostIds((prev) => {
@@ -1037,9 +1009,9 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
                       })
                     }
                   >
-                    <span className="chip-dot" />
-                    <span>{h.label}</span>
-                    {env !== 'unknown' && <span className="chip-env">{env.toUpperCase()}</span>}
+                    <span className="chip-dot">{checked && <Check size={12} />}</span>
+                    <span className="truncate" title={h.label}>{h.label}</span>
+                    {env !== 'unknown' && <EnvironmentBadge env={env} t={t} />}
                     {h.effectiveProtectionMode && h.effectiveProtectionMode !== 'standard' && (
                       <ShieldAlert size={11} />
                     )}
@@ -1076,6 +1048,7 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
               </button>
             </div>
             <div className="cluster-chip-list">
+              {!runningSessions.length && <span className="muted-text">{t('cluster.emptySessions')}</span>}
               {runningSessions.map((s) => {
                 const checked = selectedSessionIds.includes(s.sessionId);
                 const disabled = !checked && selectedSessionIds.length >= MAX_CLUSTER_TARGETS;
@@ -1084,6 +1057,7 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
                     key={s.sessionId}
                     type="button"
                     disabled={disabled}
+                    aria-pressed={checked}
                     className={`cluster-target-chip ${checked ? 'selected' : ''}`}
                     onClick={() =>
                       setSelectedSessionIds((prev) => {
@@ -1095,8 +1069,8 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
                       })
                     }
                   >
-                    <span className="chip-dot" />
-                    <span>{s.title}</span>
+                    <span className="chip-dot">{checked && <Check size={12} />}</span>
+                    <span className="truncate" title={s.title}>{s.title}</span>
                     <span className="chip-env">{s.kind.toUpperCase()}</span>
                     {s.privateMode && <EyeOff size={11} />}
                   </button>
@@ -1169,7 +1143,37 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
 
           {healthError && <InlineBanner tone="error" className="error-banner">{healthError}</InlineBanner>}
 
-          {!healthReport ? (
+          {!healthReport && targetMode === 'group' && resolvedHosts.length > 0 ? (
+            <div className="cluster-table-wrap">
+              <table className="cluster-table cluster-preview">
+                <caption>{t('cluster.noHealthYet')}</caption>
+                <thead>
+                  <tr>
+                    <th>{t('cluster.targetPreview')}</th>
+                    <th>{t('cluster.address')}</th>
+                    <th>{t('env.label')}</th>
+                    <th>{t('protect.label')}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {resolvedHosts.map((host) => (
+                    <tr key={host.id}>
+                      <td><strong>{host.label}</strong></td>
+                      <td><code>{host.address}:{host.port}</code></td>
+                      <td><EnvironmentBadge env={inferHostEnv(host)} t={t} /></td>
+                      <td>
+                        {(host.effectiveProtectionMode ?? host.protectionMode) === 'strict_readonly' ? (
+                          <span className="protection-pill is-strict">{t('protect.badgeStrict')}</span>
+                        ) : (host.effectiveProtectionMode ?? host.protectionMode) === 'guarded' ? (
+                          <span className="protection-pill is-guarded">{t('protect.badgeGuarded')}</span>
+                        ) : t('hosts.detailStandard')}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : !healthReport ? (
             <div className="cluster-empty-state">
               <Activity size={28} strokeWidth={1.4} />
               <p>{t('cluster.noHealthYet')}</p>
@@ -1178,29 +1182,29 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
             <>
               <div className="cluster-kpi-strip">
                 <div className="cluster-kpi">
-                  <span className="kpi-label">Collected</span>
+                  <span className="kpi-label">{t('cluster.collected')}</span>
                   <span className="kpi-val">
                     {healthReport.summary.collectedCount}/{healthReport.summary.matchedHosts}
                   </span>
                 </div>
                 <div className="cluster-kpi tone-ok">
-                  <span className="kpi-label">Healthy</span>
+                  <span className="kpi-label">{t('cluster.health.healthy')}</span>
                   <span className="kpi-val">{healthReport.summary.healthyCount}</span>
                 </div>
                 <div className="cluster-kpi tone-warn">
-                  <span className="kpi-label">Warn</span>
+                  <span className="kpi-label">{t('cluster.health.warn')}</span>
                   <span className="kpi-val">{healthReport.summary.warnCount}</span>
                 </div>
                 <div className="cluster-kpi tone-danger">
-                  <span className="kpi-label">Danger</span>
+                  <span className="kpi-label">{t('cluster.health.danger')}</span>
                   <span className="kpi-val">{healthReport.summary.dangerCount}</span>
                 </div>
                 <div className="cluster-kpi">
-                  <span className="kpi-label">Unconnected</span>
+                  <span className="kpi-label">{t('cluster.health.unconnected')}</span>
                   <span className="kpi-val">{healthReport.summary.unconnectedCount}</span>
                 </div>
                 <div className="cluster-kpi">
-                  <span className="kpi-label">Peak Load/Core</span>
+                  <span className="kpi-label">{t('cluster.peakLoad')}</span>
                   <span className="kpi-val">
                     {healthReport.summary.maxLoadRatioPct != null
                       ? `${healthReport.summary.maxLoadRatioPct.toFixed(1)}%`
@@ -1211,7 +1215,7 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
                   )}
                 </div>
                 <div className="cluster-kpi">
-                  <span className="kpi-label">Peak Disk Mount</span>
+                  <span className="kpi-label">{t('cluster.peakDisk')}</span>
                   <span className="kpi-val">
                     {healthReport.summary.maxMountDiskPct != null
                       ? `${healthReport.summary.maxMountDiskPct}%`
@@ -1245,17 +1249,17 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
                 <table className="cluster-table">
                   <thead>
                     <tr>
-                      <th>Host</th>
-                      <th>Status</th>
-                      <th className="num">Load (1/5/15m)</th>
-                      <th className="num">Load/Core</th>
+                      <th>{t('cluster.host')}</th>
+                      <th>{t('cluster.status')}</th>
+                      <th className="num">{t('cluster.load')} (1/5/15m)</th>
+                      <th className="num">{t('cluster.loadCore')}</th>
                       <th className="num">
-                        {healthReport.sampleTrueCpu ? 'CPU (/proc/stat)' : 'CPU Est.'}
+                        {healthReport.sampleTrueCpu ? 'CPU (/proc/stat)' : t('cluster.estimatedCpu')}
                       </th>
-                      <th className="num">Memory</th>
-                      <th>Disk Mounts</th>
-                      <th>Alerts / Error</th>
-                      <th aria-label="Actions" />
+                      <th className="num">{t('cluster.memory')}</th>
+                      <th>{t('cluster.disk')}</th>
+                      <th>{t('cluster.alerts')}</th>
+                      <th aria-label={t('cluster.actions')} />
                     </tr>
                   </thead>
                   <tbody>
@@ -1267,16 +1271,14 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
                           <td>
                             <div className="cell-host">
                               <strong>{row.hostLabel}</strong>
-                              <span className={`env-badge env-${row.environment}`}>
-                                {row.environment.toUpperCase()}
-                              </span>
+                              <EnvironmentBadge env={row.environment} t={t} />
                             </div>
                             {row.address && <div className="cell-sub">{row.address}</div>}
                           </td>
                           <td>
-                            <span className={`cluster-pill tone-${meta.tone}`}>{meta.label}</span>
+                            <span className={`cluster-pill tone-${meta.tone}`}>{t(`cluster.health.${row.status}`)}</span>
                             {row.onDemandConnected && (
-                              <span className="cell-sub">on-demand</span>
+                              <span className="cell-sub">{t('cluster.onDemandConnect')}</span>
                             )}
                           </td>
                           <td className="num mono">
@@ -1554,10 +1556,10 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
               </div>
               <div className="confirm-meta">
                 <span>
-                  Targets: {targetCount}
+                  {t('cluster.selectedTargets')}: {targetCount}
                   {prodTargets.length > 0 ? ` (PROD ×${prodTargets.length})` : ''}
                   {protectedHostTargets.length > 0
-                    ? ` (Protected: ${protectedHostTargets.map((h) => h.label).join(', ')})`
+                    ? ` (${t('cluster.protected')}: ${protectedHostTargets.map((h) => h.label).join(', ')})`
                     : ''}
                   {isDangerous ? ' [Dangerous Command]' : ''}
                 </span>
@@ -1693,12 +1695,12 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
                   </span>
                   {activeReport.summary.failed > 0 && (
                     <span className="cluster-pill tone-danger">
-                      Failed {activeReport.summary.failed}
+                      {t('cluster.health.failed')} {activeReport.summary.failed}
                     </span>
                   )}
                   {activeReport.summary.unknownOutcome > 0 && (
                     <span className="cluster-pill tone-danger">
-                      Unknown {activeReport.summary.unknownOutcome}
+                      {t('aiOps.unknown')} {activeReport.summary.unknownOutcome}
                     </span>
                   )}
                   <span
@@ -1718,7 +1720,7 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
                   </span>
                   {activeReport.privateTask && (
                     <span className="cluster-pill tone-muted">
-                      <EyeOff size={11} /> Private
+                      <EyeOff size={11} /> {t('aiOps.private')}
                     </span>
                   )}
                 </div>
@@ -1829,9 +1831,7 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
                         <div className="host-card-head">
                           <div className="cell-host">
                             <strong>{r.hostLabel}</strong>
-                            <span className={`env-badge env-${r.environment}`}>
-                              {r.environment.toUpperCase()}
-                            </span>
+                            <EnvironmentBadge env={r.environment} t={t} />
                             <span className={`cluster-pill tone-${sm.tone}`}>{sm.label}</span>
                             <span className="cluster-pill tone-muted">{r.channelUsed}</span>
                             {r.exitCode != null && (
@@ -1881,10 +1881,11 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
                     <>
                       <div className="cluster-table-controls">
                         <strong className="lens-title">{activeReport.structured.title}</strong>
-                        <div className="cluster-search-input">
+                        <div className="workbench-search">
                           <Search size={12} />
                           <input
-                            type="text"
+                            type="search"
+                            aria-label={t('cluster.filterTargets')}
                             value={tableFilter}
                             onChange={(e) => setTableFilter(e.target.value)}
                             placeholder={t('cluster.filterTargets')}
@@ -1929,11 +1930,11 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
                                   className="th-sort-btn"
                                   onClick={() => handleHeaderSort('host')}
                                 >
-                                  <span>Host</span>
+                                  <span>{t('cluster.host')}</span>
                                   <ArrowUpDown size={11} aria-hidden="true" />
                                 </button>
                               </th>
-                              <th>Status</th>
+                              <th>{t('cluster.status')}</th>
                               {activeReport.structured.columns.map((c, idx) => (
                                 <th
                                   key={c.key}
@@ -1967,9 +1968,7 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
                                 <td>
                                   <div className="cell-host">
                                     <strong>{row.hostLabel}</strong>
-                                    <span className={`env-badge env-${row.environment}`}>
-                                      {row.environment.toUpperCase()}
-                                    </span>
+                                    <EnvironmentBadge env={row.environment} t={t} />
                                   </div>
                                 </td>
                                 <td>

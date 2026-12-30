@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Copy, ExternalLink, X, Zap } from 'lucide-react';
+import { Copy, ExternalLink, Plus, Search, X } from 'lucide-react';
 import type {
   FlipErrorPayload,
   HostRecord,
@@ -21,7 +21,7 @@ import {
   startPfRule,
   stopPfRule,
 } from '../lib/ipc';
-import { IconButton, SettingRow, Switch } from './ui/Controls';
+import { IconButton, Segmented, SettingRow, Switch } from './ui/Controls';
 import { SessionTunnelsPanel } from './SessionTunnelsPanel';
 import { KubePortForwardPanel } from './KubePortForwardPanel';
 
@@ -51,6 +51,8 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
   t,
   onStatesLoaded,
 }) => {
+  const [section, setSection] = useState<'rules' | 'sessions' | 'kube'>('rules');
+  const [query, setQuery] = useState('');
   const [rules, setRules] = useState<PortForwardRuleRecord[]>([]);
   const [modalOpen, setModalOpen] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -166,7 +168,7 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
     e.preventDefault();
     setErrorMsg(null);
     if (!hostId) {
-      setErrorMsg('Please select a target Host');
+      setErrorMsg(t('pf.host'));
       return;
     }
     await saveAction.run(
@@ -230,24 +232,58 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
 
   const hostMap = new Map(hosts.map((h) => [h.id, h]));
 
+  const q = query.trim().toLowerCase();
+  const visibleRules = q ? rules.filter((rule) => {
+    const host = hostMap.get(rule.hostId);
+    return [host?.label, host?.address, rule.ruleType, rule.bindAddress, rule.localPort,
+      pfStates[rule.id]?.boundPort, rule.targetHost, rule.targetPort]
+      .some((field) => field?.toString().toLowerCase().includes(q));
+  }) : rules;
+
   return (
-    <div className="page-shell">
+    <div className="page-shell workbench-page resources-page">
       <div className="page-header">
-        <h2>{t('pf.title')}</h2>
-        <div className="page-header-actions">
-          <button className="btn-primary" onClick={openNew} disabled={hosts.length === 0}>
-            + {t('pf.newRule')}
-          </button>
-        </div>
+        <h2>{t('nav.portForwarding')}</h2>
+        <Segmented<typeof section>
+          ariaLabel={t('nav.portForwarding')}
+          value={section}
+          onChange={setSection}
+          options={[
+            { value: 'rules', label: `${t('resources.rules')} (${rules.length})` },
+            ...(sessions ? [{ value: 'sessions' as const, label: t('resources.tunnels') }] : []),
+            { value: 'kube', label: 'Kubernetes' },
+          ]}
+        />
+        {section === 'rules' && (
+          <div className="page-header-actions">
+            <button className="btn-secondary" onClick={openNew} disabled={hosts.length === 0}>
+              <Plus size={14} /> {t('pf.newRule')}
+            </button>
+          </div>
+        )}
       </div>
 
-      {errorMsg && <div className="err-box">{errorMsg}</div>}
+      <div className="workbench-body" hidden={section !== 'rules'}>
+        <div className="workbench-tools">
+          <label className="workbench-search">
+            <Search size={14} />
+            <input
+              type="search"
+              value={query}
+              aria-label={t('resources.ruleSearch')}
+              placeholder={t('resources.ruleSearch')}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+          </label>
+          <span className="resource-count">{visibleRules.length} / {rules.length}</span>
+        </div>
+        {errorMsg && !modalOpen && <div className="err-box" role="alert">{errorMsg}</div>}
 
-      {rules.length === 0 ? (
-        <div className="empty-state muted-text">{t('pf.empty')}</div>
+      {visibleRules.length === 0 ? (
+        <div className="empty-state muted-text">{t(q ? 'resources.noMatches' : 'pf.empty')}</div>
       ) : (
-        <div className="entity-grid">
-          {rules.map((r) => {
+        <div className="entity-grid" role="list">
+          {visibleRules.map((r) => {
             const st = pfStates[r.id];
             const running = st?.status === 'running';
             const host = hostMap.get(r.hostId);
@@ -257,18 +293,16 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
             const copyAddr =
               r.ruleType === 'dynamic' ? `socks5h://${localDisplay}` : localDisplay;
             return (
-              <div key={r.id} className="entity-card">
+              <div key={r.id} className="entity-card" role="listitem">
                 <div className="entity-card-main">
                   <div className="entity-card-title">
-                    <span className={`status-dot ${running ? 'dot-running' : 'dot-stopped'}`} />
-                    <span className="pill-badge">{r.ruleType.toUpperCase()}</span>
                     <strong>{host ? `${host.label} (${host.address})` : r.hostId}</strong>
-                    {r.autoStart && (
-                      <span className="mini-tag" style={{ color: 'var(--ui-ok)' }}>
-                        <Zap size={9} style={{ verticalAlign: -1, marginRight: 2 }} />
-                        auto
-                      </span>
-                    )}
+                    <span className="mini-tag">{r.ruleType.toUpperCase()}</span>
+                    <span className={`resource-state is-${st?.status ?? 'stopped'}`}>
+                      <span className="status-dot" />
+                      {running ? t('mcp.running') : st?.status === 'starting' ? t('resources.starting')
+                        : st?.status === 'error' ? t('resources.failed') : t('mcp.stopped')}
+                    </span>
                   </div>
                   <div className="hop-topology" style={{ marginTop: 4 }}>
                     {r.ruleType === 'dynamic' ? (
@@ -277,11 +311,11 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
                         <span className="muted-text">→</span>
                         <span className="hop-pill">{host?.label ?? 'SSH Host'}</span>
                         <span className="muted-text">→</span>
-                        <span className="hop-pill">Dynamic Proxy</span>
+                        <span className="hop-pill">{t('resources.dynamic')}</span>
                       </>
                     ) : r.ruleType === 'local' ? (
                       <>
-                        <span className="hop-pill">Local {localDisplay}</span>
+                        <span className="hop-pill">{t('resources.local')} {localDisplay}</span>
                         <span className="muted-text">→</span>
                         <span className="hop-pill">{host?.label ?? 'SSH Host'}</span>
                         <span className="muted-text">→</span>
@@ -291,12 +325,12 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
                       </>
                     ) : (
                       <>
-                        <span className="hop-pill">Remote {localDisplay}</span>
+                        <span className="hop-pill">{t('resources.remote')} {localDisplay}</span>
                         <span className="muted-text">→</span>
                         <span className="hop-pill">{host?.label ?? 'SSH Host'}</span>
                         <span className="muted-text">→</span>
                         <span className="hop-pill">
-                          Local {r.targetHost}:{r.targetPort}
+                          {t('resources.local')} {r.targetHost}:{r.targetPort}
                         </span>
                       </>
                     )}
@@ -306,7 +340,7 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
                   )}
                   {running && st && (
                     <div className="muted-text mono-xs" style={{ marginTop: 2 }}>
-                      conns: {st.activeConnections} · tx: {formatBytes(st.bytesTx)} · rx:{' '}
+                      {t('resources.connections')} {st.activeConnections} · ↑ {formatBytes(st.bytesTx)} · ↓{' '}
                       {formatBytes(st.bytesRx)}
                     </div>
                   )}
@@ -314,6 +348,7 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
                   {r.ruleType === 'dynamic' && !running && (
                     <div className="pf-socks-auth-row">
                       <input
+                        aria-label={t('pf.socksUser')}
                         placeholder={t('pf.socksUser')}
                         value={socksAuth[r.id]?.user ?? ''}
                         onChange={(e) =>
@@ -325,6 +360,7 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
                       />
                       <input
                         type="password"
+                        aria-label={t('pf.socksPass')}
                         placeholder={t('pf.socksPass')}
                         value={socksAuth[r.id]?.pass ?? ''}
                         onChange={(e) =>
@@ -339,7 +375,8 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
                 </div>
 
                 <div className="entity-card-actions">
-                  <span title={t('pf.autoStart')} style={{ display: 'inline-flex', alignItems: 'center', gap: 5, marginRight: 4 }}>
+                  <span title={t('pf.autoStart')} className="resource-auto">
+                    {t('resources.autoStart')}
                     <Switch
                       checked={Boolean(r.autoStart)}
                       ariaLabel={`${t('pf.autoStart')}: ${r.bindAddress}:${r.localPort}`}
@@ -350,10 +387,14 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
                     className="btn-ghost btn-xs"
                     label={t('pf.copyAddr')}
                     title={t('pf.copyAddr')}
-                    onClick={() => {
-                      void clipboardWriteText(copyAddr);
-                      setCopiedId(r.id);
-                      window.setTimeout(() => setCopiedId(null), 1400);
+                    onClick={async () => {
+                      try {
+                        await clipboardWriteText(copyAddr);
+                        setCopiedId(r.id);
+                        window.setTimeout(() => setCopiedId((id) => id === r.id ? null : id), 1400);
+                      } catch (err) {
+                        setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+                      }
                     }}
                   >
                     <Copy size={11} />
@@ -362,7 +403,8 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
                   {running && r.ruleType === 'local' && effectivePort > 0 && (
                     <button
                       type="button"
-                      className="btn-secondary btn-xs"
+                      className="btn-ghost btn-xs"
+                      aria-label={t('pf.openBrowser')}
                       title={t('pf.openBrowser')}
                       onClick={() =>
                         void openExternalUrl(
@@ -375,7 +417,7 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
                   )}
                   {running ? (
                     <button
-                      className="btn-danger btn-xs"
+                      className="btn-ghost btn-xs text-danger"
                       disabled={busyId === r.id}
                       onClick={() => void handleStop(r)}
                     >
@@ -383,8 +425,8 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
                     </button>
                   ) : (
                     <button
-                      className="btn-primary btn-xs"
-                      disabled={busyId === r.id}
+                      className="btn-ghost btn-xs resource-action"
+                      disabled={busyId === r.id || st?.status === 'starting'}
                       onClick={() => void handleStart(r)}
                     >
                       {t('pf.start')}
@@ -406,9 +448,15 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
         </div>
       )}
 
-      {sessions && <SessionTunnelsPanel hosts={hosts} sessions={sessions} t={t} />}
-
-      <KubePortForwardPanel t={t} />
+      </div>
+      {sessions && (
+        <div className="workbench-body" hidden={section !== 'sessions'}>
+          <SessionTunnelsPanel hosts={hosts} sessions={sessions} t={t} />
+        </div>
+      )}
+      <div className="workbench-body" hidden={section !== 'kube'}>
+        <KubePortForwardPanel t={t} />
+      </div>
 
       {modalOpen && (
         <Dialog
@@ -426,7 +474,7 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
           {(_phase, requestClose) => (
             <>
               <div className="modal-header">
-                <h3 id="pf-new-rule-modal-title">{t('pf.newRule')}</h3>
+                <h3 id="pf-new-rule-modal-title">{t(editId ? 'resources.ruleEdit' : 'pf.newRule')}</h3>
                 <button
                   type="button"
                   className="icon-btn"
@@ -439,6 +487,7 @@ export const PortForwardView: React.FC<PortForwardViewProps> = ({
               </div>
               <form onSubmit={(e) => void handleSave(e)}>
                 <div className="modal-body form-grid">
+                  {errorMsg && <div className="err-box" role="alert">{errorMsg}</div>}
                   <label className="form-row">
                     <span>{t('pf.host')}</span>
                     <select value={hostId} onChange={(e) => setHostId(e.target.value)} required>

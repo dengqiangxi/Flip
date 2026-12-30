@@ -21,7 +21,7 @@ import {
 } from '../lib/mcpPresets';
 import { useAnimatedPresence, useRetainedValue } from '../lib/useAnimatedPresence';
 import { Dialog } from './ui/Dialog';
-import { InlineBanner } from './ui/Controls';
+import { EnvironmentBadge, InlineBanner } from './ui/Controls';
 
 interface McpApprovalModalProps {
   request: McpApprovalRequest | null;
@@ -202,7 +202,7 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
               )}
               {d.caller.origin && (
                 <div className="info-kv">
-                  <span>Origin</span>
+                  <span>{t('resources.source')}</span>
                   <code className="mono-xs">{d.caller.origin}</code>
                 </div>
               )}
@@ -514,16 +514,11 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
               <code>{d.tool}</code>
             </div>
             <div className="info-kv">
-              <span>Target</span>
-              <strong>
+              <span>{t('aiOps.target')}</span>
+              <strong className="approval-target">
                 {d.targetLabel}
                 {d.targetEnvironment && (
-                  <span
-                    className={`mini-tag ${d.targetEnvironment === 'prod' ? 'text-danger' : ''}`}
-                    style={{ marginLeft: 6 }}
-                  >
-                    {d.targetEnvironment.toUpperCase()}
-                  </span>
+                  <EnvironmentBadge env={d.targetEnvironment} t={t} />
                 )}
               </strong>
             </div>
@@ -535,7 +530,7 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
             )}
             {d.sessionId && (
               <div className="info-kv">
-                <span>Session ID</span>
+                <span>{t('mcp.sessionId')}</span>
                 <code className="mono-xs">{d.sessionId}</code>
               </div>
             )}
@@ -545,7 +540,7 @@ export const McpApprovalModal: React.FC<McpApprovalModalProps> = ({
             d.tool === 'sftp_patch_file' ||
             d.tool === 'broadcast_sftp_patch') &&
           d.summary.includes('\n') ? (
-            <div className="mcp-diff-preview mono-sm" role="region" aria-label="Diff preview">
+            <div className="mcp-diff-preview mono-sm" role="region" aria-label={t('mcp.diffPreview')}>
               {d.summary.split('\n').map((line, idx) => {
                 const cls = line.startsWith('+ ')
                   ? 'is-add'

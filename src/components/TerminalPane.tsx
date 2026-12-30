@@ -18,6 +18,7 @@ import {
   ArrowUp,
   BookmarkPlus,
   Check,
+  Circle,
   Columns2,
   Copy,
   Cpu,
@@ -27,6 +28,7 @@ import {
   EyeOff,
   FolderOpen,
   GitCompare,
+  History,
   Inbox,
   Layers,
   Lock,
@@ -175,7 +177,7 @@ import { GhostOverlay } from './GhostOverlay';
 import { ghostOverlayStatesEqual, type GhostOverlayState } from '../lib/ghostOverlay';
 import { createValueStore } from '../lib/valueStore';
 import { PathCompletionPopup, getPathCompletionOptionId } from './PathCompletionPopup';
-import { IconButton } from './ui/Controls';
+import { EnvironmentBadge, IconButton } from './ui/Controls';
 import type {
   TerminalLinkHoverState,
   TerminalLinkPopoverData,
@@ -4123,8 +4125,8 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
             className="pane-micro-left"
             title={isSplitPane && !isPip ? t('split.dragPaneHint') : undefined}
           >
-            <span className={envTag ? `env-dot env-dot-${envTag}` : `status-dot status-${sessionState}`} />
-            {envTag === 'prod' && <span className="tab-prod-badge">PROD</span>}
+            <span className={`status-dot status-${sessionState}`} />
+            {envTag && envTag !== 'local' && <EnvironmentBadge env={envTag} t={t} />}
             {isProtectedHost && (
               <span
                 className={`protection-pill ${tempUnlock ? 'is-unlocked' : protectionMode === 'strict_readonly' ? 'is-strict' : 'is-guarded'}`}
@@ -4348,6 +4350,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
             ref={searchInputRef}
             className="pane-search-input"
             value={searchQuery}
+            aria-label={t('pane.searchPlaceholder')}
             placeholder={t('pane.searchPlaceholder')}
             onChange={(e) => {
               const v = e.target.value;
@@ -4376,6 +4379,8 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
           <button
             type="button"
             className={`search-toggle ${searchCase ? 'active' : ''}`}
+            aria-label={t('pane.searchCase')}
+            aria-pressed={searchCase}
             title={t('pane.searchCase')}
             onClick={() => {
               const next = !searchCase;
@@ -4388,6 +4393,8 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
           <button
             type="button"
             className={`search-toggle ${searchWholeWord ? 'active' : ''}`}
+            aria-label={t('pane.searchWholeWord')}
+            aria-pressed={searchWholeWord}
             title={t('pane.searchWholeWord')}
             onClick={() => {
               const next = !searchWholeWord;
@@ -4400,6 +4407,8 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
           <button
             type="button"
             className={`search-toggle ${searchRegex ? 'active' : ''}`}
+            aria-label={t('pane.searchRegex')}
+            aria-pressed={searchRegex}
             title={t('pane.searchRegex')}
             onClick={() => {
               const next = !searchRegex;
@@ -4412,6 +4421,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
           <button
             type="button"
             className="search-nav-btn"
+            aria-label={t('pane.searchPrev')}
             title={t('pane.searchPrev')}
             onClick={() => runSearch('prev')}
           >
@@ -4420,6 +4430,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
           <button
             type="button"
             className="search-nav-btn"
+            aria-label={t('pane.searchNext')}
             title={t('pane.searchNext')}
             onClick={() => runSearch('next')}
           >
@@ -4960,7 +4971,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
           style={{ left: paneDragGhost.x, top: paneDragGhost.y }}
           aria-hidden="true"
         >
-          {envTag && <span className={`env-dot env-dot-${envTag}`} />}
+          {envTag && envTag !== 'local' && <EnvironmentBadge env={envTag} t={t} />}
           <span>
             {paneDragGhost.overTabbar
               ? `${t('pane.detachToTab')}: ${sessionInfo?.title ?? 'terminal'}`
@@ -6110,7 +6121,8 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
                 }
               }}
             >
-              <span className={envTag ? `env-dot env-dot-${envTag}` : `status-dot status-${sessionState}`} />
+              <span className={`status-dot status-${sessionState}`} />
+              {envTag && envTag !== 'local' && <EnvironmentBadge env={envTag} t={t} />}
               <span>
                 {sessionInfo?.cwd
                   ? formatCompactPath(sessionInfo.cwd, 34)
@@ -6198,7 +6210,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
                     )}
                   </span>
                 ) : (
-                  <span>Stats</span>
+                  <span className="statusbar-caption">{t('pane.statsLabel')}</span>
                 )}
               </button>
             )}
@@ -6206,10 +6218,11 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
               <button
                 type="button"
                 className={`statusbar-btn ${logsOpen ? 'is-active' : ''}`}
+                title={t('pane.logs')}
                 onClick={() => setLogsOpen((v) => !v)}
               >
                 <ScrollText size={11} />
-                <span>{t('pane.logs')}</span>
+                <span className="statusbar-caption">{t('pane.logs')}</span>
               </button>
             )}
             {isSsh && ephemeralForwards.length > 0 && (
@@ -6348,20 +6361,18 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
             <button
               type="button"
               className={`statusbar-btn ${timelineOpen ? 'is-active' : ''}`}
-              title={
-                siStatus === 'active'
-                  ? t('pane.siActive')
-                  : siStatus === 'injecting'
-                    ? t('pane.siInjecting')
-                    : siStatus === 'disabled'
-                      ? t('pane.siDisabled')
-                      : t('pane.siUnsupported')
-              }
+              title={`${t('pane.timeline')} · ${siStatus === 'active'
+                ? t('pane.siActive')
+                : siStatus === 'injecting'
+                  ? t('pane.siInjecting')
+                  : siStatus === 'disabled'
+                    ? t('pane.siDisabled')
+                    : t('pane.siUnsupported')}`}
               onClick={() => setTimelineOpen((v) => !v)}
             >
               <span className="env-dot" style={{ background: siDotColor }} />
-              <Layers size={11} />
-              <span>
+              <History size={12} />
+              <span className="statusbar-caption">
                 {t('pane.timeline')} ({effectiveBlocks.length})
               </span>
             </button>
@@ -6378,7 +6389,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
                 }}
               >
                 <FolderOpen size={11} />
-                <span>SFTP</span>
+                <span className="statusbar-caption">SFTP</span>
               </button>
             )}
             {isSsh && sessionInfo?.hostId && (
@@ -6393,8 +6404,8 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
                   setTmuxDrawerOpen((v) => !v);
                 }}
               >
-                <Layers size={11} />
-                <span>
+                <Layers size={12} />
+                <span className={sessionInfo.tmuxBinding ? undefined : 'statusbar-caption'}>
                   {sessionInfo.tmuxBinding
                     ? `${sessionInfo.tmuxBinding.controlMode ? 'tmux -CC' : 'tmux'}: ${sessionInfo.tmuxBinding.sessionName}${sessionInfo.tmuxBinding.readOnly ? ' (RO)' : ''}`
                     : 'tmux'}
@@ -6487,13 +6498,14 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
                 onClick={() => onTogglePrivateMode(sessionId)}
               >
                 <EyeOff size={11} />
-                <span>{t('pane.privateMode')}</span>
+                <span className="statusbar-caption">{t('pane.privateMode')}</span>
               </button>
             )}
             {onToggleRecording && !isEnded && !sessionInfo?.privateMode && (
               <button
                 type="button"
                 className={`statusbar-btn ${sessionInfo?.recordingLogId ? 'is-rec' : ''}`}
+                title={sessionInfo?.recordingLogId ? t('pane.recordStop') : t('pane.recordStart')}
                 onClick={() => onToggleRecording(sessionId)}
               >
                 {sessionInfo?.recordingLogId ? (
@@ -6502,7 +6514,10 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
                     <span>{t('pane.recordStop')}</span>
                   </>
                 ) : (
-                  <span>{t('pane.recordStart')}</span>
+                  <>
+                    <Circle size={10} />
+                    <span className="statusbar-caption">{t('pane.recordStart')}</span>
+                  </>
                 )}
               </button>
             )}

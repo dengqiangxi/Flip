@@ -6973,7 +6973,7 @@ export const App: React.FC = () => {
           onDeletePreset={(id) => void deleteWorkspacePreset(id).then(refreshEntities)}
           onOpenSftpForTab={handleOpenSftpForTab}
           onOpenAiAssistant={handleOpenAiAssistant}
-          aiEnabled={Boolean(settings.ai?.enabled)}
+          aiAssistantOpen={aiModalOpen}
           parkedCount={parkedPanes.length}
           parkedUrgentCount={parkedUrgentCount}
           parkedDockOpen={parkedDockOpen}
@@ -6986,7 +6986,6 @@ export const App: React.FC = () => {
           onToggleApprovalDrawer={() => setApprovalDrawerOpen((v) => !v)}
           hasPip={Boolean(pipPane)}
           onTogglePipActive={handleTogglePipActive}
-          onOpenPalette={() => setPaletteOpen(true)}
           onTabDragStart={(tid) => {
             tabDropHandledRef.current = false;
             draggingTabIdRef.current = tid;
@@ -7293,12 +7292,9 @@ export const App: React.FC = () => {
                   draggable={false}
                 />
                 <h2>Flip</h2>
-                <p className="muted-text" style={{ margin: '0 0 14px', fontSize: 12.5 }}>
-                  Local-first terminal &amp; SSH instrument
-                </p>
                 <div className="pane-ended-actions">
                   <button className="btn-primary" onClick={() => void handleNewTab()}>
-                    + {t('nav.newLocal')} (⌘T)
+                    + {t('nav.newLocal')}
                   </button>
                   <button
                     className="btn-secondary"
@@ -7310,7 +7306,7 @@ export const App: React.FC = () => {
                     className="btn-ghost"
                     onClick={() => setPaletteOpen(true)}
                   >
-                    {t('tab.commandPalette')} (⌘K)
+                    {t('tab.commandPalette')}
                   </button>
                   {closedTabsCount > 0 && (
                     <button

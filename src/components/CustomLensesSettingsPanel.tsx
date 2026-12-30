@@ -226,7 +226,7 @@ export const CustomLensesSettingsPanel: React.FC<CustomLensesSettingsPanelProps>
   };
 
   return (
-    <div className="settings-section">
+    <div className="form-grid">
       <div className="info-card">
         <div className="page-header-row" style={{ marginBottom: 6 }}>
           <strong>{t('lenses.title')}</strong>

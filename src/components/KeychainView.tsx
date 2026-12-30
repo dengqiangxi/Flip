@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Download, FolderOpen, ShieldCheck, X } from 'lucide-react';
+import { Copy, Download, FolderOpen, Import, Plus, Search, ShieldCheck, X } from 'lucide-react';
 import type {
   FlipErrorPayload,
   IdentityInput,
@@ -13,7 +13,7 @@ import type { I18nKey } from '../lib/i18n';
 import { useDirtyFields } from '../lib/actionGuard';
 import { Dialog } from './ui/Dialog';
 import { ConfirmDialog } from './ui/ConfirmDialog';
-import { InlineBanner } from './ui/Controls';
+import { InlineBanner, Segmented } from './ui/Controls';
 import {
   clipboardWriteText,
   deleteIdentity,
@@ -43,6 +43,7 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
   onRefresh,
 }) => {
   const [subTab, setSubTab] = useState<'keys' | 'certs' | 'identities'>('keys');
+  const [query, setQuery] = useState('');
   const [certs, setCerts] = useState<SshCertificateSummary[]>([]);
   const [agents, setAgents] = useState<SshAgentOption[]>([]);
   const [certOpen, setCertOpen] = useState(false);
@@ -203,15 +204,39 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
     }
   };
 
+  const q = query.trim().toLowerCase();
+  const matches = (...fields: (string | null)[]) => fields.some((s) => s?.toLowerCase().includes(q));
+  const keyNames = new Map(sshKeys.map((k) => [k.id, k.label]));
+  const visibleKeys = q ? sshKeys.filter((k) => matches(k.label, k.fingerprint, k.keyType, k.privateKeyPath)) : sshKeys;
+  const visibleCerts = q ? certs.filter((c) =>
+    matches(c.label, c.keyId, c.caFingerprint, keyNames.get(c.sshKeyId) ?? c.sshKeyId, ...c.principals)
+  ) : certs;
+  const visibleIdentities = q ? identities.filter((i) => matches(i.label, i.username)) : identities;
+  const searchLabel = t(subTab === 'keys' ? 'resources.keySearch'
+    : subTab === 'certs' ? 'resources.certSearch' : 'resources.identitySearch');
+
   return (
-    <div className="page-shell">
+    <div className="page-shell workbench-page resources-page">
       <div className="page-header">
-        <h2>{t('keychain.title')}</h2>
+        <h2>{t('nav.keychain')}</h2>
+        <Segmented<typeof subTab>
+          ariaLabel={t('keychain.title')}
+          value={subTab}
+          options={[
+            { value: 'keys', label: `${t('keychain.keysTab')} (${sshKeys.length})` },
+            { value: 'certs', label: `${t('keychain.certsTab')} (${certs.length})` },
+            { value: 'identities', label: `${t('resources.identityTab')} (${identities.length})` },
+          ]}
+          onChange={(tab) => {
+            setQuery('');
+            setSubTab(tab);
+          }}
+        />
         <div className="page-header-actions">
           {subTab === 'keys' ? (
             <>
               <button
-                className="btn-secondary"
+                className="btn-ghost"
                 onClick={() => {
                   setErrorMsg(null);
                   setImpLabel('');
@@ -222,10 +247,10 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                   setImpOpen(true);
                 }}
               >
-                {t('keychain.importKey')}
+                <Import size={14} /> {t('keychain.importKey')}
               </button>
               <button
-                className="btn-primary"
+                className="btn-secondary"
                 onClick={() => {
                   setErrorMsg(null);
                   setGenLabel('');
@@ -234,12 +259,12 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                   setGenOpen(true);
                 }}
               >
-                + {t('keychain.generateKey')}
+                <Plus size={14} /> {t('keychain.generateKey')}
               </button>
             </>
           ) : subTab === 'certs' ? (
             <button
-              className="btn-primary"
+              className="btn-secondary"
               disabled={sshKeys.length === 0}
               onClick={() => {
                 const nextKeyId = sshKeys[0]?.id ?? '';
@@ -250,11 +275,11 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 setCertOpen(true);
               }}
             >
-              + {t('keychain.addCert')}
+              <Plus size={14} /> {t('keychain.addCert')}
             </button>
           ) : (
             <button
-              className="btn-primary"
+              className="btn-secondary"
               onClick={() => {
                 setErrorMsg(null);
                 setEditingId(null);
@@ -265,73 +290,59 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 setIdOpen(true);
               }}
             >
-              + {t('keychain.newIdentity')}
+              <Plus size={14} /> {t('keychain.newIdentity')}
             </button>
           )}
         </div>
       </div>
 
-      <div className="settings-tabs page-tabs">
-        <button
-          className={`settings-tab ${subTab === 'keys' ? 'active' : ''}`}
-          onClick={() => setSubTab('keys')}
-        >
-          {t('keychain.keysTab')} ({sshKeys.length})
-        </button>
-        <button
-          className={`settings-tab ${subTab === 'certs' ? 'active' : ''}`}
-          onClick={() => setSubTab('certs')}
-        >
-          {t('keychain.certsTab')} ({certs.length})
-        </button>
-        <button
-          className={`settings-tab ${subTab === 'identities' ? 'active' : ''}`}
-          onClick={() => setSubTab('identities')}
-        >
-          {t('keychain.identitiesTab')} ({identities.length})
-        </button>
-      </div>
-
-      {errorMsg && <div className="err-box">{errorMsg}</div>}
-      {infoMsg && <div className="ok-box">{infoMsg}</div>}
-
-      {agents.length > 0 && (
-        <div className="info-card" style={{ padding: '10px 14px' }}>
-          <div className="info-kv" style={{ marginBottom: 4 }}>
-            <strong style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-              <ShieldCheck size={13} />
-              <span>{t('auth.identityAgent')} (FIDO2 / Touch ID / 1Password)</span>
-            </strong>
-          </div>
-          <div className="tag-filter-row">
-            {agents
-              .filter((a) => a.id !== 'none')
-              .map((a) => (
-                <span key={a.id} className="mini-tag" title={a.path ?? ''}>
-                  <span
-                    className={`status-dot ${a.available ? 'status-running' : 'dot-stopped'}`}
-                    style={{ marginRight: 5, verticalAlign: 'middle' }}
-                  />
-                  {a.label}
-                </span>
-              ))}
-          </div>
+      <div className="workbench-body">
+        <div className="workbench-tools">
+          <label className="workbench-search">
+            <Search size={14} />
+            <input
+              type="search"
+              value={query}
+              placeholder={searchLabel}
+              aria-label={searchLabel}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+          </label>
         </div>
-      )}
 
+        {errorMsg && <div className="err-box" role="alert">{errorMsg}</div>}
+        {infoMsg && <div className="ok-box" role="status">{infoMsg}</div>}
+
+        {agents.some((a) => a.id !== 'none') && (
+          <div className="resource-agents">
+            <strong title="FIDO2 / Touch ID / 1Password">
+              <ShieldCheck size={14} />{t('auth.identityAgent')}
+            </strong>
+            {agents.filter((a) => a.id !== 'none').map((a) => (
+              <span key={a.id} title={a.path ?? ''}>
+                <span
+                  role="img"
+                  aria-label={t(a.available ? 'resources.available' : 'resources.unavailable')}
+                  className={`status-dot ${a.available ? 'status-running' : 'dot-stopped'}`}
+                />
+                {a.label}
+              </span>
+            ))}
+          </div>
+        )}
       {subTab === 'keys' ? (
-        sshKeys.length === 0 ? (
-          <div className="empty-state muted-text">{t('keychain.emptyKeys')}</div>
+        visibleKeys.length === 0 ? (
+          <div className="empty-state muted-text">{t(q ? 'resources.noMatches' : 'keychain.emptyKeys')}</div>
         ) : (
-          <div className="entity-grid">
-            {sshKeys.map((k) => (
-              <div key={k.id} className="entity-card">
+          <div className="entity-grid" role="list">
+            {visibleKeys.map((k) => (
+              <div key={k.id} className="entity-card" role="listitem">
                 <div className="entity-card-main">
                   <div className="entity-card-title">
                     <strong>{k.label}</strong>
-                    <span className="tag-pill">{k.keyType}</span>
-                    <span className="mini-tag">{k.storageMode}</span>
-                    {k.isEncrypted && <span className="mini-tag">encrypted</span>}
+                    <span className="mini-tag">{k.keyType}</span>
+                    <span className="mini-tag">{t(k.storageMode === 'embedded' ? 'resources.embedded' : 'resources.fileRef')}</span>
+                    {k.isEncrypted && <span className="mini-tag">{t('logs.encrypted')}</span>}
                   </div>
                   <div className="mono-xs muted-text">{k.fingerprint}</div>
                   {k.privateKeyPath && (
@@ -340,14 +351,18 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 </div>
                 <div className="entity-card-actions">
                   <button
-                    className="btn-secondary btn-xs"
-                    onClick={() => {
-                      void clipboardWriteText(k.publicKey);
-                      setCopiedId(k.id);
-                      window.setTimeout(() => setCopiedId(null), 1500);
+                    className="btn-ghost btn-xs resource-action"
+                    onClick={async () => {
+                      try {
+                        await clipboardWriteText(k.publicKey);
+                        setCopiedId(k.id);
+                        window.setTimeout(() => setCopiedId((id) => id === k.id ? null : id), 1500);
+                      } catch (err) {
+                        setErrorMsg((err as FlipErrorPayload)?.detail || String(err));
+                      }
                     }}
                   >
-                    {copiedId === k.id ? t('keychain.copied') : t('keychain.copyPub')}
+                    <Copy size={13} /> {copiedId === k.id ? t('keychain.copied') : t('keychain.copyPub')}
                   </button>
                   {k.storageMode === 'embedded' && k.hasPrivateKey && (
                     <button
@@ -376,25 +391,25 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
           </div>
         )
       ) : subTab === 'certs' ? (
-        certs.length === 0 ? (
-          <div className="empty-state muted-text">{t('keychain.emptyCerts')}</div>
+        visibleCerts.length === 0 ? (
+          <div className="empty-state muted-text">{t(q ? 'resources.noMatches' : 'keychain.emptyCerts')}</div>
         ) : (
-          <div className="entity-grid">
-            {certs.map((c) => {
-              const keyName = sshKeys.find((k) => k.id === c.sshKeyId)?.label ?? c.sshKeyId;
+          <div className="entity-grid" role="list">
+            {visibleCerts.map((c) => {
+              const keyName = keyNames.get(c.sshKeyId) ?? c.sshKeyId;
               const validUntil =
                 c.validBefore > 0 && c.validBefore < 4_102_444_800
                   ? new Date(c.validBefore * 1000).toLocaleString()
-                  : 'Forever';
+                  : t('resources.forever');
               return (
-                <div key={c.id} className="entity-card">
+                <div key={c.id} className="entity-card" role="listitem">
                   <div className="entity-card-main">
                     <div className="entity-card-title">
                       <strong>{c.label}</strong>
                       <span className={`pill-badge ${c.isExpired ? 'text-danger' : ''}`}>
-                        {c.isExpired ? 'EXPIRED' : c.certType}
+                        {c.isExpired ? t('resources.expired') : c.certType}
                       </span>
-                      <span className="mini-tag">key: {keyName}</span>
+                      <span className="mini-tag">{t('keychain.certKey')} · {keyName}</span>
                       {c.principals.map((pr) => (
                         <span key={pr} className="mini-tag">
                           @{pr}
@@ -402,7 +417,7 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                       ))}
                     </div>
                     <div className="mono-xs muted-text">
-                      id: {c.keyId} · CA: {c.caFingerprint} · valid until: {validUntil}
+                      ID {c.keyId} · CA {c.caFingerprint} · {t('resources.validUntil')} {validUntil}
                     </div>
                   </div>
                   <div className="entity-card-actions">
@@ -418,19 +433,19 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
             })}
           </div>
         )
-      ) : identities.length === 0 ? (
-        <div className="empty-state muted-text">{t('keychain.emptyIdentities')}</div>
+      ) : visibleIdentities.length === 0 ? (
+        <div className="empty-state muted-text">{t(q ? 'resources.noMatches' : 'keychain.emptyIdentities')}</div>
       ) : (
-        <div className="entity-grid">
-          {identities.map((id) => (
-            <div key={id.id} className="entity-card">
+        <div className="entity-grid" role="list">
+          {visibleIdentities.map((id) => (
+            <div key={id.id} className="entity-card" role="listitem">
               <div className="entity-card-main">
                 <div className="entity-card-title">
                   <strong>{id.label}</strong>
-                  {id.hasPassword && <span className="tag-pill">password</span>}
-                  {id.sshKeyId && <span className="mini-tag">ssh-key</span>}
+                  {id.hasPassword && <span className="mini-tag">{t('hosts.detailPassword')}</span>}
+                  {id.sshKeyId && <span className="mini-tag">{keyNames.get(id.sshKeyId) ?? t('keychain.keysTab')}</span>}
                 </div>
-                <div className="mono-xs muted-text">user: {id.username}</div>
+                <div className="mono-xs muted-text">{id.username}</div>
               </div>
               <div className="entity-card-actions">
                 <button
@@ -458,6 +473,8 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
           ))}
         </div>
       )}
+
+      </div>
 
       {/* Generate Key Modal */}
       {genOpen && (
@@ -578,7 +595,7 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                   <span>{t('import.keyEmbedded')}</span>
                 </label>
                 <label className="form-row">
-                  <span>File Path</span>
+                  <span>{t('resources.path')}</span>
                   <div className="vault-form-row">
                     <input value={impPath} onChange={(e) => setImpPath(e.target.value)} />
                     <button
@@ -870,6 +887,7 @@ export const KeychainView: React.FC<KeychainViewProps> = ({
                 <button
                   type="button"
                   className="icon-btn"
+                  aria-label={t('settings.close')}
                   onClick={() => setExportModal(null)}
                 >
                   <X size={14} />

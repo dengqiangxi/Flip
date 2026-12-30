@@ -278,7 +278,7 @@ export const AiSettingsPanel: React.FC<AiSettingsPanelProps> = ({
           {t('ai.enableDesc')}
         </p>
 
-        <label className="check-row" style={{ marginTop: 10 }}>
+        <label className="info-kv">
           <Switch
             checked={aiCfg.enabled}
             ariaLabel={t('ai.enableToggle')}
@@ -352,7 +352,7 @@ export const AiSettingsPanel: React.FC<AiSettingsPanelProps> = ({
           </FormField>
         )}
 
-        <div className="form-field" style={{ marginTop: 10 }}>
+        <div className="info-kv" style={{ marginTop: 10 }}>
           <span>{t('ai.provider')}</span>
           <Segmented
             value={effectiveProvider}
@@ -361,7 +361,7 @@ export const AiSettingsPanel: React.FC<AiSettingsPanelProps> = ({
               { value: 'openai', label: 'OpenAI' },
               { value: 'anthropic', label: 'Anthropic' },
               { value: 'ollama', label: 'Ollama' },
-              { value: 'custom', label: 'Custom' },
+              { value: 'custom', label: t('ai.providerCustom') },
             ]}
             onChange={(v) => handleSelectProvider(v as AiProvider)}
           />
@@ -501,7 +501,7 @@ export const AiSettingsPanel: React.FC<AiSettingsPanelProps> = ({
       <div className="settings-subcard">
         <div className="settings-subcard-head">
           <h4 style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            <Wrench size={14} /> External MCP Tools
+            <Wrench size={14} /> {t('ai.mcpToolsTitle')}
           </h4>
           <button
             type="button"
@@ -513,7 +513,7 @@ export const AiSettingsPanel: React.FC<AiSettingsPanelProps> = ({
           </button>
         </div>
 
-        <label className="check-row" style={{ marginTop: 8 }}>
+        <label className="info-kv">
           <Switch
             checked={aiCfg.enableExternalMcpTools}
             ariaLabel={t('ai.enableMcpTools')}

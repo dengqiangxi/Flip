@@ -17,6 +17,7 @@ import type {
 } from '../types';
 
 import { TabBar } from './TabBar';
+import { NotificationCenterDrawer } from './NotificationCenterDrawer';
 import { Segmented } from './ui/Controls';
 import { SplitView } from './SplitView';
 import { PipTerminalOverlay } from './PipTerminalOverlay';
@@ -96,6 +97,7 @@ describe('Keyboard navigation standardization', () => {
     const onTabDragEnd = vi.fn();
     const onCloseTab = vi.fn();
     const tabs = [makeTab('t1', 'One'), makeTab('t2', 'Two'), makeTab('t3', 'Three')];
+    tabs[1].envTag = 'prod';
 
     const { getAllByRole } = render(
       <TabBar
@@ -116,12 +118,13 @@ describe('Keyboard navigation standardization', () => {
         onSplitDown={vi.fn()}
         onToggleSidebar={vi.fn()}
         onToggleZoom={vi.fn()}
-        onOpenPalette={vi.fn()}
         onTabDragEnd={onTabDragEnd}
       />,
     );
 
     const tabEls = getAllByRole('tab');
+    expect(tabEls[1].textContent).toContain('PROD');
+    expect(tabEls[1].querySelector('.status-running')).toBeTruthy();
     expect(tabEls[0].getAttribute('tabindex')).toBe('-1');
     expect(tabEls[1].getAttribute('tabindex')).toBe('0');
     expect(tabEls[2].getAttribute('tabindex')).toBe('-1');
@@ -189,7 +192,6 @@ describe('Keyboard navigation standardization', () => {
         onSplitDown={vi.fn()}
         onToggleSidebar={vi.fn()}
         onToggleZoom={vi.fn()}
-        onOpenPalette={vi.fn()}
       />,
     );
 
@@ -203,6 +205,30 @@ describe('Keyboard navigation standardization', () => {
     expect(getByRole('button', { name: /Pending 3/ })).toBe(pill);
     fireEvent.click(pill!);
     expect(onToggleApprovalDrawer).toHaveBeenCalledTimes(1);
+  });
+
+  it('filters notifications by keyboard without losing focus or clearing other entries', () => {
+    const common = { source: 'SSH', read: false, timestamp: Date.now() };
+    const ui = render(
+      <NotificationCenterDrawer
+        open
+        t={t}
+        entries={[
+          { ...common, id: 'a', text: 'Disconnected', tone: 'danger' },
+          { ...common, id: 'b', text: 'Slow connection', tone: 'warn' },
+        ]}
+        onClose={vi.fn()}
+        onClearAll={vi.fn()}
+      />,
+    );
+    const tabs = ui.getAllByRole('tab');
+    fireEvent.keyDown(tabs[0], { key: 'ArrowRight' });
+    expect(document.activeElement).toBe(tabs[1]);
+    expect(tabs[1].getAttribute('aria-selected')).toBe('true');
+    expect(ui.queryByText('Slow connection')).toBeNull();
+    expect(ui.getByText('Disconnected')).toBeTruthy();
+    fireEvent.keyDown(tabs[1], { key: 'Home' });
+    expect(ui.getByText('Slow connection')).toBeTruthy();
   });
 
   it('Segmented supports roving tabIndex and Arrow/Home/End selection with focus movement', () => {

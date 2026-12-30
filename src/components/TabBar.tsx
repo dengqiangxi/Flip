@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { IconButton } from './ui/Controls';
+import { EnvironmentBadge, IconButton } from './ui/Controls';
 import {
   AlertTriangle,
   Bell,
@@ -14,7 +14,6 @@ import {
   Plus,
   Radio,
   Rows2,
-  Search,
   Send,
   ShieldAlert,
   Sparkles,
@@ -67,7 +66,7 @@ interface TabBarProps {
   onDeletePreset?: (id: string) => void;
   onOpenSftpForTab?: (tabId: string) => void;
   onOpenAiAssistant?: () => void;
-  aiEnabled?: boolean;
+  aiAssistantOpen?: boolean;
   parkedCount?: number;
   parkedUrgentCount?: number;
   parkedDockOpen?: boolean;
@@ -78,7 +77,6 @@ interface TabBarProps {
   onToggleApprovalDrawer?: () => void;
   hasPip?: boolean;
   onTogglePipActive?: () => void;
-  onOpenPalette: () => void;
   onTabDragStart?: (tabId: string) => void;
   onTabDragEnd?: (tabId: string, handledInternally: boolean) => void;
   onTabDragHoverPane?: (
@@ -134,7 +132,7 @@ const TabBarInner: React.FC<TabBarProps> = ({
   onDeletePreset,
   onOpenSftpForTab,
   onOpenAiAssistant,
-  aiEnabled = false,
+  aiAssistantOpen = false,
   parkedCount = 0,
   parkedUrgentCount = 0,
   parkedDockOpen = false,
@@ -145,7 +143,6 @@ const TabBarInner: React.FC<TabBarProps> = ({
   onToggleApprovalDrawer,
   hasPip = false,
   onTogglePipActive,
-  onOpenPalette,
   onTabDragStart,
   onTabDragEnd,
   onTabDragHoverPane,
@@ -482,17 +479,6 @@ const TabBarInner: React.FC<TabBarProps> = ({
             const isTabStop = isActive || (!hasActiveTab && tabIdx === 0);
             const displayTitle = tab.customTitle || tab.title;
             const envTag = tab.envTag;
-            const dotClass =
-              status === 'failed'
-                ? 'status-dot status-failed'
-                : status === 'starting'
-                  ? 'status-dot status-starting'
-                  : status === 'exited' || status === 'closed'
-                    ? 'status-dot status-exited'
-                    : envTag
-                      ? `env-dot env-dot-${envTag}`
-                      : 'status-dot status-running';
-
             return (
               <div
                 key={tab.id}
@@ -612,7 +598,7 @@ const TabBarInner: React.FC<TabBarProps> = ({
                   });
                 }}
               >
-                <span className={dotClass} />
+                <span className={`status-dot status-${status}`} />
                 {tab.pinned && <Pin size={10} strokeWidth={2} className="tab-pin-icon" />}
                 {tab.mcpClientName && (
                   <span
@@ -622,9 +608,7 @@ const TabBarInner: React.FC<TabBarProps> = ({
                     {t('tab.mcpBadge')}
                   </span>
                 )}
-                {envTag === 'prod' && (
-                  <span className="tab-prod-badge">{t('tab.prodBadge')}</span>
-                )}
+                {envTag && envTag !== 'local' && <EnvironmentBadge env={envTag} t={t} />}
                 {info?.tmuxBinding && (
                   <span
                     className="tab-mcp-badge"
@@ -801,7 +785,7 @@ const TabBarInner: React.FC<TabBarProps> = ({
             onClick={onToggleApprovalDrawer}
           >
             <ShieldAlert size={12} strokeWidth={1.85} aria-hidden="true" />
-            <span>{t('aiOps.pendingPill')}</span>
+            <span className="approval-label">{t('aiOps.pendingPill')}</span>
             <span className="tabbar-approval-count tabular-nums">{pendingApprovalCount}</span>
           </button>
         )}
@@ -818,23 +802,13 @@ const TabBarInner: React.FC<TabBarProps> = ({
         {onOpenAiAssistant && (
           <IconButton
             label={`${t('palette.aiAssistant')} (⌘I)`}
-            className={`icon-btn ${aiEnabled ? 'is-active' : ''}`}
+            className={`icon-btn ${aiAssistantOpen ? 'is-active' : ''}`}
             title={`${t('palette.aiAssistant')} (⌘I)`}
             onClick={onOpenAiAssistant}
           >
             <Sparkles size={13} strokeWidth={1.7} />
           </IconButton>
         )}
-        <button
-          type="button"
-          className="palette-trigger"
-          aria-label={t('tab.commandPalette')}
-          title={t('tab.commandPalette')}
-          onClick={onOpenPalette}
-        >
-          <Search size={12} strokeWidth={1.8} aria-hidden="true" />
-          <kbd>⌘K</kbd>
-        </button>
       </div>
 
       {presetsPresence.mounted && retainedPresetsPos && onSavePreset && (
@@ -1090,10 +1064,9 @@ const TabBarInner: React.FC<TabBarProps> = ({
           style={{ left: pointerDragGhost.x, top: pointerDragGhost.y }}
           aria-hidden="true"
         >
-          {pointerDragGhost.envTag && (
-            <span className={`env-dot env-dot-${pointerDragGhost.envTag}`} />
+          {pointerDragGhost.envTag && pointerDragGhost.envTag !== 'local' && (
+            <EnvironmentBadge env={pointerDragGhost.envTag} t={t} />
           )}
-          {pointerDragGhost.envTag === 'prod' && <span className="tab-prod-badge">PROD</span>}
           <span>{pointerDragGhost.title}</span>
         </div>
       )}

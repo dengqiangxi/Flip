@@ -20,7 +20,7 @@ import {
 import type { EnvTag, HostRecord, NavSection, VaultStatus } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import type { SettingsTab } from './SettingsModal';
-import { IconButton } from './ui/Controls';
+import { EnvironmentBadge, IconButton } from './ui/Controls';
 
 interface SidebarProps {
   collapsed: boolean;
@@ -157,14 +157,8 @@ const SidebarInner: React.FC<SidebarProps> = ({
     setRailTip(null);
   };
 
-  const hostMarker = (env: EnvTag) => activeSection === 'hosts' ? (
-    <span className={`host-env-label is-${env}`}>
-      {env === 'unknown' ? t('hosts.rowUnknown') : env.toUpperCase()}
-    </span>
-  ) : <span className={`env-dot env-dot-${env}`} />;
-
   return (
-    <aside className={`sidebar ${collapsed ? 'is-minimal' : ''}`} data-section={activeSection} onMouseLeave={hideRailTip}>
+    <aside className={`sidebar ${collapsed ? 'is-minimal' : ''}`} onMouseLeave={hideRailTip}>
       <div className="sidebar-top-row" data-tauri-drag-region>
         {!collapsed && (
           <>
@@ -241,6 +235,7 @@ const SidebarInner: React.FC<SidebarProps> = ({
               type="button"
               className={`nav-item ${activeSection === item.id ? 'active' : ''}`}
               aria-label={itemLabel}
+              aria-current={activeSection === item.id ? 'page' : undefined}
               title={collapsed ? undefined : t(item.labelKey)}
               onMouseEnter={(e) =>
                 showRailTip(
@@ -308,7 +303,7 @@ const SidebarInner: React.FC<SidebarProps> = ({
                     title={`${host.label} (${host.address}:${host.port})${host.purpose ? ` · ${host.purpose}` : ''}`}
                     onClick={() => onQuickConnectHost(host)}
                   >
-                    {hostMarker(env)}
+                    <EnvironmentBadge env={env} t={t} />
                     <span className="sidebar-quick-host-label">{host.label}</span>
                     <Star
                       size={10}
@@ -334,7 +329,7 @@ const SidebarInner: React.FC<SidebarProps> = ({
                   title={`${host.label} (${host.address}:${host.port})`}
                   onClick={() => onQuickConnectHost(host)}
                 >
-                  {hostMarker(env)}
+                  <EnvironmentBadge env={env} t={t} />
                   <span className="sidebar-quick-host-label">{host.label}</span>
                   <span className="nav-count">{host.port}</span>
                 </button>

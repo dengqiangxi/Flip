@@ -4,7 +4,7 @@ import type { McpApprovalDecision, McpApprovalRequest } from '../types';
 import type { I18nKey } from '../lib/i18n';
 import { computeApprovalRemainingSecs, isBatchApprovableApproval } from '../lib/mcpApproval';
 import { Drawer } from './ui/Dialog';
-import { IconButton } from './ui/Controls';
+import { EnvironmentBadge, IconButton } from './ui/Controls';
 
 interface ApprovalDrawerProps {
   open: boolean;
@@ -258,11 +258,7 @@ export const ApprovalDrawer: React.FC<ApprovalDrawerProps> = ({
                       #{req.queueSeq ?? '-'} {isHigh ? t('aiOps.priorityHigh') : t('aiOps.priorityNormal')}
                     </span>
                     {targetEnv && (
-                      <span
-                        className={`mini-tag ${targetEnv === 'prod' ? 'text-danger' : ''}`}
-                      >
-                        {targetEnv.toUpperCase()}
-                      </span>
+                      <EnvironmentBadge env={targetEnv} t={t} />
                     )}
                     {hasMeta && (
                       <span className="mini-tag text-warn">{t('aiOps.shellMetaTag')}</span>

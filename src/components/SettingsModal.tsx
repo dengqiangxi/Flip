@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Cloud,
   Cpu,
@@ -373,6 +373,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const presence = useAnimatedPresence(open, { exitMs: 150 });
   const isExiting = !open || presence.phase === 'exiting';
+  const activeItem = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (open) activeItem.current?.scrollIntoView?.({ block: 'nearest' });
+  }, [open, presence.mounted, tab, settingsSearch]);
 
   if (!presence.mounted) return null;
 
@@ -534,14 +538,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     },
   ];
 
-  const qSettings = settingsSearch.trim().toLowerCase();
-  const visibleNavTabs = qSettings
-    ? navTabs.filter(
-        (n) =>
-          t(n.labelKey).toLowerCase().includes(qSettings) ||
-          n.keywords.toLowerCase().includes(qSettings),
-      )
-    : navTabs;
+  const filterTabs = (query: string) => {
+    const q = query.trim().toLowerCase();
+    if (!q) return navTabs;
+    return navTabs.filter((item) =>
+      t(item.labelKey).toLowerCase().includes(q) || item.keywords.toLowerCase().includes(q),
+    );
+  };
+  const visibleNavTabs = filterTabs(settingsSearch);
+  const currentTab = navTabs.find((item) => item.id === tab);
 
   return (
     <Dialog
@@ -554,8 +559,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     >
         <div className="modal-header">
           <h3 id="settings-modal-title">{t('settings.title')}</h3>
+          <h4 id="settings-section-title">{currentTab && t(currentTab.labelKey)}</h4>
           <IconButton
-            label={t('auth.cancel')}
+            label={t('settings.close')}
             disabled={isExiting}
             onClick={() => {
               if (!isExiting) onClose();
@@ -566,31 +572,33 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </div>
 
         <div className="settings-2col-shell">
-          <aside className="settings-2col-nav">
-            <div className="settings-search-box">
+          <nav className="settings-2col-nav" aria-labelledby="settings-modal-title">
+            <div className="workbench-search">
               <Search size={13} strokeWidth={1.7} aria-hidden="true" />
               <input
-                aria-label={draft.appearance.language === 'zh-CN' ? '筛选设置项' : 'Filter settings'}
+                type="search"
+                aria-label={t('settings.filter')}
                 value={settingsSearch}
-                placeholder={draft.appearance.language === 'zh-CN' ? '筛选设置项…' : 'Filter settings…'}
+                placeholder={t('settings.filter')}
                 onChange={(e) => {
-                  setSettingsSearch(e.target.value);
-                  const sq = e.target.value.trim().toLowerCase();
-                  if (sq) {
-                    const first = navTabs.find(
-                      (n) =>
-                        t(n.labelKey).toLowerCase().includes(sq) ||
-                        n.keywords.toLowerCase().includes(sq),
-                    );
+                  const query = e.target.value;
+                  setSettingsSearch(query);
+                  if (query.trim()) {
+                    const first = filterTabs(query)[0];
                     if (first) setTab(first.id);
                   }
                 }}
               />
             </div>
             <div className="settings-2col-list">
+              {visibleNavTabs.length === 0 && (
+                <span className="muted-text" role="status">{t('settings.noResults')}</span>
+              )}
               {visibleNavTabs.map((item) => (
                 <button
                   key={item.id}
+                  ref={tab === item.id ? activeItem : undefined}
+                  aria-current={tab === item.id ? 'page' : undefined}
                   type="button"
                   className={`nav-item ${tab === item.id ? 'active' : ''}`}
                   onClick={() => setTab(item.id)}
@@ -600,9 +608,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </button>
               ))}
             </div>
-          </aside>
+          </nav>
 
-          <div className="modal-body settings-body settings-2col-content">
+          <section key={tab} aria-labelledby="settings-section-title" className="modal-body settings-body settings-2col-content">
           {tab === 'terminal' && (
             <div className="form-grid">
               <label className="form-row">
@@ -797,9 +805,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       ariaLabelledBy={labelId}
                       value={draft.terminal.cursorStyle}
                       options={[
-                        { value: 'bar', label: 'Bar' },
-                        { value: 'block', label: 'Block' },
-                        { value: 'underline', label: 'Underline' },
+                        { value: 'bar', label: t('settings.cursorBar') },
+                        { value: 'block', label: t('settings.cursorBlock') },
+                        { value: 'underline', label: t('settings.cursorUnderline') },
                       ]}
                       onChange={(cursorStyle) =>
                         void commit({
@@ -2907,7 +2915,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <strong>{t('highlight.addRule')}</strong>
                 <div className="form-split-2">
                   <label className="form-row">
-                    <span>Name</span>
+                    <span>{t('highlight.name')}</span>
                     <input
                       value={newHlName}
                       placeholder="Database Slow Query"
@@ -2915,7 +2923,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     />
                   </label>
                   <label className="form-row">
-                    <span>Scope</span>
+                    <span>{t('highlight.scope')}</span>
                     <select value={newHlHostId} onChange={(e) => setNewHlHostId(e.target.value)}>
                       <option value="">{t('highlight.scopeGlobal')}</option>
                       {hosts.map((h) => (
@@ -2928,7 +2936,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
                 <div className="form-split-2">
                   <label className="form-row">
-                    <span>Regex</span>
+                    <span>{t('highlight.regex')}</span>
                     <input
                       value={newHlPattern}
                       placeholder="\b(SLOW|DEADLOCK)\b"
@@ -2936,17 +2944,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     />
                   </label>
                   <div className="form-row">
-                    <span>Color & Bold</span>
+                    <span>{t('highlight.style')}</span>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
                       <input
                         type="color"
-                        aria-label="Highlight color"
+                        aria-label={t('highlight.color')}
                         value={newHlColor}
                         style={{ width: 34, height: 30, padding: 2 }}
                         onChange={(e) => setNewHlColor(e.target.value)}
                       />
-                      <Switch checked={newHlBold} ariaLabel="Bold" onChange={setNewHlBold} />
-                      <span className="muted-text" style={{ fontSize: 11.5 }}>Bold</span>
+                      <Switch checked={newHlBold} ariaLabel={t('highlight.bold')} onChange={setNewHlBold} />
+                      <span className="muted-text" style={{ fontSize: 11.5 }}>{t('highlight.bold')}</span>
                     </div>
                   </div>
                 </div>
@@ -2997,7 +3005,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       })
                     }
                   >
-                    Reset Presets
+                    {t('highlight.reset')}
                   </button>
                 </div>
               </div>
@@ -3113,7 +3121,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             };
 
             return (
-              <div className="settings-section">
+              <div className="form-grid">
                 <div className="settings-subcard">
                   <div className="settings-subcard-head">
                     <h4>{t('app.signingTitle')}</h4>
@@ -3257,7 +3265,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                   <p className="hint-text" style={{ marginTop: 4 }}>{t('app.updateDesc')}</p>
 
-                  <label className="check-row" style={{ marginTop: 8 }}>
+                  <label className="info-kv">
                     <Switch
                       checked={upd.enabled}
                       ariaLabel={t('app.updateEnabled')}
@@ -3271,7 +3279,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <span>{t('app.updateEnabled')}</span>
                   </label>
 
-                  <label className="check-row">
+                  <label className="info-kv">
                     <Switch
                       checked={upd.autoCheckOnLaunch}
                       ariaLabel={t('app.updateAutoCheck')}
@@ -3491,13 +3499,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             );
           })()}
-          </div>
-        </div>
-
-        <div className="modal-footer">
-          <button className="btn-primary" onClick={onClose}>
-            {t('settings.close')}
-          </button>
+          </section>
         </div>
     </Dialog>
   );
