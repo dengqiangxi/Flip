@@ -66,6 +66,34 @@ Everything runs locally on a single-process pure-Rust engine with native OS keyc
 
 ---
 
+## Feature Walkthrough
+
+### Cluster Workbench — Health Check, Structured Lenses, Baseline Drift & Cross-Host Logs
+
+<p align="center">
+  <img src="docs/assets/cluster-workbench.gif" alt="Flip Cluster Workbench: Health Check, PROD confirmation guard, Disk Usage Lens, Anomaly LCS Diff, Baseline Drift, and Cross-Host Logs" width="900" />
+  <br />
+  <sub><em>Health check flags <code>prod-web-03</code> (162.5% load / 92% <code>/var/log</code>) → PROD batch confirmation → structured <code>df -Pk</code> Lens → side-by-side LCS Diff &amp; Baseline Drift → chronologically merged, secret-redacted cross-host logs.</em></sub>
+</p>
+
+### AI Ops Center & MCP Control Plane — Auto-Config, Policy Presets, Redacted Diff Audit & Human Rollback
+
+<p align="center">
+  <img src="docs/assets/ai-ops-governance.gif" alt="Flip AI Ops Center & MCP Governance: One-Click Auto-Config, Handshake Self-Test, Policy Presets, PROD Approval Modal, Redacted Diff Audit, and Human Takeover Rollback" width="900" />
+  <br />
+  <sub><em>One-click MCP client auto-config (unified diff + <code>.flip-bak.*</code>) &amp; 4ms loopback handshake self-test → Security Policy Presets → PROD write approval modal &amp; non-invasive queue drawer → run-scoped Redacted Diff Audit → one-click Human Takeover Rollback.</em></sub>
+</p>
+
+### Hosts Workbench — Zero-Credential Cloud Discovery, E2EE Sync & Git Team Catalog
+
+<p align="center">
+  <img src="docs/assets/hosts-cloud-sync.gif" alt="Flip Hosts Workbench: Guarded & Strict Read-Only hosts, AWS SSM & Alibaba Cloud CLI discovery, Multi-Transport S3/Git E2EE Sync, and Read-Only Git Team Catalog" width="900" />
+  <br />
+  <sub><em>Streamlined Hosts Workbench with <code>PROD</code> / <code>GUARDED</code> / <code>STRICT RO</code> badges → zero-credential AWS SSM &amp; Alibaba Cloud ECS discovery (with one-click macOS Homebrew CLI install) → multi-transport E2EE sync (iCloud / Git / WebDAV / S3) &amp; read-only Git Team Catalog.</em></sub>
+</p>
+
+---
+
 ## Highlights
 
 ### 1. MCP-Native AI Ops Center & Human-in-the-Loop Cluster Operations

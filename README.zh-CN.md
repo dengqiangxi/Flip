@@ -66,6 +66,34 @@
 
 ---
 
+## 核心场景实录
+
+### 集群工作台 — 即时体检、结构化 Lens、基线漂移与跨主机日志
+
+<p align="center">
+  <img src="docs/assets/cluster-workbench.gif" alt="Flip 集群工作台：集群体检、PROD 保护确认、Disk Usage 结构化 Lens、异常 LCS Diff、基线漂移与跨主机脱敏日志" width="900" />
+  <br />
+  <sub><em>集群体检标出 <code>prod-web-03</code> 异常（Load/Core 162.5%、<code>/var/log</code> 92%）→ PROD 批量执行二次确认 → <code>df -Pk</code> 结构化表格 → 异常节点 LCS Diff 与基线漂移对比 → 跨主机按时间归并的脱敏日志。</em></sub>
+</p>
+
+### AI 运维中心与 MCP 控制面 — 一键自动配置、策略预设、脱敏 Diff 审计与人工回滚
+
+<p align="center">
+  <img src="docs/assets/ai-ops-governance.gif" alt="Flip AI 运维中心与 MCP 控制面：一键配置与握手自检、策略预设、PROD 写操作审批、脱敏 Diff 审计与人工接管回滚" width="900" />
+  <br />
+  <sub><em>MCP 客户端一键自动配置（统一 Diff 预览 + <code>.flip-bak.*</code> 备份）与 4ms 回环握手自检 → 安全策略预设 → PROD 审批弹窗与非侵入队列抽屉 → 运行期脱敏 Diff 审计 → 人工接管一键回滚。</em></sub>
+</p>
+
+### 主机工作台 — 零凭据云主机发现、多后端 E2EE 同步与 Git 团队目录
+
+<p align="center">
+  <img src="docs/assets/hosts-cloud-sync.gif" alt="Flip 主机工作台：Guarded/Strict RO 防护标识、AWS SSM 与阿里云 ECS 零凭据发现、S3/Git 多后端 E2EE 同步与只读 Git 团队目录" width="900" />
+  <br />
+  <sub><em>全新主机工作台与 <code>PROD</code> / <code>GUARDED</code> / <code>STRICT RO</code> 标识 → 零凭据 AWS SSM 与阿里云 ECS 发现（支持 macOS Homebrew 一键安装 CLI）→ 多后端 E2EE 同步（iCloud / Git / WebDAV / S3）与只读 Git 团队主机目录。</em></sub>
+</p>
+
+---
+
 ## 核心特性
 
 ### 1. 原生 MCP AI 运维中心与人工可视审批闭环
