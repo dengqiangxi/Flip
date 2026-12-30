@@ -209,6 +209,23 @@ fn default_rows() -> u16 {
     34
 }
 
+pub(crate) fn is_cli_executable(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: the NUL-terminated path is valid for the duration of access().
+        unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
+    }
+    #[cfg(not(unix))]
+    true
+}
+
 pub(crate) fn find_cli_binary(name: &str) -> Option<PathBuf> {
     #[cfg(windows)]
     let candidates: Vec<String> = vec![
@@ -224,7 +241,7 @@ pub(crate) fn find_cli_binary(name: &str) -> Option<PathBuf> {
         for dir in std::env::split_paths(&path_env) {
             for cand_name in &candidates {
                 let cand = dir.join(cand_name);
-                if cand.is_file() {
+                if is_cli_executable(&cand) {
                     return Some(cand);
                 }
             }
@@ -238,7 +255,7 @@ pub(crate) fn find_cli_binary(name: &str) -> Option<PathBuf> {
         "/Applications/Docker.app/Contents/Resources/bin",
     ] {
         let cand = Path::new(prefix).join(name);
-        if cand.is_file() {
+        if is_cli_executable(&cand) {
             return Some(cand);
         }
     }

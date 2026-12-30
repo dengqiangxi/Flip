@@ -22,10 +22,12 @@ import type {
   CliInstallScope,
   CliInstallStatus,
   CloneGroupResult,
+  CloudCliStatus,
   CloudDiscoverRequest,
   CloudDiscoveryResult,
   CloudImportRequest,
   CloudImportResult,
+  CloudProviderKind,
   CloudProxyTemplate,
   BuiltInClusterPreset,
   ClusterBaselineMeta,
@@ -2318,6 +2320,14 @@ export function onKubeLogChunk(
 
 export function cloudListProxyTemplates(): Promise<CloudProxyTemplate[]> {
   return invoke<CloudProxyTemplate[]>('cloud_list_proxy_templates_cmd');
+}
+
+export function cloudCliStatus(provider: CloudProviderKind): Promise<CloudCliStatus> {
+  return invoke<CloudCliStatus>('cloud_cli_status_cmd', { provider });
+}
+
+export function installCloudCli(provider: CloudProviderKind): Promise<CloudCliStatus> {
+  return invoke<CloudCliStatus>('install_cloud_cli_cmd', { provider });
 }
 
 export function cloudDiscoverInstances(

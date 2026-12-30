@@ -1,47 +1,105 @@
-import React, { useId, useMemo, useState } from 'react';
-import { Cloud, RefreshCw, ShieldCheck, X } from 'lucide-react';
+import React, { useEffect, useId, useMemo, useState } from 'react';
+import {
+  CheckCircle2,
+  Cloud,
+  Download,
+  ExternalLink,
+  RefreshCw,
+  ShieldCheck,
+  X,
+} from 'lucide-react';
 import type {
+  CloudCliStatus,
   CloudDiscoveryResult,
   CloudImportResult,
   CloudInstanceItem,
   CloudProviderKind,
+  HostRecord,
 } from '../types';
 import type { I18nKey } from '../lib/i18n';
-import { useAsyncAction } from '../lib/actionGuard';
-import { cloudDiscoverInstances, cloudImportInstances } from '../lib/ipc';
+import { extractIpcErrorMessage, useAsyncAction } from '../lib/actionGuard';
+import {
+  clipboardWriteText,
+  cloudCliStatus,
+  cloudDiscoverInstances,
+  cloudImportInstances,
+  installCloudCli,
+  openExternalUrl,
+} from '../lib/ipc';
 import { Dialog } from './ui/Dialog';
-import { IconButton, InlineBanner, Segmented, Switch } from './ui/Controls';
+import { EnvironmentBadge, IconButton, InlineBanner, Switch } from './ui/Controls';
 
 interface CloudImportModalProps {
   open: boolean;
+  hosts?: Pick<HostRecord, 'tags' | 'address'>[];
   onClose: () => void;
   onImported: (result: CloudImportResult) => void;
   t: (key: I18nKey) => string;
 }
 
-const PROVIDER_OPTIONS: Array<{ value: CloudProviderKind; label: string; defaultGroup: string }> = [
-  { value: 'aws_ssm', label: 'AWS EC2 (SSM)', defaultGroup: 'AWS EC2' },
-  { value: 'gcp_iap', label: 'GCP (IAP)', defaultGroup: 'GCP Compute' },
-  { value: 'hetzner', label: 'Hetzner', defaultGroup: 'Hetzner Cloud' },
-  { value: 'aliyun_ecs', label: 'Aliyun ECS', defaultGroup: 'Alibaba Cloud ECS' },
-  { value: 'tencent_cvm', label: 'Tencent CVM', defaultGroup: 'Tencent Cloud CVM' },
-];
+const PROVIDERS = {
+  aliyun_ecs: {
+    group: 'Alibaba Cloud ECS',
+    tool: 'Alibaba Cloud CLI',
+    install: 'https://help.aliyun.com/zh/cli/install-update-alibaba-cloud-cli',
+    login: 'https://help.aliyun.com/zh/cli/oauth-credentials',
+  },
+  tencent_cvm: {
+    group: 'Tencent Cloud CVM',
+    tool: 'TCCLI',
+    install: 'https://cloud.tencent.com/document/product/440/34011',
+    login: 'https://cloud.tencent.com/document/product/440/34012',
+  },
+  aws_ssm: {
+    group: 'AWS EC2',
+    tool: 'AWS CLI',
+    install: 'https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html',
+    login: 'https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-sso.html',
+  },
+  gcp_iap: {
+    group: 'GCP Compute',
+    tool: 'Google Cloud CLI',
+    install: 'https://cloud.google.com/sdk/docs/install',
+    login: 'https://cloud.google.com/sdk/docs/initializing',
+  },
+  hetzner: {
+    group: 'Hetzner Cloud',
+    tool: 'hcloud',
+    install: 'https://github.com/hetznercloud/cli#installation',
+    login: 'https://github.com/hetznercloud/cli#getting-started',
+  },
+} satisfies Record<
+  CloudProviderKind,
+  { group: string; tool: string; install: string; login: string }
+>;
+
+const ALIYUN_LOGIN = 'aliyun configure --mode OAuth --profile flip';
 
 export const CloudImportModal: React.FC<CloudImportModalProps> = ({
   open,
+  hosts = [],
   onClose,
   onImported,
   t,
 }) => {
   const baseId = useId();
-  const [provider, setProvider] = useState<CloudProviderKind>('aws_ssm');
+  const [provider, setProvider] = useState<CloudProviderKind>(() =>
+    document.documentElement.lang.startsWith('zh') ? 'aliyun_ecs' : 'aws_ssm',
+  );
+  const source = PROVIDERS[provider];
+  const tool = provider === 'aliyun_ecs' ? t('cloud.aliyunCli') : source.tool;
+  const [cli, setCli] = useState<CloudCliStatus | null>(null);
+  const [checkError, setCheckError] = useState('');
+  const [justInstalled, setJustInstalled] = useState(false);
+  const [copied, setCopied] = useState(false);
   const [region, setRegion] = useState('');
+  const [customRegion, setCustomRegion] = useState(false);
   const [profile, setProfile] = useState('');
   const [project, setProject] = useState('');
   const [usePrivateTunnel, setUsePrivateTunnel] = useState(true);
   const [discovery, setDiscovery] = useState<CloudDiscoveryResult | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
-  const [groupName, setGroupName] = useState('AWS EC2');
+  const [groupName, setGroupName] = useState(source.group);
   const [groupByEnvironment, setGroupByEnvironment] = useState(true);
   const [defaultUsername, setDefaultUsername] = useState('');
   const [applyRecommendedProxyCommand, setApplyRecommendedProxyCommand] = useState(true);
@@ -49,20 +107,73 @@ export const CloudImportModal: React.FC<CloudImportModalProps> = ({
 
   const discoverAction = useAsyncAction({ key: 'cloud-discover' });
   const importAction = useAsyncAction({ key: 'cloud-import' });
+  const install = useAsyncAction({ key: 'cloud-install' });
+  const help = useAsyncAction({ key: 'cloud-help' });
+  const busy = discoverAction.pending || importAction.pending;
 
-  const handleProviderChange = (next: CloudProviderKind) => {
-    setProvider(next);
+  useEffect(() => {
+    if (!open) {
+      setDiscovery(null);
+      setCli(null);
+      setCheckError('');
+      return;
+    }
+    if (cli || checkError || install.pending) return;
+    let active = true;
+    void cloudCliStatus(provider).then(
+      (status) => {
+        if (active) setCli(status);
+      },
+      (err) => {
+        if (active) setCheckError(extractIpcErrorMessage(err));
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [open, provider, cli, checkError, install.pending]);
+
+  // Match the same stable cloud tag as import_cloud_instances. Names and IPs can change.
+  const existing = useMemo(() => {
+    const map = new Map<string, string>();
+    const prefix = `cloud:${provider}:`;
+    if (!open) return map;
+    for (const host of hosts) {
+      for (const tag of host.tags) {
+        if (tag.startsWith(prefix)) map.set(tag.slice(prefix.length), host.address);
+      }
+    }
+    return map;
+  }, [hosts, open, provider]);
+
+  const clearPreview = () => {
     setDiscovery(null);
+    setFilterText('');
     setSelectedIds(new Set());
-    const opt = PROVIDER_OPTIONS.find((o) => o.value === next);
-    if (opt) setGroupName(opt.defaultGroup);
     discoverAction.clearError();
     importAction.clearError();
   };
 
+  const handleProviderChange = (next: CloudProviderKind) => {
+    setProvider(next);
+    setCli(null);
+    setCheckError('');
+    setRegion('');
+    setCustomRegion(false);
+    setProfile('');
+    setProject('');
+    setCopied(false);
+    setJustInstalled(false);
+    setGroupName(PROVIDERS[next].group);
+    install.clearError();
+    help.clearError();
+    clearPreview();
+  };
+
   const handleDiscover = (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    importAction.clearError();
+    if (!cli?.installed || busy) return;
+    clearPreview();
     void discoverAction.run(async () => {
       const res = await cloudDiscoverInstances({
         provider,
@@ -72,7 +183,9 @@ export const CloudImportModal: React.FC<CloudImportModalProps> = ({
         usePrivateTunnel,
       });
       setDiscovery(res);
-      setSelectedIds(new Set(res.instances.map((item) => item.instanceId)));
+      setSelectedIds(
+        new Set(res.instances.map((item) => item.instanceId).filter((id) => !existing.has(id))),
+      );
     });
   };
 
@@ -104,7 +217,7 @@ export const CloudImportModal: React.FC<CloudImportModalProps> = ({
   }, [discovery, selectedIds]);
 
   const handleImport = () => {
-    if (selectedItems.length === 0) return;
+    if (selectedItems.length === 0 || !cli?.installed || busy) return;
     void importAction.run(async () => {
       const res = await cloudImportInstances({
         provider,
@@ -121,7 +234,14 @@ export const CloudImportModal: React.FC<CloudImportModalProps> = ({
 
   if (!open) return null;
 
-  const busy = discoverAction.pending || importAction.pending;
+  const canInstall = !!cli?.installCommand && !cli.installed;
+  const recheck = () => {
+    install.clearError();
+    help.clearError();
+    clearPreview();
+    setCheckError('');
+    setCli(null);
+  };
 
   return (
     <Dialog
@@ -145,128 +265,227 @@ export const CloudImportModal: React.FC<CloudImportModalProps> = ({
         </IconButton>
       </div>
 
-      <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-        <p className="muted-text" style={{ margin: 0, fontSize: 12 }}>
-          {t('cloud.importSubtitle')}
-        </p>
-
-        <div>
-          <Segmented<CloudProviderKind>
-            value={provider}
-            options={PROVIDER_OPTIONS.map((o) => ({ value: o.value, label: o.label }))}
-            onChange={handleProviderChange}
-          />
+      <div className="modal-body cloud-body">
+        <div className="cloud-row cloud-source">
+          <label className="cloud-platform">
+            {t('cloud.providerLabel')}
+            <select
+              value={provider}
+              disabled={busy || install.pending}
+              onChange={(e) => handleProviderChange(e.target.value as CloudProviderKind)}
+            >
+              {Object.entries(PROVIDERS).map(([key, item]) => (
+                <option key={key} value={key}>
+                  {key === 'aliyun_ecs'
+                    ? t('cloud.aliyun')
+                    : key === 'tencent_cvm'
+                      ? t('cloud.tencent')
+                      : item.group}
+                </option>
+              ))}
+            </select>
+          </label>
+          <span className="cloud-status" role="status">
+            {cli?.installed && (
+              <>
+                <CheckCircle2 size={14} />
+                {t('cloud.toolReady').replace('{tool}', tool)}
+              </>
+            )}
+            {!cli && !checkError && !install.pending && t('cloud.checking')}
+          </span>
         </div>
-
-        <form
-          onSubmit={handleDiscover}
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))',
-            gap: 8,
-            alignItems: 'end',
-          }}
-        >
-          {provider !== 'gcp_iap' && provider !== 'hetzner' && (
-            <div className="form-row" style={{ margin: 0 }}>
-              <label htmlFor={`${baseId}-region`}>{t('cloud.regionLabel')}</label>
-              <input
-                id={`${baseId}-region`}
-                className="ui-input ui-input-sm mono-xs"
-                value={region}
-                disabled={busy}
-                onChange={(e) => setRegion(e.target.value)}
-                placeholder={
-                  provider === 'aws_ssm'
-                    ? 'ap-southeast-1'
-                    : provider === 'aliyun_ecs'
-                      ? 'cn-hangzhou'
-                      : 'ap-singapore'
-                }
-              />
-            </div>
-          )}
-
-          {provider !== 'gcp_iap' && provider !== 'hetzner' && (
-            <div className="form-row" style={{ margin: 0 }}>
-              <label htmlFor={`${baseId}-profile`}>{t('cloud.profileLabel')}</label>
-              <input
-                id={`${baseId}-profile`}
-                className="ui-input ui-input-sm mono-xs"
-                value={profile}
-                disabled={busy}
-                onChange={(e) => setProfile(e.target.value)}
-                placeholder="default"
-              />
-            </div>
-          )}
-
-          {provider === 'gcp_iap' && (
-            <div className="form-row" style={{ margin: 0 }}>
-              <label htmlFor={`${baseId}-project`}>{t('cloud.projectLabel')}</label>
-              <input
-                id={`${baseId}-project`}
-                className="ui-input ui-input-sm mono-xs"
-                value={project}
-                disabled={busy}
-                onChange={(e) => setProject(e.target.value)}
-                placeholder="my-prod-project"
-              />
-            </div>
-          )}
-
-          <div>
-            <button type="submit" className="btn-primary btn-sm" disabled={busy}>
-              <RefreshCw
-                size={13}
-                className={discoverAction.pending ? 'spin' : ''}
-                aria-hidden="true"
-              />
-              <span style={{ marginLeft: 5 }}>
-                {discoverAction.pending ? t('cloud.discovering') : t('cloud.discoverBtn')}
-              </span>
+        {checkError && (
+          <InlineBanner tone="error">
+            {checkError}{' '}
+            <button className="btn-secondary btn-sm" onClick={recheck}>
+              {t('cloud.recheck')}
             </button>
+          </InlineBanner>
+        )}
+        {(install.pending || (cli && !cli.installed)) && (
+          <div className="cloud-setup">
+            <strong>{t('cloud.toolMissing').replace('{tool}', tool)}</strong>
+            <p className="muted-text">
+              {install.pending
+                ? t('cloud.installWait')
+                : canInstall
+                  ? t('cloud.installInfo')
+                  : t('cloud.manualInstall')}
+            </p>
+            {canInstall && <code>{cli.installCommand}</code>}
+            {!install.pending && (
+              <div className="cloud-row">
+                <button
+                  className={canInstall ? 'btn-ghost btn-sm' : 'btn-secondary btn-sm'}
+                  onClick={() => void help.run(() => openExternalUrl(source.install))}
+                >
+                  <ExternalLink size={13} /> {t('cloud.installGuide')}
+                </button>
+                <button className="btn-ghost btn-sm" onClick={recheck}>
+                  <RefreshCw size={13} /> {t('cloud.recheck')}
+                </button>
+              </div>
+            )}
           </div>
-        </form>
+        )}
+        {install.error && !cli?.installed && (
+          <InlineBanner tone="error">
+            {t('cloud.installFailed')}
+            <details>
+              <summary>{t('cloud.showError')}</summary>
+              {install.error}
+            </details>
+          </InlineBanner>
+        )}
+        {help.error && <InlineBanner tone="error">{help.error}</InlineBanner>}
+        {cli?.installed && (
+          <>
+            <details className="cloud-help" open={justInstalled}>
+              <summary>{t('cloud.loginGuide')}</summary>
+              <p>{provider === 'aliyun_ecs' ? t('cloud.loginAliyun') : t('cloud.loginHelp')}</p>
+              <div className="cloud-row">
+                {provider === 'aliyun_ecs' && (
+                  <>
+                    <code>{ALIYUN_LOGIN}</code>
+                    <button
+                      className="btn-secondary btn-sm"
+                      onClick={() =>
+                        void help.run(async () => {
+                          await clipboardWriteText(ALIYUN_LOGIN);
+                          setCopied(true);
+                        })
+                      }
+                    >
+                      {copied ? t('pane.copied') : t('ai.copyCommand')}
+                    </button>
+                  </>
+                )}
+                <button
+                  className="btn-ghost btn-sm"
+                  onClick={() => void help.run(() => openExternalUrl(source.login))}
+                >
+                  <ExternalLink size={13} /> {t('cloud.loginDocs')}
+                </button>
+              </div>
+            </details>
+            <form id={`${baseId}-discover`} onSubmit={handleDiscover} className="cloud-fields">
+              {provider !== 'gcp_iap' && provider !== 'hetzner' && (
+                <div className="form-row" style={{ margin: 0 }}>
+                  <label htmlFor={`${baseId}-region`}>{t('cloud.regionLabel')}</label>
+                  {provider === 'aliyun_ecs' && (
+                    <select
+                      id={`${baseId}-region`}
+                      value={customRegion ? 'custom' : region}
+                      disabled={busy}
+                      onChange={(e) => {
+                        clearPreview();
+                        setCustomRegion(e.target.value === 'custom');
+                        setRegion(e.target.value === 'custom' ? '' : e.target.value);
+                      }}
+                    >
+                      <option value="">{t('cloud.regionDefault')}</option>
+                      <option value="cn-hangzhou">{t('cloud.hangzhou')}</option>
+                      <option value="cn-shanghai">{t('cloud.shanghai')}</option>
+                      <option value="cn-beijing">{t('cloud.beijing')}</option>
+                      <option value="cn-shenzhen">{t('cloud.shenzhen')}</option>
+                      <option value="custom">{t('cloud.regionCustom')}</option>
+                    </select>
+                  )}
+                  {(provider !== 'aliyun_ecs' || customRegion) && (
+                    <input
+                      id={`${baseId}-${customRegion ? 'custom-region' : 'region'}`}
+                      aria-label={customRegion ? t('cloud.regionCustom') : undefined}
+                      className="ui-input ui-input-sm mono-xs"
+                      value={region}
+                      required={customRegion}
+                      disabled={busy}
+                      onChange={(e) => {
+                        clearPreview();
+                        setRegion(e.target.value);
+                      }}
+                      placeholder={
+                        customRegion ? t('cloud.regionCustom') : t('cloud.regionDefault')
+                      }
+                    />
+                  )}
+                </div>
+              )}
 
-        {(provider === 'aws_ssm' || provider === 'gcp_iap') && (
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <Switch
-              checked={usePrivateTunnel}
-              ariaLabel={t('cloud.usePrivateTunnel')}
-              onChange={setUsePrivateTunnel}
-            />
-            <span style={{ fontSize: 12 }}>{t('cloud.usePrivateTunnel')}</span>
-          </div>
+              {provider !== 'gcp_iap' && provider !== 'hetzner' && (
+                <div className="form-row" style={{ margin: 0 }}>
+                  <label htmlFor={`${baseId}-profile`}>{t('cloud.profileLabel')}</label>
+                  <input
+                    id={`${baseId}-profile`}
+                    className="ui-input ui-input-sm mono-xs"
+                    value={profile}
+                    disabled={busy}
+                    onChange={(e) => {
+                      clearPreview();
+                      setProfile(e.target.value);
+                    }}
+                    placeholder={t('cloud.profileHint')}
+                  />
+                </div>
+              )}
+
+              {provider === 'gcp_iap' && (
+                <div className="form-row" style={{ margin: 0 }}>
+                  <label htmlFor={`${baseId}-project`}>{t('cloud.projectLabel')}</label>
+                  <input
+                    id={`${baseId}-project`}
+                    className="ui-input ui-input-sm mono-xs"
+                    value={project}
+                    disabled={busy}
+                    onChange={(e) => {
+                      clearPreview();
+                      setProject(e.target.value);
+                    }}
+                    placeholder="my-prod-project"
+                  />
+                </div>
+              )}
+            </form>
+            {(provider === 'aws_ssm' || provider === 'gcp_iap') && (
+              <div className="cloud-row">
+                <Switch
+                  checked={usePrivateTunnel}
+                  disabled={busy}
+                  ariaLabel={t('cloud.usePrivateTunnel')}
+                  onChange={(next) => {
+                    clearPreview();
+                    setUsePrivateTunnel(next);
+                  }}
+                />
+                <span>{t('cloud.usePrivateTunnel')}</span>
+              </div>
+            )}
+            <p className="muted-text">{t('cloud.importSubtitle')}</p>
+          </>
         )}
 
         {(discoverAction.error || importAction.error) && (
-          <InlineBanner tone="error">
-            {discoverAction.error || importAction.error}
-          </InlineBanner>
+          <InlineBanner tone="error">{discoverAction.error || importAction.error}</InlineBanner>
         )}
 
         {discovery && !discovery.cliAvailable && (
           <InlineBanner tone="warn">
-            {t('cloud.cliUnavailable')} (<code>{discovery.cliBinary}</code>)
+            {t('cloud.cliUnavailable')}{' '}
+            <button className="btn-secondary btn-sm" onClick={recheck}>
+              {t('cloud.recheck')}
+            </button>
           </InlineBanner>
         )}
-
-        {discovery?.warnings.map((w, idx) => (
-          <InlineBanner key={idx} tone="warn">
-            {w}
-          </InlineBanner>
-        ))}
-
-        {!discovery ? (
-          <div className="empty-state muted-text" style={{ padding: 20 }}>
-            {t('cloud.emptyHint')}
-          </div>
-        ) : discovery.instances.length === 0 ? (
-          <div className="empty-state muted-text" style={{ padding: 20 }}>
-            {t('cloud.noInstances')}
-          </div>
-        ) : (
+        {discovery?.cliAvailable &&
+          discovery.warnings.map((w, idx) => (
+            <InlineBanner key={idx} tone="warn">
+              {w}
+            </InlineBanner>
+          ))}
+        {discovery?.cliAvailable && !discovery.warnings.length && !discovery.instances.length && (
+          <div className="empty-state muted-text">{t('cloud.noInstances')}</div>
+        )}
+        {!!discovery?.instances.length && (
           <>
             <div
               style={{
@@ -299,10 +518,10 @@ export const CloudImportModal: React.FC<CloudImportModalProps> = ({
                 </span>
               </div>
               <input
-                aria-label="Filter discovered cloud instances"
+                aria-label={t('cloud.filter')}
                 className="ui-input ui-input-sm"
-                style={{ maxWidth: 220 }}
-                placeholder="Filter name / ID / tag…"
+                style={{ width: 240, maxWidth: '100%' }}
+                placeholder={t('cloud.filter')}
                 value={filterText}
                 onChange={(e) => setFilterText(e.target.value)}
               />
@@ -320,6 +539,8 @@ export const CloudImportModal: React.FC<CloudImportModalProps> = ({
             >
               {filteredInstances.map((item) => {
                 const checked = selectedIds.has(item.instanceId);
+                const previous = existing.get(item.instanceId);
+                const changed = previous !== undefined && previous !== item.address;
                 return (
                   <label
                     key={item.instanceId}
@@ -347,12 +568,19 @@ export const CloudImportModal: React.FC<CloudImportModalProps> = ({
                         }}
                       >
                         <strong>{item.name}</strong>
+                        <span className="mini-tag">
+                          {changed
+                            ? t('cloud.changedHost')
+                            : previous
+                              ? t('cloud.existingHost')
+                              : t('cloud.newHost')}
+                        </span>
                         <span className="mini-tag mono-xs">{item.instanceId}</span>
-                        <span className="pill-badge">{item.inferredEnvironment.toUpperCase()}</span>
+                        <EnvironmentBadge env={item.inferredEnvironment} t={t} />
                         {item.inferredEnvironment === 'prod' && (
                           <span className="mini-tag" style={{ color: 'var(--ui-warn)' }}>
                             <ShieldCheck size={10} style={{ marginRight: 2 }} />
-                            guarded
+                            {t('cloud.guarded')}
                           </span>
                         )}
                         {item.regionOrZone && (
@@ -360,9 +588,14 @@ export const CloudImportModal: React.FC<CloudImportModalProps> = ({
                         )}
                       </div>
                       <div className="mono-xs muted-text" style={{ marginTop: 2 }}>
-                        addr: {item.address}
-                        {item.privateIp ? ` · priv: ${item.privateIp}` : ''}
-                        {item.publicIp ? ` · pub: ${item.publicIp}` : ''}
+                        {changed && `${previous} → `}
+                        {item.address}
+                        {item.privateIp &&
+                          item.privateIp !== item.address &&
+                          ` · ${t('cloud.private')} ${item.privateIp}`}
+                        {item.publicIp &&
+                          item.publicIp !== item.address &&
+                          ` · ${t('cloud.public')} ${item.publicIp}`}
                       </div>
                       {item.recommendedProxyCommand && (
                         <div
@@ -438,20 +671,51 @@ export const CloudImportModal: React.FC<CloudImportModalProps> = ({
         )}
       </div>
 
-      <div className="modal-footer">
+      <div className="modal-footer cloud-footer">
         <button type="button" className="btn-secondary" onClick={onClose} disabled={busy}>
-          {t('auth.cancel')}
+          {install.pending ? t('pane.close') : t('auth.cancel')}
         </button>
-        <button
-          type="button"
-          className="btn-primary"
-          disabled={busy || selectedItems.length === 0}
-          onClick={handleImport}
-        >
-          {importAction.pending
-            ? t('cloud.importing')
-            : `${t('cloud.importSubmit')} (${selectedItems.length})`}
-        </button>
+        {(canInstall || install.pending) && (
+          <button
+            className="btn-primary"
+            disabled={install.pending}
+            onClick={() =>
+              void install.run(async () => {
+                setCli(await installCloudCli(provider));
+                setJustInstalled(true);
+              })
+            }
+          >
+            {install.pending ? <RefreshCw className="spin" size={14} /> : <Download size={14} />}
+            {install.pending ? t('cloud.installing') : t('cloud.install').replace('{tool}', tool)}
+          </button>
+        )}
+        {cli?.installed && (
+          <button
+            type="submit"
+            form={`${baseId}-discover`}
+            className={discovery?.instances.length ? 'btn-secondary' : 'btn-primary'}
+            disabled={busy}
+          >
+            <RefreshCw
+              size={13}
+              className={discoverAction.pending ? 'spin' : ''}
+              aria-hidden="true"
+            />
+            {discoverAction.pending ? t('cloud.discovering') : t('cloud.discoverBtn')}
+          </button>
+        )}
+        {!!discovery?.instances.length && (
+          <button
+            className="btn-primary"
+            disabled={busy || selectedItems.length === 0}
+            onClick={handleImport}
+          >
+            {importAction.pending
+              ? t('cloud.importing')
+              : `${t('cloud.importSubmit')} (${selectedItems.length})`}
+          </button>
+        )}
       </div>
     </Dialog>
   );

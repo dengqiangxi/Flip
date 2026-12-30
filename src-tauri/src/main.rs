@@ -1363,6 +1363,8 @@ fn main() {
             commands::kube_logs_start_stream_cmd,
             commands::kube_logs_stop_stream_cmd,
             commands::cloud_list_proxy_templates_cmd,
+            commands::cloud_cli_status_cmd,
+            commands::install_cloud_cli_cmd,
             commands::cloud_discover_instances_cmd,
             commands::cloud_import_instances_cmd,
             commands::tmux_cc_list_cmd,

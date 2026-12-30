@@ -27,8 +27,9 @@ use flip_core::cli_install::{
     uninstall_cli_entry,
 };
 use flip_core::cloud::{
-    CloudDiscoverRequest, CloudDiscoveryResult, CloudImportRequest, CloudImportResult,
-    CloudProxyTemplate, discover_cloud_instances, import_cloud_instances,
+    CloudCliStatus, CloudDiscoverRequest, CloudDiscoveryResult, CloudImportRequest,
+    CloudImportResult, CloudProviderKind, CloudProxyTemplate, cloud_cli_status,
+    discover_cloud_instances, import_cloud_instances, install_cloud_cli,
     list_cloud_proxy_templates,
 };
 use flip_core::cluster::health::{

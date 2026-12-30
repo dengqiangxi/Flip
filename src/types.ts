@@ -3854,6 +3854,13 @@ export type CloudProviderKind =
   | 'aliyun_ecs'
   | 'tencent_cvm';
 
+export interface CloudCliStatus {
+  provider: CloudProviderKind;
+  cliBinary: string;
+  installed: boolean;
+  installCommand: string | null;
+}
+
 export interface CloudProxyTemplate {
   id: string;
   provider: string;

@@ -237,3 +237,53 @@
 [data-high-contrast='true'] .hosts-page :is(.btn-secondary, .settings-search-box, .hosts-popover, .hosts-batch-bar .btn-secondary) {
   border-color: var(--ui-control-border);
 }
+
+/* Cloud import dialog is rendered in a portal, outside .hosts-page. */
+.cloud-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  font-size: 13px;
+  /* Reserve the scrollbar before the sign-in details expand in WebKit. */
+  overflow-y: scroll;
+}
+
+.cloud-body > * { flex-shrink: 0; }
+.cloud-body p { margin: 0; font-size: 12px; line-height: 1.6; }
+.cloud-body code { font: 12px/1.5 var(--font-mono); overflow-wrap: anywhere; user-select: text; }
+.cloud-body :is(.cloud-row, .cloud-platform, .cloud-status), .cloud-footer {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.cloud-source { justify-content: space-between; }
+.cloud-platform select { min-width: 176px; }
+.cloud-status { font-size: 12px; color: var(--ui-text-muted); }
+.cloud-status svg { color: var(--ui-ok); }
+.cloud-setup, .cloud-help {
+  padding: 14px;
+  background: var(--ui-bg);
+  border: 1px solid var(--ui-border);
+  border-radius: var(--radius-md);
+}
+
+.cloud-setup { display: grid; gap: 8px; }
+.cloud-setup code { color: var(--ui-text-muted); }
+.cloud-help { padding: 9px 12px; font-size: 12px; }
+.cloud-body summary { cursor: pointer; }
+.cloud-body .error-banner details { margin-top: 5px; overflow-wrap: anywhere; }
+.cloud-body select { min-height: 30px; }
+.cloud-help p { margin: 8px 0; color: var(--ui-text-muted); }
+.cloud-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr));
+  gap: 12px;
+}
+.cloud-footer button, .cloud-body button:not(.ui-switch) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}

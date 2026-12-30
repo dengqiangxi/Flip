@@ -639,6 +639,22 @@ pub async fn cloud_list_proxy_templates_cmd() -> Result<Vec<CloudProxyTemplate>,
 }
 
 #[tauri::command]
+pub async fn cloud_cli_status_cmd(
+    provider: CloudProviderKind,
+) -> Result<CloudCliStatus, FlipErrorPayload> {
+    tauri::async_runtime::spawn_blocking(move || cloud_cli_status(provider))
+        .await
+        .map_err(|e| FlipError::Storage(format!("cloud CLI check failed: {e}")).to_payload())
+}
+
+#[tauri::command]
+pub async fn install_cloud_cli_cmd(
+    provider: CloudProviderKind,
+) -> Result<CloudCliStatus, FlipErrorPayload> {
+    install_cloud_cli(provider).await.map_err(map_err)
+}
+
+#[tauri::command]
 pub async fn cloud_discover_instances_cmd(
     req: CloudDiscoverRequest,
 ) -> Result<CloudDiscoveryResult, FlipErrorPayload> {

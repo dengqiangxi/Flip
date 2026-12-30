@@ -11,11 +11,15 @@
 //!   tag and strictly preserves local SSH keys, identities, passwords, and favorite flags.
 
 use std::collections::HashMap;
+use std::path::Path;
+use std::process::Stdio;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::discovery::{find_cli_binary, run_command_bounded, validate_safe_cli_token};
+use crate::discovery::{
+    find_cli_binary, is_cli_executable, run_command_bounded, validate_safe_cli_token,
+};
 use crate::error::{FlipError, FlipResult};
 use crate::store::Store;
 use crate::store::entities::{
@@ -53,6 +57,15 @@ impl CloudProviderKind {
         }
     }
 
+    fn brew_formula(self) -> Option<&'static str> {
+        match self {
+            Self::AliyunEcs => Some("aliyun-cli"),
+            Self::AwsSsm => Some("awscli"),
+            Self::Hetzner => Some("hcloud"),
+            Self::GcpIap | Self::TencentCvm => None,
+        }
+    }
+
     pub fn default_group_label(&self) -> &'static str {
         match self {
             Self::AwsSsm => "AWS EC2",
@@ -62,6 +75,104 @@ impl CloudProviderKind {
             Self::TencentCvm => "Tencent Cloud CVM",
         }
     }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudCliStatus {
+    pub provider: CloudProviderKind,
+    pub cli_binary: String,
+    pub installed: bool,
+    pub install_command: Option<String>,
+}
+
+fn homebrew() -> Option<&'static Path> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    // Never resolve the package manager from a project or a caller-controlled PATH.
+    ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"]
+        .into_iter()
+        .map(Path::new)
+        .find(|path| is_cli_executable(path))
+}
+
+pub fn cloud_cli_status(provider: CloudProviderKind) -> CloudCliStatus {
+    let installed = find_cli_binary(provider.cli_binary()).is_some();
+    CloudCliStatus {
+        provider,
+        cli_binary: provider.cli_binary().into(),
+        installed,
+        install_command: provider
+            .brew_formula()
+            .filter(|_| !installed && homebrew().is_some())
+            .map(|formula| format!("brew install {formula}")),
+    }
+}
+
+static CLOUD_INSTALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub async fn install_cloud_cli(provider: CloudProviderKind) -> FlipResult<CloudCliStatus> {
+    let _guard = CLOUD_INSTALL.try_lock().map_err(|_| {
+        FlipError::LockConflict("another cloud CLI installation is in progress".into())
+    })?;
+    let status = cloud_cli_status(provider);
+    if status.installed {
+        return Ok(status);
+    }
+    let brew = homebrew().ok_or_else(|| FlipError::NotFound("Homebrew on macOS".into()))?;
+    run_brew_install(brew, provider, Duration::from_secs(600)).await?;
+    let status = cloud_cli_status(provider);
+    if !status.installed {
+        return Err(FlipError::NotFound(format!(
+            "Homebrew finished but {} is not executable in the search path",
+            status.cli_binary
+        )));
+    }
+    Ok(status)
+}
+
+async fn run_brew_install(
+    brew: &Path,
+    provider: CloudProviderKind,
+    timeout: Duration,
+) -> FlipResult<()> {
+    let formula = provider
+        .brew_formula()
+        .ok_or_else(|| FlipError::InvalidArgument("manual installation required".into()))?;
+    let mut cmd = tokio::process::Command::new(brew);
+    cmd.args(["install", formula])
+        .current_dir("/")
+        .env(
+            "PATH",
+            "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        )
+        .env("NONINTERACTIVE", "1")
+        .env("HOMEBREW_NO_INSTALL_CLEANUP", "1")
+        .env("HOMEBREW_NO_ANALYTICS", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd.spawn()?;
+    let Ok(result) = tokio::time::timeout(timeout, child.wait()).await else {
+        #[cfg(unix)]
+        if let Some(pid) = child.id() {
+            // SAFETY: process_group(0) places this child and its downloads in a fresh group.
+            unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+        }
+        return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "Homebrew timed out").into());
+    };
+    let exit = result?;
+    if !exit.success() {
+        // Homebrew logs can contain private registry and proxy credentials.
+        return Err(
+            std::io::Error::other(format!("brew install {formula} failed ({exit})")).into(),
+        );
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1104,6 +1215,63 @@ mod tests {
     use crate::keychain::InMemoryKeychain;
     use crate::paths::FlipPaths;
     use crate::store::new_uuid_v7;
+
+    #[tokio::test]
+    async fn cloud_install_only_allows_known_packages_and_excludes_concurrent_requests() {
+        use CloudProviderKind::*;
+        assert_eq!(AliyunEcs.brew_formula(), Some("aliyun-cli"));
+        assert_eq!(AwsSsm.brew_formula(), Some("awscli"));
+        assert_eq!(Hetzner.brew_formula(), Some("hcloud"));
+        assert_eq!(GcpIap.brew_formula(), None);
+        assert_eq!(TencentCvm.brew_formula(), None);
+        let _guard = CLOUD_INSTALL.try_lock().unwrap();
+        assert!(matches!(
+            install_cloud_cli(TencentCvm).await,
+            Err(FlipError::LockConflict(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mock_brew_checks_arguments_noninteractive_mode_failure_and_timeout() {
+        use CloudProviderKind::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(new_uuid_v7());
+        std::fs::create_dir(&dir).unwrap();
+        let fake = dir.join("brew");
+        std::fs::write(
+            &fake,
+            r#"#!/bin/sh
+test "$NONINTERACTIVE:$#:$1" = "1:2:install" || exit 9
+case "$2" in
+    aliyun-cli) exit 0 ;;
+    awscli) echo "private log" >&2; exit 17 ;;
+    hcloud) sleep 10 ;;
+esac
+"#,
+        )
+        .unwrap();
+        assert!(!is_cli_executable(&fake));
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(is_cli_executable(&fake));
+        let timeout = Duration::from_secs(2);
+        run_brew_install(&fake, AliyunEcs, timeout).await.unwrap();
+        let err = run_brew_install(&fake, AwsSsm, timeout)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("17") && !err.contains("private log"));
+        assert!(matches!(
+            run_brew_install(&fake, GcpIap, timeout).await,
+            Err(FlipError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            run_brew_install(&fake, Hetzner, Duration::from_millis(50)).await,
+            Err(FlipError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut
+        ));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn parses_all_five_cloud_providers_and_infers_environments_and_tunnels() {

@@ -6413,6 +6413,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
 
       <CloudImportModal
         open={cloudImportOpen}
+        hosts={hosts}
         onClose={() => setCloudImportOpen(false)}
         onImported={(res) => {
           setInfoMsg(
